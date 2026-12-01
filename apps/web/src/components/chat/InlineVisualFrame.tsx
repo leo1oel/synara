@@ -21,6 +21,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { isElectron } from "~/env";
+import { isDesktopPresentation } from "~/lib/hosts/workspacePresentation";
 import {
   isSynaraEmbedMode,
   postExpandVisualToLattice,
@@ -60,7 +61,7 @@ export function InlineVisualFrame(props: {
   // engine enforces; desktop adds its native subframe guard on top. The
   // Lattice embed relies on the former. A standalone browser tab keeps
   // upstream's notice.
-  return isElectron || isSynaraEmbedMode() ? (
+  return isElectron || isDesktopPresentation || isSynaraEmbedMode() ? (
     <SandboxedInlineVisualFrame {...props} />
   ) : (
     <InlineVisualNotice title={props.visual.title} message={t("chat:htmlDesktopOnly")} />

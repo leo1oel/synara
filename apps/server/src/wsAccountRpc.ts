@@ -21,6 +21,7 @@ import { toAccountWsRpcError, toSensitiveWsRpcError } from "./accountRpcErrors";
 import type { AccountSession } from "./accountSession";
 import type { OpenError } from "./open";
 import { synaraAccountUnavailableInHost } from "./remoteFeaturePolicy";
+import { observeAccountBillingStatus } from "./proEntitlementRegistry";
 import { requireOwnerRole } from "./wsOwnerOnly";
 
 export interface AccountRpcHandlerDeps {
@@ -90,7 +91,12 @@ export function makeAccountRpcHandlers({ accountSession, openBrowser }: AccountR
       ),
     [WS_METHODS.accountBillingStatus]: () =>
       ownerSensitiveAccountRpc(
-        () => Effect.tryPromise(() => accountSession.billingStatus()),
+        () =>
+          Effect.tryPromise(() => accountSession.billingStatus()).pipe(
+            // A subscription Settings just read refreshes the server's Pro decision when
+            // they disagree (a checkout finished, a renewal lapsed); it never grants alone.
+            Effect.tap((status) => Effect.sync(() => observeAccountBillingStatus(status))),
+          ),
         "Could not load the subscription",
       ),
     [WS_METHODS.accountBillingCheckout]: (

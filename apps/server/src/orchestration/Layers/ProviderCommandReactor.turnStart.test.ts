@@ -2177,6 +2177,7 @@ describe("ProviderCommandReactor", () => {
         model: "auto-gemini-3",
       },
       serverSettings: {
+        threadTitleMaxWords: 3,
         textGenerationModelSelection: {
           instanceId: "codex_removed_textgen",
           model: "gpt-5-codex",
@@ -2238,18 +2239,19 @@ describe("ProviderCommandReactor", () => {
       const readModel = await Effect.runPromise(harness.engine.getReadModel());
       return (
         readModel.threads.find((entry) => entry.id === ThreadId.makeUnsafe("thread-1"))?.title ===
-        "Summarize provider startup failures without Codex"
+        "Summarize provider startup"
       );
     });
     expect(harness.generateThreadTitle).not.toHaveBeenCalled();
   });
 
-  it("uses a local fallback title when configured text generation fails", async () => {
+  it("replaces the provisional title with a capped fallback when text generation fails", async () => {
     const harness = await createHarness({
       threadModelSelection: {
         provider: "antigravity",
         model: "Gemini 3.5 Flash",
       },
+      serverSettings: { threadTitleMaxWords: 3 },
     });
     const now = new Date().toISOString();
 
@@ -2258,7 +2260,7 @@ describe("ProviderCommandReactor", () => {
         type: "thread.meta.update",
         commandId: CommandId.makeUnsafe("cmd-thread-title-antigravity"),
         threadId: ThreadId.makeUnsafe("thread-1"),
-        title: "New thread",
+        title: "Summarize provider startup failures without Codex",
       }),
     );
 
@@ -2284,11 +2286,11 @@ describe("ProviderCommandReactor", () => {
     );
 
     await waitFor(
-      async () =>
-        (await readHarnessThread(harness))?.title ===
-        "Summarize provider startup failures without Codex",
+      async () => (await readHarnessThread(harness))?.title === "Summarize provider startup",
     );
-    expect(harness.generateThreadTitle).toHaveBeenCalledTimes(1);
+    expect(harness.generateThreadTitle).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ maxWords: 3 }),
+    );
   });
 
   it("merges live provider instance options before first-turn title generation", async () => {

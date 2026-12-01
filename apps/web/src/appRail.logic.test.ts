@@ -26,6 +26,7 @@ describe("rail item order", () => {
       "automations",
       "home",
       "inbox",
+      "canvas",
       "spaces",
       "kanban",
       "tasks",
@@ -40,6 +41,7 @@ describe("rail item order", () => {
       "home",
       "inbox",
       "spaces",
+      "canvas",
       "tasks",
       "pullRequests",
       "automations",
@@ -65,8 +67,9 @@ describe("rail item order", () => {
         activeItem: "automations",
         studioAvailable: false,
         inboxAvailable: false,
+        canvasAvailable: true,
       }),
-    ).toEqual(["home", "kanban", "tasks", "pullRequests", "automations"]);
+    ).toEqual(["home", "canvas", "kanban", "tasks", "pullRequests", "automations"]);
     expect(
       buildRailItemOrder({
         order,
@@ -74,12 +77,13 @@ describe("rail item order", () => {
         activeItem: "home",
         studioAvailable: true,
         inboxAvailable: true,
+        canvasAvailable: true,
       }),
     ).toEqual(order);
   });
 
   it("offers Inbox and Studio in Customize only where they exist", () => {
-    const stable = { studioAvailable: false, inboxAvailable: false };
+    const stable = { studioAvailable: false, inboxAvailable: false, canvasAvailable: false };
     expect(RAIL_ORDERABLE_ITEM_IDS.filter((id) => isRailItemAvailable(id, stable))).toEqual([
       "home",
       "spaces",
@@ -88,9 +92,26 @@ describe("rail item order", () => {
       "pullRequests",
       "automations",
     ]);
-    expect(isRailItemAvailable("inbox", { studioAvailable: false, inboxAvailable: true })).toBe(
-      true,
-    );
+    expect(
+      isRailItemAvailable("inbox", {
+        studioAvailable: false,
+        inboxAvailable: true,
+        canvasAvailable: false,
+      }),
+    ).toBe(true);
+  });
+
+  it("offers Canvas only where the host serves it; Synara Pro only marks it elsewhere", () => {
+    for (const canvasAvailable of [false, true])
+      for (const studioAvailable of [false, true])
+        for (const inboxAvailable of [false, true])
+          expect(
+            isRailItemAvailable("canvas", {
+              studioAvailable,
+              inboxAvailable,
+              canvasAvailable,
+            }),
+          ).toBe(canvasAvailable);
   });
 });
 

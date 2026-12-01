@@ -1,3 +1,5 @@
+import { openCanvasPane } from "./canvas/canvasPane";
+import { CanvasSelectionCard, useCanvasSelectionCard } from "./canvas/CanvasSelectionChip";
 import { PULL_REQUEST_AUTO_FIX_ON } from "../betaFeatures";
 import { type LegendListRef } from "@legendapp/list/react";
 import {
@@ -74,7 +76,6 @@ import {
 import { executionNamespace, readExecutionContext } from "~/lib/hosts/executionContext";
 import { SINGLE_CHAT_PANE_SCOPE_ID } from "~/lib/chatPaneScope";
 import { formatComposerMentionToken } from "~/lib/composerMentions";
-import { hasActiveComposerSend } from "~/lib/composerSendOwnership";
 import {
   GIT_WORKING_TREE_DIFF_LIVE_REFETCH_INTERVAL_MS,
   gitBranchesQueryOptions,
@@ -101,7 +102,6 @@ import {
 import { resolveProviderInstanceLabel } from "~/lib/providerInstancePresentation";
 import { holdQueuedComposerTurnsForStop } from "~/lib/queuedComposerDrain";
 import { resolveAuxiliaryTextGenerationSelection } from "~/lib/textGenerationCapabilities";
-import { resolveInheritedThreadContext } from "~/lib/threadBootstrap";
 import { cn, isMacNavigatorPlatform, newCommandId, newThreadId, randomUUID } from "~/lib/utils";
 import { readNativeApi } from "~/nativeApi";
 import {
@@ -181,6 +181,7 @@ import {
   useComposerCommandMenuItems,
 } from "../hooks/useComposerCommandMenuItems";
 import { MCP_CONNECTORS_ON } from "../betaFeatures";
+import { useDesignCanvasAccess } from "./canvas/designCanvasAccess";
 import { mcpConnectorsQueryOptions } from "../lib/mcpConnectorsReactQuery";
 import { providerSupportsMcpConnectors } from "@synara/shared/mcpConnectors";
 import { useComposerThreadMentionDrop } from "../hooks/useComposerThreadMentionDrop";
@@ -369,7 +370,6 @@ import { SidebarHeaderNavigationControls } from "./SidebarHeaderNavigationContro
 import { SynaraLogo } from "@synara/profile-ui/logo";
 import { EmptyChatBackdrop } from "./chat/EmptyChatBackdrop";
 import { SponsorLandingBanner } from "./SponsorLandingBanner";
-import TerminalWorkspaceTabs from "./TerminalWorkspaceTabs";
 import { ThreadWorktreeHandoffDialog } from "./ThreadWorktreeHandoffDialog";
 
 import { ChatComposerFooter } from "./chat/ChatComposerFooter";
@@ -521,6 +521,7 @@ import {
   COMPOSER_TOOLBAR_TRIGGER_TEXT_CLASS_NAME,
   ENVIRONMENT_CONTENT_INSET_MOTION_CLASS,
   COMPOSER_PLACEHOLDER_TEXT_CLASS_NAME,
+  FILE_DROP_HIGHLIGHT_CLASS_NAME,
 } from "./chat/composerPickerStyles";
 import { getComposerTraitSelection } from "./chat/composerTraits";
 import { deriveFastModeNotice } from "~/lib/fastModeState";
@@ -762,6 +763,8 @@ export default function ChatView({
   } = useComposerOverlayHeight();
   const composerTranscriptInsetPx = composerTranscriptBottomInsetPx(composerOverlayHeightPx);
   const navigate = useNavigate();
+  // Without Synara Pro the header's Canvas button opens the locked view instead.
+  const designCanvasAccess = useDesignCanvasAccess();
   const { handleNewThread } = useHandleNewThread();
   const { handleNewChat } = useHandleNewChat();
   const { continueThreadHandoff, createThreadHandoff } = useThreadHandoff();
@@ -3936,6 +3939,9 @@ export default function ChatView({
     // between them replaces the node the observer watches.
     isCenteredEmptyLanding,
   ]);
+  // A canvas selection is a composer attachment: it hides the prediction and gets the block
+  // layout like the others.
+  const canvasSelectionCard = useCanvasSelectionCard(threadId);
   // Predict for the chat in the main view, on its own account, once
   // the latest turn settled; the ghost text shows only in an empty, idle, writable composer.
   const composerPrediction = useComposerPrediction({
@@ -3965,7 +3971,8 @@ export default function ChatView({
         composerAssistantSelections.length > 0 ||
         composerBrowserAnnotations.length > 0 ||
         composerPullRequestContexts.length > 0 ||
-        composerFileComments.length > 0,
+        composerFileComments.length > 0 ||
+        canvasSelectionCard !== null,
       menuOpen: composerMenuOpen,
       hasLiveTurn: isWorking,
       hasQueuedTurns: queuedComposerTurns.length > 0,
@@ -3999,7 +4006,8 @@ export default function ChatView({
       composerPastedTexts.length === 0 &&
       composerPullRequestContexts.length === 0 &&
       composerFiles.length === 0 &&
-      composerImages.length === 0,
+      composerImages.length === 0 &&
+      canvasSelectionCard === null,
   });
 
   useEffect(() => {
@@ -5158,7 +5166,6 @@ export default function ChatView({
     currentActiveGitBranch,
     isContainerLandingProject,
     syncServerShellSnapshot,
-    activeRootBranch,
     gitBranchSourceCwd,
     setStoreThreadError,
     queryClient,
@@ -6216,8 +6223,8 @@ export default function ChatView({
   const onRunProjectScriptFromHeader = useStableCallback((script: ProjectScript) => {
     void runProjectScript(script);
   });
-  // Header "New thread" preserves the current project workspace. Home falls back
-  // to the most recently used ordinary project in the active Space.
+  // Header "New thread" opens a chat in the current project. Home falls back to the
+  // most recently used ordinary project in the active Space.
   const onNewThreadFromHeader = useStableCallback(() => {
     const state = useStore.getState();
     if (!state.threadsHydrated) return;
@@ -6239,26 +6246,8 @@ export default function ChatView({
       useCreateProjectDialogStore.getState().setOpen(true);
       return;
     }
-    // The shared New thread path reopens a pending draft before creating a chat. Keep
-    // that draft's workspace instead of retargeting its unsent text to the viewed chat.
-    const pendingProjectDraft = useComposerDraftStore
-      .getState()
-      .getDraftThreadByProjectId(targetProjectId);
-    void handleNewThread(
-      targetProjectId,
-      currentProjectId
-        ? resolveInheritedThreadContext({
-            activeThread,
-            activeDraftThread:
-              draftThread ??
-              (pendingProjectDraft &&
-              pendingProjectDraft.isTemporary !== true &&
-              !hasActiveComposerSend(pendingProjectDraft.threadId)
-                ? pendingProjectDraft
-                : null),
-          })
-        : undefined,
-    );
+    // Only a terminal joins the workspace on screen.
+    void handleNewThread(targetProjectId);
   });
   const dismissActiveThreadError = useCallback(() => {
     if (!activeThread) return;
@@ -7376,7 +7365,8 @@ export default function ChatView({
                   )}
                 {!isComposerApprovalState &&
                   pendingUserInputs.length === 0 &&
-                  (composerAssistantSelections.length > 0 ||
+                  (canvasSelectionCard !== null ||
+                    composerAssistantSelections.length > 0 ||
                     composerBrowserAnnotations.length > 0 ||
                     composerFileComments.length > 0 ||
                     composerPastedTexts.length > 0 ||
@@ -7384,6 +7374,11 @@ export default function ChatView({
                     composerFiles.length > 0 ||
                     composerImages.length > 0) && (
                     <ComposerReferenceAttachments
+                      leadingAttachment={
+                        canvasSelectionCard ? (
+                          <CanvasSelectionCard card={canvasSelectionCard} />
+                        ) : null
+                      }
                       assistantSelections={composerAssistantSelections}
                       browserAnnotations={composerBrowserAnnotations}
                       fileComments={composerFileComments}
@@ -7554,8 +7549,8 @@ export default function ChatView({
       <div
         aria-hidden
         className={cn(
-          "pointer-events-none absolute inset-0 z-50 transition-opacity duration-150",
-          "bg-info/8 ring-1 ring-inset ring-info/30",
+          FILE_DROP_HIGHLIGHT_CLASS_NAME,
+          "z-50",
           isDragOverComposer ? "opacity-100" : "opacity-0",
         )}
       />
@@ -7576,6 +7571,34 @@ export default function ChatView({
         )}
       >
         <ChatHeader
+          onOpenDesignCanvas={
+            designCanvasAccess === "locked"
+              ? () => void navigate({ to: "/canvas" })
+              : designCanvasAccess === "granted"
+                ? () => {
+                    const api = readNativeApi();
+                    if (!api) return;
+                    // The chat's latest canvas opens beside it; with none, pick or create one.
+                    void api.canvas
+                      .list({ threadId: activeThread.id, limit: 1 })
+                      .then(async (linked) => {
+                        const work = linked.works[0];
+                        if (!work) {
+                          await navigate({ to: "/canvas" });
+                          return;
+                        }
+                        const document = await api.canvas.get({ workId: work.id });
+                        const page = document.chats.find(
+                          (chat) => chat.threadId === activeThread.id,
+                        )?.pageId;
+                        openCanvasPane(activeThread.id, work.id, page);
+                      })
+                      .catch(() => {
+                        void navigate({ to: "/canvas" });
+                      });
+                  }
+                : undefined
+          }
           activeThreadId={activeThread.id}
           activeThreadTitle={activeThreadDisplayTitle}
           activeThreadEntryPoint={terminalState.entryPoint}
@@ -7736,16 +7759,6 @@ export default function ChatView({
         }
         onDismiss={dismissActiveProviderHealthBanner}
       />
-      {terminalWorkspaceOpen && !isEditorRail ? (
-        <TerminalWorkspaceTabs
-          activeTab={terminalState.workspaceActiveTab}
-          isWorking={isWorking}
-          terminalHasRunningActivity={terminalState.runningTerminalIds.length > 0}
-          workspaceLayout={terminalState.workspaceLayout}
-          onSelectTab={setTerminalWorkspaceTab}
-          onClose={onCloseEditorTerminal}
-        />
-      ) : null}
       {/* Main content area with optional plan sidebar */}
       <div
         ref={attachMainContentElement}
