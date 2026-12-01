@@ -228,7 +228,7 @@ it("saves each task's own effort and speed, and says what a model without one do
   try {
     // Codex offers effort levels and Fast: both selects are live.
     const effort = page.getByRole("combobox", {
-      name: "Reasoning effort for Git writing effort and speed",
+      name: "Reasoning effort for Git writing",
     });
     expect(host.textContent).toContain(
       "At Default, the task uses the reasoning effort the model itself chooses.",
@@ -240,7 +240,7 @@ it("saves each task's own effort and speed, and says what a model without one do
       textGenerationFastMode: undefined,
     });
 
-    const speed = page.getByRole("combobox", { name: "Speed for Git writing effort and speed" });
+    const speed = page.getByRole("combobox", { name: "Speed for Git writing" });
     await speed.click();
     await page.getByRole("option", { name: "Fast", exact: true }).click();
     expect(updateSettings).toHaveBeenLastCalledWith({
@@ -250,7 +250,7 @@ it("saves each task's own effort and speed, and says what a model without one do
 
     // Compile repair keeps its own, independently.
     const repairEffort = page.getByRole("combobox", {
-      name: "Reasoning effort for Compile repair effort and speed",
+      name: "Reasoning effort for Compile repair",
     });
     await repairEffort.click();
     await page.getByRole("option", { name: "Low", exact: true }).click();
@@ -296,7 +296,7 @@ it("saves each task's own effort and speed, and says what a model without one do
       "This model has no reasoning effort choice, so the task runs at its own default.",
     );
     const speed = page.getByRole("combobox", {
-      name: "Speed for Compile repair effort and speed",
+      name: "Speed for Compile repair",
     });
     expect((speed.element() as HTMLButtonElement).disabled).toBe(true);
   } finally {

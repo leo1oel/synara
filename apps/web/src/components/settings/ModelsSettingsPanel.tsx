@@ -133,7 +133,7 @@ function isCustomModelEditorProvider(value: string | null): value is ProviderKin
 const TASK_OPTION_DEFAULT = "default";
 const TASK_OPTION_FAST = "fast";
 
-export type TaskModelChoice = {
+type TaskModelChoice = {
   readonly provider: ProviderKind;
   readonly model: string;
   readonly path: TaskModelPath;
@@ -146,7 +146,7 @@ export type TaskModelChoice = {
  * ones while the new model still offers them, the model's own default for the
  * ones it does not.
  */
-export function narrowTaskModelChoice(choice: TaskModelChoice): {
+function narrowTaskModelChoice(choice: TaskModelChoice): {
   readonly effort: string | undefined;
   readonly fastMode: boolean | undefined;
 } {
@@ -627,7 +627,7 @@ export function ModelsSettingsPanel({
           resetAction={
             settings.textGenerationEffort || settings.textGenerationFastMode ? (
               <SettingResetButton
-                label={t("lattice:gitWritingEffortAndSpeed")}
+                label={t("lattice:gitWriting")}
                 onClick={() =>
                   updateSettings({
                     textGenerationEffort: undefined,
@@ -639,7 +639,7 @@ export function ModelsSettingsPanel({
           }
           control={
             <TaskModelOptionSelects
-              label={t("lattice:gitWritingEffortAndSpeed")}
+              label={t("lattice:gitWriting")}
               choice={{
                 provider: currentGitTextGenerationProvider,
                 model: currentGitTextGenerationModel,
@@ -732,7 +732,7 @@ export function ModelsSettingsPanel({
           resetAction={
             proofreadOverrideValue && (settings.proofreadEffort || settings.proofreadFastMode) ? (
               <SettingResetButton
-                label={t("lattice:proofreadingEffortAndSpeed")}
+                label={t("lattice:proofreading")}
                 onClick={() =>
                   updateSettings({ proofreadEffort: undefined, proofreadFastMode: undefined })
                 }
@@ -741,13 +741,19 @@ export function ModelsSettingsPanel({
           }
           control={
             <TaskModelOptionSelects
-              label={t("lattice:proofreadingEffortAndSpeed")}
+              label={t("lattice:proofreading")}
               choice={{
                 provider: settings.proofreadProvider ?? currentGitTextGenerationProvider,
                 model: settings.proofreadModel ?? currentGitTextGenerationModel,
                 path: "text-generation",
-                effort: proofreadOverrideValue ? settings.proofreadEffort : undefined,
-                fastMode: proofreadOverrideValue ? settings.proofreadFastMode : undefined,
+                // Inheriting shows the Git writing effort and speed, which is
+                // what the task then runs on.
+                effort: proofreadOverrideValue
+                  ? settings.proofreadEffort
+                  : settings.textGenerationEffort,
+                fastMode: proofreadOverrideValue
+                  ? settings.proofreadFastMode
+                  : settings.textGenerationFastMode,
               }}
               disabled={!proofreadOverrideValue}
               onChange={({ effort, fastMode }) =>
@@ -828,7 +834,7 @@ export function ModelsSettingsPanel({
           resetAction={
             settings.compileRepairEffort || settings.compileRepairFastMode ? (
               <SettingResetButton
-                label={t("lattice:compileRepairEffortAndSpeed")}
+                label={t("lattice:compileRepair")}
                 onClick={() =>
                   updateSettings({
                     compileRepairEffort: undefined,
@@ -840,7 +846,7 @@ export function ModelsSettingsPanel({
           }
           control={
             <TaskModelOptionSelects
-              label={t("lattice:compileRepairEffortAndSpeed")}
+              label={t("lattice:compileRepair")}
               choice={{
                 provider: currentCompileRepairProvider,
                 model: currentCompileRepairModel,

@@ -179,6 +179,7 @@ type FakeCodexOptions = {
   codexHomeConfigMustContain?: string;
   codexHomeConfigMustNotContain?: string;
   requireConfigOverride?: string;
+  forbidConfigOverride?: string;
   requireToolIsolation?: boolean;
   expectedChildEnv?: Record<string, string>;
   forbiddenChildEnvKeys?: ReadonlyArray<string>;
@@ -231,6 +232,7 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexOptions) {
       SYNARA_FAKE_CODEX_CODEX_HOME_CONFIG_MUST_NOT_CONTAIN:
         input.codexHomeConfigMustNotContain ?? "",
       SYNARA_FAKE_CODEX_CONFIG_OVERRIDE_MUST_CONTAIN: input.requireConfigOverride ?? "",
+      SYNARA_FAKE_CODEX_CONFIG_OVERRIDE_MUST_NOT_CONTAIN: input.forbidConfigOverride ?? "",
       SYNARA_FAKE_CODEX_REQUIRE_TOOL_ISOLATION: input.requireToolIsolation ? "1" : "",
       SYNARA_FAKE_CODEX_EXPECTED_ENV_B64: Buffer.from(
         JSON.stringify(input.expectedChildEnv ?? {}),
@@ -364,6 +366,12 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexOptions) {
         '  if [ -e "$CODEX_HOME/skills" ] || [ -e "$CODEX_HOME/plugins" ]; then',
         '    printf "%s\\n" "user extension assets leaked into CODEX_HOME" >&2',
         "    exit 18",
+        "  fi",
+        "fi",
+        'if [ -n "$SYNARA_FAKE_CODEX_CONFIG_OVERRIDE_MUST_NOT_CONTAIN" ]; then',
+        '  if printf "%s\\n" "$config_overrides" | grep -F -- "$SYNARA_FAKE_CODEX_CONFIG_OVERRIDE_MUST_NOT_CONTAIN" >/dev/null; then',
+        '    printf "%s\\n" "unexpected --config override" >&2',
+        "    exit 28",
         "  fi",
         "fi",
         'if [ -n "$SYNARA_FAKE_CODEX_CONFIG_OVERRIDE_MUST_CONTAIN" ]; then',
@@ -1522,6 +1530,7 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGenerationLive", (it) => {
     withFakeCodexEnv(
       {
         output: JSON.stringify({ subject: "Add important change", body: "" }),
+        forbidConfigOverride: "service_tier",
       },
       Effect.gen(function* () {
         const textGeneration = yield* TextGeneration;

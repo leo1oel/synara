@@ -194,7 +194,13 @@ describe("compile repair model persistence patch", () => {
         compileRepairProvider: "pi",
         compileRepairModel: "vendor/custom-model",
       }),
-    ).toEqual({ compileRepairModelSelection: { provider: "pi", model: "vendor/custom-model" } });
+    ).toEqual({
+      compileRepairModelSelection: {
+        provider: "pi",
+        instanceId: "pi",
+        model: "vendor/custom-model",
+      },
+    });
   });
 });
 
@@ -235,6 +241,7 @@ describe("task effort and speed", () => {
     ).toEqual({
       compileRepairModelSelection: {
         provider: "codex",
+        instanceId: "codex",
         model: "gpt-5.4",
         options: { reasoningEffort: "high", fastMode: true },
       },
@@ -290,6 +297,100 @@ describe("task effort and speed", () => {
     expect(mirrored.compileRepairFastMode).toBe(true);
     expect(mirrored.textGenerationEffort).toBeUndefined();
     expect(mirrored.textGenerationFastMode).toBeUndefined();
+  });
+});
+
+describe("task effort and speed patches against the saved settings", () => {
+  const saved = {
+    ...DEFAULT_SERVER_SETTINGS_VIEW,
+    textGenerationModelSelection: {
+      provider: "claudeAgent",
+      instanceId: "claudeAgent",
+      model: "claude-sonnet-4-6",
+      options: { effort: "medium" },
+    },
+    compileRepairModelSelection: {
+      provider: "codex",
+      instanceId: "codex",
+      model: "gpt-5.4",
+    },
+    proofreadModelSelection: {
+      provider: "codex",
+      instanceId: "codex",
+      model: "gpt-5.4-mini",
+      options: { reasoningEffort: "low" },
+    },
+  } as typeof DEFAULT_SERVER_SETTINGS_VIEW;
+
+  it("keeps the model an effort-only patch does not name", () => {
+    const patch = appSettingsPatchToServerSettingsPatch(
+      { textGenerationEffort: "high", textGenerationFastMode: undefined },
+      saved,
+    );
+    expect(patch.textGenerationModelSelection).toEqual({
+      provider: "claudeAgent",
+      instanceId: "claudeAgent",
+      model: "claude-sonnet-4-6",
+      options: { effort: "high" },
+    });
+    const repair = appSettingsPatchToServerSettingsPatch({ compileRepairEffort: "low" }, saved);
+    expect(repair.compileRepairModelSelection).toEqual({
+      provider: "codex",
+      instanceId: "codex",
+      model: "gpt-5.4",
+      options: { reasoningEffort: "low" },
+    });
+  });
+
+  it("keeps a proofreading override when only its effort changes, and clears its effort at default", () => {
+    const override = appSettingsPatchToServerSettingsPatch({ proofreadEffort: "high" }, saved);
+    expect(override.proofreadModelSelection).toEqual({
+      provider: "codex",
+      instanceId: "codex",
+      model: "gpt-5.4-mini",
+      options: { reasoningEffort: "high" },
+    });
+    const cleared = appSettingsPatchToServerSettingsPatch(
+      { proofreadEffort: undefined, proofreadFastMode: undefined },
+      saved,
+    );
+    expect(cleared.proofreadModelSelection).toEqual({
+      provider: "codex",
+      instanceId: "codex",
+      model: "gpt-5.4-mini",
+    });
+  });
+
+  it("carries an effort onto a model that still offers that level", () => {
+    const patch = appSettingsPatchToServerSettingsPatch(
+      { textGenerationProvider: "codex", textGenerationModel: "gpt-5.4" },
+      saved,
+    );
+    // Claude keeps effort under `effort` and Codex under `reasoningEffort`;
+    // `medium` is a level both offer, so it survives the switch.
+    expect(patch.textGenerationModelSelection).toEqual({
+      provider: "codex",
+      instanceId: "codex",
+      model: "gpt-5.4",
+      options: { reasoningEffort: "medium" },
+    });
+    const unsupported = appSettingsPatchToServerSettingsPatch(
+      { textGenerationProvider: "codex", textGenerationModel: "gpt-5.4" },
+      {
+        ...saved,
+        textGenerationModelSelection: {
+          provider: "claudeAgent",
+          instanceId: "claudeAgent",
+          model: "claude-fable-5-2",
+          options: { effort: "ultracode" },
+        } as never,
+      },
+    );
+    expect(unsupported.textGenerationModelSelection).toEqual({
+      provider: "codex",
+      instanceId: "codex",
+      model: "gpt-5.4",
+    });
   });
 });
 
