@@ -25,6 +25,7 @@ import {
 import { sanitizeGeneratedThreadTitle } from "@synara/shared/chatThreads";
 import { sanitizeBranchFragment, sanitizeFeatureBranchName } from "@synara/shared/git";
 import { getModelSelectionStringOptionValue } from "@synara/shared/model";
+import { resolveCodexServiceTier } from "../../codexServiceTier.ts";
 
 import {
   hydrateCodexProviderCredentialEnvironment,
@@ -667,6 +668,7 @@ const makeCodexTextGeneration = Effect.gen(function* () {
         );
         const selectedModel =
           resolveCodexModel(model, modelSelection) ?? DEFAULT_GIT_TEXT_GENERATION_MODEL;
+        const serviceTier = resolveCodexServiceTier(modelSelection);
         const isolatedCodexHome = yield* prepareIsolatedCodexHome(
           operation,
           isolatedConfig,
@@ -716,6 +718,11 @@ const makeCodexTextGeneration = Effect.gen(function* () {
             ...buildCodexTextGenerationCliConfigArgs(isolatedCodexHome.modelCatalogPath),
             "--config",
             `model_reasoning_effort="${resolveCodexReasoningEffort(reasoningEffort)}"`,
+            // A task that asked for fast speed runs the turn on Codex's faster
+            // service tier; without one the CLI keeps its own.
+            ...(serviceTier === "fast" || serviceTier === "ultrafast"
+              ? ["--config", `service_tier="${serviceTier}"`]
+              : []),
             "--output-schema",
             schemaPath,
             "--output-last-message",

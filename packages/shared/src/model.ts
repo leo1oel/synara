@@ -10,6 +10,7 @@ import {
   type ClaudeModelOptions,
   type ClaudeCodeEffort,
   type CursorModelOptions,
+  type EffortOption,
   type GrokModelOptions,
   type GrokReasoningEffort,
   type ModelCapabilities,
@@ -1085,4 +1086,114 @@ export function applyClaudePromptEffortPrefix(
     return trimmed;
   }
   return `Ultrathink:\n${trimmed}`;
+}
+
+// ── Task model options ───────────────────────────────────────────────
+// Settings → Models picks a model for each task of its own (compile repair,
+// Git writing, proofreading). Those tasks also keep a reasoning effort and a
+// speed beside their model, in the selection's own `options`. These helpers
+// say which values the task's launch path can apply for the chosen model, and
+// drop the ones it cannot: a model without fast mode runs the task at its own
+// speed instead of failing it.
+
+export type TaskModelPath =
+  /** An ordinary agent thread (compile repair): every adapter applies effort and fast. */
+  | "agent-turn"
+  /** One provider CLI invocation with no tools (Git writing, proofreading). */
+  | "text-generation";
+
+// The text-generation layers that read the effort their model options carry.
+// Compile repair needs no list: an agent thread applies it for every driver.
+const TEXT_GENERATION_EFFORT_PROVIDERS: ReadonlySet<ProviderKind> = new Set<ProviderKind>([
+  "codex",
+  "claudeAgent",
+  "cursor",
+  "droid",
+  "pi",
+  "antigravity",
+]);
+// Only Codex's text generation passes a speed tier to its CLI.
+const TEXT_GENERATION_FAST_PROVIDERS: ReadonlySet<ProviderKind> = new Set<ProviderKind>(["codex"]);
+
+/** The provider option a task keeps its reasoning effort under. */
+export function taskModelEffortOptionId(provider: ProviderKind): string {
+  return reasoningDescriptorId(provider);
+}
+
+/** The effort levels a task may use on this model; none when it has no choice. */
+export function taskModelEffortOptions(
+  provider: ProviderKind,
+  model: string | null | undefined,
+  path: TaskModelPath,
+): readonly EffortOption[] {
+  if (path === "text-generation" && !TEXT_GENERATION_EFFORT_PROVIDERS.has(provider)) {
+    return [];
+  }
+  return getModelCapabilities(provider, model).reasoningEffortLevels;
+}
+
+/** Whether this task can run the model fast. */
+export function taskModelSupportsFast(
+  provider: ProviderKind,
+  model: string | null | undefined,
+  path: TaskModelPath,
+): boolean {
+  if (path === "text-generation" && !TEXT_GENERATION_FAST_PROVIDERS.has(provider)) {
+    return false;
+  }
+  return getModelCapabilities(provider, model).supportsFastMode;
+}
+
+export type TaskModelOptionInput = {
+  readonly provider: ProviderKind;
+  readonly model: string | null | undefined;
+  readonly path: TaskModelPath;
+  readonly options: unknown;
+};
+
+/** The effort a task asks for, when its model still offers it. */
+export function taskModelEffort(input: TaskModelOptionInput): string | undefined {
+  const value = providerOptionSelectionValue(
+    input.options as ProviderOptionSelectionsInput,
+    taskModelEffortOptionId(input.provider),
+  );
+  return typeof value === "string" &&
+    taskModelEffortOptions(input.provider, input.model, input.path).some(
+      (option) => option.value === value,
+    )
+    ? value
+    : undefined;
+}
+
+/** Whether a task asks for fast speed, when its model and path can run it. */
+export function taskModelFastMode(input: TaskModelOptionInput): boolean {
+  return (
+    providerOptionSelectionValue(input.options as ProviderOptionSelectionsInput, "fastMode") ===
+      true && taskModelSupportsFast(input.provider, input.model, input.path)
+  );
+}
+
+/**
+ * `options` with the effort and speed this model cannot take for this task
+ * removed, other provider options kept; undefined when nothing is left, which
+ * is the model's own defaults.
+ */
+export function sanitizeTaskModelOptions(
+  input: TaskModelOptionInput,
+): Record<string, unknown> | undefined {
+  const source = input.options;
+  const next: Record<string, unknown> =
+    source && typeof source === "object" && !Array.isArray(source)
+      ? { ...(source as Record<string, unknown>) }
+      : {};
+  delete next[taskModelEffortOptionId(input.provider)];
+  delete next.fastMode;
+  const effort = taskModelEffort(input);
+  if (effort) {
+    next[taskModelEffortOptionId(input.provider)] = effort;
+  }
+  if (taskModelFastMode(input)) {
+    next.fastMode = true;
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
 }

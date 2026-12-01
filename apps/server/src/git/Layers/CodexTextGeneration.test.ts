@@ -178,6 +178,7 @@ type FakeCodexOptions = {
   rotatedAuth?: string;
   codexHomeConfigMustContain?: string;
   codexHomeConfigMustNotContain?: string;
+  requireConfigOverride?: string;
   requireToolIsolation?: boolean;
   expectedChildEnv?: Record<string, string>;
   forbiddenChildEnvKeys?: ReadonlyArray<string>;
@@ -229,6 +230,7 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexOptions) {
       SYNARA_FAKE_CODEX_CODEX_HOME_CONFIG_MUST_CONTAIN: input.codexHomeConfigMustContain ?? "",
       SYNARA_FAKE_CODEX_CODEX_HOME_CONFIG_MUST_NOT_CONTAIN:
         input.codexHomeConfigMustNotContain ?? "",
+      SYNARA_FAKE_CODEX_CONFIG_OVERRIDE_MUST_CONTAIN: input.requireConfigOverride ?? "",
       SYNARA_FAKE_CODEX_REQUIRE_TOOL_ISOLATION: input.requireToolIsolation ? "1" : "",
       SYNARA_FAKE_CODEX_EXPECTED_ENV_B64: Buffer.from(
         JSON.stringify(input.expectedChildEnv ?? {}),
@@ -363,6 +365,12 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexOptions) {
         '    printf "%s\\n" "user extension assets leaked into CODEX_HOME" >&2',
         "    exit 18",
         "  fi",
+        "fi",
+        'if [ -n "$SYNARA_FAKE_CODEX_CONFIG_OVERRIDE_MUST_CONTAIN" ]; then',
+        '  printf "%s\\n" "$config_overrides" | grep -F -x -- "$SYNARA_FAKE_CODEX_CONFIG_OVERRIDE_MUST_CONTAIN" >/dev/null || {',
+        '    printf "%s\\n" "missing expected --config override" >&2',
+        "    exit 27",
+        "  }",
         "fi",
         'if [ "$SYNARA_FAKE_CODEX_REQUIRE_TOOL_ISOLATION" = "1" ]; then',
         '  for required in "features.shell_tool=false" "features.unified_exec=false" "include_apply_patch_tool=false" "features.js_repl=false" "features.code_mode=false" "features.multi_agent=false" "features.apps=false" "features.connectors=false" "features.plugins=false" "features.tool_search=false" "web_search=\\\"disabled\\\"" "tools.view_image=false" "features.imagegen=false" "features.artifact=false" "features.memory_tool=false"; do',
@@ -1480,6 +1488,57 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGenerationLive", (it) => {
           expect(result.failure).toBeInstanceOf(TextGenerationError);
           expect(result.failure.message).toMatch(/require file-backed Codex auth/);
         }
+      }),
+    ),
+  );
+
+  it.effect("passes the task's fast speed to Codex as its service tier", () =>
+    withFakeCodexEnv(
+      {
+        output: JSON.stringify({ subject: "Add important change", body: "" }),
+        requireConfigOverride: 'service_tier="fast"',
+      },
+      Effect.gen(function* () {
+        const textGeneration = yield* TextGeneration;
+        const generated = yield* textGeneration.generateCommitMessage({
+          cwd: process.cwd(),
+          branch: "feature/codex-fast",
+          stagedSummary: "M README.md",
+          stagedPatch: "diff --git a/README.md b/README.md",
+          modelSelection: {
+            provider: "codex",
+            instanceId: "codex",
+            model: "gpt-5.4",
+            options: { reasoningEffort: "low", fastMode: true },
+          },
+        });
+
+        expect(generated.subject).toBe("Add important change");
+      }),
+    ),
+  );
+
+  it.effect("leaves Codex on its own speed when the task asks for none", () =>
+    withFakeCodexEnv(
+      {
+        output: JSON.stringify({ subject: "Add important change", body: "" }),
+      },
+      Effect.gen(function* () {
+        const textGeneration = yield* TextGeneration;
+        const generated = yield* textGeneration.generateCommitMessage({
+          cwd: process.cwd(),
+          branch: "feature/codex-default-speed",
+          stagedSummary: "M README.md",
+          stagedPatch: "diff --git a/README.md b/README.md",
+          modelSelection: {
+            provider: "codex",
+            instanceId: "codex",
+            model: "gpt-5.4",
+            options: { reasoningEffort: "low" },
+          },
+        });
+
+        expect(generated.subject).toBe("Add important change");
       }),
     ),
   );

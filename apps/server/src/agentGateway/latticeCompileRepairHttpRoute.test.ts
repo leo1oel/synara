@@ -69,6 +69,10 @@ async function withRepairServer(
     readyStatus("codex"),
     readyStatus("claudeAgent"),
   ],
+  repairSelection: { readonly provider: ProviderKind; readonly model: string } & Record<
+    string,
+    unknown
+  > = { provider: "claudeAgent", model: "claude-sonnet-4-6" },
 ) {
   const scope = await Effect.runPromise(Scope.make("sequential"));
   const root = await mkdtemp(join(tmpdir(), "compile-repair-"));
@@ -82,7 +86,7 @@ async function withRepairServer(
     barrier: null as Promise<void> | null,
     entered: null as (() => void) | null,
   };
-  const modelSelection = { provider: "claudeAgent" as const, model: "claude-sonnet-4-6" };
+  const modelSelection = repairSelection;
   const snapshots = {
     getActiveProjectByWorkspaceRoot: () =>
       Effect.sync(() => (state.registered ? Option.some({ id: "project-1" }) : Option.none())),
@@ -220,6 +224,44 @@ describe("compile repair HTTP lifecycle", () => {
         expect(commands[2]).toMatchObject({ type: "thread.turn.start", modelSelection: selection });
       },
       [readyStatus("codex"), { ...readyStatus("claudeAgent"), available: false }],
+    );
+  });
+
+  it("starts the repair with the effort and speed chosen for it", async () => {
+    const chosen = {
+      provider: "claudeAgent" as const,
+      model: "claude-sonnet-4-6",
+      options: { effort: "high", fastMode: true },
+    };
+    await withRepairServer(
+      async ({ request, commands }) => {
+        expect((await request()).status).toBe(202);
+        expect(commands[1]).toMatchObject({ type: "thread.create", modelSelection: chosen });
+        expect(commands[2]).toMatchObject({ type: "thread.turn.start", modelSelection: chosen });
+      },
+      [readyStatus("codex"), readyStatus("claudeAgent")],
+      chosen,
+    );
+  });
+
+  it("leaves the effort and speed behind when a stand-in provider repairs", async () => {
+    await withRepairServer(
+      async ({ request, commands }) => {
+        expect((await request()).status).toBe(202);
+        const selection = {
+          provider: "codex",
+          instanceId: "codex",
+          model: DEFAULT_MODEL_BY_PROVIDER.codex,
+        };
+        expect(commands[1]).toMatchObject({ type: "thread.create", modelSelection: selection });
+        expect(commands[2]).toMatchObject({ type: "thread.turn.start", modelSelection: selection });
+      },
+      [readyStatus("codex"), { ...readyStatus("claudeAgent"), available: false }],
+      {
+        provider: "claudeAgent",
+        model: "claude-sonnet-4-6",
+        options: { effort: "high", fastMode: true },
+      },
     );
   });
 

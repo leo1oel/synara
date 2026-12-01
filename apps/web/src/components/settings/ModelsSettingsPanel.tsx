@@ -12,7 +12,17 @@ import {
   type ProviderKind,
   type SourceControlWritingStyle,
 } from "@synara/contracts";
-import { getModelOptions, normalizeModelSlug } from "@synara/shared/model";
+import {
+  getModelOptions,
+  normalizeModelSlug,
+  sanitizeTaskModelOptions,
+  taskModelEffort,
+  taskModelEffortOptionId,
+  taskModelEffortOptions,
+  taskModelFastMode,
+  taskModelSupportsFast,
+  type TaskModelPath,
+} from "@synara/shared/model";
 import { useQuery } from "@tanstack/react-query";
 import { useCallback, useMemo, useState } from "react";
 
@@ -114,6 +124,113 @@ export function validateCustomModelInput(input: {
 
 function isCustomModelEditorProvider(value: string | null): value is ProviderKind {
   return CUSTOM_MODEL_EDITOR_PROVIDER_SETTINGS.some((config) => config.provider === value);
+}
+
+// Task efforts and speeds (Settings → Models: Git writing, proofreading, compile
+// repair). Each task keeps its own beside its model; a model that cannot take
+// one of them (no such effort level, no Fast speed) runs the task at its own
+// default instead, and the row says so.
+const TASK_OPTION_DEFAULT = "default";
+const TASK_OPTION_FAST = "fast";
+
+export type TaskModelChoice = {
+  readonly provider: ProviderKind;
+  readonly model: string;
+  readonly path: TaskModelPath;
+  readonly effort: string | undefined;
+  readonly fastMode: boolean | undefined;
+};
+
+/**
+ * The effort and speed a task keeps after the writer picks `model`: the chosen
+ * ones while the new model still offers them, the model's own default for the
+ * ones it does not.
+ */
+export function narrowTaskModelChoice(choice: TaskModelChoice): {
+  readonly effort: string | undefined;
+  readonly fastMode: boolean | undefined;
+} {
+  const requested: Record<string, unknown> = {
+    ...(choice.effort ? { [taskModelEffortOptionId(choice.provider)]: choice.effort } : {}),
+    ...(choice.fastMode ? { fastMode: true } : {}),
+  };
+  const options = sanitizeTaskModelOptions({
+    provider: choice.provider,
+    model: choice.model,
+    path: choice.path,
+    options: requested,
+  });
+  const input = {
+    provider: choice.provider,
+    model: choice.model,
+    path: choice.path,
+    options,
+  };
+  return { effort: taskModelEffort(input), fastMode: taskModelFastMode(input) || undefined };
+}
+
+/** What a task's two selects offer, and what the row says they mean. */
+function taskModelOptionHints(provider: ProviderKind, model: string, path: TaskModelPath): string {
+  const effort =
+    taskModelEffortOptions(provider, model, path).length > 0
+      ? t("lattice:atDefaultTheTaskUsesTheReasoningEffortTheModel")
+      : t("lattice:thisModelHasNoReasoningEffortChoiceSoTheTaskRunsAtItsOwn");
+  const speed = taskModelSupportsFast(provider, model, path)
+    ? t("lattice:atDefaultTheTaskRunsAtTheModelsOwnSpeed")
+    : t("lattice:thisModelHasNoFastSpeedSoTheTaskRunsAtItsNormal");
+  return `${effort} ${speed}`;
+}
+
+/** The effort and speed selects of one task, beside its model. */
+function TaskModelOptionSelects(input: {
+  readonly label: string;
+  readonly choice: TaskModelChoice;
+  readonly disabled?: boolean;
+  readonly onChange: (next: {
+    readonly effort: string | undefined;
+    readonly fastMode: boolean | undefined;
+  }) => void;
+}) {
+  const { provider, model, path, effort, fastMode } = input.choice;
+  const effortLevels = taskModelEffortOptions(provider, model, path);
+  const supportsFast = taskModelSupportsFast(provider, model, path);
+  const effortLabel =
+    effortLevels.find((level) => level.value === effort)?.label ?? t("lattice:modelDefault");
+  return (
+    <>
+      <SettingsSelectControl
+        value={effort ?? TASK_OPTION_DEFAULT}
+        disabled={input.disabled || effortLevels.length === 0}
+        onValueChange={(value) =>
+          input.onChange({
+            effort: value === TASK_OPTION_DEFAULT ? undefined : value,
+            fastMode,
+          })
+        }
+        ariaLabel={t("lattice:reasoningEffortFor", { value0: input.label })}
+        triggerClassName="w-full sm:w-36"
+        valueContent={effortLevels.length === 0 ? t("lattice:modelDefault") : effortLabel}
+      >
+        <SelectItem value={TASK_OPTION_DEFAULT}>{t("lattice:modelDefault")}</SelectItem>
+        {effortLevels.map((level) => (
+          <SelectItem key={level.value} value={level.value}>
+            {level.label}
+          </SelectItem>
+        ))}
+      </SettingsSelectControl>
+      <SettingsSelectControl
+        value={fastMode ? TASK_OPTION_FAST : TASK_OPTION_DEFAULT}
+        disabled={input.disabled || !supportsFast}
+        onValueChange={(value) => input.onChange({ effort, fastMode: value === TASK_OPTION_FAST })}
+        ariaLabel={t("lattice:speedFor", { value0: input.label })}
+        triggerClassName="w-full sm:w-32"
+        valueContent={fastMode ? t("lattice:fast") : t("lattice:modelDefault")}
+      >
+        <SelectItem value={TASK_OPTION_DEFAULT}>{t("lattice:modelDefault")}</SelectItem>
+        <SelectItem value={TASK_OPTION_FAST}>{t("lattice:fast")}</SelectItem>
+      </SettingsSelectControl>
+    </>
+  );
 }
 
 export function ModelsSettingsPanel({
@@ -472,10 +589,19 @@ export function ModelsSettingsPanel({
                 const [instanceId, provider, ...modelParts] = value.split(":");
                 const model = modelParts.join(":");
                 if (!instanceId || !provider || !model) return;
+                const narrowed = narrowTaskModelChoice({
+                  provider: provider as ProviderKind,
+                  model,
+                  path: "text-generation",
+                  effort: settings.textGenerationEffort,
+                  fastMode: settings.textGenerationFastMode,
+                });
                 updateSettings({
                   textGenerationProvider: provider as ProviderKind,
                   textGenerationProviderInstanceId: instanceId,
                   textGenerationModel: model,
+                  textGenerationEffort: narrowed.effort,
+                  textGenerationFastMode: narrowed.fastMode,
                 });
               }}
               ariaLabel={t("settings:gitTextGenerationModel")}
@@ -488,6 +614,46 @@ export function ModelsSettingsPanel({
                 </SelectItem>
               ))}
             </SettingsSelectControl>
+          }
+        />
+        <SettingsRow
+          id="setting-git-writing-effort"
+          title="lattice:gitWritingEffortAndSpeed"
+          description={taskModelOptionHints(
+            currentGitTextGenerationProvider,
+            currentGitTextGenerationModel,
+            "text-generation",
+          )}
+          resetAction={
+            settings.textGenerationEffort || settings.textGenerationFastMode ? (
+              <SettingResetButton
+                label={t("lattice:gitWritingEffortAndSpeed")}
+                onClick={() =>
+                  updateSettings({
+                    textGenerationEffort: undefined,
+                    textGenerationFastMode: undefined,
+                  })
+                }
+              />
+            ) : null
+          }
+          control={
+            <TaskModelOptionSelects
+              label={t("lattice:gitWritingEffortAndSpeed")}
+              choice={{
+                provider: currentGitTextGenerationProvider,
+                model: currentGitTextGenerationModel,
+                path: "text-generation",
+                effort: settings.textGenerationEffort,
+                fastMode: settings.textGenerationFastMode,
+              }}
+              onChange={({ effort, fastMode }) =>
+                updateSettings({
+                  textGenerationEffort: effort,
+                  textGenerationFastMode: fastMode,
+                })
+              }
+            />
           }
         />
         <SettingsRow
@@ -523,10 +689,19 @@ export function ModelsSettingsPanel({
                 const [instanceId, provider, ...modelParts] = value.split(":");
                 const model = modelParts.join(":");
                 if (!instanceId || !provider || !model) return;
+                const narrowed = narrowTaskModelChoice({
+                  provider: provider as ProviderKind,
+                  model,
+                  path: "text-generation",
+                  effort: settings.proofreadEffort,
+                  fastMode: settings.proofreadFastMode,
+                });
                 updateSettings({
                   proofreadProvider: provider as ProviderKind,
                   proofreadProviderInstanceId: instanceId,
                   proofreadModel: model,
+                  proofreadEffort: narrowed.effort,
+                  proofreadFastMode: narrowed.fastMode,
                 });
               }}
               ariaLabel={t("lattice:proofreadingModel")}
@@ -540,6 +715,45 @@ export function ModelsSettingsPanel({
                 </SelectItem>
               ))}
             </SettingsSelectControl>
+          }
+        />
+        <SettingsRow
+          id="setting-proofreading-effort"
+          title="lattice:proofreadingEffortAndSpeed"
+          description={
+            proofreadOverrideValue
+              ? taskModelOptionHints(
+                  settings.proofreadProvider ?? "codex",
+                  settings.proofreadModel ?? currentGitTextGenerationModel,
+                  "text-generation",
+                )
+              : t("lattice:proofreadingFollowsTheGitWritingModelEffortAndSpeed")
+          }
+          resetAction={
+            proofreadOverrideValue && (settings.proofreadEffort || settings.proofreadFastMode) ? (
+              <SettingResetButton
+                label={t("lattice:proofreadingEffortAndSpeed")}
+                onClick={() =>
+                  updateSettings({ proofreadEffort: undefined, proofreadFastMode: undefined })
+                }
+              />
+            ) : null
+          }
+          control={
+            <TaskModelOptionSelects
+              label={t("lattice:proofreadingEffortAndSpeed")}
+              choice={{
+                provider: settings.proofreadProvider ?? currentGitTextGenerationProvider,
+                model: settings.proofreadModel ?? currentGitTextGenerationModel,
+                path: "text-generation",
+                effort: proofreadOverrideValue ? settings.proofreadEffort : undefined,
+                fastMode: proofreadOverrideValue ? settings.proofreadFastMode : undefined,
+              }}
+              disabled={!proofreadOverrideValue}
+              onChange={({ effort, fastMode }) =>
+                updateSettings({ proofreadEffort: effort, proofreadFastMode: fastMode })
+              }
+            />
           }
         />
         <SettingsRow
@@ -568,7 +782,19 @@ export function ModelsSettingsPanel({
                 const provider = value.slice(0, separatorIndex) as ProviderKind;
                 const model = value.slice(separatorIndex + 1);
                 if (!provider || !model) return;
-                updateSettings({ compileRepairProvider: provider, compileRepairModel: model });
+                const narrowed = narrowTaskModelChoice({
+                  provider,
+                  model,
+                  path: "agent-turn",
+                  effort: settings.compileRepairEffort,
+                  fastMode: settings.compileRepairFastMode,
+                });
+                updateSettings({
+                  compileRepairProvider: provider,
+                  compileRepairModel: model,
+                  compileRepairEffort: narrowed.effort,
+                  compileRepairFastMode: narrowed.fastMode,
+                });
               }}
               ariaLabel={t("lattice:compileRepairModel")}
               triggerClassName="w-full sm:w-52"
@@ -589,6 +815,46 @@ export function ModelsSettingsPanel({
                 </SelectItem>
               ))}
             </SettingsSelectControl>
+          }
+        />
+        <SettingsRow
+          id="setting-compile-repair-effort"
+          title="lattice:compileRepairEffortAndSpeed"
+          description={taskModelOptionHints(
+            currentCompileRepairProvider,
+            currentCompileRepairModel,
+            "agent-turn",
+          )}
+          resetAction={
+            settings.compileRepairEffort || settings.compileRepairFastMode ? (
+              <SettingResetButton
+                label={t("lattice:compileRepairEffortAndSpeed")}
+                onClick={() =>
+                  updateSettings({
+                    compileRepairEffort: undefined,
+                    compileRepairFastMode: undefined,
+                  })
+                }
+              />
+            ) : null
+          }
+          control={
+            <TaskModelOptionSelects
+              label={t("lattice:compileRepairEffortAndSpeed")}
+              choice={{
+                provider: currentCompileRepairProvider,
+                model: currentCompileRepairModel,
+                path: "agent-turn",
+                effort: settings.compileRepairEffort,
+                fastMode: settings.compileRepairFastMode,
+              }}
+              onChange={({ effort, fastMode }) =>
+                updateSettings({
+                  compileRepairEffort: effort,
+                  compileRepairFastMode: fastMode,
+                })
+              }
+            />
           }
         />
       </SettingsSection>

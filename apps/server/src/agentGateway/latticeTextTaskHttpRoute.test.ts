@@ -217,6 +217,38 @@ describe("Lattice text task HTTP lifecycle", () => {
     });
   });
 
+  it("carries the writing task's effort and speed into the task", async () => {
+    const writing = {
+      provider: "claudeAgent" as const,
+      model: "claude-sonnet-4-6",
+      options: { effort: "low" as const, fastMode: true },
+    };
+    await withTextTaskServer(
+      async ({ request, calls }) => {
+        expect((await request()).status).toBe(202);
+        expect(calls.map((call) => call.modelSelection)).toEqual([writing]);
+      },
+      {},
+      allReady,
+      { textGenerationModelSelection: writing },
+    );
+  });
+
+  it("keeps a proofreading override's own effort and speed", async () => {
+    const override = {
+      provider: "claudeAgent" as const,
+      model: "claude-opus-4-5",
+      options: { effort: "high" as const },
+    };
+    await withTextTaskServer(
+      async ({ request, calls }) => {
+        expect((await request()).status).toBe(202);
+        expect(calls.map((call) => call.modelSelection)).toEqual([override]);
+      },
+      { proofreadModelSelection: override } as Partial<ServerSettings>,
+    );
+  });
+
   it("runs on the proofreading model when one is chosen and reports it", async () => {
     await withTextTaskServer(
       async ({ request, calls }) => {

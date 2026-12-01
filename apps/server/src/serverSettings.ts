@@ -23,6 +23,7 @@ import {
   type ServerUpdateSettingsInput,
   type ServerUpdateSettingsResult,
 } from "@synara/contracts";
+import { sanitizeTaskModelOptions, type TaskModelPath } from "@synara/shared/model";
 import type { DeepPartial } from "@synara/shared/Struct";
 import {
   deriveProviderInstances,
@@ -612,6 +613,37 @@ function prepareLegacyProviderImport(
   };
 }
 
+/**
+ * Each task of its own — compile repair, Git writing, proofreading — keeps a
+ * reasoning effort and a speed beside its model, in the selection's `options`.
+ * A model that cannot take the stored one (the writer switched to a model
+ * without that level, or without fast mode) runs the task at its own defaults
+ * instead of failing it, so the unsupported option is dropped here, once, on
+ * the way in and on the way out of the settings file.
+ */
+export function withSanitizedTaskModelSelections(settings: ServerSettings): ServerSettings {
+  const sanitize = (selection: ModelSelection, path: TaskModelPath): ModelSelection => {
+    const options = sanitizeTaskModelOptions({
+      provider: selection.provider,
+      model: selection.model,
+      path,
+      options: selection.options,
+    });
+    const { options: _storedOptions, ...rest } = selection;
+    return (options === undefined ? rest : { ...rest, options }) as ModelSelection;
+  };
+  const proofread = settings.proofreadModelSelection;
+  return {
+    ...settings,
+    compileRepairModelSelection: sanitize(settings.compileRepairModelSelection, "agent-turn"),
+    textGenerationModelSelection: sanitize(
+      settings.textGenerationModelSelection,
+      "text-generation",
+    ),
+    ...(proofread ? { proofreadModelSelection: sanitize(proofread, "text-generation") } : {}),
+  };
+}
+
 function normalizeSettings(
   settingsPath: string,
   current: ServerSettings,
@@ -620,7 +652,7 @@ function normalizeSettings(
   const preservedPatch = enforceProviderEnvironmentSensitivity(
     preserveRedactedProviderInstanceEnvironment(current, patch),
   );
-  const next = applyServerSettingsPatch(current, preservedPatch);
+  const next = withSanitizedTaskModelSelections(applyServerSettingsPatch(current, preservedPatch));
   return Schema.decodeUnknownEffect(ServerSettings)(
     forceAllProvidersEnabled({
       ...next,
@@ -1267,7 +1299,9 @@ const makeServerSettings = Effect.gen(function* () {
       // plaintext-secret discovery. Otherwise an empty redacted marker could be
       // mistaken for a cleared value and remove the still-referenced secret.
       const materializedSettings = yield* materializeProviderEnvironmentSecrets(
-        yield* withCredentialState(migrateSettings(decoded.value, decoded.migrationVersion)),
+        withSanitizedTaskModelSelections(
+          yield* withCredentialState(migrateSettings(decoded.value, decoded.migrationVersion)),
+        ),
       );
       return {
         settings: materializedSettings,

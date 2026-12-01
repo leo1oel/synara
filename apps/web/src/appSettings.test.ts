@@ -223,6 +223,76 @@ describe("proofreading model persistence patch", () => {
   });
 });
 
+describe("task effort and speed", () => {
+  it("saves each task's own effort and speed and drops what its model cannot take", () => {
+    expect(
+      appSettingsPatchToServerSettingsPatch({
+        compileRepairProvider: "codex",
+        compileRepairModel: "gpt-5.4",
+        compileRepairEffort: "high",
+        compileRepairFastMode: true,
+      }),
+    ).toEqual({
+      compileRepairModelSelection: {
+        provider: "codex",
+        model: "gpt-5.4",
+        options: { reasoningEffort: "high", fastMode: true },
+      },
+    });
+    // Git writing at low effort; Sonnet has no Fast speed, so none is saved.
+    expect(
+      appSettingsPatchToServerSettingsPatch({
+        textGenerationProvider: "claudeAgent",
+        textGenerationProviderInstanceId: "claudeAgent",
+        textGenerationModel: "claude-sonnet-4-6",
+        textGenerationEffort: "low",
+        textGenerationFastMode: true,
+      }),
+    ).toEqual({
+      textGenerationModelSelection: {
+        provider: "claudeAgent",
+        instanceId: "claudeAgent",
+        model: "claude-sonnet-4-6",
+        options: { effort: "low" },
+      },
+    });
+  });
+
+  it("returns a task to the model's own default when both are cleared", () => {
+    expect(
+      appSettingsPatchToServerSettingsPatch({
+        textGenerationProvider: "codex",
+        textGenerationProviderInstanceId: "codex",
+        textGenerationModel: "gpt-5.4",
+        textGenerationEffort: undefined,
+        textGenerationFastMode: undefined,
+      }),
+    ).toEqual({
+      textGenerationModelSelection: {
+        provider: "codex",
+        instanceId: "codex",
+        model: "gpt-5.4",
+      },
+    });
+  });
+
+  it("mirrors the saved effort and speed into the client settings", () => {
+    const mirrored = serverSettingsToAppSettings({
+      ...DEFAULT_SERVER_SETTINGS_VIEW,
+      compileRepairModelSelection: {
+        provider: "codex",
+        instanceId: "codex",
+        model: "gpt-5.4",
+        options: { reasoningEffort: "high", fastMode: true },
+      } as never,
+    });
+    expect(mirrored.compileRepairEffort).toBe("high");
+    expect(mirrored.compileRepairFastMode).toBe(true);
+    expect(mirrored.textGenerationEffort).toBeUndefined();
+    expect(mirrored.textGenerationFastMode).toBeUndefined();
+  });
+});
+
 describe("removed provider enablement preference", () => {
   it("drops a legacy local disabled list while retaining picker visibility", () => {
     const decoded = Schema.decodeUnknownSync(AppSettingsSchema)({

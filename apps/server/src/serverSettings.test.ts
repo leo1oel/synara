@@ -264,6 +264,76 @@ describe("ServerSettingsService", () => {
     );
   });
 
+  it("keeps each task's own effort and speed across restart", async () => {
+    const result = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        const config = yield* ServerConfig;
+        yield* service.start;
+        yield* service.updateSettings({
+          compileRepairModelSelection: {
+            provider: "codex",
+            model: "gpt-5.4",
+            options: { reasoningEffort: "high", fastMode: true },
+          },
+          textGenerationModelSelection: {
+            provider: "codex",
+            model: "gpt-5.4",
+            options: { reasoningEffort: "low", fastMode: true },
+          },
+        });
+        const restarted = yield* Effect.gen(function* () {
+          const next = yield* ServerSettingsService;
+          yield* next.start;
+          return yield* next.getSettings;
+        }).pipe(
+          Effect.provide(
+            ServerSettingsLive.pipe(
+              Layer.provide(Layer.merge(NodeServices.layer, Layer.succeed(ServerConfig, config))),
+            ),
+          ),
+        );
+        return { restarted };
+      }),
+    );
+    // Independently saved: a multi-file repair at high effort, a commit message
+    // at low effort with Fast, and neither following the other.
+    expect(result.restarted.compileRepairModelSelection.options).toEqual({
+      reasoningEffort: "high",
+      fastMode: true,
+    });
+    expect(result.restarted.textGenerationModelSelection.options).toEqual({
+      reasoningEffort: "low",
+      fastMode: true,
+    });
+  });
+
+  it("drops an effort or a speed the chosen model cannot take", async () => {
+    const result = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        yield* service.start;
+        // Claude Fable runs fast in a chat but not through the tool-free text
+        // path, and Claude Haiku offers neither effort levels nor Fast.
+        yield* service.updateSettings({
+          textGenerationModelSelection: {
+            provider: "claudeAgent",
+            model: "claude-fable-5-2",
+            options: { effort: "max", fastMode: true },
+          },
+          compileRepairModelSelection: {
+            provider: "claudeAgent",
+            model: "claude-haiku-4-5",
+            options: { effort: "high", fastMode: true },
+          },
+        });
+        return yield* service.getSettings;
+      }),
+    );
+    expect(result.textGenerationModelSelection.options).toEqual({ effort: "max" });
+    expect(result.compileRepairModelSelection.options).toBeUndefined();
+  });
+
   it("persists a proofreading override across restart and clears it back to inheriting", async () => {
     const result = await runWithSettings(
       Effect.gen(function* () {
