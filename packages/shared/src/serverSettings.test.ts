@@ -41,7 +41,7 @@ describe("compile repair selection patches", () => {
       applyServerSettingsPatch(current, {
         compileRepairModelSelection: { provider: "claudeAgent", model: "claude-sonnet-4-6" },
       }).compileRepairModelSelection,
-    ).toEqual({ provider: "claudeAgent", model: "claude-sonnet-4-6" });
+    ).toEqual({ provider: "claudeAgent", instanceId: "claudeAgent", model: "claude-sonnet-4-6" });
     expect(current.textGenerationModelSelection).toEqual(
       DEFAULT_SERVER_SETTINGS.textGenerationModelSelection,
     );
