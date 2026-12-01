@@ -852,6 +852,43 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
     }),
   );
 
+  it.effect("commits and pushes with a heuristic message when no model can write one", () =>
+    Effect.gen(function* () {
+      const repoDir = yield* makeTempDir("synara-git-manager-");
+      yield* initRepo(repoDir);
+      const remoteDir = yield* createBareRemote();
+      yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+      yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+      fs.writeFileSync(path.join(repoDir, "README.md"), "hello\nno provider\n");
+
+      // What a writer with no AI provider connected gets: the route resolves to
+      // nothing, so the message cannot be generated.
+      const { manager } = yield* makeManager({
+        textGeneration: {
+          generateCommitMessage: () =>
+            Effect.fail(
+              new TextGenerationError({
+                operation: "generateCommitMessage",
+                detail: "No AI provider is connected.",
+              }),
+            ),
+        },
+      });
+      const result = yield* runStackedAction(manager, {
+        cwd: repoDir,
+        action: "commit_push",
+      });
+
+      expect(result.commit.status).toBe("created");
+      expect(result.push.status).toBe("pushed");
+      // The heuristic names what changed, and the commit reached the remote.
+      expect(yield* gitOut(repoDir, ["log", "-1", "--pretty=%s"])).toBe("Update README.md");
+      expect(yield* gitOut(repoDir, ["log", "-1", "--pretty=%s", "origin/main"])).toBe(
+        "Update README.md",
+      );
+    }),
+  );
+
   it.effect("creates feature branch, commits, and pushes with featureBranch option", () =>
     Effect.gen(function* () {
       const repoDir = yield* makeTempDir("synara-git-manager-");
