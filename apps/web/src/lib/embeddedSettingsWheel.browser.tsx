@@ -127,3 +127,50 @@ it("lets a list take a gesture whose first event is mostly sideways noise or emp
   expect(sendWheel(option, { y: 40 }).defaultPrevented).toBe(false);
   expect(forwarded.mock.calls.filter(([event]) => event.deltaY !== 0)).toHaveLength(0);
 });
+
+async function renderSidewaysScroller() {
+  const forwarded = vi.fn<(event: WheelEvent) => void>();
+  stopListening = listenForEmbeddedSettingsWheel(forwarded);
+  await render(
+    <div data-testid="settings-page">
+      <div data-testid="long-path" style={{ overflowX: "auto", overflowY: "hidden", width: 200 }}>
+        <span style={{ display: "inline-block", width: 2000 }}>
+          a/very/long/path/that/scrolls/sideways
+        </span>
+      </div>
+    </div>,
+  );
+  return forwarded;
+}
+
+function sidewaysContent(): HTMLElement {
+  const content = page.getByTestId("long-path").element().firstElementChild;
+  if (!(content instanceof HTMLElement)) throw new Error("The sideways scroller is not rendered.");
+  return content;
+}
+
+it("keeps a mostly vertical wheel over a sideways scroller on the page", async () => {
+  const forwarded = await renderSidewaysScroller();
+  const content = sidewaysContent();
+  const scroller = content.parentElement!;
+  expect(scroller.scrollWidth).toBeGreaterThan(scroller.clientWidth);
+
+  // A trackpad's sideways noise in a vertical gesture is small: the page moves,
+  // while a gesture that is really sideways belongs to the path itself.
+  expect(sendWheel(content, { x: 4, y: 40 }).defaultPrevented).toBe(true);
+  expect(forwarded).toHaveBeenCalledTimes(1);
+
+  await waitForNextGesture();
+  expect(sendWheel(content, { x: 20, y: 40 }).defaultPrevented).toBe(false);
+  expect(forwarded).toHaveBeenCalledTimes(1);
+
+  await waitForNextGesture();
+  expect(sendWheel(content, { x: 19, y: 40 }).defaultPrevented).toBe(true);
+  expect(forwarded).toHaveBeenCalledTimes(2);
+});
+
+it("reads a horizontal gesture over a sideways scroller as the scroller's", async () => {
+  const forwarded = await renderSidewaysScroller();
+  expect(sendWheel(sidewaysContent(), { x: 60, y: 3 }).defaultPrevented).toBe(false);
+  expect(forwarded).not.toHaveBeenCalled();
+});

@@ -1,6 +1,8 @@
-import type { GitStatusWithPullRequest } from "@synara/contracts";
+import type { GitActionProgressPhase, GitStatusWithPullRequest } from "@synara/contracts";
 import { assert, describe, it } from "vitest";
+import { setLanguagePreference } from "~/i18n";
 import {
+  buildGitActionFailureToast,
   buildGitActionProgressStages,
   buildMenuItems,
   requiresFeatureBranchForDefaultBranchAction,
@@ -1249,5 +1251,34 @@ describe("shouldOfferCreateBranchPrompt", () => {
     ],
   ])("%s", (_case, input, expected) => {
     assert.equal(shouldOfferCreateBranchPrompt(input), expected);
+  });
+});
+
+describe("buildGitActionFailureToast", () => {
+  it("titles a failure by the phase that failed, and generically without one", () => {
+    const title = (phase: GitActionProgressPhase | null) =>
+      buildGitActionFailureToast({ message: "boom", phase, threadId: null }).title;
+
+    assert.equal(title("commit"), "Commit failed");
+    assert.equal(title("push"), "Push failed");
+    assert.equal(title("branch"), "Branch creation failed");
+    assert.equal(title("pr"), "PR creation failed");
+    assert.equal(title(null), "Git action failed");
+  });
+
+  it("reads the titles from the host language's catalog", () => {
+    try {
+      setLanguagePreference("zh-CN");
+      const title = (phase: GitActionProgressPhase | null) =>
+        buildGitActionFailureToast({ message: "boom", phase, threadId: null }).title;
+
+      assert.equal(title("commit"), "提交失败");
+      assert.equal(title("push"), "推送失败");
+      assert.equal(title("branch"), "分支创建失败");
+      assert.equal(title("pr"), "PR 创建失败");
+      assert.equal(title(null), "Git 操作失败");
+    } finally {
+      setLanguagePreference("en");
+    }
   });
 });

@@ -186,8 +186,11 @@ function useEmbeddedVisibleRect(enabled: boolean): VisibleRect | null | undefine
 
 /**
  * Mounts with each open popup, so the visible part is measured as it opens. The
- * popup stays hidden until that first measurement, instead of painting once
- * against the whole frame and then jumping.
+ * popup stays fully transparent until that first measurement, instead of
+ * painting once against the whole frame and then jumping. It keeps its box in
+ * the layout while it waits: Base UI focuses the popup as it opens, and a
+ * `visibility: hidden` element is not focusable, so focus stayed on the
+ * trigger and the first arrow key did nothing.
  */
 function SelectPositioner({
   clipToVisibleFrame,
@@ -197,7 +200,7 @@ function SelectPositioner({
   return (
     <SelectPrimitive.Positioner
       {...props}
-      {...(visibleRect === null ? { style: { visibility: "hidden" } } : {})}
+      {...(visibleRect === null ? { style: { opacity: 0 } } : {})}
       {...(visibleRect ? { collisionBoundary: visibleRect } : {})}
     />
   );
