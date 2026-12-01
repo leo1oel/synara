@@ -553,6 +553,58 @@ describe("ServerSettingsService", () => {
     expect(result.settings.providers.opencode.serverUrl).toBe("");
   });
 
+  it("stores a task's effort and speed as the request carries them, across a restart", async () => {
+    // What Settings → Models sends when the writer picks Git writing's High
+    // effort and Fast speed: the patch travels as JSON, exactly as the RPC
+    // client encodes it. `Schema.Unknown` used to encode `options` as null
+    // here, so the choice never reached the settings file.
+    const wire = Schema.encodeSync(Schema.toCodecJson(ServerUpdateSettingsInput))({
+      textGenerationModelSelection: {
+        provider: "codex",
+        instanceId: "codex",
+        model: DEFAULT_GIT_TEXT_GENERATION_MODEL,
+        options: { reasoningEffort: "high", fastMode: true },
+      },
+    });
+    expect(JSON.parse(JSON.stringify(wire))).toMatchObject({
+      textGenerationModelSelection: { options: { reasoningEffort: "high", fastMode: true } },
+    });
+    const request = Schema.decodeUnknownSync(Schema.toCodecJson(ServerUpdateSettingsInput))(wire);
+
+    const result = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        const config = yield* ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        yield* service.start;
+        yield* service.updateSettings(request);
+        const persisted = yield* fs.readFileString(config.settingsPath);
+        const restarted = yield* Effect.gen(function* () {
+          const next = yield* ServerSettingsService;
+          yield* next.start;
+          return yield* next.getSettingsView;
+        }).pipe(
+          Effect.provide(
+            ServerSettingsLive.pipe(
+              Layer.provide(Layer.merge(NodeServices.layer, Layer.succeed(ServerConfig, config))),
+            ),
+          ),
+        );
+        return { persisted, restarted };
+      }),
+    );
+
+    expect(JSON.parse(result.persisted).settings.textGenerationModelSelection.options).toEqual({
+      reasoningEffort: "high",
+      fastMode: true,
+    });
+    expect(result.restarted.textGenerationModelSelection).toMatchObject({
+      provider: "codex",
+      model: DEFAULT_GIT_TEXT_GENERATION_MODEL,
+      options: { reasoningEffort: "high", fastMode: true },
+    });
+  });
+
   it("keeps provider passwords server-only and returns configured flags to clients", async () => {
     const result = await runWithSettings(
       Effect.gen(function* () {

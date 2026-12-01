@@ -2855,6 +2855,16 @@ html[data-synara-embed="true"] .app-settings-surface [data-slot="settings-contro
   justify-content: flex-end;
 }
 
+/* A task's effort and speed are two selects in one row, wider than the single
+   170px column. Let their own slot size to the pair: a fixed column pushed the
+   first select 110px back over the row's description at Lattice's sheet width. */
+html[data-synara-embed="true"]
+  .app-settings-surface
+  [data-slot="settings-control"]:has(> [data-slot="task-model-options"]) {
+  width: auto;
+  flex: none;
+}
+
 /* A row whose copy runs past its description (a Skill's status and path) keeps
    its control on the title line, where it reads as that row's own. */
 html[data-synara-embed="true"]

@@ -1813,7 +1813,7 @@ function taskModelSelectionOptions(input: {
   readonly path: TaskModelPath;
   readonly effort?: string | null | undefined;
   readonly fastMode?: boolean | null | undefined;
-}): { options?: Record<string, unknown> } {
+}): { options?: Schema.Json } {
   const options = sanitizeTaskModelOptions({
     provider: input.provider,
     model: input.model,
@@ -1823,7 +1823,9 @@ function taskModelSelectionOptions(input: {
       ...(input.fastMode ? { fastMode: true } : {}),
     },
   });
-  return options === undefined ? {} : { options };
+  // Provider options are JSON primitives (effort, speed, variant, thinking), and
+  // the RPC patch carries them as such.
+  return options === undefined ? {} : { options: options as Schema.Json };
 }
 
 function resolveTextGenerationProvider(input: {

@@ -196,8 +196,12 @@ function TaskModelOptionSelects(input: {
   const supportsFast = taskModelSupportsFast(provider, model, path);
   const effortLabel =
     effortLevels.find((level) => level.value === effort)?.label ?? t("lattice:modelDefault");
+  // One task keeps two controls (effort, speed) where a settings row expects
+  // one, so they travel together in their own slot: Lattice's embedded trailing
+  // column is 170px, and a pair laid straight into it overflowed back over the
+  // row's own description.
   return (
-    <>
+    <div data-slot="task-model-options" className="flex items-center gap-2">
       <SettingsSelectControl
         value={effort ?? TASK_OPTION_DEFAULT}
         disabled={input.disabled || effortLevels.length === 0}
@@ -208,7 +212,7 @@ function TaskModelOptionSelects(input: {
           })
         }
         ariaLabel={t("lattice:reasoningEffortFor", { value0: input.label })}
-        triggerClassName="w-full sm:w-36"
+        triggerClassName="w-36"
         valueContent={effortLevels.length === 0 ? t("lattice:modelDefault") : effortLabel}
       >
         <SelectItem value={TASK_OPTION_DEFAULT}>{t("lattice:modelDefault")}</SelectItem>
@@ -223,13 +227,13 @@ function TaskModelOptionSelects(input: {
         disabled={input.disabled || !supportsFast}
         onValueChange={(value) => input.onChange({ effort, fastMode: value === TASK_OPTION_FAST })}
         ariaLabel={t("lattice:speedFor", { value0: input.label })}
-        triggerClassName="w-full sm:w-32"
+        triggerClassName="w-32"
         valueContent={fastMode ? t("lattice:fast") : t("lattice:modelDefault")}
       >
         <SelectItem value={TASK_OPTION_DEFAULT}>{t("lattice:modelDefault")}</SelectItem>
         <SelectItem value={TASK_OPTION_FAST}>{t("lattice:fast")}</SelectItem>
       </SettingsSelectControl>
-    </>
+    </div>
   );
 }
 
