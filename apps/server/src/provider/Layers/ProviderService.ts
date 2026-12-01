@@ -176,6 +176,10 @@ const LATTICE_PROVIDER_RUNTIME_IDLE_STOP_MS = 60 * 60 * 1000;
 /** How long a panel's visible-thread report holds without a renewal. */
 export const PANEL_VISIBLE_THREAD_LEASE_MS = 3 * 60 * 1000;
 const DEFAULT_MAX_IDLE_PROVIDER_RUNTIMES = 2;
+// Upstream's cap assumes a ten-minute idle stop. Lattice keeps runtimes for an hour, so a
+// writer moving between papers would lose a warm CLI seconds after opening a third chat;
+// six keeps several chats warm while still bounding the fleet a long session leaves behind.
+const LATTICE_MAX_IDLE_PROVIDER_RUNTIMES = 6;
 export const PROVIDER_RUNTIME_EVENT_BUFFER_CAPACITY = 2_048;
 export const PROVIDER_RUNTIME_QUARANTINE_CAUSE_MAX_BYTES = 16 * 1024;
 const configuredProviderRuntimeIdleStopMs = process.env.SYNARA_PROVIDER_RUNTIME_IDLE_STOP_MS;
@@ -190,7 +194,9 @@ const MAX_IDLE_PROVIDER_RUNTIMES =
   configuredMaxIdleProviderRuntimes.trim() !== "" &&
   Number.isFinite(Number(configuredMaxIdleProviderRuntimes))
     ? Math.max(0, Math.floor(Number(configuredMaxIdleProviderRuntimes)))
-    : DEFAULT_MAX_IDLE_PROVIDER_RUNTIMES;
+    : ACTIVE_AGENT_HOST_PROFILE.id === "lattice"
+      ? LATTICE_MAX_IDLE_PROVIDER_RUNTIMES
+      : DEFAULT_MAX_IDLE_PROVIDER_RUNTIMES;
 const MAX_TARGETED_CHILD_INTERRUPT_TOMBSTONES = 16_384;
 const PROVIDER_OPTIONS_FINGERPRINT_HMAC_SECRET = "provider-options-fingerprint-hmac-key";
 
