@@ -964,5 +964,19 @@
   "signInFlow_bodyUnverified": "{{provider}} 不会告诉 Lattice 账号是否已登录。如果你已完成它的步骤，就可以了。",
   "signInFlow_stepReady": "{{provider}} 已在 Lattice 中就绪",
   "chatContextUsesTheNewAccountSAllowance": "聊天上下文会使用新账号的额度。",
-  "navGroup_lattice": "Lattice"
+  "navGroup_lattice": "Lattice",
+  "reasoningEffort": "推理强度",
+  "speed": "速度",
+  "modelDefault": "模型默认",
+  "fast": "快速",
+  "gitWritingEffortAndSpeed": "Git 写作的推理强度与速度",
+  "proofreadingEffortAndSpeed": "校对的推理强度与速度",
+  "compileRepairEffortAndSpeed": "编译修复的推理强度与速度",
+  "reasoningEffortFor": "{{value0}}的推理强度",
+  "speedFor": "{{value0}}的速度",
+  "atDefaultTheTaskUsesTheReasoningEffortTheModel": "选择“模型默认”时，任务使用模型自己选定的推理强度。",
+  "thisModelHasNoReasoningEffortChoiceSoTheTaskRunsAtItsOwn": "该模型没有推理强度可选，任务按模型自身的默认值运行。",
+  "atDefaultTheTaskRunsAtTheModelsOwnSpeed": "选择“模型默认”时，任务按模型自身的速度运行。",
+  "thisModelHasNoFastSpeedSoTheTaskRunsAtItsNormal": "该模型没有快速模式，任务按常规速度运行。",
+  "proofreadingFollowsTheGitWritingModelEffortAndSpeed": "在选择校对模型之前，校对沿用 Git 写作的模型及其推理强度和速度。"
 }

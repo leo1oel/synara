@@ -205,6 +205,107 @@ it("offers Antigravity's default model for proofreading while agy lists no model
   expect(picker.element().textContent).toBe("Antigravity / Gemini 3.5 Flash");
 });
 
+it("saves each task's own effort and speed, and says what a model without one does", async () => {
+  await page.viewport(900, 900);
+  setLanguagePreference("en");
+  const updateSettings = vi.fn();
+  const client = new QueryClient({ defaultOptions: { queries: { enabled: false, retry: false } } });
+  const host = document.createElement("div");
+  host.className = "app-settings-surface p-6";
+  document.body.append(host);
+  const mounted = await render(
+    <QueryClientProvider client={client}>
+      <ModelsSettingsPanel
+        active
+        resetEpoch={0}
+        settings={defaults}
+        defaults={defaults}
+        updateSettings={updateSettings}
+      />
+    </QueryClientProvider>,
+    { container: host },
+  );
+  try {
+    // Codex offers effort levels and Fast: both selects are live.
+    const effort = page.getByRole("combobox", {
+      name: "Reasoning effort for Git writing effort and speed",
+    });
+    expect(host.textContent).toContain(
+      "At Default, the task uses the reasoning effort the model itself chooses.",
+    );
+    await effort.click();
+    await page.getByRole("option", { name: "High", exact: true }).click();
+    expect(updateSettings).toHaveBeenLastCalledWith({
+      textGenerationEffort: "high",
+      textGenerationFastMode: undefined,
+    });
+
+    const speed = page.getByRole("combobox", { name: "Speed for Git writing effort and speed" });
+    await speed.click();
+    await page.getByRole("option", { name: "Fast", exact: true }).click();
+    expect(updateSettings).toHaveBeenLastCalledWith({
+      textGenerationEffort: undefined,
+      textGenerationFastMode: true,
+    });
+
+    // Compile repair keeps its own, independently.
+    const repairEffort = page.getByRole("combobox", {
+      name: "Reasoning effort for Compile repair effort and speed",
+    });
+    await repairEffort.click();
+    await page.getByRole("option", { name: "Low", exact: true }).click();
+    expect(updateSettings).toHaveBeenLastCalledWith({
+      compileRepairEffort: "low",
+      compileRepairFastMode: undefined,
+    });
+  } finally {
+    await mounted.unmount();
+    client.clear();
+    host.remove();
+  }
+
+  // Sonnet has no Fast speed and Haiku no effort level: each row explains that
+  // the task falls back to the model's own value instead of offering it.
+  const plain = document.createElement("div");
+  plain.className = "app-settings-surface p-6";
+  document.body.append(plain);
+  const second = await render(
+    <QueryClientProvider client={client}>
+      <ModelsSettingsPanel
+        active
+        resetEpoch={0}
+        settings={{
+          ...defaults,
+          textGenerationProvider: "claudeAgent",
+          textGenerationProviderInstanceId: "claudeAgent",
+          textGenerationModel: "claude-sonnet-4-6",
+          compileRepairProvider: "claudeAgent",
+          compileRepairModel: "claude-haiku-4-5",
+        }}
+        defaults={defaults}
+        updateSettings={vi.fn()}
+      />
+    </QueryClientProvider>,
+    { container: plain },
+  );
+  try {
+    expect(plain.textContent).toContain(
+      "This model has no Fast speed, so the task runs at its normal speed.",
+    );
+    expect(plain.textContent).toContain(
+      "This model has no reasoning effort choice, so the task runs at its own default.",
+    );
+    const speed = page.getByRole("combobox", {
+      name: "Speed for Compile repair effort and speed",
+    });
+    expect((speed.element() as HTMLButtonElement).disabled).toBe(true);
+  } finally {
+    await second.unmount();
+    client.clear();
+    plain.remove();
+  }
+});
+
 it("sets the provider new chats start on, and resets it, in Lattice's Providers page", async () => {
   await page.viewport(360, 800);
   setLanguagePreference("en");

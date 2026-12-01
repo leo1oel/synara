@@ -481,6 +481,24 @@ export const GENERATED_SETTINGS_SEARCH_ROWS: readonly GeneratedSettingsSearchRow
     description: "lattice:usedForGeneratedCommitMessagesPRTitles",
   },
   {
+    target: "setting-git-writing-effort",
+    section: "providers",
+    title: "lattice:gitWritingEffortAndSpeed",
+    description: "",
+  },
+  {
+    target: "setting-proofreading-effort",
+    section: "providers",
+    title: "lattice:proofreadingEffortAndSpeed",
+    description: "lattice:proofreadingFollowsTheGitWritingModelEffortAndSpeed",
+  },
+  {
+    target: "setting-compile-repair-effort",
+    section: "providers",
+    title: "lattice:compileRepairEffortAndSpeed",
+    description: "",
+  },
+  {
     target: "setting-saved-model-slugs",
     section: "providers",
     title: "lattice:addModelsManually",
