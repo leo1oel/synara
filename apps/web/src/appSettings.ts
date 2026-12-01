@@ -40,6 +40,11 @@ import {
   getModelOptions,
   normalizeModelSlug,
   resolveSelectableModel,
+  sanitizeTaskModelOptions,
+  taskModelEffort,
+  taskModelEffortOptionId,
+  taskModelFastMode,
+  type TaskModelPath,
 } from "@synara/shared/model";
 import {
   APP_SNAP_SHORTCUT_KEYS,
@@ -660,16 +665,24 @@ export const AppSettingsSchema = Schema.Struct({
   textGenerationProvider: PersistedProviderKind.pipe(withDefaults(() => "codex" as const)),
   textGenerationProviderInstanceId: Schema.optional(ProviderInstanceId),
   textGenerationModel: Schema.optional(TrimmedNonEmptyString),
+  // The task's own reasoning effort and speed, kept in its model selection's
+  // options; undefined is the model's default, as on a fresh install.
+  textGenerationEffort: Schema.optional(TrimmedNonEmptyString),
+  textGenerationFastMode: Schema.optional(Schema.Boolean),
   sourceControlWritingStyle: SourceControlWritingStyle.pipe(
     withDefaults(() => "repository" as const),
   ),
   sourceControlCustomInstructions: SourceControlCustomInstructions.pipe(withDefaults(() => "")),
   compileRepairProvider: PersistedProviderKind.pipe(withDefaults(() => "codex" as const)),
   compileRepairModel: Schema.optional(TrimmedNonEmptyString),
+  compileRepairEffort: Schema.optional(TrimmedNonEmptyString),
+  compileRepairFastMode: Schema.optional(Schema.Boolean),
   // Lattice proofreading override; no model inherits the Git writing model.
   proofreadProvider: Schema.optional(PersistedProviderKind),
   proofreadProviderInstanceId: Schema.optional(ProviderInstanceId),
   proofreadModel: Schema.optional(TrimmedNonEmptyString),
+  proofreadEffort: Schema.optional(TrimmedNonEmptyString),
+  proofreadFastMode: Schema.optional(Schema.Boolean),
   // Server-backed: end the description of a pull request Synara creates with a
   // "Created with Synara" link.
   gitAttributionEnabled: Schema.Boolean.pipe(withDefaults(() => true)),
@@ -1694,7 +1707,35 @@ export function didProviderCommandDiscoverySettingsChange(
   );
 }
 
+/** One task's effort and speed, as the client keeps them beside its model. */
+function taskModelOptionValues(
+  selection: ModelSelection,
+  path: TaskModelPath,
+): { readonly effort: string | undefined; readonly fastMode: boolean | undefined } {
+  const input = {
+    provider: selection.provider,
+    model: selection.model,
+    path,
+    options: selection.options,
+  };
+  return { effort: taskModelEffort(input), fastMode: taskModelFastMode(input) || undefined };
+}
+
 export function serverSettingsToAppSettings(settings: ServerSettingsView): Partial<AppSettings> {
+  const textGenerationOptions = taskModelOptionValues(
+    settings.textGenerationModelSelection,
+    "text-generation",
+  );
+  const compileRepairOptions = taskModelOptionValues(
+    settings.compileRepairModelSelection,
+    "agent-turn",
+  );
+  // A proofreading override keeps its own effort and speed; inheriting follows
+  // the Git writing ones it inherits its model from.
+  const proofreadOptions = taskModelOptionValues(
+    settings.proofreadModelSelection ?? settings.textGenerationModelSelection,
+    "text-generation",
+  );
   return {
     claudeBinaryPath: settings.providers.claudeAgent.binaryPath,
     claudeEnableArtifacts: settings.providers.claudeAgent.enableArtifacts,
@@ -1741,16 +1782,46 @@ export function serverSettingsToAppSettings(settings: ServerSettingsView): Parti
     textGenerationProvider: settings.textGenerationModelSelection.provider,
     textGenerationProviderInstanceId: settings.textGenerationModelSelection.instanceId,
     textGenerationModel: settings.textGenerationModelSelection.model,
+    textGenerationEffort: textGenerationOptions.effort,
+    textGenerationFastMode: textGenerationOptions.fastMode,
     sourceControlWritingStyle: settings.sourceControlWritingStyle,
     sourceControlCustomInstructions: settings.sourceControlCustomInstructions,
     compileRepairProvider: settings.compileRepairModelSelection.provider,
     compileRepairModel: settings.compileRepairModelSelection.model,
+    compileRepairEffort: compileRepairOptions.effort,
+    compileRepairFastMode: compileRepairOptions.fastMode,
     proofreadProvider: settings.proofreadModelSelection?.provider,
     proofreadProviderInstanceId: settings.proofreadModelSelection?.instanceId,
     proofreadModel: settings.proofreadModelSelection?.model,
+    proofreadEffort: proofreadOptions.effort,
+    proofreadFastMode: proofreadOptions.fastMode,
     gitAttributionEnabled: settings.gitAttributionEnabled,
     onboardingCompletedAt: settings.onboardingCompletedAt ?? null,
   };
+}
+
+/**
+ * A task's own options for its server-side selection: its reasoning effort and
+ * speed, or nothing at all when the chosen model cannot take them — which is
+ * the model's own default, the state a fresh install has.
+ */
+function taskModelSelectionOptions(input: {
+  readonly provider: ProviderKind;
+  readonly model: string;
+  readonly path: TaskModelPath;
+  readonly effort?: string | null | undefined;
+  readonly fastMode?: boolean | null | undefined;
+}): { options?: Record<string, unknown> } {
+  const options = sanitizeTaskModelOptions({
+    provider: input.provider,
+    model: input.model,
+    path: input.path,
+    options: {
+      ...(input.effort ? { [taskModelEffortOptionId(input.provider)]: input.effort } : {}),
+      ...(input.fastMode ? { fastMode: true } : {}),
+    },
+  });
+  return options === undefined ? {} : { options };
 }
 
 function resolveTextGenerationProvider(input: {
@@ -1896,7 +1967,9 @@ export function appSettingsPatchToServerSettingsPatch(
   if (
     hasOwn(patch, "textGenerationModel") ||
     hasOwn(patch, "textGenerationProvider") ||
-    hasOwn(patch, "textGenerationProviderInstanceId")
+    hasOwn(patch, "textGenerationProviderInstanceId") ||
+    hasOwn(patch, "textGenerationEffort") ||
+    hasOwn(patch, "textGenerationFastMode")
   ) {
     const model = patch.textGenerationModel ?? DEFAULT_GIT_TEXT_GENERATION_MODEL;
     const provider = resolveTextGenerationProvider({
@@ -1910,24 +1983,46 @@ export function appSettingsPatchToServerSettingsPatch(
       provider,
       instanceId,
       model,
+      ...taskModelSelectionOptions({
+        provider,
+        model,
+        path: "text-generation",
+        effort: patch.textGenerationEffort,
+        fastMode: patch.textGenerationFastMode,
+      }),
     };
   }
-  if (hasOwn(patch, "compileRepairModel") || hasOwn(patch, "compileRepairProvider")) {
+  if (
+    hasOwn(patch, "compileRepairModel") ||
+    hasOwn(patch, "compileRepairProvider") ||
+    hasOwn(patch, "compileRepairEffort") ||
+    hasOwn(patch, "compileRepairFastMode")
+  ) {
     const model = patch.compileRepairModel ?? DEFAULT_GIT_TEXT_GENERATION_MODEL;
-    serverPatch.compileRepairModelSelection = {
-      provider: resolveTextGenerationProvider({
-        ...(patch.compileRepairProvider !== undefined
-          ? { provider: patch.compileRepairProvider }
-          : {}),
-        model,
-      }),
+    const provider = resolveTextGenerationProvider({
+      ...(patch.compileRepairProvider !== undefined
+        ? { provider: patch.compileRepairProvider }
+        : {}),
       model,
+    });
+    serverPatch.compileRepairModelSelection = {
+      provider,
+      model,
+      ...taskModelSelectionOptions({
+        provider,
+        model,
+        path: "agent-turn",
+        effort: patch.compileRepairEffort,
+        fastMode: patch.compileRepairFastMode,
+      }),
     };
   }
   if (
     hasOwn(patch, "proofreadModel") ||
     hasOwn(patch, "proofreadProvider") ||
-    hasOwn(patch, "proofreadProviderInstanceId")
+    hasOwn(patch, "proofreadProviderInstanceId") ||
+    hasOwn(patch, "proofreadEffort") ||
+    hasOwn(patch, "proofreadFastMode")
   ) {
     // A patch without a model returns proofreading to the Git writing model.
     const model = patch.proofreadModel;
@@ -1940,6 +2035,13 @@ export function appSettingsPatchToServerSettingsPatch(
         provider,
         instanceId: patch.proofreadProviderInstanceId?.trim() || provider,
         model,
+        ...taskModelSelectionOptions({
+          provider,
+          model,
+          path: "text-generation",
+          effort: patch.proofreadEffort,
+          fastMode: patch.proofreadFastMode,
+        }),
       } as ModelSelection;
     } else {
       serverPatch.proofreadModelSelection = null;

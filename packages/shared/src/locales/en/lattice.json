@@ -964,5 +964,19 @@
   "signInFlow_bodyUnverified": "{{provider}} does not tell Lattice whether an account is signed in. If you completed its steps, you are done.",
   "signInFlow_stepReady": "{{provider}} ready in Lattice",
   "chatContextUsesTheNewAccountSAllowance": "Chat context uses the new account’s allowance.",
-  "navGroup_lattice": "Lattice"
+  "navGroup_lattice": "Lattice",
+  "reasoningEffort": "Reasoning effort",
+  "speed": "Speed",
+  "modelDefault": "Model default",
+  "fast": "Fast",
+  "gitWritingEffortAndSpeed": "Git writing effort and speed",
+  "proofreadingEffortAndSpeed": "Proofreading effort and speed",
+  "compileRepairEffortAndSpeed": "Compile repair effort and speed",
+  "reasoningEffortFor": "Reasoning effort for {{value0}}",
+  "speedFor": "Speed for {{value0}}",
+  "atDefaultTheTaskUsesTheReasoningEffortTheModel": "At Default, the task uses the reasoning effort the model itself chooses.",
+  "thisModelHasNoReasoningEffortChoiceSoTheTaskRunsAtItsOwn": "This model has no reasoning effort choice, so the task runs at its own default.",
+  "atDefaultTheTaskRunsAtTheModelsOwnSpeed": "At Default, the task runs at the model's own speed.",
+  "thisModelHasNoFastSpeedSoTheTaskRunsAtItsNormal": "This model has no Fast speed, so the task runs at its normal speed.",
+  "proofreadingFollowsTheGitWritingModelEffortAndSpeed": "Proofreading follows the Git writing model, and its effort and speed, until you choose a proofreading model."
 }

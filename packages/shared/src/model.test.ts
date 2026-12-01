@@ -13,6 +13,9 @@ import {
   applyClaudePromptEffortPrefix,
   claudeSelectionRequiresRestart,
   formatModelDisplayName,
+  sanitizeTaskModelOptions,
+  taskModelEffortOptions,
+  taskModelSupportsFast,
   getClaudeContextWindowSuffix,
   getDefaultAutoCompactWindow,
   getDefaultContextWindow,
@@ -1359,5 +1362,59 @@ describe("isClaudeUltrathinkPrompt", () => {
     expect(isClaudeUltrathinkPrompt("Ultrathink:\nInvestigate")).toBe(true);
     expect(isClaudeUltrathinkPrompt("Think hard about this")).toBe(false);
     expect(isClaudeUltrathinkPrompt(undefined)).toBe(false);
+  });
+});
+
+describe("task model options", () => {
+  it("offers what the task's launch path can apply", () => {
+    // A chat turn applies both; a tool-free text task applies the effort its
+    // layer reads and, so far, a speed only on Codex.
+    expect(taskModelEffortOptions("codex", "gpt-5.4", "agent-turn")).not.toHaveLength(0);
+    expect(taskModelSupportsFast("codex", "gpt-5.4", "agent-turn")).toBe(true);
+    expect(taskModelSupportsFast("codex", "gpt-5.4", "text-generation")).toBe(true);
+    // Fable runs fast in a chat, never through the text path.
+    expect(taskModelSupportsFast("claudeAgent", "claude-fable-5-2", "agent-turn")).toBe(true);
+    expect(taskModelSupportsFast("claudeAgent", "claude-fable-5-2", "text-generation")).toBe(false);
+    // Haiku offers neither.
+    expect(taskModelEffortOptions("claudeAgent", "claude-haiku-4-5", "agent-turn")).toEqual([]);
+    expect(taskModelSupportsFast("claudeAgent", "claude-haiku-4-5", "agent-turn")).toBe(false);
+  });
+
+  it("sanitizes a task's options to what the model can take, or nothing", () => {
+    const input = {
+      provider: "codex" as const,
+      model: "gpt-5.4",
+      path: "agent-turn" as const,
+    };
+    expect(
+      sanitizeTaskModelOptions({
+        ...input,
+        options: { reasoningEffort: "high", fastMode: true },
+      }),
+    ).toEqual({ reasoningEffort: "high", fastMode: true });
+    // Fast is dropped where the path cannot apply it; the effort stays.
+    expect(
+      sanitizeTaskModelOptions({
+        provider: "claudeAgent",
+        model: "claude-fable-5-2",
+        path: "text-generation",
+        options: { effort: "max", fastMode: true },
+      }),
+    ).toEqual({ effort: "max" });
+    // A level the model does not offer leaves only the model's own default.
+    expect(
+      sanitizeTaskModelOptions({
+        ...input,
+        options: { reasoningEffort: "turbo", fastMode: true },
+      }),
+    ).toEqual({ fastMode: true });
+    expect(
+      sanitizeTaskModelOptions({
+        provider: "claudeAgent",
+        model: "claude-haiku-4-5",
+        path: "agent-turn",
+        options: { effort: "high", fastMode: true },
+      }),
+    ).toBeUndefined();
   });
 });
