@@ -1,3 +1,4 @@
+import { t } from "~/i18n";
 import type {
   GitActionProgressPhase,
   GitRunStackedActionResult,
@@ -16,14 +17,14 @@ export function buildGitActionFailureToast(input: {
   threadId: ThreadId | null;
 }) {
   const titles: Record<GitActionProgressPhase, string> = {
-    branch: "Branch creation failed",
-    commit: "Commit failed",
-    push: "Push failed",
-    pr: "PR creation failed",
+    branch: t("git:branchFailed"),
+    commit: t("git:commitFailed"),
+    push: t("git:pushFailed"),
+    pr: t("git:prFailed"),
   };
   return {
     type: "error" as const,
-    title: input.phase ? titles[input.phase] : "Git action failed",
+    title: input.phase ? titles[input.phase] : t("git:gitActionFailed"),
     description: input.message,
     timeout: 0,
     data: {
