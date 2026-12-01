@@ -108,7 +108,26 @@ function enabledSources(
   );
 }
 
-export function makeFolderSessionHandlers(options: FolderSessionsRouteOptions) {
+/**
+ * The handlers' failures reach the RPC layer, which maps every one through `toWsRpcError`.
+ * Naming this shape keeps the inferred return type serializable (TS5088); the error channel
+ * stays open because the underlying store and checkpoint effects carry their own unions.
+ */
+export interface FolderSessionHandlers {
+  readonly listFolderSessions: (
+    input: ListFolderSessionsInput,
+  ) => Effect.Effect<ListFolderSessionsResult, unknown>;
+  readonly openFolderSession: (
+    input: OpenFolderSessionInput,
+  ) => Effect.Effect<OpenFolderSessionResult, unknown>;
+  readonly getNativeSessionHandoff: (
+    input: GetNativeSessionHandoffInput,
+  ) => Effect.Effect<NativeSessionHandoff, unknown>;
+}
+
+export function makeFolderSessionHandlers(
+  options: FolderSessionsRouteOptions,
+): FolderSessionHandlers {
   const discover = options.discover ?? discoverFromStore;
   const sourcePaths = { homeDir: options.homeDir, stateDir: options.stateDir };
   const opens = makeKeyedLock<string>();

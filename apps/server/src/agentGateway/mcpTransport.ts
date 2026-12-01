@@ -175,6 +175,8 @@ export function makeAgentGatewayMcpTransport(input: {
               // Keep exact-name dispatch available without advertising large
               // specialist families in every provider prompt.
               .filter((tool) => tool.discoveryOnly !== true)
+              // A tool the host is not entitled to right now is not offered at all.
+              .filter((tool) => tool.unavailable?.() == null)
               .map(
                 (tool) =>
                   servedDefinitionByToolName.get(tool.definition.name) ?? {
@@ -256,6 +258,10 @@ export function makeAgentGatewayMcpTransport(input: {
               });
             }
             return capabilityDeniedResult(computerControlCapability);
+          }
+          const unavailable = tool.unavailable?.();
+          if (unavailable) {
+            return jsonRpcResult(request.id, gatewayToolErrorResult(unavailable));
           }
           const rawArgs = request.params.arguments;
           const args = asRecord(rawArgs) ?? {};
