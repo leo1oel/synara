@@ -1204,7 +1204,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         if (idleReadyRuntimeOrder.size <= maxIdleProviderRuntimes) {
           break;
         }
-        if (candidateThreadId === excludeThreadId) {
+        if (candidateThreadId === excludeThreadId || isThreadVisibleInPanel(candidateThreadId)) {
           continue;
         }
         idleReadyRuntimeOrder.delete(candidateThreadId);
