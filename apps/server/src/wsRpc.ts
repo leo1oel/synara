@@ -73,6 +73,8 @@ import {
   type OrchestrationThreadPullRequest,
   type PullRequestSetPinnedInput,
   type OrchestrationThreadStreamItem,
+  type ModelSelection,
+  type ProviderStartOptions,
   type ServerConfigStreamEvent,
   type ServerDiagnosticsResult,
   type ServerLifecycleStreamEvent,
@@ -183,6 +185,7 @@ import { TextGeneration } from "./git/Services/TextGeneration";
 import {
   resolveTextGenerationRouting,
   textGenerationPreferences,
+  type TextGenerationRouting,
   type TextGenerationRoutingInput,
 } from "./git/textGenerationRouting";
 import {
@@ -436,6 +439,45 @@ function readDescendantProcesses(rootPid: number): Promise<ProcessTableRow[]> {
   });
 }
 
+/** What a Git action takes from the resolved route: where the message is written. */
+type GitActionTextGeneration = {
+  readonly modelSelection: ModelSelection | undefined;
+  readonly providerOptions: ProviderStartOptions | undefined;
+};
+
+/**
+ * Text-generation routing for a Git action, which no model can block.
+ *
+ * The commit message is the only thing a model writes for a commit, and
+ * GitManager falls back to a heuristic message when generation fails, so a
+ * provider that cannot be routed (none connected yet, its CLI signed out) must
+ * not stop the commit or the push — it only means nobody writes the message.
+ */
+export function gitActionTextGeneration<R>(
+  routing: Effect.Effect<TextGenerationRouting, unknown, R>,
+): Effect.Effect<GitActionTextGeneration, never, R> {
+  const none: GitActionTextGeneration = {
+    modelSelection: undefined,
+    providerOptions: undefined,
+  };
+  return routing.pipe(
+    Effect.catch((error) =>
+      Effect.logWarning("A Git action runs without AI text generation.", {
+        error: failureMessage(error) ?? String(error),
+      }).pipe(Effect.as(none)),
+    ),
+    Effect.map(
+      (resolved): GitActionTextGeneration =>
+        "unavailable" in resolved
+          ? none
+          : {
+              modelSelection: resolved.modelSelection,
+              providerOptions: resolved.providerOptions,
+            },
+    ),
+  );
+}
+
 export function toWsRpcError(cause: unknown, fallbackMessage: string) {
   if (Schema.is(WsRpcError)(cause)) {
     return cause;
@@ -474,9 +516,37 @@ export function toWsRpcError(cause: unknown, fallbackMessage: string) {
     });
   }
   return new WsRpcError({
-    message: cause instanceof Error && cause.message.length > 0 ? cause.message : fallbackMessage,
+    message: failureMessage(unwrapCause(cause)) ?? fallbackMessage,
     cause,
   });
+}
+
+/**
+ * The error inside an Effect `Cause`.
+ *
+ * `Effect.catchCause` hands its handler a `Cause`, never the failed error, so a
+ * handler that reads `cause.message` off it finds nothing and reports its
+ * fallback instead — a Git action then reads "Git action failed" whatever went
+ * wrong, with the reason on nobody's screen.
+ */
+function unwrapCause(cause: unknown): unknown {
+  if (!Cause.isCause(cause)) return cause;
+  const failed = Cause.findFail(cause);
+  if (failed._tag === "Success") return failed.success.error;
+  // A defect carries no failure value; `squash` hands the defect back, or
+  // throws it when it is the only reason the cause has.
+  try {
+    return Cause.squash(cause);
+  } catch (defect) {
+    return defect;
+  }
+}
+
+/** An error's own message, from a JavaScript error or a failed Schema class. */
+function failureMessage(failure: unknown): string | undefined {
+  if (typeof failure !== "object" || failure === null) return undefined;
+  const message = (failure as { message?: unknown }).message;
+  return typeof message === "string" && message.length > 0 ? message : undefined;
 }
 
 // Process-wide so a subscriber's restart chain survives its own reconnects
@@ -650,7 +720,7 @@ const makeWsRpcHandlersLayer = () =>
       );
       const runGitAction = yield* makeGitActionRunner((input, publish) =>
         Effect.gen(function* () {
-          const routing = yield* routeTextGeneration(input);
+          const routing = yield* gitActionTextGeneration(routeTextGeneration(input));
           const result = yield* gitManager.runStackedAction(
             {
               ...input,
