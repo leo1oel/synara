@@ -239,7 +239,11 @@ const ModelSelectionPatch = Schema.Struct({
   provider: Schema.optionalKey(ProviderKind),
   instanceId: Schema.optionalKey(ProviderInstanceId),
   model: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(256))),
-  options: Schema.optionalKey(Schema.Unknown),
+  // Provider options arrive untyped (effort, speed, variant, thinking), but they
+  // must be carried as JSON: the RPC's JSON codec encodes `Schema.Unknown` as
+  // null, which silently dropped every option this patch wrote — a task's
+  // reasoning effort and speed among them.
+  options: Schema.optionalKey(Schema.Json),
 });
 
 const ProviderSettingsBasePatch = {
