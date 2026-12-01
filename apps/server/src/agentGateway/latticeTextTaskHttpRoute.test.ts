@@ -221,7 +221,7 @@ describe("Lattice text task HTTP lifecycle", () => {
     const writing = {
       provider: "claudeAgent" as const,
       model: "claude-sonnet-4-6",
-      options: { effort: "low", fastMode: true },
+      options: { effort: "low" as const, fastMode: true },
     };
     await withTextTaskServer(
       async ({ request, calls }) => {
@@ -238,7 +238,7 @@ describe("Lattice text task HTTP lifecycle", () => {
     const override = {
       provider: "claudeAgent" as const,
       model: "claude-opus-4-5",
-      options: { effort: "high" },
+      options: { effort: "high" as const },
     };
     await withTextTaskServer(
       async ({ request, calls }) => {
