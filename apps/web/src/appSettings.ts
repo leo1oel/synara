@@ -730,7 +730,9 @@ export function isGitTextGenerationSettingsDirty(
     (settings.textGenerationProviderInstanceId ?? settings.textGenerationProvider ?? "codex") !==
       (defaults.textGenerationProviderInstanceId ?? defaults.textGenerationProvider ?? "codex") ||
     (settings.textGenerationModel ?? DEFAULT_GIT_TEXT_GENERATION_MODEL) !==
-      (defaults.textGenerationModel ?? DEFAULT_GIT_TEXT_GENERATION_MODEL)
+      (defaults.textGenerationModel ?? DEFAULT_GIT_TEXT_GENERATION_MODEL) ||
+    (settings.textGenerationEffort ?? null) !== (defaults.textGenerationEffort ?? null) ||
+    Boolean(settings.textGenerationFastMode) !== Boolean(defaults.textGenerationFastMode)
   );
 }
 
@@ -1906,9 +1908,78 @@ function pruneProviderPatchAgainstCurrentSettings(
   }
 }
 
+/** The effort and speed a task keeps: the ones the patch names, else the saved ones. */
+function taskOptionPatch(
+  patch: Partial<AppSettings>,
+  key: "textGeneration" | "compileRepair" | "proofread",
+  current: ModelSelection | null | undefined,
+): { readonly effort: string | undefined; readonly fastMode: boolean | undefined } {
+  const saved = current
+    ? taskModelOptionValues(current, key === "compileRepair" ? "agent-turn" : "text-generation")
+    : { effort: undefined, fastMode: undefined };
+  const effortKey = `${key}Effort` as const;
+  const fastModeKey = `${key}FastMode` as const;
+  return {
+    effort: hasOwn(patch, effortKey) ? (patch[effortKey] ?? undefined) : saved.effort,
+    fastMode: hasOwn(patch, fastModeKey) ? (patch[fastModeKey] ?? undefined) : saved.fastMode,
+  };
+}
+
+/** A task's selection after a patch: what the patch names, else what is saved. */
+function patchedTaskModelSelection(
+  input: {
+    readonly current: ModelSelection | null | undefined;
+    readonly provider?: ProviderKind | null | undefined;
+    readonly instanceId?: string | null | undefined;
+    readonly model?: string | null | undefined;
+    readonly effort: string | undefined;
+    readonly fastMode: boolean | undefined;
+  },
+  path: TaskModelPath,
+): NonNullable<ServerSettingsPatch["textGenerationModelSelection"]> {
+  const current = input.current;
+  const provider = resolveTextGenerationProvider({
+    provider: input.provider ?? current?.provider ?? null,
+    // A provider switch without a model uses that provider's default rather
+    // than carrying a model it may not have.
+    model:
+      input.model ??
+      (input.provider && input.provider !== current?.provider ? null : (current?.model ?? null)),
+  });
+  const model =
+    input.model ??
+    (input.provider && input.provider !== current?.provider
+      ? DEFAULT_GIT_TEXT_GENERATION_MODEL
+      : (current?.model ?? DEFAULT_GIT_TEXT_GENERATION_MODEL));
+  const instanceId =
+    input.instanceId?.trim() ||
+    (input.provider === undefined || input.provider === current?.provider
+      ? current?.instanceId
+      : undefined) ||
+    provider;
+  return {
+    provider,
+    model,
+    ...(instanceId !== undefined ? { instanceId } : {}),
+    ...taskModelSelectionOptions({
+      provider,
+      model,
+      path,
+      effort: input.effort,
+      fastMode: input.fastMode,
+    }),
+  };
+}
+
 export function appSettingsPatchToServerSettingsPatch(
   patch: Partial<AppSettings>,
-  currentSettings?: Pick<ServerSettingsView, "providers">,
+  currentSettings?: Pick<
+    ServerSettingsView,
+    | "providers"
+    | "textGenerationModelSelection"
+    | "compileRepairModelSelection"
+    | "proofreadModelSelection"
+  >,
 ): ServerSettingsPatch {
   const providers: MutableServerSettingsProvidersPatch = {};
   const serverPatch: MutableServerSettingsPatch = {};
@@ -1954,6 +2025,9 @@ export function appSettingsPatchToServerSettingsPatch(
   if (hasOwn(patch, "gitAttributionEnabled")) {
     serverPatch.gitAttributionEnabled = Boolean(patch.gitAttributionEnabled);
   }
+  // Each task's patch keeps the model it names or the one already saved: an
+  // effort-only change must not reset the model, and a model change keeps the
+  // effort and speed the new model still takes.
   if (
     hasOwn(patch, "textGenerationModel") ||
     hasOwn(patch, "textGenerationProvider") ||
@@ -1961,26 +2035,16 @@ export function appSettingsPatchToServerSettingsPatch(
     hasOwn(patch, "textGenerationEffort") ||
     hasOwn(patch, "textGenerationFastMode")
   ) {
-    const model = patch.textGenerationModel ?? DEFAULT_GIT_TEXT_GENERATION_MODEL;
-    const provider = resolveTextGenerationProvider({
-      ...(patch.textGenerationProvider !== undefined
-        ? { provider: patch.textGenerationProvider }
-        : {}),
-      model,
-    });
-    const instanceId = patch.textGenerationProviderInstanceId?.trim() || provider;
-    serverPatch.textGenerationModelSelection = {
-      provider,
-      instanceId,
-      model,
-      ...taskModelSelectionOptions({
-        provider,
-        model,
-        path: "text-generation",
-        effort: patch.textGenerationEffort,
-        fastMode: patch.textGenerationFastMode,
-      }),
-    };
+    serverPatch.textGenerationModelSelection = patchedTaskModelSelection(
+      {
+        current: currentSettings?.textGenerationModelSelection,
+        provider: patch.textGenerationProvider,
+        instanceId: patch.textGenerationProviderInstanceId,
+        model: patch.textGenerationModel,
+        ...taskOptionPatch(patch, "textGeneration", currentSettings?.textGenerationModelSelection),
+      },
+      "text-generation",
+    );
   }
   if (
     hasOwn(patch, "compileRepairModel") ||
@@ -1988,24 +2052,15 @@ export function appSettingsPatchToServerSettingsPatch(
     hasOwn(patch, "compileRepairEffort") ||
     hasOwn(patch, "compileRepairFastMode")
   ) {
-    const model = patch.compileRepairModel ?? DEFAULT_GIT_TEXT_GENERATION_MODEL;
-    const provider = resolveTextGenerationProvider({
-      ...(patch.compileRepairProvider !== undefined
-        ? { provider: patch.compileRepairProvider }
-        : {}),
-      model,
-    });
-    serverPatch.compileRepairModelSelection = {
-      provider,
-      model,
-      ...taskModelSelectionOptions({
-        provider,
-        model,
-        path: "agent-turn",
-        effort: patch.compileRepairEffort,
-        fastMode: patch.compileRepairFastMode,
-      }),
-    };
+    serverPatch.compileRepairModelSelection = patchedTaskModelSelection(
+      {
+        current: currentSettings?.compileRepairModelSelection,
+        provider: patch.compileRepairProvider,
+        model: patch.compileRepairModel,
+        ...taskOptionPatch(patch, "compileRepair", currentSettings?.compileRepairModelSelection),
+      },
+      "agent-turn",
+    );
   }
   if (
     hasOwn(patch, "proofreadModel") ||
@@ -2015,24 +2070,18 @@ export function appSettingsPatchToServerSettingsPatch(
     hasOwn(patch, "proofreadFastMode")
   ) {
     // A patch without a model returns proofreading to the Git writing model.
-    const model = patch.proofreadModel;
+    const model = patch.proofreadModel ?? currentSettings?.proofreadModelSelection?.model;
     if (model) {
-      const provider = resolveTextGenerationProvider({
-        ...(patch.proofreadProvider !== undefined ? { provider: patch.proofreadProvider } : {}),
-        model,
-      });
-      serverPatch.proofreadModelSelection = {
-        provider,
-        instanceId: patch.proofreadProviderInstanceId?.trim() || provider,
-        model,
-        ...taskModelSelectionOptions({
-          provider,
+      serverPatch.proofreadModelSelection = patchedTaskModelSelection(
+        {
+          current: currentSettings?.proofreadModelSelection,
+          provider: patch.proofreadProvider,
+          instanceId: patch.proofreadProviderInstanceId,
           model,
-          path: "text-generation",
-          effort: patch.proofreadEffort,
-          fastMode: patch.proofreadFastMode,
-        }),
-      } as ModelSelection;
+          ...taskOptionPatch(patch, "proofread", currentSettings?.proofreadModelSelection),
+        },
+        "text-generation",
+      ) as ModelSelection;
     } else {
       serverPatch.proofreadModelSelection = null;
     }

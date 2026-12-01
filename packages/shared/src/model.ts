@@ -1129,7 +1129,14 @@ export function taskModelEffortOptions(
   if (path === "text-generation" && !TEXT_GENERATION_EFFORT_PROVIDERS.has(provider)) {
     return [];
   }
-  return getModelCapabilities(provider, model).reasoningEffortLevels;
+  const caps = getModelCapabilities(provider, model);
+  if (path === "agent-turn") {
+    return caps.reasoningEffortLevels;
+  }
+  // A level the layer injects as prompt text ("Ultrathink") never reaches a
+  // tool-free text run, which has no prompt prefix to spend on it.
+  const injected = new Set(caps.promptInjectedEffortLevels);
+  return caps.reasoningEffortLevels.filter((option) => !injected.has(option.value));
 }
 
 /** Whether this task can run the model fast. */

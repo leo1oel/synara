@@ -57,6 +57,15 @@ export function applyServerSettingsPatch(
       : withInstances;
   if (repairSelectionPatch) {
     const provider = repairSelectionPatch.provider ?? current.compileRepairModelSelection.provider;
+    // The repair keeps the provider instance it runs on, so a patch that names
+    // only a model, an effort or a speed never moves a work account back to the
+    // provider's default instance.
+    const instanceId =
+      repairSelectionPatch.instanceId ??
+      (repairSelectionPatch.provider !== undefined &&
+      repairSelectionPatch.provider !== current.compileRepairModelSelection.provider
+        ? defaultInstanceIdForProvider(provider)
+        : current.compileRepairModelSelection.instanceId);
     const options = shouldReplaceTextGenerationModelSelection(repairSelectionPatch)
       ? repairSelectionPatch.options
       : (repairSelectionPatch.options ?? current.compileRepairModelSelection.options);
@@ -64,6 +73,7 @@ export function applyServerSettingsPatch(
       ...next,
       compileRepairModelSelection: {
         provider,
+        ...(instanceId !== undefined ? { instanceId } : {}),
         model:
           repairSelectionPatch.model ??
           (repairSelectionPatch.provider &&
