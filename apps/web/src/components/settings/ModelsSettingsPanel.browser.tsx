@@ -10,6 +10,8 @@ vi.mock("@tanstack/react-query", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@tanstack/react-query")>()),
   useQuery: () => ({ data: { cwd: "/tmp" } }),
 }));
+// What the Codex instance's model/list returned; empty until a test loads it.
+const codexCatalog = vi.hoisted(() => ({ models: [] as unknown[] }));
 // The panel reads the instance-keyed catalog for Git writing and proofreading,
 // and the provider-keyed catalog for Lattice's compile repair model.
 vi.mock("~/hooks/useProviderModelCatalog", () => ({
@@ -18,8 +20,11 @@ vi.mock("~/hooks/useProviderModelCatalog", () => ({
       codex: [
         { slug: "gpt-5.4", name: "GPT-5.4" },
         { slug: "gpt-5.4-mini", name: "GPT-5.4 Mini" },
+        { slug: "gpt-6.2-sol", name: "GPT-6.2-Sol" },
+        { slug: "gpt-6.2-astra", name: "GPT-6.2-Astra" },
       ],
     },
+    runtimeModelsByProviderInstance: { codex: codexCatalog.models },
     modelOptionsByProvider: {
       codex: [{ slug: "discovered-model", name: "Discovered model" }],
       claudeAgent: [],
@@ -62,7 +67,10 @@ function Harness() {
   );
 }
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  codexCatalog.models = [];
+});
 
 it("switches descriptions, saves custom text, preserves it across styles, and resets the row", async () => {
   await page.viewport(1280, 800);
@@ -158,11 +166,15 @@ it("selects discovered, custom and transient repair models independently and res
     expect(updateSettings).toHaveBeenLastCalledWith({
       compileRepairProvider: "codex",
       compileRepairModel: "discovered-model",
+      compileRepairEffort: undefined,
+      compileRepairSpeed: undefined,
     });
     await page.getByRole("button", { name: "Reset compile repair model to default" }).click();
     expect(updateSettings).toHaveBeenLastCalledWith({
       compileRepairProvider: defaults.compileRepairProvider,
       compileRepairModel: defaults.compileRepairModel,
+      compileRepairEffort: undefined,
+      compileRepairSpeed: undefined,
     });
     await page.screenshot();
   } finally {
@@ -237,7 +249,7 @@ it("saves each task's own effort and speed, and says what a model without one do
     await page.getByRole("option", { name: "High", exact: true }).click();
     expect(updateSettings).toHaveBeenLastCalledWith({
       textGenerationEffort: "high",
-      textGenerationFastMode: undefined,
+      textGenerationSpeed: undefined,
     });
 
     const speed = page.getByRole("combobox", { name: "Speed for Git writing" });
@@ -245,7 +257,7 @@ it("saves each task's own effort and speed, and says what a model without one do
     await page.getByRole("option", { name: "Fast", exact: true }).click();
     expect(updateSettings).toHaveBeenLastCalledWith({
       textGenerationEffort: undefined,
-      textGenerationFastMode: true,
+      textGenerationSpeed: "fast",
     });
 
     // Compile repair keeps its own, independently.
@@ -256,7 +268,7 @@ it("saves each task's own effort and speed, and says what a model without one do
     await page.getByRole("option", { name: "Low", exact: true }).click();
     expect(updateSettings).toHaveBeenLastCalledWith({
       compileRepairEffort: "low",
-      compileRepairFastMode: undefined,
+      compileRepairSpeed: undefined,
     });
   } finally {
     await mounted.unmount();
@@ -303,6 +315,151 @@ it("saves each task's own effort and speed, and says what a model without one do
     await second.unmount();
     client.clear();
     plain.remove();
+  }
+});
+
+// Codex CLI 0.172's own catalog: Sol declares Extra High, Fast and Ultrafast,
+// Astra Extra High and Fast only. Synara's static table knows neither model.
+const SOL = {
+  slug: "gpt-6.2-sol",
+  name: "GPT-6.2-Sol",
+  supportedReasoningEfforts: [
+    { value: "low" },
+    { value: "medium" },
+    { value: "high" },
+    { value: "xhigh" },
+  ],
+  defaultReasoningEffort: "low",
+  supportsFastMode: true,
+  supportsUltrafastMode: true,
+};
+const ASTRA = {
+  slug: "gpt-6.2-astra",
+  name: "GPT-6.2-Astra",
+  supportedReasoningEfforts: [{ value: "low" }, { value: "high" }, { value: "xhigh" }],
+  defaultReasoningEffort: "low",
+  supportsFastMode: true,
+};
+
+async function renderTaskPanel(
+  settings: AppSettings,
+  updateSettings: (patch: Partial<AppSettings>) => void,
+) {
+  const client = new QueryClient({ defaultOptions: { queries: { enabled: false, retry: false } } });
+  const host = document.createElement("div");
+  host.className = "app-settings-surface p-6";
+  document.body.append(host);
+  const mounted = await render(
+    <QueryClientProvider client={client}>
+      <ModelsSettingsPanel
+        active
+        resetEpoch={0}
+        settings={settings}
+        defaults={defaults}
+        updateSettings={updateSettings}
+      />
+    </QueryClientProvider>,
+    { container: host },
+  );
+  return {
+    host,
+    dispose: async () => {
+      await mounted.unmount();
+      client.clear();
+      host.remove();
+    },
+  };
+}
+
+it("offers a Codex model's own efforts and speeds from its instance catalog", async () => {
+  await page.viewport(900, 900);
+  setLanguagePreference("en");
+  codexCatalog.models = [SOL, ASTRA];
+  const updateSettings = vi.fn();
+  const panel = await renderTaskPanel(
+    {
+      ...defaults,
+      textGenerationProvider: "codex",
+      textGenerationProviderInstanceId: "codex",
+      textGenerationModel: "gpt-6.2-sol",
+      compileRepairProvider: "codex",
+      compileRepairModel: "gpt-6.2-sol",
+    },
+    updateSettings,
+  );
+  try {
+    await page.getByRole("combobox", { name: "Reasoning effort for Git writing" }).click();
+    await page.getByRole("option", { name: "Extra High", exact: true }).click();
+    expect(updateSettings).toHaveBeenLastCalledWith({
+      textGenerationEffort: "xhigh",
+      textGenerationSpeed: undefined,
+    });
+    await page.getByRole("combobox", { name: "Speed for Compile repair" }).click();
+    await expect.element(page.getByRole("option", { name: "Fast", exact: true })).toBeVisible();
+    await page.getByRole("option", { name: "Ultrafast", exact: true }).click();
+    expect(updateSettings).toHaveBeenLastCalledWith({
+      compileRepairEffort: undefined,
+      compileRepairSpeed: "ultrafast",
+    });
+  } finally {
+    await panel.dispose();
+  }
+});
+
+it("narrows a Codex task's speed to what the newly chosen model's catalog lists", async () => {
+  await page.viewport(900, 900);
+  setLanguagePreference("en");
+  codexCatalog.models = [SOL, ASTRA];
+  const updateSettings = vi.fn();
+  const panel = await renderTaskPanel(
+    {
+      ...defaults,
+      textGenerationProvider: "codex",
+      textGenerationProviderInstanceId: "codex",
+      textGenerationModel: "gpt-6.2-sol",
+      textGenerationEffort: "xhigh",
+      textGenerationSpeed: "ultrafast",
+    },
+    updateSettings,
+  );
+  try {
+    await page.getByRole("combobox", { name: "Git text generation model" }).click();
+    await page.getByRole("option", { name: "Codex / GPT-6.2-Astra", exact: true }).click();
+    // Astra keeps Extra High but has no Ultrafast tier.
+    expect(updateSettings).toHaveBeenLastCalledWith({
+      textGenerationProvider: "codex",
+      textGenerationProviderInstanceId: "codex",
+      textGenerationModel: "gpt-6.2-astra",
+      textGenerationEffort: "xhigh",
+      textGenerationSpeed: undefined,
+    });
+  } finally {
+    await panel.dispose();
+  }
+});
+
+it("shows a saved Codex effort and speed while the catalog is still loading", async () => {
+  await page.viewport(900, 900);
+  setLanguagePreference("en");
+  const updateSettings = vi.fn();
+  const panel = await renderTaskPanel(
+    {
+      ...defaults,
+      compileRepairProvider: "codex",
+      compileRepairModel: "gpt-6.2-sol",
+      compileRepairEffort: "xhigh",
+      compileRepairSpeed: "ultrafast",
+    },
+    updateSettings,
+  );
+  try {
+    const effort = page.getByRole("combobox", { name: "Reasoning effort for Compile repair" });
+    const speed = page.getByRole("combobox", { name: "Speed for Compile repair" });
+    expect(effort.element().textContent).toContain("Extra High");
+    expect(speed.element().textContent).toContain("Ultrafast");
+    expect(updateSettings).not.toHaveBeenCalled();
+  } finally {
+    await panel.dispose();
   }
 });
 

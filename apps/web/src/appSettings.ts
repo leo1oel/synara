@@ -38,13 +38,18 @@ import {
 import {
   getDefaultModel,
   getModelOptions,
+  getModelSelectionStringOptionValue,
   normalizeModelSlug,
   resolveSelectableModel,
   sanitizeTaskModelOptions,
   taskModelEffort,
   taskModelEffortOptionId,
-  taskModelFastMode,
+  taskModelOptionsUseDiscoveredCatalog,
+  taskModelSpeed,
+  taskModelSpeedOptionValues,
+  requestedTaskModelSpeed,
   type TaskModelPath,
+  type TaskModelSpeed,
 } from "@synara/shared/model";
 import {
   APP_SNAP_SHORTCUT_KEYS,
@@ -339,6 +344,9 @@ const withDefaults =
       Schema.withConstructorDefault(() => Option.some(fallback())),
       Schema.withDecodingDefault(() => fallback()),
     );
+
+// A task's speed beside its model's default (see TaskModelSpeed).
+const TaskModelSpeedSchema = Schema.Literals(["fast", "ultrafast"]);
 
 const PersistedProviderKind = Schema.Literals([
   "codex",
@@ -668,21 +676,24 @@ export const AppSettingsSchema = Schema.Struct({
   // The task's own reasoning effort and speed, kept in its model selection's
   // options; undefined is the model's default, as on a fresh install.
   textGenerationEffort: Schema.optional(TrimmedNonEmptyString),
-  textGenerationFastMode: Schema.optional(Schema.Boolean),
+  textGenerationSpeed: Schema.optional(TaskModelSpeedSchema),
   sourceControlWritingStyle: SourceControlWritingStyle.pipe(
     withDefaults(() => "repository" as const),
   ),
   sourceControlCustomInstructions: SourceControlCustomInstructions.pipe(withDefaults(() => "")),
   compileRepairProvider: PersistedProviderKind.pipe(withDefaults(() => "codex" as const)),
   compileRepairModel: Schema.optional(TrimmedNonEmptyString),
+  // Read from the server: the instance the repair runs on, whose catalog says
+  // what its model offers.
+  compileRepairProviderInstanceId: Schema.optional(ProviderInstanceId),
   compileRepairEffort: Schema.optional(TrimmedNonEmptyString),
-  compileRepairFastMode: Schema.optional(Schema.Boolean),
+  compileRepairSpeed: Schema.optional(TaskModelSpeedSchema),
   // Lattice proofreading override; no model inherits the Git writing model.
   proofreadProvider: Schema.optional(PersistedProviderKind),
   proofreadProviderInstanceId: Schema.optional(ProviderInstanceId),
   proofreadModel: Schema.optional(TrimmedNonEmptyString),
   proofreadEffort: Schema.optional(TrimmedNonEmptyString),
-  proofreadFastMode: Schema.optional(Schema.Boolean),
+  proofreadSpeed: Schema.optional(TaskModelSpeedSchema),
   // Server-backed: end the description of a pull request Synara creates with a
   // "Created with Synara" link.
   gitAttributionEnabled: Schema.Boolean.pipe(withDefaults(() => true)),
@@ -738,8 +749,40 @@ export function isGitTextGenerationSettingsDirty(
     (settings.textGenerationModel ?? DEFAULT_GIT_TEXT_GENERATION_MODEL) !==
       (defaults.textGenerationModel ?? DEFAULT_GIT_TEXT_GENERATION_MODEL) ||
     (settings.textGenerationEffort ?? null) !== (defaults.textGenerationEffort ?? null) ||
-    Boolean(settings.textGenerationFastMode) !== Boolean(defaults.textGenerationFastMode)
+    (settings.textGenerationSpeed ?? null) !== (defaults.textGenerationSpeed ?? null)
   );
+}
+
+/**
+ * The Git writing selection a client request carries, with the task's own
+ * effort and speed. The server tries a request's selection before the saved
+ * one, so a selection without them would run every commit message and PR text
+ * at the model's defaults.
+ */
+export function gitWritingModelSelection(
+  settings: Pick<
+    AppSettings,
+    | "textGenerationProvider"
+    | "textGenerationProviderInstanceId"
+    | "textGenerationModel"
+    | "textGenerationEffort"
+    | "textGenerationSpeed"
+  >,
+): ModelSelection {
+  const provider = settings.textGenerationProvider ?? "codex";
+  const model = settings.textGenerationModel ?? DEFAULT_GIT_TEXT_GENERATION_MODEL;
+  return {
+    provider,
+    instanceId: settings.textGenerationProviderInstanceId ?? provider,
+    model,
+    ...taskModelSelectionOptions({
+      provider,
+      model,
+      path: "text-generation",
+      effort: settings.textGenerationEffort,
+      speed: settings.textGenerationSpeed,
+    }),
+  } as ModelSelection;
 }
 
 type Mutable<T> = { -readonly [Key in keyof T]: T[Key] };
@@ -1709,18 +1752,31 @@ export function didProviderCommandDiscoverySettingsChange(
   );
 }
 
-/** One task's effort and speed, as the client keeps them beside its model. */
+/**
+ * One task's effort and speed, as the client keeps them beside its model. A
+ * Codex task keeps the stored values as they are: the instance's catalog, not
+ * the static table, says what its model offers, and it may not be loaded yet.
+ */
 function taskModelOptionValues(
   selection: ModelSelection,
   path: TaskModelPath,
-): { readonly effort: string | undefined; readonly fastMode: boolean | undefined } {
+): { readonly effort: string | undefined; readonly speed: TaskModelSpeed | undefined } {
+  if (taskModelOptionsUseDiscoveredCatalog(selection.provider)) {
+    return {
+      effort: getModelSelectionStringOptionValue(
+        selection,
+        taskModelEffortOptionId(selection.provider),
+      ),
+      speed: requestedTaskModelSpeed(selection.provider, selection.options),
+    };
+  }
   const input = {
     provider: selection.provider,
     model: selection.model,
     path,
     options: selection.options,
   };
-  return { effort: taskModelEffort(input), fastMode: taskModelFastMode(input) || undefined };
+  return { effort: taskModelEffort(input), speed: taskModelSpeed(input) };
 }
 
 export function serverSettingsToAppSettings(settings: ServerSettingsView): Partial<AppSettings> {
@@ -1785,18 +1841,19 @@ export function serverSettingsToAppSettings(settings: ServerSettingsView): Parti
     textGenerationProviderInstanceId: settings.textGenerationModelSelection.instanceId,
     textGenerationModel: settings.textGenerationModelSelection.model,
     textGenerationEffort: textGenerationOptions.effort,
-    textGenerationFastMode: textGenerationOptions.fastMode,
+    textGenerationSpeed: textGenerationOptions.speed,
     sourceControlWritingStyle: settings.sourceControlWritingStyle,
     sourceControlCustomInstructions: settings.sourceControlCustomInstructions,
     compileRepairProvider: settings.compileRepairModelSelection.provider,
     compileRepairModel: settings.compileRepairModelSelection.model,
+    compileRepairProviderInstanceId: settings.compileRepairModelSelection.instanceId,
     compileRepairEffort: compileRepairOptions.effort,
-    compileRepairFastMode: compileRepairOptions.fastMode,
+    compileRepairSpeed: compileRepairOptions.speed,
     proofreadProvider: settings.proofreadModelSelection?.provider,
     proofreadProviderInstanceId: settings.proofreadModelSelection?.instanceId,
     proofreadModel: settings.proofreadModelSelection?.model,
     proofreadEffort: proofreadOptions.effort,
-    proofreadFastMode: proofreadOptions.fastMode,
+    proofreadSpeed: proofreadOptions.speed,
     gitAttributionEnabled: settings.gitAttributionEnabled,
     onboardingCompletedAt: settings.onboardingCompletedAt ?? null,
   };
@@ -1812,17 +1869,25 @@ function taskModelSelectionOptions(input: {
   readonly model: string;
   readonly path: TaskModelPath;
   readonly effort?: string | null | undefined;
-  readonly fastMode?: boolean | null | undefined;
+  readonly speed?: TaskModelSpeed | null | undefined;
 }): { options?: Schema.Json } {
-  const options = sanitizeTaskModelOptions({
-    provider: input.provider,
-    model: input.model,
-    path: input.path,
-    options: {
-      ...(input.effort ? { [taskModelEffortOptionId(input.provider)]: input.effort } : {}),
-      ...(input.fastMode ? { fastMode: true } : {}),
-    },
-  });
+  const requested = {
+    ...(input.effort ? { [taskModelEffortOptionId(input.provider)]: input.effort } : {}),
+    ...taskModelSpeedOptionValues(input.speed),
+  };
+  // Settings offers a Codex task only what the instance's catalog lists, and
+  // narrows its values when the model changes; the static table here would
+  // drop what it does not know.
+  const options = taskModelOptionsUseDiscoveredCatalog(input.provider)
+    ? Object.keys(requested).length > 0
+      ? requested
+      : undefined
+    : sanitizeTaskModelOptions({
+        provider: input.provider,
+        model: input.model,
+        path: input.path,
+        options: requested,
+      });
   // Provider options are JSON primitives (effort, speed, variant, thinking), and
   // the RPC patch carries them as such.
   return options === undefined ? {} : { options: options as Schema.Json };
@@ -1922,17 +1987,27 @@ function taskOptionPatch(
   patch: Partial<AppSettings>,
   key: "textGeneration" | "compileRepair" | "proofread",
   current: ModelSelection | null | undefined,
-): { readonly effort: string | undefined; readonly fastMode: boolean | undefined } {
+): TaskOptionPatch {
   const saved = current
     ? taskModelOptionValues(current, key === "compileRepair" ? "agent-turn" : "text-generation")
-    : { effort: undefined, fastMode: undefined };
+    : { effort: undefined, speed: undefined };
   const effortKey = `${key}Effort` as const;
-  const fastModeKey = `${key}FastMode` as const;
+  const speedKey = `${key}Speed` as const;
   return {
     effort: hasOwn(patch, effortKey) ? (patch[effortKey] ?? undefined) : saved.effort,
-    fastMode: hasOwn(patch, fastModeKey) ? (patch[fastModeKey] ?? undefined) : saved.fastMode,
+    speed: hasOwn(patch, speedKey) ? (patch[speedKey] ?? undefined) : saved.speed,
+    carriedEffort: !hasOwn(patch, effortKey),
+    carriedSpeed: !hasOwn(patch, speedKey),
   };
 }
+
+type TaskOptionPatch = {
+  readonly effort: string | undefined;
+  readonly speed: TaskModelSpeed | undefined;
+  /** The value is the saved one, not one the patch chose for this model. */
+  readonly carriedEffort: boolean;
+  readonly carriedSpeed: boolean;
+};
 
 /** A task's selection after a patch: what the patch names, else what is saved. */
 function patchedTaskModelSelection(
@@ -1941,9 +2016,7 @@ function patchedTaskModelSelection(
     readonly provider?: ProviderKind | null | undefined;
     readonly instanceId?: string | null | undefined;
     readonly model?: string | null | undefined;
-    readonly effort: string | undefined;
-    readonly fastMode: boolean | undefined;
-  },
+  } & TaskOptionPatch,
   path: TaskModelPath,
 ): NonNullable<ServerSettingsPatch["textGenerationModelSelection"]> {
   const current = input.current;
@@ -1966,6 +2039,24 @@ function patchedTaskModelSelection(
       ? current?.instanceId
       : undefined) ||
     provider;
+  // A value Settings chose for this model, or one saved for this same model,
+  // is kept as it is. One carried onto another model without the catalog that
+  // model's instance lists (a patch naming only the model) keeps only what the
+  // static table says the new model takes.
+  const modelChanged =
+    provider !== current?.provider ||
+    model !== current?.model ||
+    instanceId !== (current?.instanceId ?? current?.provider);
+  const carried = sanitizeTaskModelOptions({
+    provider,
+    model,
+    path,
+    options: {
+      ...(input.effort ? { [taskModelEffortOptionId(provider)]: input.effort } : {}),
+      ...taskModelSpeedOptionValues(input.speed),
+    },
+  });
+  const carriedInput = { provider, model, path, options: carried };
   return {
     provider,
     model,
@@ -1974,8 +2065,8 @@ function patchedTaskModelSelection(
       provider,
       model,
       path,
-      effort: input.effort,
-      fastMode: input.fastMode,
+      effort: modelChanged && input.carriedEffort ? taskModelEffort(carriedInput) : input.effort,
+      speed: modelChanged && input.carriedSpeed ? taskModelSpeed(carriedInput) : input.speed,
     }),
   };
 }
@@ -2045,7 +2136,7 @@ export function appSettingsPatchToServerSettingsPatch(
     hasOwn(patch, "textGenerationProvider") ||
     hasOwn(patch, "textGenerationProviderInstanceId") ||
     hasOwn(patch, "textGenerationEffort") ||
-    hasOwn(patch, "textGenerationFastMode")
+    hasOwn(patch, "textGenerationSpeed")
   ) {
     serverPatch.textGenerationModelSelection = patchedTaskModelSelection(
       {
@@ -2062,7 +2153,7 @@ export function appSettingsPatchToServerSettingsPatch(
     hasOwn(patch, "compileRepairModel") ||
     hasOwn(patch, "compileRepairProvider") ||
     hasOwn(patch, "compileRepairEffort") ||
-    hasOwn(patch, "compileRepairFastMode")
+    hasOwn(patch, "compileRepairSpeed")
   ) {
     serverPatch.compileRepairModelSelection = patchedTaskModelSelection(
       {
@@ -2079,10 +2170,13 @@ export function appSettingsPatchToServerSettingsPatch(
     hasOwn(patch, "proofreadProvider") ||
     hasOwn(patch, "proofreadProviderInstanceId") ||
     hasOwn(patch, "proofreadEffort") ||
-    hasOwn(patch, "proofreadFastMode")
+    hasOwn(patch, "proofreadSpeed")
   ) {
-    // A patch without a model returns proofreading to the Git writing model.
-    const model = patch.proofreadModel ?? currentSettings?.proofreadModelSelection?.model;
+    // A patch that clears the model returns proofreading to the Git writing
+    // model; one that names only an effort or a speed keeps the saved model.
+    const model = hasOwn(patch, "proofreadModel")
+      ? patch.proofreadModel
+      : currentSettings?.proofreadModelSelection?.model;
     if (model) {
       serverPatch.proofreadModelSelection = patchedTaskModelSelection(
         {

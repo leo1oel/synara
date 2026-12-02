@@ -28,6 +28,7 @@ import {
   DEFAULT_SIDEBAR_THREAD_SORT_ORDER,
   DEFAULT_TIMESTAMP_FORMAT,
   getAppModelOptions,
+  gitWritingModelSelection,
   getCodexProviderDiscoveryOptions,
   getCustomBinaryPathForProvider,
   getCustomBinaryPathForProviderInstance,
@@ -236,7 +237,7 @@ describe("task effort and speed", () => {
         compileRepairProvider: "codex",
         compileRepairModel: "gpt-5.4",
         compileRepairEffort: "high",
-        compileRepairFastMode: true,
+        compileRepairSpeed: "fast",
       }),
     ).toEqual({
       compileRepairModelSelection: {
@@ -253,7 +254,7 @@ describe("task effort and speed", () => {
         textGenerationProviderInstanceId: "claudeAgent",
         textGenerationModel: "claude-sonnet-4-6",
         textGenerationEffort: "low",
-        textGenerationFastMode: true,
+        textGenerationSpeed: "fast",
       }),
     ).toEqual({
       textGenerationModelSelection: {
@@ -272,7 +273,7 @@ describe("task effort and speed", () => {
         textGenerationProviderInstanceId: "codex",
         textGenerationModel: "gpt-5.4",
         textGenerationEffort: undefined,
-        textGenerationFastMode: undefined,
+        textGenerationSpeed: undefined,
       }),
     ).toEqual({
       textGenerationModelSelection: {
@@ -294,9 +295,9 @@ describe("task effort and speed", () => {
       } as never,
     });
     expect(mirrored.compileRepairEffort).toBe("high");
-    expect(mirrored.compileRepairFastMode).toBe(true);
+    expect(mirrored.compileRepairSpeed).toBe("fast");
     expect(mirrored.textGenerationEffort).toBeUndefined();
-    expect(mirrored.textGenerationFastMode).toBeUndefined();
+    expect(mirrored.textGenerationSpeed).toBeUndefined();
   });
 });
 
@@ -324,7 +325,7 @@ describe("task effort and speed patches against the saved settings", () => {
 
   it("keeps the model an effort-only patch does not name", () => {
     const patch = appSettingsPatchToServerSettingsPatch(
-      { textGenerationEffort: "high", textGenerationFastMode: undefined },
+      { textGenerationEffort: "high", textGenerationSpeed: undefined },
       saved,
     );
     expect(patch.textGenerationModelSelection).toEqual({
@@ -351,7 +352,7 @@ describe("task effort and speed patches against the saved settings", () => {
       options: { reasoningEffort: "high" },
     });
     const cleared = appSettingsPatchToServerSettingsPatch(
-      { proofreadEffort: undefined, proofreadFastMode: undefined },
+      { proofreadEffort: undefined, proofreadSpeed: undefined },
       saved,
     );
     expect(cleared.proofreadModelSelection).toEqual({
@@ -391,6 +392,111 @@ describe("task effort and speed patches against the saved settings", () => {
       instanceId: "codex",
       model: "gpt-5.4",
     });
+  });
+});
+
+describe("Codex task options follow the instance catalog, not the static table", () => {
+  // GPT-6.2 Sol is a model Codex CLI 0.172 lists in its own catalog with Extra
+  // High, Fast and Ultrafast; Synara's static table does not know it.
+  const sol = { provider: "codex", instanceId: "codex", model: "gpt-6.2-sol" } as const;
+  const savedSol = {
+    ...DEFAULT_SERVER_SETTINGS_VIEW,
+    compileRepairModelSelection: {
+      ...sol,
+      options: { reasoningEffort: "xhigh", serviceTier: "ultrafast" },
+    },
+    textGenerationModelSelection: { ...sol, options: { reasoningEffort: "xhigh", fastMode: true } },
+  } as typeof DEFAULT_SERVER_SETTINGS_VIEW;
+
+  it("mirrors a catalog-only effort and speed without dropping them", () => {
+    const mirrored = serverSettingsToAppSettings(savedSol);
+    expect(mirrored).toMatchObject({
+      compileRepairEffort: "xhigh",
+      compileRepairSpeed: "ultrafast",
+      compileRepairProviderInstanceId: "codex",
+      textGenerationEffort: "xhigh",
+      textGenerationSpeed: "fast",
+    });
+  });
+
+  it("saves what Settings chose from the catalog, Ultrafast as the Codex service tier", () => {
+    expect(
+      appSettingsPatchToServerSettingsPatch(
+        {
+          compileRepairModel: "gpt-6.2-sol",
+          compileRepairEffort: "xhigh",
+          compileRepairSpeed: "ultrafast",
+        },
+        DEFAULT_SERVER_SETTINGS_VIEW,
+      ).compileRepairModelSelection,
+    ).toEqual({ ...sol, options: { reasoningEffort: "xhigh", serviceTier: "ultrafast" } });
+  });
+
+  it("keeps the saved effort when a patch changes only the speed", () => {
+    expect(
+      appSettingsPatchToServerSettingsPatch({ textGenerationSpeed: undefined }, savedSol)
+        .textGenerationModelSelection,
+    ).toEqual({ ...sol, options: { reasoningEffort: "xhigh" } });
+    expect(
+      appSettingsPatchToServerSettingsPatch({ compileRepairEffort: "high" }, savedSol)
+        .compileRepairModelSelection,
+    ).toEqual({ ...sol, options: { reasoningEffort: "high", serviceTier: "ultrafast" } });
+  });
+
+  it("checks values carried onto another model, which Settings did not narrow", () => {
+    // GPT-5.4 has no Ultrafast in the static table, so the carried tier goes.
+    expect(
+      appSettingsPatchToServerSettingsPatch({ compileRepairModel: "gpt-5.4" }, savedSol)
+        .compileRepairModelSelection,
+    ).toEqual({
+      provider: "codex",
+      instanceId: "codex",
+      model: "gpt-5.4",
+      options: { reasoningEffort: "xhigh" },
+    });
+  });
+
+  it("sends the Git writing effort and speed with the Git panel's selection", () => {
+    expect(
+      gitWritingModelSelection({
+        textGenerationProvider: "codex",
+        textGenerationProviderInstanceId: "codex",
+        textGenerationModel: "gpt-6.2-sol",
+        textGenerationEffort: "xhigh",
+        textGenerationSpeed: "ultrafast",
+      }),
+    ).toEqual({ ...sol, options: { reasoningEffort: "xhigh", serviceTier: "ultrafast" } });
+    // Another provider keeps the static check: Sonnet has no Fast speed.
+    expect(
+      gitWritingModelSelection({
+        textGenerationProvider: "claudeAgent",
+        textGenerationProviderInstanceId: "claudeAgent",
+        textGenerationModel: "claude-sonnet-4-6",
+        textGenerationEffort: "low",
+        textGenerationSpeed: "fast",
+      }),
+    ).toEqual({
+      provider: "claudeAgent",
+      instanceId: "claudeAgent",
+      model: "claude-sonnet-4-6",
+      options: { effort: "low" },
+    });
+  });
+
+  it("returns proofreading to the Git writing model when its override is cleared", () => {
+    expect(
+      appSettingsPatchToServerSettingsPatch(
+        {
+          proofreadProvider: undefined,
+          proofreadProviderInstanceId: undefined,
+          proofreadModel: undefined,
+        },
+        {
+          ...savedSol,
+          proofreadModelSelection: { ...sol, options: { reasoningEffort: "low" } },
+        } as never,
+      ),
+    ).toEqual({ proofreadModelSelection: null });
   });
 });
 
