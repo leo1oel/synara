@@ -23,7 +23,11 @@ import {
   type ServerUpdateSettingsInput,
   type ServerUpdateSettingsResult,
 } from "@synara/contracts";
-import { sanitizeTaskModelOptions, type TaskModelPath } from "@synara/shared/model";
+import {
+  sanitizeTaskModelOptions,
+  taskModelOptionsUseDiscoveredCatalog,
+  type TaskModelPath,
+} from "@synara/shared/model";
 import type { DeepPartial } from "@synara/shared/Struct";
 import {
   BUILT_IN_PROVIDER_KINDS,
@@ -622,9 +626,18 @@ function prepareLegacyProviderImport(
  * without that level, or without fast mode) runs the task at its own defaults
  * instead of failing it, so the unsupported option is dropped here, once, on
  * the way in and on the way out of the settings file.
+ *
+ * Codex is the exception: what its models offer comes from the instance's
+ * discovered catalog (Codex's model/list), which the settings file cannot
+ * consult and which may not be fetched yet when it loads. The static table
+ * does not know models the CLI ships later (it would drop Extra High or
+ * Ultrafast on them), so a Codex task keeps its values here, already checked
+ * for shape by the Codex options schema; Settings offers and narrows them
+ * against that catalog when the writer picks a model.
  */
 export function withSanitizedTaskModelSelections(settings: ServerSettings): ServerSettings {
   const sanitize = (selection: ModelSelection, path: TaskModelPath): ModelSelection => {
+    if (taskModelOptionsUseDiscoveredCatalog(selection.provider)) return selection;
     const options = sanitizeTaskModelOptions({
       provider: selection.provider,
       model: selection.model,

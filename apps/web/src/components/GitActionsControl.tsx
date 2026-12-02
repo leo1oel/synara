@@ -3,7 +3,6 @@
 // Layer: Header action control
 // Depends on: git React Query hooks, native shell bridges, and shared picker/menu primitives.
 
-import { DEFAULT_GIT_TEXT_GENERATION_MODEL } from "@synara/contracts";
 import type {
   GitActionProgressEvent,
   GitActionProgressPhase,
@@ -49,7 +48,7 @@ import {
   type GitCreatePrDialogBrowserRequest,
   type GitCreatePrDialogSubmission,
 } from "./GitCreatePrDialog";
-import { getProviderStartOptions, useAppSettings } from "~/appSettings";
+import { getProviderStartOptions, gitWritingModelSelection, useAppSettings } from "~/appSettings";
 import { formatClockDuration } from "~/session-logic";
 import { Button } from "~/components/ui/button";
 import { ButtonGroup, ButtonGroupSeparator } from "~/components/ui/button-group";
@@ -327,16 +326,20 @@ export default function GitActionsControl({
     [settings],
   );
   const gitTextGenerationModelSelection = useMemo(
-    (): ModelSelection => ({
-      provider: settings.textGenerationProvider ?? "codex",
-      instanceId:
-        settings.textGenerationProviderInstanceId ?? settings.textGenerationProvider ?? "codex",
-      model: settings.textGenerationModel ?? DEFAULT_GIT_TEXT_GENERATION_MODEL,
-    }),
+    (): ModelSelection =>
+      gitWritingModelSelection({
+        textGenerationProvider: settings.textGenerationProvider,
+        textGenerationProviderInstanceId: settings.textGenerationProviderInstanceId,
+        textGenerationModel: settings.textGenerationModel,
+        textGenerationEffort: settings.textGenerationEffort,
+        textGenerationSpeed: settings.textGenerationSpeed,
+      }),
     [
+      settings.textGenerationEffort,
       settings.textGenerationModel,
       settings.textGenerationProvider,
       settings.textGenerationProviderInstanceId,
+      settings.textGenerationSpeed,
     ],
   );
   // Shell-only slice: the full derived Thread gets a new reference on every

@@ -275,6 +275,62 @@ describe("ServerSettingsService", () => {
     });
   });
 
+  it("keeps a Codex task's catalog-only effort and speed across restart", async () => {
+    // GPT-6.2 Sol comes from Codex's own model/list (Extra High, Fast and
+    // Ultrafast); the static table does not know it, and the settings file
+    // loads before that catalog is fetched.
+    const result = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        const config = yield* ServerConfig;
+        yield* service.start;
+        yield* service.updateSettings({
+          compileRepairModelSelection: {
+            provider: "codex",
+            model: "gpt-6.2-sol",
+            options: { reasoningEffort: "xhigh", serviceTier: "ultrafast" },
+          },
+          textGenerationModelSelection: {
+            provider: "codex",
+            model: "gpt-6.2-astra",
+            options: { reasoningEffort: "xhigh", fastMode: true },
+          },
+          proofreadModelSelection: {
+            provider: "codex",
+            model: "gpt-6.2-sol",
+            options: { reasoningEffort: "max", serviceTier: "ultrafast" },
+          },
+        });
+        const restarted = yield* Effect.gen(function* () {
+          const next = yield* ServerSettingsService;
+          yield* next.start;
+          return yield* next.getSettings;
+        }).pipe(
+          Effect.provide(
+            ServerSettingsLive.pipe(
+              Layer.provide(Layer.merge(NodeServices.layer, Layer.succeed(ServerConfig, config))),
+            ),
+          ),
+        );
+        return { restarted };
+      }),
+    );
+    expect(result.restarted.compileRepairModelSelection).toEqual({
+      provider: "codex",
+      instanceId: "codex",
+      model: "gpt-6.2-sol",
+      options: { reasoningEffort: "xhigh", serviceTier: "ultrafast" },
+    });
+    expect(result.restarted.textGenerationModelSelection.options).toEqual({
+      reasoningEffort: "xhigh",
+      fastMode: true,
+    });
+    expect(result.restarted.proofreadModelSelection?.options).toEqual({
+      reasoningEffort: "max",
+      serviceTier: "ultrafast",
+    });
+  });
+
   it("drops an effort or a speed the chosen model cannot take", async () => {
     const result = await runWithSettings(
       Effect.gen(function* () {
