@@ -88,7 +88,7 @@ export const makeLatticeFolderAccessTools = (options: {
       definition: {
         name: "request_folder_access",
         description:
-          "Ask the user to let you read a folder outside the active Lattice project. Call it before you read a file or folder outside the project that the user did not name, did not attach, and that is not under a folder in readableFolders of <lattice_active_context>. For a file, Lattice asks about the folder that holds it. The user chooses: once (read it for this request only), always (Lattice adds the folder to readableFolders for this project), or denied (do not read it, and do not try another way). pending means the user has not answered yet: tell them Lattice is asking, stop, and call this again with the same path after they answer. A grant is for reading only and never allows writing there.",
+          "Ask the user to let you read a folder outside the active Lattice project. Call it before you read a file or folder outside the project that the user did not name, did not attach, and that is not under a folder in readableFolders of <lattice_active_context>. For a file, Lattice asks about the folder that holds it. The user chooses: once (read it for this request only), always (Lattice adds the folder to readableFolders for this project), or denied (do not read it, and do not try another way). pending means the user has not answered yet: tell them Lattice is asking, stop, and call this again with the same path on the user's next message, not before. A grant is for reading only and never allows writing there.",
         inputSchema: {
           type: "object",
           properties: {
