@@ -27,9 +27,12 @@ describe("Lattice model boundary", () => {
       const { renderSynaraHarnessPolicy } = await import("./harnessPolicy.ts");
       const policy = renderSynaraHarnessPolicy({ gatewayControlAvailable });
       expect(policy).not.toContain("project boundary");
-      expect(policy).toContain("read only the files and folders the user names");
+      expect(policy).toContain("the user names in this conversation");
       expect(policy).toContain("files attached to their messages");
+      expect(policy).toContain("Do not browse, search, or read anything else outside the project");
+      expect(policy).toContain("files the project's sources reference by path");
       expect(policy).toContain("never refuse it as outside the project");
+      expect(policy).toContain("a fresh directory under the system temporary directory");
       expect(policy).toContain("so the user can approve it");
       expect(policy).toContain("Never create, edit, move, or delete anything outside the project");
     },
