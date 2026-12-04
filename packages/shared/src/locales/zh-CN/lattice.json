@@ -781,6 +781,7 @@
   "thisWillMergeIntoUsing": "这会以{{method}}方式把 #{{number}} 合并到 {{branch}}。",
   "thisWillMergeUsing": "这会以{{method}}方式合并 #{{number}}。",
   "toWorkOnASinglePassageSelect": "只想改其中一段？在编辑器里选中它即可",
+  "dropAnyFileToAttachIt": "任何文件都可以拖进来作为附件，项目以外的也行，比如 Zotero 里的 PDF",
   "tokensUsedSoFar": "目前已用 {{tokens}} 个 token",
   "tooManyChangesToPreviewAtOnce": "更改太多，无法一次预览。打开文件即可加载它的更改。",
   "tools": "{{count}} 个工具",

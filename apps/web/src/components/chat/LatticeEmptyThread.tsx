@@ -300,6 +300,15 @@ export const LatticeEmptyThread = memo(function LatticeEmptyThread({
                 : t("lattice:toWorkOnASinglePassageSelect")}
             </p>
           ) : null}
+          {/* Only where there is room: the fit pass steps down past it. */}
+          {density === "full" ? (
+            <p
+              data-testid="lattice-empty-thread-attach-hint"
+              className="mt-1 text-[12.5px] leading-[18px] text-balance break-keep text-muted-foreground"
+            >
+              {t("lattice:dropAnyFileToAttachIt")}
+            </p>
+          ) : null}
           {showChip && selectionPlace ? (
             <div
               data-testid="lattice-empty-thread-selection"
