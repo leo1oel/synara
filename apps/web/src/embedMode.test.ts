@@ -1042,6 +1042,33 @@ describe("Lattice embed mode", () => {
     ).toBeNull();
   });
 
+  it("carries the folders the user lets the Agent read, and refuses a malformed list", () => {
+    installBrowserStubs();
+    initializeEmbedMode();
+    const config = readEmbedMode()!;
+    const context = {
+      type: LATTICE_HOST_CONTEXT,
+      version: 1,
+      workspaceRoot: "/Users/me/paper/",
+      activeSurface: "editor",
+      editor: { path: "main.tex", line: 1, column: 0 },
+      readableFolders: ["/Users/me/Zotero/storage/XZNA6DVR", "/Users/me/StyleSSP"],
+    };
+    const read = (data: unknown) =>
+      readLatticeHostContextMessage(
+        { source: window.parent, origin: "http://localhost:1420", data } as MessageEvent,
+        config,
+      );
+    expect(read(context)).toEqual(context);
+    expect(read({ ...context, readableFolders: [] })).toEqual({ ...context, readableFolders: [] });
+    expect(read({ ...context, readableFolders: "/Users/me/StyleSSP" })).toBeNull();
+    expect(read({ ...context, readableFolders: [""] })).toBeNull();
+    expect(read({ ...context, readableFolders: [42] })).toBeNull();
+    expect(
+      read({ ...context, readableFolders: Array.from({ length: 65 }, (_, i) => `/f/${i}`) }),
+    ).toBeNull();
+  });
+
   it("accepts live host context only from the configured Lattice workspace", () => {
     const { postMessage } = installBrowserStubs();
     initializeEmbedMode();

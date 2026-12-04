@@ -152,6 +152,7 @@ import {
 import { makeLatticeLiteratureTools } from "../latticeLiteratureTools.ts";
 import { makeLatticeCanvasTools } from "../latticeCanvasTools.ts";
 import { makeLatticeFigureTools } from "../latticeFigureTools.ts";
+import { makeLatticeFolderAccessTools } from "../latticeFolderAccessTools.ts";
 import { makeLatticePresentationTools } from "../latticePresentationTools.ts";
 import { makeLatticeSpreadsheetTools } from "../latticeSpreadsheetTools.ts";
 import { makeLatticeProjectDocumentTools } from "../latticeProjectDocumentTools.ts";
@@ -1647,6 +1648,10 @@ export const makeAgentGateway = Effect.gen(function* () {
     ACTIVE_AGENT_HOST_PROFILE.id === "lattice"
       ? yield* makeLatticeFigureTools({ resolveWorkspaceRoot: resolveLatticeWorkspaceRoot })
       : [];
+  const latticeFolderAccessTools =
+    ACTIVE_AGENT_HOST_PROFILE.id === "lattice"
+      ? yield* makeLatticeFolderAccessTools({ resolveWorkspaceRoot: resolveLatticeWorkspaceRoot })
+      : [];
 
   const kanbanTools = makeAgentGatewayKanbanTools({
     snapshotQuery,
@@ -1857,6 +1862,7 @@ export const makeAgentGateway = Effect.gen(function* () {
     ...latticeEditorCommentsTools,
     ...latticePresentationTools,
     ...latticeFigureTools,
+    ...latticeFolderAccessTools,
     // Same switch as the todo.* RPCs: a build without Tasks offers agents no to-do tools.
     ...(isServerBetaFeatureEnabled("tasks") ? todoTools : []),
     // Shared policy enables inline visuals in both Stable and Beta.
