@@ -38,6 +38,21 @@ describe("Lattice model boundary", () => {
     },
   );
 
+  it("sends reads beyond what the user named through request_folder_access when the session has it", async () => {
+    vi.stubEnv("AGENT_HOST_PROFILE", "lattice");
+    const { renderSynaraHarnessPolicy } = await import("./harnessPolicy.ts");
+    const scoped = renderSynaraHarnessPolicy({ gatewayControlAvailable: true });
+    expect(scoped).toContain("readableFolders of <lattice_active_context>");
+    expect(scoped).toContain(
+      "read anything else outside the project unless request_folder_access grants it",
+    );
+    expect(scoped).toContain("first call request_folder_access");
+    expect(scoped).toContain("A grant is for reading only.");
+    const unscoped = renderSynaraHarnessPolicy({ gatewayControlAvailable: false });
+    expect(unscoped).toContain("readableFolders of <lattice_active_context>");
+    expect(unscoped).not.toContain("request_folder_access");
+  });
+
   it("removes upstream branding from provider prompts and MCP identity", async () => {
     vi.stubEnv("AGENT_HOST_PROFILE", "lattice");
     const [

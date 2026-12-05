@@ -169,6 +169,8 @@ export interface LatticeHostContextSnapshot {
     updatedAt: string;
   };
   editorComments?: LatticeEditorCommentsSnapshot;
+  /** Folders outside the project the user lets the Agent read; absent from older Lattice builds. */
+  readableFolders?: string[];
 }
 
 export interface LatticePresentationComment {
@@ -648,6 +650,9 @@ export function readLatticeHostContextRefreshFailedMessage(
     : null;
 }
 
+/** Lattice's own cap on the folders a project lets the Agent read (`agent_read_folders.rs`). */
+const MAX_READABLE_FOLDERS = 64;
+
 export function readLatticeHostContextMessage(
   event: MessageEvent,
   config: EmbedModeConfig,
@@ -674,6 +679,13 @@ export function readLatticeHostContextMessage(
     return null;
   }
   if (value.requestId !== undefined && !nonEmptyBoundedString(value.requestId, 128)) return null;
+  if (
+    value.readableFolders !== undefined &&
+    (!Array.isArray(value.readableFolders) ||
+      value.readableFolders.length > MAX_READABLE_FOLDERS ||
+      !value.readableFolders.every((folder) => nonEmptyBoundedString(folder, 4_096)))
+  )
+    return null;
 
   const editor = value.editor;
   if (editor !== undefined) {

@@ -2,8 +2,10 @@ import { ServiceMap } from "effect";
 import type { Effect } from "effect";
 
 // The channel carries every host-rendered preview back as an image: a page
-// of an Open Slide deck, and a LaTeX figure typeset on its own.
-export type LatticePresentationAction = "preview_page" | "preview_figure";
+// of an Open Slide deck, and a LaTeX figure typeset on its own. It also
+// carries the one host question that answers within a deadline: whether the
+// user lets the Agent read a folder outside the project.
+export type LatticePresentationAction = "preview_page" | "preview_figure" | "request_folder_access";
 
 export interface LatticePresentationRequest {
   readonly id: string;

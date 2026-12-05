@@ -781,6 +781,7 @@
   "thisWillMergeIntoUsing": "This will merge #{{number}} into {{branch}} using {{method}}.",
   "thisWillMergeUsing": "This will merge #{{number}} using {{method}}.",
   "toWorkOnASinglePassageSelect": "To work on a single passage, select it in the editor",
+  "dropAnyFileToAttachIt": "Drop any file here to attach it, even one outside the project, such as a PDF from Zotero",
   "tokensUsedSoFar": "{{tokens}} tokens used so far",
   "tooManyChangesToPreviewAtOnce": "Too many changes to preview at once. Open a file to load its change.",
   "tools": "{{count}} tools",

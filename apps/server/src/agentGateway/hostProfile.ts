@@ -94,6 +94,7 @@ const LATTICE_NATIVE_TOOL_NAMES = new Set([
   "read_editor_comments",
   "preview_presentation_page",
   "preview_latex_figure",
+  "request_folder_access",
   "device_list",
   "device_boot",
   "device_configure",
