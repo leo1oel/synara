@@ -15,6 +15,9 @@ import {
   formatModelDisplayName,
   sanitizeTaskModelOptions,
   taskModelEffortOptions,
+  taskModelOptionsUseDiscoveredCatalog,
+  taskModelSpeed,
+  taskModelSpeedOptions,
   taskModelSupportsFast,
   getClaudeContextWindowSuffix,
   getDefaultAutoCompactWindow,
@@ -1378,6 +1381,60 @@ describe("task model options", () => {
     // Haiku offers neither.
     expect(taskModelEffortOptions("claudeAgent", "claude-haiku-4-5", "agent-turn")).toEqual([]);
     expect(taskModelSupportsFast("claudeAgent", "claude-haiku-4-5", "agent-turn")).toBe(false);
+  });
+
+  it("reads a Codex model's options from the capabilities its catalog discovered", () => {
+    // Codex CLI 0.172 lists GPT-6.2 Sol with Extra High, Fast and Ultrafast;
+    // the static table does not know the model at all.
+    const sol = {
+      reasoningEffortLevels: [
+        { value: "high", label: "High" },
+        { value: "xhigh", label: "Extra High" },
+      ],
+      promptInjectedEffortLevels: [],
+      supportsFastMode: true,
+      supportsUltrafastMode: true,
+    };
+    expect(taskModelOptionsUseDiscoveredCatalog("codex")).toBe(true);
+    expect(taskModelOptionsUseDiscoveredCatalog("claudeAgent")).toBe(false);
+    expect(taskModelEffortOptions("codex", "gpt-6.2-sol", "agent-turn")).toEqual([]);
+    expect(
+      taskModelEffortOptions("codex", "gpt-6.2-sol", "text-generation", sol).map((o) => o.value),
+    ).toEqual(["high", "xhigh"]);
+    expect(taskModelSpeedOptions("codex", "gpt-6.2-sol", "agent-turn", sol)).toEqual([
+      "fast",
+      "ultrafast",
+    ]);
+    // Astra: Fast only.
+    expect(
+      taskModelSpeedOptions("codex", "gpt-6.2-astra", "text-generation", {
+        ...sol,
+        supportsUltrafastMode: false,
+      }),
+    ).toEqual(["fast"]);
+    // Ultrafast is a Codex service tier; another provider never offers it.
+    expect(taskModelSpeedOptions("claudeAgent", "claude-fable-5-2", "agent-turn", sol)).toEqual([
+      "fast",
+    ]);
+    const input = { provider: "codex" as const, model: "gpt-6.2-sol", path: "agent-turn" as const };
+    expect(
+      sanitizeTaskModelOptions({
+        ...input,
+        capabilities: sol,
+        options: { reasoningEffort: "xhigh", serviceTier: "ultrafast", fastMode: true },
+      }),
+    ).toEqual({ reasoningEffort: "xhigh", serviceTier: "ultrafast" });
+    expect(
+      taskModelSpeed({ ...input, capabilities: sol, options: { serviceTier: "ultrafast" } }),
+    ).toBe("ultrafast");
+    // A model without Ultrafast runs at its own speed rather than falling back to Fast.
+    expect(
+      sanitizeTaskModelOptions({
+        ...input,
+        capabilities: { ...sol, supportsUltrafastMode: false },
+        options: { reasoningEffort: "xhigh", serviceTier: "ultrafast" },
+      }),
+    ).toEqual({ reasoningEffort: "xhigh" });
   });
 
   it("sanitizes a task's options to what the model can take, or nothing", () => {

@@ -15,12 +15,14 @@ import {
   getDefaultEffort,
   getModelCapabilities,
   normalizeModelSlug,
+  taskModelOptionsUseDiscoveredCatalog,
   trimOrNull,
+  type TaskModelCapabilities,
 } from "@synara/shared/model";
 import { normalizeCursorModelVariantBaseId } from "../../cursorModelVariants";
 import { normalizeClaudeModelOptionSlug } from "../../providerModelOptions";
 
-function runtimeEffortLabel(value: string): string {
+export function runtimeEffortLabel(value: string): string {
   switch (value) {
     case "none":
       return "None";
@@ -215,5 +217,29 @@ export function getRuntimeAwareModelCapabilities(input: {
           ),
         }
       : {}),
+  };
+}
+
+/**
+ * What a Settings task (Git writing, proofreading, compile repair) may choose
+ * on `model`, from the discovered catalog of the instance it runs on. Undefined
+ * leaves the task on the static table: a provider whose task options do not
+ * follow its catalog, or a model the catalog has not listed (yet).
+ */
+export function getTaskModelRuntimeCapabilities(input: {
+  provider: ProviderKind;
+  model: string | null | undefined;
+  runtimeModels: ReadonlyArray<ProviderModelDescriptor> | null | undefined;
+}): TaskModelCapabilities | undefined {
+  if (!taskModelOptionsUseDiscoveredCatalog(input.provider)) return undefined;
+  const runtimeModel = resolveRuntimeModelDescriptor(input);
+  if (!runtimeModel) return undefined;
+  return {
+    ...getRuntimeAwareModelCapabilities({
+      provider: input.provider,
+      model: input.model,
+      runtimeModel,
+    }),
+    supportsUltrafastMode: runtimeModel.supportsUltrafastMode === true,
   };
 }

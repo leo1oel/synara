@@ -84,6 +84,7 @@ import {
   buildCodexTextGenerationRuntimeConfig,
   CodexTextGenerationAuthError,
   type CodexTextGenerationConfig,
+  type CodexTextGenerationRunOptions,
   CodexTextGenerationConfigError,
   prepareCodexTextGenerationAuthSnapshot,
   writePrivateFileString,
@@ -435,6 +436,7 @@ const makeCodexTextGeneration = Effect.gen(function* () {
     config: CodexTextGenerationConfig,
     authSource: CodexPreparedAuthSource,
     selectedModel: string,
+    runOptions: CodexTextGenerationRunOptions,
   ): Effect.Effect<
     {
       readonly homePath: string;
@@ -463,7 +465,7 @@ const makeCodexTextGeneration = Effect.gen(function* () {
       const modelCatalogPath = path.join(homePath, "models.json");
       yield* writePrivateFileString(
         modelCatalogPath,
-        buildCodexTextGenerationModelCatalog(selectedModel),
+        buildCodexTextGenerationModelCatalog(selectedModel, runOptions),
       ).pipe(
         Effect.mapError(
           (cause) =>
@@ -669,11 +671,16 @@ const makeCodexTextGeneration = Effect.gen(function* () {
         const selectedModel =
           resolveCodexModel(model, modelSelection) ?? DEFAULT_GIT_TEXT_GENERATION_MODEL;
         const serviceTier = resolveCodexServiceTier(modelSelection);
+        const effectiveReasoningEffort = resolveCodexReasoningEffort(reasoningEffort);
         const isolatedCodexHome = yield* prepareIsolatedCodexHome(
           operation,
           isolatedConfig,
           authTracking.authSource,
           selectedModel,
+          {
+            reasoningEffort: effectiveReasoningEffort,
+            ...(serviceTier === "fast" || serviceTier === "ultrafast" ? { serviceTier } : {}),
+          },
         );
 
         const runCodexCommand = Effect.gen(function* () {
@@ -717,7 +724,7 @@ const makeCodexTextGeneration = Effect.gen(function* () {
             selectedModel,
             ...buildCodexTextGenerationCliConfigArgs(isolatedCodexHome.modelCatalogPath),
             "--config",
-            `model_reasoning_effort="${resolveCodexReasoningEffort(reasoningEffort)}"`,
+            `model_reasoning_effort="${effectiveReasoningEffort}"`,
             // A task that asked for fast speed runs the turn on Codex's faster
             // service tier; without one the CLI keeps its own.
             ...(serviceTier === "fast" || serviceTier === "ultrafast"
@@ -818,6 +825,7 @@ const makeCodexTextGeneration = Effect.gen(function* () {
       ...(input.model ? { model: input.model } : {}),
       ...(input.modelSelection ? { modelSelection: input.modelSelection } : {}),
       ...(input.providerOptions ? { providerOptions: input.providerOptions } : {}),
+      reasoningEffort: settingsTaskReasoningEffort(input.modelSelection),
     }).pipe(
       Effect.map(
         (generated) =>
@@ -851,6 +859,7 @@ const makeCodexTextGeneration = Effect.gen(function* () {
       ...(input.model ? { model: input.model } : {}),
       ...(input.modelSelection ? { modelSelection: input.modelSelection } : {}),
       ...(input.providerOptions ? { providerOptions: input.providerOptions } : {}),
+      reasoningEffort: settingsTaskReasoningEffort(input.modelSelection),
     }).pipe(
       Effect.map(
         (generated) =>
@@ -876,6 +885,7 @@ const makeCodexTextGeneration = Effect.gen(function* () {
       ...(input.model ? { model: input.model } : {}),
       ...(input.modelSelection ? { modelSelection: input.modelSelection } : {}),
       ...(input.providerOptions ? { providerOptions: input.providerOptions } : {}),
+      reasoningEffort: settingsTaskReasoningEffort(input.modelSelection),
     }).pipe(
       Effect.map(
         (generated) =>
@@ -1053,6 +1063,7 @@ const makeCodexTextGeneration = Effect.gen(function* () {
       ...(input.model ? { model: input.model } : {}),
       ...(input.modelSelection ? { modelSelection: input.modelSelection } : {}),
       ...(input.providerOptions ? { providerOptions: input.providerOptions } : {}),
+      reasoningEffort: settingsTaskReasoningEffort(input.modelSelection),
     }).pipe(Effect.map((generated) => ({ text: generated.text.trim() })));
   };
 
@@ -1102,6 +1113,19 @@ function resolveCodexAccountId(
 }
 
 const CODEX_REASONING_EFFORT_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/iu;
+
+/**
+ * The effort a Settings task (Git writing, proofreading) chose in its model
+ * selection. Chat-owned operations (titles, recaps, branch names) run on the
+ * chat's own selection and keep the Git-writing default instead.
+ */
+function settingsTaskReasoningEffort(
+  modelSelection: BranchNameGenerationInput["modelSelection"] | undefined,
+): string | undefined {
+  return modelSelection?.provider === "codex"
+    ? getModelSelectionStringOptionValue(modelSelection, "reasoningEffort")
+    : undefined;
+}
 
 // The value is interpolated into a TOML string passed on the command line, so
 // anything but a plain effort identifier falls back to the Git-writing default.

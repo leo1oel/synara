@@ -1120,16 +1120,52 @@ export function taskModelEffortOptionId(provider: ProviderKind): string {
   return reasoningDescriptorId(provider);
 }
 
+/**
+ * What a task can choose on its model. The static catalog answers by default;
+ * a provider whose models are discovered at runtime (Codex's model/list) passes
+ * the selected instance's discovered capabilities instead, since the static
+ * table does not know models the CLI ships after Synara was built.
+ */
+export type TaskModelCapabilities = Pick<
+  ModelCapabilities,
+  "reasoningEffortLevels" | "promptInjectedEffortLevels" | "supportsFastMode"
+> & {
+  /** Codex's own Ultrafast service tier, separate from Fast. */
+  readonly supportsUltrafastMode?: boolean;
+};
+
+/**
+ * Whether this provider's task options are checked against the selected
+ * instance's discovered catalog rather than the static table. Only there do
+ * the stored values survive a settings load untouched: the catalog may not be
+ * fetched yet, and the static table would drop what it does not know.
+ */
+export function taskModelOptionsUseDiscoveredCatalog(provider: ProviderKind): boolean {
+  return provider === "codex";
+}
+
+/** A task's speed beside its model's default: Fast, or Codex's Ultrafast tier. */
+export type TaskModelSpeed = "fast" | "ultrafast";
+
+function taskModelCapabilities(
+  provider: ProviderKind,
+  model: string | null | undefined,
+  capabilities: TaskModelCapabilities | undefined,
+): TaskModelCapabilities {
+  return capabilities ?? getModelCapabilities(provider, model);
+}
+
 /** The effort levels a task may use on this model; none when it has no choice. */
 export function taskModelEffortOptions(
   provider: ProviderKind,
   model: string | null | undefined,
   path: TaskModelPath,
+  capabilities?: TaskModelCapabilities,
 ): readonly EffortOption[] {
   if (path === "text-generation" && !TEXT_GENERATION_EFFORT_PROVIDERS.has(provider)) {
     return [];
   }
-  const caps = getModelCapabilities(provider, model);
+  const caps = taskModelCapabilities(provider, model, capabilities);
   if (path === "agent-turn") {
     return caps.reasoningEffortLevels;
   }
@@ -1139,16 +1175,34 @@ export function taskModelEffortOptions(
   return caps.reasoningEffortLevels.filter((option) => !injected.has(option.value));
 }
 
+/** The speeds this task can run the model at, beside its default. */
+export function taskModelSpeedOptions(
+  provider: ProviderKind,
+  model: string | null | undefined,
+  path: TaskModelPath,
+  capabilities?: TaskModelCapabilities,
+): readonly TaskModelSpeed[] {
+  if (path === "text-generation" && !TEXT_GENERATION_FAST_PROVIDERS.has(provider)) {
+    return [];
+  }
+  const caps = taskModelCapabilities(provider, model, capabilities);
+  return [
+    ...(caps.supportsFastMode ? (["fast"] as const) : []),
+    // Only Codex's options carry a service tier, on both launch paths.
+    ...(provider === "codex" && caps.supportsUltrafastMode === true
+      ? (["ultrafast"] as const)
+      : []),
+  ];
+}
+
 /** Whether this task can run the model fast. */
 export function taskModelSupportsFast(
   provider: ProviderKind,
   model: string | null | undefined,
   path: TaskModelPath,
+  capabilities?: TaskModelCapabilities,
 ): boolean {
-  if (path === "text-generation" && !TEXT_GENERATION_FAST_PROVIDERS.has(provider)) {
-    return false;
-  }
-  return getModelCapabilities(provider, model).supportsFastMode;
+  return taskModelSpeedOptions(provider, model, path, capabilities).includes("fast");
 }
 
 export type TaskModelOptionInput = {
@@ -1156,6 +1210,7 @@ export type TaskModelOptionInput = {
   readonly model: string | null | undefined;
   readonly path: TaskModelPath;
   readonly options: unknown;
+  readonly capabilities?: TaskModelCapabilities | undefined;
 };
 
 /** The effort a task asks for, when its model still offers it. */
@@ -1165,19 +1220,51 @@ export function taskModelEffort(input: TaskModelOptionInput): string | undefined
     taskModelEffortOptionId(input.provider),
   );
   return typeof value === "string" &&
-    taskModelEffortOptions(input.provider, input.model, input.path).some(
+    taskModelEffortOptions(input.provider, input.model, input.path, input.capabilities).some(
       (option) => option.value === value,
     )
     ? value
     : undefined;
 }
 
+/** The speed a task's options ask for, whether or not its model can run it. */
+export function requestedTaskModelSpeed(
+  provider: ProviderKind,
+  options: unknown,
+): TaskModelSpeed | undefined {
+  const selections = options as ProviderOptionSelectionsInput;
+  // Codex's Ultrafast tier wins over fastMode, as it does at launch.
+  if (
+    provider === "codex" &&
+    providerOptionSelectionValue(selections, "serviceTier") === "ultrafast"
+  ) {
+    return "ultrafast";
+  }
+  return providerOptionSelectionValue(selections, "fastMode") === true ? "fast" : undefined;
+}
+
+/** The speed a task asks for, when its model and path can run it. */
+export function taskModelSpeed(input: TaskModelOptionInput): TaskModelSpeed | undefined {
+  const speed = requestedTaskModelSpeed(input.provider, input.options);
+  return speed &&
+    taskModelSpeedOptions(input.provider, input.model, input.path, input.capabilities).includes(
+      speed,
+    )
+    ? speed
+    : undefined;
+}
+
 /** Whether a task asks for fast speed, when its model and path can run it. */
 export function taskModelFastMode(input: TaskModelOptionInput): boolean {
-  return (
-    providerOptionSelectionValue(input.options as ProviderOptionSelectionsInput, "fastMode") ===
-      true && taskModelSupportsFast(input.provider, input.model, input.path)
-  );
+  return taskModelSpeed(input) === "fast";
+}
+
+/** The provider options that ask for `speed`; none for the model's own. */
+export function taskModelSpeedOptionValues(
+  speed: TaskModelSpeed | null | undefined,
+): Record<string, unknown> {
+  if (speed === "ultrafast") return { serviceTier: "ultrafast" };
+  return speed === "fast" ? { fastMode: true } : {};
 }
 
 /**
@@ -1195,12 +1282,11 @@ export function sanitizeTaskModelOptions(
       : {};
   delete next[taskModelEffortOptionId(input.provider)];
   delete next.fastMode;
+  if (input.provider === "codex") delete next.serviceTier;
   const effort = taskModelEffort(input);
   if (effort) {
     next[taskModelEffortOptionId(input.provider)] = effort;
   }
-  if (taskModelFastMode(input)) {
-    next.fastMode = true;
-  }
+  Object.assign(next, taskModelSpeedOptionValues(taskModelSpeed(input)));
   return Object.keys(next).length > 0 ? next : undefined;
 }

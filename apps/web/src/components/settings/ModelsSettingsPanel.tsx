@@ -9,6 +9,7 @@ import {
   PROVIDER_DISPLAY_NAMES,
   MAX_SOURCE_CONTROL_CUSTOM_INSTRUCTIONS_LENGTH,
   type GitTextGenerationProvider,
+  type ProviderInstanceId,
   type ProviderKind,
   type SourceControlWritingStyle,
 } from "@synara/contracts";
@@ -19,9 +20,12 @@ import {
   taskModelEffort,
   taskModelEffortOptionId,
   taskModelEffortOptions,
-  taskModelFastMode,
-  taskModelSupportsFast,
+  taskModelSpeed,
+  taskModelSpeedOptions,
+  taskModelSpeedOptionValues,
+  type TaskModelCapabilities,
   type TaskModelPath,
+  type TaskModelSpeed,
 } from "@synara/shared/model";
 import { useQuery } from "@tanstack/react-query";
 import { useCallback, useMemo, useState } from "react";
@@ -38,6 +42,10 @@ import {
   patchCustomModels,
 } from "~/appSettings";
 import { isSynaraEmbedMode } from "~/embedMode";
+import {
+  getTaskModelRuntimeCapabilities,
+  runtimeEffortLabel,
+} from "~/components/chat/runtimeModelCapabilities";
 import { useProviderModelCatalog } from "~/hooks/useProviderModelCatalog";
 import { PlusIcon, XIcon } from "~/lib/icons";
 import { resolveProviderDiscoveryCwd } from "~/lib/providerDiscovery";
@@ -129,16 +137,17 @@ function isCustomModelEditorProvider(value: string | null): value is ProviderKin
 // Task efforts and speeds (Settings → Models: Git writing, proofreading, compile
 // repair). Each task keeps its own beside its model; a model that cannot take
 // one of them (no such effort level, no Fast speed) runs the task at its own
-// default instead, and the row says so.
+// default instead, and the row says so. What a Codex model offers comes from
+// the discovered catalog of the instance the task runs on.
 const TASK_OPTION_DEFAULT = "default";
-const TASK_OPTION_FAST = "fast";
 
 type TaskModelChoice = {
   readonly provider: ProviderKind;
   readonly model: string;
   readonly path: TaskModelPath;
   readonly effort: string | undefined;
-  readonly fastMode: boolean | undefined;
+  readonly speed: TaskModelSpeed | undefined;
+  readonly capabilities: TaskModelCapabilities | undefined;
 };
 
 /**
@@ -148,37 +157,45 @@ type TaskModelChoice = {
  */
 function narrowTaskModelChoice(choice: TaskModelChoice): {
   readonly effort: string | undefined;
-  readonly fastMode: boolean | undefined;
+  readonly speed: TaskModelSpeed | undefined;
 } {
   const requested: Record<string, unknown> = {
     ...(choice.effort ? { [taskModelEffortOptionId(choice.provider)]: choice.effort } : {}),
-    ...(choice.fastMode ? { fastMode: true } : {}),
+    ...taskModelSpeedOptionValues(choice.speed),
   };
-  const options = sanitizeTaskModelOptions({
-    provider: choice.provider,
-    model: choice.model,
-    path: choice.path,
-    options: requested,
-  });
   const input = {
     provider: choice.provider,
     model: choice.model,
     path: choice.path,
-    options,
+    capabilities: choice.capabilities,
   };
-  return { effort: taskModelEffort(input), fastMode: taskModelFastMode(input) || undefined };
+  const options = sanitizeTaskModelOptions({ ...input, options: requested });
+  return {
+    effort: taskModelEffort({ ...input, options }),
+    speed: taskModelSpeed({ ...input, options }),
+  };
 }
 
 /** What a task's two selects offer, and what the row says they mean. */
-function taskModelOptionHints(provider: ProviderKind, model: string, path: TaskModelPath): string {
+function taskModelOptionHints(
+  provider: ProviderKind,
+  model: string,
+  path: TaskModelPath,
+  capabilities: TaskModelCapabilities | undefined,
+): string {
   const effort =
-    taskModelEffortOptions(provider, model, path).length > 0
+    taskModelEffortOptions(provider, model, path, capabilities).length > 0
       ? t("lattice:atDefaultTheTaskUsesTheReasoningEffortTheModel")
       : t("lattice:thisModelHasNoReasoningEffortChoiceSoTheTaskRunsAtItsOwn");
-  const speed = taskModelSupportsFast(provider, model, path)
-    ? t("lattice:atDefaultTheTaskRunsAtTheModelsOwnSpeed")
-    : t("lattice:thisModelHasNoFastSpeedSoTheTaskRunsAtItsNormal");
+  const speed =
+    taskModelSpeedOptions(provider, model, path, capabilities).length > 0
+      ? t("lattice:atDefaultTheTaskRunsAtTheModelsOwnSpeed")
+      : t("lattice:thisModelHasNoFastSpeedSoTheTaskRunsAtItsNormal");
   return `${effort} ${speed}`;
+}
+
+function taskModelSpeedLabel(speed: TaskModelSpeed): string {
+  return speed === "ultrafast" ? t("chat:traitsPicker_ultrafast") : t("lattice:fast");
 }
 
 /** The effort and speed selects of one task, beside its model. */
@@ -188,14 +205,17 @@ function TaskModelOptionSelects(input: {
   readonly disabled?: boolean;
   readonly onChange: (next: {
     readonly effort: string | undefined;
-    readonly fastMode: boolean | undefined;
+    readonly speed: TaskModelSpeed | undefined;
   }) => void;
 }) {
-  const { provider, model, path, effort, fastMode } = input.choice;
-  const effortLevels = taskModelEffortOptions(provider, model, path);
-  const supportsFast = taskModelSupportsFast(provider, model, path);
-  const effortLabel =
-    effortLevels.find((level) => level.value === effort)?.label ?? t("lattice:modelDefault");
+  const { provider, model, path, effort, speed, capabilities } = input.choice;
+  const effortLevels = taskModelEffortOptions(provider, model, path, capabilities);
+  const speeds = taskModelSpeedOptions(provider, model, path, capabilities);
+  // A saved value the list does not show yet (the catalog is still loading)
+  // keeps its own name rather than reading as the default.
+  const effortLabel = effort
+    ? (effortLevels.find((level) => level.value === effort)?.label ?? runtimeEffortLabel(effort))
+    : t("lattice:modelDefault");
   // One task keeps two controls (effort, speed) where a settings row expects
   // one, so they travel together in their own slot: Lattice's embedded trailing
   // column is 170px, and a pair laid straight into it overflowed back over the
@@ -208,12 +228,12 @@ function TaskModelOptionSelects(input: {
         onValueChange={(value) =>
           input.onChange({
             effort: value === TASK_OPTION_DEFAULT ? undefined : value,
-            fastMode,
+            speed,
           })
         }
         ariaLabel={t("lattice:reasoningEffortFor", { value0: input.label })}
         triggerClassName="w-36"
-        valueContent={effortLevels.length === 0 ? t("lattice:modelDefault") : effortLabel}
+        valueContent={effortLabel}
       >
         <SelectItem value={TASK_OPTION_DEFAULT}>{t("lattice:modelDefault")}</SelectItem>
         {effortLevels.map((level) => (
@@ -223,15 +243,24 @@ function TaskModelOptionSelects(input: {
         ))}
       </SettingsSelectControl>
       <SettingsSelectControl
-        value={fastMode ? TASK_OPTION_FAST : TASK_OPTION_DEFAULT}
-        disabled={input.disabled || !supportsFast}
-        onValueChange={(value) => input.onChange({ effort, fastMode: value === TASK_OPTION_FAST })}
+        value={speed ?? TASK_OPTION_DEFAULT}
+        disabled={input.disabled || speeds.length === 0}
+        onValueChange={(value) =>
+          input.onChange({
+            effort,
+            speed: speeds.find((option) => option === value),
+          })
+        }
         ariaLabel={t("lattice:speedFor", { value0: input.label })}
         triggerClassName="w-32"
-        valueContent={fastMode ? t("lattice:fast") : t("lattice:modelDefault")}
+        valueContent={speed ? taskModelSpeedLabel(speed) : t("lattice:modelDefault")}
       >
         <SelectItem value={TASK_OPTION_DEFAULT}>{t("lattice:modelDefault")}</SelectItem>
-        <SelectItem value={TASK_OPTION_FAST}>{t("lattice:fast")}</SelectItem>
+        {speeds.map((option) => (
+          <SelectItem key={option} value={option}>
+            {taskModelSpeedLabel(option)}
+          </SelectItem>
+        ))}
       </SettingsSelectControl>
     </div>
   );
@@ -284,15 +313,17 @@ export function ModelsSettingsPanel({
     activeProjectCwd: null,
     serverCwd: serverConfigQuery.data?.cwd ?? null,
   });
-  const { modelOptionsByProviderInstance: gitWritingCatalogOptionsByInstance } =
-    useProviderModelCatalog({
-      selectedProvider: currentGitTextGenerationProvider,
-      selectedProviderInstanceId: currentGitTextGenerationInstanceId,
-      discoveryEnabled: active,
-      cwd: providerModelDiscoveryCwd,
-      modelHintByProvider: gitWritingModelHintByProvider,
-      prefetchProviders: GIT_TEXT_GENERATION_PROVIDERS,
-    });
+  const {
+    modelOptionsByProviderInstance: gitWritingCatalogOptionsByInstance,
+    runtimeModelsByProviderInstance: gitWritingRuntimeModelsByInstance,
+  } = useProviderModelCatalog({
+    selectedProvider: currentGitTextGenerationProvider,
+    selectedProviderInstanceId: currentGitTextGenerationInstanceId,
+    discoveryEnabled: active,
+    cwd: providerModelDiscoveryCwd,
+    modelHintByProvider: gitWritingModelHintByProvider,
+    prefetchProviders: GIT_TEXT_GENERATION_PROVIDERS,
+  });
   const providerInstanceOptions = useMemo(() => getProviderInstanceOptions(settings), [settings]);
   const gitTextGenerationPickerOptions = useMemo(
     () =>
@@ -325,7 +356,10 @@ export function ModelsSettingsPanel({
     () => ({ [currentCompileRepairProvider]: currentCompileRepairModel }),
     [currentCompileRepairProvider, currentCompileRepairModel],
   );
-  const { modelOptionsByProvider: repairCatalogOptionsByProvider } = useProviderModelCatalog({
+  const {
+    modelOptionsByProvider: repairCatalogOptionsByProvider,
+    runtimeModelsByProviderInstance: repairRuntimeModelsByInstance,
+  } = useProviderModelCatalog({
     selectedProvider: currentCompileRepairProvider,
     discoveryEnabled: active,
     cwd: providerModelDiscoveryCwd,
@@ -344,6 +378,43 @@ export function ModelsSettingsPanel({
       ...fallback.filter((option) => !options.some((known) => known.slug === option.slug)),
     ];
   });
+  // What each task's model offers, from the catalog of the instance it runs on.
+  const gitWritingCapabilitiesFor = (
+    provider: ProviderKind,
+    instanceId: string,
+    model: string,
+  ): TaskModelCapabilities | undefined =>
+    getTaskModelRuntimeCapabilities({
+      provider,
+      model,
+      runtimeModels: gitWritingRuntimeModelsByInstance[instanceId as ProviderInstanceId],
+    });
+  const currentCompileRepairInstanceId =
+    settings.compileRepairProviderInstanceId ?? currentCompileRepairProvider;
+  const compileRepairCapabilitiesFor = (
+    provider: ProviderKind,
+    model: string,
+  ): TaskModelCapabilities | undefined =>
+    getTaskModelRuntimeCapabilities({
+      provider,
+      model,
+      // A new provider runs the repair on its default instance.
+      runtimeModels:
+        repairRuntimeModelsByInstance[
+          (provider === currentCompileRepairProvider
+            ? currentCompileRepairInstanceId
+            : provider) as ProviderInstanceId
+        ],
+    });
+  const gitWritingCapabilities = gitWritingCapabilitiesFor(
+    currentGitTextGenerationProvider,
+    currentGitTextGenerationInstanceId,
+    currentGitTextGenerationModel,
+  );
+  const compileRepairCapabilities = compileRepairCapabilitiesFor(
+    currentCompileRepairProvider,
+    currentCompileRepairModel,
+  );
   const isGitTextGenerationModelDirty = isGitTextGenerationSettingsDirty(settings, defaults);
   const selectedGitTextGenerationPickerOption = gitTextGenerationPickerOptions.find(
     (entry) => entry.value === currentGitTextGenerationValue,
@@ -373,6 +444,13 @@ export function ModelsSettingsPanel({
   const proofreadOverrideValue = settings.proofreadModel
     ? `${settings.proofreadProviderInstanceId ?? settings.proofreadProvider ?? "codex"}:${settings.proofreadProvider ?? "codex"}:${settings.proofreadModel}`
     : null;
+  const proofreadCapabilities = proofreadOverrideValue
+    ? gitWritingCapabilitiesFor(
+        settings.proofreadProvider ?? "codex",
+        settings.proofreadProviderInstanceId ?? settings.proofreadProvider ?? "codex",
+        settings.proofreadModel ?? currentGitTextGenerationModel,
+      )
+    : gitWritingCapabilities;
   const selectedProofreadPickerOption = proofreadOverrideValue
     ? gitTextGenerationPickerOptions.find((entry) => entry.value === proofreadOverrideValue)
     : undefined;
@@ -575,13 +653,29 @@ export function ModelsSettingsPanel({
             isGitTextGenerationModelDirty ? (
               <SettingResetButton
                 label={t("settings:gitWritingModel")}
-                onClick={() =>
+                onClick={() => {
+                  const provider = defaults.textGenerationProvider ?? "codex";
+                  const model = defaults.textGenerationModel ?? DEFAULT_GIT_TEXT_GENERATION_MODEL;
+                  const narrowed = narrowTaskModelChoice({
+                    provider,
+                    model,
+                    path: "text-generation",
+                    effort: settings.textGenerationEffort,
+                    speed: settings.textGenerationSpeed,
+                    capabilities: gitWritingCapabilitiesFor(
+                      provider,
+                      defaults.textGenerationProviderInstanceId ?? provider,
+                      model,
+                    ),
+                  });
                   updateSettings({
                     textGenerationProvider: defaults.textGenerationProvider,
                     textGenerationProviderInstanceId: defaults.textGenerationProviderInstanceId,
                     textGenerationModel: defaults.textGenerationModel,
-                  })
-                }
+                    textGenerationEffort: narrowed.effort,
+                    textGenerationSpeed: narrowed.speed,
+                  });
+                }}
               />
             ) : null
           }
@@ -598,14 +692,19 @@ export function ModelsSettingsPanel({
                   model,
                   path: "text-generation",
                   effort: settings.textGenerationEffort,
-                  fastMode: settings.textGenerationFastMode,
+                  speed: settings.textGenerationSpeed,
+                  capabilities: gitWritingCapabilitiesFor(
+                    provider as ProviderKind,
+                    instanceId,
+                    model,
+                  ),
                 });
                 updateSettings({
                   textGenerationProvider: provider as ProviderKind,
                   textGenerationProviderInstanceId: instanceId,
                   textGenerationModel: model,
                   textGenerationEffort: narrowed.effort,
-                  textGenerationFastMode: narrowed.fastMode,
+                  textGenerationSpeed: narrowed.speed,
                 });
               }}
               ariaLabel={t("settings:gitTextGenerationModel")}
@@ -627,15 +726,16 @@ export function ModelsSettingsPanel({
             currentGitTextGenerationProvider,
             currentGitTextGenerationModel,
             "text-generation",
+            gitWritingCapabilities,
           )}
           resetAction={
-            settings.textGenerationEffort || settings.textGenerationFastMode ? (
+            settings.textGenerationEffort || settings.textGenerationSpeed ? (
               <SettingResetButton
                 label={t("lattice:gitWriting")}
                 onClick={() =>
                   updateSettings({
                     textGenerationEffort: undefined,
-                    textGenerationFastMode: undefined,
+                    textGenerationSpeed: undefined,
                   })
                 }
               />
@@ -649,12 +749,13 @@ export function ModelsSettingsPanel({
                 model: currentGitTextGenerationModel,
                 path: "text-generation",
                 effort: settings.textGenerationEffort,
-                fastMode: settings.textGenerationFastMode,
+                speed: settings.textGenerationSpeed,
+                capabilities: gitWritingCapabilities,
               }}
-              onChange={({ effort, fastMode }) =>
+              onChange={({ effort, speed }) =>
                 updateSettings({
                   textGenerationEffort: effort,
-                  textGenerationFastMode: fastMode,
+                  textGenerationSpeed: speed,
                 })
               }
             />
@@ -698,14 +799,19 @@ export function ModelsSettingsPanel({
                   model,
                   path: "text-generation",
                   effort: settings.proofreadEffort,
-                  fastMode: settings.proofreadFastMode,
+                  speed: settings.proofreadSpeed,
+                  capabilities: gitWritingCapabilitiesFor(
+                    provider as ProviderKind,
+                    instanceId,
+                    model,
+                  ),
                 });
                 updateSettings({
                   proofreadProvider: provider as ProviderKind,
                   proofreadProviderInstanceId: instanceId,
                   proofreadModel: model,
                   proofreadEffort: narrowed.effort,
-                  proofreadFastMode: narrowed.fastMode,
+                  proofreadSpeed: narrowed.speed,
                 });
               }}
               ariaLabel={t("lattice:proofreadingModel")}
@@ -730,15 +836,16 @@ export function ModelsSettingsPanel({
                   settings.proofreadProvider ?? "codex",
                   settings.proofreadModel ?? currentGitTextGenerationModel,
                   "text-generation",
+                  proofreadCapabilities,
                 )
               : t("lattice:proofreadingFollowsTheGitWritingModelEffortAndSpeed")
           }
           resetAction={
-            proofreadOverrideValue && (settings.proofreadEffort || settings.proofreadFastMode) ? (
+            proofreadOverrideValue && (settings.proofreadEffort || settings.proofreadSpeed) ? (
               <SettingResetButton
                 label={t("lattice:proofreading")}
                 onClick={() =>
-                  updateSettings({ proofreadEffort: undefined, proofreadFastMode: undefined })
+                  updateSettings({ proofreadEffort: undefined, proofreadSpeed: undefined })
                 }
               />
             ) : null
@@ -755,13 +862,14 @@ export function ModelsSettingsPanel({
                 effort: proofreadOverrideValue
                   ? settings.proofreadEffort
                   : settings.textGenerationEffort,
-                fastMode: proofreadOverrideValue
-                  ? settings.proofreadFastMode
-                  : settings.textGenerationFastMode,
+                speed: proofreadOverrideValue
+                  ? settings.proofreadSpeed
+                  : settings.textGenerationSpeed,
+                capabilities: proofreadCapabilities,
               }}
               disabled={!proofreadOverrideValue}
-              onChange={({ effort, fastMode }) =>
-                updateSettings({ proofreadEffort: effort, proofreadFastMode: fastMode })
+              onChange={({ effort, speed }) =>
+                updateSettings({ proofreadEffort: effort, proofreadSpeed: speed })
               }
             />
           }
@@ -774,12 +882,24 @@ export function ModelsSettingsPanel({
             settings.compileRepairModel !== defaults.compileRepairModel ? (
               <SettingResetButton
                 label={t("lattice:compileRepairModelResetLabel")}
-                onClick={() =>
+                onClick={() => {
+                  const provider = defaults.compileRepairProvider ?? "codex";
+                  const model = defaults.compileRepairModel ?? DEFAULT_GIT_TEXT_GENERATION_MODEL;
+                  const narrowed = narrowTaskModelChoice({
+                    provider,
+                    model,
+                    path: "agent-turn",
+                    effort: settings.compileRepairEffort,
+                    speed: settings.compileRepairSpeed,
+                    capabilities: compileRepairCapabilitiesFor(provider, model),
+                  });
                   updateSettings({
                     compileRepairProvider: defaults.compileRepairProvider,
                     compileRepairModel: defaults.compileRepairModel,
-                  })
-                }
+                    compileRepairEffort: narrowed.effort,
+                    compileRepairSpeed: narrowed.speed,
+                  });
+                }}
               />
             ) : null
           }
@@ -797,13 +917,14 @@ export function ModelsSettingsPanel({
                   model,
                   path: "agent-turn",
                   effort: settings.compileRepairEffort,
-                  fastMode: settings.compileRepairFastMode,
+                  speed: settings.compileRepairSpeed,
+                  capabilities: compileRepairCapabilitiesFor(provider, model),
                 });
                 updateSettings({
                   compileRepairProvider: provider,
                   compileRepairModel: model,
                   compileRepairEffort: narrowed.effort,
-                  compileRepairFastMode: narrowed.fastMode,
+                  compileRepairSpeed: narrowed.speed,
                 });
               }}
               ariaLabel={t("lattice:compileRepairModel")}
@@ -834,15 +955,16 @@ export function ModelsSettingsPanel({
             currentCompileRepairProvider,
             currentCompileRepairModel,
             "agent-turn",
+            compileRepairCapabilities,
           )}
           resetAction={
-            settings.compileRepairEffort || settings.compileRepairFastMode ? (
+            settings.compileRepairEffort || settings.compileRepairSpeed ? (
               <SettingResetButton
                 label={t("lattice:compileRepair")}
                 onClick={() =>
                   updateSettings({
                     compileRepairEffort: undefined,
-                    compileRepairFastMode: undefined,
+                    compileRepairSpeed: undefined,
                   })
                 }
               />
@@ -856,12 +978,13 @@ export function ModelsSettingsPanel({
                 model: currentCompileRepairModel,
                 path: "agent-turn",
                 effort: settings.compileRepairEffort,
-                fastMode: settings.compileRepairFastMode,
+                speed: settings.compileRepairSpeed,
+                capabilities: compileRepairCapabilities,
               }}
-              onChange={({ effort, fastMode }) =>
+              onChange={({ effort, speed }) =>
                 updateSettings({
                   compileRepairEffort: effort,
-                  compileRepairFastMode: fastMode,
+                  compileRepairSpeed: speed,
                 })
               }
             />

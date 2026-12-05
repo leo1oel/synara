@@ -471,7 +471,28 @@ export function buildCodexTextGenerationCliConfigArgs(
   return overrides.flatMap((override) => ["--config", override]);
 }
 
-export function buildCodexTextGenerationModelCatalog(model: string): string {
+/** The effort and speed one isolated text run asks Codex for. */
+export type CodexTextGenerationRunOptions = {
+  readonly reasoningEffort: string;
+  readonly serviceTier?: "fast" | "ultrafast";
+};
+
+// Codex sends a configured service tier only when the model's catalog entry
+// advertises it ("Configured service tier `priority` is not advertised as
+// supported for model … and will be omitted from requests", Codex 0.172), and
+// it reads `fast` as the `priority` tier. The private catalog therefore lists
+// the tier this run asks for, as the CLI's own models_cache.json does.
+const CODEX_TEXT_GENERATION_SERVICE_TIERS = {
+  fast: { id: "priority", name: "Fast", description: "Faster responses." },
+  ultrafast: { id: "ultrafast", name: "Ultrafast", description: "The fastest responses." },
+} as const;
+
+export function buildCodexTextGenerationModelCatalog(
+  model: string,
+  runOptions?: CodexTextGenerationRunOptions,
+): string {
+  const reasoningEffort = runOptions?.reasoningEffort;
+  const serviceTier = runOptions?.serviceTier;
   // Codex 0.105 advertises a view_image compatibility stub even when its
   // config flag is false. A text-only catalog makes that handler reject the
   // call before resolving or reading its path; the explicit config override
@@ -483,7 +504,20 @@ export function buildCodexTextGenerationModelCatalog(model: string): string {
         display_name: model,
         description: "Isolated Synara text generation without local or network tools.",
         default_reasoning_level: "low",
-        supported_reasoning_levels: [{ effort: "low", description: "Low" }],
+        // The run's own effort is listed too, so a CLI that checks the
+        // configured effort against the catalog keeps it.
+        supported_reasoning_levels: [
+          { effort: "low", description: "Low" },
+          ...(reasoningEffort && reasoningEffort !== "low"
+            ? [{ effort: reasoningEffort, description: reasoningEffort }]
+            : []),
+        ],
+        ...(serviceTier
+          ? {
+              additional_speed_tiers: [serviceTier],
+              service_tiers: [CODEX_TEXT_GENERATION_SERVICE_TIERS[serviceTier]],
+            }
+          : {}),
         shell_type: "shell_command",
         visibility: "hide",
         minimal_client_version: "0.105.0",
