@@ -4,8 +4,8 @@
 // SecurityAgent prompt, and "Allow" covers that one read only, so usage refreshes must not
 // re-read on every poll. Granted secrets are reused for a long TTL (or until the caller reports
 // the token they carried as expired or rejected, once per secret or explicit refresh); denied and
-// failed reads are remembered until the user explicitly refreshes usage. Concurrent callers share
-// one in-flight read.
+// failed reads are remembered until the server restarts. Concurrent callers share one in-flight
+// read.
 
 export type KeychainReadOutcome =
   | { readonly kind: "granted"; readonly value: string }
@@ -146,12 +146,14 @@ export function readKeychainItemOnce(
 }
 
 /**
- * Explicit user refresh: read denied, failed and absent items again. Granted secrets stay, but a
- * caller that finds their token expired or rejected may re-read them once more.
+ * Explicit usage refresh: check absent items again (that never prompts), and let a caller that
+ * finds a granted token expired or rejected re-read it once more. Denied and failed reads stay:
+ * the refresh covers every provider, so it is no answer to a prompt the user refused for one of
+ * them, and re-reading would show that prompt again (lattice-writer/lattice#1515).
  */
-export function forgetUnavailableKeychainReads(): void {
+export function resetKeychainReadsForExplicitRefresh(): void {
   for (const [key, remembered] of rememberedReads) {
-    if (remembered.outcome.kind !== "granted") {
+    if (remembered.outcome.kind === "missing") {
       rememberedReads.delete(key);
     } else if (remembered.rereadConfirmed) {
       rememberedReads.set(key, { ...remembered, rereadConfirmed: false });

@@ -1,14 +1,15 @@
 // FILE: providerUsage/keychainPrompts.test.ts
 // Purpose: Regression for repeated macOS Keychain prompts. Every `security find-generic-password`
 // read of an item whose ACL lacks `security` raises a SecurityAgent prompt, so periodic usage
-// refreshes must read each item at most once and must not retry a denied or failed read until
-// the user explicitly refreshes. `security` is faked at the exec boundary; the real Keychain is
-// never touched.
+// refreshes must read each item at most once and must not retry a denied or failed read, not even
+// on the usage page's Refresh, until the server restarts. `security` is faked at the exec boundary;
+// the real Keychain is never touched.
 
-import { createCipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, pbkdf2Sync, randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -96,6 +97,7 @@ const MINUTE_MS = 60_000;
 const CLAUDE_SERVICE = "Claude Code-credentials";
 const FACTORY_SERVICE = "Factory CLI";
 const FACTORY_ACCOUNT = "auth-encryption-key-security-cli";
+const CURSOR_SAFE_STORAGE_SERVICE = "Cursor Safe Storage";
 const tempDirs: string[] = [];
 
 function makeHome(): string {
@@ -125,6 +127,33 @@ function writeFactoryLogin(homeDir: string, key: Buffer, accessToken: string): v
     [iv, cipher.getAuthTag(), ciphertext].map((part) => part.toString("base64")).join(":"),
     "utf8",
   );
+}
+
+// Cursor 3.27+ keeps its access token sealed with Electron safeStorage in state.vscdb: the
+// "cursor-safe-storage:v1:" envelope around "v10" + AES-128-CBC under the Keychain key.
+function writeSealedCursorLogin(homeDir: string, safeStoragePassword: string): void {
+  const globalStorage = nodePath.join(
+    homeDir,
+    "Library",
+    "Application Support",
+    "Cursor",
+    "User",
+    "globalStorage",
+  );
+  mkdirSync(globalStorage, { recursive: true });
+  const key = pbkdf2Sync(safeStoragePassword, "saltysalt", 1003, 16, "sha1");
+  const cipher = createCipheriv("aes-128-cbc", key, Buffer.alloc(16, 0x20));
+  const sealed = Buffer.concat([
+    Buffer.from("v10", "ascii"),
+    cipher.update(jwtExpiring(NOW_MS + 24 * 60 * MINUTE_MS), "utf8"),
+    cipher.final(),
+  ]);
+  const database = new DatabaseSync(nodePath.join(globalStorage, "state.vscdb"));
+  database.exec("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)");
+  database
+    .prepare("INSERT INTO ItemTable (key, value) VALUES (?, ?)")
+    .run("cursorAuth/accessToken", `cursor-safe-storage:v1:${sealed.toString("base64")}`);
+  database.close();
 }
 
 function claudeKeychainValue(accessToken: string): string {
@@ -228,7 +257,7 @@ describe("keychain prompts across usage refreshes", () => {
   it.each([
     ["denied", { kind: "denied" } as const],
     ["timed out", { kind: "timeout" } as const],
-  ])("does not retry a %s read until the user explicitly refreshes", async (_label, outcome) => {
+  ])("does not retry a %s read on later polls or a forced refresh", async (_label, outcome) => {
     const homeDir = makeHome();
     writeFactoryLogin(homeDir, randomBytes(32), jwtExpiring(NOW_MS + 24 * 60 * MINUTE_MS));
     fakeSecurity.items.set(itemKey(CLAUDE_SERVICE, "tester"), () => outcome);
@@ -242,12 +271,38 @@ describe("keychain prompts across usage refreshes", () => {
     expect(callsFor(FACTORY_SERVICE)).toBe(1);
 
     await refresh(homeDir, NOW_MS + 70 * MINUTE_MS, true);
-    expect(callsFor(CLAUDE_SERVICE)).toBe(2);
-    expect(callsFor(FACTORY_SERVICE)).toBe(2);
-
     await pollRounds(homeDir, 3);
-    expect(callsFor(CLAUDE_SERVICE)).toBe(2);
-    expect(callsFor(FACTORY_SERVICE)).toBe(2);
+    expect(callsFor(CLAUDE_SERVICE)).toBe(1);
+    expect(callsFor(FACTORY_SERVICE)).toBe(1);
+  });
+
+  // lattice-writer/lattice#1515: a refused "Cursor Safe Storage" prompt came back after a later
+  // refresh of every provider's usage.
+  it("keeps a refused Cursor Safe Storage read through polls and a forced refresh of every provider", async () => {
+    const homeDir = makeHome();
+    writeSealedCursorLogin(homeDir, "cursor-safe-storage-password");
+    fakeSecurity.items.set(itemKey(CURSOR_SAFE_STORAGE_SERVICE, "Cursor"), () => ({
+      kind: "denied",
+    }));
+    const refreshEveryProvider = (nowMs: number, forceRefresh: boolean) =>
+      collectProviderUsageSnapshots(
+        { homeDir, env: { USER: "tester", HOME: homeDir }, platform: "darwin", nowMs },
+        { providers: ["claudeAgent", "droid", "cursor"], forceRefresh },
+      );
+
+    await refreshEveryProvider(NOW_MS, false);
+    expect(callsFor(CURSOR_SAFE_STORAGE_SERVICE)).toBe(1);
+
+    for (let round = 1; round <= 5; round += 1) {
+      await refreshEveryProvider(NOW_MS + round * 6 * MINUTE_MS, false);
+    }
+    const forced = (await refreshEveryProvider(NOW_MS + 40 * MINUTE_MS, true)).find(
+      (snapshot) => snapshot.provider === "cursor",
+    );
+    await refreshEveryProvider(NOW_MS + 46 * MINUTE_MS, true);
+
+    expect(callsFor(CURSOR_SAFE_STORAGE_SERVICE)).toBe(1);
+    expect(forced?.status).toBe("needs-auth");
   });
 
   it("keeps a refused Factory key when droid rewrites its credential file", async () => {
@@ -265,7 +320,7 @@ describe("keychain prompts across usage refreshes", () => {
 
     await refresh(homeDir, NOW_MS + 70 * MINUTE_MS, true);
     await pollRounds(homeDir, 3);
-    expect(callsFor(FACTORY_SERVICE)).toBe(2);
+    expect(callsFor(FACTORY_SERVICE)).toBe(1);
   });
 
   it("prompts once for a Factory key that does not open an unchanged credential file", async () => {

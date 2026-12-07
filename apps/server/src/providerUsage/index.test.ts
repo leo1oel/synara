@@ -17,6 +17,7 @@ import {
   listProviderUsage,
   providerUsageRecoveryBindingKey,
 } from "./index";
+import { __resetKeychainReadsForTests, readKeychainItemOnce } from "./keychainReads";
 import type { ProviderUsageContext, ProviderUsageFetcher } from "./types";
 
 const fetchMock = vi.fn<(ctx: ProviderUsageContext) => Promise<ServerProviderUsageSnapshot>>();
@@ -68,6 +69,7 @@ function okSnapshot(nowMs: number, source = "live"): ServerProviderUsageSnapshot
 
 beforeEach(() => {
   __resetProviderUsageCacheForTests();
+  __resetKeychainReadsForTests();
   fetchMock.mockReset();
   cacheKeyMock.mockReset();
   cacheKeyMock.mockImplementation(async (ctx) => ctx.env.TEST_USAGE_ACCOUNT ?? "account-a");
@@ -282,6 +284,27 @@ describe("collectProviderUsageSnapshots caching", () => {
     expect(result.first).toHaveLength(1);
     expect(result.refreshed).toHaveLength(1);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  // lattice-writer/lattice#1515: the usage page's Refresh (forceRefresh for every provider)
+  // showed a Keychain prompt the user had refused again.
+  it("keeps a refused Keychain read when the usage page refreshes every provider", async () => {
+    const securityRead = vi.fn(async () => ({ kind: "denied" as const }));
+    fetchMock.mockImplementation(async (ctx) => {
+      const outcome = await readKeychainItemOnce({ service: "Cursor Safe Storage" }, securityRead);
+      return { ...okSnapshot(ctx.nowMs), status: outcome.kind === "granted" ? "ok" : "needs-auth" };
+    });
+
+    const refreshed = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* listProviderUsage({});
+        return yield* listProviderUsage({ forceRefresh: true });
+      }).pipe(Effect.provide(usageTestLayer()), Effect.scoped),
+    );
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(securityRead).toHaveBeenCalledTimes(1);
+    expect(refreshed[0]?.status).toBe("needs-auth");
   });
 });
 

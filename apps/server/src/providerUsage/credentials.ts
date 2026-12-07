@@ -183,8 +183,8 @@ export async function refreshOAuthAccessToken(input: {
 /**
  * Read a generic-password secret from the macOS Keychain through the process-wide read memory
  * (see keychainReads.ts): each item prompts at most once, and a denied or failed read is not
- * retried until the user explicitly refreshes. Resolves `missing` on platforms other than
- * darwin. Read-only: we never call `add-generic-password`.
+ * retried until the server restarts. Resolves `missing` on platforms other than darwin.
+ * Read-only: we never call `add-generic-password`.
  */
 export function readKeychainSecret(input: {
   service: string;
