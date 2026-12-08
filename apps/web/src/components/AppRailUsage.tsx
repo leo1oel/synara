@@ -219,18 +219,21 @@ export function AppRailUsage({ onOpenUsageSettings }: { onOpenUsageSettings: () 
     settings.railUsageInstanceIds ?? settings.railUsageProviders,
     getRailUsageAccounts(
       deriveProviderInstances(settingsQuery.data ?? DEFAULT_SERVER_SETTINGS_VIEW),
+      settings.hiddenProviders,
     ),
   );
   const otherUsage = useQuery(
     serverAllProviderUsageQueryOptions({
       enabled: accounts.some(({ instance }) => instance.driver !== "antigravity"),
       scope: "other",
+      hiddenProviders: settings.hiddenProviders,
     }),
   );
   const antigravityUsage = useQuery(
     serverAllProviderUsageQueryOptions({
       enabled: accounts.some(({ instance }) => instance.driver === "antigravity"),
       scope: "antigravity",
+      hiddenProviders: settings.hiddenProviders,
     }),
   );
 

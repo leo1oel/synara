@@ -27,7 +27,7 @@ describe("rail usage accounts", () => {
   const selectedIds = (selected: readonly string[]) =>
     resolveRailUsageAccounts(selected, accounts).map((account) => account.instance.instanceId);
 
-  it("filters globally disabled accounts before the cap while preserving saved choices", () => {
+  it("filters hidden providers' accounts before the cap while preserving saved choices", () => {
     const visible = getRailUsageAccounts(deriveProviderInstances(DEFAULT_SERVER_SETTINGS_VIEW), [
       "codex",
       "claudeAgent",

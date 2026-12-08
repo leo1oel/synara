@@ -9,6 +9,7 @@ import { render } from "vitest-browser-react";
 
 const settings = vi.hoisted(() => ({
   codexHomePath: "",
+  hiddenProviders: [],
   railUsageProviders: ["codex", "claudeAgent"],
   railUsageWindow: "both",
 }));

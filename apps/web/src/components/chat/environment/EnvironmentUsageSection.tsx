@@ -33,6 +33,7 @@ import {
   EnvironmentRowBody,
   EnvironmentRowChevron,
 } from "./EnvironmentRow";
+import { useAppSettings } from "~/appSettings";
 import { useTranslation } from "~/i18n";
 
 function EnvironmentUsageAccountRow({
@@ -137,7 +138,10 @@ export function EnvironmentUsageSection({
 }) {
   const { t } = useTranslation();
 
-  const usageQuery = useQuery(serverAllProviderUsageQueryOptions());
+  const { settings } = useAppSettings();
+  const usageQuery = useQuery(
+    serverAllProviderUsageQueryOptions({ hiddenProviders: settings.hiddenProviders }),
+  );
   const settingsQuery = useQuery(serverSettingsQueryOptions());
   const providerInstances = deriveProviderInstances(
     settingsQuery.data ?? DEFAULT_SERVER_SETTINGS_VIEW,

@@ -250,6 +250,8 @@ their default accounts selected. Temporarily disabled accounts keep their saved 
 only the first two available selected accounts appear in the rail.
 Usage checks follow each account's configured credentials; unassigned thread telemetry and
 provider-wide local totals are not used as a fallback for an individual account.
+A provider hidden from the provider picker is not checked for usage, so its stored credentials, Keychain items included, are not read.
+Its usage leaves the rail, Settings → Usage, the account pages, the inbox, the Environment panel and the composer until it is shown again.
 
 ## Keep Synara responsive
 

@@ -2,7 +2,7 @@
 // Purpose: Verifies how the shared provider-usage summary hook arbitrates live,
 // local, OpenUsage, and thread-derived fallback usage signals.
 
-import type { ServerProviderUsageSnapshot } from "@synara/contracts";
+import type { ProviderKind, ServerProviderUsageSnapshot } from "@synara/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -10,7 +10,11 @@ import { describe, expect, it, vi } from "vitest";
 
 import { deriveVisibleRateLimitRows, type ProviderRateLimit } from "~/lib/rateLimits";
 import { openUsageProviderSnapshotQueryOptions } from "~/lib/openUsageReactQuery";
-import { serverQueryKeys } from "~/lib/serverReactQuery";
+import {
+  serverAllProviderUsageQueryOptions,
+  serverProviderUsageSnapshotQueryOptions,
+  serverQueryKeys,
+} from "~/lib/serverReactQuery";
 import { useProviderUsageSummary } from "./useProviderUsageSummary";
 
 vi.mock("~/lib/openUsageReactQuery", async (importOriginal) => {
@@ -18,6 +22,15 @@ vi.mock("~/lib/openUsageReactQuery", async (importOriginal) => {
   return {
     ...actual,
     openUsageProviderSnapshotQueryOptions: vi.fn(actual.openUsageProviderSnapshotQueryOptions),
+  };
+});
+
+vi.mock("~/lib/serverReactQuery", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("~/lib/serverReactQuery")>();
+  return {
+    ...actual,
+    serverAllProviderUsageQueryOptions: vi.fn(actual.serverAllProviderUsageQueryOptions),
+    serverProviderUsageSnapshotQueryOptions: vi.fn(actual.serverProviderUsageSnapshotQueryOptions),
   };
 });
 
@@ -58,6 +71,7 @@ function readProviderUsageSummary(input: {
   threadRateLimits?: ReadonlyArray<ProviderRateLimit> | undefined;
   providerSnapshot?: ServerProviderUsageSnapshot | undefined;
   fetchOpenUsageData?: boolean;
+  hiddenProviders?: ReadonlyArray<ProviderKind>;
 }) {
   // Capture into a ref-style holder: the hook only runs inside the closure, so a
   // plain `let` would narrow to `never` after the guard (TS can't see <Probe/> run).
@@ -68,6 +82,7 @@ function readProviderUsageSummary(input: {
   function Probe() {
     captured.current = useProviderUsageSummary({
       provider: "claudeAgent",
+      hiddenProviders: input.hiddenProviders ?? [],
       instanceId: input.instanceId,
       threads: [],
       threadRateLimits: input.threadRateLimits,
@@ -222,6 +237,47 @@ describe("useProviderUsageSummary", () => {
 
     expect(summary.rateLimits).toEqual([]);
     expect(summary.usageLines).toEqual([]);
+  });
+
+  // Intent: a provider hidden with "Show X in the provider picker" is not polled for usage and
+  // its usage leaves usage views, even what was read before it was hidden.
+  it("reads nothing and shows nothing for a provider hidden from the picker", () => {
+    const queryClient = createQueryClient();
+    queryClient.setQueryData(serverQueryKeys.scopedProviderUsage("other", ["claudeAgent"]), [
+      fallbackSnapshot(),
+    ]);
+    queryClient.setQueryData(
+      serverQueryKeys.providerUsage("claudeAgent", null),
+      fallbackSnapshot(),
+    );
+    vi.mocked(openUsageProviderSnapshotQueryOptions).mockClear();
+    vi.mocked(serverAllProviderUsageQueryOptions).mockClear();
+    vi.mocked(serverProviderUsageSnapshotQueryOptions).mockClear();
+
+    const summary = readProviderUsageSummary({
+      queryClient,
+      hiddenProviders: ["claudeAgent"],
+      threadRateLimits: [
+        {
+          provider: "claudeAgent",
+          updatedAt: "2026-06-09T12:00:00.000Z",
+          limits: [{ window: "5h", usedPercent: 12, windowDurationMins: 300 }],
+        },
+      ],
+    });
+
+    expect({ rateLimits: summary.rateLimits, usageLines: summary.usageLines }).toEqual({
+      rateLimits: [],
+      usageLines: [],
+    });
+    const batchCalls = vi.mocked(serverAllProviderUsageQueryOptions).mock.calls;
+    const localSnapshotCalls = vi.mocked(serverProviderUsageSnapshotQueryOptions).mock.calls;
+    const openUsageCalls = vi.mocked(openUsageProviderSnapshotQueryOptions).mock.calls;
+    expect([
+      ...batchCalls.map(([options]) => options.enabled),
+      ...localSnapshotCalls.map(([options]) => options.enabled),
+      ...openUsageCalls.map(([, options]) => options?.enabled),
+    ]).toEqual([false, false, false]);
   });
 
   it("still uses local fallback rows when no live snapshot exists", () => {

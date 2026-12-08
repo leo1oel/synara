@@ -1,5 +1,9 @@
 import { localizedProviderUsageNeedsAuthDetail } from "~/lib/providerUsageDisplay";
-import { DEFAULT_SERVER_SETTINGS_VIEW, type ServerProviderUsageSnapshot } from "@synara/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS_VIEW,
+  type ProviderKind,
+  type ServerProviderUsageSnapshot,
+} from "@synara/contracts";
 import { deriveProviderInstances } from "@synara/shared/providerInstances";
 import {
   providerUsageDisplayName,
@@ -38,7 +42,7 @@ import {
 } from "~/lib/providerUsageDisplay";
 import { deriveAccountRateLimits, type ProviderRateLimit } from "~/lib/rateLimits";
 import {
-  fetchAllProviderUsage,
+  forceRefreshProviderUsage,
   serverAllProviderUsageQueryOptions,
   serverSettingsQueryOptions,
   setProviderUsageQueryData,
@@ -146,9 +150,11 @@ export function providerUsageAccountLabel(
 export function ProviderUsageCard({
   snapshot,
   accountLabel,
+  hiddenProviders,
 }: {
   snapshot: ServerProviderUsageSnapshot;
   accountLabel: string | null;
+  hiddenProviders: ReadonlyArray<ProviderKind>;
 }) {
   const { t } = useTranslation();
 
@@ -156,6 +162,7 @@ export function ProviderUsageCard({
   const status = snapshot.status ?? "ok";
   const usageSummary = useProviderUsageSummary({
     provider,
+    hiddenProviders,
     instanceId: snapshot.instanceId ?? provider,
     providerSnapshot: snapshot,
   });
@@ -247,7 +254,10 @@ export function ProviderUsageSettingsPanel() {
       ),
     [serverSettingsQuery.data],
   );
-  const railUsageAccounts = getRailUsageAccounts([...providerInstances.values()]);
+  const railUsageAccounts = getRailUsageAccounts(
+    [...providerInstances.values()],
+    settings.hiddenProviders,
+  );
   // Disabled accounts keep their saved choice; only deleted accounts are discarded.
   const savedRailUsageInstanceIds = (
     settings.railUsageInstanceIds ?? settings.railUsageProviders
@@ -257,13 +267,15 @@ export function ProviderUsageSettingsPanel() {
     railUsageAccounts,
   ).map((account) => account.instance.instanceId);
   const railUsageFull = railUsageInstanceIds.length >= MAX_RAIL_USAGE_ACCOUNTS;
-  const usageQuery = useQuery(serverAllProviderUsageQueryOptions());
+  const usageQuery = useQuery(
+    serverAllProviderUsageQueryOptions({ hiddenProviders: settings.hiddenProviders }),
+  );
   const refreshMutation = useMutation({
-    mutationFn: () => fetchAllProviderUsage({ forceRefresh: true }),
+    mutationFn: () => forceRefreshProviderUsage(settings.hiddenProviders),
     onSuccess: (data) => {
       // The batch owns account membership. Keeping omitted previous snapshots
       // would restore accounts that were removed or disabled since the last fetch.
-      setProviderUsageQueryData(queryClient, data);
+      setProviderUsageQueryData(queryClient, data, settings.hiddenProviders);
     },
   });
 
@@ -430,6 +442,7 @@ export function ProviderUsageSettingsPanel() {
                   key={instanceId}
                   snapshot={snapshot}
                   accountLabel={accountLabel}
+                  hiddenProviders={settings.hiddenProviders}
                 />
               );
             })}

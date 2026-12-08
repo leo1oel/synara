@@ -482,7 +482,10 @@ function UsageLimitWindows({
   provider: ProviderKind;
   instanceId: string | undefined;
 }): ReactNode {
-  const usageQuery = useQuery(serverAllProviderUsageQueryOptions());
+  const { settings } = useAppSettings();
+  const usageQuery = useQuery(
+    serverAllProviderUsageQueryOptions({ hiddenProviders: settings.hiddenProviders }),
+  );
   // The thread can outlive its settings entry. Keep its quota scoped to the
   // original account while settings load or after an account is removed.
   const usageInstanceId = instanceId ?? provider;

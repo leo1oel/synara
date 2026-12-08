@@ -29,7 +29,19 @@ import { withWorkspaceKeybindings } from "./hosts/workspaceKeybindings";
 export const LOCAL_SERVERS_VISIBLE_REFETCH_INTERVAL_MS = 10_000;
 const LOCAL_SERVERS_DEFAULT_STALE_TIME_MS = 3_000;
 
-type ProviderUsageScope = "antigravity" | "other";
+export type ProviderUsageScope = "antigravity" | "other";
+
+// Hidden providers change what a batch asks for, so they are part of its cache key: hiding or
+// showing one refetches. Sorted so the picker's order does not split the cache. With nothing
+// hidden the key is the plain batch key, which is also the prefix every batch is invalidated by.
+function withHiddenProviders<Key extends readonly unknown[]>(
+  key: Key,
+  hiddenProviders: ReadonlyArray<ProviderKind>,
+) {
+  return hiddenProviders.length === 0
+    ? key
+    : ([...key, { hiddenProviders: [...new Set(hiddenProviders)].toSorted() }] as const);
+}
 
 export const serverQueryKeys = {
   all: ["server"] as const,
@@ -42,9 +54,12 @@ export const serverQueryKeys = {
   providerUsage: (provider: ProviderKind | null | undefined, homePath?: string | null) =>
     ["server", "providerUsage", provider ?? null, homePath ?? null] as const,
   providerUsageRoot: () => ["server", "providerUsage"] as const,
-  allProviderUsage: () => ["server", "allProviderUsage"] as const,
-  scopedProviderUsage: (scope: ProviderUsageScope) =>
-    ["server", "allProviderUsage", scope] as const,
+  allProviderUsage: (hiddenProviders: ReadonlyArray<ProviderKind> = []) =>
+    withHiddenProviders(["server", "allProviderUsage"] as const, hiddenProviders),
+  scopedProviderUsage: (
+    scope: ProviderUsageScope,
+    hiddenProviders: ReadonlyArray<ProviderKind> = [],
+  ) => withHiddenProviders(["server", "allProviderUsage", scope] as const, hiddenProviders),
   profileStats: (utcOffsetMinutes: number) =>
     ["server", "profileStats", "peak-hour-v2", utcOffsetMinutes] as const,
   profileTokenStats: (utcOffsetMinutes: number) =>
@@ -526,29 +541,58 @@ export async function fetchAllProviderUsage(input: ServerListProviderUsageInput 
   return api.server.listProviderUsage(input);
 }
 
-function filterProviderUsageScope(
+// The request behind one batch cache. Null when everything it would read is hidden.
+function providerUsageBatchRequest(
+  scope: ProviderUsageScope | undefined,
+  hiddenProviders: ReadonlyArray<ProviderKind>,
+): ServerListProviderUsageInput | null {
+  if (scope === "antigravity" && hiddenProviders.includes("antigravity")) return null;
+  return {
+    ...(scope === "antigravity" ? { provider: "antigravity" as const } : {}),
+    ...(scope === "other" ? { excludeProvider: "antigravity" as const } : {}),
+    ...(hiddenProviders.length > 0 ? { excludeProviders: [...hiddenProviders] } : {}),
+  };
+}
+
+// Hosts from before excludeProvider or excludeProviders return every provider. Keep each cache
+// to what it asked for, so a hidden provider never reaches a usage view.
+function selectProviderUsage(
   data: readonly ServerProviderUsageSnapshot[],
-  scope: ProviderUsageScope,
+  scope: ProviderUsageScope | undefined,
+  hiddenProviders: ReadonlyArray<ProviderKind>,
 ) {
   return data.filter(
-    (snapshot) => (snapshot.provider === "antigravity") === (scope === "antigravity"),
+    (snapshot) =>
+      !hiddenProviders.includes(snapshot.provider) &&
+      (scope === undefined || (snapshot.provider === "antigravity") === (scope === "antigravity")),
   );
+}
+
+/** Settings → Usage's Refresh: every provider the picker shows, past the server's cache. */
+export async function forceRefreshProviderUsage(hiddenProviders: ReadonlyArray<ProviderKind>) {
+  const data = await fetchAllProviderUsage({
+    ...providerUsageBatchRequest(undefined, hiddenProviders),
+    forceRefresh: true,
+  });
+  return selectProviderUsage(data, undefined, hiddenProviders);
 }
 
 // Keep both rail queries current after an explicit Settings refresh of the full batch.
 export function setProviderUsageQueryData(
   queryClient: QueryClient,
   data: readonly ServerProviderUsageSnapshot[],
+  hiddenProviders: ReadonlyArray<ProviderKind>,
 ) {
-  queryClient.setQueryData(serverQueryKeys.allProviderUsage(), data);
   queryClient.setQueryData(
-    serverQueryKeys.scopedProviderUsage("antigravity"),
-    filterProviderUsageScope(data, "antigravity"),
+    serverQueryKeys.allProviderUsage(hiddenProviders),
+    selectProviderUsage(data, undefined, hiddenProviders),
   );
-  queryClient.setQueryData(
-    serverQueryKeys.scopedProviderUsage("other"),
-    filterProviderUsageScope(data, "other"),
-  );
+  for (const scope of ["antigravity", "other"] as const) {
+    queryClient.setQueryData(
+      serverQueryKeys.scopedProviderUsage(scope, hiddenProviders),
+      selectProviderUsage(data, scope, hiddenProviders),
+    );
+  }
 }
 
 export async function consumeCodexResetCredit(input: ServerConsumeCodexResetCreditInput) {
@@ -659,33 +703,31 @@ export function serverUsageAnalyticsQueryOptions(
 }
 
 // Single-provider surfaces use scoped batches so Antigravity's CLI can't delay unrelated quota.
-// Other surfaces keep the shared full-batch cache.
-export function serverAllProviderUsageQueryOptions(
-  input:
-    | boolean
-    | {
-        enabled?: boolean;
-        scope?: ProviderUsageScope;
-      } = true,
-) {
-  const enabled = typeof input === "boolean" ? input : (input.enabled ?? true);
-  const scope = typeof input === "boolean" ? undefined : input.scope;
+// Other surfaces keep the shared full-batch cache. Providers hidden from the picker are never
+// asked for, so their usage is not read (no Keychain prompt) and leaves every usage view.
+export function serverAllProviderUsageQueryOptions(input: {
+  hiddenProviders: ReadonlyArray<ProviderKind>;
+  enabled?: boolean;
+  scope?: ProviderUsageScope;
+}) {
+  const { hiddenProviders, scope } = input;
+  const request = providerUsageBatchRequest(scope, hiddenProviders);
   return queryOptions({
     queryKey: scope
-      ? serverQueryKeys.scopedProviderUsage(scope)
-      : serverQueryKeys.allProviderUsage(),
-    enabled,
+      ? serverQueryKeys.scopedProviderUsage(scope, hiddenProviders)
+      : serverQueryKeys.allProviderUsage(hiddenProviders),
+    enabled: (input.enabled ?? true) && request !== null,
     staleTime: 60_000,
     refetchInterval: 60_000,
     refetchOnWindowFocus: false,
     retry: false,
-    queryFn: async () => {
-      if (!scope) return fetchAllProviderUsage();
-      const data = await fetchAllProviderUsage(
-        scope === "antigravity" ? { provider: "antigravity" } : { excludeProvider: "antigravity" },
-      );
-      // Older remote hosts can ignore excludeProvider. Keep each rail cache scoped.
-      return filterProviderUsageScope(data, scope);
-    },
+    // Hiding a provider drops its usage at once instead of blanking every view until the
+    // refetch under the new key lands.
+    placeholderData: (previous) =>
+      previous ? selectProviderUsage(previous, scope, hiddenProviders) : undefined,
+    queryFn: async () =>
+      request === null
+        ? []
+        : selectProviderUsage(await fetchAllProviderUsage(request), scope, hiddenProviders),
   });
 }
