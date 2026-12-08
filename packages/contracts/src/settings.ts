@@ -42,7 +42,8 @@ const CodexAccountConfigs = Schema.Array(CodexAccountConfig).pipe(
 
 const ProviderSettingsBase = {
   // Compatibility-only view field. The server normalizes persisted values to true
-  // and the patch contract deliberately has no corresponding mutation.
+  // (a persisted false first moves onto `providerInstances.<kind>.enabled`) and the
+  // patch contract deliberately has no corresponding mutation.
   enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(() => true)),
   binaryPath: StringSetting.pipe(Schema.withDecodingDefault(() => "")),
   customModels: CustomModels,

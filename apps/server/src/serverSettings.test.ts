@@ -397,7 +397,7 @@ describe("ServerSettingsService", () => {
     expect(settings.enableProviderUpdateChecks).toBe(true);
   });
 
-  it("ignores legacy disabled providers while retaining their custom configuration", async () => {
+  it("turns a disabled legacy provider into a disabled instance while retaining its custom configuration", async () => {
     const result = await runWithSettings(
       Effect.gen(function* () {
         const service = yield* ServerSettingsService;
@@ -445,7 +445,11 @@ describe("ServerSettingsService", () => {
     );
 
     expect(result.updated.enableProviderUpdateChecks).toBe(false);
+    // The legacy field stays normalized to true; the off switch lives on the instance.
     expect(result.updated.providers.codex.enabled).toBe(true);
+    expect(result.updated.providerInstances.codex).toEqual({ driver: "codex", enabled: false });
+    expect(result.restarted.providerInstances.codex).toEqual({ driver: "codex", enabled: false });
+    expect(result.parsed).toHaveProperty("settings.providerInstances.codex.enabled", false);
     expect(result.updated.providers.codex.binaryPath).toBe("/usr/local/bin/codex");
     expect(result.updated.providers.codex.customModels).toEqual(["gpt-custom"]);
     expect(result.legacyPatch.providers?.codex).not.toHaveProperty("enabled");
@@ -523,7 +527,7 @@ describe("ServerSettingsService", () => {
                   customModels: ["provider/shared-model"],
                 },
                 opencode: {
-                  enabled: false,
+                  enabled: true,
                   binaryPath: "/opt/opencode",
                   customModels: ["provider/opencode-model"],
                 },
