@@ -1,17 +1,17 @@
 // FILE: providerUsage/keychainReads.test.ts
 // Purpose: Covers the Keychain read memory policy: granted secrets are reused, refusals are
-// remembered until an explicit refresh, absent items are re-checked after a short TTL or a
-// credential-file change, and a re-read for a rejected token runs once per secret or explicit
-// refresh, never twice within one usage refresh.
+// remembered for the life of the server whatever refreshes come, absent items are re-checked after
+// a short TTL, a credential-file change or an explicit refresh, and a re-read for a rejected token
+// runs once per secret or explicit refresh, never twice within one usage refresh.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   __resetKeychainReadsForTests,
   classifySecurityResult,
-  forgetUnavailableKeychainReads,
   type KeychainReadOutcome,
   readKeychainItemOnce,
+  resetKeychainReadsForExplicitRefresh,
 } from "./keychainReads";
 
 const ITEM = { service: "Example", account: "tester" };
@@ -53,21 +53,50 @@ describe("readKeychainItemOnce", () => {
     expect(read).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps a refusal until an explicit refresh, then reads once", async () => {
-    const read = reader({ kind: "denied" }, { kind: "granted", value: "a" });
-    await readKeychainItemOnce(ITEM, read);
-    vi.advanceTimersByTime(48 * 60 * 60 * 1000);
-    expect(await readKeychainItemOnce(ITEM, read)).toEqual({ kind: "denied" });
-    expect(await readKeychainItemOnce(ITEM, read, { reread: true })).toEqual({ kind: "denied" });
-    forgetUnavailableKeychainReads();
-    expect(await readKeychainItemOnce(ITEM, read)).toEqual({ kind: "granted", value: "a" });
-    forgetUnavailableKeychainReads();
-    await readKeychainItemOnce(ITEM, read);
-    expect(read).toHaveBeenCalledTimes(2);
-  });
+  // lattice-writer/lattice#1515: once the user refuses (or leaves unanswered) the prompt for an
+  // item, no later request in this server reads it again. Every order of up to four later steps
+  // runs on the real policy, after both a refused and a timed-out first read.
+  it.each([["denied" as const], ["failed" as const]])(
+    "never reads a %s item again, in any order of polls, re-reads, refreshes and time",
+    async (kind) => {
+      const refresh = {};
+      const steps: ReadonlyArray<readonly [string, () => Promise<unknown> | void]> = [
+        ["poll", () => readKeychainItemOnce(ITEM, read, { generation: "file-1" })],
+        ["rewritten credential file", () => readKeychainItemOnce(ITEM, read, { generation: "f2" })],
+        ["re-read for a rejected token", () => readKeychainItemOnce(ITEM, read, { reread: true })],
+        [
+          "re-read in the same refresh",
+          () => readKeychainItemOnce(ITEM, read, { reread: true, refresh }),
+        ],
+        ["explicit refresh", () => resetKeychainReadsForExplicitRefresh()],
+        ["a day passes", () => void vi.advanceTimersByTime(24 * 60 * 60 * 1000)],
+      ];
+      const orders: number[][] = [[]];
+      for (let length = 1; length <= 4; length += 1) {
+        for (const order of orders.filter((candidate) => candidate.length === length - 1)) {
+          orders.push(...steps.map((_step, index) => [...order, index]));
+        }
+      }
+      expect(orders).toHaveLength(1 + 6 + 36 + 216 + 1296);
+
+      let read = reader();
+      for (const order of orders) {
+        __resetKeychainReadsForTests();
+        read = reader({ kind }, { kind: "granted", value: "a" });
+        await readKeychainItemOnce(ITEM, read, { generation: "file-1", refresh });
+        for (const index of order) {
+          await steps[index]![1]();
+        }
+        const last = await readKeychainItemOnce(ITEM, read, { generation: "f2" });
+        if (read.mock.calls.length !== 1 || last.kind !== kind) {
+          throw new Error(`read again after ${order.map((index) => steps[index]![0]).join(", ")}`);
+        }
+      }
+    },
+  );
 
   it.each([["denied" as const], ["failed" as const]])(
-    "keeps a %s read when the credential file changes, until an explicit refresh",
+    "keeps a %s read when the credential file changes",
     async (kind) => {
       const read = reader({ kind }, { kind: "granted", value: "a" });
       await readKeychainItemOnce(ITEM, read, { generation: "token-1" });
@@ -75,15 +104,17 @@ describe("readKeychainItemOnce", () => {
       expect(await readKeychainItemOnce(ITEM, read, { generation: "token-2" })).toEqual({ kind });
       expect(await readKeychainItemOnce(ITEM, read, { generation: "token-3" })).toEqual({ kind });
       expect(read).toHaveBeenCalledTimes(1);
-      forgetUnavailableKeychainReads();
-      expect(await readKeychainItemOnce(ITEM, read, { generation: "token-3" })).toEqual({
-        kind: "granted",
-        value: "a",
-      });
-      await readKeychainItemOnce(ITEM, read, { generation: "token-4" });
-      expect(read).toHaveBeenCalledTimes(2);
     },
   );
+
+  it("re-checks an absent item at once on an explicit refresh, which never prompts", async () => {
+    const read = reader({ kind: "missing" }, { kind: "granted", value: "a" });
+    await readKeychainItemOnce(ITEM, read);
+    await readKeychainItemOnce(ITEM, read);
+    resetKeychainReadsForExplicitRefresh();
+    expect(await readKeychainItemOnce(ITEM, read)).toEqual({ kind: "granted", value: "a" });
+    expect(read).toHaveBeenCalledTimes(2);
+  });
 
   it("re-checks an absent item when the credential file changes", async () => {
     const read = reader({ kind: "missing" }, { kind: "granted", value: "a" });
@@ -125,7 +156,7 @@ describe("readKeychainItemOnce", () => {
     const read = reader({ kind: "granted", value: "old" }, { kind: "granted", value: "new" });
     await readKeychainItemOnce(ITEM, read, { generation: "file-1" });
     await readKeychainItemOnce(ITEM, read, { generation: "file-1", reread: true });
-    forgetUnavailableKeychainReads();
+    resetKeychainReadsForExplicitRefresh();
     expect(await readKeychainItemOnce(ITEM, read, { generation: "file-1", reread: true })).toEqual({
       kind: "granted",
       value: "old",
@@ -169,7 +200,7 @@ describe("readKeychainItemOnce", () => {
     );
     await readKeychainItemOnce(ITEM, read);
     await readKeychainItemOnce(ITEM, read, { reread: true });
-    forgetUnavailableKeychainReads();
+    resetKeychainReadsForExplicitRefresh();
     expect(await readKeychainItemOnce(ITEM, read)).toEqual({ kind: "granted", value: "old" });
     expect(read).toHaveBeenCalledTimes(2);
     expect(await readKeychainItemOnce(ITEM, read, { reread: true })).toEqual({

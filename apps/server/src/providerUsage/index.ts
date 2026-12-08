@@ -40,7 +40,7 @@ import { errorSnapshot } from "./parse";
 import { PROVIDER_USAGE_FETCHERS } from "./registry";
 import type { ProviderUsageContext } from "./types";
 import { credentialFingerprint } from "./credentials";
-import { forgetUnavailableKeychainReads } from "./keychainReads";
+import { resetKeychainReadsForExplicitRefresh } from "./keychainReads";
 
 // Providers whose live snapshot is enriched with on-disk token-total lines (24h/7d/30d).
 const LOCAL_ARCHIVE_PROVIDERS: ReadonlySet<ProviderKind> = new Set(["codex", "claudeAgent"]);
@@ -293,7 +293,7 @@ export async function collectProviderUsageSnapshots(
           (provider) => PROVIDER_USAGE_FETCHERS[provider] !== undefined,
         );
   if (options.forceRefresh === true) {
-    forgetUnavailableKeychainReads();
+    resetKeychainReadsForExplicitRefresh();
   }
   const settled = await Promise.allSettled(
     providers.map((provider) =>
@@ -459,9 +459,8 @@ export const listProviderUsage = Effect.fn(function* (input: ServerListProviderU
     ({ driver }) =>
       (!input.provider || driver === input.provider) && driver !== input.excludeProvider,
   );
-  // Only the explicit refresh button may prompt again for a refused or failed Keychain read.
   if (input.forceRefresh === true) {
-    forgetUnavailableKeychainReads();
+    resetKeychainReadsForExplicitRefresh();
   }
 
   return yield* Effect.tryPromise({
