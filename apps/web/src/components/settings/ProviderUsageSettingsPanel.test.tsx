@@ -11,6 +11,7 @@ import { serverQueryKeys } from "~/lib/serverReactQuery";
 import { ProviderUsageSettingsPanel } from "./ProviderUsageSettingsPanel";
 
 const appSettings = vi.hoisted(() => ({
+  hiddenProviders: [] as string[],
   railUsageProviders: [] as string[],
 }));
 vi.mock("~/appSettings", () => ({

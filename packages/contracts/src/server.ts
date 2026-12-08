@@ -400,7 +400,12 @@ export type ServerGetProviderUsageSnapshotResult = typeof ServerGetProviderUsage
 export const ServerListProviderUsageInput = Schema.Struct({
   forceRefresh: Schema.optional(Schema.Boolean),
   provider: Schema.optional(ProviderKind),
+  // Leaves one provider out, as the scoped rail batch does for Antigravity.
   excludeProvider: Schema.optional(ProviderKind),
+  // Providers the client hides from its provider picker. Both exclusions apply; an excluded
+  // provider's usage is not read at all, so its credentials (Keychain items included) stay
+  // untouched.
+  excludeProviders: Schema.optional(Schema.Array(ProviderKind)),
 });
 export type ServerListProviderUsageInput = typeof ServerListProviderUsageInput.Type;
 

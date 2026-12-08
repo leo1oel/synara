@@ -10,7 +10,7 @@ import { describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
 const appSettingsMocks = vi.hoisted(() => ({
-  useAppSettings: vi.fn(() => ({ settings: { codexHomePath: "" } })),
+  useAppSettings: vi.fn(() => ({ settings: { codexHomePath: "", hiddenProviders: [] } })),
 }));
 
 vi.mock("~/appSettings", () => ({

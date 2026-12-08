@@ -455,9 +455,10 @@ export const listProviderUsage = Effect.fn(function* (input: ServerListProviderU
       (scope) => scope.includes(":") && !activeScopes.has(scope),
     ),
   );
+  const excluded = new Set<ProviderKind>(input.excludeProviders);
+  if (input.excludeProvider) excluded.add(input.excludeProvider);
   const selected = instances.filter(
-    ({ driver }) =>
-      (!input.provider || driver === input.provider) && driver !== input.excludeProvider,
+    ({ driver }) => (!input.provider || driver === input.provider) && !excluded.has(driver),
   );
   if (input.forceRefresh === true) {
     resetKeychainReadsForExplicitRefresh();

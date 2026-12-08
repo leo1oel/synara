@@ -109,6 +109,7 @@ export function useProviderUsageMenuModel(
   const threads = useStore(selectAccountRateLimitThreads);
   const usageSummary = useProviderUsageSummary({
     provider,
+    hiddenProviders: settings.hiddenProviders,
     instanceId: input.instanceId,
     threads,
     codexHomePath: settings.codexHomePath || null,

@@ -446,7 +446,12 @@ export function LatticeProvidersSettingsPanel({
   const providerStatusesReconciled = hasReconciledServerProviderStatuses(queryClient);
   const serverSettingsQuery = useQuery(serverSettingsQueryOptions());
   // One usage fetch for every agent's accounts; nothing is fetched while the page is closed.
-  const usageQuery = useQuery(serverAllProviderUsageQueryOptions({ enabled: active }));
+  const usageQuery = useQuery(
+    serverAllProviderUsageQueryOptions({
+      enabled: active,
+      hiddenProviders: settings.hiddenProviders,
+    }),
+  );
   const usageByInstance = useMemo(
     () =>
       new Map<string, ServerProviderUsageSnapshot>(

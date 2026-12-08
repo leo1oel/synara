@@ -42,6 +42,16 @@ export interface ProviderUsageSummaryData {
   readonly resetCredits?: ServerCodexResetCredits | undefined;
 }
 
+function emptyProviderUsageSummary(provider: ProviderKind | null): ProviderUsageSummaryData {
+  return {
+    learnMoreHref: deriveProviderUsageLearnMoreHref(provider),
+    rateLimits: [],
+    usageLines: [],
+    usageNotice: undefined,
+    resetCredits: undefined,
+  };
+}
+
 export function resolveProviderUsageSummary(input: {
   provider: ProviderKind | null;
   accountRateLimits: ReadonlyArray<ProviderRateLimit>;
@@ -51,13 +61,7 @@ export function resolveProviderUsageSummary(input: {
 }): ProviderUsageSummaryData {
   const blocksFallback = isProviderUsageSnapshotNonOk(input.authoritativeLiveSnapshot);
   if (blocksFallback) {
-    return {
-      learnMoreHref: deriveProviderUsageLearnMoreHref(input.provider),
-      rateLimits: [],
-      usageLines: [],
-      usageNotice: undefined,
-      resetCredits: undefined,
-    };
+    return emptyProviderUsageSummary(input.provider);
   }
 
   const derivedRateLimits = input.accountRateLimits.filter((rateLimit) =>
@@ -102,6 +106,8 @@ export function resolveProviderUsageSummary(input: {
 
 export function useProviderUsageSummary(input: {
   provider: ProviderKind | null | undefined;
+  /** A hidden provider's usage is neither read nor shown, whatever else is passed. */
+  hiddenProviders: ReadonlyArray<ProviderKind>;
   instanceId?: ProviderInstanceId | undefined;
   threads?: ReadonlyArray<Pick<OrchestrationThread, "activities">>;
   threadRateLimits?: ReadonlyArray<ProviderRateLimit> | undefined;
@@ -113,13 +119,15 @@ export function useProviderUsageSummary(input: {
 }) {
   const provider = input.provider ?? null;
   const instanceId = input.instanceId ?? input.providerSnapshot?.instanceId;
-  const enabled = input.enabled ?? true;
+  const hidden = provider !== null && input.hiddenProviders.includes(provider);
+  const enabled = (input.enabled ?? true) && !hidden;
   const shouldFetchLiveProviderUsage =
     enabled && provider !== null && input.providerSnapshot === undefined;
   const allProviderUsageQuery = useQuery(
     serverAllProviderUsageQueryOptions({
       enabled: shouldFetchLiveProviderUsage,
       scope: provider === "antigravity" ? "antigravity" : "other",
+      hiddenProviders: input.hiddenProviders,
     }),
   );
   const liveProviderSnapshot = (allProviderUsageQuery.data ?? []).find(
@@ -149,13 +157,16 @@ export function useProviderUsageSummary(input: {
   const accountRateLimits = accountScoped
     ? []
     : (input.threadRateLimits ?? deriveAccountRateLimits(input.threads ?? []));
-  const summary = resolveProviderUsageSummary({
-    provider,
-    accountRateLimits,
-    authoritativeLiveSnapshot,
-    localUsageSnapshot: accountScoped ? null : (localUsageSnapshotQuery.data ?? null),
-    openUsageSnapshot: accountScoped ? undefined : openUsageSnapshotQuery.data,
-  });
+  // Disabled queries still hand back what they cached before the provider was hidden.
+  const summary = hidden
+    ? emptyProviderUsageSummary(provider)
+    : resolveProviderUsageSummary({
+        provider,
+        accountRateLimits,
+        authoritativeLiveSnapshot,
+        localUsageSnapshot: accountScoped ? null : (localUsageSnapshotQuery.data ?? null),
+        openUsageSnapshot: accountScoped ? undefined : openUsageSnapshotQuery.data,
+      });
 
   const isLoading =
     shouldFetchLiveProviderUsage &&

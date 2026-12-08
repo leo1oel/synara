@@ -2,6 +2,7 @@ import "../index.css";
 
 import {
   DEFAULT_SERVER_SETTINGS_VIEW,
+  type ProviderKind,
   type ServerListProviderUsageInput,
   type ServerProviderUsageSnapshot,
   type ServerSettingsView,
@@ -13,6 +14,7 @@ import { render } from "vitest-browser-react";
 
 const settings = vi.hoisted(() => ({
   codexHomePath: "",
+  hiddenProviders: [] as ProviderKind[],
   railUsageProviders: ["codex"],
   railUsageInstanceIds: null as string[] | null,
   railUsageWindow: "both",
@@ -34,7 +36,7 @@ async function renderAccounts(
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, enabled: false } },
   });
-  if (snapshots) setProviderUsageQueryData(client, snapshots);
+  if (snapshots) setProviderUsageQueryData(client, snapshots, []);
   client.setQueryData(serverQueryKeys.settings(), serverSettings);
   const onOpenUsageSettings = vi.fn();
   const content = () => (

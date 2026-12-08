@@ -52,7 +52,12 @@ export function AccountsSettingsPanel({
   const disabledProviders = useServerDisabledProviders();
   const statusByInstance = useMemo(() => providerStatusesByInstance(statuses), [statuses]);
   // One usage fetch for the whole page; nothing is fetched while the page is closed.
-  const usageQuery = useQuery(serverAllProviderUsageQueryOptions({ enabled: active }));
+  const usageQuery = useQuery(
+    serverAllProviderUsageQueryOptions({
+      enabled: active,
+      hiddenProviders: settings.hiddenProviders,
+    }),
+  );
   const usageByInstance = useMemo(
     () =>
       new Map<string, ServerProviderUsageSnapshot>(
@@ -97,6 +102,7 @@ export function AccountsSettingsPanel({
             accountLabel={
               account.label === PROVIDER_DISPLAY_NAMES[account.provider] ? null : account.label
             }
+            hiddenProviders={settings.hiddenProviders}
           />
         ) : null}
         {account && config ? (

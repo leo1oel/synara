@@ -522,6 +522,7 @@ export default function BranchToolbar({
 
   const usageSummary = useProviderUsageSummary({
     provider: activeProvider,
+    hiddenProviders: settings.hiddenProviders,
     threads,
     codexHomePath: settings.codexHomePath || null,
     fetchOpenUsageData: false,

@@ -2,16 +2,18 @@
 // Purpose: Locks down server React Query polling profiles and cache options.
 // Layer: Web data-fetching unit tests
 
-import type {
-  ServerConfig,
-  ServerListProviderUsageInput,
-  ServerProviderStatus,
-  ServerProviderUsageSnapshot,
+import {
+  ProviderKind,
+  type ServerConfig,
+  type ServerListProviderUsageInput,
+  type ServerProviderStatus,
+  type ServerProviderUsageSnapshot,
 } from "@synara/contracts";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  forceRefreshProviderUsage,
   hasReconciledServerProviderStatuses,
   invalidateProviderUsageQueries,
   LOCAL_SERVERS_VISIBLE_REFETCH_INTERVAL_MS,
@@ -23,6 +25,7 @@ import {
   serverQueryKeys,
   serverRecapQueryOptions,
   serverSettingsQueryOptions,
+  setProviderUsageQueryData,
   sidebarLocalServersQueryOptions,
 } from "./serverReactQuery";
 
@@ -710,9 +713,11 @@ describe("scoped provider usage", () => {
       );
 
     const selectedAntigravity = queryClient.fetchQuery(
-      serverAllProviderUsageQueryOptions({ scope: "antigravity" }),
+      serverAllProviderUsageQueryOptions({ scope: "antigravity", hiddenProviders: [] }),
     );
-    const other = queryClient.fetchQuery(serverAllProviderUsageQueryOptions({ scope: "other" }));
+    const other = queryClient.fetchQuery(
+      serverAllProviderUsageQueryOptions({ scope: "other", hiddenProviders: [] }),
+    );
 
     try {
       await expect(other).resolves.toEqual([codex]);
@@ -723,6 +728,136 @@ describe("scoped provider usage", () => {
     } finally {
       replyToAntigravity([antigravity]);
       await selectedAntigravity;
+    }
+  });
+});
+
+// Intent: a provider hidden with "Show X in the provider picker" is not polled for usage, so its
+// Keychain item is never read, and its usage leaves every usage view.
+describe("usage of providers hidden from the picker", () => {
+  const PROVIDERS = ProviderKind.literals;
+
+  function snapshotOf(provider: ProviderKind): ServerProviderUsageSnapshot {
+    return {
+      provider,
+      updatedAt: "2026-12-07T12:00:00Z",
+      limits: [],
+      usageLines: [],
+      source: "live",
+      status: "ok",
+    };
+  }
+
+  // What a host that honors ServerListProviderUsageInput reads for one request.
+  function hostReads(input: ServerListProviderUsageInput, provider: ProviderKind): boolean {
+    return (
+      (input.provider === undefined || input.provider === provider) &&
+      input.excludeProvider !== provider &&
+      !(input.excludeProviders ?? []).includes(provider)
+    );
+  }
+
+  const BATCHES = ["all", "antigravity", "other", "refresh"] as const;
+
+  function inBatch(batch: (typeof BATCHES)[number], provider: ProviderKind): boolean {
+    if (batch === "antigravity") return provider === "antigravity";
+    if (batch === "other") return provider !== "antigravity";
+    return true;
+  }
+
+  function hiddenSet(mask: number): ProviderKind[] {
+    return PROVIDERS.filter((_, index) => (mask & (1 << index)) !== 0);
+  }
+
+  // Bounded check: every subset of the provider kinds hidden, for every batch a view asks for.
+  // The host returns every provider whatever it is asked, as one from before the exclusions does.
+  it("asks for exactly the shown providers of each batch and caches no hidden usage", async () => {
+    expect(PROVIDERS).toHaveLength(10);
+    const everyProvider = PROVIDERS.map(snapshotOf);
+    nativeApiMocks.listProviderUsage.mockReset().mockResolvedValue(everyProvider);
+    let cases = 0;
+    for (let mask = 0; mask < 2 ** PROVIDERS.length; mask += 1) {
+      const hidden = hiddenSet(mask);
+      for (const batch of BATCHES) {
+        nativeApiMocks.listProviderUsage.mockClear();
+        const queryClient = new QueryClient();
+        let data: readonly ServerProviderUsageSnapshot[];
+        if (batch === "refresh") {
+          data = await forceRefreshProviderUsage(hidden);
+          setProviderUsageQueryData(queryClient, data, hidden);
+        } else {
+          const options = serverAllProviderUsageQueryOptions({
+            hiddenProviders: hidden,
+            ...(batch === "all" ? {} : { scope: batch }),
+          });
+          // A view's observer never runs a disabled batch.
+          data = options.enabled === false ? [] : await queryClient.fetchQuery(options);
+        }
+        const requests = nativeApiMocks.listProviderUsage.mock.calls.map(
+          ([input]) => input as ServerListProviderUsageInput,
+        );
+        const expected = PROVIDERS.filter(
+          (provider) => inBatch(batch, provider) && !hidden.includes(provider),
+        );
+        const context = { hidden, batch };
+        expect(
+          {
+            ...context,
+            read: PROVIDERS.filter((provider) =>
+              requests.some((input) => hostReads(input, provider)),
+            ),
+          },
+        ).toEqual({ ...context, read: expected });
+        expect({ ...context, shown: data.map((snapshot) => snapshot.provider) }).toEqual({
+          ...context,
+          shown: expected,
+        });
+        if (batch === "refresh") {
+          expect(requests.every((input) => input.forceRefresh === true)).toBe(true);
+          for (const key of [
+            serverQueryKeys.allProviderUsage(hidden),
+            serverQueryKeys.scopedProviderUsage("antigravity", hidden),
+            serverQueryKeys.scopedProviderUsage("other", hidden),
+          ]) {
+            const cached = queryClient.getQueryData<ServerProviderUsageSnapshot[]>(key) ?? [];
+            expect({ ...context, key, cached: cached.filter((s) => hidden.includes(s.provider)) })
+              .toEqual({ ...context, key, cached: [] });
+          }
+        }
+        cases += 1;
+      }
+    }
+    expect(cases).toBe(4096);
+  });
+
+  it("refetches without a provider the moment it is hidden, and drops its cached usage", async () => {
+    const queryClient = new QueryClient();
+    const codex = snapshotOf("codex");
+    const cursor = snapshotOf("cursor");
+    nativeApiMocks.listProviderUsage
+      .mockReset()
+      .mockImplementation(async (input: ServerListProviderUsageInput) =>
+        [codex, cursor].filter((snapshot) => hostReads(input, snapshot.provider)),
+      );
+    const observer = new QueryObserver(
+      queryClient,
+      serverAllProviderUsageQueryOptions({ hiddenProviders: [] }),
+    );
+    const unsubscribe = observer.subscribe(() => {});
+    try {
+      await vi.waitFor(() => expect(observer.getCurrentResult().data).toEqual([codex, cursor]));
+
+      observer.setOptions(serverAllProviderUsageQueryOptions({ hiddenProviders: ["cursor"] }));
+
+      expect(observer.getCurrentResult().data).toEqual([codex]);
+      await vi.waitFor(() =>
+        expect(nativeApiMocks.listProviderUsage.mock.calls).toEqual([
+          [{}],
+          [{ excludeProviders: ["cursor"] }],
+        ]),
+      );
+    } finally {
+      unsubscribe();
     }
   });
 });

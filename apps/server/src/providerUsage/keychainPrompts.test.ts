@@ -12,8 +12,11 @@ import nodePath from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { Effect, Layer } from "effect";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { ServerListProviderUsageInput } from "@synara/contracts";
 import { outboundHttp } from "@synara/shared/outboundHttp";
 
 type FakeOutcome =
@@ -85,8 +88,10 @@ vi.mock("../providerUsageSnapshot", () => ({
   loadLocalProviderUsageLines: async () => [],
 }));
 
-const { __resetProviderUsageCacheForTests, collectProviderUsageSnapshots } =
+const { __resetProviderUsageCacheForTests, collectProviderUsageSnapshots, listProviderUsage } =
   await import("./index");
+const { ServerConfig } = await import("../config");
+const { ServerSettingsService } = await import("../serverSettings");
 const { __resetClaudeUsageRateLimitState, __setClaudeAuthNudgeDepsForTests } =
   await import("./providers/claude");
 const { __resetDroidUsageRateLimitState } = await import("./providers/droid");
@@ -460,4 +465,63 @@ describe("keychain prompts across usage refreshes", () => {
 
     expect(callsFor(CLAUDE_SERVICE)).toBe(1);
   });
+});
+
+// Intent: a provider hidden with "Show X in the provider picker" is not polled for usage, so its
+// Keychain item is never read. Clients send the hidden providers as excludeProviders; this goes
+// through server.listProviderUsage with every enabled provider and the real Cursor fetcher.
+describe("usage batches that leave Cursor out", () => {
+  const originalPlatform = process.platform;
+
+  // Two polls and the usage page's Refresh, as one window does while it stays open.
+  async function pollAndRefresh(homeDir: string, input: ServerListProviderUsageInput) {
+    const configLayer = ServerConfig.layerTest(process.cwd(), makeHome(), { homeDir }).pipe(
+      Layer.provide(NodeServices.layer),
+    );
+    const layer = Layer.mergeAll(NodeServices.layer, configLayer, ServerSettingsService.layerTest());
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* listProviderUsage(input);
+        yield* listProviderUsage(input);
+        yield* listProviderUsage({ ...input, forceRefresh: true });
+      }).pipe(Effect.provide(layer), Effect.scoped),
+    );
+  }
+
+  beforeEach(() => {
+    // The prompt exists only on macOS; the batch takes its platform from the process.
+    Object.defineProperty(process, "platform", { value: "darwin" });
+  });
+
+  afterEach(() => {
+    Object.defineProperty(process, "platform", { value: originalPlatform });
+    vi.unstubAllEnvs();
+  });
+
+  it.each([
+    ["the full batch with Cursor hidden", { excludeProviders: ["cursor"] }, 0],
+    [
+      "the other-providers batch with Cursor hidden",
+      { excludeProvider: "antigravity", excludeProviders: ["cursor"] },
+      0,
+    ],
+    ["the full batch with nothing hidden (control)", {}, 1],
+  ] satisfies ReadonlyArray<[string, ServerListProviderUsageInput, number]>)(
+    "%s",
+    async (_label, input, expectedReads) => {
+      const homeDir = makeHome();
+      writeSealedCursorLogin(homeDir, "cursor-safe-storage-password");
+      fakeSecurity.items.set(itemKey(CURSOR_SAFE_STORAGE_SERVICE, "Cursor"), () => ({
+        kind: "denied",
+      }));
+      vi.stubEnv("HOME", homeDir);
+      vi.stubEnv("USER", "tester");
+      // An empty PATH: no provider CLI (agy, claude, codex) can start from this test.
+      vi.stubEnv("PATH", makeHome());
+
+      await pollAndRefresh(homeDir, input);
+
+      expect(callsFor(CURSOR_SAFE_STORAGE_SERVICE)).toBe(expectedReads);
+    },
+  );
 });

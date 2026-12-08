@@ -652,7 +652,12 @@ export default function InboxView() {
     queryFn: () => ensureNativeApi().automation.list({}),
     enabled: inboxAvailable,
   });
-  const usageQuery = useQuery(serverAllProviderUsageQueryOptions(inboxAvailable));
+  const usageQuery = useQuery(
+    serverAllProviderUsageQueryOptions({
+      enabled: inboxAvailable,
+      hiddenProviders: settings.hiddenProviders,
+    }),
+  );
   const quotaSnapshots = useMemo(
     () =>
       selectVisibleProviderUsageSnapshots(usageQuery.data ?? []).filter(

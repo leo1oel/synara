@@ -19,10 +19,10 @@ export interface RailUsageAccount {
   readonly dotted: boolean;
 }
 
-/** Enabled usage-capable accounts, named consistently in Settings and the rail. */
+/** Enabled usage-capable accounts of shown providers, named alike in Settings and the rail. */
 export function getRailUsageAccounts(
   instances: ReadonlyArray<ResolvedProviderInstance>,
-  disabledProviders: ReadonlyArray<ProviderKind> = [],
+  hiddenProviders: ReadonlyArray<ProviderKind> = [],
   translate: typeof t = t,
 ): ReadonlyArray<RailUsageAccount> {
   return PROVIDER_USAGE_PROVIDERS.flatMap((provider) => {
@@ -30,7 +30,7 @@ export function getRailUsageAccounts(
       (instance) =>
         instance.enabled &&
         instance.driver === provider &&
-        !disabledProviders.includes(instance.driver),
+        !hiddenProviders.includes(instance.driver),
     );
     const providerName = providerUsageDisplayName(provider);
     return accounts.map((instance) => {

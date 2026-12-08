@@ -26,7 +26,7 @@ vi.mock("@tanstack/react-router", async (importOriginal) => ({
 }));
 vi.mock("~/appSettings", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/appSettings")>()),
-  useAppSettings: () => ({ settings: { showAutomationRunThreads: true } }),
+  useAppSettings: () => ({ settings: { showAutomationRunThreads: true, hiddenProviders: [] } }),
 }));
 vi.mock("~/tasksSurface", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/tasksSurface")>()),
