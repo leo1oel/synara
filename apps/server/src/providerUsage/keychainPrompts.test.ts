@@ -478,7 +478,11 @@ describe("usage batches that leave Cursor out", () => {
     const configLayer = ServerConfig.layerTest(process.cwd(), makeHome(), { homeDir }).pipe(
       Layer.provide(NodeServices.layer),
     );
-    const layer = Layer.mergeAll(NodeServices.layer, configLayer, ServerSettingsService.layerTest());
+    const layer = Layer.mergeAll(
+      NodeServices.layer,
+      configLayer,
+      ServerSettingsService.layerTest(),
+    );
     await Effect.runPromise(
       Effect.gen(function* () {
         yield* listProviderUsage(input);

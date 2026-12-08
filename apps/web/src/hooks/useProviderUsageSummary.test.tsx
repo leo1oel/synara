@@ -270,15 +270,14 @@ describe("useProviderUsageSummary", () => {
       rateLimits: [],
       usageLines: [],
     });
-    expect(
-      [
-        ...vi.mocked(serverAllProviderUsageQueryOptions).mock.calls,
-        ...vi.mocked(serverProviderUsageSnapshotQueryOptions).mock.calls,
-        ...vi.mocked(openUsageProviderSnapshotQueryOptions).mock.calls.map(([, options]) => [
-          options,
-        ]),
-      ].map(([options]) => options?.enabled),
-    ).toEqual([false, false, false]);
+    const batchCalls = vi.mocked(serverAllProviderUsageQueryOptions).mock.calls;
+    const localSnapshotCalls = vi.mocked(serverProviderUsageSnapshotQueryOptions).mock.calls;
+    const openUsageCalls = vi.mocked(openUsageProviderSnapshotQueryOptions).mock.calls;
+    expect([
+      ...batchCalls.map(([options]) => options.enabled),
+      ...localSnapshotCalls.map(([options]) => options.enabled),
+      ...openUsageCalls.map(([, options]) => options?.enabled),
+    ]).toEqual([false, false, false]);
   });
 
   it("still uses local fallback rows when no live snapshot exists", () => {

@@ -732,43 +732,43 @@ describe("scoped provider usage", () => {
   });
 });
 
+const PROVIDERS = ProviderKind.literals;
+
+function snapshotOf(provider: ProviderKind): ServerProviderUsageSnapshot {
+  return {
+    provider,
+    updatedAt: "2026-12-07T12:00:00Z",
+    limits: [],
+    usageLines: [],
+    source: "live",
+    status: "ok",
+  };
+}
+
+// What a host that honors ServerListProviderUsageInput reads for one request.
+function hostReads(input: ServerListProviderUsageInput, provider: ProviderKind): boolean {
+  return (
+    (input.provider === undefined || input.provider === provider) &&
+    input.excludeProvider !== provider &&
+    !(input.excludeProviders ?? []).includes(provider)
+  );
+}
+
+const BATCHES = ["all", "antigravity", "other", "refresh"] as const;
+
+function inBatch(batch: (typeof BATCHES)[number], provider: ProviderKind): boolean {
+  if (batch === "antigravity") return provider === "antigravity";
+  if (batch === "other") return provider !== "antigravity";
+  return true;
+}
+
+function hiddenSet(mask: number): ProviderKind[] {
+  return PROVIDERS.filter((_, index) => (mask & (1 << index)) !== 0);
+}
+
 // Intent: a provider hidden with "Show X in the provider picker" is not polled for usage, so its
 // Keychain item is never read, and its usage leaves every usage view.
 describe("usage of providers hidden from the picker", () => {
-  const PROVIDERS = ProviderKind.literals;
-
-  function snapshotOf(provider: ProviderKind): ServerProviderUsageSnapshot {
-    return {
-      provider,
-      updatedAt: "2026-12-07T12:00:00Z",
-      limits: [],
-      usageLines: [],
-      source: "live",
-      status: "ok",
-    };
-  }
-
-  // What a host that honors ServerListProviderUsageInput reads for one request.
-  function hostReads(input: ServerListProviderUsageInput, provider: ProviderKind): boolean {
-    return (
-      (input.provider === undefined || input.provider === provider) &&
-      input.excludeProvider !== provider &&
-      !(input.excludeProviders ?? []).includes(provider)
-    );
-  }
-
-  const BATCHES = ["all", "antigravity", "other", "refresh"] as const;
-
-  function inBatch(batch: (typeof BATCHES)[number], provider: ProviderKind): boolean {
-    if (batch === "antigravity") return provider === "antigravity";
-    if (batch === "other") return provider !== "antigravity";
-    return true;
-  }
-
-  function hiddenSet(mask: number): ProviderKind[] {
-    return PROVIDERS.filter((_, index) => (mask & (1 << index)) !== 0);
-  }
-
   // Bounded check: every subset of the provider kinds hidden, for every batch a view asks for.
   // The host returns every provider whatever it is asked, as one from before the exclusions does.
   it("asks for exactly the shown providers of each batch and caches no hidden usage", async () => {
@@ -800,14 +800,12 @@ describe("usage of providers hidden from the picker", () => {
           (provider) => inBatch(batch, provider) && !hidden.includes(provider),
         );
         const context = { hidden, batch };
-        expect(
-          {
-            ...context,
-            read: PROVIDERS.filter((provider) =>
-              requests.some((input) => hostReads(input, provider)),
-            ),
-          },
-        ).toEqual({ ...context, read: expected });
+        expect({
+          ...context,
+          read: PROVIDERS.filter((provider) =>
+            requests.some((input) => hostReads(input, provider)),
+          ),
+        }).toEqual({ ...context, read: expected });
         expect({ ...context, shown: data.map((snapshot) => snapshot.provider) }).toEqual({
           ...context,
           shown: expected,
@@ -820,8 +818,11 @@ describe("usage of providers hidden from the picker", () => {
             serverQueryKeys.scopedProviderUsage("other", hidden),
           ]) {
             const cached = queryClient.getQueryData<ServerProviderUsageSnapshot[]>(key) ?? [];
-            expect({ ...context, key, cached: cached.filter((s) => hidden.includes(s.provider)) })
-              .toEqual({ ...context, key, cached: [] });
+            expect({
+              ...context,
+              key,
+              cached: cached.filter((s) => hidden.includes(s.provider)),
+            }).toEqual({ ...context, key, cached: [] });
           }
         }
         cases += 1;
