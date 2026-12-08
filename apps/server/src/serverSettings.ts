@@ -26,6 +26,8 @@ import {
 import { sanitizeTaskModelOptions, type TaskModelPath } from "@synara/shared/model";
 import type { DeepPartial } from "@synara/shared/Struct";
 import {
+  BUILT_IN_PROVIDER_KINDS,
+  defaultInstanceIdForProvider,
   deriveProviderInstances,
   type ResolvedProviderInstance,
   resolveModelSelectionInstanceId,
@@ -771,6 +773,54 @@ function migrateRemovedKiloSettings(settings: unknown): unknown {
   return migrated;
 }
 
+/**
+ * A `providers.<kind>.enabled: false` on disk is an off switch (usage polling and
+ * Keychain reads follow the instance's flag, not the legacy field). The legacy
+ * field itself is always normalized to true, so the choice moves onto the
+ * built-in instance entry, where it survives. An explicit `enabled` already on
+ * that entry wins.
+ */
+function carryDisabledProvidersIntoInstances(settings: unknown): unknown {
+  if (settings === null || typeof settings !== "object" || Array.isArray(settings)) return settings;
+  const record = settings as Record<string, unknown>;
+  const providers = record.providers;
+  if (providers === null || typeof providers !== "object" || Array.isArray(providers)) {
+    return settings;
+  }
+  const rawInstances = record.providerInstances;
+  const instances: Record<string, unknown> =
+    rawInstances !== null && typeof rawInstances === "object" && !Array.isArray(rawInstances)
+      ? { ...(rawInstances as Record<string, unknown>) }
+      : {};
+  let changed = false;
+  for (const kind of BUILT_IN_PROVIDER_KINDS) {
+    const legacy = (providers as Record<string, unknown>)[kind];
+    if (
+      legacy === null ||
+      typeof legacy !== "object" ||
+      (legacy as { enabled?: unknown }).enabled !== false
+    ) {
+      continue;
+    }
+    const instanceId = defaultInstanceIdForProvider(kind);
+    const existing = instances[instanceId];
+    if (existing === undefined) {
+      instances[instanceId] = { driver: kind, enabled: false };
+      changed = true;
+    } else if (
+      existing !== null &&
+      typeof existing === "object" &&
+      !Array.isArray(existing) &&
+      (existing as { driver?: unknown }).driver === kind &&
+      !("enabled" in existing)
+    ) {
+      instances[instanceId] = { ...(existing as Record<string, unknown>), enabled: false };
+      changed = true;
+    }
+  }
+  return changed ? { ...record, providerInstances: instances } : settings;
+}
+
 function forceAllProvidersEnabled(settings: unknown): unknown {
   if (settings === null || typeof settings !== "object" || Array.isArray(settings)) return settings;
   const record = settings as Record<string, unknown>;
@@ -813,7 +863,11 @@ function decodeSettingsFromJson(settingsPath: string, raw: string) {
     );
     if (imports._tag === "Failure") return { _tag: "InvalidLegacyImportReceipt" as const };
     const decoded = Schema.decodeUnknownExit(ServerSettings)(
-      forceAllProvidersEnabled(migrateRemovedKiloSettings(envelope?.settings ?? parsed)),
+      forceAllProvidersEnabled(
+        carryDisabledProvidersIntoInstances(
+          migrateRemovedKiloSettings(envelope?.settings ?? parsed),
+        ),
+      ),
     );
     if (decoded._tag === "Failure") {
       return { _tag: "Failure" as const, error: Cause.pretty(decoded.cause) };
