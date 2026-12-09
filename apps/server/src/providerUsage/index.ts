@@ -40,7 +40,22 @@ import { errorSnapshot } from "./parse";
 import { PROVIDER_USAGE_FETCHERS } from "./registry";
 import type { ProviderUsageContext } from "./types";
 import { credentialFingerprint } from "./credentials";
-import { resetKeychainReadsForExplicitRefresh } from "./keychainReads";
+import {
+  clearKeychainRefusalsForServices,
+  resetKeychainReadsForExplicitRefresh,
+} from "./keychainReads";
+import { CURSOR_KEYCHAIN_SERVICES } from "./providers/cursor";
+
+const PROVIDER_KEYCHAIN_SERVICES: Readonly<Partial<Record<ProviderKind, readonly string[]>>> = {
+  cursor: CURSOR_KEYCHAIN_SERVICES,
+};
+
+async function clearProviderKeychainRefusals(provider: ProviderKind): Promise<void> {
+  const services = PROVIDER_KEYCHAIN_SERVICES[provider];
+  if (!services || services.length === 0) return;
+  await clearKeychainRefusalsForServices(services);
+  invalidateProviderUsageSnapshots([provider]);
+}
 
 // Providers whose live snapshot is enriched with on-disk token-total lines (24h/7d/30d).
 const LOCAL_ARCHIVE_PROVIDERS: ReadonlySet<ProviderKind> = new Set(["codex", "claudeAgent"]);
@@ -283,6 +298,7 @@ export async function collectProviderUsageSnapshots(
     forceRefresh?: boolean;
     provider?: ProviderKind;
     providers?: ReadonlyArray<ProviderKind>;
+    retryKeychainAccess?: boolean;
   } = {},
 ): Promise<ServerProviderUsageSnapshot[]> {
   const providers = options.provider
@@ -292,13 +308,17 @@ export async function collectProviderUsageSnapshots(
       : PROVIDER_USAGE_PROVIDERS.filter(
           (provider) => PROVIDER_USAGE_FETCHERS[provider] !== undefined,
         );
+  if (options.retryKeychainAccess === true && options.provider !== undefined) {
+    await clearProviderKeychainRefusals(options.provider);
+  }
   if (options.forceRefresh === true) {
     resetKeychainReadsForExplicitRefresh();
   }
+  const forceRefresh =
+    options.forceRefresh === true ||
+    (options.retryKeychainAccess === true && options.provider !== undefined);
   const settled = await Promise.allSettled(
-    providers.map((provider) =>
-      getProviderUsageSnapshot(provider, ctx, options.forceRefresh === true),
-    ),
+    providers.map((provider) => getProviderUsageSnapshot(provider, ctx, forceRefresh)),
   );
 
   return settled
@@ -463,9 +483,15 @@ export const listProviderUsage = Effect.fn(function* (input: ServerListProviderU
   if (input.forceRefresh === true) {
     resetKeychainReadsForExplicitRefresh();
   }
+  const forceRefresh =
+    input.forceRefresh === true ||
+    (input.retryKeychainAccess === true && input.provider !== undefined);
 
   return yield* Effect.tryPromise({
     try: async () => {
+      if (input.retryKeychainAccess === true && input.provider !== undefined) {
+        await clearProviderKeychainRefusals(input.provider);
+      }
       const ctx = {
         ...buildContext(),
         homeDir: serverConfig.homeDir,
@@ -477,7 +503,7 @@ export const listProviderUsage = Effect.fn(function* (input: ServerListProviderU
           getProviderUsageSnapshot(
             instance.driver,
             instanceUsageContext(instance, ctx, serverConfig.stateDir, serverConfig.baseDir),
-            input.forceRefresh === true,
+            forceRefresh,
           ),
         ),
       );

@@ -57,6 +57,9 @@ export function selectVisibleProviderUsageSnapshots(
   const ordered = PROVIDER_USAGE_PROVIDERS.flatMap((provider) =>
     snapshots.filter((snapshot) => snapshot.provider === provider),
   );
-  const connected = ordered.filter((snapshot) => (snapshot.status ?? "ok") !== "needs-auth");
+  const connected = ordered.filter(
+    (snapshot) =>
+      (snapshot.status ?? "ok") !== "needs-auth" || snapshot.keychainAccessDenied === true,
+  );
   return connected.length > 0 ? connected : ordered;
 }

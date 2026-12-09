@@ -168,8 +168,9 @@ afterEach(() => {
 });
 
 describe("Cursor switched off in settings.json", () => {
-  // Reads after the first launch and after the second; a launch that polls Cursor reads once
-  // because the refusal is remembered only within one sidecar.
+  // Reads after the first launch and after the second. Disabled Cursor never reads at all;
+  // enabled Cursor reads once on the first launch and stays refused across the second launch
+  // because Keychain refusals now persist in keychain-denials.json under SYNARA_HOME (lattice-writer/lattice#1515).
   it.each([
     ["providers.cursor.enabled false", { providers: { cursor: { enabled: false } } }, [0, 0]],
     [
@@ -183,14 +184,15 @@ describe("Cursor switched off in settings.json", () => {
         providers: { cursor: { enabled: false } },
         providerInstances: { cursor: { driver: "cursor", enabled: true } },
       },
-      [1, 2],
+      [1, 1],
     ],
-    ["nothing switched off (control)", {}, [1, 2]],
+    ["nothing switched off (control)", {}, [1, 1]],
   ])("%s", async (_label, settings, [expectedFirst, expectedSecond]) => {
     const homeDir = makeDir("synara-cursor-off-home-");
     const baseDir = makeDir("synara-cursor-off-base-");
     writeSealedCursorLogin(homeDir);
     vi.stubEnv("HOME", homeDir);
+    vi.stubEnv("SYNARA_HOME", baseDir);
     await writeSettingsFile(baseDir, settings);
 
     await runSidecar(baseDir, homeDir);
@@ -198,5 +200,53 @@ describe("Cursor switched off in settings.json", () => {
     await runSidecar(baseDir, homeDir);
 
     expect([afterFirstLaunch, cursorReads()]).toEqual([expectedFirst, expectedSecond]);
+  });
+
+  it("stays refused across launches until an explicit Cursor-specific Keychain retry", async () => {
+    const homeDir = makeDir("synara-cursor-retry-home-");
+    const baseDir = makeDir("synara-cursor-retry-base-");
+    writeSealedCursorLogin(homeDir);
+    vi.stubEnv("HOME", homeDir);
+    vi.stubEnv("SYNARA_HOME", baseDir);
+    await writeSettingsFile(baseDir, {});
+
+    await runSidecar(baseDir, homeDir);
+    expect(cursorReads()).toBe(1);
+
+    // Second launch: routine polls + global forceRefresh (even with retryKeychainAccess without
+    // a specific provider) must not re-prompt Cursor Safe Storage.
+    __resetKeychainReadsForTests();
+    __resetProviderUsageCacheForTests();
+    const configLayer = ServerConfig.layerTest(process.cwd(), baseDir, { homeDir }).pipe(
+      Layer.provide(NodeServices.layer),
+    );
+    const base = Layer.merge(NodeServices.layer, configLayer);
+    const layer = Layer.merge(base, ServerSettingsLive.pipe(Layer.provide(base)));
+    const snapshotsAfterGlobal = await Effect.runPromise(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        yield* service.start;
+        yield* listProviderUsage({});
+        return yield* listProviderUsage({ forceRefresh: true, retryKeychainAccess: true });
+      }).pipe(Effect.scoped, Effect.provide(layer)),
+    );
+    expect(cursorReads()).toBe(1);
+    const cursorSnapshot = snapshotsAfterGlobal.find((s) => s.provider === "cursor");
+    expect(cursorSnapshot?.keychainAccessDenied).toBe(true);
+    expect(cursorSnapshot?.detail).toContain("Cursor Safe Storage");
+
+    // Explicit Cursor-specific retry clears Cursor's persisted refusal and triggers a second read.
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        yield* service.start;
+        yield* listProviderUsage({
+          provider: "cursor",
+          forceRefresh: true,
+          retryKeychainAccess: true,
+        });
+      }).pipe(Effect.scoped, Effect.provide(layer)),
+    );
+    expect(cursorReads()).toBe(2);
   });
 });

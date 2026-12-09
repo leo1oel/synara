@@ -43,6 +43,8 @@ import {
 import { deriveAccountRateLimits, type ProviderRateLimit } from "~/lib/rateLimits";
 import {
   forceRefreshProviderUsage,
+  mergeProviderUsageQueryData,
+  retryProviderUsageKeychainAccess,
   serverAllProviderUsageQueryOptions,
   serverSettingsQueryOptions,
   setProviderUsageQueryData,
@@ -91,6 +93,9 @@ function statusPill(
 }
 
 function localizeUsageDetail(translate: typeof t, snapshot: ServerProviderUsageSnapshot): string {
+  if (snapshot.provider === "cursor" && snapshot.keychainAccessDenied) {
+    return translate("lattice:cursorKeychainAccessNeeded");
+  }
   const detail = snapshot.detail?.trim() ?? "";
   const signInMatch = /^Sign in with `(.+)` to see usage\.$/u.exec(detail);
   if (signInMatch) {
@@ -157,9 +162,18 @@ export function ProviderUsageCard({
   hiddenProviders: ReadonlyArray<ProviderKind>;
 }) {
   const { t } = useTranslation();
+  const queryClient = useQueryClient();
 
   const provider = snapshot.provider;
   const status = snapshot.status ?? "ok";
+  const retryKeychainMutation = useMutation({
+    mutationFn: () => retryProviderUsageKeychainAccess(provider),
+    onSuccess: (updated) => {
+      mergeProviderUsageQueryData(queryClient, provider, updated, hiddenProviders);
+    },
+  });
+  const showCursorKeychainRetry =
+    status !== "ok" && provider === "cursor" && snapshot.keychainAccessDenied === true;
   const usageSummary = useProviderUsageSummary({
     provider,
     hiddenProviders,
@@ -228,11 +242,30 @@ export function ProviderUsageCard({
             ) : null}
           </>
         ) : (
-          <p className="text-ui leading-relaxed text-muted-foreground">
-            {status === "ok"
-              ? t("settings:noUsageDataReportedYet")
-              : localizeUsageDetail(t, snapshot)}
-          </p>
+          <div className="space-y-3">
+            <p className="text-ui leading-relaxed text-muted-foreground">
+              {status === "ok"
+                ? t("settings:noUsageDataReportedYet")
+                : localizeUsageDetail(t, snapshot)}
+            </p>
+            {showCursorKeychainRetry ? (
+              <div>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={retryKeychainMutation.isPending}
+                  onClick={() => retryKeychainMutation.mutate()}
+                >
+                  <RotateCcwIcon
+                    className={cn("size-3.5", retryKeychainMutation.isPending && "animate-spin")}
+                  />
+                  {retryKeychainMutation.isPending
+                    ? t("lattice:retryingKeychainAccess")
+                    : t("lattice:retryKeychainAccess")}
+                </Button>
+              </div>
+            ) : null}
+          </div>
         )}
       </div>
     </SettingsCard>

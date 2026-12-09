@@ -389,4 +389,42 @@ describe("buildProviderProcessEnv", () => {
     expect(env.NO_BROWSER).toBe("true");
     expect(Object.keys(env)).not.toContain("Cursor_Config_Dir");
   });
+
+  // Intent (LATT-87): isolated Antigravity accounts must always force file-based token storage
+  // so `agy` never writes to a missing keychain under a synthetic HOME; the default instance
+  // without a custom environment must never set it (otherwise default keychain tokens are ignored).
+  // Bounded check over all 8 combinations of (isDefault x hasEnvironment x hasOverlay).
+  it("sets AGY_CLI_FORCE_FILE_TOKEN_STORAGE if and only if the Antigravity account is isolated", () => {
+    const root = mkdtempSync(join(tmpdir(), "synara-agy-isolation-bound-"));
+    const cases: Array<{
+      isDefault: boolean;
+      hasEnvironment: boolean;
+      hasOverlay: boolean;
+    }> = [];
+    for (const isDefault of [true, false]) {
+      for (const hasEnvironment of [false, true]) {
+        for (const hasOverlay of [false, true]) {
+          cases.push({ isDefault, hasEnvironment, hasOverlay });
+        }
+      }
+    }
+    expect(cases).toHaveLength(8);
+
+    for (const { isDefault, hasEnvironment, hasOverlay } of cases) {
+      const env = buildProviderProcessEnv({
+        driver: "antigravity",
+        instanceId: isDefault ? "antigravity" : "antigravity_work",
+        isolationRootDir: root,
+        env: { HOME: "/Users/default", PATH: "/usr/bin:/bin" },
+        ...(hasEnvironment ? { environment: { CUSTOM_FLAG: "1" } } : {}),
+        ...(hasOverlay ? { overlay: { NO_BROWSER: "true" } } : {}),
+        skipHomePreparation: true,
+      });
+      const expectedIsolated = !isDefault || hasEnvironment;
+      expect(
+        env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE,
+        `case isDefault=${isDefault} hasEnvironment=${hasEnvironment} hasOverlay=${hasOverlay}`,
+      ).toBe(expectedIsolated ? "true" : undefined);
+    }
+  });
 });
