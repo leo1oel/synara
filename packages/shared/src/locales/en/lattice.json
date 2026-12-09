@@ -608,6 +608,8 @@
   "removeLockRetry": "Remove lock & retry",
   "removeSkill": "Remove skill",
   "removeTheSkill": "Remove the {{displayName}} skill",
+  "renameThread": "Rename thread",
+  "renameThreadNamed": "Rename thread \"{{title}}\"",
   "renamed": "Renamed",
   "renderingDiff": "Rendering diff…",
   "repositoriesHaveMoreOnGitHub_one": "{{count}} repository has more on GitHub.",

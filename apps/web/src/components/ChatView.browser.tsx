@@ -3106,6 +3106,59 @@ describe("ChatView transcript geometry (full app)", () => {
     }
   });
 
+  // Lattice's embed hides the sidebar and tabs, so the history menu's row pencil is the only
+  // way to rename a chat there. It must rename the clicked row, not the active chat.
+  it("renames the clicked chat from Lattice's chat history menu", async () => {
+    sessionStorage.setItem(
+      "synara.poc.embed-mode",
+      JSON.stringify({
+        workspaceRoot: "/repo/project",
+        theme: "light",
+        surface: "chrome",
+        hostOrigin: window.location.origin,
+        locale: "en",
+      }),
+    );
+    onTestFinished(() => sessionStorage.removeItem("synara.poc.embed-mode"));
+    const earlierThreadId = "thread-embed-rename-earlier" as ThreadId;
+    const base = addThreadToSnapshot(
+      createSnapshotForTargetUser({
+        targetMessageId: "msg-user-embed-rename" as MessageId,
+        targetText: "embed rename",
+      }),
+      earlierThreadId,
+    );
+    const snapshot: OrchestrationReadModel = {
+      ...base,
+      threads: base.threads.map((thread) =>
+        thread.id === earlierThreadId ? { ...thread, title: "Earlier embed thread" } : thread,
+      ),
+    };
+    const mounted = await mountChatView({ viewport: DEFAULT_VIEWPORT, snapshot });
+    try {
+      await waitForComposerEditor();
+      await page.getByRole("button", { name: /open chat history$/ }).click();
+      await page.getByRole("button", { name: 'Rename thread "Earlier embed thread"' }).click();
+
+      const field = page.getByRole("textbox");
+      await expect.element(field).toHaveValue("Earlier embed thread");
+      await field.fill("Renamed from the pencil");
+      await page.getByRole("button", { name: "Save" }).click();
+
+      await vi.waitFor(() => {
+        const rename = wsRequests
+          .map(readDispatchedCommand)
+          .find((command) => command?.type === "thread.meta.update");
+        expect(rename).toMatchObject({
+          threadId: earlierThreadId,
+          title: "Renamed from the pencil",
+        });
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   // Lattice's embedded dock holds only the simulator. A figure render the agent read
   // outside the project used to open a hidden file pane there, which left the dock
   // open with nothing in it but the "iOS Simulator" launcher.

@@ -30,6 +30,7 @@ import {
   PlusIcon,
   TerminalIcon,
   WorkflowIcon,
+  PencilIcon,
   Trash2,
   XIcon,
   GitBranchIcon,
@@ -114,6 +115,7 @@ interface ChatHeaderProps {
   historyProjectId?: ProjectId;
   onNewChat?: () => void;
   onDeleteChat?: (threadId: ThreadId, threadTitle: string) => void;
+  onRenameChat?: (threadId: ThreadId, threadTitle: string) => void;
   // Empty-draft landings hide all thread-scoped chrome (title, Hand off, project
   // scripts, git/open-in) — the chat hasn't started yet — keeping only the sidebar
   // cluster plus the Environment and right-panel toggles.
@@ -188,6 +190,7 @@ function EditorChatHistoryMenu(props: {
   triggerTitle?: string;
   onNewChat?: () => void;
   onDeleteChat?: (threadId: ThreadId, threadTitle: string) => void;
+  onRenameChat?: (threadId: ThreadId, threadTitle: string) => void;
 }) {
   const { t, formatLocale } = useTranslation();
 
@@ -278,6 +281,26 @@ function EditorChatHistoryMenu(props: {
                   )}
                 </span>
               )}
+              {props.onRenameChat ? (
+                <button
+                  type="button"
+                  className="ml-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground opacity-60 transition-[color,background-color,opacity] hover:bg-secondary hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100"
+                  aria-label={t("lattice:renameThreadNamed", { title: thread.title })}
+                  title={t("lattice:renameThread")}
+                  onMouseDown={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                  }}
+                  onClick={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setOpen(false);
+                    props.onRenameChat?.(thread.id, thread.title);
+                  }}
+                >
+                  <PencilIcon className="size-3.25" />
+                </button>
+              ) : null}
               {props.onDeleteChat ? (
                 <button
                   type="button"
@@ -521,6 +544,7 @@ export function ChatHeader({
   historyProjectId,
   onNewChat,
   onDeleteChat,
+  onRenameChat,
   minimalChrome: minimalChromeProp,
   isGitRepo,
   openInTarget,
@@ -808,6 +832,7 @@ export function ChatHeader({
                       triggerTitle={activeThreadTitle}
                       {...(onNewChat ? { onNewChat } : {})}
                       {...(onDeleteChat ? { onDeleteChat } : {})}
+                      {...(onRenameChat ? { onRenameChat } : {})}
                     />
                   ) : (
                     <h2

@@ -608,6 +608,8 @@
   "removeLockRetry": "移除锁并重试",
   "removeSkill": "移除 Skill",
   "removeTheSkill": "移除 {{displayName}} Skill",
+  "renameThread": "重命名对话",
+  "renameThreadNamed": "重命名对话“{{title}}”",
   "renamed": "已重命名",
   "renderingDiff": "正在显示差异…",
   "repositoriesHaveMoreOnGitHub_one": "GitHub 上还有 {{count}} 个仓库有更多内容。",
