@@ -3188,6 +3188,85 @@ describe("ChatView transcript geometry (full app)", () => {
     }
   });
 
+  // The dialog must not seed a placeholder title: a stray Save would otherwise keep it.
+  it("opens the chat history rename dialog empty for a placeholder-titled chat", async () => {
+    sessionStorage.setItem(
+      "synara.poc.embed-mode",
+      JSON.stringify({
+        workspaceRoot: "/repo/project",
+        theme: "light",
+        surface: "chrome",
+        hostOrigin: window.location.origin,
+        locale: "en",
+      }),
+    );
+    onTestFinished(() => sessionStorage.removeItem("synara.poc.embed-mode"));
+    const placeholderThreadId = "thread-embed-rename-placeholder" as ThreadId;
+    const snapshot = addThreadToSnapshot(
+      createSnapshotForTargetUser({
+        targetMessageId: "msg-user-embed-placeholder" as MessageId,
+        targetText: "embed placeholder",
+      }),
+      placeholderThreadId,
+    );
+    const mounted = await mountChatView({ viewport: DEFAULT_VIEWPORT, snapshot });
+    try {
+      await waitForComposerEditor();
+      await page.getByRole("button", { name: /open chat history$/ }).click();
+      await page.getByRole("button", { name: 'Rename thread "New thread"' }).click();
+      await expect.element(page.getByRole("textbox")).toHaveValue("");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  // Embed history rows are server threads, so with an unsent draft active the pencil on another
+  // row must rename that row and leave the draft uncreated.
+  it("renames another chat while an unsent draft is active, leaving the draft uncreated", async () => {
+    sessionStorage.setItem(
+      "synara.poc.embed-mode",
+      JSON.stringify({
+        workspaceRoot: "/repo/project",
+        theme: "light",
+        surface: "chrome",
+        hostOrigin: window.location.origin,
+        locale: "en",
+      }),
+    );
+    onTestFinished(() => sessionStorage.removeItem("synara.poc.embed-mode"));
+    const earlierThreadId = "thread-embed-rename-draft-other" as ThreadId;
+    const base = addThreadToSnapshot(createDraftOnlySnapshot(), earlierThreadId);
+    const snapshot: OrchestrationReadModel = {
+      ...base,
+      threads: base.threads.map((thread) =>
+        thread.id === earlierThreadId ? { ...thread, title: "Earlier embed thread" } : thread,
+      ),
+    };
+    const restoreNativeApi = installDeterministicSendNativeApi({ projectThreadCommands: true });
+    onTestFinished(restoreNativeApi);
+    useComposerDraftStore.getState().setProjectDraftThreadId(PROJECT_ID, THREAD_ID);
+    const mounted = await mountChatView({ viewport: DEFAULT_VIEWPORT, snapshot });
+    try {
+      await waitForComposerEditor();
+      await page.getByRole("button", { name: /open chat history$/ }).click();
+      await page.getByRole("button", { name: 'Rename thread "Earlier embed thread"' }).click();
+      await page.getByRole("textbox").fill("Renamed beside a draft");
+      await page.getByRole("button", { name: "Save" }).click();
+      await vi.waitFor(() => {
+        expect(
+          wsRequests
+            .map(readDispatchedCommand)
+            .filter((command) => command?.type === "thread.meta.update"),
+        ).toEqual([
+          expect.objectContaining({ threadId: earlierThreadId, title: "Renamed beside a draft" }),
+        ]);
+      });
+      expect(hasDispatchedCommandType("thread.create")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   // Lattice's embedded dock holds only the simulator. A figure render the agent read
   // outside the project used to open a hidden file pane there, which left the dock
   // open with nothing in it but the "iOS Simulator" launcher.
