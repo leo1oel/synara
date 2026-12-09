@@ -1350,7 +1350,7 @@ export default function ChatView({
   const studioWorkspaceRoot = useWorkspacePathsStore((state) => state.studioWorkspaceRoot);
   const groupsWorkspaceRoot = useWorkspacePathsStore((state) => state.groupsWorkspaceRoot);
   const [renameDialogOpen, setRenameDialogOpen] = useState(false);
-  // History-menu rename of a chat other than the active one; null renames the active chat.
+  // The chat picked by a history-menu pencil; null renames the active chat.
   const [renameTarget, setRenameTarget] = useState<{ id: ThreadId; title: string } | null>(null);
   const isHomeChatContainer = isHomeChatContainerProject(activeProject, {
     homeDir,

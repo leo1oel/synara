@@ -3134,26 +3134,55 @@ describe("ChatView transcript geometry (full app)", () => {
         thread.id === earlierThreadId ? { ...thread, title: "Earlier embed thread" } : thread,
       ),
     };
+    const restoreNativeApi = installDeterministicSendNativeApi({ projectThreadCommands: true });
+    onTestFinished(restoreNativeApi);
     const mounted = await mountChatView({ viewport: DEFAULT_VIEWPORT, snapshot });
     try {
       await waitForComposerEditor();
-      await page.getByRole("button", { name: /open chat history$/ }).click();
-      await page.getByRole("button", { name: 'Rename thread "Earlier embed thread"' }).click();
+      const historyTrigger = page.getByRole("button", { name: /open chat history$/ });
+      const activeTriggerLabel = (await historyTrigger.element().getAttribute("aria-label")) ?? "";
+      const renameCommands = () =>
+        wsRequests
+          .map(readDispatchedCommand)
+          .filter((command) => command?.type === "thread.meta.update");
 
+      // A non-active row: prefilled dialog, the clicked thread is renamed, nothing navigates.
+      await historyTrigger.click();
+      await page.getByRole("button", { name: 'Rename thread "Earlier embed thread"' }).click();
       const field = page.getByRole("textbox");
       await expect.element(field).toHaveValue("Earlier embed thread");
       await field.fill("Renamed from the pencil");
       await page.getByRole("button", { name: "Save" }).click();
-
       await vi.waitFor(() => {
-        const rename = wsRequests
-          .map(readDispatchedCommand)
-          .find((command) => command?.type === "thread.meta.update");
-        expect(rename).toMatchObject({
-          threadId: earlierThreadId,
-          title: "Renamed from the pencil",
-        });
+        expect(renameCommands()).toEqual([
+          expect.objectContaining({ threadId: earlierThreadId, title: "Renamed from the pencil" }),
+        ]);
       });
+      await expect
+        .element(page.getByRole("button", { name: /open chat history$/ }))
+        .toHaveAttribute("aria-label", activeTriggerLabel);
+
+      // The row shows the new title once the server read model catches up.
+      await page.getByRole("button", { name: /open chat history$/ }).click();
+      await expect
+        .element(page.getByRole("menuitem", { name: /Renamed from the pencil/ }))
+        .toBeVisible();
+
+      // An empty name cannot be saved.
+      await page.getByRole("button", { name: 'Rename thread "Renamed from the pencil"' }).click();
+      await page.getByRole("textbox").fill("   ");
+      await expect.element(page.getByRole("button", { name: "Save" })).toBeDisabled();
+      await page.getByRole("button", { name: "Cancel" }).click();
+      expect(renameCommands()).toHaveLength(1);
+
+      // The active row renames too, and the header trigger follows.
+      await page.getByRole("button", { name: /open chat history$/ }).click();
+      await page.getByRole("button", { name: `Rename thread "${THREAD_TITLE}"` }).click();
+      await page.getByRole("textbox").fill("Renamed active chat");
+      await page.getByRole("button", { name: "Save" }).click();
+      await expect
+        .element(page.getByRole("button", { name: "Renamed active chat, open chat history" }))
+        .toBeVisible();
     } finally {
       await mounted.cleanup();
     }
