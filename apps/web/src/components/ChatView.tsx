@@ -364,6 +364,7 @@ import {
 import { ComposerPromptEditor } from "./ComposerPromptEditor";
 const PlanSidebar = lazy(() => import("./PlanSidebar"));
 import { PullRequestThreadDialog } from "./PullRequestThreadDialog";
+import { isGenericChatThreadTitle } from "@synara/shared/chatThreads";
 import { RenameThreadDialog } from "./RenameThreadDialog";
 import { hasUnseenSnoozeReturn, resolveThreadProjectLabel } from "./Sidebar.logic";
 import { SidebarHeaderNavigationControls } from "./SidebarHeaderNavigationControls";
@@ -1349,6 +1350,8 @@ export default function ChatView({
   const studioWorkspaceRoot = useWorkspacePathsStore((state) => state.studioWorkspaceRoot);
   const groupsWorkspaceRoot = useWorkspacePathsStore((state) => state.groupsWorkspaceRoot);
   const [renameDialogOpen, setRenameDialogOpen] = useState(false);
+  // The chat picked by a history-menu pencil; null renames the active chat.
+  const [renameTarget, setRenameTarget] = useState<{ id: ThreadId; title: string } | null>(null);
   const isHomeChatContainer = isHomeChatContainerProject(activeProject, {
     homeDir,
     chatWorkspaceRoot,
@@ -6486,14 +6489,22 @@ export default function ChatView({
     genericThreadTitle: t("chat:sections_newThread"),
   });
 
-  const handleRenameActiveThread = async (newTitle: string) => {
+  const onRenameEmbedChat = (targetThreadId: ThreadId, targetThreadTitle: string) => {
+    setRenameTarget({ id: targetThreadId, title: targetThreadTitle });
+    setRenameDialogOpen(true);
+  };
+
+  const handleRenameThread = async (newTitle: string) => {
+    const target = renameTarget ?? { id: activeThread.id, title: activeThread.title };
     const outcome = await dispatchThreadRename({
-      threadId: activeThread.id,
+      threadId: target.id,
       newTitle,
-      unchangedTitles: [activeThread.title],
-      createIfMissing: isLocalDraftThread
-        ? buildDraftThreadRenameCreateInput(activeThread)
-        : undefined,
+      unchangedTitles: [target.title],
+      // Draft promotion only applies to the active unsent draft; other rows are server threads.
+      createIfMissing:
+        isLocalDraftThread && target.id === activeThread.id
+          ? buildDraftThreadRenameCreateInput(activeThread)
+          : undefined,
     }).catch((error) => {
       toastManager.add({
         type: "error",
@@ -7648,6 +7659,7 @@ export default function ChatView({
           {...(isEmbed && activeProject ? { historyProjectId: activeProject.id } : {})}
           {...(isEmbed ? { onNewChat: onNewEmbedChat } : {})}
           {...(isEmbed ? { onDeleteChat: onDeleteEmbedChat } : {})}
+          {...(isEmbed ? { onRenameChat: onRenameEmbedChat } : {})}
           minimalChrome={isCenteredEmptyLanding}
           isGitRepo={isGitRepo}
           openInTarget={threadWorkspaceCwd}
@@ -7725,9 +7737,18 @@ export default function ChatView({
 
       <RenameThreadDialog
         open={renameDialogOpen}
-        currentTitle={activeThread.title}
-        onOpenChange={setRenameDialogOpen}
-        onSave={handleRenameActiveThread}
+        currentTitle={
+          renameTarget
+            ? isGenericChatThreadTitle(renameTarget.title)
+              ? ""
+              : renameTarget.title
+            : activeThread.title
+        }
+        onOpenChange={(open) => {
+          setRenameDialogOpen(open);
+          if (!open) setRenameTarget(null);
+        }}
+        onSave={handleRenameThread}
       />
       {automationDraftForm ? (
         <AutomationDialog

@@ -10,6 +10,7 @@
   },
   "common": {
     "forkThisThreadIntoLocalOrANewWorktree": "把这个对话分叉到本地或新的工作树",
+    "sidebar_renameChat": "重命名对话",
     "worktreeHandoff_worktreeName": "工作树名称",
     "worktreeMode_worktree": "工作树"
   },

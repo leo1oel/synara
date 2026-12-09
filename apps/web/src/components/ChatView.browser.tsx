@@ -3106,6 +3106,167 @@ describe("ChatView transcript geometry (full app)", () => {
     }
   });
 
+  // Lattice's embed hides the sidebar and tabs, so the history menu's row pencil is the only
+  // way to rename a chat there. It must rename the clicked row, not the active chat.
+  it("renames the clicked chat from Lattice's chat history menu", async () => {
+    sessionStorage.setItem(
+      "synara.poc.embed-mode",
+      JSON.stringify({
+        workspaceRoot: "/repo/project",
+        theme: "light",
+        surface: "chrome",
+        hostOrigin: window.location.origin,
+        locale: "en",
+      }),
+    );
+    onTestFinished(() => sessionStorage.removeItem("synara.poc.embed-mode"));
+    const earlierThreadId = "thread-embed-rename-earlier" as ThreadId;
+    const base = addThreadToSnapshot(
+      createSnapshotForTargetUser({
+        targetMessageId: "msg-user-embed-rename" as MessageId,
+        targetText: "embed rename",
+      }),
+      earlierThreadId,
+    );
+    const snapshot: OrchestrationReadModel = {
+      ...base,
+      threads: base.threads.map((thread) =>
+        thread.id === earlierThreadId ? { ...thread, title: "Earlier embed thread" } : thread,
+      ),
+    };
+    const restoreNativeApi = installDeterministicSendNativeApi({ projectThreadCommands: true });
+    onTestFinished(restoreNativeApi);
+    const mounted = await mountChatView({ viewport: DEFAULT_VIEWPORT, snapshot });
+    try {
+      await waitForComposerEditor();
+      const historyTrigger = page.getByRole("button", { name: /open chat history$/ });
+      const activeTriggerLabel = (await historyTrigger.element().getAttribute("aria-label")) ?? "";
+      const renameCommands = () =>
+        wsRequests
+          .map(readDispatchedCommand)
+          .filter((command) => command?.type === "thread.meta.update");
+
+      // A non-active row: prefilled dialog, the clicked thread is renamed, nothing navigates.
+      await historyTrigger.click();
+      await page.getByRole("button", { name: 'Rename thread "Earlier embed thread"' }).click();
+      const field = page.getByRole("textbox");
+      await expect.element(field).toHaveValue("Earlier embed thread");
+      await field.fill("Renamed from the pencil");
+      await page.getByRole("button", { name: "Save" }).click();
+      await vi.waitFor(() => {
+        expect(renameCommands()).toEqual([
+          expect.objectContaining({ threadId: earlierThreadId, title: "Renamed from the pencil" }),
+        ]);
+      });
+      await expect
+        .element(page.getByRole("button", { name: /open chat history$/ }))
+        .toHaveAttribute("aria-label", activeTriggerLabel);
+
+      // The row shows the new title once the server read model catches up.
+      await page.getByRole("button", { name: /open chat history$/ }).click();
+      await expect
+        .element(page.getByRole("menuitem", { name: /Renamed from the pencil/ }))
+        .toBeVisible();
+
+      // An empty name cannot be saved.
+      await page.getByRole("button", { name: 'Rename thread "Renamed from the pencil"' }).click();
+      await page.getByRole("textbox").fill("   ");
+      await expect.element(page.getByRole("button", { name: "Save" })).toBeDisabled();
+      await page.getByRole("button", { name: "Cancel" }).click();
+      expect(renameCommands()).toHaveLength(1);
+
+      // The active row renames too, and the header trigger follows.
+      await page.getByRole("button", { name: /open chat history$/ }).click();
+      await page.getByRole("button", { name: `Rename thread "${THREAD_TITLE}"` }).click();
+      await page.getByRole("textbox").fill("Renamed active chat");
+      await page.getByRole("button", { name: "Save" }).click();
+      await expect
+        .element(page.getByRole("button", { name: "Renamed active chat, open chat history" }))
+        .toBeVisible();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  // The dialog must not seed a placeholder title: a stray Save would otherwise keep it.
+  it("opens the chat history rename dialog empty for a placeholder-titled chat", async () => {
+    sessionStorage.setItem(
+      "synara.poc.embed-mode",
+      JSON.stringify({
+        workspaceRoot: "/repo/project",
+        theme: "light",
+        surface: "chrome",
+        hostOrigin: window.location.origin,
+        locale: "en",
+      }),
+    );
+    onTestFinished(() => sessionStorage.removeItem("synara.poc.embed-mode"));
+    const placeholderThreadId = "thread-embed-rename-placeholder" as ThreadId;
+    const snapshot = addThreadToSnapshot(
+      createSnapshotForTargetUser({
+        targetMessageId: "msg-user-embed-placeholder" as MessageId,
+        targetText: "embed placeholder",
+      }),
+      placeholderThreadId,
+    );
+    const mounted = await mountChatView({ viewport: DEFAULT_VIEWPORT, snapshot });
+    try {
+      await waitForComposerEditor();
+      await page.getByRole("button", { name: /open chat history$/ }).click();
+      await page.getByRole("button", { name: 'Rename thread "New thread"' }).click();
+      await expect.element(page.getByRole("textbox")).toHaveValue("");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  // Embed history rows are server threads, so with an unsent draft active the pencil on another
+  // row must rename that row and leave the draft uncreated.
+  it("renames another chat while an unsent draft is active, leaving the draft uncreated", async () => {
+    sessionStorage.setItem(
+      "synara.poc.embed-mode",
+      JSON.stringify({
+        workspaceRoot: "/repo/project",
+        theme: "light",
+        surface: "chrome",
+        hostOrigin: window.location.origin,
+        locale: "en",
+      }),
+    );
+    onTestFinished(() => sessionStorage.removeItem("synara.poc.embed-mode"));
+    const earlierThreadId = "thread-embed-rename-draft-other" as ThreadId;
+    const base = addThreadToSnapshot(createDraftOnlySnapshot(), earlierThreadId);
+    const snapshot: OrchestrationReadModel = {
+      ...base,
+      threads: base.threads.map((thread) =>
+        thread.id === earlierThreadId ? { ...thread, title: "Earlier embed thread" } : thread,
+      ),
+    };
+    const restoreNativeApi = installDeterministicSendNativeApi({ projectThreadCommands: true });
+    onTestFinished(restoreNativeApi);
+    useComposerDraftStore.getState().setProjectDraftThreadId(PROJECT_ID, THREAD_ID);
+    const mounted = await mountChatView({ viewport: DEFAULT_VIEWPORT, snapshot });
+    try {
+      await waitForComposerEditor();
+      await page.getByRole("button", { name: /open chat history$/ }).click();
+      await page.getByRole("button", { name: 'Rename thread "Earlier embed thread"' }).click();
+      await page.getByRole("textbox").fill("Renamed beside a draft");
+      await page.getByRole("button", { name: "Save" }).click();
+      await vi.waitFor(() => {
+        expect(
+          wsRequests
+            .map(readDispatchedCommand)
+            .filter((command) => command?.type === "thread.meta.update"),
+        ).toEqual([
+          expect.objectContaining({ threadId: earlierThreadId, title: "Renamed beside a draft" }),
+        ]);
+      });
+      expect(hasDispatchedCommandType("thread.create")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   // Lattice's embedded dock holds only the simulator. A figure render the agent read
   // outside the project used to open a hidden file pane there, which left the dock
   // open with nothing in it but the "iOS Simulator" launcher.
