@@ -70,7 +70,7 @@ function makeCodexThread(): OrchestrationThread {
 }
 
 it.effect.each(["codex", "claudeAgent"] as const)(
-  "routes %s imports to project import without resuming the original",
+  "refuses %s imports that did not ask to continue in place",
   (provider) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -98,6 +98,7 @@ it.effect.each(["codex", "claudeAgent"] as const)(
           getByProvider: () => Effect.die("no provider adapter is read"),
         } as unknown as ProviderAdapterRegistryShape,
         providerService: { startSession } as unknown as ProviderServiceShape,
+        serverConfig: { homeDir: "/home/tester", stateDir: "/home/tester/.state" },
         serverSettings: {
           getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
         } as unknown as ServerSettingsShape,
@@ -111,6 +112,68 @@ it.effect.each(["codex", "claudeAgent"] as const)(
       assert.equal(startSession.mock.calls.length, 0);
       assert.equal(dispatch.mock.calls.length, 0);
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+// Lattice's folder-session list opens a session of the other editor and keeps it bound to the
+// original (folderSessionsRoute.ts passes continueInPlace). The captain asked for this to keep
+// working after the Synara 2.0 merge, which refused Codex and Claude Code here outright.
+it.effect("resumes a Codex session in place when asked to continue in place", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const externalId = "019fbe83-572e-7092-a84e-5ba7285ca2c5";
+    const startSession = vi.fn((_threadId: ThreadId, _input: unknown) =>
+      Effect.succeed({
+        provider: "codex",
+        status: "ready",
+        updatedAt: importedAt,
+      } as never),
+    );
+    const dispatch = vi.fn((_command: unknown) => Effect.succeed({ sequence: 1 } as never));
+    const handler = makeImportThreadHandler({
+      fileSystem,
+      path,
+      platform: process.platform,
+      orchestrationEngine: { dispatch } as unknown as OrchestrationEngineShape,
+      projectionSnapshotQuery: {
+        getThreadDetailById: () => Effect.succeed(Option.some(makeCodexThread())),
+        getProjectShellById: () => Effect.succeed(Option.none()),
+      } as unknown as ProjectionSnapshotQueryShape,
+      providerAdapterRegistry: {
+        getByProvider: () =>
+          Effect.succeed({
+            readThread: () =>
+              Effect.succeed({
+                threadId: externalId,
+                turns: [
+                  {
+                    id: "turn-1",
+                    items: [
+                      { type: "userMessage", content: [{ type: "text", text: "hello from codex" }] },
+                    ],
+                  },
+                ],
+              }),
+          }),
+      } as unknown as ProviderAdapterRegistryShape,
+      providerService: { startSession } as unknown as ProviderServiceShape,
+      serverConfig: { homeDir: "/home/tester", stateDir: "/home/tester/.state" },
+      serverSettings: {
+        getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+      } as unknown as ServerSettingsShape,
+    });
+
+    const result = yield* handler({ threadId, externalId }, { continueInPlace: true });
+
+    assert.equal(result.threadId, threadId);
+    assert.equal(startSession.mock.calls.length, 1);
+    const started = startSession.mock.calls[0]?.[1] as Record<string, unknown>;
+    assert.deepEqual(started.resumeCursor, { threadId: externalId });
+    assert.equal("forkSourceResumeCursor" in started, false);
+    const dispatched = dispatch.mock.calls.map((call) => (call[0] as { type: string }).type);
+    assert.equal(dispatched.at(-1), "thread.session.set");
+    assert.equal(dispatched.includes("thread.messages.import"), true);
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it("rejects disabled provider instances before import preflight can materialize options", () => {

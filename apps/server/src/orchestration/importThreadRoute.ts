@@ -1,7 +1,8 @@
 // FILE: importThreadRoute.ts
 // Purpose: Imports provider-native sessions and binds them to Synara thread projections.
-//          Serves Cursor, Droid, OpenCode and Oh My Pi; Codex and Claude Code go
-//          through project import (projectImportRoute.ts).
+//          Serves Cursor, Droid, OpenCode and Oh My Pi. Codex and Claude Code ordinarily go
+//          through project import (projectImportRoute.ts); only Lattice's folder sessions
+//          (`continueInPlace`) resume the original here.
 // Layer: Orchestration command handler
 // Exports: makeImportThreadHandler.
 
@@ -33,6 +34,12 @@ import type { FileSystem, Path } from "effect";
 import { Data, Effect, Option } from "effect";
 
 import { resolveThreadWorkspaceCwd } from "../checkpointing/Utils";
+import type { ServerConfigShape } from "../config";
+import {
+  claudeHistoricalSessionEnvironment,
+  readClaudeSessionInfoInEnvironment,
+  readClaudeSessionMessagesInEnvironment,
+} from "../provider/claudeSessionStore.ts";
 import type { OrchestrationEngineShape } from "./Services/OrchestrationEngine";
 import type { ProjectionSnapshotQueryShape } from "./Services/ProjectionSnapshotQuery";
 import type { ProviderThreadSnapshot } from "../provider/Services/ProviderAdapter";
@@ -41,6 +48,8 @@ import type { ProviderServiceShape } from "../provider/Services/ProviderService"
 import type { ServerSettingsShape } from "../serverSettings";
 import { parseManagedWorktreeWorkspaceRoot } from "../workspace/managedWorktree";
 import {
+  mapClaudeSessionMessages,
+  mapCodexSnapshotMessages,
   mapFactorySnapshotMessages,
   mapOmpSnapshotMessages,
   mapOpenCodeSnapshotMessages,
@@ -112,6 +121,7 @@ export interface ImportThreadHandlerOptions {
   readonly projectionSnapshotQuery: ProjectionSnapshotQueryShape;
   readonly providerAdapterRegistry: ProviderAdapterRegistryShape;
   readonly providerService: ProviderServiceShape;
+  readonly serverConfig: Pick<ServerConfigShape, "homeDir" | "stateDir">;
   readonly serverSettings: ServerSettingsShape;
 }
 
@@ -132,7 +142,7 @@ export function makeImportThreadHandler(options: ImportThreadHandlerOptions) {
         });
 
   const resolveImportedProviderThreadContext = Effect.fn(function* (input: {
-    readonly provider: "droid" | "opencode" | "omp";
+    readonly provider: "codex" | "droid" | "opencode" | "omp";
     readonly externalId: string;
     readonly providerInstanceId: ProviderInstanceId;
     readonly projectWorkspaceRoot: string;
@@ -321,11 +331,104 @@ export function makeImportThreadHandler(options: ImportThreadHandlerOptions) {
     });
   });
 
-  // Lattice: `continueInPlace` asks to resume a provider-native session in place
-  // instead of copying it (folderSessionsRoute.ts). Upstream 2.0 routes Codex and
-  // Claude Code only through project import, so the drivers this handler still
-  // serves always resume their own session cursor.
-  // TODO(lattice-2.0-merge): restore in-place Codex/Claude resume for folder sessions.
+  const ensureClaudeSessionExists = Effect.fn(function* (input: {
+    readonly externalId: string;
+    readonly providerInstanceId: ProviderInstanceId;
+    readonly providerOptions?: ProviderStartOptions;
+  }) {
+    const info = yield* Effect.tryPromise({
+      try: () =>
+        readClaudeSessionInfoInEnvironment({
+          sessionId: input.externalId,
+          environment: claudeHistoryEnvironment(input),
+        }),
+      catch: (cause) =>
+        importMessagesError(
+          cause instanceof Error && cause.message.length > 0
+            ? cause.message
+            : "Failed to inspect Claude session metadata.",
+        ),
+    });
+    if (!info) {
+      return yield* Effect.fail(
+        importMessagesError(
+          `Claude session '${input.externalId}' was not found on this machine. Claude resume only works with a locally persisted Claude session ID.`,
+        ),
+      );
+    }
+  });
+
+  const claudeHistoryEnvironment = (input: {
+    readonly providerInstanceId: ProviderInstanceId;
+    readonly providerOptions?: ProviderStartOptions;
+  }) =>
+    claudeHistoricalSessionEnvironment(input.providerOptions, {
+      homeDir: options.serverConfig.homeDir,
+      isolationRootDir: options.serverConfig.stateDir,
+      providerInstanceId: input.providerInstanceId,
+    });
+
+  const importCodexThreadHistory = Effect.fn(function* (input: {
+    readonly importedAt: string;
+    readonly threadId: ThreadId;
+  }) {
+    const adapter = yield* options.providerAdapterRegistry.getByProvider("codex");
+    const snapshot = yield* adapter.readThread(input.threadId).pipe(
+      Effect.mapError((cause) =>
+        importMessagesError(
+          cause instanceof Error && cause.message.length > 0
+            ? cause.message
+            : "Failed to read Codex thread history.",
+        ),
+      ),
+    );
+    yield* dispatchImportedMessages({
+      threadId: input.threadId,
+      messages: mapCodexSnapshotMessages({
+        threadId: input.threadId,
+        turns: snapshot.turns,
+        importedAt: input.importedAt,
+      }),
+      createdAt: input.importedAt,
+    });
+  });
+
+  const importClaudeThreadHistory = Effect.fn(function* (input: {
+    readonly cwd: string | undefined;
+    readonly externalId: string;
+    readonly importedAt: string;
+    readonly providerInstanceId: ProviderInstanceId;
+    readonly providerOptions?: ProviderStartOptions;
+    readonly threadId: ThreadId;
+  }) {
+    const sessionMessages = yield* Effect.tryPromise({
+      try: () =>
+        readClaudeSessionMessagesInEnvironment({
+          sessionId: input.externalId,
+          dir: input.cwd,
+          environment: claudeHistoryEnvironment(input),
+        }),
+      catch: (cause) =>
+        importMessagesError(
+          cause instanceof Error && cause.message.length > 0
+            ? cause.message
+            : "Failed to read Claude session history.",
+        ),
+    });
+    yield* dispatchImportedMessages({
+      threadId: input.threadId,
+      messages: mapClaudeSessionMessages({
+        threadId: input.threadId,
+        messages: sessionMessages,
+        importedAt: input.importedAt,
+      }),
+      createdAt: input.importedAt,
+    });
+  });
+
+  // Lattice: `continueInPlace` (folderSessionsRoute.ts) resumes a Codex or Claude Code session
+  // itself instead of copying it, so the thread stays bound to the original session. Every other
+  // caller of these two drivers goes through project import, which makes independent copies.
   return Effect.fnUntraced(function* (
     body: ImportThreadRequest,
     importOptions?: { readonly continueInPlace?: boolean },
@@ -364,9 +467,10 @@ export function makeImportThreadHandler(options: ImportThreadHandlerOptions) {
     });
     const provider = resolvedProvider.instance.driver;
     const providerOptions = resolvedProvider.providerOptions;
-    // Codex and Claude Code conversations enter Synara only as independent
-    // copies through project import, never by resuming the original here.
-    if (provider === "codex" || provider === "claudeAgent") {
+    if (
+      (provider === "codex" || provider === "claudeAgent") &&
+      importOptions?.continueInPlace !== true
+    ) {
       return yield* Effect.fail(
         importMessagesError(
           "Codex and Claude Code conversations are imported through project import.",
@@ -425,7 +529,11 @@ export function makeImportThreadHandler(options: ImportThreadHandlerOptions) {
         : thread.modelSelection;
 
     const importedProviderContext =
-      (provider === "droid" || provider === "opencode" || provider === "omp") && project
+      (provider === "codex" ||
+        provider === "droid" ||
+        provider === "opencode" ||
+        provider === "omp") &&
+      project
         ? yield* resolveImportedProviderThreadContext({
             provider,
             externalId,
@@ -455,6 +563,14 @@ export function makeImportThreadHandler(options: ImportThreadHandlerOptions) {
       });
     }
 
+    if (provider === "claudeAgent") {
+      yield* ensureClaudeSessionExists({
+        externalId,
+        providerInstanceId: resolvedProvider.instance.instanceId,
+        ...(providerOptions ? { providerOptions } : {}),
+      });
+    }
+
     const importResumeCursor = providerResumeCursorForImport(provider, externalId);
     const session = yield* options.providerService.startSession(thread.id, {
       threadId: thread.id,
@@ -468,7 +584,18 @@ export function makeImportThreadHandler(options: ImportThreadHandlerOptions) {
     });
 
     yield* Effect.gen(function* () {
-      if (provider === "droid") {
+      if (provider === "codex") {
+        yield* importCodexThreadHistory({ threadId: thread.id, importedAt: session.updatedAt });
+      } else if (provider === "claudeAgent") {
+        yield* importClaudeThreadHistory({
+          threadId: thread.id,
+          externalId,
+          cwd,
+          providerInstanceId: resolvedProvider.instance.instanceId,
+          ...(providerOptions ? { providerOptions } : {}),
+          importedAt: session.updatedAt,
+        });
+      } else if (provider === "droid") {
         yield* importDroidThreadHistory({
           threadId: thread.id,
           externalId,
