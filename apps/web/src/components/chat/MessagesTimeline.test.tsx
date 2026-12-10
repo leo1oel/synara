@@ -602,8 +602,9 @@ describe("MessagesTimeline", () => {
 
     expect(markup).toContain("flex w-full justify-end");
     expect(markup).toContain("group flex flex-col items-end gap-px max-w-[80%]");
+    expect(markup).toContain("w-max max-w-full min-w-0 self-end");
     expect(markup).toContain(
-      "w-max max-w-full min-w-0 self-end bg-[var(--app-user-message-background)]",
+      "[html[data-synara-embed=true]_&amp;]:bg-[var(--app-user-message-background)]",
     );
     expect(markup).toContain("rounded-[var(--radius-user-message)]");
     expect(markup).toContain("chat-user-message-bubble");

@@ -348,7 +348,6 @@
   "latticeReadsPullRequestsThroughTheGitHub": "Lattice 通过 GitHub CLI 读取 PR。请在终端中安装",
   "latticeReadsPullRequestsThroughTheGitHub2": "Lattice 通过 GitHub CLI 读取 PR。请在终端中运行一次",
   "latticeReceivedARequestFromThisAgent": "Lattice 已收到此智能体的请求。设置已完成。",
-  "latticeTasks": "Lattice 任务",
   "latticeWillSaveThisAs": "Lattice 会将其保存为“{{generatedId}}”。",
   "latticeWillShowConnectedAfterTheAgent": "智能体发出首次请求后，Lattice 会显示“已连接”。",
   "launched1Subagent": "启动了 1 个子助手",

@@ -16,6 +16,12 @@ import type { SidebarThreadSummary } from "../../types";
 import type { WorkLogSynaraThreadCreation } from "../../workLog";
 import { SynaraThreadCreationCard } from "./SynaraThreadCreationCard";
 
+const embed = vi.hoisted(() => ({ on: false }));
+vi.mock("../../embedMode", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../embedMode")>()),
+  isSynaraEmbedMode: () => embed.on,
+}));
+
 vi.mock("~/lib/hosts/executionContext", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/lib/hosts/executionContext")>()),
   readExecutionContext: () => ({
@@ -211,4 +217,24 @@ it("puts a Review button on the line for a thread that waits on the reader", asy
     .toBeVisible();
   await screen.getByRole("button", { name: "Review Touch the probe file" }).click();
   expect(onOpenThread).toHaveBeenCalledWith("thread-approval");
+});
+
+// Lattice calls delegated chats tasks (its own wording) but keeps upstream's logo stack, whose
+// status dots are the collapsed wave's only visible status.
+it("says tasks in the Lattice panel and keeps the status dots", async () => {
+  embed.on = true;
+  try {
+    useStore.setState({
+      sidebarThreadSummaryById: {
+        "thread-backfill": liveSummary("thread-backfill"),
+        "thread-approval": liveSummary("thread-approval", { title: "Touch the probe file" }),
+      },
+    });
+    const screen = await render(<SynaraThreadCreationCard creation={wave} onOpenThread={vi.fn()} />);
+    const header = screen.getByRole("button", { name: /^2 tasks/ });
+    await expect.element(header).toBeVisible();
+    expect(header.element().querySelectorAll("[data-delegated-thread-status]").length).toBe(2);
+  } finally {
+    embed.on = false;
+  }
 });

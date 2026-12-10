@@ -1,8 +1,10 @@
 // FILE: mcpTransport.lattice.test.ts
 // Purpose: Rule under the Lattice host profile: for every provider, the tool list the model is
 //          shown is exactly Lattice's allowlist, and the find/call fallback (#2386) is neither
-//          advertised nor callable. The allowlist is typed here as it stood in a99d83223 so a
-//          catalog change upstream cannot widen it unnoticed.
+//          advertised nor callable. The allowlist is typed here as it stood in a99d83223. The
+//          catalog is a sample (the allowlist under its upstream names plus a few other upstream
+//          tools), so the test fails when an allowlist entry is dropped or renamed or the fallback
+//          is advertised, but not when a new name is added to the aliases without a sample entry.
 import { assert, describe, it } from "@effect/vitest";
 import { Effect } from "effect";
 import { PROVIDER_DESCRIPTORS } from "@synara/shared/providerMetadata";

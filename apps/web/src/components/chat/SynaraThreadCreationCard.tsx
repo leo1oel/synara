@@ -5,7 +5,6 @@
 // Layer: Chat transcript UI
 
 import { formatModelDisplayName } from "@synara/shared/model";
-import { GoTasklist } from "react-icons/go";
 import { memo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 
@@ -128,7 +127,7 @@ export const SynaraThreadCreationCard = memo(function SynaraThreadCreationCard({
 
   const waveElapsedMs = delegatedWaveElapsedMs(threads, nowMs);
   const waitingThread = threads.find((thread) => thread.status === "needsYou");
-  // Lattice calls delegated chats tasks and marks them with its task-list icon.
+  // Lattice calls delegated chats tasks; the logo stack's status dots stay in both modes.
   const latticeMode = isSynaraEmbedMode();
   const countLabel =
     creation.createdCount < creation.requestedCount
@@ -151,11 +150,7 @@ export const SynaraThreadCreationCard = memo(function SynaraThreadCreationCard({
           )}
           onClick={() => setOpen((value) => !value)}
         >
-          {latticeMode ? (
-            <GoTasklist className="size-5 shrink-0" aria-label={t("lattice:latticeTasks")} />
-          ) : (
-            <DelegatedThreadLogoStack threads={threads} />
-          )}
+          <DelegatedThreadLogoStack threads={threads} />
           <span className="min-w-0 flex-1 truncate font-system-ui text-ui">
             <span className="font-medium text-foreground">{countLabel}</span>
             {/* The status dots on the logos show where the wave stands; the counts are

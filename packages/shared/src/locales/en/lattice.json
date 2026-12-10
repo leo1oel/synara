@@ -348,7 +348,6 @@
   "latticeReadsPullRequestsThroughTheGitHub": "Lattice reads pull requests through the GitHub CLI. Install it in Terminal",
   "latticeReadsPullRequestsThroughTheGitHub2": "Lattice reads pull requests through the GitHub CLI. Run this once in Terminal",
   "latticeReceivedARequestFromThisAgent": "Lattice received a request from this agent. Setup is complete.",
-  "latticeTasks": "Lattice tasks",
   "latticeWillSaveThisAs": "Lattice will save this as “{{generatedId}}”.",
   "latticeWillShowConnectedAfterTheAgent": "Lattice will show Connected after the agent makes its first request.",
   "launched1Subagent": "launched 1 subagent",
