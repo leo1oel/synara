@@ -21,6 +21,20 @@ import {
   resolveImportedThreadProviderOptionsForSettings,
 } from "./importThreadRoute";
 
+vi.mock("../provider/claudeSessionStore.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../provider/claudeSessionStore.ts")>()),
+  readClaudeSessionInfoInEnvironment: vi.fn(async () => ({ sessionId: "claude-session" })),
+  readClaudeSessionMessagesInEnvironment: vi.fn(async () => [
+    {
+      type: "user",
+      uuid: "m1",
+      session_id: "claude-session",
+      parent_tool_use_id: null,
+      message: { role: "user", content: "hello from claude" },
+    },
+  ]),
+}));
+
 const threadId = ThreadId.makeUnsafe("thread-import");
 const projectId = ProjectId.makeUnsafe("project-import");
 const importedAt = "2026-08-09T12:00:00.000Z";
@@ -170,6 +184,50 @@ it.effect("resumes a Codex session in place when asked to continue in place", ()
     const started = startSession.mock.calls[0]?.[1] as Record<string, unknown>;
     assert.deepEqual(started.resumeCursor, { threadId: externalId });
     assert.equal("forkSourceResumeCursor" in started, false);
+    const dispatched = dispatch.mock.calls.map((call) => (call[0] as { type: string }).type);
+    assert.equal(dispatched.at(-1), "thread.session.set");
+    assert.equal(dispatched.includes("thread.messages.import"), true);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("resumes a Claude Code session in place when asked to continue in place", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const externalId = "claude-session";
+    const startSession = vi.fn((_threadId: ThreadId, _input: unknown) =>
+      Effect.succeed({ provider: "claudeAgent", status: "ready", updatedAt: importedAt } as never),
+    );
+    const dispatch = vi.fn((_command: unknown) => Effect.succeed({ sequence: 1 } as never));
+    const handler = makeImportThreadHandler({
+      fileSystem,
+      path,
+      platform: process.platform,
+      orchestrationEngine: { dispatch } as unknown as OrchestrationEngineShape,
+      projectionSnapshotQuery: {
+        getThreadDetailById: () =>
+          Effect.succeed(
+            Option.some({
+              ...makeCodexThread(),
+              modelSelection: { provider: "claudeAgent", model: "claude-sonnet-5" },
+            } as OrchestrationThread),
+          ),
+        getProjectShellById: () => Effect.succeed(Option.none()),
+      } as unknown as ProjectionSnapshotQueryShape,
+      providerAdapterRegistry: {
+        getByProvider: () => Effect.die("Claude history is read from its session store"),
+      } as unknown as ProviderAdapterRegistryShape,
+      providerService: { startSession } as unknown as ProviderServiceShape,
+      serverConfig: { homeDir: "/home/tester", stateDir: "/home/tester/.state" },
+      serverSettings: {
+        getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+      } as unknown as ServerSettingsShape,
+    });
+
+    yield* handler({ threadId, externalId }, { continueInPlace: true });
+
+    const started = startSession.mock.calls[0]?.[1] as Record<string, unknown>;
+    assert.deepEqual(started.resumeCursor, { threadId: externalId });
     const dispatched = dispatch.mock.calls.map((call) => (call[0] as { type: string }).type);
     assert.equal(dispatched.at(-1), "thread.session.set");
     assert.equal(dispatched.includes("thread.messages.import"), true);
