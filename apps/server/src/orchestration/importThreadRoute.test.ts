@@ -129,8 +129,7 @@ it.effect.each(["codex", "claudeAgent"] as const)(
 );
 
 // Lattice's folder-session list opens a session of the other editor and keeps it bound to the
-// original (folderSessionsRoute.ts passes continueInPlace). The captain asked for this to keep
-// working after the Synara 2.0 merge, which refused Codex and Claude Code here outright.
+// original (folderSessionsRoute.ts passes continueInPlace).
 it.effect("resumes a Codex session in place when asked to continue in place", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
@@ -227,7 +226,7 @@ it.effect("resumes a Claude Code session in place when asked to continue in plac
     yield* handler({ threadId, externalId }, { continueInPlace: true });
 
     const started = startSession.mock.calls[0]?.[1] as Record<string, unknown>;
-    assert.deepEqual(started.resumeCursor, { threadId: externalId });
+    assert.deepEqual(started.resumeCursor, { resume: externalId });
     const dispatched = dispatch.mock.calls.map((call) => (call[0] as { type: string }).type);
     assert.equal(dispatched.at(-1), "thread.session.set");
     assert.equal(dispatched.includes("thread.messages.import"), true);

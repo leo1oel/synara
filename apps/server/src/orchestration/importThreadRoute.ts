@@ -72,6 +72,9 @@ function providerResumeCursorForImport(provider: ProviderKind, externalId: strin
       return { schemaVersion: 1, sessionId: externalId };
     case "opencode":
       return { openCodeSessionId: externalId };
+    // ClaudeAdapter reads only `resume` or `sessionId`; anything else starts a new session.
+    case "claudeAgent":
+      return { resume: externalId };
     default:
       return { threadId: externalId };
   }
