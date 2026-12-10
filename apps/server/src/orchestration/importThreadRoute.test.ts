@@ -21,14 +21,17 @@ import {
   resolveImportedThreadProviderOptionsForSettings,
 } from "./importThreadRoute";
 
+// A UUID, as ClaudeAdapter accepts only UUID session ids as a resume target.
+const CLAUDE_SESSION_ID = vi.hoisted(() => "0b6a4d6e-3f7c-4e57-9d3e-6f1a2c8b9e10");
+
 vi.mock("../provider/claudeSessionStore.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../provider/claudeSessionStore.ts")>()),
-  readClaudeSessionInfoInEnvironment: vi.fn(async () => ({ sessionId: "claude-session" })),
+  readClaudeSessionInfoInEnvironment: vi.fn(async () => ({ sessionId: CLAUDE_SESSION_ID })),
   readClaudeSessionMessagesInEnvironment: vi.fn(async () => [
     {
       type: "user",
       uuid: "m1",
-      session_id: "claude-session",
+      session_id: CLAUDE_SESSION_ID,
       parent_tool_use_id: null,
       message: { role: "user", content: "hello from claude" },
     },
@@ -193,7 +196,7 @@ it.effect("resumes a Claude Code session in place when asked to continue in plac
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const externalId = "claude-session";
+    const externalId = CLAUDE_SESSION_ID;
     const startSession = vi.fn((_threadId: ThreadId, _input: unknown) =>
       Effect.succeed({ provider: "claudeAgent", status: "ready", updatedAt: importedAt } as never),
     );
