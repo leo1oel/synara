@@ -17,6 +17,7 @@ import {
   JSON_RPC_INVALID_REQUEST,
   JSON_RPC_METHOD_NOT_FOUND,
   mcpToolResultError,
+  mcpToolResultJson,
   parseMcpMessage,
   type JsonRpcId,
   type JsonRpcRequest,
@@ -31,6 +32,14 @@ import {
 } from "./toolRuntime.ts";
 import { errorText } from "./toolInput.ts";
 import { ACTIVE_AGENT_HOST_PROFILE } from "./hostProfile.ts";
+import {
+  advertisesToolFallback,
+  CALL_TOOL_TOOL_NAME,
+  FIND_TOOLS_TOOL_NAME,
+  isToolFallbackName,
+  matchToolsForQuery,
+  TOOL_FALLBACK_DEFINITIONS,
+} from "./toolFallback.ts";
 
 const MCP_MAX_BATCH_MESSAGES = 50;
 
@@ -138,11 +147,50 @@ export function makeAgentGatewayMcpTransport(input: {
       inputSchema: sanitizeToolInputSchema(tool.definition.inputSchema) as Record<string, unknown>,
     });
   }
+  // Lattice advertises exactly its allowlisted catalog: the find-and-call
+  // fallback (synara_find_tools / synara_call_tool) is neither listed nor callable.
+  const toolFallbackEnabled = ACTIVE_AGENT_HOST_PROFILE.id !== "lattice";
+  const servedDefinition = (tool: ToolEntry): ToolEntry["definition"] =>
+    servedDefinitionByToolName.get(tool.definition.name) ?? {
+      ...tool.definition,
+      inputSchema: sanitizeToolInputSchema(tool.definition.inputSchema) as Record<string, unknown>,
+    };
+  // Both discovery methods honor caller visibility and current host entitlements.
+  const listableDefinitions = (context: Omit<ToolContext, "jsonRpcRequestId">) =>
+    Effect.filter(
+      filterToolsByCapability(input.tools, context.callerCapabilities).filter(
+        (tool) => tool.discoveryOnly !== true && tool.unavailable?.() == null,
+      ),
+      (tool) =>
+        tool.advertisedTo
+          ? tool.advertisedTo(context).pipe(Effect.orElseSucceed(() => false))
+          : Effect.succeed(true),
+    ).pipe(Effect.map((tools) => tools.map(servedDefinition)));
+  const findTools = Effect.fnUntraced(function* (
+    args: Record<string, unknown>,
+    context: Omit<ToolContext, "jsonRpcRequestId">,
+  ) {
+    const definitions = yield* listableDefinitions(context);
+    const query = typeof args.query === "string" ? args.query.trim() : "";
+    if (query.length === 0) {
+      return mcpToolResultJson({ names: definitions.map((definition) => definition.name) });
+    }
+    const tools = matchToolsForQuery(definitions, query).map((definition) => ({
+      name: definition.name,
+      description: definition.description,
+      inputSchema: definition.inputSchema,
+    }));
+    return tools.length > 0
+      ? mcpToolResultJson({ tools })
+      : mcpToolResultError(
+          `No Synara tool matches "${query}". Call ${FIND_TOOLS_TOOL_NAME} without a query to list every name.`,
+        );
+  });
   const handleRequest = (
     request: JsonRpcRequest,
     context: Omit<ToolContext, "jsonRpcRequestId">,
     callerThreadPending: boolean,
-  ) =>
+  ): Effect.Effect<McpJsonRpcResponse, unknown> =>
     Effect.gen(function* () {
       switch (request.method) {
         case "initialize":
@@ -160,7 +208,7 @@ export function makeAgentGatewayMcpTransport(input: {
           );
         case "ping":
           return jsonRpcResult(request.id, {});
-        case "tools/list":
+        case "tools/list": {
           yield* Effect.logDebug("agent_gateway.mcp.catalog_served", {
             provider: context.callerProvider,
             threadId: context.callerThreadId,
@@ -170,24 +218,18 @@ export function makeAgentGatewayMcpTransport(input: {
             // embedding host that did not grant device control must not teach
             // the model that device_* tools exist and then rely only on a
             // later tools/call refusal.
-            tools: input.tools
-              .filter((tool) => context.callerCapabilities.has(tool.requiredCapability))
-              // Keep exact-name dispatch available without advertising large
-              // specialist families in every provider prompt.
-              .filter((tool) => tool.discoveryOnly !== true)
-              // A tool the host is not entitled to right now is not offered at all.
-              .filter((tool) => tool.unavailable?.() == null)
-              .map(
-                (tool) =>
-                  servedDefinitionByToolName.get(tool.definition.name) ?? {
-                    ...tool.definition,
-                    inputSchema: sanitizeToolInputSchema(tool.definition.inputSchema) as Record<
-                      string,
-                      unknown
-                    >,
-                  },
-              ),
+            // Discovery-only tools stay callable by exact name — toolsByName
+            // is built from the unfiltered catalog — but do not advertise.
+            tools: [
+              ...(yield* listableDefinitions(context)),
+              // Clients that drop large tools get the find-and-call fallback; never under
+              // Lattice, whose catalog is exactly its allowlist (minimal harness).
+              ...(toolFallbackEnabled && advertisesToolFallback(context.callerProvider)
+                ? TOOL_FALLBACK_DEFINITIONS
+                : []),
+            ],
           });
+        }
         case "tools/call": {
           const toolName = request.params.name;
           if (typeof toolName !== "string") {
@@ -226,6 +268,51 @@ export function makeAgentGatewayMcpTransport(input: {
                 ),
               ),
             );
+          // The fallback is callable by every provider; it is only advertised
+          // to the ones that need it (toolFallback.ts).
+          if (toolFallbackEnabled && toolName === FIND_TOOLS_TOOL_NAME) {
+            return jsonRpcResult(
+              request.id,
+              yield* findTools(asRecord(request.params.arguments) ?? {}, context),
+            );
+          }
+          if (toolFallbackEnabled && toolName === CALL_TOOL_TOOL_NAME) {
+            const fallbackArgs = asRecord(request.params.arguments) ?? {};
+            const targetName = fallbackArgs.name;
+            if (typeof targetName !== "string" || targetName.trim().length === 0) {
+              return jsonRpcResult(
+                request.id,
+                mcpToolResultError(`${CALL_TOOL_TOOL_NAME} needs the exact tool name in "name".`),
+              );
+            }
+            if (isToolFallbackName(targetName)) {
+              return jsonRpcResult(
+                request.id,
+                mcpToolResultError(`${CALL_TOOL_TOOL_NAME} cannot call ${targetName}.`),
+              );
+            }
+            // Re-enter tools/call with the real name so every gate, hook and
+            // audit record sees the target tool, never the fallback.
+            const dispatched = yield* handleRequest(
+              {
+                ...request,
+                params: { name: targetName, arguments: fallbackArgs.arguments ?? {} },
+              },
+              context,
+              callerThreadPending,
+            );
+            const dispatchError = asRecord(dispatched.error);
+            // An unknown name is a JSON-RPC error on direct calls; through the
+            // fallback the model gets it as a tool result it can act on.
+            return dispatchError
+              ? jsonRpcResult(
+                  request.id,
+                  mcpToolResultError(
+                    `${String(dispatchError.message ?? "Tool call failed.")} Call ${FIND_TOOLS_TOOL_NAME} to list tool names.`,
+                  ),
+                )
+              : dispatched;
+          }
           const tool = toolsByName.get(toolName);
           if (!tool) {
             // Entirely-unknown names stay INVALID_PARAMS — except a computer

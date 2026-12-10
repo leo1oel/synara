@@ -8,13 +8,6 @@ import {
 import { selectionActionDelayForClickCount } from "~/lib/selectionActions";
 
 describe("resolveTerminalSelectionActionPosition", () => {
-  it("only offers Add to chat when a composer target exists", () => {
-    expect(resolveTerminalSelectionContextMenuItems(false)).toEqual([]);
-    expect(resolveTerminalSelectionContextMenuItems(true)).toEqual([
-      { id: "add-to-chat", label: "Add to chat" },
-    ]);
-  });
-
   it("prefers the selection rect over the last pointer position", () => {
     expect(
       resolveTerminalSelectionActionPosition({

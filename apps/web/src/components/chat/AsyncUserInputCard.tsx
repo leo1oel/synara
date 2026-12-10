@@ -14,6 +14,7 @@ import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collaps
 import { Textarea } from "../ui/textarea";
 import { UserInputQuestionForm } from "./UserInputQuestionForm";
 import { t, useTranslation } from "~/i18n";
+import { settleAfter } from "~/lib/settle";
 
 export function AsyncUserInputCard({
   messageId,
@@ -83,17 +84,22 @@ export function AsyncUserInputCard({
     inFlight.current = true;
     setSubmitting(true);
     setError(null);
-    try {
-      await onRespond!(messageId, response);
-      setSubmission({ answers: response, responseSequence: input.responseSequence ?? 0 });
-    } catch (cause) {
-      setError(
-        cause instanceof Error ? cause.message : t("chat:theAnswerCouldNotBeSubmittedTryAgain"),
-      );
-    } finally {
-      inFlight.current = false;
-      setSubmitting(false);
-    }
+    await settleAfter(
+      async () => {
+        try {
+          await onRespond!(messageId, response);
+          setSubmission({ answers: response, responseSequence: input.responseSequence ?? 0 });
+        } catch (cause) {
+          setError(
+            cause instanceof Error ? cause.message : t("chat:theAnswerCouldNotBeSubmittedTryAgain"),
+          );
+        }
+      },
+      () => {
+        inFlight.current = false;
+        setSubmitting(false);
+      },
+    );
   };
 
   return (

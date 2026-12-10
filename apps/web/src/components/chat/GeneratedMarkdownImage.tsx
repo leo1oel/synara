@@ -67,6 +67,13 @@ export function GeneratedMarkdownImage(props: GeneratedMarkdownImageProps) {
   );
 }
 
+const retryGrant = (failureCount: number, error: unknown) =>
+  failureCount < 2 &&
+  typeof error === "object" &&
+  error !== null &&
+  "retryable" in error &&
+  error.retryable === true;
+
 function GeneratedMarkdownImageContent(
   props: GeneratedMarkdownImageProps & {
     cacheKey: number | undefined;

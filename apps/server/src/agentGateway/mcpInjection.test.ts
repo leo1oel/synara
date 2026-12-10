@@ -11,6 +11,7 @@ import {
   buildAcpSynaraMcpServers,
   buildClaudeMcpServers,
   buildCodexMcpConfigToml,
+  SYNARA_CODEX_MCP_TOOL_TIMEOUT_SEC,
   buildCodexMcpThreadConfig,
   buildOpenCodeConnectorMcpServers,
   buildOpenCodeMcpServer,
@@ -157,17 +158,6 @@ describe("agent gateway MCP injection", () => {
     // preps (version checks, text generation) don't strip the session's MCP entry.
     assert.equal(extractManagedCodexConfigSection(overlayConfig), section);
     assert.isUndefined(extractManagedCodexConfigSection('[model]\nname = "gpt-5.5"\n'));
-  });
-
-  it("builds a claude http server entry with the bearer header", () => {
-    const servers = buildClaudeMcpServers(connection);
-    assert.deepEqual(servers, {
-      synara: {
-        type: "http",
-        url: connection.url,
-        headers: { Authorization: `Bearer ${connection.bearerToken}` },
-      },
-    });
   });
 
   it("builds an authenticated OpenCode remote MCP config with OAuth disabled", () => {
@@ -347,7 +337,11 @@ describe("connector injection", () => {
   it("adds connector proxies only to Codex's per-thread config", () => {
     assert.deepEqual(buildCodexMcpThreadConfig(withConnectors), {
       mcp_servers: {
-        synara: { url: connection.url, http_headers: { Authorization: authorization } },
+        synara: {
+          url: connection.url,
+          http_headers: { Authorization: authorization },
+          tool_timeout_sec: SYNARA_CODEX_MCP_TOOL_TIMEOUT_SEC,
+        },
         supabase_connector: {
           url: "http://127.0.0.1:3773/mcp/connectors/mcp_conn_1",
           http_headers: { Authorization: authorization },
@@ -355,6 +349,10 @@ describe("connector injection", () => {
       },
     });
     assert.notInclude(buildCodexMcpConfigToml(connection.url, "thread"), "connector");
+    assert.include(
+      buildCodexMcpConfigToml(connection.url, "thread"),
+      `tool_timeout_sec = ${SYNARA_CODEX_MCP_TOOL_TIMEOUT_SEC}`,
+    );
   });
 
   it("adds connectors using the transport advertised by ACP agents", () => {

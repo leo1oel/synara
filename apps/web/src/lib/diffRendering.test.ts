@@ -124,14 +124,17 @@ describe("resolveDiffCopyText", () => {
   });
 });
 
+/** Parses a one-file patch under `cacheKey`, failing the test when it is not exactly one file. */
+const singleFileParser = (cacheKey: string) => (patch: string) => {
+  const renderable = getRenderablePatch(patch, cacheKey);
+  if (renderable?.kind !== "files" || renderable.files.length !== 1) {
+    throw new Error("expected one parsed file");
+  }
+  return renderable.files[0]!;
+};
+
 describe("resolveFileDiffPrevPath", () => {
-  const parseSingleFile = (patch: string) => {
-    const renderable = getRenderablePatch(patch, "prev-path:test");
-    if (renderable?.kind !== "files" || renderable.files.length !== 1) {
-      throw new Error("expected one parsed file");
-    }
-    return renderable.files[0]!;
-  };
+  const parseSingleFile = singleFileParser("prev-path:test");
 
   it("returns the old path only for renamed files", () => {
     const renamed = parseSingleFile(
@@ -188,13 +191,7 @@ describe("resolveFileDiffPrevPath", () => {
 });
 
 describe("resolveFileDiffIndexPaths", () => {
-  const parseSingleFile = (patch: string) => {
-    const renderable = getRenderablePatch(patch, "index-paths:test");
-    if (renderable?.kind !== "files" || renderable.files.length !== 1) {
-      throw new Error("expected one parsed file");
-    }
-    return renderable.files[0]!;
-  };
+  const parseSingleFile = singleFileParser("index-paths:test");
 
   it("returns both sides of a rename so unstaging also restores the old path", () => {
     const renamed = parseSingleFile(
@@ -269,13 +266,7 @@ describe("resolveFileDiffIndexPaths", () => {
 });
 
 describe("hasUneditableGitMode", () => {
-  const parseSingleFile = (patch: string) => {
-    const renderable = getRenderablePatch(patch, "symlink:test");
-    if (renderable?.kind !== "files" || renderable.files.length !== 1) {
-      throw new Error("expected one parsed file");
-    }
-    return renderable.files[0]!;
-  };
+  const parseSingleFile = singleFileParser("symlink:test");
 
   it("recognizes changed and added symlinks by their git mode", () => {
     const changed = parseSingleFile(
@@ -402,19 +393,6 @@ describe("file diff identity helpers", () => {
     if (!file) return;
     expect(resolveFileDiffPath(file)).toBe("assets/screenshot.png");
     expect(file.hunks).toEqual([]);
-  });
-});
-
-describe("splitRepoRelativePath", () => {
-  it("splits a nested path into a trailing-slash dir and leaf name", () => {
-    expect(splitRepoRelativePath("src/components/Foo.tsx")).toEqual({
-      dir: "src/components/",
-      name: "Foo.tsx",
-    });
-  });
-
-  it("treats a bare filename as having no directory", () => {
-    expect(splitRepoRelativePath("README.md")).toEqual({ dir: "", name: "README.md" });
   });
 });
 

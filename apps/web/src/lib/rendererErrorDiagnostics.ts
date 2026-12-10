@@ -36,6 +36,8 @@ export function rendererRpcActivity(
         return "project.import";
       case ORCHESTRATION_WS_METHODS.listProjectImports:
       case ORCHESTRATION_WS_METHODS.listFolderSessions:
+      case ORCHESTRATION_WS_METHODS.listProjectImportThreads:
+      case ORCHESTRATION_WS_METHODS.findProjectImportSessions:
         return "project.import.catalog";
       case ORCHESTRATION_WS_METHODS.loadProjectImportHistory:
         return "project.import.preview";

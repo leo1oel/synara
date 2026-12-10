@@ -493,6 +493,7 @@ const DROID_CORE_HIGH_ONLY_CAPABILITIES: ModelCapabilities = {
 const CLAUDE_AUTO_COMPACT_WINDOWS: readonly ContextWindowOption[] = [
   { value: "auto", label: "Auto (Claude Code)", isDefault: true },
   { value: "200k", label: "200k" },
+  { value: "400k", label: "400k" },
   { value: "1m", label: "1M" },
 ];
 
@@ -613,6 +614,7 @@ const CLAUDE_EXTENDED_THINKING_CAPABILITIES: ModelCapabilities = {
 };
 
 // Sonnet 5 adds xhigh for long agentic work, while staying in the Sonnet no-fast-mode lane.
+// Sonnet 5.5 and Haiku 5.5 use the medium-default ladder above.
 const CLAUDE_SONNET_5_CAPABILITIES: ModelCapabilities = CLAUDE_NO_FAST_XHIGH_CAPABILITIES;
 
 type ModelDefinition = {
@@ -1300,6 +1302,9 @@ export const MODEL_SLUG_ALIASES_BY_PROVIDER: Record<ProviderKind, Record<string,
     "gpt-5.3-spark": "gpt-5.3-codex-spark",
   },
   claudeAgent: {
+    // Bare aliases follow what Claude Code resolves them to (`resolvedModel` in
+    // model discovery). Clients prefer discovery for a stored alias; this table
+    // is the fallback before discovery answers.
     fable: "claude-fable-5-2",
     "fable-5.2": "claude-fable-5-2",
     "claude-fable-5.2": "claude-fable-5-2",

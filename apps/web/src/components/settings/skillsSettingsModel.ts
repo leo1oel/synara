@@ -187,7 +187,7 @@ export function buildSettingsSkillGroups(
       } satisfies SettingsSkillGroup;
     })
     .filter((group): group is SettingsSkillGroup => group !== null)
-    .sort((left, right) => left.displayName.localeCompare(right.displayName));
+    .toSorted((left, right) => left.displayName.localeCompare(right.displayName));
 }
 
 export function groupSettingsSkillsBySection(
@@ -204,7 +204,7 @@ export function groupSettingsSkillsBySection(
       title: sectionTitle(key),
       groups,
     }))
-    .sort((left, right) => sectionRank(left.key) - sectionRank(right.key));
+    .toSorted((left, right) => sectionRank(left.key) - sectionRank(right.key));
 }
 
 export function buildSettingsSkillSections(

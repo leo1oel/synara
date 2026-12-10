@@ -10,5 +10,5 @@ export function providerDisabledSettingsMessage(
 ): string {
   return isEnabled(provider)
     ? `${PROVIDER_DISPLAY_NAMES[provider]} is disabled in Settings > Providers.`
-    : `${PROVIDER_DISPLAY_NAMES[provider]} is available in Synara Beta.`;
+    : `${PROVIDER_DISPLAY_NAMES[provider]} is not available in this build.`;
 }

@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 import {
   EXTERNAL_MCP_SERVER_NAME,
   buildExternalMcpClientConfiguration,
-  buildExternalMcpExamplePrompt,
   buildExternalMcpSetupPrompt,
   describeExternalMcpPermissions,
   describeExternalMcpProjects,

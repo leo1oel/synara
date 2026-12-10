@@ -11,6 +11,7 @@ import {
   IconAlertTriangle,
   IconArchive,
   IconArrowBackUp,
+  IconMoodSmile,
   IconArrowForwardUp,
   IconArrowDown,
   IconArrowLeft,
@@ -28,6 +29,7 @@ import {
   IconChevronRight,
   IconChevronUp,
   IconCircleCheck,
+  IconCircleDashed,
   IconCoffee,
   IconColumns2,
   IconDots,
@@ -144,6 +146,7 @@ export const ChevronsUpDownIcon = adaptIcon(IconSelector);
 export const CircleAlertIcon = adaptIcon(IconAlertCircle);
 export const OctagonAlertIcon = adaptIcon(IconAlertOctagon);
 export const CircleCheckIcon = adaptIcon(IconCircleCheck);
+export const CircleDashedIcon = adaptIcon(IconCircleDashed);
 // User-input rows: a question-mark circle while the agent waits for an answer,
 // and an up-arrow circle once the answer is submitted. Sourced from the Central
 // set so they sit visually beside the other timeline glyphs (robot, search, …).
@@ -158,7 +161,9 @@ export const ChangesIcon = centralIconWrapper("changes");
 export const KEYBINDINGS_ICON_NAME = "shortcut";
 export const KeyboardIcon: LucideIcon = centralIconWrapper(KEYBINDINGS_ICON_NAME);
 export const COPY_ICON_NAME = "square-behind-square-6";
-export const CopyIcon = centralIconWrapper(COPY_ICON_NAME);
+// The in-app copy glyph is the mirrored Hugeicons copy; COPY_ICON_NAME stays the Central name
+// native context menus resolve by name.
+export { Copy01MirroredIcon as CopyIcon } from "./hugeicons";
 export const LightbulbIcon = adaptIcon(IconBulb);
 export const LinkIcon = centralIconWrapper("chain-link-3");
 // Pull request menu glyphs: a text page for "View PR", the Central GitHub mark for the
@@ -312,6 +317,8 @@ export const TextWrapIcon = adaptIcon(IconTextWrap);
 export const Trash2 = adaptIcon(IconTrash);
 export const TriangleAlertIcon = adaptIcon(IconAlertTriangle);
 export const Undo2Icon = adaptIcon(IconArrowBackUp);
+export const ReplyIcon = adaptIcon(IconArrowBackUp);
+export const SmileIcon = adaptIcon(IconMoodSmile);
 // Single source for every "reset / restore default / revert" affordance (settings
 // row resets, Restore defaults, effort-slider reset, space reset, file revert):
 // the Central reversed counter-clockwise arrow, never a Tabler/Lucide rotate glyph.
@@ -374,8 +381,12 @@ export {
   Folder02Icon as FolderOpenIcon,
   FolderAddIcon,
   FolderClosedIcon as FolderIcon,
-  // Transcript file reads (rows and collapsed read groups) wear the open book.
-  BookOpen01Icon as FileReadIcon,
+  // Transcript file reads (rows and collapsed read groups) wear the page.
+  File01Icon as FileReadIcon,
+  // A transcript tool-call group that mixes kinds.
+  Layers01Icon as ToolGroupMixedIcon,
+  // Generic (dynamic) tool-call rows in the transcript.
+  ToolsIcon as ToolCallIcon,
   GiftIcon,
   MessageEdit01Icon as FeedbackIcon,
   SlidersHorizontalIcon as CustomizeIcon,
@@ -413,7 +424,7 @@ export {
   WorkflowCircle06Icon as GitMergedSimpleIcon,
 } from "./hugeicons";
 
-// The design canvas: its glyph wherever the canvas is named (rail, sidebar, chat header, dock tab,
+// The design canvas: its glyph wherever the canvas is named (rail, sidebar, /design, dock tab,
 // library, chat cards), the toolbar's tools, the layers panel's rows and flags, the inspector's
 // field labels and actions, comments, the library's views, and the page icons. Concepts the app
 // already draws with a Hugeicon (folder, plus, more, expand/collapse, the side-panel toggles) use
@@ -507,6 +518,8 @@ export {
   SparklesIcon,
   Archive02Icon as ArchiveBoxIcon,
   File02Icon as PageIcon,
+  // Attached files and pasted-text cards in the composer and transcript.
+  File02Icon as AttachedFileIcon,
   Delete02Icon as DeleteIcon,
   PencilEdit02Icon as RenameIcon,
   // Open the docked canvas at full size, and back to the chat's pane: diagonal arrows, unlike

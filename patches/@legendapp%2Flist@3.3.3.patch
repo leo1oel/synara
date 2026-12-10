@@ -1,7 +1,24 @@
+diff --git a/react.d.ts b/react.d.ts
+index db7841d8cf328b46f70f5b4b4754bc58d1a33335..c8d798060784298730b00108a51f305bfb55cd28 100644
+--- a/react.d.ts
++++ b/react.d.ts
+@@ -222,6 +222,11 @@ interface LegendListSpecificProps<ItemT, TItemType extends string | undefined> {
+      * In case items always have a fixed size, you can provide a function to return it.
+      */
+     getFixedItemSize?: (item: ItemT, index: number, type: TItemType) => number | undefined;
++    /**
++     * Per-item size estimate for items that have not been measured yet. Takes precedence
++     * over the per-type average; measurement replaces it like any other estimate.
++     */
++    getEstimatedItemSize?: (item: ItemT, index: number, type: TItemType) => number | undefined;
+     /**
+      * Returns a stable item type used for pooling and size estimation.
+      */
 diff --git a/react.js b/react.js
+index 544cca82136ab14cbeec0a01499f554bd4eca75f..1efa5f5e63ed365ea7301f9e38bd8a2d2e2acbdd 100644
 --- a/react.js
 +++ b/react.js
-@@ -1145,7 +1145,7 @@
+@@ -1145,7 +1145,7 @@ function getItemSize(ctx, key, index, data, useAverageSize, preferCachedSize, no
    const {
      sizes,
      averageSizes,
@@ -10,7 +27,7 @@ diff --git a/react.js b/react.js
      scrollingTo
    } = state;
    const sizeKnown = state.sizesKnown.get(key);
-@@ -1165,6 +1165,17 @@
+@@ -1165,6 +1165,17 @@ function getItemSize(ctx, key, index, data, useAverageSize, preferCachedSize, no
      return size;
    }
    const itemType = (_b = resolved == null ? void 0 : resolved.itemType) != null ? _b : getItemType ? (_a3 = getItemType(data, index)) != null ? _a3 : "" : "";
@@ -28,7 +45,7 @@ diff --git a/react.js b/react.js
    if (useAverageSize && !scrollingTo) {
      const averageSizeForType = (_c = averageSizes[itemType]) == null ? void 0 : _c.avg;
      if (averageSizeForType !== void 0) {
-@@ -1299,6 +1310,8 @@
+@@ -1299,6 +1310,8 @@ function doScrollTo(ctx, params) {
    const contentSize = isHorizontal ? getContentSize(ctx) : void 0;
    const left = isHorizontal ? toNativeHorizontalOffset(state, offset, contentSize) : 0;
    const top = isHorizontal ? 0 : offset;
@@ -37,7 +54,7 @@ diff --git a/react.js b/react.js
    scroller.scrollTo({ animated: isAnimated, x: left, y: top });
    if (isAnimated) {
      const target = (_b = (_a3 = scroller.getScrollEventTarget) == null ? void 0 : _a3.call(scroller)) != null ? _b : null;
-@@ -1312,6 +1325,11 @@
+@@ -1312,6 +1325,11 @@ function doScrollTo(ctx, params) {
      setTimeout(() => {
        finishScrollTo(ctx);
      }, 100);
@@ -49,7 +66,7 @@ diff --git a/react.js b/react.js
    }
  }
  function listenForScrollEnd(ctx, params) {
-@@ -1392,7 +1410,7 @@
+@@ -1392,7 +1410,7 @@ function doMaintainScrollAtEnd(ctx) {
        const activeState = maintainScrollAtEnd.animated ? "animated" : "instant";
        state.maintainingScrollAtEnd = pendingState;
        requestAnimationFrame(() => {
@@ -58,11 +75,10 @@ diff --git a/react.js b/react.js
            state.maintainingScrollAtEnd = activeState;
            const scroller = refScroller.current;
            if (state.props.horizontal && isHorizontalRTL(state)) {
-@@ -2933,6 +2951,24 @@
-   const shouldRecomputeEndTarget = isEndAlignedLastItemTarget(ctx, scrollingTo);
+@@ -2934,6 +2952,24 @@ function getCurrentTargetOffset(ctx, scrollingTo) {
    const requestedTargetOffset = shouldRecomputeEndTarget && index !== void 0 ? calculateOffsetWithOffsetPosition(ctx, calculateOffsetForIndex(ctx, index), scrollingTo) : (_a3 = scrollingTo.targetOffset) != null ? _a3 : clampScrollOffset(ctx, scrollingTo.offset - (scrollingTo.viewOffset || 0), scrollingTo);
    return clampScrollOffset(ctx, requestedTargetOffset, scrollingTo);
-+}
+ }
 +// An end-aligned target can sit past what the scroller can reach (footer and bottom
 +// padding are added to it), so the offset never matches and an instant scroll would only
 +// finish on its 100ms fallback. Being pinned at the native scroll end is arrival.
@@ -80,10 +96,11 @@ diff --git a/react.js b/react.js
 +  const maxNativeOffset = horizontal ? node.scrollWidth - node.clientWidth : node.scrollHeight - node.clientHeight;
 +  const nativeOffset = horizontal ? Math.abs(node.scrollLeft) : node.scrollTop;
 +  return maxNativeOffset - nativeOffset <= 1 && Math.abs(nativeOffset - scroll) <= 1;
- }
++}
  function getResolvedScrollCompletionState(ctx, scrollingTo) {
    const { state } = ctx;
-@@ -2946,7 +2982,7 @@
+   const scroll = state.scrollPending;
+@@ -2946,7 +2982,7 @@ function getResolvedScrollCompletionState(ctx, scrollingTo) {
    const canUseAdjustedCompletion = !scrollingTo.animated || Platform.OS === "ios";
    return {
      clampedTargetOffset,
@@ -92,7 +109,7 @@ diff --git a/react.js b/react.js
    };
  }
  function checkFinishedScrollFrame(ctx) {
-@@ -2957,13 +2993,59 @@
+@@ -2957,13 +2993,64 @@ function checkFinishedScrollFrame(ctx) {
    const { state } = ctx;
    state.animFrameCheckFinishedScroll = void 0;
    const completionState = getResolvedScrollCompletionState(ctx, scrollingTo);
@@ -104,12 +121,17 @@ diff --git a/react.js b/react.js
      clampedTargetOffset: completionState.clampedTargetOffset,
      scrollingTo
    })) {
-     finishScrollTo(ctx);
++    // No scroll event arrived and the scroller already sits at the target: the instant
++    // scroll moved nothing, so there is no scrolled frame to wait out before revealing.
++    if (!state.hasScrolled && isInstantInitialScrollAlreadyApplied(ctx, scrollingTo, completionState.clampedTargetOffset)) {
++      scrollingTo.waitForInitialScrollCompletionFrame = false;
++    }
++    finishScrollTo(ctx);
 +  } else if (isInstantInitialScrollAlreadyApplied(ctx, scrollingTo, completionState.clampedTargetOffset)) {
 +    // A target past the native end leaves `state.scroll` ahead of the scroller; settle on
 +    // the native offset so later position adjustments start from where the list really is.
 +    syncInitialScrollOffset(state, getNativeScrollOffset(ctx));
-+    finishScrollTo(ctx);
+     finishScrollTo(ctx);
    }
  }
 +// When every item size is already known, the list mounts at its initial target and the
@@ -153,7 +175,7 @@ diff --git a/react.js b/react.js
  function scrollToFallbackOffset(ctx, offset) {
    var _a3;
    (_a3 = ctx.state.refScroller.current) == null ? void 0 : _a3.scrollTo({
-@@ -4072,7 +4154,8 @@
+@@ -4072,7 +4159,8 @@ function trackVisibleRange(range, i, top, size, scroll, scrollBottom) {
  function getIdsInVisibleRange(state, range) {
    var _a3, _b;
    const idsInView = [];
@@ -163,7 +185,7 @@ diff --git a/react.js b/react.js
    if (firstVisibleAnchorIndex !== null && firstVisibleAnchorIndex !== void 0 && range.endNoBuffer !== null) {
      for (let i = firstVisibleAnchorIndex; i <= range.endNoBuffer; i++) {
        const id = (_b = state.idCache[i]) != null ? _b : getId(state, i);
-@@ -5610,6 +5693,18 @@
+@@ -5610,6 +5698,18 @@ var ContainerSlot = typedMemo(function ContainerSlot2(props) {
  });
  
  // src/utils/reordering.ts
@@ -182,7 +204,7 @@ diff --git a/react.js b/react.js
  function sortDOMElements(container, indexByElement) {
    const elements = Array.from(container.children);
    if (elements.length <= 1) return elements;
-@@ -5649,9 +5744,9 @@
+@@ -5649,9 +5749,9 @@ function sortDOMElements(container, indexByElement) {
          }
        }
        if (nextStableElement) {
@@ -194,7 +216,7 @@ diff --git a/react.js b/react.js
        }
      }
    }
-@@ -7406,12 +7501,22 @@
+@@ -7406,12 +7506,22 @@ function getRenderedItem(ctx, key) {
    }
    const {
      indexByKey,
@@ -219,7 +241,7 @@ diff --git a/react.js b/react.js
    let renderedItem = null;
    const extraData = peek$(ctx, "extraData");
    const item = data[index];
-@@ -7582,6 +7687,7 @@
+@@ -7582,6 +7692,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
      estimatedItemSize = 100,
      estimatedListSize,
      extraData,
@@ -227,7 +249,7 @@ diff --git a/react.js b/react.js
      getFixedItemSize,
      getItemType,
      horizontal,
-@@ -7839,6 +7945,7 @@
+@@ -7839,6 +7950,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
      dataVersion,
      drawDistance,
      estimatedItemSize,
@@ -235,7 +257,7 @@ diff --git a/react.js b/react.js
      getFixedItemSize: useWrapIfItem(getFixedItemSize),
      getItemType: useWrapIfItem(getItemType),
      horizontal: !!horizontal,
-@@ -7976,6 +8083,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+@@ -7976,6 +8088,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
      anchoredEndSpace == null ? void 0 : anchoredEndSpace.anchorMaxSize,
      anchoredEndSpace == null ? void 0 : anchoredEndSpace.anchorOffset,
      didAnchoredEndSpaceAnchorIndexChange,
@@ -243,10 +265,21 @@ diff --git a/react.js b/react.js
      numColumnsProp
    ]);
    React3.useLayoutEffect(() => {
+@@ -8113,6 +8226,9 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+         clearTimeout(timeout);
+       }
+       state.timeouts.clear();
++      // Synara patch: an unmounted list can never reach its end anchor, so a pending
++      // correction frame would reschedule itself forever. Clearing it ends that loop.
++      state.preservedEndAnchorCorrection = void 0;
+     };
+   }, [state]);
+   React3.useLayoutEffect(() => {
 diff --git a/react.mjs b/react.mjs
+index 6b2d9011f6c5e85664eca195de538617fe7d9dee..d45c8680e75ba8d3427c24fdd9ed8c1bf95778e1 100644
 --- a/react.mjs
 +++ b/react.mjs
-@@ -1124,7 +1124,7 @@
+@@ -1124,7 +1124,7 @@ function getItemSize(ctx, key, index, data, useAverageSize, preferCachedSize, no
    const {
      sizes,
      averageSizes,
@@ -255,7 +288,7 @@ diff --git a/react.mjs b/react.mjs
      scrollingTo
    } = state;
    const sizeKnown = state.sizesKnown.get(key);
-@@ -1144,6 +1144,17 @@
+@@ -1144,6 +1144,17 @@ function getItemSize(ctx, key, index, data, useAverageSize, preferCachedSize, no
      return size;
    }
    const itemType = (_b = resolved == null ? void 0 : resolved.itemType) != null ? _b : getItemType ? (_a3 = getItemType(data, index)) != null ? _a3 : "" : "";
@@ -273,7 +306,7 @@ diff --git a/react.mjs b/react.mjs
    if (useAverageSize && !scrollingTo) {
      const averageSizeForType = (_c = averageSizes[itemType]) == null ? void 0 : _c.avg;
      if (averageSizeForType !== void 0) {
-@@ -1278,6 +1289,8 @@
+@@ -1278,6 +1289,8 @@ function doScrollTo(ctx, params) {
    const contentSize = isHorizontal ? getContentSize(ctx) : void 0;
    const left = isHorizontal ? toNativeHorizontalOffset(state, offset, contentSize) : 0;
    const top = isHorizontal ? 0 : offset;
@@ -282,7 +315,7 @@ diff --git a/react.mjs b/react.mjs
    scroller.scrollTo({ animated: isAnimated, x: left, y: top });
    if (isAnimated) {
      const target = (_b = (_a3 = scroller.getScrollEventTarget) == null ? void 0 : _a3.call(scroller)) != null ? _b : null;
-@@ -1291,6 +1304,11 @@
+@@ -1291,6 +1304,11 @@ function doScrollTo(ctx, params) {
      setTimeout(() => {
        finishScrollTo(ctx);
      }, 100);
@@ -294,7 +327,7 @@ diff --git a/react.mjs b/react.mjs
    }
  }
  function listenForScrollEnd(ctx, params) {
-@@ -1371,7 +1389,7 @@
+@@ -1371,7 +1389,7 @@ function doMaintainScrollAtEnd(ctx) {
        const activeState = maintainScrollAtEnd.animated ? "animated" : "instant";
        state.maintainingScrollAtEnd = pendingState;
        requestAnimationFrame(() => {
@@ -303,11 +336,10 @@ diff --git a/react.mjs b/react.mjs
            state.maintainingScrollAtEnd = activeState;
            const scroller = refScroller.current;
            if (state.props.horizontal && isHorizontalRTL(state)) {
-@@ -2912,6 +2930,24 @@
-   const shouldRecomputeEndTarget = isEndAlignedLastItemTarget(ctx, scrollingTo);
+@@ -2913,6 +2931,24 @@ function getCurrentTargetOffset(ctx, scrollingTo) {
    const requestedTargetOffset = shouldRecomputeEndTarget && index !== void 0 ? calculateOffsetWithOffsetPosition(ctx, calculateOffsetForIndex(ctx, index), scrollingTo) : (_a3 = scrollingTo.targetOffset) != null ? _a3 : clampScrollOffset(ctx, scrollingTo.offset - (scrollingTo.viewOffset || 0), scrollingTo);
    return clampScrollOffset(ctx, requestedTargetOffset, scrollingTo);
-+}
+ }
 +// An end-aligned target can sit past what the scroller can reach (footer and bottom
 +// padding are added to it), so the offset never matches and an instant scroll would only
 +// finish on its 100ms fallback. Being pinned at the native scroll end is arrival.
@@ -325,10 +357,11 @@ diff --git a/react.mjs b/react.mjs
 +  const maxNativeOffset = horizontal ? node.scrollWidth - node.clientWidth : node.scrollHeight - node.clientHeight;
 +  const nativeOffset = horizontal ? Math.abs(node.scrollLeft) : node.scrollTop;
 +  return maxNativeOffset - nativeOffset <= 1 && Math.abs(nativeOffset - scroll) <= 1;
- }
++}
  function getResolvedScrollCompletionState(ctx, scrollingTo) {
    const { state } = ctx;
-@@ -2925,7 +2961,7 @@
+   const scroll = state.scrollPending;
+@@ -2925,7 +2961,7 @@ function getResolvedScrollCompletionState(ctx, scrollingTo) {
    const canUseAdjustedCompletion = !scrollingTo.animated || Platform.OS === "ios";
    return {
      clampedTargetOffset,
@@ -337,7 +370,7 @@ diff --git a/react.mjs b/react.mjs
    };
  }
  function checkFinishedScrollFrame(ctx) {
-@@ -2936,13 +2972,59 @@
+@@ -2936,13 +2972,64 @@ function checkFinishedScrollFrame(ctx) {
    const { state } = ctx;
    state.animFrameCheckFinishedScroll = void 0;
    const completionState = getResolvedScrollCompletionState(ctx, scrollingTo);
@@ -349,12 +382,17 @@ diff --git a/react.mjs b/react.mjs
      clampedTargetOffset: completionState.clampedTargetOffset,
      scrollingTo
    })) {
-     finishScrollTo(ctx);
++    // No scroll event arrived and the scroller already sits at the target: the instant
++    // scroll moved nothing, so there is no scrolled frame to wait out before revealing.
++    if (!state.hasScrolled && isInstantInitialScrollAlreadyApplied(ctx, scrollingTo, completionState.clampedTargetOffset)) {
++      scrollingTo.waitForInitialScrollCompletionFrame = false;
++    }
++    finishScrollTo(ctx);
 +  } else if (isInstantInitialScrollAlreadyApplied(ctx, scrollingTo, completionState.clampedTargetOffset)) {
 +    // A target past the native end leaves `state.scroll` ahead of the scroller; settle on
 +    // the native offset so later position adjustments start from where the list really is.
 +    syncInitialScrollOffset(state, getNativeScrollOffset(ctx));
-+    finishScrollTo(ctx);
+     finishScrollTo(ctx);
    }
  }
 +// When every item size is already known, the list mounts at its initial target and the
@@ -398,7 +436,7 @@ diff --git a/react.mjs b/react.mjs
  function scrollToFallbackOffset(ctx, offset) {
    var _a3;
    (_a3 = ctx.state.refScroller.current) == null ? void 0 : _a3.scrollTo({
-@@ -4051,7 +4133,8 @@
+@@ -4051,7 +4138,8 @@ function trackVisibleRange(range, i, top, size, scroll, scrollBottom) {
  function getIdsInVisibleRange(state, range) {
    var _a3, _b;
    const idsInView = [];
@@ -408,7 +446,7 @@ diff --git a/react.mjs b/react.mjs
    if (firstVisibleAnchorIndex !== null && firstVisibleAnchorIndex !== void 0 && range.endNoBuffer !== null) {
      for (let i = firstVisibleAnchorIndex; i <= range.endNoBuffer; i++) {
        const id = (_b = state.idCache[i]) != null ? _b : getId(state, i);
-@@ -5589,6 +5672,18 @@
+@@ -5589,6 +5677,18 @@ var ContainerSlot = typedMemo(function ContainerSlot2(props) {
  });
  
  // src/utils/reordering.ts
@@ -427,7 +465,7 @@ diff --git a/react.mjs b/react.mjs
  function sortDOMElements(container, indexByElement) {
    const elements = Array.from(container.children);
    if (elements.length <= 1) return elements;
-@@ -5628,9 +5723,9 @@
+@@ -5628,9 +5728,9 @@ function sortDOMElements(container, indexByElement) {
          }
        }
        if (nextStableElement) {
@@ -439,7 +477,7 @@ diff --git a/react.mjs b/react.mjs
        }
      }
    }
-@@ -7385,12 +7480,22 @@
+@@ -7385,12 +7485,22 @@ function getRenderedItem(ctx, key) {
    }
    const {
      indexByKey,
@@ -464,7 +502,7 @@ diff --git a/react.mjs b/react.mjs
    let renderedItem = null;
    const extraData = peek$(ctx, "extraData");
    const item = data[index];
-@@ -7561,6 +7666,7 @@
+@@ -7561,6 +7671,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
      estimatedItemSize = 100,
      estimatedListSize,
      extraData,
@@ -472,7 +510,7 @@ diff --git a/react.mjs b/react.mjs
      getFixedItemSize,
      getItemType,
      horizontal,
-@@ -7818,6 +7924,7 @@
+@@ -7818,6 +7929,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
      dataVersion,
      drawDistance,
      estimatedItemSize,
@@ -480,7 +518,7 @@ diff --git a/react.mjs b/react.mjs
      getFixedItemSize: useWrapIfItem(getFixedItemSize),
      getItemType: useWrapIfItem(getItemType),
      horizontal: !!horizontal,
-@@ -7955,6 +8062,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+@@ -7955,6 +8067,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
      anchoredEndSpace == null ? void 0 : anchoredEndSpace.anchorMaxSize,
      anchoredEndSpace == null ? void 0 : anchoredEndSpace.anchorOffset,
      didAnchoredEndSpaceAnchorIndexChange,
@@ -488,18 +526,13 @@ diff --git a/react.mjs b/react.mjs
      numColumnsProp
    ]);
    useLayoutEffect(() => {
-diff --git a/react.d.ts b/react.d.ts
---- a/react.d.ts
-+++ b/react.d.ts
-@@ -223,6 +223,11 @@
-      */
-     getFixedItemSize?: (item: ItemT, index: number, type: TItemType) => number | undefined;
-     /**
-+     * Per-item size estimate for items that have not been measured yet. Takes precedence
-+     * over the per-type average; measurement replaces it like any other estimate.
-+     */
-+    getEstimatedItemSize?: (item: ItemT, index: number, type: TItemType) => number | undefined;
-+    /**
-      * Returns a stable item type used for pooling and size estimation.
-      */
-     getItemType?: (item: ItemT, index: number) => TItemType;
+@@ -8092,6 +8205,9 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+         clearTimeout(timeout);
+       }
+       state.timeouts.clear();
++      // Synara patch: an unmounted list can never reach its end anchor, so a pending
++      // correction frame would reschedule itself forever. Clearing it ends that loop.
++      state.preservedEndAnchorCorrection = void 0;
+     };
+   }, [state]);
+   useLayoutEffect(() => {

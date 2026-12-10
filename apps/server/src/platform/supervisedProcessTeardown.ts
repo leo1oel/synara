@@ -138,6 +138,7 @@ export class ProviderProcessExitUnprovenError extends Error {
     readonly rootExited: boolean;
     readonly remainingDescendantPids: ReadonlyArray<number> | null;
     readonly captureComplete: boolean;
+    readonly captureError?: string | undefined;
   }) {
     const descendantDetail =
       input.remainingDescendantPids === null
@@ -145,9 +146,11 @@ export class ProviderProcessExitUnprovenError extends Error {
         : input.remainingDescendantPids.length > 0
           ? `descendants still running: ${input.remainingDescendantPids.join(", ")}`
           : "no captured descendants remain";
+    const captureDetail =
+      input.captureError === undefined ? "" : `; process snapshot failed: ${input.captureError}`;
     super(
       `Provider process tree ${input.rootPid} did not prove exit ` +
-        `(rootExited=${String(input.rootExited)}, captureComplete=${String(input.captureComplete)}; ${descendantDetail}).`,
+        `(rootExited=${String(input.rootExited)}, captureComplete=${String(input.captureComplete)}; ${descendantDetail}${captureDetail}).`,
     );
     this.name = "ProviderProcessExitUnprovenError";
     this.rootPid = input.rootPid;
@@ -289,6 +292,7 @@ export async function forceTeardownEffectProcessTree(
     rootExited,
     remainingDescendantPids: remainingDescendants?.map((descendant) => descendant.pid) ?? null,
     captureComplete: tree.captureComplete !== false,
+    captureError: tree.captureError,
   });
 }
 
@@ -422,6 +426,7 @@ export async function teardownProviderProcessTree(
         rootExited,
         remainingDescendantPids: null,
         captureComplete: false,
+        captureError: tree.captureError,
       });
     }
     const signalErrors: Error[] = [];
@@ -552,6 +557,7 @@ export async function teardownProviderProcessTree(
       remainingDescendantPids:
         forced.remainingDescendants?.map((descendant) => descendant.pid) ?? null,
       captureComplete: true,
+      captureError: tree.captureError,
     });
   } finally {
     if (windowsObserver !== dependencies.windowsProcessSnapshotObserver) windowsObserver?.dispose();

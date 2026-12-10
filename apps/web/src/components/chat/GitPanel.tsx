@@ -115,7 +115,7 @@ function GitFileRow(props: {
       <button type="button" className="flex min-w-0 flex-1 items-center gap-1.5" title={filePath}>
         <FileEntryIcon pathValue={filePath} kind="file" theme={props.theme} className="size-4" />
         <span className="min-w-0 truncate text-ui text-foreground">
-          {dir ? <span className="text-muted-foreground/70">{dir}</span> : null}
+          {dir ? <span className="text-[var(--color-text-foreground-tertiary)]">{dir}</span> : null}
           <span>{name}</span>
         </span>
       </button>

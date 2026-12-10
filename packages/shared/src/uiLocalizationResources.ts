@@ -6,6 +6,8 @@ import common0 from "./locales/en/common.json";
 import computer0 from "./locales/en/computer.json";
 import automation0 from "./locales/en/automation.json";
 import git0 from "./locales/en/git.json";
+import mates0 from "./locales/en/mates.json";
+import matesEditor0 from "./locales/en/matesEditor.json";
 // Lattice overlay: copy that exists only in Lattice's adaptations of the embedded panel.
 import lattice0 from "./locales/en/lattice.json";
 // Lattice's embedded panel reads in Chinese when Lattice does; upstream ships English only.
@@ -28,6 +30,8 @@ export const uiLocalizationResources = {
     computer: computer0,
     automation: automation0,
     git: git0,
+    mates: mates0,
+    matesEditor: matesEditor0,
     lattice: lattice0,
   },
   "zh-CN": {

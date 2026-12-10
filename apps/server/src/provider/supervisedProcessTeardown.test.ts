@@ -351,7 +351,11 @@ describe("teardownProviderProcessTree", () => {
   });
 
   it("does not accept root exit as descendant proof when the snapshot failed", async () => {
-    const tree: CapturedProcessTree = { descendants: [], captureComplete: false };
+    const tree: CapturedProcessTree = {
+      descendants: [],
+      captureComplete: false,
+      captureError: "ENOENT: spawn ps",
+    };
     const signals: Array<{ signal: TerminalKillSignal; includeRootTree: boolean | undefined }> = [];
     const clock = deterministicClock();
 
@@ -379,6 +383,7 @@ describe("teardownProviderProcessTree", () => {
       rootExited: true,
       captureComplete: false,
       remainingDescendantPids: null,
+      message: expect.stringContaining("process snapshot failed: ENOENT: spawn ps"),
     });
     expect(signals).toEqual([]);
   });

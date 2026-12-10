@@ -9,6 +9,7 @@ import {
   type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
+  type RefObject,
 } from "react";
 
 import { Checkbox } from "~/components/ui/checkbox";
@@ -40,6 +41,14 @@ interface EnvironmentEditableChecklistRowProps {
   onRename: (label: string | null) => void;
 }
 
+/** Cancels the timer a ref holds, if any. */
+function clearScheduledTimeout(timeoutRef: RefObject<number | null>): void {
+  if (timeoutRef.current !== null) {
+    window.clearTimeout(timeoutRef.current);
+    timeoutRef.current = null;
+  }
+}
+
 export function EnvironmentEditableChecklistRow({
   checked,
   available,
@@ -65,19 +74,14 @@ export function EnvironmentEditableChecklistRow({
   const jumpClickTimeoutRef = useRef<number | null>(null);
   const suppressNextBlurCommitRef = useRef(false);
 
-  const clearScheduledJump = () => {
-    if (jumpClickTimeoutRef.current !== null) {
-      window.clearTimeout(jumpClickTimeoutRef.current);
-      jumpClickTimeoutRef.current = null;
-    }
-  };
+  const clearScheduledJump = () => clearScheduledTimeout(jumpClickTimeoutRef);
 
   useEffect(() => {
     if (editing) {
       inputRef.current?.select();
     }
   }, [editing]);
-  useEffect(() => () => clearScheduledJump(), [clearScheduledJump]);
+  useEffect(() => () => clearScheduledTimeout(jumpClickTimeoutRef), []);
 
   const beginEditing = () => {
     clearScheduledJump();
@@ -107,7 +111,8 @@ export function EnvironmentEditableChecklistRow({
   };
 
   const handleInputKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === "Enter") {
+    // An IME composing text owns Enter.
+    if (event.key === "Enter" && !event.nativeEvent.isComposing) {
       event.preventDefault();
       commitEditing();
     } else if (event.key === "Escape") {
@@ -177,11 +182,11 @@ export function EnvironmentEditableChecklistRow({
           className={cn(
             "min-w-0 flex-1 truncate text-left text-ui outline-none transition-colors",
             checked
-              ? "text-muted-foreground/55 line-through"
+              ? "text-[var(--color-text-foreground-tertiary)] line-through"
               : "text-[var(--color-text-foreground)] hover:text-foreground",
             available
               ? "cursor-pointer hover:underline"
-              : "cursor-default text-muted-foreground/55",
+              : "cursor-default text-[var(--color-text-foreground-tertiary)]",
           )}
         >
           {displayLabel}

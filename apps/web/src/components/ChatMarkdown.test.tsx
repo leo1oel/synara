@@ -374,6 +374,16 @@ describe("ChatMarkdown", () => {
     expect(markup.match(/class="katex"/g) ?? []).toHaveLength(1);
   });
 
+  it("keeps KaTeX trust-gated commands inert", async () => {
+    const markup = await renderMarkdown(
+      String.raw`Math $\href{javascript:alert(1)}{x}$ and $\htmlClass{evil}{y}$.`,
+    );
+
+    expect(markup).not.toContain('href="javascript:');
+    expect(markup).not.toContain('class="evil"');
+    expect(markup).not.toContain("<a ");
+  });
+
   it("renders external assistant links with the shared favicon icon slot", async () => {
     const markup = await renderMarkdown(
       "Closest source: [OpenAI benchmark](https://openai.com/research).",
