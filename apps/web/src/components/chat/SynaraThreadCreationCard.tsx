@@ -5,6 +5,7 @@
 // Layer: Chat transcript UI
 
 import { formatModelDisplayName } from "@synara/shared/model";
+import { GoTasklist } from "react-icons/go";
 import { memo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 
@@ -21,6 +22,7 @@ import {
   type WorkspaceSession,
 } from "../../lib/hosts/workspaceSessions";
 import { formatClockDuration, type WorkLogSynaraThreadCreation } from "../../session-logic";
+import { isSynaraEmbedMode } from "../../embedMode";
 import { useStore } from "../../store";
 import { DisclosureChevron } from "../ui/DisclosureChevron";
 import { DisclosureRegion } from "../ui/DisclosureRegion";
@@ -126,13 +128,17 @@ export const SynaraThreadCreationCard = memo(function SynaraThreadCreationCard({
 
   const waveElapsedMs = delegatedWaveElapsedMs(threads, nowMs);
   const waitingThread = threads.find((thread) => thread.status === "needsYou");
+  // Lattice calls delegated chats tasks and marks them with its task-list icon.
+  const latticeMode = isSynaraEmbedMode();
   const countLabel =
     creation.createdCount < creation.requestedCount
-      ? t("chat:requestedThreadsCreated", {
+      ? t(latticeMode ? "lattice:requestedTasksCreated" : "chat:requestedThreadsCreated", {
           value0: creation.createdCount,
           value1: creation.requestedCount,
         })
-      : t("chat:delegatedThreads_count", { count: creation.createdCount });
+      : t(latticeMode ? "lattice:delegatedTasks_count" : "chat:delegatedThreads_count", {
+          count: creation.createdCount,
+        });
   return (
     <div className={cardClassName} data-synara-thread-creation-card="true">
       <div className="flex min-w-0 items-center gap-1">
@@ -145,7 +151,11 @@ export const SynaraThreadCreationCard = memo(function SynaraThreadCreationCard({
           )}
           onClick={() => setOpen((value) => !value)}
         >
-          <DelegatedThreadLogoStack threads={threads} />
+          {latticeMode ? (
+            <GoTasklist className="size-5 shrink-0" aria-label={t("lattice:latticeTasks")} />
+          ) : (
+            <DelegatedThreadLogoStack threads={threads} />
+          )}
           <span className="min-w-0 flex-1 truncate font-system-ui text-ui">
             <span className="font-medium text-foreground">{countLabel}</span>
             {/* The status dots on the logos show where the wave stands; the counts are

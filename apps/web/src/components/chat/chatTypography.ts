@@ -24,7 +24,12 @@ export const USER_MESSAGE_BUBBLE_MULTILINE_RADIUS_CLASS_NAME =
   "chat-user-message-bubble squircle rounded-[var(--radius-user-message-multiline)]";
 // Same grey as the highlighted row of the recent-view switcher (RecentViewSwitcher.tsx), a
 // step stronger than the code-surface tint so the bubble reads on light and dark themes.
-export const USER_MESSAGE_BUBBLE_BACKGROUND_CLASS_NAME = "bg-zinc-500/8 dark:bg-zinc-400/10";
+// The Lattice embed keeps its host's reading surface (--app-user-message-background, set in
+// embedMode.ts) instead of the fixed grey.
+export const USER_MESSAGE_BUBBLE_BACKGROUND_CLASS_NAME = [
+  "bg-zinc-500/8 dark:bg-zinc-400/10",
+  "[html[data-synara-embed=true]_&]:bg-[var(--app-user-message-background)]",
+].join(" ");
 export const USER_MESSAGE_BUBBLE_SHELL_PADDING_CLASS_NAME = "py-2.5";
 export const USER_MESSAGE_BUBBLE_SHELL_HORIZONTAL_PADDING_CLASS_NAME = "px-3.5";
 export const USER_MESSAGE_BUBBLE_SHELL_CHROME_CLASS_NAME = [

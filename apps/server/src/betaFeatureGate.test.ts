@@ -13,7 +13,9 @@ import {
 } from "@synara/shared/desktopIdentity";
 import {
   ACCOUNT_INBOX_BETA_FEATURE,
+  CHAT_RECAPS_BETA_FEATURE,
   DESIGN_CANVAS_BETA_FEATURE,
+  MATES_BETA_FEATURE,
 } from "@synara/shared/betaFeatures";
 import { DESIGN_CANVAS_OPT_IN_ENV } from "./designCanvasAccess";
 import { registerProEntitlement, type ProEntitlementSource } from "./proEntitlementRegistry";
@@ -39,6 +41,25 @@ it.each(["lattice", "synara"])("applies the Stable boundary for the %s host", as
   expect(SERVER_DESKTOP_FLAVOR).toBe(host === "lattice" ? "production" : "unknown");
   expect(isServerBetaFeatureEnabled("codex")).toBe(true);
 });
+
+// Lattice's minimal harness ships neither Mates nor Inbox chat recaps, although its
+// "production" flavor leaves both on behind Synara Alto for the Synara app.
+it.each([
+  ["lattice", false],
+  ["synara", true],
+] as const)(
+  "serves Mates and chat recaps only to the Synara host (%s host: %s)",
+  async (host, enabled) => {
+    vi.stubEnv("AGENT_HOST_PROFILE", host);
+    vi.stubEnv(SYNARA_DESKTOP_BUNDLE_ID_ENV, SYNARA_PRODUCTION_BUNDLE_ID);
+    vi.resetModules();
+    const { isServerBetaFeatureEnabled } = await import("./betaFeatureGate.ts");
+    const { isServerMatesEnabled } = await import("./mates/matesGate.ts");
+    expect(isServerBetaFeatureEnabled(MATES_BETA_FEATURE)).toBe(enabled);
+    expect(isServerBetaFeatureEnabled(CHAT_RECAPS_BETA_FEATURE)).toBe(enabled);
+    expect(isServerMatesEnabled()).toBe(enabled);
+  },
+);
 
 it.each([
   [SYNARA_PRODUCTION_BUNDLE_ID, true],

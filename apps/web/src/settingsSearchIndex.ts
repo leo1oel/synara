@@ -181,7 +181,6 @@ export const ROW_EXTRA_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   ],
   "setting-synara-attribution": ["settings:addsCreatedWithSynaraToTheEndOfPullRequests2"],
   "setting-saved-model-slugs": ["settings:addCustomModelSlugsForSupportedProvidersCustomModel"],
-  "setting-turn-idle-timeout": ["settings:turnIdleTimeoutHelp"],
   "setting-keep-synara-responsive": [
     "settings:lowerAgentCPUSchedulingPriorityPerformanceLoadNiceResponsiveness",
   ],
@@ -356,6 +355,14 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     title: "lattice:loadMyMCPServersInClaude",
     keywords: ["lattice:loadMyMCPServersInClaudeKeywords"],
     target: "setting-claude-user-mcp-servers",
+    applies: () => isSynaraEmbedMode(),
+  },
+  {
+    id: "providers:turn-idle-timeout",
+    section: "providers",
+    title: "settings:turnIdleTimeout",
+    keywords: ["settings:turnIdleTimeoutHelp"],
+    target: "setting-turn-idle-timeout",
     applies: () => isSynaraEmbedMode(),
   },
   {

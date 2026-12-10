@@ -1,0 +1,166 @@
+// FILE: mcpTransport.lattice.test.ts
+// Purpose: Rule under the Lattice host profile: for every provider, the tool list the model is
+//          shown is exactly Lattice's allowlist, and the find/call fallback (#2386) is neither
+//          advertised nor callable. The allowlist is typed here as it stood in a99d83223 so a
+//          catalog change upstream cannot widen it unnoticed.
+import { assert, describe, it } from "@effect/vitest";
+import { Effect } from "effect";
+import { PROVIDER_DESCRIPTORS } from "@synara/shared/providerMetadata";
+import { vi } from "vitest";
+
+// The host profile is read once at import time, so it is set before any import below runs.
+vi.hoisted(() => {
+  process.env.AGENT_HOST_PROFILE = "lattice";
+});
+
+import { adaptToolsForActiveHost } from "./hostProfile.ts";
+import { makeThread, makeTransport, post } from "./mcpTransportTestHarness.ts";
+import { CALL_TOOL_TOOL_NAME, FIND_TOOLS_TOOL_NAME } from "./toolFallback.ts";
+import type { ToolEntry } from "./toolRuntime.ts";
+
+const LATTICE_ALLOWLIST_FROM_A99D83223 = [
+  "context",
+  "agent_capabilities",
+  "list_projects",
+  "list_tasks",
+  "read_task",
+  "read_task_activity",
+  "read_task_events",
+  "read_task_runtime_events",
+  "diagnose_task",
+  "wait_for_tasks",
+  "create_tasks",
+  "create_task",
+  "send_message_to_task",
+  "interrupt_task",
+  "set_task_title",
+  "set_task_archived",
+  "set_task_goal",
+  "create_automation",
+  "list_automations",
+  "view_automation",
+  "update_automation_memory",
+  "update_automation",
+  "cancel_automation",
+  "report_automation_result",
+  "show_visual",
+  "search_literature",
+  "list_papers",
+  "search_library",
+  "fetch_paper",
+  "cite",
+  "fetch_web_reference",
+  "upgrade_bibliography",
+  "remove_reference",
+  "list_canvas_shapes",
+  "create_canvas_shapes",
+  "update_canvas_shapes",
+  "delete_canvas_shapes",
+  "spreadsheet_read",
+  "spreadsheet_batch_update",
+  "create_project_document",
+  "read_editor_comments",
+  "preview_presentation_page",
+  "preview_latex_figure",
+  "request_folder_access",
+  "device_list",
+  "device_boot",
+  "device_configure",
+  "device_install",
+  "device_launch",
+  "device_open_url",
+  "device_tap",
+  "device_swipe",
+  "device_type",
+  "device_press_button",
+  "device_screenshot",
+  "device_describe_ui",
+  "device_scroll_to_element",
+  "device_wait",
+  "device_logs",
+] as const;
+
+// What the upstream catalog calls the tools Lattice renames, then names Lattice never exposes.
+const UPSTREAM_NAME_OF_RENAMED: Record<string, string> = {
+  context: "synara_context",
+  agent_capabilities: "synara_capabilities",
+  list_projects: "synara_list_projects",
+  list_tasks: "synara_list_threads",
+  read_task: "synara_read_thread",
+  read_task_activity: "synara_read_thread_activity",
+  read_task_events: "synara_read_thread_events",
+  read_task_runtime_events: "synara_read_thread_runtime_events",
+  diagnose_task: "synara_diagnose_thread",
+  wait_for_tasks: "synara_wait_for_threads",
+  create_tasks: "synara_create_threads",
+  create_task: "synara_create_thread",
+  send_message_to_task: "synara_send_message",
+  interrupt_task: "synara_interrupt_thread",
+  set_task_title: "synara_set_thread_title",
+  set_task_archived: "synara_set_thread_archived",
+  set_task_goal: "synara_set_thread_goal",
+  create_automation: "synara_create_automation",
+  list_automations: "synara_list_automations",
+  view_automation: "synara_view_automation",
+  update_automation_memory: "synara_update_automation_memory",
+  update_automation: "synara_update_automation",
+  cancel_automation: "synara_cancel_automation",
+  report_automation_result: "synara_report_automation_result",
+  show_visual: "synara_show_visual",
+};
+const NEVER_EXPOSED = [
+  "synara_request_secret",
+  "browser_navigate",
+  "synara_list_mates",
+  "design_create_artifact",
+];
+
+const tool = (name: string): ToolEntry => ({
+  definition: { name, description: `Tool ${name}.`, inputSchema: { type: "object" } },
+  requiredCapability: "thread:read",
+  handler: () => Effect.succeed({ content: [{ type: "text" as const, text: "ok" }] }),
+});
+
+const upstreamCatalog = adaptToolsForActiveHost([
+  ...LATTICE_ALLOWLIST_FROM_A99D83223.map((name) => tool(UPSTREAM_NAME_OF_RENAMED[name] ?? name)),
+  ...NEVER_EXPOSED.map(tool),
+]);
+
+const listBody = { jsonrpc: "2.0", id: "list", method: "tools/list" };
+const namesOf = (body: unknown): string[] =>
+  (body as { result: { tools: Array<{ name: string }> } }).result.tools.map((entry) => entry.name);
+
+describe("Lattice host profile tool boundary", () => {
+  it.effect.each(PROVIDER_DESCRIPTORS.map((descriptor) => descriptor.kind))(
+    "shows %s exactly the Lattice allowlist, with no find/call fallback",
+    (provider) =>
+      Effect.gen(function* () {
+        const transport = makeTransport({
+          threads: [makeThread(`thread-${provider}`, provider)],
+          tools: upstreamCatalog,
+          provider,
+        });
+        const names = namesOf((yield* post(transport, "token-1", listBody)).body);
+        assert.deepEqual([...names].sort(), [...LATTICE_ALLOWLIST_FROM_A99D83223].sort());
+      }),
+  );
+
+  it.effect("refuses the fallback tools by name for the provider that would advertise them", () =>
+    Effect.gen(function* () {
+      const transport = makeTransport({
+        threads: [makeThread("thread-agy", "antigravity")],
+        tools: upstreamCatalog,
+        provider: "antigravity",
+      });
+      for (const name of [FIND_TOOLS_TOOL_NAME, CALL_TOOL_TOOL_NAME]) {
+        const response = yield* post(transport, "token-1", {
+          jsonrpc: "2.0",
+          id: `call-${name}`,
+          method: "tools/call",
+          params: { name, arguments: {} },
+        });
+        assert.include(JSON.stringify(response.body), `Unknown tool \"${name}\".`);
+      }
+    }),
+  );
+});

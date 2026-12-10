@@ -985,5 +985,8 @@
   "gitWriting": "Git 写作",
   "proofreading": "校对",
   "compileRepair": "编译修复",
-  "installedStatus": "已安装"
+  "installedStatus": "已安装",
+  "delegatedTasks_count_one": "{{count}} 个任务",
+  "delegatedTasks_count_other": "{{count}} 个任务",
+  "requestedTasksCreated": "已创建请求的任务：{{value0}}/{{value1}}"
 }

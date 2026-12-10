@@ -62,3 +62,19 @@ describe("codeEditorEngine", () => {
     }
   });
 });
+
+// The Lattice embed ships neither Mates nor Inbox chat recaps; the Synara app keeps both.
+it.each([
+  [true, false],
+  [false, true],
+] as const)("embed %s: Mates and chat recaps on is %s", async (embedded, expected) => {
+  vi.resetModules();
+  vi.doMock("./embedMode", () => ({ isSynaraEmbedMode: () => embedded }));
+  vi.doMock("@synara/shared/betaFeatures", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("@synara/shared/betaFeatures")>()),
+    isBetaFeatureEnabled: () => true,
+  }));
+  const { MATES_ON, CHAT_RECAPS_ON } = await import("./betaFeatures");
+  expect(MATES_ON).toBe(expected);
+  expect(CHAT_RECAPS_ON).toBe(expected);
+});

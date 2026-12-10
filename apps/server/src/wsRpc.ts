@@ -175,7 +175,6 @@ import {
   WORKSPACE_PATH_IS_DIRECTORY_CODE,
 } from "@synara/shared/workspacePathErrors";
 import {
-  mergeProviderStartOptions,
   providerStartOptionsFromInstance,
   resolveProviderInstance,
 } from "@synara/shared/providerInstances";

@@ -9,7 +9,6 @@
 
 import {
   PROVIDER_DISPLAY_NAMES,
-  TURN_IDLE_TIMEOUT_CHOICES,
   type ProviderInstanceId,
   type ProviderKind,
   type ServerProviderStatus,
@@ -80,16 +79,11 @@ import {
 import { Button } from "../../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../ui/collapsible";
 import { DisclosureChevron } from "../../ui/DisclosureChevron";
-import { SelectItem } from "../../ui/select";
 import { Switch } from "../../ui/switch";
 import { toastManager } from "../../ui/toast";
 import { ProviderAccountEditor } from "../accounts/ProviderAccountEditor";
 import { ProviderAccountsList } from "../accounts/ProviderAccountsList";
-import {
-  SettingResetButton,
-  SettingsSelectControl,
-  useSettingsRestoreSignal,
-} from "../SettingControls";
+import { SettingResetButton, useSettingsRestoreSignal } from "../SettingControls";
 import { SettingsListRow, SettingsRow, SettingsSection } from "../SettingsPanelPrimitives";
 import { UsageLimitRecoverySetting } from "../UsageLimitRecoverySetting";
 import { ProviderDocsLinks } from "./ProviderDocsLinks";
@@ -107,6 +101,7 @@ import {
 } from "./providerInstallSettings";
 import type { ProvidersSettingsPanelProps } from "./ProvidersSettingsPanel";
 import { ProviderUpdateAction } from "./ProviderUpdateAction";
+import { TurnIdleTimeoutRow } from "./TurnIdleTimeoutRow";
 import {
   formatProviderVersion,
   providerStatusDisplayName,
@@ -435,14 +430,6 @@ function ProviderToolRow(props: {
   );
 }
 
-function turnIdleTimeoutLabelOf(t: (key: string) => string, value: string): string {
-  return value === "default"
-    ? t("settings:turnIdleDefault")
-    : value === "off"
-      ? t("settings:turnIdleOff")
-      : value;
-}
-
 export function LatticeProvidersSettingsPanel({
   settings,
   defaults,
@@ -453,7 +440,6 @@ export function LatticeProvidersSettingsPanel({
   resetEpoch,
 }: ProvidersSettingsPanelProps) {
   const { t } = useTranslation();
-  const turnIdleTimeoutLabel = (value: string) => turnIdleTimeoutLabelOf(t, value);
 
   const queryClient = useQueryClient();
   const serverConfigQuery = useQuery(serverConfigQueryOptions());
@@ -743,27 +729,10 @@ export function LatticeProvidersSettingsPanel({
       <div className={SETTINGS_PANEL_SECTION_GAP_CLASS_NAME}>
         <SettingsSection title={t("settings:performance")}>
           <UsageLimitRecoverySetting />
-          <SettingsRow
+          <TurnIdleTimeoutRow
             id="setting-turn-idle-timeout"
-            title={t("settings:turnIdleTimeout")}
-            description={t("settings:turnIdleTimeoutHelp")}
-            control={
-              <SettingsSelectControl
-                value={settings.turnIdleTimeout}
-                ariaLabel={t("settings:turnIdleTimeout")}
-                valueContent={turnIdleTimeoutLabel(settings.turnIdleTimeout)}
-                onValueChange={(next) => {
-                  const value = TURN_IDLE_TIMEOUT_CHOICES.find((item) => item === next);
-                  if (value) updateSettings({ turnIdleTimeout: value });
-                }}
-              >
-                {TURN_IDLE_TIMEOUT_CHOICES.map((value) => (
-                  <SelectItem key={value} value={value}>
-                    {turnIdleTimeoutLabel(value)}
-                  </SelectItem>
-                ))}
-              </SettingsSelectControl>
-            }
+            value={settings.turnIdleTimeout}
+            onChange={(turnIdleTimeout) => updateSettings({ turnIdleTimeout })}
           />
           <SettingsRow
             id="setting-keep-synara-responsive"

@@ -6,7 +6,6 @@
 // Exports: ProvidersSettingsPanel, ProvidersSettingsPanelProps
 
 import {
-  TURN_IDLE_TIMEOUT_CHOICES,
   PROVIDER_DISPLAY_NAMES,
   type ProviderInstanceId,
   type ProviderKind,
@@ -68,14 +67,9 @@ import { ProviderIcon } from "../../ProviderIcon";
 import { Button } from "../../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../ui/collapsible";
 import { DisclosureChevron } from "../../ui/DisclosureChevron";
-import { SelectItem } from "../../ui/select";
 import { Switch } from "../../ui/switch";
 import { toastManager } from "../../ui/toast";
-import {
-  SettingResetButton,
-  SettingsSelectControl,
-  useSettingsRestoreSignal,
-} from "../SettingControls";
+import { SettingResetButton, useSettingsRestoreSignal } from "../SettingControls";
 import {
   SettingsCard,
   SettingsListRow,
@@ -96,6 +90,7 @@ import {
   type ProviderVisibilityOption,
 } from "./providerInstallSettings";
 import { ProviderUpdateAction } from "./ProviderUpdateAction";
+import { TurnIdleTimeoutRow } from "./TurnIdleTimeoutRow";
 import {
   providerStatusDisplayName,
   providerUpdateFailureMessage,
@@ -142,13 +137,6 @@ function SynaraProvidersSettingsPanel({
   onManageAccounts,
 }: ProvidersSettingsPanelProps) {
   const { t } = useTranslation();
-
-  const timeoutLabel = (value: string) =>
-    value === "default"
-      ? t("settings:turnIdleDefault")
-      : value === "off"
-        ? t("settings:turnIdleOff")
-        : value;
 
   const queryClient = useQueryClient();
   const serverConfigQuery = useQuery(serverConfigQueryOptions());
@@ -540,26 +528,9 @@ function SynaraProvidersSettingsPanel({
       </div>
 
       <SettingsSection title="settings:performance">
-        <SettingsRow
-          title="settings:turnIdleTimeout"
-          description="settings:turnIdleTimeoutHelp"
-          control={
-            <SettingsSelectControl
-              value={settings.turnIdleTimeout}
-              ariaLabel={t("settings:turnIdleTimeout")}
-              valueContent={timeoutLabel(settings.turnIdleTimeout)}
-              onValueChange={(next) => {
-                const value = TURN_IDLE_TIMEOUT_CHOICES.find((item) => item === next);
-                if (value) updateSettings({ turnIdleTimeout: value });
-              }}
-            >
-              {TURN_IDLE_TIMEOUT_CHOICES.map((value) => (
-                <SelectItem key={value} value={value}>
-                  {timeoutLabel(value)}
-                </SelectItem>
-              ))}
-            </SettingsSelectControl>
-          }
+        <TurnIdleTimeoutRow
+          value={settings.turnIdleTimeout}
+          onChange={(turnIdleTimeout) => updateSettings({ turnIdleTimeout })}
         />
         <SettingsRow
           id="setting-keep-synara-responsive"
