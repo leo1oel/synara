@@ -984,5 +984,6 @@
   "proofreadingFollowsTheGitWritingModelEffortAndSpeed": "Proofreading follows the Git writing model, and its effort and speed, until you choose a proofreading model.",
   "gitWriting": "Git writing",
   "proofreading": "Proofreading",
-  "compileRepair": "Compile repair"
+  "compileRepair": "Compile repair",
+  "installedStatus": "Installed"
 }

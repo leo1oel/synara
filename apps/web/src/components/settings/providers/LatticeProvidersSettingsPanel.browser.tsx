@@ -180,7 +180,7 @@ it("shows each provider's installation beside its picker switch", async () => {
   expect(pickerRow(openCode).textContent).toContain(t("lattice:cLINotInstalled"));
   await expect.element(pickerSwitch(openCode)).toBeDisabled();
   const codex = t("settings:showInTheProviderPicker", { value0: providerTitle("codex") });
-  expect(pickerRow(codex).textContent).toContain(t("settings:installed"));
+  expect(pickerRow(codex).textContent).toContain(t("lattice:installedStatus"));
   await expect.element(pickerSwitch(codex)).toBeChecked();
 });
 
@@ -222,7 +222,7 @@ it("reports Claude as installed and visible when only a secondary account is rea
   );
 
   const claude = t("settings:showInTheProviderPicker", { value0: providerTitle("claudeAgent") });
-  expect(pickerRow(claude).textContent).toContain(t("settings:installed"));
+  expect(pickerRow(claude).textContent).toContain(t("lattice:installedStatus"));
   await expect.element(pickerSwitch(claude)).toBeChecked();
 });
 
@@ -249,7 +249,7 @@ it("picks up a provider installed outside Synara once its status refreshes", asy
   await screen.rerender(<ProvidersSettingsPanel {...props} />);
   const shown = t("settings:showInTheProviderPicker", { value0: title });
   await expect.element(pickerSwitch(shown)).toBeEnabled();
-  expect(pickerRow(shown).textContent).toContain(t("settings:installed"));
+  expect(pickerRow(shown).textContent).toContain(t("lattice:installedStatus"));
 });
 
 it("insets each Provider updates row from its outlined list and divides the rows", async () => {

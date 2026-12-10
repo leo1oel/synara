@@ -150,6 +150,7 @@
   "finalLocation": "最终位置：",
   "initializing": "正在初始化…",
   "issueNotFound": "未找到议题",
+  "gitLabIssueCommentsInGitLab": "不显示 GitLab 议题的评论。请在 GitLab 中打开该议题查看讨论。",
   "leaveAComment": "发表评论",
   "mergeConflicts": "合并冲突",
   "cancelledCheck": "已取消的检查",

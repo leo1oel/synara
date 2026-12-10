@@ -984,5 +984,6 @@
   "proofreadingFollowsTheGitWritingModelEffortAndSpeed": "在选择校对模型之前，校对沿用 Git 写作的模型及其推理强度和速度。",
   "gitWriting": "Git 写作",
   "proofreading": "校对",
-  "compileRepair": "编译修复"
+  "compileRepair": "编译修复",
+  "installedStatus": "已安装"
 }

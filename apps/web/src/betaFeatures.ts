@@ -29,7 +29,14 @@ const DESKTOP_FLAVOR = desktopFlavorFromProtocol(
   import.meta.env.DEV,
 );
 
+// The Lattice embed ships neither Mates nor Inbox chat recaps; the server gate refuses them too.
+const EMBED_OFF_FEATURES: ReadonlySet<string> = new Set([
+  MATES_BETA_FEATURE,
+  CHAT_RECAPS_BETA_FEATURE,
+]);
+
 export const isBetaFeatureOn = (feature: string): boolean =>
+  !(isSynaraEmbedMode() && EMBED_OFF_FEATURES.has(feature)) &&
   isBetaFeatureEnabled(feature, isSynaraEmbedMode() ? "production" : DESKTOP_FLAVOR);
 
 /**

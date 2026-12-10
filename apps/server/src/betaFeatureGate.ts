@@ -3,7 +3,12 @@
 // Layer: Runtime gate (consumed by settings projection and provider messaging)
 // Exports: SERVER_DESKTOP_FLAVOR, isServerBetaFeatureEnabled
 
-import { desktopFlavorFromBundleId, isBetaFeatureEnabled } from "@synara/shared/betaFeatures";
+import {
+  CHAT_RECAPS_BETA_FEATURE,
+  MATES_BETA_FEATURE,
+  desktopFlavorFromBundleId,
+  isBetaFeatureEnabled,
+} from "@synara/shared/betaFeatures";
 import { SYNARA_DESKTOP_BUNDLE_ID_ENV } from "@synara/shared/desktopIdentity";
 
 /**
@@ -16,5 +21,14 @@ export const SERVER_DESKTOP_FLAVOR =
     ? "production"
     : desktopFlavorFromBundleId(process.env[SYNARA_DESKTOP_BUNDLE_ID_ENV]);
 
+// Lattice's minimal harness has no Mates or Inbox chat recaps. Its "production" flavor would
+// leave them on behind Synara Alto, so the host seam turns them off outright: every Mates and
+// recap RPC, stream, route and listener reads this gate.
+const LATTICE_OFF_FEATURES: ReadonlySet<string> = new Set([
+  MATES_BETA_FEATURE,
+  CHAT_RECAPS_BETA_FEATURE,
+]);
+
 export const isServerBetaFeatureEnabled = (feature: string): boolean =>
+  !(process.env.AGENT_HOST_PROFILE === "lattice" && LATTICE_OFF_FEATURES.has(feature)) &&
   isBetaFeatureEnabled(feature, SERVER_DESKTOP_FLAVOR);

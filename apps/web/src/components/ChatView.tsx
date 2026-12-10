@@ -181,6 +181,7 @@ import {
   readLatticePaperLibraryMessage,
   type LatticePaperLibrarySnapshot,
   openEmbeddedProviderSettings,
+  isSynaraEmbedMode,
 } from "../embedMode";
 import { useFeatureFlags } from "../featureFlags";
 import {
@@ -2969,7 +2970,9 @@ export default function ChatView({
     activeThread !== undefined &&
     threadExportBlockedReason(activeThread) === null;
   // Dock sidechats (the canvas's own chat among them) have no dock to open a design beside.
-  const canOfferDesignCommand = designCanvasAccess !== "pending" && !hideHeader;
+  // Lattice has no Synara account to unlock a design with, so the embed never offers /design.
+  const canOfferDesignCommand =
+    designCanvasAccess !== "pending" && !hideHeader && !isSynaraEmbedMode();
   // Connectors are mentionable only where the session receives them.
   const connectorsMentionable =
     MCP_CONNECTORS_ON && providerSupportsMcpConnectors(selectedProvider);

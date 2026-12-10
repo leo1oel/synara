@@ -3512,6 +3512,19 @@ input {
   background-color: color-mix(in srgb, var(--foreground) 10%, transparent);
 }
 
+/* Selection follows the Lattice host's interaction accent, not the web app's own accent. */
+html[data-synara-embed="true"] ::selection {
+  background-color: color-mix(
+    in srgb,
+    var(--lattice-settings-accent, var(--color-text-accent, var(--color-blue-500))) 24%,
+    transparent
+  );
+}
+
+html[data-synara-embed="true"] ::selection:window-inactive {
+  background-color: color-mix(in srgb, var(--foreground) 10%, transparent);
+}
+
 .turn-chip-strip {
   scrollbar-width: none;
   -ms-overflow-style: none;
