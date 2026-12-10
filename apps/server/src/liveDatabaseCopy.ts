@@ -2,16 +2,7 @@
 // Purpose: File-level snapshot of a SQLite database another process holds open.
 // Layer: Server utility, used by the thread home import.
 
-import {
-  closeSync,
-  cpSync,
-  existsSync,
-  mkdirSync,
-  openSync,
-  readSync,
-  rmSync,
-  statSync,
-} from "node:fs";
+import { copyFile, mkdir, open, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 
 /** Sidecars that carry committed state. `-shm` is only a rebuildable index. */
@@ -22,17 +13,14 @@ const LIVE_COPY_ATTEMPTS = 5;
  * Identifies the moments a live copy can tear: a checkpoint rewrites the main
  * file (size/mtime change) and a WAL restart rewrites the WAL header salts.
  */
-function liveDatabaseSignature(sourceDbPath: string): string {
-  const main = statSync(sourceDbPath);
+async function liveDatabaseSignature(sourceDbPath: string): Promise<string> {
+  const main = await stat(sourceDbPath);
   let walHeader = "none";
   try {
-    const fd = openSync(`${sourceDbPath}-wal`, "r");
-    try {
-      const header = Buffer.alloc(32);
-      walHeader = header.subarray(0, readSync(fd, header, 0, 32, 0)).toString("hex");
-    } finally {
-      closeSync(fd);
-    }
+    await using wal = await open(`${sourceDbPath}-wal`, "r");
+    const header = Buffer.alloc(32);
+    const { bytesRead } = await wal.read(header, 0, 32, 0);
+    walHeader = header.subarray(0, bytesRead).toString("hex");
   } catch {
     // No WAL: nothing to tear against.
   }
@@ -48,24 +36,24 @@ function liveDatabaseSignature(sourceDbPath: string): string {
  * the WAL during the copy are fine: a torn tail frame fails its checksum and
  * is discarded on recovery.
  */
-export function copyLiveDatabase(
+export async function copyLiveDatabase(
   sourceDbPath: string,
   stagingDir: string,
-  signature: (dbPath: string) => string = liveDatabaseSignature,
-): string {
+  signature: (dbPath: string) => Promise<string> = liveDatabaseSignature,
+): Promise<string> {
   const stagedDbPath = join(stagingDir, "state.sqlite");
   for (let attempt = 0; attempt < LIVE_COPY_ATTEMPTS; attempt += 1) {
-    rmSync(stagingDir, { recursive: true, force: true });
-    mkdirSync(stagingDir, { recursive: true });
-    const before = signature(sourceDbPath);
-    cpSync(sourceDbPath, stagedDbPath, { force: true });
+    await rm(stagingDir, { recursive: true, force: true });
+    await mkdir(stagingDir, { recursive: true });
+    const before = await signature(sourceDbPath);
+    await copyFile(sourceDbPath, stagedDbPath);
     for (const suffix of SNAPSHOT_SIDECAR_SUFFIXES) {
-      const sidecarPath = `${sourceDbPath}${suffix}`;
-      if (existsSync(sidecarPath) && statSync(sidecarPath).isFile()) {
-        cpSync(sidecarPath, join(stagingDir, `state.sqlite${suffix}`), { force: true });
+      const sidecar = await stat(`${sourceDbPath}${suffix}`).catch(() => undefined);
+      if (sidecar?.isFile()) {
+        await copyFile(`${sourceDbPath}${suffix}`, `${stagedDbPath}${suffix}`);
       }
     }
-    if (signature(sourceDbPath) === before) return stagedDbPath;
+    if ((await signature(sourceDbPath)) === before) return stagedDbPath;
   }
   throw new Error("Synara kept rewriting its database during the copy. Try again in a moment.");
 }

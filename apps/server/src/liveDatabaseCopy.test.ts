@@ -28,21 +28,25 @@ afterEach(() => {
 });
 
 describe("copyLiveDatabase", () => {
-  it("retries a copy torn by a checkpoint and skips the shm index", () => {
+  it("retries a copy torn by a checkpoint and skips the shm index", async () => {
     const { root, dbPath } = seedDbFile();
     const stagingDir = join(root, "staging");
     const signatures = ["a", "b", "b", "b"];
-    const staged = copyLiveDatabase(dbPath, stagingDir, () => signatures.shift() ?? "b");
+    const staged = await copyLiveDatabase(
+      dbPath,
+      stagingDir,
+      async () => signatures.shift() ?? "b",
+    );
     expect(signatures).toEqual([]);
     expect(readFileSync(staged, "utf8")).toBe("db");
     expect(readdirSync(stagingDir).toSorted()).toEqual(["state.sqlite", "state.sqlite-wal"]);
   });
 
-  it("fails instead of importing a torn pair when the database never settles", () => {
+  it("fails instead of importing a torn pair when the database never settles", async () => {
     const { root, dbPath } = seedDbFile();
     let tick = 0;
-    expect(() => copyLiveDatabase(dbPath, join(root, "staging"), () => String(tick++))).toThrow(
-      /kept rewriting/,
-    );
+    await expect(
+      copyLiveDatabase(dbPath, join(root, "staging"), async () => String(tick++)),
+    ).rejects.toThrow(/kept rewriting/);
   });
 });

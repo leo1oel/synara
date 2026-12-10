@@ -250,7 +250,7 @@ export const importThreadsFromHome = Effect.fn("importThreadsFromHome")(function
     prefix: ".thread-home-import-",
   });
   const copyStartedAt = Date.now();
-  const stagedDbPath = yield* Effect.try({
+  const stagedDbPath = yield* Effect.tryPromise({
     try: () => copyLiveDatabase(sourceDbPath, join(stagingDir, "source")),
     catch: (cause) =>
       new ThreadHomeImportError({ message: "Failed to copy the source database", cause }),
