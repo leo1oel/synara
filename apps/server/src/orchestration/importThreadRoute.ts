@@ -376,15 +376,17 @@ export function makeImportThreadHandler(options: ImportThreadHandlerOptions) {
     readonly threadId: ThreadId;
   }) {
     const adapter = yield* options.providerAdapterRegistry.getByProvider("codex");
-    const snapshot = yield* adapter.readThread(input.threadId).pipe(
-      Effect.mapError((cause) =>
-        importMessagesError(
-          cause instanceof Error && cause.message.length > 0
-            ? cause.message
-            : "Failed to read Codex thread history.",
+    const snapshot = yield* adapter
+      .readThread(input.threadId)
+      .pipe(
+        Effect.mapError((cause) =>
+          importMessagesError(
+            cause instanceof Error && cause.message.length > 0
+              ? cause.message
+              : "Failed to read Codex thread history.",
+          ),
         ),
-      ),
-    );
+      );
     yield* dispatchImportedMessages({
       threadId: input.threadId,
       messages: mapCodexSnapshotMessages({

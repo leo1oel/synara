@@ -47,6 +47,8 @@ import {
   resolveNextLocalDispatchSnapshot,
   resolveWorkingLabel,
   isWaitingOnUserWorkingLabel,
+  resolveActiveThreadTitle,
+  shouldConsumePendingCustomBinaryConfirmation,
   deriveComposerSendState,
   deriveComposerVoiceState,
   editAndResendDispatchFields,

@@ -230,7 +230,9 @@ it("says tasks in the Lattice panel and keeps the status dots", async () => {
         "thread-approval": liveSummary("thread-approval", { title: "Touch the probe file" }),
       },
     });
-    const screen = await render(<SynaraThreadCreationCard creation={wave} onOpenThread={vi.fn()} />);
+    const screen = await render(
+      <SynaraThreadCreationCard creation={wave} onOpenThread={vi.fn()} />,
+    );
     const header = screen.getByRole("button", { name: /^2 tasks/ });
     await expect.element(header).toBeVisible();
     expect(header.element().querySelectorAll("[data-delegated-thread-status]").length).toBe(2);

@@ -165,7 +165,10 @@ it.effect("resumes a Codex session in place when asked to continue in place", ()
                   {
                     id: "turn-1",
                     items: [
-                      { type: "userMessage", content: [{ type: "text", text: "hello from codex" }] },
+                      {
+                        type: "userMessage",
+                        content: [{ type: "text", text: "hello from codex" }],
+                      },
                     ],
                   },
                 ],
@@ -284,6 +287,7 @@ it("passes the resolved OpenCode instance into external-thread preflight", async
     } as never,
     path: path as never,
     platform: process.platform,
+    serverConfig: { homeDir: "/home/tester", stateDir: "/home/tester/.state" },
     projectionSnapshotQuery: {
       getThreadDetailById: () =>
         Effect.succeed(

@@ -3,11 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { assert, describe, it } from "@effect/vitest";
-import {
-  DESIGN_CANVAS_PRO_REQUIRED_MESSAGE,
-  ThreadId,
-  TurnId,
-} from "@synara/contracts";
+import { DESIGN_CANVAS_PRO_REQUIRED_MESSAGE, ThreadId, TurnId } from "@synara/contracts";
 import {
   SYNARA_DESKTOP_BUNDLE_ID_ENV,
   SYNARA_PRODUCTION_BUNDLE_ID,
@@ -35,7 +31,6 @@ import { GatewayToolError, type ToolEntry } from "./toolRuntime.ts";
 import { makeCanvasLibraryTools } from "./canvasLibraryTools.ts";
 import { DESIGN_CANVAS_OPT_IN_ENV } from "../designCanvasAccess.ts";
 import { registerProEntitlement } from "../proEntitlementRegistry.ts";
-
 
 describe("makeAgentGatewayMcpTransport capabilities", () => {
   it.effect("omits tools from tools/list when the caller lacks their capability", () =>

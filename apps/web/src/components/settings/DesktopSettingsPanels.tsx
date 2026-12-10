@@ -380,7 +380,7 @@ function LocalAppSnapSettingsPanel({
   async function recheckAppSnapPermissions() {
     const bridge = window.desktopBridge?.appSnap;
     if (!bridge) return;
-    const requestGuard = appSnapRequestGuardRef.current;
+    const requestGuard = appSnapRequestGuard;
     const requestId = requestGuard.begin();
     try {
       await bridge.requestPermissions();

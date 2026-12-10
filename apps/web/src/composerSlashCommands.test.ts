@@ -36,6 +36,7 @@ describe("composerSlashCommands", () => {
         canOfferForkCommand: false,
         canOfferSideCommand: false,
         canOfferExportCommand: false,
+        canOfferDesignCommand: false,
         providerNativeCommandNames,
       });
 

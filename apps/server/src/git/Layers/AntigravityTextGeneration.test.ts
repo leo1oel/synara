@@ -8,6 +8,7 @@ import { it } from "@effect/vitest";
 import { Effect, Layer, Result } from "effect";
 import { describe, expect, test } from "vitest";
 
+import { buildAntigravityAcpSpawnInput } from "../../provider/acp/AntigravityAcpSupport.ts";
 import { TextGeneration } from "../Services/TextGeneration.ts";
 import {
   AntigravityTextGenerationLive,
@@ -105,17 +106,17 @@ const textTask = (agyPath: string, prompt = "Proofread: Teh cat sat.") =>
 
 describe("resolveAntigravitySettings", () => {
   test("keeps the instance's binary and environment and turns off updates and browsers", () => {
-    expect(
-      resolveAntigravitySettings({
-        antigravity: { binaryPath: "/opt/agy", environment: { GEMINI_API_KEY: "test-key" } },
-      }),
-    ).toEqual({
-      binaryPath: "/opt/agy",
-      environment: {
-        GEMINI_API_KEY: "test-key",
-        AGY_CLI_DISABLE_AUTO_UPDATE: "true",
-        NO_BROWSER: "true",
-      },
+    const settings = resolveAntigravitySettings({
+      antigravity: { binaryPath: "/opt/agy", environment: { GEMINI_API_KEY: "test-key" } },
+    });
+    const spawn = buildAntigravityAcpSpawnInput(settings, "/workspace");
+
+    expect(spawn.command).toBe("/opt/agy");
+    expect(spawn.env).toMatchObject({
+      PATH: process.env.PATH,
+      GEMINI_API_KEY: "test-key",
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+      NO_BROWSER: "true",
     });
   });
 });

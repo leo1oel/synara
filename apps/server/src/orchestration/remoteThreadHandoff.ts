@@ -37,7 +37,6 @@ import type { HostConnectionRegistry } from "../hostConnections/registry";
 import { RemoteUnaryRpcError } from "../hostConnections/unaryRpc";
 import { CurrentManagedAttachmentPrincipal } from "../managedAttachmentPrincipal";
 import type { OrchestrationCommandReceiptRepositoryShape } from "../persistence/Services/OrchestrationCommandReceipts";
-import { ensureProviderEnabled } from "../provider/enabledProviderAdapter";
 import type { ProviderDiscoveryServiceShape } from "../provider/Services/ProviderDiscoveryService";
 import type { ServerSettingsShape } from "../serverSettings";
 import { requireWsOwnerSession } from "../wsOwnerAuthorization";
@@ -192,9 +191,6 @@ export function makeRemoteThreadHandoffHandlers<E, ReadyE, R>(input: {
       const settings = yield* input.settings.getSettings;
       const instanceId = resolveModelSelectionInstanceId(target);
       const instance = resolveProviderInstance(settings, { provider: target.provider, instanceId });
-      yield* ensureProviderEnabled(target.provider, input.settings).pipe(
-        Effect.mapError((error) => invalidDestination(error.message)),
-      );
       if (!instance?.enabled)
         return yield* invalidDestination(
           "The destination provider instance is missing or disabled.",

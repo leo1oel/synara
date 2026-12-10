@@ -66,7 +66,10 @@ export function makeKanbanTool(
   }).find((entry) => entry.definition.name === name)!;
 }
 
-export function makeThread(threadId: string, provider: ProviderKind = "codex"): OrchestrationThreadShell {
+export function makeThread(
+  threadId: string,
+  provider: ProviderKind = "codex",
+): OrchestrationThreadShell {
   return {
     id: ThreadId.makeUnsafe(threadId),
     projectId: ProjectId.makeUnsafe("project-mcp-cancellation"),

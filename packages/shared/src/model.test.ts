@@ -19,6 +19,8 @@ import {
   getClaudeContextWindowSuffix,
   getDefaultAutoCompactWindow,
   getDefaultContextWindow,
+  getDefaultEffort,
+  hasEffortLevel,
   EMPTY_MODEL_CAPABILITIES,
   getModelCapabilities,
   humanizeModelSlug,

@@ -89,7 +89,9 @@ export function resolveAntigravitySettings(
   const antigravityOptions = providerOptions?.antigravity;
   return {
     ...(antigravityOptions?.binaryPath ? { binaryPath: antigravityOptions.binaryPath } : {}),
-    environment: {
+    // `baseEnvironment` replaces the child's environment, so it starts from the server's.
+    baseEnvironment: {
+      ...process.env,
       ...antigravityOptions?.environment,
       // A background task must never update the CLI or open a browser.
       AGY_CLI_DISABLE_AUTO_UPDATE: "true",
