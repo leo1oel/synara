@@ -22,7 +22,9 @@ import { makeThread, makeTransport, post } from "./mcpTransportTestHarness.ts";
 import { CALL_TOOL_TOOL_NAME, FIND_TOOLS_TOOL_NAME } from "./toolFallback.ts";
 import type { ToolEntry } from "./toolRuntime.ts";
 
-const LATTICE_ALLOWLIST_FROM_A99D83223 = [
+// The catalog the fork served before the LATT-175 trim; the upstream names of
+// these tools are still registered, so the allowlist must hide the removed ones.
+const LATTICE_CATALOG_FROM_A99D83223 = [
   "context",
   "agent_capabilities",
   "list_projects",
@@ -84,6 +86,38 @@ const LATTICE_ALLOWLIST_FROM_A99D83223 = [
   "device_logs",
 ] as const;
 
+// LATT-175: task coordination, automations, fetch_web_reference and remove_reference are
+// gone from the model's catalog; the research and document tools plus the device pane stay.
+const REMOVED_LATTICE_TOOLS: ReadonlySet<string> = new Set([
+  "agent_capabilities",
+  "list_projects",
+  "list_tasks",
+  "read_task",
+  "read_task_activity",
+  "read_task_events",
+  "read_task_runtime_events",
+  "diagnose_task",
+  "wait_for_tasks",
+  "create_tasks",
+  "create_task",
+  "send_message_to_task",
+  "interrupt_task",
+  "set_task_title",
+  "set_task_archived",
+  "create_automation",
+  "list_automations",
+  "view_automation",
+  "update_automation_memory",
+  "update_automation",
+  "cancel_automation",
+  "report_automation_result",
+  "fetch_web_reference",
+  "remove_reference",
+]);
+const LATTICE_ALLOWLIST = LATTICE_CATALOG_FROM_A99D83223.filter(
+  (name) => !REMOVED_LATTICE_TOOLS.has(name),
+);
+
 // What the upstream catalog calls the tools Lattice renames, then names Lattice never exposes.
 const UPSTREAM_NAME_OF_RENAMED: Record<string, string> = {
   context: "synara_context",
@@ -126,7 +160,7 @@ const tool = (name: string): ToolEntry => ({
 });
 
 const upstreamCatalog = adaptToolsForActiveHost([
-  ...LATTICE_ALLOWLIST_FROM_A99D83223.map((name) => tool(UPSTREAM_NAME_OF_RENAMED[name] ?? name)),
+  ...LATTICE_CATALOG_FROM_A99D83223.map((name) => tool(UPSTREAM_NAME_OF_RENAMED[name] ?? name)),
   ...NEVER_EXPOSED.map(tool),
 ]);
 
@@ -150,9 +184,38 @@ describe("Lattice host profile tool boundary", () => {
           provider,
         });
         const names = namesOf((yield* post(transport, "token-1", listBody)).body);
-        assert.deepEqual([...names].sort(), [...LATTICE_ALLOWLIST_FROM_A99D83223].sort());
+        assert.deepEqual([...names].sort(), [...LATTICE_ALLOWLIST].sort());
       }),
   );
+
+  it("keeps the trimmed Agent Panel tools (library and canvas not yet merged), besides device and folder access", () => {
+    assert.deepEqual(
+      LATTICE_ALLOWLIST.filter(
+        (name) => !name.startsWith("device_") && name !== "request_folder_access",
+      ).toSorted(),
+      [
+        "cite",
+        "context",
+        "create_canvas_shapes",
+        "create_project_document",
+        "delete_canvas_shapes",
+        "fetch_paper",
+        "list_canvas_shapes",
+        "list_papers",
+        "preview_latex_figure",
+        "preview_presentation_page",
+        "read_editor_comments",
+        "search_library",
+        "search_literature",
+        "set_task_goal",
+        "show_visual",
+        "spreadsheet_batch_update",
+        "spreadsheet_read",
+        "update_canvas_shapes",
+        "upgrade_bibliography",
+      ],
+    );
+  });
 
   it.effect("refuses the fallback tools by name for the provider that would advertise them", () =>
     Effect.gen(function* () {
@@ -189,7 +252,7 @@ describe("Lattice host profile tool boundary", () => {
           provider,
         });
         const names = namesOf((yield* post(transport, "token-draft-1", listBody)).body);
-        assert.deepEqual([...names].sort(), [...LATTICE_ALLOWLIST_FROM_A99D83223].sort());
+        assert.deepEqual([...names].sort(), [...LATTICE_ALLOWLIST].sort());
         for (const name of [FIND_TOOLS_TOOL_NAME, CALL_TOOL_TOOL_NAME]) {
           const response = yield* post(transport, "token-draft-1", {
             jsonrpc: "2.0",

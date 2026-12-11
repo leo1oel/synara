@@ -38,12 +38,12 @@ afterEach(() => {
 describe("prepareClaudeSkillsPlugin", () => {
   it("serves enabled bundled and installed skills, bundled first, under the lattice name", async () => {
     const synaraBaseDir = path.join(root, "home");
-    writeSkill(path.join(root, "bundled"), "authoring-presentations");
+    writeSkill(path.join(root, "bundled"), "abstract-review");
     writeSkill(path.join(root, "bundled"), "research-writing");
     writeSkill(path.join(root, "bundled"), "manual-only", "disable-model-invocation: true\n");
     writeSkill(path.join(synaraBaseDir, "skills"), "my-skill");
     // Same name as a bundled skill: the bundled copy wins, as in the catalog.
-    writeSkill(path.join(synaraBaseDir, "skills"), "authoring-presentations");
+    writeSkill(path.join(synaraBaseDir, "skills"), "abstract-review");
 
     const prepared = await prepareClaudeSkillsPlugin({
       synaraBaseDir,
@@ -51,36 +51,36 @@ describe("prepareClaudeSkillsPlugin", () => {
     });
 
     expect(prepared?.skills.map((skill) => skill.qualifiedName)).toEqual([
-      "lattice:authoring-presentations",
+      "lattice:abstract-review",
       "lattice:my-skill",
     ]);
     expect(prepared?.skills[0]?.skillPath).toBe(
-      path.join(root, "bundled", "authoring-presentations", "SKILL.md"),
+      path.join(root, "bundled", "abstract-review", "SKILL.md"),
     );
     expect(readdirSync(path.join(prepared!.plugin.path, "skills")).toSorted()).toEqual([
-      "authoring-presentations",
+      "abstract-review",
       "my-skill",
     ]);
   });
 
   it("reuses one directory per served set and builds another when the set changes", async () => {
     const synaraBaseDir = path.join(root, "home");
-    writeSkill(path.join(root, "bundled"), "authoring-presentations");
-    writeSkill(path.join(root, "bundled"), "create-theme");
+    writeSkill(path.join(root, "bundled"), "abstract-review");
+    writeSkill(path.join(root, "bundled"), "figure-style");
 
     const first = await prepareClaudeSkillsPlugin({ synaraBaseDir, disabledSkillNames: [] });
     const again = await prepareClaudeSkillsPlugin({ synaraBaseDir, disabledSkillNames: [] });
     const toggled = await prepareClaudeSkillsPlugin({
       synaraBaseDir,
-      disabledSkillNames: ["create-theme"],
+      disabledSkillNames: ["figure-style"],
     });
 
     expect(again?.plugin.path).toBe(first?.plugin.path);
     expect(toggled?.plugin.path).not.toBe(first?.plugin.path);
     // The earlier set's directory stays intact for a session still using it.
     expect(readdirSync(path.join(first!.plugin.path, "skills")).toSorted()).toEqual([
-      "authoring-presentations",
-      "create-theme",
+      "abstract-review",
+      "figure-style",
     ]);
     expect(readdirSync(path.join(synaraBaseDir, "claude-skills-plugin"))).toHaveLength(2);
   });

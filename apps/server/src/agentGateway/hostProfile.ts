@@ -49,29 +49,7 @@ export function isThreadControlWithinActiveHostBoundary(
 
 const LATTICE_TOOL_ALIASES = new Map<string, string>([
   ["synara_context", "context"],
-  ["synara_capabilities", "agent_capabilities"],
-  ["synara_list_projects", "list_projects"],
-  ["synara_list_threads", "list_tasks"],
-  ["synara_read_thread", "read_task"],
-  ["synara_read_thread_activity", "read_task_activity"],
-  ["synara_read_thread_events", "read_task_events"],
-  ["synara_read_thread_runtime_events", "read_task_runtime_events"],
-  ["synara_diagnose_thread", "diagnose_task"],
-  ["synara_wait_for_threads", "wait_for_tasks"],
-  ["synara_create_threads", "create_tasks"],
-  ["synara_create_thread", "create_task"],
-  ["synara_send_message", "send_message_to_task"],
-  ["synara_interrupt_thread", "interrupt_task"],
-  ["synara_set_thread_title", "set_task_title"],
-  ["synara_set_thread_archived", "set_task_archived"],
   ["synara_set_thread_goal", "set_task_goal"],
-  ["synara_create_automation", "create_automation"],
-  ["synara_list_automations", "list_automations"],
-  ["synara_view_automation", "view_automation"],
-  ["synara_update_automation_memory", "update_automation_memory"],
-  ["synara_update_automation", "update_automation"],
-  ["synara_cancel_automation", "cancel_automation"],
-  ["synara_report_automation_result", "report_automation_result"],
   ["synara_show_visual", "show_visual"],
 ]);
 
@@ -81,9 +59,7 @@ const LATTICE_NATIVE_TOOL_NAMES = new Set([
   "search_library",
   "fetch_paper",
   "cite",
-  "fetch_web_reference",
   "upgrade_bibliography",
-  "remove_reference",
   "list_canvas_shapes",
   "create_canvas_shapes",
   "update_canvas_shapes",
@@ -161,7 +137,8 @@ function adaptToolResult(result: McpToolCallResult): McpToolCallResult {
 
 /**
  * Keep upstream tool implementations intact and adapt only their model-facing
- * catalog. Lattice exposes task coordination, automations, and the device pane;
+ * catalog. Lattice exposes context, the goal switch, inline visuals, its research and
+ * document tools, and the device pane;
  * browser control remains unavailable because the embedded runtime has no
  * Electron browser surface to drive.
  */

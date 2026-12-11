@@ -20,6 +20,7 @@ import {
 } from "../../composerDraftStore";
 import { useComposerSlashCommands } from "../../hooks/useComposerSlashCommands";
 import { extractChatAutomationInvocation } from "../../lib/automationIntent";
+import { isSynaraEmbedMode } from "../../embedMode";
 import { shouldAcceptComposerPrediction } from "../../lib/composerPrediction";
 import type { ComposerPredictionController } from "../../hooks/useComposerPrediction";
 import { syncTerminalContextsByIds, terminalContextIdListsEqual } from "../../lib/terminalContext";
@@ -513,6 +514,7 @@ export function useChatComposerCommands({
       key === "Enter" &&
       !event.shiftKey &&
       !menuIsActive &&
+      !isSynaraEmbedMode() &&
       extractChatAutomationInvocation(snapshot.value) !== null
     ) {
       void onSend(
