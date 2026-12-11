@@ -72,6 +72,13 @@ export const SYNARA_EXPAND_VISUAL = "synara:expand-visual";
 export const SYNARA_EMBED_READY = "synara:embed-ready";
 export const SYNARA_COMPOSER_PROMPT_RESULT = "synara:composer-prompt-result";
 export const SYNARA_TURN_ACTIVITY = "synara:turn-activity";
+/**
+ * `{ version: 1, titles: [{ threadId, title }] }`: every chat of the panel's project
+ * with its current title. Lattice keeps the checkpoint rows of each chat opened this
+ * session, while `lattice:project-history` speaks only for the open one, so a chat
+ * renamed while another is open reaches Lattice's History drawer through this.
+ */
+export const SYNARA_THREAD_TITLES = "synara:thread-titles";
 export const SYNARA_OPEN_REVIEW = "synara:open-review";
 export const SYNARA_OPEN_FILE = "synara:open-file";
 export const SYNARA_CONFIRMATION_REQUEST = "synara:confirmation-request";
@@ -281,6 +288,17 @@ export interface SynaraTurnActivityMessage {
   provider: { id: string; label: string };
   /** The tool call in flight; absent between tools and once idle. */
   tool?: { title: string; detail: string | null; paths: string[] };
+}
+
+export interface LatticeThreadTitle {
+  threadId: string;
+  title: string;
+}
+
+export interface SynaraThreadTitlesMessage {
+  type: typeof SYNARA_THREAD_TITLES;
+  version: 1;
+  titles: ReadonlyArray<LatticeThreadTitle>;
 }
 
 export type LatticeComposerPromptMessage =
@@ -1434,6 +1452,17 @@ export function postTurnActivityToLattice(
 ): void {
   if (!config.hostOrigin) return;
   window.parent.postMessage(message, config.hostOrigin);
+}
+
+export function postThreadTitlesToLattice(
+  config: EmbedModeConfig,
+  titles: ReadonlyArray<LatticeThreadTitle>,
+): void {
+  if (!config.hostOrigin) return;
+  window.parent.postMessage(
+    { type: SYNARA_THREAD_TITLES, version: 1, titles } satisfies SynaraThreadTitlesMessage,
+    config.hostOrigin,
+  );
 }
 
 export function postConfirmationRequestToLattice(
