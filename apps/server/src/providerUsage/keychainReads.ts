@@ -6,11 +6,13 @@
 // the token they carried as expired or rejected, once per secret or explicit refresh); denied and
 // failed reads are remembered until the server restarts. Concurrent callers share one in-flight
 // read. A refused or unanswered prompt is also written to `keychain-denials.json` under
-// SYNARA_HOME, so the next launch does not ask again; the host deletes that file when the writer
-// presses Restart agent, which is the way to be asked once more (lattice-writer/lattice#1515).
+// SYNARA_HOME for 30 days, so the next launch does not ask again; the host deletes that file on
+// Restart agent, or an explicit provider-scoped retry clears that provider's entries
+// (lattice-writer/lattice#1515).
 
-import * as fs from "node:fs";
-import * as path from "node:path";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
 
 export type KeychainReadOutcome =
   | { readonly kind: "granted"; readonly value: string }
@@ -63,76 +65,128 @@ interface RememberedRead {
   readonly refresh: object | undefined;
 }
 
-// A refusal is not forgotten for a month, so a changed mind needs Restart agent, not a launch.
+// A refusal is not forgotten for a month, so a changed mind needs Restart agent or an explicit
+// provider retry, not a launch.
 const PERSISTED_REFUSAL_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const REFUSALS_FILE = "keychain-denials.json";
 
 const rememberedReads = new Map<string, RememberedRead>();
-let persistedRefusals: Map<string, number> | undefined;
 const inFlightReads = new Map<string, Promise<KeychainReadOutcome>>();
+const persistedRefusalsByFile = new Map<string, Map<string, number>>();
+const persistedRefusalLoadsByFile = new Map<string, Promise<Map<string, number>>>();
+const persistedRefusalWritesByFile = new Map<string, Promise<void>>();
 
 function refusalsPath(): string | undefined {
   const home = process.env.SYNARA_HOME?.trim();
   return home ? path.join(home, REFUSALS_FILE) : undefined;
 }
 
-function loadRefusals(): Map<string, number> {
-  if (persistedRefusals) {
-    return persistedRefusals;
-  }
-  persistedRefusals = new Map();
-  const file = refusalsPath();
-  if (!file) {
-    return persistedRefusals;
-  }
-  try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
-    const now = Date.now();
-    if (parsed && typeof parsed === "object") {
-      for (const [key, atMs] of Object.entries(parsed)) {
-        if (typeof atMs === "number" && now - atMs < PERSISTED_REFUSAL_TTL_MS && now >= atMs) {
-          persistedRefusals.set(key, atMs);
-        }
-      }
-    }
-  } catch {
-    // No file, or one a person edited badly: ask again rather than guess.
-  }
-  return persistedRefusals;
+function isPersistedRefusalActive(atMs: number, nowMs: number): boolean {
+  return nowMs - atMs < PERSISTED_REFUSAL_TTL_MS && nowMs >= atMs;
 }
 
-function saveRefusals(refusals: Map<string, number>): void {
+function isRefusedOutcome(outcome: KeychainReadOutcome): boolean {
+  return outcome.kind === "denied" || (outcome.kind === "failed" && outcome.unanswered === true);
+}
+
+async function loadRefusals(file: string): Promise<Map<string, number>> {
+  const loaded = persistedRefusalsByFile.get(file);
+  if (loaded) {
+    return loaded;
+  }
+  const pending = persistedRefusalLoadsByFile.get(file);
+  if (pending) {
+    return pending;
+  }
+  const loadPromise = (async () => {
+    const refusals = new Map<string, number>();
+    try {
+      const parsed: unknown = JSON.parse(await fs.readFile(file, "utf8"));
+      const now = Date.now();
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [key, atMs] of Object.entries(parsed)) {
+          if (typeof atMs === "number" && isPersistedRefusalActive(atMs, now)) {
+            refusals.set(key, atMs);
+          }
+        }
+      }
+    } catch {
+      // No file, or one a person edited badly: ask again rather than guess.
+    }
+    persistedRefusalsByFile.set(file, refusals);
+    return refusals;
+  })().finally(() => {
+    if (persistedRefusalLoadsByFile.get(file) === loadPromise) {
+      persistedRefusalLoadsByFile.delete(file);
+    }
+  });
+  persistedRefusalLoadsByFile.set(file, loadPromise);
+  return loadPromise;
+}
+
+function saveRefusals(file: string, refusals: Map<string, number>): Promise<void> {
+  const snapshot = Object.fromEntries(refusals);
+  const isEmpty = refusals.size === 0;
+  const previous = persistedRefusalWritesByFile.get(file) ?? Promise.resolve();
+  const next = previous
+    .catch(() => {})
+    .then(async () => {
+      try {
+        if (isEmpty) {
+          await fs.rm(file, { force: true });
+          return;
+        }
+        const directory = path.dirname(file);
+        const temp = path.join(directory, `.${REFUSALS_FILE}.${process.pid}.${randomUUID()}.tmp`);
+        try {
+          await fs.mkdir(directory, { recursive: true });
+          await fs.writeFile(temp, JSON.stringify(snapshot), {
+            encoding: "utf8",
+            mode: 0o600,
+            flag: "wx",
+          });
+          await fs.rename(temp, file);
+        } catch {
+          await fs.rm(temp, { force: true }).catch(() => {});
+        }
+      } catch {
+        // The refusal still holds for this launch; the next one may ask once more.
+      }
+    })
+    .finally(() => {
+      if (persistedRefusalWritesByFile.get(file) === next) {
+        persistedRefusalWritesByFile.delete(file);
+      }
+    });
+  persistedRefusalWritesByFile.set(file, next);
+  return next;
+}
+
+async function persistOutcome(key: string, outcome: KeychainReadOutcome): Promise<void> {
   const file = refusalsPath();
   if (!file) {
     return;
   }
-  try {
-    if (refusals.size === 0) {
-      fs.rmSync(file, { force: true });
-      return;
-    }
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const temp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(temp, JSON.stringify(Object.fromEntries(refusals)), { mode: 0o600 });
-    fs.renameSync(temp, file);
-  } catch {
-    // The refusal still holds for this launch; the next one may ask once more.
-  }
-}
-
-function persistOutcome(key: string, outcome: KeychainReadOutcome): void {
-  const refusals = loadRefusals();
-  const refused = outcome.kind === "denied" || (outcome.kind === "failed" && outcome.unanswered);
-  if (refused) {
+  const refusals = await loadRefusals(file);
+  if (isRefusedOutcome(outcome)) {
     refusals.set(key, Date.now());
   } else if (!refusals.delete(key)) {
     return;
   }
-  saveRefusals(refusals);
+  await saveRefusals(file, refusals);
 }
 
 function itemKey(item: KeychainItem): string {
   return JSON.stringify([item.scope ?? null, item.service, item.account ?? null]);
+}
+
+function parseItemService(key: string): string | null {
+  try {
+    const parsed: unknown = JSON.parse(key);
+    return Array.isArray(parsed) && typeof parsed[1] === "string" ? parsed[1] : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Map a finished `security find-generic-password -w` run to an outcome. */
@@ -189,43 +243,43 @@ export function readKeychainItemOnce(
   if (pending) {
     return pending;
   }
-  let remembered = rememberedReads.get(key);
-  if (!remembered) {
-    const refusedAtMs = loadRefusals().get(key);
-    if (refusedAtMs !== undefined) {
-      remembered = {
-        outcome: { kind: "denied" },
-        readAtMs: refusedAtMs,
-        generation: options.generation,
-        rereadConfirmed: false,
-        refresh: undefined,
-      };
-      rememberedReads.set(key, remembered);
-    }
-  }
+  const remembered = rememberedReads.get(key);
   if (remembered && canReuse(remembered, options, Date.now())) {
     return Promise.resolve(remembered.outcome);
   }
   const previousSecret =
     options.reread && remembered?.outcome.kind === "granted" ? remembered.outcome.value : null;
-  const promise = read()
-    .catch((): KeychainReadOutcome => ({ kind: "failed" }))
-    .then((outcome) => {
-      rememberedReads.set(key, {
-        outcome,
-        readAtMs: Date.now(),
-        generation: options.generation,
-        rereadConfirmed: outcome.kind === "granted" && outcome.value === previousSecret,
-        refresh: options.refresh,
-      });
-      persistOutcome(key, outcome);
-      return outcome;
-    })
-    .finally(() => {
-      if (inFlightReads.get(key) === promise) {
-        inFlightReads.delete(key);
+  const promise = (async (): Promise<KeychainReadOutcome> => {
+    const file = refusalsPath();
+    if (!remembered && file) {
+      const refusedAtMs = (await loadRefusals(file)).get(key);
+      if (refusedAtMs !== undefined && isPersistedRefusalActive(refusedAtMs, Date.now())) {
+        const persisted: RememberedRead = {
+          outcome: { kind: "denied" },
+          readAtMs: refusedAtMs,
+          generation: options.generation,
+          rereadConfirmed: false,
+          refresh: undefined,
+        };
+        rememberedReads.set(key, persisted);
+        return persisted.outcome;
       }
+    }
+    const outcome = await read().catch((): KeychainReadOutcome => ({ kind: "failed" }));
+    rememberedReads.set(key, {
+      outcome,
+      readAtMs: Date.now(),
+      generation: options.generation,
+      rereadConfirmed: outcome.kind === "granted" && outcome.value === previousSecret,
+      refresh: options.refresh,
     });
+    await persistOutcome(key, outcome);
+    return outcome;
+  })().finally(() => {
+    if (inFlightReads.get(key) === promise) {
+      inFlightReads.delete(key);
+    }
+  });
   inFlightReads.set(key, promise);
   return promise;
 }
@@ -246,9 +300,62 @@ export function resetKeychainReadsForExplicitRefresh(): void {
   }
 }
 
-/** Test-only: drop every remembered and in-flight read. */
+/** True when this item has a remembered or loaded persisted refusal/unanswered prompt. */
+export function isKeychainItemRefused(item: KeychainItem): boolean {
+  const key = itemKey(item);
+  const remembered = rememberedReads.get(key);
+  if (remembered) {
+    return isRefusedOutcome(remembered.outcome);
+  }
+  const file = refusalsPath();
+  if (file) {
+    const atMs = persistedRefusalsByFile.get(file)?.get(key);
+    if (atMs !== undefined) {
+      return isPersistedRefusalActive(atMs, Date.now());
+    }
+  }
+  return false;
+}
+
+/**
+ * Provider-scoped Keychain retry: forget refused/failed reads only for the named services
+ * (both in memory and in `keychain-denials.json`) so an explicit user retry can prompt again
+ * without disturbing other providers or granted secrets.
+ */
+export async function clearKeychainRefusalsForServices(
+  services: ReadonlyArray<string>,
+): Promise<void> {
+  const serviceSet = new Set(services);
+  for (const [key, remembered] of rememberedReads) {
+    if (
+      (remembered.outcome.kind === "denied" || remembered.outcome.kind === "failed") &&
+      serviceSet.has(parseItemService(key) ?? "")
+    ) {
+      rememberedReads.delete(key);
+    }
+  }
+  const file = refusalsPath();
+  if (!file) {
+    return;
+  }
+  const refusals = await loadRefusals(file);
+  let changed = false;
+  for (const key of Array.from(refusals.keys())) {
+    if (serviceSet.has(parseItemService(key) ?? "")) {
+      refusals.delete(key);
+      changed = true;
+    }
+  }
+  if (changed) {
+    await saveRefusals(file, refusals);
+  }
+}
+
+/** Test-only: drop every remembered, persisted-cache, and in-flight read. */
 export function __resetKeychainReadsForTests(): void {
   rememberedReads.clear();
   inFlightReads.clear();
-  persistedRefusals = undefined;
+  persistedRefusalsByFile.clear();
+  persistedRefusalLoadsByFile.clear();
+  persistedRefusalWritesByFile.clear();
 }

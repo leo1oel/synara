@@ -229,4 +229,33 @@ describe("ProviderUsageSettingsPanel", () => {
     expect(markup).toContain("Legacy allowance");
     expect(markup).toContain("5 credits");
   });
+
+  // Intent (lattice-writer/lattice#1515): a Cursor card whose Keychain read was refused explains
+  // why Keychain access is needed and renders a Cursor-specific retry button; ordinary needs-auth
+  // cards do not render the Keychain retry button.
+  it("explains why Keychain access is needed and shows a Cursor-specific retry when denied", () => {
+    const deniedMarkup = render([
+      snapshot({
+        provider: "cursor",
+        instanceId: "cursor",
+        status: "needs-auth",
+        keychainAccessDenied: true,
+        detail:
+          'Allow macOS Keychain access to "Cursor Safe Storage" to decrypt your local Cursor session token and read usage.',
+      }),
+    ]);
+    expect(deniedMarkup).toContain("Cursor Safe Storage");
+    expect(deniedMarkup).toContain("decrypt your local Cursor session token");
+    expect(deniedMarkup).toContain("Retry Keychain access");
+
+    const plainNeedsAuthMarkup = render([
+      snapshot({
+        provider: "cursor",
+        instanceId: "cursor",
+        status: "needs-auth",
+        detail: "Sign in with Cursor to see usage.",
+      }),
+    ]);
+    expect(plainNeedsAuthMarkup).not.toContain("Retry Keychain access");
+  });
 });

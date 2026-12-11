@@ -10,6 +10,7 @@ import { execProcessFile } from "@synara/shared/processRuntime";
 import { credentialFingerprint } from "../credentials";
 import {
   classifySecurityResult,
+  isKeychainItemRefused,
   KEYCHAIN_PROMPT_TIMEOUT_MS,
   type KeychainReadOutcome,
   readKeychainItemOnce,
@@ -38,10 +39,26 @@ export function isCursorSafeStorageValue(value: string): boolean {
   return (value.startsWith("v10") || value.startsWith("v11")) && !TOKENISH.test(value);
 }
 
+export const CURSOR_SAFE_STORAGE_SERVICE = "Cursor Safe Storage";
+const CURSOR_SAFE_STORAGE_ACCOUNT = "Cursor";
+
+export function isCursorSafeStorageKeychainRefused(
+  ctx: Pick<ProviderUsageContext, "platform" | "homeDir">,
+): boolean {
+  if (ctx.platform !== "darwin") {
+    return false;
+  }
+  return isKeychainItemRefused({
+    service: CURSOR_SAFE_STORAGE_SERVICE,
+    account: CURSOR_SAFE_STORAGE_ACCOUNT,
+    scope: ctx.homeDir,
+  });
+}
+
 /**
  * Read the "Cursor Safe Storage" generic-password key from the macOS login keychain.
  * Bounded like readDroidSecureKey: fixed executable, clean environment, no shell. Remembered
- * per process so usage refreshes prompt at most once.
+ * across launches so usage refreshes prompt at most once until the user explicitly retries.
  */
 async function readCursorSafeStorageKey(
   ctx: Pick<ProviderUsageContext, "platform" | "homeDir" | "env">,
@@ -52,9 +69,20 @@ async function readCursorSafeStorageKey(
     return null;
   }
   const executable = "/usr/bin/security";
-  const args = ["find-generic-password", "-s", "Cursor Safe Storage", "-a", "Cursor", "-w"];
+  const args = [
+    "find-generic-password",
+    "-s",
+    CURSOR_SAFE_STORAGE_SERVICE,
+    "-a",
+    CURSOR_SAFE_STORAGE_ACCOUNT,
+    "-w",
+  ];
   const outcome = await readKeychainItemOnce(
-    { service: "Cursor Safe Storage", account: "Cursor", scope: ctx.homeDir },
+    {
+      service: CURSOR_SAFE_STORAGE_SERVICE,
+      account: CURSOR_SAFE_STORAGE_ACCOUNT,
+      scope: ctx.homeDir,
+    },
     () =>
       new Promise<KeychainReadOutcome>((resolve) => {
         const child = execProcessFile(

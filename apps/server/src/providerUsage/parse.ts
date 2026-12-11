@@ -106,6 +106,7 @@ export interface SnapshotInput {
   planName?: string;
   detail?: string;
   resetCredits?: ServerCodexResetCredits;
+  keychainAccessDenied?: boolean;
 }
 
 export function buildSnapshot(input: SnapshotInput): ServerProviderUsageSnapshot {
@@ -119,6 +120,7 @@ export function buildSnapshot(input: SnapshotInput): ServerProviderUsageSnapshot
     ...(input.planName ? { planName: input.planName } : {}),
     ...(input.detail ? { detail: input.detail } : {}),
     ...(input.resetCredits ? { resetCredits: input.resetCredits } : {}),
+    ...(input.keychainAccessDenied ? { keychainAccessDenied: true } : {}),
   };
 }
 

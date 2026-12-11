@@ -578,6 +578,43 @@ export async function forceRefreshProviderUsage(hiddenProviders: ReadonlyArray<P
   return selectProviderUsage(data, undefined, hiddenProviders);
 }
 
+/**
+ * Provider-specific Keychain retry from Settings → Usage: clears persisted Keychain refusals for
+ * that provider alone and re-fetches its snapshot without touching other providers.
+ */
+export async function retryProviderUsageKeychainAccess(provider: ProviderKind) {
+  return fetchAllProviderUsage({
+    provider,
+    forceRefresh: true,
+    retryKeychainAccess: true,
+  });
+}
+
+/** Merge a single-provider refresh into the cached Settings and rail usage queries. */
+export function mergeProviderUsageQueryData(
+  queryClient: QueryClient,
+  provider: ProviderKind,
+  updatedSnapshots: readonly ServerProviderUsageSnapshot[],
+  hiddenProviders: ReadonlyArray<ProviderKind>,
+) {
+  const mergeList = (
+    existing: readonly ServerProviderUsageSnapshot[] | undefined,
+    scope: ProviderUsageScope | undefined,
+  ): ServerProviderUsageSnapshot[] => {
+    const kept = (existing ?? []).filter((snapshot) => snapshot.provider !== provider);
+    return selectProviderUsage([...kept, ...updatedSnapshots], scope, hiddenProviders);
+  };
+  queryClient.setQueryData<ServerProviderUsageSnapshot[]>(
+    serverQueryKeys.allProviderUsage(hiddenProviders),
+    (existing) => mergeList(existing, undefined),
+  );
+  const scope: ProviderUsageScope = provider === "antigravity" ? "antigravity" : "other";
+  queryClient.setQueryData<ServerProviderUsageSnapshot[]>(
+    serverQueryKeys.scopedProviderUsage(scope, hiddenProviders),
+    (existing) => mergeList(existing, scope),
+  );
+}
+
 // Keep both rail queries current after an explicit Settings refresh of the full batch.
 export function setProviderUsageQueryData(
   queryClient: QueryClient,

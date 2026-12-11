@@ -16,8 +16,10 @@ import {
   forceRefreshProviderUsage,
   hasReconciledServerProviderStatuses,
   invalidateProviderUsageQueries,
+  mergeProviderUsageQueryData,
   reconcileServerProviderStatuses,
   refreshServerConfigAfterTransportOpen,
+  retryProviderUsageKeychainAccess,
   serverAllProviderUsageQueryOptions,
   serverConfigQueryOptions,
   serverQueryKeys,
@@ -933,5 +935,38 @@ describe("serverRecapQueryOptions", () => {
       queryClient.clear();
       vi.useRealTimers();
     }
+  });
+
+  // Intent (lattice-writer/lattice#1515): a Cursor-specific Keychain retry requests only
+  // Cursor with retryKeychainAccess=true and updates Cursor's cached snapshot without
+  // dropping other providers' cached usage.
+  it("retries Keychain access for one provider and merges only that provider into cache", async () => {
+    const queryClient = new QueryClient();
+    const codex = snapshotOf("codex");
+    const cursorDenied: ServerProviderUsageSnapshot = {
+      ...snapshotOf("cursor"),
+      status: "needs-auth",
+      keychainAccessDenied: true,
+    };
+    const cursorOk = snapshotOf("cursor");
+    setProviderUsageQueryData(queryClient, [codex, cursorDenied], []);
+    nativeApiMocks.listProviderUsage.mockReset().mockResolvedValue([cursorOk]);
+
+    const updated = await retryProviderUsageKeychainAccess("cursor");
+    mergeProviderUsageQueryData(queryClient, "cursor", updated, []);
+
+    expect(nativeApiMocks.listProviderUsage).toHaveBeenCalledWith({
+      provider: "cursor",
+      forceRefresh: true,
+      retryKeychainAccess: true,
+    });
+    expect(queryClient.getQueryData(serverQueryKeys.allProviderUsage([]))).toEqual([
+      codex,
+      cursorOk,
+    ]);
+    expect(queryClient.getQueryData(serverQueryKeys.scopedProviderUsage("other", []))).toEqual([
+      codex,
+      cursorOk,
+    ]);
   });
 });

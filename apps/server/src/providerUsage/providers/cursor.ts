@@ -10,6 +10,7 @@ import type { ServerProviderUsageLimit, ServerProviderUsageLine } from "@synara/
 
 import { credentialFingerprint, decodeJwtExpMs, readKeychainPassword } from "../credentials";
 import { fetchJson, isAuthFailureStatus } from "../http";
+import { isKeychainItemRefused } from "../keychainReads";
 import {
   asFiniteNumber,
   asRecord,
@@ -25,12 +26,20 @@ import {
 import { readItemTableValues } from "../sqlite";
 import type { ProviderUsageContext, ProviderUsageFetcher } from "../types";
 
-import { isCursorSafeStorageValue, unsealCursorSafeStorageValue } from "./cursorSafeStorage";
+import {
+  CURSOR_SAFE_STORAGE_SERVICE,
+  isCursorSafeStorageKeychainRefused,
+  isCursorSafeStorageValue,
+  unsealCursorSafeStorageValue,
+} from "./cursorSafeStorage";
 
 const SOURCE = "cursor-dashboard";
 const USAGE_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage";
 const CREDITS_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCreditGrantsBalance";
 const KEYCHAIN_SERVICE = "cursor-access-token";
+export const CURSOR_KEYCHAIN_SERVICES = [CURSOR_SAFE_STORAGE_SERVICE, KEYCHAIN_SERVICE] as const;
+export const CURSOR_KEYCHAIN_ACCESS_DENIED_DETAIL =
+  'Allow macOS Keychain access to "Cursor Safe Storage" to decrypt your local Cursor session token and read usage.';
 const ACCESS_TOKEN_KEY = "cursorAuth/accessToken";
 const PLAN_KEY = "cursorAuth/stripeMembershipType";
 
@@ -190,15 +199,39 @@ export const cursorUsageFetcher: ProviderUsageFetcher = {
   },
   async fetch(ctx) {
     let auth = await readCursorStoredAuth(ctx);
+    let keychainAccessDenied = false;
     if (auth && isCursorSafeStorageValue(auth.accessToken)) {
       // Only the coalesced fetch may access safeStorage; cached polls never prompt.
       const unsealed = await unsealCursorSafeStorageValue(ctx, auth.accessToken);
-      auth = unsealed ? { ...auth, accessToken: unsealed } : await readCursorKeychainAuth(ctx);
+      if (unsealed) {
+        auth = { ...auth, accessToken: unsealed };
+      } else {
+        keychainAccessDenied = !ctx.isolateCredentials && isCursorSafeStorageKeychainRefused(ctx);
+        auth = await readCursorKeychainAuth(ctx);
+      }
+    }
+    if (
+      !auth &&
+      !ctx.isolateCredentials &&
+      ctx.platform === "darwin" &&
+      isKeychainItemRefused({ service: KEYCHAIN_SERVICE })
+    ) {
+      keychainAccessDenied = true;
     }
     if (auth && isCursorTokenExpired(auth.accessToken, ctx.nowMs)) {
       auth = await rereadCursorKeychainAuth(ctx, auth);
     }
     if (!auth) {
+      if (keychainAccessDenied) {
+        return buildSnapshot({
+          provider: "cursor",
+          nowMs: ctx.nowMs,
+          status: "needs-auth",
+          source: SOURCE,
+          detail: CURSOR_KEYCHAIN_ACCESS_DENIED_DETAIL,
+          keychainAccessDenied: true,
+        });
+      }
       return needsAuthSnapshot("cursor", ctx.nowMs, SOURCE);
     }
 

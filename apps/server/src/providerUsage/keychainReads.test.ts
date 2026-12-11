@@ -7,12 +7,13 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   __resetKeychainReadsForTests,
   classifySecurityResult,
+  clearKeychainRefusalsForServices,
+  isKeychainItemRefused,
   type KeychainReadOutcome,
   readKeychainItemOnce,
   resetKeychainReadsForExplicitRefresh,
@@ -233,6 +234,80 @@ describe("readKeychainItemOnce", () => {
     expect(await readKeychainItemOnce(ITEM, read)).toEqual({ kind: "failed" });
     expect(read).toHaveBeenCalledTimes(1);
   });
+
+  // Intent (lattice-writer/lattice#1515, LATT-87): once a Keychain read is refused or unanswered,
+  // it stays refused across polls, global refreshes, credential rewrites, days within the 30-day
+  // window, AND server restarts until Restart agent deletes keychain-denials.json or an explicit
+  // provider-scoped retry clears that service's refusal.
+  // Bounded check over every sequence of up to 3 steps (1 + 5 + 25 + 125 = 156 sequences)
+  // for both "denied" and unanswered "failed" initial outcomes.
+  it.each([
+    ["denied", { kind: "denied" }],
+    ["unanswered", { kind: "failed", unanswered: true }],
+  ] as const)(
+    "persists a %s read across server restarts and only retries after clearing that service",
+    async (_label, initialOutcome) => {
+      const homeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "synara-keychain-persist-"));
+      try {
+        let read = reader();
+        const steps: ReadonlyArray<readonly [string, () => Promise<unknown> | void]> = [
+          ["poll", () => readKeychainItemOnce(ITEM, read, { generation: "file-1" })],
+          ["rewritten file", () => readKeychainItemOnce(ITEM, read, { generation: "f2" })],
+          ["global refresh", () => resetKeychainReadsForExplicitRefresh()],
+          ["server restart", () => __resetKeychainReadsForTests()],
+          ["a day passes", () => void vi.advanceTimersByTime(24 * 60 * 60 * 1000)],
+        ];
+        const orders: number[][] = [[]];
+        for (let length = 1; length <= 3; length += 1) {
+          for (const order of orders.filter((candidate) => candidate.length === length - 1)) {
+            orders.push(...steps.map((_step, index) => [...order, index]));
+          }
+        }
+        expect(orders).toHaveLength(1 + 5 + 25 + 125);
+
+        for (let caseIndex = 0; caseIndex < orders.length; caseIndex += 1) {
+          const order = orders[caseIndex]!;
+          const synaraHome = path.join(homeRoot, `case-${caseIndex}`);
+          vi.stubEnv("SYNARA_HOME", synaraHome);
+          __resetKeychainReadsForTests();
+          read = reader(initialOutcome, { kind: "granted", value: "recovered" });
+          await readKeychainItemOnce(ITEM, read, { generation: "file-1" });
+          for (const stepIndex of order) {
+            await steps[stepIndex]![1]();
+          }
+          const after = await readKeychainItemOnce(ITEM, read, { generation: "f2" });
+          const expectedKind = order.includes(3) ? "denied" : initialOutcome.kind;
+          if (read.mock.calls.length !== 1 || after.kind !== expectedKind) {
+            throw new Error(
+              `read again after ${order.map((index) => steps[index]![0]).join(", ")}`,
+            );
+          }
+          expect(isKeychainItemRefused(ITEM)).toBe(true);
+        }
+
+        // Clearing an unrelated service leaves ITEM refused even across a restart.
+        await clearKeychainRefusalsForServices(["Other Service"]);
+        __resetKeychainReadsForTests();
+        const stillRefused = await readKeychainItemOnce(ITEM, read);
+        expect(stillRefused).toEqual({ kind: "denied" });
+        expect(read).toHaveBeenCalledTimes(1);
+
+        // Clearing ITEM's own service allows a fresh read and deletes keychain-denials.json.
+        await clearKeychainRefusalsForServices([ITEM.service]);
+        __resetKeychainReadsForTests();
+        const retried = await readKeychainItemOnce(ITEM, read);
+        expect(retried).toEqual({ kind: "granted", value: "recovered" });
+        expect(read).toHaveBeenCalledTimes(2);
+        expect(isKeychainItemRefused(ITEM)).toBe(false);
+        expect(
+          fs.existsSync(path.join(process.env.SYNARA_HOME ?? "", "keychain-denials.json")),
+        ).toBe(false);
+      } finally {
+        vi.unstubAllEnvs();
+        fs.rmSync(homeRoot, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 // lattice-writer/lattice#1515: each Lattice launch asked once more for a refused item. The

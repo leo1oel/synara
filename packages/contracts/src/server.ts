@@ -383,6 +383,9 @@ export const ServerProviderUsageSnapshot = Schema.Struct({
   // True when this is a re-served last-good snapshot (e.g. the provider is rate-limiting live
   // fetches) rather than a fresh read; `updatedAt` then still reflects the original fetch time.
   stale: Schema.optional(Schema.Boolean),
+  // True when macOS Keychain access was refused or timed out while reading credentials for
+  // this snapshot, so the UI can explain why access is needed and offer a provider-only retry.
+  keychainAccessDenied: Schema.optional(Schema.Boolean),
 });
 export type ServerProviderUsageSnapshot = typeof ServerProviderUsageSnapshot.Type;
 
@@ -407,6 +410,10 @@ export const ServerListProviderUsageInput = Schema.Struct({
   // provider's usage is not read at all, so its credentials (Keychain items included) stay
   // untouched.
   excludeProviders: Schema.optional(Schema.Array(ProviderKind)),
+  // When true alongside an explicit `provider`, clears remembered Keychain refusals for that
+  // provider before fetching. Ignored when `provider` is omitted so global refreshes never
+  // re-prompt refused items.
+  retryKeychainAccess: Schema.optional(Schema.Boolean),
 });
 export type ServerListProviderUsageInput = typeof ServerListProviderUsageInput.Type;
 

@@ -286,3 +286,26 @@ it("prepares account roots against current settings without dropping an account 
     }).pipe(Effect.provide(ServerSettingsService.layerTest(input.settings))),
   );
 });
+
+// Intent (LATT-87): non-default Antigravity sign-in environments force file-based token storage,
+// while the default Antigravity instance without custom environment is never forced to file storage.
+it("sets AGY_CLI_FORCE_FILE_TOKEN_STORAGE for isolated Antigravity sign-in only", () => {
+  const isolated = fixture("antigravity");
+  const isolatedPatch = prepareProviderAuthenticationSettings(isolated);
+  const isolatedEnv = isolatedPatch?.providerInstances?.[isolated.instanceId]?.environment ?? [];
+  expect(isolatedEnv).toContainEqual({
+    name: "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+    value: "true",
+    sensitive: false,
+  });
+
+  const defaultPatch = prepareProviderAuthenticationSettings({
+    ...isolated,
+    instanceId: "antigravity",
+    settings: {
+      ...isolated.settings,
+      providerInstances: {},
+    },
+  });
+  expect(defaultPatch).toBeNull();
+});

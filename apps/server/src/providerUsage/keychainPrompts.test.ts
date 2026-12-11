@@ -136,7 +136,11 @@ function writeFactoryLogin(homeDir: string, key: Buffer, accessToken: string): v
 
 // Cursor 3.27+ keeps its access token sealed with Electron safeStorage in state.vscdb: the
 // "cursor-safe-storage:v1:" envelope around "v10" + AES-128-CBC under the Keychain key.
-function writeSealedCursorLogin(homeDir: string, safeStoragePassword: string): void {
+function writeSealedCursorLogin(
+  homeDir: string,
+  safeStoragePassword: string,
+  expiresAtMs = NOW_MS + 24 * 60 * MINUTE_MS,
+): void {
   const globalStorage = nodePath.join(
     homeDir,
     "Library",
@@ -150,7 +154,7 @@ function writeSealedCursorLogin(homeDir: string, safeStoragePassword: string): v
   const cipher = createCipheriv("aes-128-cbc", key, Buffer.alloc(16, 0x20));
   const sealed = Buffer.concat([
     Buffer.from("v10", "ascii"),
-    cipher.update(jwtExpiring(NOW_MS + 24 * 60 * MINUTE_MS), "utf8"),
+    cipher.update(jwtExpiring(expiresAtMs), "utf8"),
     cipher.final(),
   ]);
   const database = new DatabaseSync(nodePath.join(globalStorage, "state.vscdb"));
@@ -528,4 +532,62 @@ describe("usage batches that leave Cursor out", () => {
       expect(callsFor(CURSOR_SAFE_STORAGE_SERVICE)).toBe(expectedReads);
     },
   );
+
+  // Intent (lattice-writer/lattice#1515): a denied Cursor Keychain read reports why Keychain
+  // access is needed, stays denied across global refreshes and restarts, and recovers on an
+  // explicit Cursor-specific retry once the user grants access.
+  it("reports Cursor Keychain denial, keeps it across restart, and recovers on Cursor-only retry", async () => {
+    const homeDir = makeHome();
+    const baseDir = makeHome();
+    const password = "cursor-safe-storage-password";
+    writeSealedCursorLogin(homeDir, password, Date.now() + 24 * 60 * MINUTE_MS);
+    let allow = false;
+    fakeSecurity.items.set(itemKey(CURSOR_SAFE_STORAGE_SERVICE, "Cursor"), () =>
+      allow ? { kind: "granted", value: password } : { kind: "denied" },
+    );
+    vi.stubEnv("HOME", homeDir);
+    vi.stubEnv("SYNARA_HOME", baseDir);
+    vi.stubEnv("USER", "tester");
+    vi.stubEnv("PATH", makeHome());
+
+    const runWithFreshServer = (input: ServerListProviderUsageInput) => {
+      const configLayer = ServerConfig.layerTest(process.cwd(), baseDir, { homeDir }).pipe(
+        Layer.provide(NodeServices.layer),
+      );
+      const layer = Layer.mergeAll(
+        NodeServices.layer,
+        configLayer,
+        ServerSettingsService.layerTest(),
+      );
+      return Effect.runPromise(listProviderUsage(input).pipe(Effect.provide(layer), Effect.scoped));
+    };
+
+    const first = (await runWithFreshServer({ provider: "cursor" }))[0];
+    expect(first?.status).toBe("needs-auth");
+    expect(first?.keychainAccessDenied).toBe(true);
+    expect(first?.detail).toContain("Cursor Safe Storage");
+    expect(callsFor(CURSOR_SAFE_STORAGE_SERVICE)).toBe(1);
+
+    // Simulated server restart + global refresh must not prompt again.
+    __resetKeychainReadsForTests();
+    __resetProviderUsageCacheForTests();
+    const afterRestart = (await runWithFreshServer({ forceRefresh: true })).find(
+      (snapshot) => snapshot.provider === "cursor",
+    );
+    expect(afterRestart?.keychainAccessDenied).toBe(true);
+    expect(callsFor(CURSOR_SAFE_STORAGE_SERVICE)).toBe(1);
+
+    // Explicit Cursor-specific retry prompts again and succeeds once access is allowed.
+    allow = true;
+    const retried = (
+      await runWithFreshServer({
+        provider: "cursor",
+        forceRefresh: true,
+        retryKeychainAccess: true,
+      })
+    )[0];
+    expect(retried?.status).toBe("ok");
+    expect(retried?.keychainAccessDenied).toBeUndefined();
+    expect(callsFor(CURSOR_SAFE_STORAGE_SERVICE)).toBe(2);
+  });
 });
