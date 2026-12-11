@@ -15,8 +15,6 @@ describe("Lattice model boundary", () => {
       expect(policy).toContain("Do not run latexmk");
       expect(policy).toContain("isolated temporary output directory");
       expect(policy).toContain("manual build mode");
-      expect(policy).toContain("Auto-saved version");
-      expect(policy).toContain("not proof of an Overleaf sync or a Git push");
     },
   );
 

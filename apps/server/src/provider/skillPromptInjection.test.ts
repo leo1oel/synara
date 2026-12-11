@@ -154,7 +154,7 @@ describe("buildInlineSkillInstructions", () => {
 describe("buildInlineSkillInstructions for Claude's skills plugin", () => {
   it("points a mentioned plugin-served skill at the Skill tool instead of pasting it again", async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "skill-claude-plugin-"));
-    const bundledPath = path.join(root, "embedded_skills", "authoring-presentations", "SKILL.md");
+    const bundledPath = path.join(root, "embedded_skills", "abstract-review", "SKILL.md");
     const otherPath = path.join(root, "elsewhere", "reviewer", "SKILL.md");
     try {
       await mkdir(path.dirname(bundledPath), { recursive: true });
@@ -165,15 +165,15 @@ describe("buildInlineSkillInstructions for Claude's skills plugin", () => {
       const text = await buildInlineSkillInstructions({
         provider: "claudeAgent",
         skills: [
-          { name: "authoring-presentations", path: bundledPath },
+          { name: "abstract-review", path: bundledPath },
           { name: "reviewer", path: otherPath },
         ],
         maxChars: 10_000,
-        nativelyServedSkills: new Map([[bundledPath, "lattice:authoring-presentations"]]),
+        nativelyServedSkills: new Map([[bundledPath, "lattice:abstract-review"]]),
       });
 
       // Served: one pointer naming what Claude lists, never the body.
-      expect(text).toContain('invoke="lattice:authoring-presentations"');
+      expect(text).toContain('invoke="lattice:abstract-review"');
       expect(text).toContain(`path=${JSON.stringify(bundledPath)}`);
       expect(text).toContain("Skill tool");
       expect(text).not.toContain("BUNDLED BODY");

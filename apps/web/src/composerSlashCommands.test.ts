@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { THREAD_GOAL_MAX_CHARS } from "@synara/contracts";
 
 import {
@@ -21,6 +21,7 @@ import {
   providerSupportsTextNativeReviewCommand,
   shouldHideProviderNativeCommandFromComposerMenu,
 } from "./composerSlashCommands";
+import * as embedMode from "./embedMode";
 
 describe("composerSlashCommands", () => {
   describe("/mcp", () => {
@@ -491,6 +492,29 @@ describe("composerSlashCommands", () => {
       "automation",
       "mcp",
     ]);
+  });
+
+  // LATT-175: Lattice's agent panel has no automation tools, so /automation goes with them.
+  describe("in Lattice's embedded agent panel", () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it.each(["claudeAgent", "codex"] as const)("does not offer /automation for %s", (provider) => {
+      vi.spyOn(embedMode, "isSynaraEmbedMode").mockReturnValue(true);
+      const commands = getAvailableComposerSlashCommands({
+        provider,
+        supportsFastSlashCommand: true,
+        canOfferCompactCommand: true,
+        canOfferReviewCommand: true,
+        canOfferForkCommand: true,
+        canOfferSideCommand: true,
+        canOfferExportCommand: true,
+        canOfferDesignCommand: true,
+      });
+      expect(commands).not.toContain("automation");
+      expect(commands).toContain("goal");
+    });
   });
 
   it("omits the app-level /fork command for claude when the composer is not empty", () => {

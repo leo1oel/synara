@@ -5,6 +5,7 @@ import {
   type ProviderInteractionMode,
   type ProviderKind,
 } from "@synara/contracts";
+import { isSynaraEmbedMode } from "./embedMode";
 import { DEFAULT_PROVIDER_ORDER } from "./providerOrdering";
 import {
   BUILT_IN_COMPOSER_SLASH_COMMANDS,
@@ -611,7 +612,13 @@ export function getAvailableComposerSlashCommands(input: {
           "automation",
           "mcp",
         ];
-  return availableCommands.filter((command) => !collidingNativeCommandNames.has(command));
+  // Lattice's agent panel has no automation tools, so /automation would build
+  // schedules nothing can report on.
+  const embedded = isSynaraEmbedMode();
+  return availableCommands.filter(
+    (command) =>
+      !collidingNativeCommandNames.has(command) && !(embedded && command === "automation"),
+  );
 }
 
 export function hasProviderNativeSlashCommand(

@@ -5,6 +5,7 @@
 // Depends on: automationIntent parsing and automation form helpers.
 
 import { t } from "~/i18n";
+import { isSynaraEmbedMode } from "../embedMode";
 import { DEFAULT_AUTOMATION_FAST_INTERVAL_MAX_ITERATIONS } from "@synara/contracts";
 import type {
   AutomationMode,
@@ -170,7 +171,9 @@ export async function resolveComposerAutomationRequest(input: {
   readonly generateIntentTimeoutMs?: number;
 }): Promise<ComposerAutomationRequestDecision> {
   const trimmed = input.message.trim();
-  if (!trimmed) {
+  // Lattice's agent panel removed automations whole; creating one from chat
+  // would leave a schedule no tool can report on.
+  if (!trimmed || isSynaraEmbedMode()) {
     return { type: "normal-chat" };
   }
 

@@ -875,7 +875,7 @@ describe("ClaudeAdapterLive", () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "claude-skills-plugin-"));
     const bundledDir = path.join(root, "embedded_skills");
     const synaraBaseDir = path.join(root, "synara-home");
-    for (const name of ["authoring-presentations", "create-theme", "research-writing"]) {
+    for (const name of ["abstract-review", "figure-style", "research-writing"]) {
       mkdirSync(path.join(bundledDir, name), { recursive: true });
       writeFileSync(
         path.join(bundledDir, name, "SKILL.md"),
@@ -907,12 +907,12 @@ describe("ClaudeAdapterLive", () => {
       assert.equal(manifest.name, "lattice");
       // research-writing is off in Settings, so Claude never lists it.
       assert.deepEqual(readdirSync(path.join(plugin.path, "skills")).toSorted(), [
-        "authoring-presentations",
-        "create-theme",
+        "abstract-review",
+        "figure-style",
       ]);
       assert.equal(
-        realpathSync(path.join(plugin.path, "skills", "authoring-presentations")),
-        realpathSync(path.join(bundledDir, "authoring-presentations")),
+        realpathSync(path.join(plugin.path, "skills", "abstract-review")),
+        realpathSync(path.join(bundledDir, "abstract-review")),
       );
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
