@@ -985,6 +985,9 @@
   "proofreading": "校对",
   "compileRepair": "编译修复",
   "installedStatus": "已安装",
+  "claudeArtifactsDescription": "Claude Code 默认在嵌入式会话中禁用 Artifacts。启用后，<design>/design</design> 和 <slides>/slides</slides> 可发布到 claude.ai。需要使用 Pro、Max、Team 或 Enterprise 方案的 claude.ai 账户登录，此设置适用于新会话。",
+  "claudeArtifactsLabel": "Artifacts、/design 和 /slides",
+  "claudeArtifactsOffDetail": "/{{command}} 需要 Claude 产物功能，此功能在 Synara 会话中默认关闭。请在“设置 → 提供商 → Claude”中开启“Artifacts、/design 和 /slides”，然后启动新会话。",
   "delegatedTasks_count_one": "{{count}} 个任务",
   "delegatedTasks_count_other": "{{count}} 个任务",
   "requestedTasksCreated": "已创建请求的任务：{{value0}}/{{value1}}"

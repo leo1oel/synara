@@ -8,11 +8,13 @@
 import { assert, describe, it } from "@effect/vitest";
 import { Effect } from "effect";
 import { PROVIDER_DESCRIPTORS } from "@synara/shared/providerMetadata";
-import { vi } from "vitest";
+import { afterAll, vi } from "vitest";
 
 // The host profile is read once at import time, so it is set before any import below runs.
-vi.hoisted(() => {
+const previousHostProfile = vi.hoisted(() => {
+  const previous = process.env.AGENT_HOST_PROFILE;
   process.env.AGENT_HOST_PROFILE = "lattice";
+  return previous;
 });
 
 import { adaptToolsForActiveHost } from "./hostProfile.ts";
@@ -133,6 +135,11 @@ const namesOf = (body: unknown): string[] =>
   (body as { result: { tools: Array<{ name: string }> } }).result.tools.map((entry) => entry.name);
 
 describe("Lattice host profile tool boundary", () => {
+  afterAll(() => {
+    if (previousHostProfile === undefined) delete process.env.AGENT_HOST_PROFILE;
+    else process.env.AGENT_HOST_PROFILE = previousHostProfile;
+  });
+
   it.effect.each(PROVIDER_DESCRIPTORS.map((descriptor) => descriptor.kind))(
     "shows %s exactly the Lattice allowlist, with no find/call fallback",
     (provider) =>
@@ -168,5 +175,31 @@ describe("Lattice host profile tool boundary", () => {
         );
       }
     }),
+  );
+
+  // A pre-warmed Claude lists its tools before the draft chat has a thread, through its own path.
+  it.effect.each(PROVIDER_DESCRIPTORS.map((descriptor) => descriptor.kind))(
+    "holds a %s draft chat to the same allowlist before its thread exists",
+    (provider) =>
+      Effect.gen(function* () {
+        const transport = makeTransport({
+          threads: [],
+          draftThreads: ["thread-draft"],
+          tools: upstreamCatalog,
+          provider,
+        });
+        const names = namesOf((yield* post(transport, "token-draft-1", listBody)).body);
+        assert.deepEqual([...names].sort(), [...LATTICE_ALLOWLIST_FROM_A99D83223].sort());
+        for (const name of [FIND_TOOLS_TOOL_NAME, CALL_TOOL_TOOL_NAME]) {
+          const response = yield* post(transport, "token-draft-1", {
+            jsonrpc: "2.0",
+            id: `call-${name}`,
+            method: "tools/call",
+            params: { name, arguments: {} },
+          });
+          // Every call on a draft is refused before the tool is looked up.
+          assert.include(JSON.stringify(response.body), "caller_thread_pending");
+        }
+      }),
   );
 });

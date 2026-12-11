@@ -1,5 +1,5 @@
 import { t, setLanguagePreference } from "~/i18n";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { type AppSettings, AppSettingsSchema } from "~/appSettings";
 
@@ -8,9 +8,16 @@ import {
   createProviderInstallResetPatch,
   isProviderCliFieldsDirty,
   isProviderInstallSettingsDirty,
+  PROVIDER_INSTALL_SETTINGS,
   providerInstanceLaunchConfigFor,
 } from "./providerInstallSettings";
 import { providerUpdateStatusLabel } from "./providerUpdateLabels";
+
+const embed = vi.hoisted(() => ({ on: false }));
+vi.mock("~/embedMode", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/embedMode")>()),
+  isSynaraEmbedMode: () => embed.on,
+}));
 
 const defaults = AppSettingsSchema.makeUnsafe({});
 
@@ -179,5 +186,23 @@ describe("provider CLI fields (the Agents list reset)", () => {
     expect(
       isProviderCliFieldsDirty({ ...defaults, openCodeServerPasswordConfigured: true }, defaults),
     ).toBe(true);
+  });
+});
+
+// The Lattice panel has no Synara Design, so its Claude switch still covers /design.
+describe("Claude Artifacts switch", () => {
+  afterEach(() => {
+    embed.on = false;
+  });
+
+  it.each([
+    [false, "Artifacts and /slides"],
+    [true, "Artifacts, /design and /slides"],
+  ])("embed %s: is labelled %s", (on, label) => {
+    embed.on = on;
+    const field = PROVIDER_INSTALL_SETTINGS.flatMap((config) => config.fields).find(
+      (candidate) => candidate.settingsKey === "claudeEnableArtifacts",
+    );
+    expect(t(field!.label)).toBe(label);
   });
 });

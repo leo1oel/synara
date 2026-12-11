@@ -22,6 +22,7 @@ import { sanitizeGeneratedThreadTitle } from "@synara/shared/chatThreads";
 import { sanitizeBranchFragment, sanitizeFeatureBranchName } from "@synara/shared/git";
 
 import { ACTIVE_AGENT_HOST_PROFILE } from "../../agentGateway/hostProfile.ts";
+import { ServerConfig } from "../../config.ts";
 import { findSelectConfig, flattenConfigOptions } from "../../provider/acp/AcpConfigOptions.ts";
 import type { AcpSessionRuntimeShape } from "../../provider/acp/AcpSessionRuntime.ts";
 import {
@@ -31,6 +32,7 @@ import {
   resolveAntigravityConfigModel,
   resolveAntigravityThoughtLevel,
 } from "../../provider/acp/AntigravityAcpSupport.ts";
+import { buildProviderProcessEnv } from "../../provider/providerProcessEnv.ts";
 import { TextGenerationError } from "../Errors.ts";
 import {
   AntigravityTextGeneration,
@@ -85,18 +87,23 @@ function resolveAntigravityModelSelection(input: {
 
 export function resolveAntigravitySettings(
   providerOptions: ProviderStartOptions | undefined,
+  serverConfig: { readonly homeDir: string; readonly stateDir: string },
+  instanceId?: string,
 ): AntigravityAcpRuntimeSettings {
   const antigravityOptions = providerOptions?.antigravity;
   return {
     ...(antigravityOptions?.binaryPath ? { binaryPath: antigravityOptions.binaryPath } : {}),
-    // `baseEnvironment` replaces the child's environment, so it starts from the server's.
-    baseEnvironment: {
-      ...process.env,
-      ...antigravityOptions?.environment,
+    // `baseEnvironment` replaces the child's environment, so it carries the account boundary
+    // that Antigravity chats apply.
+    baseEnvironment: buildProviderProcessEnv({
+      driver: "antigravity",
+      instanceId,
+      environment: antigravityOptions?.environment,
+      homeDir: serverConfig.homeDir,
+      isolationRootDir: serverConfig.stateDir,
       // A background task must never update the CLI or open a browser.
-      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
-      NO_BROWSER: "true",
-    },
+      overlay: { AGY_CLI_DISABLE_AUTO_UPDATE: "true", NO_BROWSER: "true" },
+    }),
   };
 }
 
@@ -193,14 +200,15 @@ const applyModelSelection = (
     }
   });
 
-const antigravityAcpConfig: AcpTextGenerationConfig<
-  AntigravityModelSelection,
-  AntigravityAcpRuntimeSettings
-> = {
+const makeAntigravityAcpConfig = (serverConfig: {
+  readonly homeDir: string;
+  readonly stateDir: string;
+}): AcpTextGenerationConfig<AntigravityModelSelection, AntigravityAcpRuntimeSettings> => ({
   providerLabel: ANTIGRAVITY_TEXT_GENERATION_LABEL,
   timeoutMs: ANTIGRAVITY_TIMEOUT_MS,
   resolveModelSelection: resolveAntigravityModelSelection,
-  resolveSettings: (providerOptions) => resolveAntigravitySettings(providerOptions),
+  resolveSettings: (providerOptions, modelSelection) =>
+    resolveAntigravitySettings(providerOptions, serverConfig, modelSelection.instanceId),
   makeRuntime: ({ childProcessSpawner, settings, cwd }) =>
     makeAntigravityAcpRuntime({
       antigravitySettings: settings,
@@ -236,10 +244,11 @@ const antigravityAcpConfig: AcpTextGenerationConfig<
       }),
     ),
   mapError,
-};
+});
 
 const makeAntigravityTextGeneration = Effect.gen(function* () {
   const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const antigravityAcpConfig = makeAntigravityAcpConfig(yield* ServerConfig);
   const generateCommitMessage: TextGenerationShape["generateCommitMessage"] = Effect.fn(
     "AntigravityTextGeneration.generateCommitMessage",
   )(function* (input) {
