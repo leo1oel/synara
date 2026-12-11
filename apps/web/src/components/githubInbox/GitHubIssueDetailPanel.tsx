@@ -1,4 +1,5 @@
 import type { GitHubIssueDetailInput } from "@synara/contracts";
+import { isGitLabRepositoryReference } from "@synara/shared/gitlabRepository";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
@@ -70,6 +71,7 @@ export function GitHubIssueDetailPanel({
   const detailQuery = useQuery(githubIssueDetailQueryOptions(input, { pollingEnabled }));
   const commentMutation = useMutation(githubIssueCommentMutationOptions(queryClient));
   const detail = detailQuery.data;
+  const isGitLab = isGitLabRepositoryReference(input.repository);
   const { initialError, backgroundError } = pullRequestQueryErrorState(detailQuery);
   const { start: startItemThread, pendingAction } = useStartGitHubItemThread({
     workspaceRoot: detail?.workspaceRoot ?? null,
@@ -124,7 +126,8 @@ export function GitHubIssueDetailPanel({
             <GitHubItemPageIconActions
               url={detail.url}
               itemLabel={t("lattice:issue", { number: detail.number })}
-              pin={host.pin}
+              pin={isGitLab ? undefined : host.pin}
+              {...(isGitLab ? { openLabel: t("workspace:openInGitLab") } : {})}
             />
             <GitHubItemAgentActions
               sendTargets={sendTargets}
@@ -171,16 +174,23 @@ export function GitHubIssueDetailPanel({
             workspaceRoot={detail.workspaceRoot}
             commentCount={detail.commentCount}
           >
-            <GitHubItemComments
-              comments={detail.comments}
-              itemUrl={detail.url}
-              workspaceRoot={detail.workspaceRoot}
-              warning={
-                detail.commentsTruncated ? t("lattice:someCommentsAreNotShownHereOpen") : null
-              }
-              target={detail}
-              mutation={commentMutation}
-            />
+            {isGitLab ? (
+              // Read-only: GitLab comments are neither loaded nor posted from Synara.
+              <PullRequestWarningNote>
+                {t("git:gitLabIssueCommentsInGitLab")}
+              </PullRequestWarningNote>
+            ) : (
+              <GitHubItemComments
+                comments={detail.comments}
+                itemUrl={detail.url}
+                workspaceRoot={detail.workspaceRoot}
+                warning={
+                  detail.commentsTruncated ? t("lattice:someCommentsAreNotShownHereOpen") : null
+                }
+                target={detail}
+                mutation={commentMutation}
+              />
+            )}
           </GitHubItemPageSummary>
         </GitHubItemPageBody>
       ) : (

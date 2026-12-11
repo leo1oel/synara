@@ -3,8 +3,6 @@ import { THREAD_GOAL_MAX_CHARS } from "@synara/contracts";
 
 import {
   buildGoalSlashCommandPrompt,
-  buildReviewPrompt,
-  buildSubagentsPrompt,
   canExecuteSideSlashCommand,
   canOfferForkSlashCommand,
   canOfferReviewSlashCommand,
@@ -38,6 +36,7 @@ describe("composerSlashCommands", () => {
         canOfferForkCommand: false,
         canOfferSideCommand: false,
         canOfferExportCommand: false,
+        canOfferDesignCommand: false,
         providerNativeCommandNames,
       });
 
@@ -104,6 +103,7 @@ describe("composerSlashCommands", () => {
         canOfferForkCommand: false,
         canOfferSideCommand: false,
         canOfferExportCommand: false,
+        canOfferDesignCommand: false,
         providerNativeCommandNames: ["computer-use"],
       });
       expect(commands.filter((command) => command === "computer-use")).toHaveLength(1);
@@ -405,13 +405,6 @@ describe("composerSlashCommands", () => {
     ).toBe(false);
   });
 
-  it("builds slash-command canned prompts", () => {
-    expect(buildSubagentsPrompt("")).toContain("Run subagents");
-    expect(buildSubagentsPrompt("Already there")).toContain("Already there\n\nRun subagents");
-    expect(buildReviewPrompt({ target: "changes" })).toContain("uncommitted changes");
-    expect(buildReviewPrompt({ target: "base-branch" })).toContain("base branch");
-  });
-
   it("filters app slash commands when a provider exposes the same command natively", () => {
     const availableCommands = getAvailableComposerSlashCommands({
       provider: "codex",
@@ -421,6 +414,7 @@ describe("composerSlashCommands", () => {
       canOfferForkCommand: true,
       canOfferSideCommand: true,
       canOfferExportCommand: true,
+      canOfferDesignCommand: false,
       providerNativeCommandNames: ["fast", "/model", "status"],
     });
 
@@ -440,6 +434,7 @@ describe("composerSlashCommands", () => {
       canOfferForkCommand: true,
       canOfferSideCommand: true,
       canOfferExportCommand: true,
+      canOfferDesignCommand: false,
       providerNativeCommandNames: ["review"],
     });
 
@@ -458,6 +453,7 @@ describe("composerSlashCommands", () => {
       canOfferForkCommand: true,
       canOfferSideCommand: true,
       canOfferExportCommand: true,
+      canOfferDesignCommand: false,
       providerNativeCommandNames: ["review", "status"],
     });
 
@@ -478,11 +474,13 @@ describe("composerSlashCommands", () => {
       canOfferForkCommand: true,
       canOfferSideCommand: true,
       canOfferExportCommand: true,
+      canOfferDesignCommand: true,
     });
 
     expect(commands).toEqual([
       "fork",
       "side",
+      "design",
       "export",
       "goal",
       "rename",
@@ -505,6 +503,7 @@ describe("composerSlashCommands", () => {
         canOfferForkCommand: false,
         canOfferSideCommand: true,
         canOfferExportCommand: true,
+        canOfferDesignCommand: false,
       }),
     ).not.toContain("fork");
   });
@@ -519,6 +518,7 @@ describe("composerSlashCommands", () => {
         canOfferForkCommand: true,
         canOfferSideCommand: true,
         canOfferExportCommand: false,
+        canOfferDesignCommand: false,
       }),
     ).not.toContain("export");
   });
@@ -532,6 +532,7 @@ describe("composerSlashCommands", () => {
       canOfferForkCommand: true,
       canOfferSideCommand: true,
       canOfferExportCommand: true,
+      canOfferDesignCommand: false,
       providerNativeCommandNames: ["export"],
     });
 
@@ -565,6 +566,7 @@ describe("composerSlashCommands", () => {
         canOfferForkCommand: true,
         canOfferSideCommand: true,
         canOfferExportCommand: true,
+        canOfferDesignCommand: false,
       }),
     ).toContain("compact");
 
@@ -577,6 +579,7 @@ describe("composerSlashCommands", () => {
         canOfferForkCommand: true,
         canOfferSideCommand: true,
         canOfferExportCommand: true,
+        canOfferDesignCommand: false,
       }),
     ).not.toContain("compact");
   });
@@ -595,6 +598,7 @@ describe("composerSlashCommands", () => {
         canOfferForkCommand: true,
         canOfferSideCommand: true,
         canOfferExportCommand: true,
+        canOfferDesignCommand: false,
         providerNativeCommandNames: ["fork", "branch"],
       });
 
@@ -604,5 +608,49 @@ describe("composerSlashCommands", () => {
       expect(shouldHideProviderNativeCommandFromComposerMenu(provider, "branch")).toBe(false);
       expect(hasProviderNativeSlashCommand(provider, ["branch"], "fork")).toBe(false);
     }
+  });
+
+  it("offers Synara's /design on every provider over Claude's artifact /design", () => {
+    for (const provider of ["claudeAgent", "codex"] as const) {
+      const availableCommands = getAvailableComposerSlashCommands({
+        provider,
+        supportsFastSlashCommand: true,
+        canOfferCompactCommand: true,
+        canOfferReviewCommand: true,
+        canOfferForkCommand: true,
+        canOfferSideCommand: true,
+        canOfferExportCommand: true,
+        canOfferDesignCommand: true,
+        providerNativeCommandNames: ["design", "slides"],
+      });
+
+      expect(availableCommands.filter((command) => command === "design")).toHaveLength(1);
+      expect(shouldHideProviderNativeCommandFromComposerMenu(provider, "design")).toBe(true);
+      expect(shouldHideProviderNativeCommandFromComposerMenu(provider, "slides")).toBe(false);
+    }
+    expect(parseComposerSlashInvocation("/design a pricing page")).toEqual({
+      command: "design",
+      args: "a pricing page",
+    });
+  });
+
+  it("keeps Claude's /design where Synara Design is not offered", () => {
+    expect(
+      getAvailableComposerSlashCommands({
+        provider: "claudeAgent",
+        supportsFastSlashCommand: true,
+        canOfferCompactCommand: true,
+        canOfferReviewCommand: true,
+        canOfferForkCommand: true,
+        canOfferSideCommand: true,
+        canOfferExportCommand: true,
+        canOfferDesignCommand: false,
+      }),
+    ).not.toContain("design");
+    expect(
+      shouldHideProviderNativeCommandFromComposerMenu("claudeAgent", "design", {
+        availableAppCommands: new Set(["fork", "goal"]),
+      }),
+    ).toBe(false);
   });
 });

@@ -348,7 +348,6 @@
   "latticeReadsPullRequestsThroughTheGitHub": "Lattice 通过 GitHub CLI 读取 PR。请在终端中安装",
   "latticeReadsPullRequestsThroughTheGitHub2": "Lattice 通过 GitHub CLI 读取 PR。请在终端中运行一次",
   "latticeReceivedARequestFromThisAgent": "Lattice 已收到此智能体的请求。设置已完成。",
-  "latticeTasks": "Lattice 任务",
   "latticeWillSaveThisAs": "Lattice 会将其保存为“{{generatedId}}”。",
   "latticeWillShowConnectedAfterTheAgent": "智能体发出首次请求后，Lattice 会显示“已连接”。",
   "launched1Subagent": "启动了 1 个子助手",
@@ -984,5 +983,12 @@
   "proofreadingFollowsTheGitWritingModelEffortAndSpeed": "在选择校对模型之前，校对沿用 Git 写作的模型及其推理强度和速度。",
   "gitWriting": "Git 写作",
   "proofreading": "校对",
-  "compileRepair": "编译修复"
+  "compileRepair": "编译修复",
+  "installedStatus": "已安装",
+  "claudeArtifactsDescription": "Claude Code 默认在嵌入式会话中禁用 Artifacts。启用后，<design>/design</design> 和 <slides>/slides</slides> 可发布到 claude.ai。需要使用 Pro、Max、Team 或 Enterprise 方案的 claude.ai 账户登录，此设置适用于新会话。",
+  "claudeArtifactsLabel": "Artifacts、/design 和 /slides",
+  "claudeArtifactsOffDetail": "/{{command}} 需要 Claude 产物功能，此功能在 Synara 会话中默认关闭。请在“设置 → 提供商 → Claude”中开启“Artifacts、/design 和 /slides”，然后启动新会话。",
+  "delegatedTasks_count_one": "{{count}} 个任务",
+  "delegatedTasks_count_other": "{{count}} 个任务",
+  "requestedTasksCreated": "已创建请求的任务：{{value0}}/{{value1}}"
 }

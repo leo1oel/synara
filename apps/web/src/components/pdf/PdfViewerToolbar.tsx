@@ -73,7 +73,7 @@ export const PdfViewerToolbar = function PdfViewerToolbar(props: PdfViewerToolba
         <span className="truncate text-ui font-medium text-foreground" title={props.fileName}>
           {props.fileName}
         </span>
-        <Badge variant="outline" size="sm" className="text-muted-foreground/80">
+        <Badge variant="outline" size="sm" className="text-[var(--color-text-foreground-tertiary)]">
           {t("chat:pDF")}
         </Badge>
       </div>

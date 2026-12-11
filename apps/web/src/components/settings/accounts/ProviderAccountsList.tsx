@@ -180,7 +180,7 @@ export function ProviderAccountsList(props: {
     // Derived accounts share this namespace with explicit entries. Reusing a
     // derived id would mutate that account instead of creating a new one.
     const instanceId = nextImportedInstanceId();
-    const directoryName = selectedDirectory.split(/[\\/]/).filter(Boolean).at(-1);
+    const directoryName = selectedDirectory.split(/[\\/]/).findLast(Boolean);
     updateInstances({
       ...props.settings.providerInstances,
       [instanceId]: {

@@ -10,8 +10,16 @@ import { captureWindowsProcessChildrenMap } from "./windowsProcessSnapshot.ts";
 
 const log = createLogger("process-tree");
 const PROCESS_TREE_SYNC_SCAN_TIMEOUT_MS = 1_000;
-const PROCESS_TREE_TEARDOWN_SCAN_TIMEOUT_MS = 3_000;
 const PROCESS_TREE_CAPTURE_ATTEMPTS = 2;
+// The async scan runs off the event loop, so it can afford more time than the
+// synchronous one. A failed capture makes teardown unprovable and quarantines
+// the thread, so one slow `ps` on a loaded machine (or a transient fork failure)
+// gets a longer timeout and spaced retries. The whole budget stays well inside
+// the 10 s provider stop deadline that wraps teardown.
+const ASYNC_PROCESS_TREE_SCAN_TIMEOUT_MS = 2_000;
+const ASYNC_PROCESS_TREE_CAPTURE_BUDGET_MS = 4_000;
+const ASYNC_PROCESS_TREE_CAPTURE_RETRY_DELAYS_MS = [100, 250] as const;
+const ASYNC_PROCESS_TREE_MIN_SCAN_MS = 250;
 const PROCESS_TREE_SCAN_MAX_BUFFER_BYTES = 8_388_608;
 const PROCESS_COMMAND_SCAN_MAX_BUFFER_BYTES = 8_388_608;
 
@@ -36,6 +44,7 @@ export interface CapturedProcessTree {
   readonly descendants: CapturedProcess[];
   /** False when the platform process snapshot failed and descendant absence is unproven. */
   readonly captureComplete?: boolean;
+  readonly captureError?: string;
 }
 
 export interface CapturedProcessTreeInspection {
@@ -146,19 +155,29 @@ export function collectDescendantProcesses(
   return descendants;
 }
 
+// A host snapshot executable (SYNARA_PROCESS_PS_PATH) reports no lstart column;
+// its command field is already an opaque birth-time identity.
+function processTableScanArgs(snapshot: { readonly overridden: boolean }) {
+  return ["-eo", snapshot.overridden ? "pid=,ppid=,command=" : "pid=,ppid=,lstart=,command="];
+}
+
+function processTableScanOptions(timeoutMs: number) {
+  return {
+    // lstart uses locale-dependent %c; the parser expects the C locale's five tokens.
+    env: { ...process.env, LC_ALL: "C" },
+    encoding: "utf8" as const,
+    maxBuffer: PROCESS_TREE_SCAN_MAX_BUFFER_BYTES,
+    timeout: timeoutMs,
+  };
+}
+
 function captureProcessChildrenMapSync(): ProcessChildrenMap | null {
   try {
     const snapshot = processSnapshot();
     const result = spawnProcessSync(
       snapshot.command,
-      ["-eo", snapshot.overridden ? "pid=,ppid=,command=" : "pid=,ppid=,lstart=,command="],
-      {
-        // lstart uses locale-dependent %c; the parser expects the C locale's five tokens.
-        env: { ...process.env, LC_ALL: "C" },
-        encoding: "utf8",
-        maxBuffer: PROCESS_TREE_SCAN_MAX_BUFFER_BYTES,
-        timeout: PROCESS_TREE_SYNC_SCAN_TIMEOUT_MS,
-      },
+      processTableScanArgs(snapshot),
+      processTableScanOptions(PROCESS_TREE_SYNC_SCAN_TIMEOUT_MS),
     );
     if (result.error || result.status !== 0) return null;
     return parseProcessChildrenMap(result.stdout, !snapshot.overridden);
@@ -167,41 +186,56 @@ function captureProcessChildrenMapSync(): ProcessChildrenMap | null {
   }
 }
 
-function captureProcessChildrenMap(): Promise<ProcessChildrenMap | null> {
+// The same full process-table scan without blocking the event loop. Reading
+// every process takes tens of milliseconds on a busy machine, and teardown runs
+// for each provider probe, so a synchronous scan stalls unrelated RPCs.
+function captureProcessChildrenMap(timeoutMs: number): Promise<ProcessChildrenMap | string> {
   return new Promise((resolve) => {
     try {
       const snapshot = processSnapshot();
       execProcessFile(
         snapshot.command,
-        ["-eo", snapshot.overridden ? "pid=,ppid=,command=" : "pid=,ppid=,lstart=,command="],
-        {
-          // Keep identity parsing stable across the host locale.
-          env: { ...process.env, LC_ALL: "C" },
-          encoding: "utf8",
-          maxBuffer: PROCESS_TREE_SCAN_MAX_BUFFER_BYTES,
-          timeout: PROCESS_TREE_TEARDOWN_SCAN_TIMEOUT_MS,
-        },
+        processTableScanArgs(snapshot),
+        processTableScanOptions(timeoutMs),
         (error, stdout) => {
-          if (error) {
-            // Do not log stdout: a process table can contain prompt text and
-            // credentials in argv. Keep the OS failure that was previously lost.
-            log.warn("process-tree snapshot failed", {
-              code: error.code,
-              signal: error.signal,
-              killed: error.killed,
-              message: error.message,
-            });
-          }
-          resolve(error ? null : parseProcessChildrenMap(stdout, !snapshot.overridden));
+          if (!error) return resolve(parseProcessChildrenMap(stdout, !snapshot.overridden));
+          // Do not log stdout: a process table can contain prompt text and
+          // credentials in argv. Keep the OS failure that was previously lost.
+          log.warn("process-tree snapshot failed", {
+            code: error.code,
+            signal: error.signal,
+            killed: error.killed,
+            message: error.message,
+          });
+          const reason = error.code ?? error.signal;
+          // The runtime error can include process-table stderr. Keep only the OS reason.
+          resolve(reason == null ? "ps scan failed" : `ps scan failed (${reason})`);
         },
       );
     } catch (error) {
       log.warn("process-tree snapshot could not start", {
         message: error instanceof Error ? error.message : String(error),
       });
-      resolve(null);
+      resolve("ps scan could not start");
     }
   });
+}
+
+async function captureProcessChildrenMapWithRetries(): Promise<ProcessChildrenMap | string> {
+  const deadline = performance.now() + ASYNC_PROCESS_TREE_CAPTURE_BUDGET_MS;
+  let snapshot = await captureProcessChildrenMap(ASYNC_PROCESS_TREE_SCAN_TIMEOUT_MS);
+  for (const delayMs of ASYNC_PROCESS_TREE_CAPTURE_RETRY_DELAYS_MS) {
+    if (typeof snapshot !== "string") break;
+    if (deadline - performance.now() < delayMs + ASYNC_PROCESS_TREE_MIN_SCAN_MS) break;
+    await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+    // Backoff can wake late if the event loop is busy. Charge the real elapsed time.
+    const scanBudgetMs = Math.floor(deadline - performance.now());
+    if (scanBudgetMs < ASYNC_PROCESS_TREE_MIN_SCAN_MS) break;
+    snapshot = await captureProcessChildrenMap(
+      Math.min(ASYNC_PROCESS_TREE_SCAN_TIMEOUT_MS, scanBudgetMs),
+    );
+  }
+  return snapshot;
 }
 
 function capturedTreeFromChildrenMap(
@@ -436,16 +470,22 @@ export async function captureProcessTree(
     if (options.processTreeKiller && !options.capturePosixChildren) {
       return killer.capture(rootPid);
     }
-    const capturePosixChildren = options.capturePosixChildren ?? captureProcessChildrenMap;
-    let childrenByParentPid: ProcessChildrenMap | null = null;
-    for (
-      let attempt = 0;
-      attempt < PROCESS_TREE_CAPTURE_ATTEMPTS && !childrenByParentPid;
-      attempt += 1
-    ) {
-      childrenByParentPid = await capturePosixChildren();
+    if (options.capturePosixChildren) {
+      // Injected snapshot sources (tests, embedding hosts) keep the bounded retry.
+      let childrenByParentPid: ProcessChildrenMap | null = null;
+      for (
+        let attempt = 0;
+        attempt < PROCESS_TREE_CAPTURE_ATTEMPTS && !childrenByParentPid;
+        attempt += 1
+      ) {
+        childrenByParentPid = await options.capturePosixChildren();
+      }
+      return capturedTreeFromChildrenMap(rootPid, childrenByParentPid);
     }
-    return capturedTreeFromChildrenMap(rootPid, childrenByParentPid);
+    const snapshot = await captureProcessChildrenMapWithRetries();
+    return typeof snapshot === "string"
+      ? { descendants: [], captureComplete: false, captureError: snapshot }
+      : capturedTreeFromChildrenMap(rootPid, snapshot);
   }
 
   const childrenByParentPid = await (

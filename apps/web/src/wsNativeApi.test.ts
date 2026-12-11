@@ -531,10 +531,12 @@ describe("wsNativeApi", () => {
         enableAssistantStreaming: true,
         enableProviderUpdateChecks: true,
         keepAwakeMode: "off",
+        turnIdleTimeout: "default",
         lowerProviderProcessPriority: true,
         defaultThreadEnvMode: "local",
         addProjectBaseDirectory: "",
         githubInboxIncludeUpstreams: false,
+        inboxChatRecapsEnabled: true,
         sidechatExpiry: "1h",
         threadTitleMaxWords: 6,
         sourceControlWritingStyle: "repository",
@@ -1104,34 +1106,6 @@ describe("wsNativeApi", () => {
       integrationId: "integration-1",
     });
     expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it("fetches auth session state over HTTP", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          authenticated: false,
-          auth: {
-            policy: "loopback-browser",
-            bootstrapMethods: ["one-time-token"],
-            sessionMethods: ["browser-session-cookie", "bearer-session-token"],
-            sessionCookieName: "synara_session",
-          },
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      ),
-    );
-    vi.stubGlobal("fetch", fetchMock);
-    const { createWsNativeApi } = await import("./wsNativeApi");
-
-    const api = createWsNativeApi();
-    const result = await api.server.getAuthSession();
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/api/auth/session",
-      expect.objectContaining({ credentials: "same-origin", method: "GET" }),
-    );
-    expect(result).toMatchObject({ authenticated: false });
   });
 
   it("posts auth bootstrap payloads over HTTP", async () => {

@@ -1,141 +1,47 @@
 import assert from "node:assert/strict";
-import { homedir } from "node:os";
 import path from "node:path";
 import {
   DEFAULT_SERVER_SETTINGS,
-  type OrchestrationCommand,
   type OrchestrationThread,
   ProjectId,
   type ProviderInstanceId,
-  type ProviderSession,
-  type ProviderStartOptions,
   ThreadId,
 } from "@synara/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { it, vi } from "@effect/vitest";
+import { it } from "@effect/vitest";
+import { vi } from "vitest";
 import { Effect, FileSystem, Option, Path } from "effect";
 
 import type { ProviderAdapterRegistryShape } from "../provider/Services/ProviderAdapterRegistry";
-import { claudeIsolatedHomePath } from "../provider/claudeEnvironment";
 import type { ProviderServiceShape } from "../provider/Services/ProviderService";
 import type { ServerSettingsShape } from "../serverSettings";
 import type { OrchestrationEngineShape } from "./Services/OrchestrationEngine";
 import type { ProjectionSnapshotQueryShape } from "./Services/ProjectionSnapshotQuery";
 import {
-  claudeHistoricalSessionChildEnvironment,
-  claudeHistoricalSessionEnvironment,
   makeImportThreadHandler,
   resolveImportedThreadProviderOptionsForSettings,
 } from "./importThreadRoute";
 
+// A UUID, as ClaudeAdapter accepts only UUID session ids as a resume target.
+const CLAUDE_SESSION_ID = vi.hoisted(() => "0b6a4d6e-3f7c-4e57-9d3e-6f1a2c8b9e10");
+
+vi.mock("../provider/claudeSessionStore.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../provider/claudeSessionStore.ts")>()),
+  readClaudeSessionInfoInEnvironment: vi.fn(async () => ({ sessionId: CLAUDE_SESSION_ID })),
+  readClaudeSessionMessagesInEnvironment: vi.fn(async () => [
+    {
+      type: "user",
+      uuid: "m1",
+      session_id: CLAUDE_SESSION_ID,
+      parent_tool_use_id: null,
+      message: { role: "user", content: "hello from claude" },
+    },
+  ]),
+}));
+
 const threadId = ThreadId.makeUnsafe("thread-import");
 const projectId = ProjectId.makeUnsafe("project-import");
 const importedAt = "2026-08-09T12:00:00.000Z";
-
-it("expands instance Claude homes for historical-session imports", () => {
-  const environment = claudeHistoricalSessionEnvironment({
-    claudeAgent: {
-      homePath: "~/claude-work",
-      environment: { CLAUDE_IMPORT_TEST: "1" },
-    },
-  } satisfies ProviderStartOptions);
-
-  assert.equal(environment?.HOME, path.join(homedir(), "claude-work"));
-  assert.equal(environment?.CLAUDE_IMPORT_TEST, "1");
-});
-
-it("expands instance Claude homes against the configured Synara home", () => {
-  const environment = claudeHistoricalSessionEnvironment(
-    {
-      claudeAgent: {
-        homePath: "~/claude-work",
-        environment: { CLAUDE_IMPORT_TEST: "1" },
-      },
-    } satisfies ProviderStartOptions,
-    { homeDir: "/synara/home" },
-  );
-
-  assert.equal(environment?.HOME, path.join("/synara/home", "claude-work"));
-  assert.equal(environment?.CLAUDE_IMPORT_TEST, "1");
-});
-
-it("scopes environment-only Claude imports to the selected provider instance", () => {
-  const isolationRootDir = "/synara/userdata";
-  const providerInstanceId = "claude_work" as ProviderInstanceId;
-  const environment = claudeHistoricalSessionEnvironment(
-    {
-      claudeAgent: {
-        environment: { ANTHROPIC_AUTH_TOKEN: "work-token" },
-      },
-    } satisfies ProviderStartOptions,
-    {
-      homeDir: "/synara/home",
-      isolationRootDir,
-      providerInstanceId,
-    },
-  );
-
-  const accountHome = claudeIsolatedHomePath({ isolationRootDir, providerInstanceId });
-  if (process.platform === "darwin") {
-    assert.equal(environment?.HOME, "/synara/home");
-    assert.equal(environment?.CLAUDE_CONFIG_DIR, path.join(accountHome, ".claude"));
-    assert.equal(environment?.CLAUDE_SECURESTORAGE_CONFIG_DIR, environment?.CLAUDE_CONFIG_DIR);
-  } else {
-    assert.equal(environment?.HOME, accountHome);
-  }
-  assert.equal(environment?.ANTHROPIC_AUTH_TOKEN, "work-token");
-});
-
-it("does not remerge ambient credentials into Claude import child environments", () => {
-  const original = process.env.ANTHROPIC_API_KEY;
-  vi.stubEnv("ELECTRON_RUN_AS_NODE", undefined);
-  process.env.ANTHROPIC_API_KEY = "ambient-key";
-  try {
-    const environment: NodeJS.ProcessEnv = claudeHistoricalSessionChildEnvironment({
-      HOME: "/tmp/synara-claude-import",
-    });
-
-    assert.deepEqual(environment, { HOME: "/tmp/synara-claude-import" });
-    assert.equal((environment as NodeJS.ProcessEnv)["ANTHROPIC_API_KEY"], undefined);
-  } finally {
-    vi.unstubAllEnvs();
-    if (original === undefined) {
-      delete process.env.ANTHROPIC_API_KEY;
-    } else {
-      process.env.ANTHROPIC_API_KEY = original;
-    }
-  }
-});
-
-it("restores Electron Node mode only for the trusted Claude metadata helper", () => {
-  vi.stubEnv("ELECTRON_RUN_AS_NODE", "1");
-  vi.stubEnv("ANTHROPIC_API_KEY", "ambient-key");
-  vi.stubEnv("SYNARA_AUTH_TOKEN", "ambient-owner-token");
-  vi.stubEnv("NODE_OPTIONS", "--require=/untrusted/ambient.cjs");
-  try {
-    const accountEnvironment = claudeHistoricalSessionEnvironment({
-      claudeAgent: {
-        homePath: "/synara/claude-import-account",
-        environment: { ANTHROPIC_AUTH_TOKEN: "selected-account-token" },
-      },
-    });
-    assert.ok(accountEnvironment);
-    const before = { ...accountEnvironment };
-    assert.equal(accountEnvironment.ELECTRON_RUN_AS_NODE, undefined);
-
-    const childEnvironment = claudeHistoricalSessionChildEnvironment(accountEnvironment);
-
-    assert.equal(childEnvironment.ELECTRON_RUN_AS_NODE, "1");
-    assert.equal(childEnvironment.ANTHROPIC_AUTH_TOKEN, "selected-account-token");
-    assert.equal(childEnvironment.ANTHROPIC_API_KEY, undefined);
-    assert.equal(childEnvironment.SYNARA_AUTH_TOKEN, undefined);
-    assert.equal(childEnvironment.NODE_OPTIONS, undefined);
-    assert.equal(childEnvironment.HOME, accountEnvironment.HOME);
-    assert.deepEqual(accountEnvironment, before);
-  } finally {
-    vi.unstubAllEnvs();
-  }
-});
 
 function makeCodexThread(): OrchestrationThread {
   return {
@@ -181,41 +87,71 @@ function makeCodexThread(): OrchestrationThread {
   };
 }
 
-it.effect("imports Codex history through a provider-owned fork", () =>
+it.effect.each(["codex", "claudeAgent"] as const)(
+  "refuses %s imports that did not ask to continue in place",
+  (provider) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const thread = {
+        ...makeCodexThread(),
+        modelSelection:
+          provider === "codex"
+            ? ({ provider: "codex", model: "gpt-5.5" } as const)
+            : ({ provider: "claudeAgent", model: "claude-sonnet-5" } as const),
+      };
+      const startSession = vi.fn(() => Effect.die("the original must not be resumed"));
+      const dispatch = vi.fn(() => Effect.die("a refused import must not dispatch"));
+
+      const handler = makeImportThreadHandler({
+        fileSystem,
+        path,
+        platform: process.platform,
+        orchestrationEngine: { dispatch } as unknown as OrchestrationEngineShape,
+        projectionSnapshotQuery: {
+          getThreadDetailById: () => Effect.succeed(Option.some(thread)),
+          getProjectShellById: () => Effect.succeed(Option.none()),
+        } as unknown as ProjectionSnapshotQueryShape,
+        providerAdapterRegistry: {
+          getByProvider: () => Effect.die("no provider adapter is read"),
+        } as unknown as ProviderAdapterRegistryShape,
+        providerService: { startSession } as unknown as ProviderServiceShape,
+        serverConfig: { homeDir: "/home/tester", stateDir: "/home/tester/.state" },
+        serverSettings: {
+          getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+        } as unknown as ServerSettingsShape,
+      });
+
+      const failure = yield* Effect.flip(
+        handler({ threadId, externalId: "019fbe83-572e-7092-a84e-5ba7285ca2c5" }),
+      );
+
+      assert.match(failure.message, /imported through project import/);
+      assert.equal(startSession.mock.calls.length, 0);
+      assert.equal(dispatch.mock.calls.length, 0);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+// Lattice's folder-session list opens a session of the other editor and keeps it bound to the
+// original (folderSessionsRoute.ts passes continueInPlace).
+it.effect("resumes a Codex session in place when asked to continue in place", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const externalId = "019fbe83-572e-7092-a84e-5ba7285ca2c5";
-    const dispatchedCommands: OrchestrationCommand[] = [];
-    const session: ProviderSession = {
-      provider: "codex",
-      status: "ready",
-      runtimeMode: "full-access",
-      threadId,
-      resumeCursor: { threadId: "forked-codex-thread" },
-      createdAt: importedAt,
-      updatedAt: importedAt,
-    };
-    const startSession = vi.fn(() => Effect.succeed(session));
-    const readThread = vi.fn(() =>
+    const startSession = vi.fn((_threadId: ThreadId, _input: unknown) =>
       Effect.succeed({
-        threadId: "forked-codex-thread",
-        turns: [],
-      }),
+        provider: "codex",
+        status: "ready",
+        updatedAt: importedAt,
+      } as never),
     );
-
+    const dispatch = vi.fn((_command: unknown) => Effect.succeed({ sequence: 1 } as never));
     const handler = makeImportThreadHandler({
       fileSystem,
       path,
       platform: process.platform,
-      serverConfig: { homeDir: "/tmp/synara-home", stateDir: "/tmp/synara-state" },
-      orchestrationEngine: {
-        dispatch: (command: OrchestrationCommand) =>
-          Effect.sync(() => {
-            dispatchedCommands.push(command);
-            return { sequence: dispatchedCommands.length };
-          }),
-      } as unknown as OrchestrationEngineShape,
+      orchestrationEngine: { dispatch } as unknown as OrchestrationEngineShape,
       projectionSnapshotQuery: {
         getThreadDetailById: () => Effect.succeed(Option.some(makeCodexThread())),
         getProjectShellById: () => Effect.succeed(Option.none()),
@@ -223,33 +159,84 @@ it.effect("imports Codex history through a provider-owned fork", () =>
       providerAdapterRegistry: {
         getByProvider: () =>
           Effect.succeed({
-            readThread,
-          } as never),
+            readThread: () =>
+              Effect.succeed({
+                threadId: externalId,
+                turns: [
+                  {
+                    id: "turn-1",
+                    items: [
+                      {
+                        type: "userMessage",
+                        content: [{ type: "text", text: "hello from codex" }],
+                      },
+                    ],
+                  },
+                ],
+              }),
+          }),
       } as unknown as ProviderAdapterRegistryShape,
-      providerService: {
-        startSession,
-        stopSession: () => Effect.void,
-      } as unknown as ProviderServiceShape,
+      providerService: { startSession } as unknown as ProviderServiceShape,
+      serverConfig: { homeDir: "/home/tester", stateDir: "/home/tester/.state" },
       serverSettings: {
         getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
       } as unknown as ServerSettingsShape,
     });
 
-    const result = yield* handler({ threadId, externalId });
+    const result = yield* handler({ threadId, externalId }, { continueInPlace: true });
 
-    assert.deepEqual(result, { threadId });
-    assert.deepEqual(startSession.mock.calls[0], [
-      threadId,
-      {
-        threadId,
-        provider: "codex",
-        modelSelection: { provider: "codex", model: "gpt-5.5" },
-        forkSourceResumeCursor: { threadId: externalId },
-        runtimeMode: "full-access",
-      },
-    ]);
-    assert.deepEqual(readThread.mock.calls, [[threadId]]);
-    assert.equal(dispatchedCommands.at(-1)?.type, "thread.session.set");
+    assert.equal(result.threadId, threadId);
+    assert.equal(startSession.mock.calls.length, 1);
+    const started = startSession.mock.calls[0]?.[1] as Record<string, unknown>;
+    assert.deepEqual(started.resumeCursor, { threadId: externalId });
+    assert.equal("forkSourceResumeCursor" in started, false);
+    const dispatched = dispatch.mock.calls.map((call) => (call[0] as { type: string }).type);
+    assert.equal(dispatched.at(-1), "thread.session.set");
+    assert.equal(dispatched.includes("thread.messages.import"), true);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("resumes a Claude Code session in place when asked to continue in place", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const externalId = CLAUDE_SESSION_ID;
+    const startSession = vi.fn((_threadId: ThreadId, _input: unknown) =>
+      Effect.succeed({ provider: "claudeAgent", status: "ready", updatedAt: importedAt } as never),
+    );
+    const dispatch = vi.fn((_command: unknown) => Effect.succeed({ sequence: 1 } as never));
+    const handler = makeImportThreadHandler({
+      fileSystem,
+      path,
+      platform: process.platform,
+      orchestrationEngine: { dispatch } as unknown as OrchestrationEngineShape,
+      projectionSnapshotQuery: {
+        getThreadDetailById: () =>
+          Effect.succeed(
+            Option.some({
+              ...makeCodexThread(),
+              modelSelection: { provider: "claudeAgent", model: "claude-sonnet-5" },
+            } as OrchestrationThread),
+          ),
+        getProjectShellById: () => Effect.succeed(Option.none()),
+      } as unknown as ProjectionSnapshotQueryShape,
+      providerAdapterRegistry: {
+        getByProvider: () => Effect.die("Claude history is read from its session store"),
+      } as unknown as ProviderAdapterRegistryShape,
+      providerService: { startSession } as unknown as ProviderServiceShape,
+      serverConfig: { homeDir: "/home/tester", stateDir: "/home/tester/.state" },
+      serverSettings: {
+        getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+      } as unknown as ServerSettingsShape,
+    });
+
+    yield* handler({ threadId, externalId }, { continueInPlace: true });
+
+    const started = startSession.mock.calls[0]?.[1] as Record<string, unknown>;
+    assert.deepEqual(started.resumeCursor, { resume: externalId });
+    const dispatched = dispatch.mock.calls.map((call) => (call[0] as { type: string }).type);
+    assert.equal(dispatched.at(-1), "thread.session.set");
+    assert.equal(dispatched.includes("thread.messages.import"), true);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -301,6 +288,7 @@ it("passes the resolved OpenCode instance into external-thread preflight", async
     } as never,
     path: path as never,
     platform: process.platform,
+    serverConfig: { homeDir: "/home/tester", stateDir: "/home/tester/.state" },
     projectionSnapshotQuery: {
       getThreadDetailById: () =>
         Effect.succeed(
@@ -349,7 +337,6 @@ it("passes the resolved OpenCode instance into external-thread preflight", async
           updatedAt: now,
         }),
     } as never,
-    serverConfig: { homeDir: "/home/tester", stateDir: "/synara/state" },
     serverSettings: {
       getSettings: Effect.succeed({
         ...DEFAULT_SERVER_SETTINGS,

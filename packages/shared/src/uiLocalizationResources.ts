@@ -6,6 +6,8 @@ import common0 from "./locales/en/common.json";
 import computer0 from "./locales/en/computer.json";
 import automation0 from "./locales/en/automation.json";
 import git0 from "./locales/en/git.json";
+import mates0 from "./locales/en/mates.json";
+import matesEditor0 from "./locales/en/matesEditor.json";
 // Lattice overlay: copy that exists only in Lattice's adaptations of the embedded panel.
 import lattice0 from "./locales/en/lattice.json";
 // Lattice's embedded panel reads in Chinese when Lattice does; upstream ships English only.
@@ -17,6 +19,8 @@ import common1 from "./locales/zh-CN/common.json";
 import computer1 from "./locales/zh-CN/computer.json";
 import automation1 from "./locales/zh-CN/automation.json";
 import git1 from "./locales/zh-CN/git.json";
+import mates1 from "./locales/zh-CN/mates.json";
+import matesEditor1 from "./locales/zh-CN/matesEditor.json";
 import lattice1 from "./locales/zh-CN/lattice.json";
 export const uiLocalizationResources = {
   en: {
@@ -28,6 +32,8 @@ export const uiLocalizationResources = {
     computer: computer0,
     automation: automation0,
     git: git0,
+    mates: mates0,
+    matesEditor: matesEditor0,
     lattice: lattice0,
   },
   "zh-CN": {
@@ -39,6 +45,8 @@ export const uiLocalizationResources = {
     computer: computer1,
     automation: automation1,
     git: git1,
+    mates: mates1,
+    matesEditor: matesEditor1,
     lattice: lattice1,
   },
 } as const;

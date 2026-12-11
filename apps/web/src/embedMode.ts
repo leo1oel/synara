@@ -1695,6 +1695,11 @@ export function applyEmbedTheme(
     "--color-icon-primary": colors.foreground,
     "--color-icon-secondary": colors.muted,
     "--color-border": colors.border,
+    // Upstream derives these grays from its own theme; follow the host's border roles instead
+    // so tool-call trunks, header rules and separators match the rest of Lattice.
+    "--color-border-light": colors.border,
+    "--color-border-heavy": colors.strongBorder,
+    "--color-border-opaque": colors.border,
     "--background": colors.background,
     "--foreground": colors.foreground,
     "--card": colors.surface,

@@ -602,8 +602,9 @@ describe("MessagesTimeline", () => {
 
     expect(markup).toContain("flex w-full justify-end");
     expect(markup).toContain("group flex flex-col items-end gap-px max-w-[80%]");
+    expect(markup).toContain("w-max max-w-full min-w-0 self-end");
     expect(markup).toContain(
-      "w-max max-w-full min-w-0 self-end bg-[var(--app-user-message-background)]",
+      "[html[data-synara-embed=true]_&amp;]:bg-[var(--app-user-message-background)]",
     );
     expect(markup).toContain("rounded-[var(--radius-user-message)]");
     expect(markup).toContain("chat-user-message-bubble");
@@ -1774,9 +1775,9 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    expect(markup).toContain(
-      '<span data-work-entry-display-text="true">1 of 3 tasks Run verification</span>',
-    );
+    expect(markup).toContain('data-task-list-card="true"');
+    expect(markup).toContain(">1 of 3 tasks</p>");
+    expect(markup).toContain('aria-label="Implement inline editing: completed"');
   });
 
   it("keeps a Claude agent task to one plain line without rendering its Markdown", async () => {
@@ -2979,7 +2980,7 @@ describe("MessagesTimeline", () => {
     expect(failedArgsMarkup).toContain("Invalid params");
   });
 
-  it("keeps Synara tool calls and adds a thread creation recap at the end of the turn", async () => {
+  it("keeps Synara tool calls and shows the created threads while the turn runs, after it stops and at its end", async () => {
     const { MessagesTimeline } = await import("./MessagesTimeline");
     const assistantMessageId = MessageId.makeUnsafe("message-synara-recap");
     const workEntries = [
@@ -3048,9 +3049,16 @@ describe("MessagesTimeline", () => {
       />,
     );
     // Mid-turn the finished call waits in the working row's claim until text
-    // settles it; the recap card is reserved for the end of the turn.
+    // settles it; the created threads already show, live, under it.
     expect(liveMarkup).toContain('data-working-state="thinking"');
-    expect(liveMarkup).not.toContain('data-synara-thread-creation-card="true"');
+    expect(liveMarkup).toContain('data-synara-thread-creation-card="true"');
+
+    // A turn stopped right after the call, with no answer, still shows them.
+    const stoppedMarkup = renderToStaticMarkup(
+      <MessagesTimeline {...baseProps} timelineEntries={[...workEntries]} />,
+    );
+    expect(stoppedMarkup).toContain('data-synara-thread-creation-card="true"');
+    expect(stoppedMarkup).toContain("Explain the repository with Terra");
 
     const markup = renderToStaticMarkup(
       <MessagesTimeline
@@ -3078,8 +3086,8 @@ describe("MessagesTimeline", () => {
     // turn header disclosure; the recap is an additional final artifact.
     expect(markup).toContain(TURN_HEADER_MARKER);
     expect(markup).toContain('data-synara-thread-creation-card="true"');
-    expect(markup).toContain("2 threads created");
-    expect(markup).toContain("2/2 requested threads created");
+    expect(markup.split('data-synara-thread-creation-card="true"')).toHaveLength(2);
+    expect(markup).toContain("2 threads");
     expect(markup).toContain("Explain the repository with Terra");
     expect(markup).toContain("Explain the repository with Claude");
     expect(markup).toContain("GPT-5.6 Terra");

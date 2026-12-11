@@ -156,7 +156,7 @@ export function SkillsSettingsPanel() {
     } else {
       next.add(key);
     }
-    const disabled = [...next].sort();
+    const disabled = [...next].toSorted();
     if (latestSettings) {
       queryClient.setQueryData(serverQueryKeys.settings(), {
         ...latestSettings,

@@ -26,6 +26,7 @@ import {
   normalizeClaudeModelSlugForCliVersion,
   normalizeGrokModelOptions,
   normalizeModelSlug,
+  normalizeStoredModelSlug,
   normalizeOmpModelOptions,
   resolveModelSlugForProvider,
   resolveSelectableModel,
@@ -561,7 +562,7 @@ export function normalizeModelSelection(
     : hasLegacyAntigravityEffort
       ? antigravityLegacyMatch[1]!.trim()
       : rawModel;
-  const model = normalizeModelSlug(normalizedRawModel, provider);
+  const model = normalizeStoredModelSlug(normalizedRawModel, provider);
   if (!model) {
     return null;
   }
@@ -802,7 +803,10 @@ export function deriveEffectiveComposerModelState(rawInput: {
   projectModelSelection: ModelSelection | null | undefined;
   customModelsByProvider: Record<ProviderKind, readonly string[]>;
   availableModelOptionsByProvider?: Partial<
-    Record<ProviderKind, ReadonlyArray<{ slug: string; name: string }>>
+    Record<
+      ProviderKind,
+      ReadonlyArray<{ slug: string; name: string; aliases?: ReadonlyArray<string> }>
+    >
   >;
   /** The selected Claude instance's installed Claude Code version, when known. */
   claudeCliVersion?: string | null | undefined;
@@ -813,7 +817,11 @@ export function deriveEffectiveComposerModelState(rawInput: {
   const withClaudeAliasResolved = (
     selection: ModelSelection | null | undefined,
   ): ModelSelection | null | undefined =>
-    selection?.provider === "claudeAgent"
+    // Discovery says which model this CLI runs for an alias, so it outranks the version table.
+    selection?.provider === "claudeAgent" &&
+    !rawInput.availableModelOptionsByProvider?.claudeAgent?.some((option) =>
+      option.aliases?.includes(selection.model.trim().toLowerCase()),
+    )
       ? {
           ...selection,
           model:

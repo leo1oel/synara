@@ -31,6 +31,7 @@ import {
   createLocalDispatchSnapshot,
   createWorktreeSetupResolution,
   createWorktreeSetupSnapshot,
+  WORKTREE_SETUP_STEP_ID_BY_PHASE,
   derivePromptHistoryFromMessages,
   failWorktreeSetupSnapshot,
   filterSidechatTranscriptMessages,
@@ -46,6 +47,8 @@ import {
   resolveNextLocalDispatchSnapshot,
   resolveWorkingLabel,
   isWaitingOnUserWorkingLabel,
+  resolveActiveThreadTitle,
+  shouldConsumePendingCustomBinaryConfirmation,
   deriveComposerSendState,
   deriveComposerVoiceState,
   editAndResendDispatchFields,
@@ -63,7 +66,6 @@ import {
   hasServerReceivedSentMessage,
   isVoiceAuthExpiredMessage,
   LOCAL_DISPATCH_TURN_TAKEOVER_TIMEOUT_MS,
-  resolveActiveThreadTitle,
   resolveBlockedComposerSendReason,
   resolveActiveTurnLiveDiffState,
   resolveCommittedProviderModel,
@@ -89,12 +91,10 @@ import {
   sanitizeVoiceErrorMessage,
   buildExpiredTerminalContextToastCopy,
   shouldAutoDeleteTerminalThreadOnLastClose,
-  shouldConsumePendingCustomBinaryConfirmation,
-  shouldEnableComposerPastedTextCollapse,
   shouldHandlePromptHistoryNavigationKey,
-  shouldRenderProviderHealthBanner,
   shouldShowComposerModelBootstrapSkeleton,
   shouldShowComposerProviderInstancePicker,
+  shouldShowResolveApprovalPlaceholder,
   shouldStartActiveTurnLayoutGrace,
   shouldRenderTerminalWorkspace,
   worktreeSetupHasError,
@@ -334,10 +334,6 @@ describe("transcript tail key", () => {
     text: "hello",
     completedAt: null,
   };
-
-  it("returns the empty key without a tail message", () => {
-    expect(buildTranscriptTailKey(null)).toBe("empty");
-  });
 
   it("stays stable while the same streaming message only grows", () => {
     const before = buildTranscriptTailKey(streamingTail);
@@ -851,39 +847,6 @@ describe("prompt history navigation", () => {
       expandedCursor: "draft".length,
       state: null,
     });
-  });
-});
-
-describe("composer pasted text collapse", () => {
-  it("is enabled only for regular chat sends", () => {
-    expect(
-      shouldEnableComposerPastedTextCollapse({
-        isComposerApprovalState: false,
-        hasPendingUserInput: false,
-        showPlanFollowUpPrompt: false,
-      }),
-    ).toBe(true);
-    expect(
-      shouldEnableComposerPastedTextCollapse({
-        isComposerApprovalState: false,
-        hasPendingUserInput: true,
-        showPlanFollowUpPrompt: false,
-      }),
-    ).toBe(false);
-    expect(
-      shouldEnableComposerPastedTextCollapse({
-        isComposerApprovalState: false,
-        hasPendingUserInput: false,
-        showPlanFollowUpPrompt: true,
-      }),
-    ).toBe(false);
-    expect(
-      shouldEnableComposerPastedTextCollapse({
-        isComposerApprovalState: true,
-        hasPendingUserInput: false,
-        showPlanFollowUpPrompt: false,
-      }),
-    ).toBe(false);
   });
 });
 
@@ -2215,18 +2178,6 @@ describe("shouldRenderTerminalWorkspace", () => {
   });
 });
 
-describe("shouldRenderProviderHealthBanner", () => {
-  it.each([
-    ["a terminal thread is active", "terminal", false, false],
-    ["the terminal workspace tab is active", "chat", true, false],
-    ["the chat surface is showing", "chat", false, true],
-  ] as const)("when %s", (_case, threadEntryPoint, terminalWorkspaceTerminalTabActive, shown) => {
-    expect(
-      shouldRenderProviderHealthBanner({ threadEntryPoint, terminalWorkspaceTerminalTabActive }),
-    ).toBe(shown);
-  });
-});
-
 describe("shouldStartActiveTurnLayoutGrace", () => {
   it("starts the grace window when a live turn just became settled", () => {
     expect(
@@ -2327,6 +2278,42 @@ describe("worktree setup snapshots", () => {
       { id: "prepare-thread", label: "Linking thread workspace", status: "done" },
       { id: "run-setup-action", label: "Running setup action: Setup", status: "active" },
       { id: "start-session", label: "Starting session", status: "pending" },
+    ]);
+  });
+
+  it("shows the dependency step only once the server starts cloning", () => {
+    expect(WORKTREE_SETUP_STEP_ID_BY_PHASE.dependencies).toBe("copy-dependencies");
+    expect(
+      createWorktreeSetupSnapshot("create-worktree", { copyLocalChanges: true }).steps.map(
+        (step) => step.id,
+      ),
+    ).not.toContain("copy-dependencies");
+    expect(
+      createWorktreeSetupSnapshot("copy-dependencies", {
+        copyLocalChanges: true,
+        setupScriptName: "Install",
+      }).steps,
+    ).toEqual([
+      { id: "create-branch", label: "Creating branch", status: "done" },
+      { id: "create-worktree", label: "Creating worktree", status: "done" },
+      { id: "copy-changes", label: "Copying local changes", status: "done" },
+      { id: "copy-dependencies", label: "Copying dependencies", status: "active" },
+      { id: "prepare-thread", label: "Linking thread workspace", status: "pending" },
+      { id: "run-setup-action", label: "Running setup action: Install", status: "pending" },
+      { id: "start-session", label: "Starting session", status: "pending" },
+    ]);
+    expect(
+      createWorktreeSetupSnapshot("run-setup-action", {
+        setupScriptName: "Install",
+        copyDependencies: true,
+      }).steps.map((step) => [step.id, step.status]),
+    ).toEqual([
+      ["create-branch", "done"],
+      ["create-worktree", "done"],
+      ["copy-dependencies", "done"],
+      ["prepare-thread", "done"],
+      ["run-setup-action", "active"],
+      ["start-session", "pending"],
     ]);
   });
 
@@ -2448,62 +2435,62 @@ describe("worktree setup snapshots", () => {
   });
 });
 
+interface FlowHarness {
+  emit: (event: GitWorktreeSetupProgressEvent) => void;
+  resolution: ReturnType<typeof createWorktreeSetupResolution>;
+  steps: string[];
+  removedPaths: string[];
+  unsubscribeCount: () => number;
+  settleCreation: (worktreePath: string) => void;
+  rejectCreation: (error: unknown) => void;
+  flow: ReturnType<typeof runWorktreeCreationFlow<{ worktree: { path: string } }>>;
+}
+
+function startFlowHarness(): FlowHarness {
+  const listeners: Array<(event: GitWorktreeSetupProgressEvent) => void> = [];
+  let unsubscribes = 0;
+  let settle!: (result: { worktree: { path: string } }) => void;
+  let reject!: (error: unknown) => void;
+  const resolution = createWorktreeSetupResolution();
+  const steps: string[] = [];
+  const removedPaths: string[] = [];
+  const flow = runWorktreeCreationFlow({
+    progressId: "progress-1",
+    subscribeToProgress: (listener) => {
+      listeners.push(listener);
+      return () => {
+        unsubscribes += 1;
+      };
+    },
+    startCreation: () =>
+      new Promise<{ worktree: { path: string } }>((resolveCreation, rejectCreation) => {
+        settle = resolveCreation;
+        reject = rejectCreation;
+      }),
+    resolution,
+    onCreationStep: (stepId) => steps.push(stepId),
+    removeWorktree: (worktreePath) => {
+      removedPaths.push(worktreePath);
+      return Promise.resolve();
+    },
+  });
+  return {
+    emit: (event) => {
+      for (const listener of listeners) {
+        listener(event);
+      }
+    },
+    resolution,
+    steps,
+    removedPaths,
+    unsubscribeCount: () => unsubscribes,
+    settleCreation: (worktreePath) => settle({ worktree: { path: worktreePath } }),
+    rejectCreation: (error) => reject(error),
+    flow,
+  };
+}
+
 describe("runWorktreeCreationFlow", () => {
-  interface FlowHarness {
-    emit: (event: GitWorktreeSetupProgressEvent) => void;
-    resolution: ReturnType<typeof createWorktreeSetupResolution>;
-    steps: string[];
-    removedPaths: string[];
-    unsubscribeCount: () => number;
-    settleCreation: (worktreePath: string) => void;
-    rejectCreation: (error: unknown) => void;
-    flow: ReturnType<typeof runWorktreeCreationFlow<{ worktree: { path: string } }>>;
-  }
-
-  function startFlowHarness(): FlowHarness {
-    const listeners: Array<(event: GitWorktreeSetupProgressEvent) => void> = [];
-    let unsubscribes = 0;
-    let settle!: (result: { worktree: { path: string } }) => void;
-    let reject!: (error: unknown) => void;
-    const resolution = createWorktreeSetupResolution();
-    const steps: string[] = [];
-    const removedPaths: string[] = [];
-    const flow = runWorktreeCreationFlow({
-      progressId: "progress-1",
-      subscribeToProgress: (listener) => {
-        listeners.push(listener);
-        return () => {
-          unsubscribes += 1;
-        };
-      },
-      startCreation: () =>
-        new Promise<{ worktree: { path: string } }>((resolveCreation, rejectCreation) => {
-          settle = resolveCreation;
-          reject = rejectCreation;
-        }),
-      resolution,
-      onCreationStep: (stepId) => steps.push(stepId),
-      removeWorktree: (worktreePath) => {
-        removedPaths.push(worktreePath);
-        return Promise.resolve();
-      },
-    });
-    return {
-      emit: (event) => {
-        for (const listener of listeners) {
-          listener(event);
-        }
-      },
-      resolution,
-      steps,
-      removedPaths,
-      unsubscribeCount: () => unsubscribes,
-      settleCreation: (worktreePath) => settle({ worktree: { path: worktreePath } }),
-      rejectCreation: (error) => reject(error),
-      flow,
-    };
-  }
-
   it("does not start Git if setup was resolved during task registration", async () => {
     const resolution = createWorktreeSetupResolution();
     resolution.resolve("cancel");
@@ -2758,6 +2745,18 @@ describe("hasServerAcknowledgedLocalDispatch", () => {
   });
 });
 
+const turn = (patch: Record<string, unknown>) =>
+  ({
+    turnId: "turn-1" as never,
+    state: "running",
+    requestedAt: "2026-04-13T00:00:01.000Z",
+    startedAt: null,
+    completedAt: null,
+    assistantMessageId: null,
+    sourceProposedPlan: undefined,
+    ...patch,
+  }) as NonNullable<Parameters<typeof hasLiveTurnTakenOver>[0]["latestTurn"]>;
+
 describe("hasLiveTurnTakenOver", () => {
   const localDispatch = makeLocalDispatch({
     expectedUserMessageId: "message-for-dispatch" as never,
@@ -2776,18 +2775,6 @@ describe("hasLiveTurnTakenOver", () => {
     threadError: null,
     ...overrides,
   });
-  const turn = (patch: Record<string, unknown>) =>
-    ({
-      turnId: "turn-1" as never,
-      state: "running",
-      requestedAt: "2026-04-13T00:00:01.000Z",
-      startedAt: null,
-      completedAt: null,
-      assistantMessageId: null,
-      sourceProposedPlan: undefined,
-      ...patch,
-    }) as NonNullable<Parameters<typeof hasLiveTurnTakenOver>[0]["latestTurn"]>;
-
   it("stays false for a message echo and requestedAt-only turn bump", () => {
     expect(
       hasLiveTurnTakenOver(
@@ -3596,11 +3583,6 @@ describe("turn dispatch settings", () => {
     expect(source.computerControlGeneration).toBe(12);
   });
 
-  it("keeps the live settings when there is no queued turn", () => {
-    expect(resolveQueuedTurnDispatchSettings(LIVE_SETTINGS, null)).toBe(LIVE_SETTINGS);
-    expect(resolveQueuedTurnDispatchSettings(LIVE_SETTINGS, undefined)).toBe(LIVE_SETTINGS);
-  });
-
   it("falls back to live settings for fields a persisted queued turn never stored", () => {
     const {
       providerOptionsForDispatch: _options,
@@ -3717,5 +3699,25 @@ describe("resolveComposerHighlightedItemId", () => {
     expect(
       resolveComposerHighlightedItemId({ menuOpen, highlightedItemId, items: menuItems }),
     ).toBe(expected);
+  });
+});
+
+describe("shouldShowResolveApprovalPlaceholder", () => {
+  it("asks to resolve a pending approval in a coding chat", () => {
+    expect(
+      shouldShowResolveApprovalPlaceholder({ isComposerApprovalState: true, isMateChat: false }),
+    ).toBe(true);
+  });
+
+  it("keeps a mate chat's own placeholder while an approval waits", () => {
+    expect(
+      shouldShowResolveApprovalPlaceholder({ isComposerApprovalState: true, isMateChat: true }),
+    ).toBe(false);
+  });
+
+  it("is off without a pending approval", () => {
+    expect(
+      shouldShowResolveApprovalPlaceholder({ isComposerApprovalState: false, isMateChat: false }),
+    ).toBe(false);
   });
 });

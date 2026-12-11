@@ -6,8 +6,10 @@ import { fileURLToPath } from "node:url";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
 import { Effect, Layer, Result } from "effect";
-import { describe, expect, test } from "vitest";
+import { afterAll, afterEach, describe, expect, test, vi } from "vitest";
 
+import { ServerConfig } from "../../config.ts";
+import { buildAntigravityAcpSpawnInput } from "../../provider/acp/AntigravityAcpSupport.ts";
 import { TextGeneration } from "../Services/TextGeneration.ts";
 import {
   AntigravityTextGenerationLive,
@@ -20,6 +22,12 @@ const mockAgentPath = path.join(__dirname, "../../../scripts/acp-mock-agent.ts")
 
 const AntigravityTextGenerationTestLayer = AntigravityTextGenerationLive.pipe(
   Layer.provideMerge(NodeServices.layer),
+  Layer.provideMerge(
+    Layer.succeed(ServerConfig, {
+      homeDir: os.homedir(),
+      stateDir: path.join(os.tmpdir(), "synara-antigravity-text-state"),
+    } as any),
+  ),
 );
 
 // The mock reports mode and model as config options and offers a Plan mode,
@@ -104,19 +112,39 @@ const textTask = (agyPath: string, prompt = "Proofread: Teh cat sat.") =>
   });
 
 describe("resolveAntigravitySettings", () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), "synara-antigravity-text-settings-"));
+  afterAll(() => rmSync(stateDir, { recursive: true, force: true }));
+  afterEach(() => vi.unstubAllEnvs());
+
   test("keeps the instance's binary and environment and turns off updates and browsers", () => {
-    expect(
-      resolveAntigravitySettings({
-        antigravity: { binaryPath: "/opt/agy", environment: { GEMINI_API_KEY: "test-key" } },
-      }),
-    ).toEqual({
-      binaryPath: "/opt/agy",
-      environment: {
-        GEMINI_API_KEY: "test-key",
-        AGY_CLI_DISABLE_AUTO_UPDATE: "true",
-        NO_BROWSER: "true",
-      },
+    const settings = resolveAntigravitySettings(
+      { antigravity: { binaryPath: "/opt/agy", environment: { GEMINI_API_KEY: "test-key" } } },
+      { homeDir: os.homedir(), stateDir },
+    );
+    const spawn = buildAntigravityAcpSpawnInput(settings, "/workspace");
+
+    expect(spawn.command).toBe("/opt/agy");
+    expect(spawn.env).toMatchObject({
+      PATH: process.env.PATH,
+      GEMINI_API_KEY: "test-key",
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+      NO_BROWSER: "true",
     });
+  });
+
+  // A text task on a second account must stay inside that account, like a chat on it.
+  test("isolates a non-default account from the server's own sign-in", () => {
+    vi.stubEnv("GEMINI_API_KEY", "ambient-key");
+    const { baseEnvironment } = resolveAntigravitySettings(
+      undefined,
+      { homeDir: os.homedir(), stateDir },
+      "antigravity_work",
+    );
+
+    expect(baseEnvironment?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true");
+    expect(baseEnvironment?.HOME?.startsWith(stateDir)).toBe(true);
+    expect(baseEnvironment?.GEMINI_API_KEY).toBeUndefined();
+    expect(baseEnvironment?.NO_BROWSER).toBe("true");
   });
 });
 

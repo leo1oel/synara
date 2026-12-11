@@ -348,7 +348,6 @@
   "latticeReadsPullRequestsThroughTheGitHub": "Lattice reads pull requests through the GitHub CLI. Install it in Terminal",
   "latticeReadsPullRequestsThroughTheGitHub2": "Lattice reads pull requests through the GitHub CLI. Run this once in Terminal",
   "latticeReceivedARequestFromThisAgent": "Lattice received a request from this agent. Setup is complete.",
-  "latticeTasks": "Lattice tasks",
   "latticeWillSaveThisAs": "Lattice will save this as “{{generatedId}}”.",
   "latticeWillShowConnectedAfterTheAgent": "Lattice will show Connected after the agent makes its first request.",
   "launched1Subagent": "launched 1 subagent",
@@ -984,5 +983,12 @@
   "proofreadingFollowsTheGitWritingModelEffortAndSpeed": "Proofreading follows the Git writing model, and its effort and speed, until you choose a proofreading model.",
   "gitWriting": "Git writing",
   "proofreading": "Proofreading",
-  "compileRepair": "Compile repair"
+  "compileRepair": "Compile repair",
+  "installedStatus": "Installed",
+  "claudeArtifactsDescription": "Claude Code keeps Artifacts off in embedded sessions. Turn this on so <design>/design</design> and <slides>/slides</slides> publish to claude.ai. Needs a claude.ai login on a Pro, Max, Team or Enterprise plan, and applies to new sessions.",
+  "claudeArtifactsLabel": "Artifacts, /design and /slides",
+  "claudeArtifactsOffDetail": "/{{command}} needs Claude Artifacts, which are off in Synara sessions by default. Turn on \"Artifacts, /design and /slides\" in Settings → Providers → Claude, then start a new session.",
+  "delegatedTasks_count_one": "{{count}} task",
+  "delegatedTasks_count_other": "{{count}} tasks",
+  "requestedTasksCreated": "{{value0}}/{{value1}} requested tasks created"
 }

@@ -90,6 +90,7 @@ import {
   type ProviderVisibilityOption,
 } from "./providerInstallSettings";
 import { ProviderUpdateAction } from "./ProviderUpdateAction";
+import { TurnIdleTimeoutRow } from "./TurnIdleTimeoutRow";
 import {
   providerStatusDisplayName,
   providerUpdateFailureMessage,
@@ -260,12 +261,13 @@ function SynaraProvidersSettingsPanel({
       if (providerEnablementMutationInFlightRef.current) return;
       providerEnablementMutationInFlightRef.current = true;
       setProviderEnablementMutationPending(true);
-      try {
+      // `.finally` instead of try/finally: React Compiler skips components that use it.
+      await (async () => {
         await writeServerDisabledProviders(queryClient, nextDisabledProviders);
-      } finally {
+      })().finally(() => {
         providerEnablementMutationInFlightRef.current = false;
         setProviderEnablementMutationPending(false);
-      }
+      });
     },
     [queryClient],
   );
@@ -371,12 +373,13 @@ function SynaraProvidersSettingsPanel({
     if (refreshProvidersInFlightRef.current) return;
     refreshProvidersInFlightRef.current = true;
     setRefreshingProviders(true);
-    try {
+    // `.finally` instead of try/finally: React Compiler skips components that use it.
+    await (async () => {
       await refreshProviderStatuses();
-    } finally {
+    })().finally(() => {
       refreshProvidersInFlightRef.current = false;
       setRefreshingProviders(false);
-    }
+    });
   };
 
   const renderDisabledProviderRow = (option: ProviderVisibilityOption) => (
@@ -525,6 +528,10 @@ function SynaraProvidersSettingsPanel({
       </div>
 
       <SettingsSection title="settings:performance">
+        <TurnIdleTimeoutRow
+          value={settings.turnIdleTimeout}
+          onChange={(turnIdleTimeout) => updateSettings({ turnIdleTimeout })}
+        />
         <SettingsRow
           id="setting-keep-synara-responsive"
           title="settings:keepSynaraResponsive"

@@ -5,7 +5,7 @@ import {
   type ExternalMcpCreateIntegrationResult,
 } from "@synara/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import { DisclosureChevron } from "~/components/ui/DisclosureChevron";
@@ -14,6 +14,7 @@ import { Input } from "~/components/ui/input";
 import { Switch } from "~/components/ui/switch";
 import { toastManager } from "~/components/ui/toast";
 import { copyTextToClipboard } from "~/hooks/useCopyToClipboard";
+import { useNowMs } from "~/hooks/useNowMs";
 import { cn, getNavigatorPlatform } from "~/lib/utils";
 import { ensureNativeApi } from "~/nativeApi";
 import {
@@ -60,7 +61,7 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
   const [allowFullAccess, setAllowFullAccess] = useState(false);
   const [allowComputerControl, setAllowComputerControl] = useState(false);
   const [setup, setSetup] = useState<ExternalMcpCreateIntegrationResult | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const nowMs = useNowMs(props.active);
   const displayLocale = getFormatLocale() === "zh-CN" ? "zh-CN" : "en";
   const neverLabel = t("settings:detail_never");
 
@@ -75,13 +76,6 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
         }),
     );
   };
-
-  useEffect(() => {
-    if (!props.active) return;
-    setNowMs(Date.now());
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, [props.active]);
 
   const integrationsQuery = useQuery({
     queryKey: INTEGRATIONS_QUERY_KEY,
@@ -366,7 +360,7 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
                       className={cn(
                         "flex cursor-pointer items-center justify-between gap-3 rounded-lg border px-3 py-2 text-ui leading-snug transition-colors",
                         checked
-                          ? "border-foreground/30 bg-[var(--color-background-button-secondary)]"
+                          ? "border-[color:var(--color-border-heavy)] bg-[var(--color-background-button-secondary)]"
                           : "border-[color:var(--color-border)]",
                       )}
                     >

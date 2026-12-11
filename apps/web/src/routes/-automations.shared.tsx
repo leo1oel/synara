@@ -803,8 +803,7 @@ export function useAutomations(onRunStarted?: (threadId: ThreadId) => void) {
 }
 
 /** Subtle labeled pill used in the automation composer toolbar. */
-const CHIP_CLASS =
-  "gap-1.5 rounded-lg px-2 font-normal text-[var(--color-text-foreground-secondary)]";
+const CHIP_CLASS = "gap-1.5 rounded-lg px-2 font-normal text-muted-foreground";
 type CadenceOption = { readonly value: string; readonly label: string };
 
 /** Heartbeat run-count presets ("" = unlimited). */
@@ -1435,7 +1434,7 @@ export function AutomationDialog({
                     size="icon-sm"
                     aria-label={t("automation:runMode")}
                     title={t("automation:runMode")}
-                    className="rounded-lg text-[var(--color-text-foreground-secondary)]"
+                    className="rounded-lg text-muted-foreground"
                   />
                 }
               >
@@ -1555,7 +1554,7 @@ export function AutomationDialog({
                     size="icon-sm"
                     aria-label={t("automation:permissions_label")}
                     title={t("automation:permissions_label")}
-                    className="rounded-lg text-[var(--color-text-foreground-secondary)]"
+                    className="rounded-lg text-muted-foreground"
                   />
                 }
               >

@@ -243,10 +243,13 @@ export function GitHubInboxFilterBar({
 }) {
   const { t } = useTranslation();
 
-  const sortLabel = t(SORT_OPTIONS.find((option) => option.value === sort)!.labelKey);
+  const sortLabel = t(
+    (SORT_OPTIONS.find((option) => option.value === sort) ?? SORT_OPTIONS[0]!).labelKey,
+  );
   const involvement =
     INVOLVEMENT_OPTIONS.find((option) => option.value === filters.involvement) ??
     INVOLVEMENT_OPTIONS[0]!;
+  const selectedProjectIds = new Set(filters.projectIds);
   const toggleProject = (projectId: ProjectId) =>
     !projectLocked &&
     onProjectIdsChange(
@@ -368,7 +371,7 @@ export function GitHubInboxFilterBar({
                   projectOptions.map((option) => (
                     <MenuCheckboxItem
                       key={option.id}
-                      checked={filters.projectIds.includes(option.id)}
+                      checked={selectedProjectIds.has(option.id)}
                       onCheckedChange={() => toggleProject(option.id)}
                     >
                       <span className="min-w-0 truncate">{option.name}</span>

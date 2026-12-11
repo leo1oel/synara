@@ -216,12 +216,7 @@ export function RuntimeUsageControls({
     : "";
   const hideLabel = hideLabelProp ?? false;
   return (
-    <div
-      className={cn(
-        "flex items-center gap-1.5 text-[var(--color-text-foreground-secondary)]",
-        className,
-      )}
-    >
+    <div className={cn("flex items-center gap-1.5 text-muted-foreground", className)}>
       {runtimeMode && onRuntimeModeChange ? (
         <Menu>
           <MenuTrigger
@@ -255,6 +250,7 @@ export function RuntimeUsageControls({
                 {runtimeModePending ? t("common:nextTurn") : ""}
               </span>
               <ChevronDownIcon
+                data-slot="chevron"
                 className={cn(
                   "size-3 shrink-0 opacity-70",
                   hideLabel ? "hidden" : "@max-[480px]:hidden",
@@ -572,10 +568,7 @@ export default function BranchToolbar({
                     <span className="min-w-0 flex-1 truncate">
                       {t("common:rateLimitsRemaining")}
                     </span>
-                    <DisclosureChevron
-                      open={rateLimitsOpen}
-                      className="text-[var(--color-text-foreground-secondary)]"
-                    />
+                    <DisclosureChevron open={rateLimitsOpen} className="text-muted-foreground" />
                   </MenuItem>
                   <CollapsiblePanel>
                     <ProviderUsagePanelContent
@@ -604,7 +597,7 @@ export default function BranchToolbar({
             />
           </div>
         ) : (
-          <span className="inline-flex items-center gap-2 px-1.5 text-ui-sm font-normal text-[var(--color-text-foreground-secondary)]">
+          <span className="inline-flex items-center gap-2 px-1.5 text-ui-sm font-normal text-muted-foreground">
             <WorktreeGlyph className="size-3.5" />
             {environmentPresentation.shortLabel}
           </span>

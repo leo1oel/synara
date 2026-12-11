@@ -53,7 +53,7 @@ import { Data, Effect, FileSystem, Layer, Option, ServiceMap } from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { resolveAttachmentPath } from "./attachmentStore.ts";
-import { copyLiveDatabase } from "./betaImport.ts";
+import { copyLiveDatabase } from "./liveDatabaseCopy.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./orchestration/Layers/ProjectionSnapshotQuery.ts";
 import { OrchestrationEngineService } from "./orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -250,7 +250,7 @@ export const importThreadsFromHome = Effect.fn("importThreadsFromHome")(function
     prefix: ".thread-home-import-",
   });
   const copyStartedAt = Date.now();
-  const stagedDbPath = yield* Effect.try({
+  const stagedDbPath = yield* Effect.tryPromise({
     try: () => copyLiveDatabase(sourceDbPath, join(stagingDir, "source")),
     catch: (cause) =>
       new ThreadHomeImportError({ message: "Failed to copy the source database", cause }),

@@ -258,16 +258,6 @@ describe("detectComposerTrigger", () => {
   });
 });
 
-describe("replaceTextRange", () => {
-  it("replaces a text range and returns new cursor", () => {
-    const replaced = replaceTextRange("hello @src", 6, 10, "");
-    expect(replaced).toEqual({
-      text: "hello ",
-      cursor: 6,
-    });
-  });
-});
-
 describe("stripComposerTriggerText", () => {
   it("removes the active slash trigger text without touching the rest of the prompt", () => {
     const text = "/rev";

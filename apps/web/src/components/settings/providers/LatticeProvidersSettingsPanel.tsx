@@ -101,6 +101,7 @@ import {
 } from "./providerInstallSettings";
 import type { ProvidersSettingsPanelProps } from "./ProvidersSettingsPanel";
 import { ProviderUpdateAction } from "./ProviderUpdateAction";
+import { TurnIdleTimeoutRow } from "./TurnIdleTimeoutRow";
 import {
   formatProviderVersion,
   providerStatusDisplayName,
@@ -173,7 +174,7 @@ function SortableProviderVisibilityRow(props: {
             {isChecking
               ? t("chat:providerModelPicker_checking_command")
               : isAvailable
-                ? t("settings:installed")
+                ? t("lattice:installedStatus")
                 : runtimeInstall
                   ? providerRuntimeInstallLabel(t, runtimeInstall)
                   : t("lattice:cLINotInstalled")}
@@ -728,6 +729,11 @@ export function LatticeProvidersSettingsPanel({
       <div className={SETTINGS_PANEL_SECTION_GAP_CLASS_NAME}>
         <SettingsSection title={t("settings:performance")}>
           <UsageLimitRecoverySetting />
+          <TurnIdleTimeoutRow
+            id="setting-turn-idle-timeout"
+            value={settings.turnIdleTimeout}
+            onChange={(turnIdleTimeout) => updateSettings({ turnIdleTimeout })}
+          />
           <SettingsRow
             id="setting-keep-synara-responsive"
             title={t("settings:keepSynaraResponsive")}

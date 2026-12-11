@@ -193,6 +193,12 @@ export const GENERATED_SETTINGS_SEARCH_ROWS: readonly GeneratedSettingsSearchRow
     description: "settings:asciiBackgroundDescription",
   },
   {
+    target: "setting-empty-chat-backdrop-intensity",
+    section: "appearance",
+    title: "settings:emptyChatBackdropIntensity",
+    description: "settings:emptyChatBackdropIntensityDescription",
+  },
+  {
     target: "setting-message-trail-sound",
     section: "appearance",
     title: "settings:messageTrailSound",
@@ -289,10 +295,22 @@ export const GENERATED_SETTINGS_SEARCH_ROWS: readonly GeneratedSettingsSearchRow
     description: "settings:showEffortAsASliderAtTheBottomOf",
   },
   {
+    target: "setting-effort-bars",
+    section: "behavior",
+    title: "settings:effortDisplay",
+    description: "settings:effortDisplayDescription",
+  },
+  {
     target: "setting-composer-suggestions",
     section: "behavior",
     title: "settings:showSuggestions",
     description: "settings:afterAReplyFinishesShowAPredictedNextMessage",
+  },
+  {
+    target: "setting-inbox-chat-recaps",
+    section: "behavior",
+    title: "settings:inboxChatRecaps",
+    description: "settings:inboxChatRecapsDescription",
   },
   {
     target: "setting-diff-layout",
@@ -526,7 +544,7 @@ export const GENERATED_SETTINGS_SEARCH_ROWS: readonly GeneratedSettingsSearchRow
     target: "setting-cursor-colors",
     section: "computer",
     title: "settings:cursorColors",
-    description: "settings:theAgentPointerIsStockMonochromeByDefaultLike",
+    description: "settings:theAgentPointerFollowsYourThemeAccentByDefault",
   },
   {
     target: "setting-preview",

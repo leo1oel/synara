@@ -46,6 +46,7 @@ import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Menu, MenuGroup, MenuGroupLabel } from "../ui/menu";
 import { Skeleton } from "../ui/skeleton";
+import { ComposerEffortBars } from "./ComposerEffortBars";
 import { ComposerModelMenuTrigger } from "./ComposerModelMenuTrigger";
 import { ModelCatalogRefresh } from "./ModelCatalogRefresh";
 import {
@@ -78,6 +79,7 @@ import { COMPOSER_PICKER_MODEL_LIST_SCROLL_CLASS_NAME } from "./composerPickerSt
 import {
   getComposerTraitSelection,
   planComposerEffortChange,
+  resolveComposerOrderedEffortLadder,
   resolveComposerTraitStatusLabel,
   showsComposerFastModeBadge,
 } from "./composerTraits";
@@ -127,11 +129,16 @@ type ComposerModelPickerProps = {
   providerInstances?: ReadonlyArray<ProviderModelPickerInstance>;
   selectedProviderInstanceId?: ProviderInstanceId;
   modelOptionsByProviderInstance?: ProviderModelOptionsByProviderInstance;
-  // Narrow-composer degradation: drop the model name (provider icon stays)
-  // and/or the effort/status label; both remain available to assistive tech.
-  hideModelLabel?: boolean;
-  hideStatusLabel?: boolean;
+  // Narrow-composer degradation: the account name collapses to its dot and the
+  // context-window label ("1M") hides; both remain available to assistive tech.
+  // The model and effort names always stay.
+  collapseAccountName?: boolean;
+  hideContextWindowLabel?: boolean;
   contextWindowLabel?: string | null;
+  // Effort bars beside the trigger (on by default; off via the setting or a narrow footer).
+  showEffortBars?: boolean;
+  /** Off drops the effort name while the bars show it; without bars the name stays. */
+  showEffortLabel?: boolean;
   // Set when the thread's provider reported that the requested fast mode is not serving.
   fastModeNotice?: FastModeNotice | null;
   disabled?: boolean;
@@ -328,6 +335,10 @@ export function ComposerModelPicker(props: ComposerModelPickerProps) {
     t,
   );
   const currentStatusLabel = resolveComposerTraitStatusLabel(currentTraitSelection);
+  const effortBarsLadder =
+    (props.showEffortBars ?? true)
+      ? resolveComposerOrderedEffortLadder(currentTraitSelection)
+      : null;
 
   const visibleProviderOptions = resolveVisibleProviderOptions({
     provider: props.provider,
@@ -630,19 +641,39 @@ export function ComposerModelPicker(props: ComposerModelPickerProps) {
         accountName={activeProviderTab?.dotted ? activeProviderTab.name : null}
         accountAccentColor={activeProviderTab?.accentColor}
         modelLabel={composerModelDisplayName(activeProvider, modelLabel)}
-        statusLabel={currentStatusLabel === null ? null : localizeLabel(currentStatusLabel)}
+        statusLabel={
+          effortBarsLadder && props.showEffortLabel === false
+            ? null
+            : currentStatusLabel === null
+              ? null
+              : localizeLabel(currentStatusLabel)
+        }
+        hasTrailingEffortBars={effortBarsLadder !== null}
         contextWindowLabel={activeProvider === "claudeAgent" ? props.contextWindowLabel : null}
         showsFastBadge={showsComposerFastModeBadge(currentTraitSelection)}
         showsUltrafastBadge={currentTraitSelection.ultrafastModeEnabled}
         fastModeNotice={activeProvider === "claudeAgent" ? props.fastModeNotice : null}
-        hideModelLabel={props.hideModelLabel}
-        hideStatusLabel={props.hideStatusLabel}
+        collapseAccountName={props.collapseAccountName}
+        hideContextWindowLabel={props.hideContextWindowLabel}
         disabled={props.disabled}
         isMenuOpen={isMenuOpen}
         openPlaceholderLabel={usesEffortSlider ? t("lattice:selectEffort") : null}
         shortcutLabel={props.shortcutLabel}
         warning={props.warning}
       />
+      {effortBarsLadder ? (
+        <ComposerEffortBars
+          provider={props.provider}
+          providerInstanceId={props.selectedProviderInstanceId}
+          threadId={threadId}
+          model={props.model}
+          modelOptions={props.modelOptions}
+          prompt={props.prompt}
+          selection={currentTraitSelection}
+          ladder={effortBarsLadder}
+          disabled={props.disabled}
+        />
+      ) : null}
       <ComposerPickerMenuPopup
         align="start"
         side="top"

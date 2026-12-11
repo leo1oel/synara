@@ -89,6 +89,11 @@ export function makeAccountRpcHandlers({ accountSession, openBrowser }: AccountR
           ),
         ),
       ),
+    [WS_METHODS.accountRecordOpening]: () =>
+      ownerSensitiveAccountRpc(
+        () => Effect.tryPromise(() => accountSession.recordOpening()),
+        "Could not report an app opening",
+      ),
     [WS_METHODS.accountBillingStatus]: () =>
       ownerSensitiveAccountRpc(
         () =>

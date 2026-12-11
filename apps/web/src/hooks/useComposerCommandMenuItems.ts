@@ -388,6 +388,7 @@ export function useComposerCommandMenuItems(input: {
   canOfferForkCommand: boolean;
   canOfferSideCommand: boolean;
   canOfferExportCommand: boolean;
+  canOfferDesignCommand: boolean;
   surfaceAppSlashCommands?: ReadonlySet<string>;
   /** Artifact publishing state reported by provider command discovery. */
   providerArtifacts?: ProviderArtifactsState | undefined;
@@ -418,6 +419,7 @@ export function useComposerCommandMenuItems(input: {
     canOfferForkCommand,
     canOfferSideCommand,
     canOfferExportCommand,
+    canOfferDesignCommand,
     surfaceAppSlashCommands,
     providerArtifacts,
     dynamicAgents,
@@ -546,6 +548,7 @@ export function useComposerCommandMenuItems(input: {
       canOfferForkCommand,
       canOfferSideCommand,
       canOfferExportCommand,
+      canOfferDesignCommand,
       providerNativeCommandNames: providerNativeCommands.map((command) => command.name),
     });
     const visibleAppCommands = surfaceAppSlashCommands

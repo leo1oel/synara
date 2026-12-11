@@ -1,3 +1,4 @@
+import { isSynaraEmbedMode } from "~/embedMode";
 import { t } from "~/i18n";
 import type { ProviderArtifactsState, ProviderKind } from "@synara/contracts";
 
@@ -29,7 +30,12 @@ export function getClaudeArtifactCommandNotice(
     case "disabled":
       return {
         summary: translate("chat:claudeArtifactsOff"),
-        detail: translate("chat:claudeArtifactsOffDetail", { command: input.command }),
+        detail: translate(
+          isSynaraEmbedMode()
+            ? "lattice:claudeArtifactsOffDetail"
+            : "chat:claudeArtifactsOffDetail",
+          { command: input.command },
+        ),
       };
     case "unavailable":
       return {

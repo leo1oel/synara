@@ -17,6 +17,7 @@ import type { ReactNode } from "react";
 
 import type { AppSettings } from "~/appSettings";
 import { isBetaFeatureOn, VISIBLE_PROVIDER_DESCRIPTORS } from "~/betaFeatures";
+import { isSynaraEmbedMode } from "~/embedMode";
 import type { t } from "~/i18n";
 import { Translation } from "~/i18n/Translation";
 
@@ -160,13 +161,24 @@ export const PROVIDER_INSTALL_SETTINGS: readonly ProviderInstallSettings[] = [
       {
         kind: "boolean",
         settingsKey: "claudeEnableArtifacts",
-        label: "settings:artifactsDesignAndSlides",
-        description: () => (
-          <Translation
-            message="settings:claudeArtifactsDescription"
-            components={{ design: <code />, slides: <code /> }}
-          />
-        ),
+        // The Lattice panel has no Synara Design, so /design still publishes to claude.ai there.
+        get label() {
+          return isSynaraEmbedMode()
+            ? "lattice:claudeArtifactsLabel"
+            : "settings:artifactsAndSlides";
+        },
+        description: () =>
+          isSynaraEmbedMode() ? (
+            <Translation
+              message="lattice:claudeArtifactsDescription"
+              components={{ design: <code />, slides: <code /> }}
+            />
+          ) : (
+            <Translation
+              message="settings:claudeArtifactsDescription"
+              components={{ design: <code />, slides: <code /> }}
+            />
+          ),
       },
       {
         kind: "boolean",
