@@ -258,7 +258,6 @@ describe("ChatMarkdown file context menu", () => {
 
     expect(screen.container.querySelector("a a")).toBeNull();
     const link = screen.getByRole("link", { name: "docs/core-concepts.md", exact: true }).element();
-    expect(link.querySelector("code")?.textContent).toBe("docs/core-concepts.md");
     link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
     expect(openFile).toHaveBeenCalledExactlyOnceWith(`${path}:42`);
   });

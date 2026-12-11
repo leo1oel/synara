@@ -228,11 +228,11 @@ describe("canvas library", () => {
     try {
       await page.getByRole("radio", { name: "Files" }).click();
       await vi.waitFor(() => expect(shownWorks()).toEqual(["loose"]));
-      await userEvent.fill(page.getByRole("textbox", { name: "Search works" }), "dee");
+      await userEvent.fill(page.getByRole("searchbox", { name: "Search works" }), "dee");
       await vi.waitFor(() => expect(shownWorks()).toEqual(["deep"]));
       expect(lastInput()).toMatchObject({ search: "dee" });
       expect(lastInput()).not.toHaveProperty("folderId");
-      await userEvent.fill(page.getByRole("textbox", { name: "Search works" }), "zzz");
+      await userEvent.fill(page.getByRole("searchbox", { name: "Search works" }), "zzz");
       await expect.element(page.getByText("Nothing matches “zzz”")).toBeVisible();
     } finally {
       await screen.unmount();
@@ -435,7 +435,7 @@ describe("canvas library", () => {
         (input: CanvasListInput) =>
           new Promise((resolve) => (release = () => resolve(serve(input)))),
       );
-      await userEvent.fill(page.getByRole("textbox", { name: "Search works" }), "dee");
+      await userEvent.fill(page.getByRole("searchbox", { name: "Search works" }), "dee");
       await vi.waitFor(() => expect(lastInput()).toMatchObject({ search: "dee" }));
       expect(shownWorks()).toEqual(["filed", "loose", "deep"]);
       expect(document.querySelector("[data-canvas-library-loading]")).toBeNull();

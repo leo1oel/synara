@@ -16,6 +16,9 @@ const embed = vi.hoisted(() => ({ config: null as EmbedModeConfig | null }));
 vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => route.navigate,
   useParams: () => route.activeThreadId,
+  useRouter: () => ({ state: { location: { pathname: "/", search: {} } } }),
+  useRouterState: ({ select }: { select: (state: unknown) => unknown }) =>
+    select({ location: { pathname: "/", search: {} } }),
 }));
 vi.mock("../hooks/useDiffRouteSearch", () => ({ useDiffRouteSearch: () => ({}) }));
 vi.mock("../appSettings", async (importOriginal) => ({

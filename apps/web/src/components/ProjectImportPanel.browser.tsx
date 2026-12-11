@@ -375,7 +375,7 @@ describe("project import panel", () => {
         failedSources: [],
       });
       await render(<ProjectImportPanel onBusyChange={vi.fn()} />);
-      const search = page.getByRole("textbox", { name: "Search imported projects" });
+      const search = page.getByRole("searchbox", { name: "Search imported projects" });
       await expect.element(page.getByRole("checkbox", { name: "Select synara" })).toBeVisible();
       await search.fill(`claude --resume ${externalId}`);
       await expect.element(page.getByRole("checkbox", { name: "Select old-tool" })).toBeVisible();
@@ -428,7 +428,7 @@ describe("project import panel", () => {
       failedSources: [],
     });
     await render(<ProjectImportPanel onBusyChange={vi.fn()} />);
-    await page.getByRole("textbox", { name: "Search imported projects" }).fill(exact.externalId);
+    await page.getByRole("searchbox", { name: "Search imported projects" }).fill(exact.externalId);
     await expect.element(page.getByRole("checkbox", { name: "Select big" })).toBeVisible();
     await page.getByRole("button", { name: "Conversations in big" }).click();
     await expect.element(page.getByText("outside-scan conversation")).toBeVisible();
