@@ -23,6 +23,11 @@ export interface FolderSession {
   readonly title: string;
   readonly cwd: string;
   readonly updatedAt: string;
+  /**
+   * Codex only: the model of the latest turn the bounded reads show the model answering,
+   * one the account runs. Undefined when they show no answered turn.
+   */
+  readonly model?: string | undefined;
 }
 
 export interface FolderSessionDiscoveryInput {
@@ -38,8 +43,8 @@ export interface FolderSessionDiscoveryInput {
 
 const SESSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const CODEX_ROLLOUT = /^rollout-.+-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$/i;
-// A session's head carries its cwd and first prompt; its tail carries a later /rename.
-// Neither read grows with the transcript.
+// A session's head carries its cwd and first prompt; its tail carries a later /rename and,
+// in Codex, the latest turns' models. Neither read grows with the transcript.
 const HEAD_BYTES = 256 * 1024;
 const TAIL_BYTES = 64 * 1024;
 // Bounds the Codex walk, which must open rollouts from every folder to find this one's.
@@ -346,6 +351,51 @@ function codexFirstPrompt(head: string, size: number): string | undefined {
   return undefined;
 }
 
+/** Items only the model writes: its messages, its reasoning and its tool calls. */
+function isCodexModelOutput(record: Row): boolean {
+  if (record.type !== "response_item") return false;
+  const payload = object(record.payload);
+  return (
+    payload?.role === "assistant" ||
+    payload?.type === "reasoning" ||
+    (typeof payload?.type === "string" && payload.type.endsWith("_call"))
+  );
+}
+
+/**
+ * Codex writes a turn's model in its `turn_context` record before sending the request,
+ * so a turn the account refused (an unsupported model) records its model too. Only a
+ * turn followed by model output proves the account runs that model.
+ */
+function lastAnsweredCodexModel(records: ReadonlyArray<Row>): string | undefined {
+  let current: string | undefined;
+  let answered: string | undefined;
+  for (const record of records) {
+    if (record.type === "turn_context") current = text(object(record.payload)?.model);
+    else if (current && isCodexModelOutput(record)) answered = current;
+  }
+  return answered;
+}
+
+/**
+ * The head and the tail are read apart, so output at the tail's start is never credited
+ * to the head's last turn, which may be a different, refused one.
+ */
+async function codexSessionModel(
+  file: string,
+  head: string,
+  size: number,
+): Promise<string | undefined> {
+  if (size > HEAD_BYTES) {
+    const tailStart = Math.max(HEAD_BYTES, size - TAIL_BYTES);
+    const late = lastAnsweredCodexModel(
+      jsonLines(await readRange(file, tailStart, size), { dropFirst: true, dropLast: false }),
+    );
+    if (late) return late;
+  }
+  return lastAnsweredCodexModel(jsonLines(head, { dropFirst: false, dropLast: size > HEAD_BYTES }));
+}
+
 /** Thread names Codex keeps beside its sessions; the last entry per id wins. */
 async function readCodexThreadNames(
   codexHome: string,
@@ -371,7 +421,12 @@ async function readCodexThreadNames(
 export async function discoverCodexFolderSessions(
   input: FolderSessionDiscoveryInput & { readonly codexHome: string },
 ): Promise<FolderSession[]> {
-  const matches: { meta: CodexMeta; prompt: string | undefined; mtimeMs: number }[] = [];
+  const matches: {
+    meta: CodexMeta;
+    prompt: string | undefined;
+    model: string | undefined;
+    mtimeMs: number;
+  }[] = [];
   const seen = new Set<string>();
   let scanned = 0;
   for await (const file of codexRollouts(path.join(input.codexHome, "sessions"))) {
@@ -388,7 +443,8 @@ export async function discoverCodexFolderSessions(
     // An empty session (opened, never sent) has nothing to continue; a prompt past the
     // head read (long base instructions) still counts.
     if (!prompt && info.size <= HEAD_BYTES) continue;
-    matches.push({ meta, prompt, mtimeMs: info.mtimeMs });
+    const model = await codexSessionModel(file, head, info.size);
+    matches.push({ meta, prompt, model, mtimeMs: info.mtimeMs });
   }
   const names = await readCodexThreadNames(
     input.codexHome,
@@ -402,5 +458,6 @@ export async function discoverCodexFolderSessions(
       title: oneLine(names.get(match.meta.id) ?? match.prompt ?? ""),
       cwd: match.meta.cwd,
       updatedAt: new Date(match.mtimeMs).toISOString(),
+      model: match.model,
     }));
 }

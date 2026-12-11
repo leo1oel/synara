@@ -7,6 +7,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   ThreadId,
+  type ModelSelection,
   type OrchestrationReadModel,
 } from "@synara/contracts";
 import { Effect, Schema } from "effect";
@@ -50,6 +51,7 @@ function harness(input: {
   unboundThreads?: ReadonlyArray<{ threadId: string; provider: string }>;
   importFails?: boolean;
   platform?: NodeJS.Platform;
+  projectDefault?: ModelSelection;
 }) {
   const chat = (threadId: string, provider: string) => ({
     id: ThreadId.makeUnsafe(threadId),
@@ -68,7 +70,7 @@ function harness(input: {
       id: PROJECT_ID,
       workspaceRoot: folder,
       deletedAt: null,
-      defaultModelSelection: null,
+      defaultModelSelection: input.projectDefault ?? null,
     },
   ];
   const commands: OrchestrationCommand[] = [];
@@ -187,6 +189,48 @@ describe("folder sessions route", () => {
       { threadId, externalId: "x-1" },
       { continueInPlace: true },
     );
+  });
+
+  // Bug fixed here: an opened Codex session started on the static default gpt-6-astra,
+  // which a ChatGPT sign-in refuses, though the session itself ran on a model it accepts.
+  it("opens a Codex session on the session's own model", async () => {
+    const open = async (input: { model?: string; projectDefault?: ModelSelection }) => {
+      const { handlers, commands } = harness({
+        sessions: [{ ...codex("x-model"), ...(input.model ? { model: input.model } : {}) }],
+        ...(input.projectDefault ? { projectDefault: input.projectDefault } : {}),
+      });
+      await Effect.runPromise(
+        handlers.openFolderSession({
+          projectId: PROJECT_ID,
+          provider: "codex",
+          providerInstanceId: ProviderInstanceId.makeUnsafe("codex"),
+          externalId: "x-model",
+        }),
+      );
+      const create = commands.find((command) => command.type === "thread.create");
+      expect(Schema.decodeUnknownExit(OrchestrationCommand)(create)._tag).toBe("Success");
+      return create?.type === "thread.create" ? create.modelSelection : undefined;
+    };
+    const lunaHigh: ModelSelection = {
+      provider: "codex",
+      model: "gpt-5.6-luna",
+      options: { reasoningEffort: "high" },
+    };
+
+    expect(await open({ model: "gpt-5.6-luna" })).toEqual({
+      provider: "codex",
+      model: "gpt-5.6-luna",
+    });
+    // The project's default gives way to the session's model, unless it names that model.
+    expect(
+      await open({
+        model: "gpt-5.6-luna",
+        projectDefault: { provider: "codex", model: "gpt-6-astra" },
+      }),
+    ).toEqual({ provider: "codex", model: "gpt-5.6-luna" });
+    expect(await open({ model: "gpt-5.6-luna", projectDefault: lunaHigh })).toEqual(lunaHigh);
+    // A session with no answered turn still opens on the project's default.
+    expect(await open({ projectDefault: lunaHigh })).toEqual(lunaHigh);
   });
 
   it("gives an untitled session's chat a non-empty title", async () => {

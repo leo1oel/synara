@@ -109,6 +109,32 @@ function enabledSources(
 }
 
 /**
+ * The opened chat continues on the session's own model, one this account answered on.
+ * The provider's static default can be one the account refuses (Codex's on a ChatGPT
+ * sign-in), so it is only the fallback for a session that records no model. The
+ * project's default for this account keeps its options when it names the same model.
+ */
+function openedSessionModelSelection(input: {
+  readonly session: DiscoveredFolderSession;
+  readonly source: ProjectImportSource;
+  readonly projectDefault: ModelSelection | null | undefined;
+}): ModelSelection {
+  const { session, source, projectDefault } = input;
+  if (
+    projectDefault?.provider === session.provider &&
+    (projectDefault.instanceId ?? projectDefault.provider) === source.instanceId &&
+    (session.model === undefined || projectDefault.model === session.model)
+  ) {
+    return projectDefault;
+  }
+  return {
+    provider: session.provider,
+    ...(source.isDefault ? {} : { instanceId: source.instanceId }),
+    model: session.model ?? DEFAULT_MODEL_BY_PROVIDER[session.provider],
+  } as ModelSelection;
+}
+
+/**
  * The handlers' failures reach the RPC layer, which maps every one through `toWsRpcError`.
  * Naming this shape keeps the inferred return type serializable (TS5088); the error channel
  * stays open because the underlying store and checkpoint effects carry their own unions.
@@ -242,16 +268,11 @@ export function makeFolderSessionHandlers(
           });
         const { session, source } = found;
         const project = yield* findProject(input.projectId);
-        const projectDefault = project.defaultModelSelection;
-        const modelSelection: ModelSelection =
-          projectDefault?.provider === session.provider &&
-          (projectDefault.instanceId ?? projectDefault.provider) === source.instanceId
-            ? projectDefault
-            : ({
-                provider: session.provider,
-                ...(source.isDefault ? {} : { instanceId: source.instanceId }),
-                model: DEFAULT_MODEL_BY_PROVIDER[session.provider],
-              } as ModelSelection);
+        const modelSelection = openedSessionModelSelection({
+          session,
+          source,
+          projectDefault: project.defaultModelSelection,
+        });
         const threadId = ThreadId.makeUnsafe(crypto.randomUUID());
         const createdAt = new Date().toISOString();
         yield* options.orchestrationEngine.dispatch({

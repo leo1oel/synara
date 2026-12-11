@@ -26,6 +26,26 @@ async function writeAt(file: string, content: string, minutesAgo: number) {
   await utimes(file, when, when);
 }
 
+const userMessage = (prompt: string) => ({
+  type: "event_msg",
+  payload: { type: "user_message", message: prompt },
+});
+const toolCall = (output: string) => [
+  {
+    type: "response_item",
+    payload: {
+      type: "function_call",
+      name: "exec_command",
+      arguments: '{"cmd":"cat proofs.tex"}',
+      call_id: "call_1",
+    },
+  },
+  {
+    type: "response_item",
+    payload: { type: "function_call_output", call_id: "call_1", output },
+  },
+];
+
 beforeEach(async () => {
   root = await realpath(await mkdtemp(path.join(tmpdir(), "synara-folder-sessions-")));
   folder = path.join(root, "work", "paper-a");
@@ -328,6 +348,140 @@ describe("discoverCodexFolderSessions", () => {
     expect(sessions.map((session) => [session.externalId, session.title])).toEqual([
       [id, "Rename the lemma labels"],
     ]);
+  });
+
+  // Bug fixed here: an opened session started on Codex's static default, which a ChatGPT
+  // sign-in refuses, so the chat continues on the session's own model instead. Records
+  // follow the rollouts Codex CLI 0.169 and 0.177 wrote for an answered and a refused turn.
+  describe("the model a session continues on", () => {
+    const meta = (id: string) => ({
+      timestamp: "2026-12-11T10:07:59.877Z",
+      type: "session_meta",
+      payload: { id, cwd: folder, originator: "codex_exec", source: "exec" },
+    });
+    const turnContext = (model: string) => ({
+      timestamp: "2026-12-11T10:07:59.891Z",
+      type: "turn_context",
+      payload: {
+        turn_id: randomUUID(),
+        cwd: folder,
+        approval_policy: "never",
+        model,
+        collaboration_mode: {
+          mode: "default",
+          settings: { model, reasoning_effort: null, developer_instructions: null },
+        },
+        summary: "none",
+        sandbox_policy: { type: "read-only" },
+      },
+    });
+    const answered = (model: string, prompt: string, extra: ReadonlyArray<unknown> = []) => [
+      turnContext(model),
+      userMessage(prompt),
+      ...extra,
+      {
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "Done." }],
+        },
+      },
+      { type: "event_msg", payload: { type: "task_complete", last_agent_message: "Done." } },
+    ];
+    const refused = (model: string, prompt: string) => [
+      turnContext(model),
+      userMessage(prompt),
+      {
+        type: "event_msg",
+        payload: {
+          type: "task_complete",
+          last_agent_message: null,
+          error: {
+            message: `{"error":{"type":"invalid_request_error","code":"unsupported_model","message":"The '${model}' model is not supported when using Codex with a ChatGPT account."}}`,
+            codex_error_info: "other",
+          },
+        },
+      },
+    ];
+    const discover = async (codexHome: string) =>
+      (
+        await discoverCodexFolderSessions({ codexHome, folders: [folder], sameFolder, limit: 10 })
+      ).map((session) => [session.externalId, session.model]);
+
+    it("is the model of the latest turn the account answered, never a refused turn's", async () => {
+      const codexHome = path.join(root, "home", ".codex");
+      const switched = randomUUID();
+      const refusedLast = randomUUID();
+      const neverAnswered = randomUUID();
+      const unrecorded = randomUUID();
+      await writeAt(
+        file(codexHome, "2026/12/11", switched),
+        jsonl([
+          meta(switched),
+          ...answered("gpt-6-luna", "Remember OTTER-7356"),
+          ...answered("gpt-5.6-luna", "Say hello"),
+        ]),
+        4,
+      );
+      await writeAt(
+        file(codexHome, "2026/12/11", refusedLast),
+        jsonl([
+          meta(refusedLast),
+          ...answered("gpt-6-luna", "Remember OTTER-7356"),
+          ...refused("gpt-6-astra", "What is the code word?"),
+        ]),
+        3,
+      );
+      await writeAt(
+        file(codexHome, "2026/12/11", neverAnswered),
+        jsonl([meta(neverAnswered), ...refused("gpt-6-astra", "Say hello")]),
+        2,
+      );
+      await writeAt(
+        file(codexHome, "2026/12/11", unrecorded),
+        jsonl([meta(unrecorded), userMessage("No turn record")]),
+        1,
+      );
+
+      expect(await discover(codexHome)).toEqual([
+        [unrecorded, undefined],
+        [neverAnswered, undefined],
+        [refusedLast, "gpt-6-luna"],
+        [switched, "gpt-5.6-luna"],
+      ]);
+    });
+
+    it("reads the latest turns past the head read from the session's tail", async () => {
+      const codexHome = path.join(root, "home", ".codex");
+      const bigOutput = "y".repeat(300 * 1024);
+      const switchedLate = randomUUID();
+      const refusedLate = randomUUID();
+      // The first turn's tool output pushes every later turn past the head read.
+      await writeAt(
+        file(codexHome, "2026/12/11", switchedLate),
+        jsonl([
+          meta(switchedLate),
+          ...answered("gpt-6-luna", "Summarize the proofs", toolCall(bigOutput)),
+          ...answered("gpt-5.6-luna", "Shorter, please"),
+        ]),
+        2,
+      );
+      await writeAt(
+        file(codexHome, "2026/12/11", refusedLate),
+        jsonl([
+          meta(refusedLate),
+          ...answered("gpt-6-luna", "Summarize the proofs", toolCall(bigOutput)),
+          ...refused("gpt-6-astra", "Shorter, please"),
+        ]),
+        1,
+      );
+
+      expect(await discover(codexHome)).toEqual([
+        [refusedLate, "gpt-6-luna"],
+        [switchedLate, "gpt-5.6-luna"],
+      ]);
+    });
   });
 
   it("finds nothing without a sessions directory", async () => {
