@@ -4,6 +4,8 @@ import { describe, expect, it } from "vitest";
 import {
   WsBootstrapRpcGroup,
   WsFeatureRpcGroup,
+  WsMatesRpcGroup,
+  WsInboxRecapsRpcGroup,
   WsComputerRpcGroup,
   WsProjectAgentRpcGroup,
   WsOrchestrationSubscribeShellRpc,
@@ -16,8 +18,14 @@ import { WS_METHODS } from "./ws";
 describe("WS RPC contracts", () => {
   it("registers every declared WebSocket method before server handlers are installed", () => {
     // projectAgent.* lives in its own satellite group (it would push the feature group's
-    // inferred type past the declaration emit limit); server and web register all three.
-    const registeredGroups = [WsBootstrapRpcGroup, WsFeatureRpcGroup, WsProjectAgentRpcGroup];
+    // inferred type past the declaration emit limit); server and web register every group. mates.* is a satellite group for the same reason.
+    const registeredGroups = [
+      WsBootstrapRpcGroup,
+      WsFeatureRpcGroup,
+      WsMatesRpcGroup,
+      WsInboxRecapsRpcGroup,
+      WsProjectAgentRpcGroup,
+    ];
     expect(
       Object.values(WS_METHODS).filter(
         (method) => !registeredGroups.some((group) => group.requests.has(method)),

@@ -1775,9 +1775,9 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    expect(markup).toContain(
-      '<span data-work-entry-display-text="true">1 of 3 tasks Run verification</span>',
-    );
+    expect(markup).toContain('data-task-list-card="true"');
+    expect(markup).toContain(">1 of 3 tasks</p>");
+    expect(markup).toContain('aria-label="Implement inline editing: completed"');
   });
 
   it("keeps a Claude agent task to one plain line without rendering its Markdown", async () => {

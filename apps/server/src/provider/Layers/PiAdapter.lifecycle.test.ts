@@ -753,7 +753,12 @@ it("reports exhausted SDK retries once, without a late unscoped failure warning"
       payload: { state: "failed", stopReason: "error" },
     });
     expect(events.filter((event) => event.type === "runtime.error")).toHaveLength(1);
-    const warnings = events.filter((event) => event.type === "runtime.warning");
+    // The session-start notice about Pi's built-in extensions is not a failure warning.
+    const warnings = events.filter(
+      (event) =>
+        event.type === "runtime.warning" &&
+        !event.payload.message.startsWith("Pi extensions are loaded"),
+    );
     expect(warnings).toHaveLength(1);
     expect(warnings[0]?.turnId).toBe(turn.turnId);
     await expectNextTurn(adapter, events, turn.turnId);

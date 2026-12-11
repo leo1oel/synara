@@ -657,6 +657,8 @@ interface CachedWorkLogDerivation {
   readonly latestTurnState: OrchestrationLatestTurnState | null | undefined;
   readonly latestTurnCompletedAt: string | null | undefined;
   readonly translate: typeof t;
+  /** `t` keeps one identity across language changes, and rows hold translated text. */
+  readonly language: string;
   readonly keepMissingCheckpointNotices: boolean | undefined;
   readonly result: WorkLogEntry[];
 }
@@ -708,6 +710,7 @@ export function deriveWorkLogEntries(
     cached.latestTurnState === options.latestTurnState &&
     cached.latestTurnCompletedAt === options.latestTurnCompletedAt &&
     cached.translate === translate &&
+    cached.language === i18n.language &&
     cached.keepMissingCheckpointNotices === options.keepMissingCheckpointNotices &&
     stringSetsEqual(cached.visibleTurnIds, visibleTurnIds)
   ) {
@@ -859,6 +862,7 @@ export function deriveWorkLogEntries(
     latestTurnState: options.latestTurnState,
     latestTurnCompletedAt: options.latestTurnCompletedAt,
     translate,
+    language: i18n.language,
     keepMissingCheckpointNotices: options.keepMissingCheckpointNotices,
     result,
   });

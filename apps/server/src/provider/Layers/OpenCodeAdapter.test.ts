@@ -24,6 +24,7 @@ import {
   type AgentGatewayCredentialsShape,
 } from "../../agentGateway/Services/AgentGatewayCredentials.ts";
 import {
+  ensureOpenCodeSdkLoaded,
   type OpenCodeCliModelDescriptor,
   OpenCodeRuntimeError,
   type OpenCodeInventory,
@@ -1633,6 +1634,7 @@ describe("OpenCodeAdapter runtime lifecycle", () => {
   ])("$name", async ({ external, state, cli, degraded, ids }) => {
     const base = { baseUrl: "http://opencode.test", directory: "/repo" };
     let modelReads = 0;
+    await ensureOpenCodeSdkLoaded();
     const client = withOpenCodeV2Client(createOpencodeClient(base), {
       ...base,
       external,

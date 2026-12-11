@@ -161,7 +161,11 @@ describe("Lattice host profile tool boundary", () => {
           method: "tools/call",
           params: { name, arguments: {} },
         });
-        assert.include(JSON.stringify(response.body), `Unknown tool \"${name}\".`);
+        assert.propertyVal(
+          (response.body as { error?: { message: string } }).error,
+          "message",
+          `Unknown tool "${name}".`,
+        );
       }
     }),
   );
