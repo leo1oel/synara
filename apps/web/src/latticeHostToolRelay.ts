@@ -9,7 +9,8 @@ export type LatticeHostTool =
   | "spreadsheet"
   | "projectDocument"
   | "editorComments"
-  | "presentation";
+  | "presentation"
+  | "interface";
 
 /** What a tool needs to answer one request through the host frame. */
 export interface LatticeHostToolContext {

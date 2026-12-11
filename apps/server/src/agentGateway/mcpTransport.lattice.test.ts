@@ -1,10 +1,11 @@
 // FILE: mcpTransport.lattice.test.ts
 // Purpose: Rule under the Lattice host profile: for every provider, the tool list the model is
-//          shown is exactly Lattice's allowlist, and the find/call fallback (#2386) is neither
-//          advertised nor callable. The allowlist is typed here as it stood in a99d83223. The
-//          catalog is a sample (the allowlist under its upstream names plus a few other upstream
-//          tools), so the test fails when an allowlist entry is dropped or renamed or the fallback
-//          is advertised, but not when a new name is added to the aliases without a sample entry.
+//          shown is exactly Lattice's allowlist (plus the four interface tools where the host
+//          offers them), and the find/call fallback (#2386) is neither advertised nor callable.
+//          The allowlist is typed here as it stood in a99d83223. The catalog is a sample (the
+//          allowlist under its upstream names plus a few other upstream tools), so the test fails
+//          when an allowlist entry is dropped or renamed or the fallback is advertised, but not
+//          when a new name is added to the aliases without a sample entry.
 import { assert, describe, it } from "@effect/vitest";
 import { Effect } from "effect";
 import { PROVIDER_DESCRIPTORS } from "@synara/shared/providerMetadata";
@@ -18,7 +19,9 @@ const previousHostProfile = vi.hoisted(() => {
 });
 
 import { adaptToolsForActiveHost } from "./hostProfile.ts";
+import { makeLatticeInterfaceTools } from "./latticeInterfaceTools.ts";
 import { makeThread, makeTransport, post } from "./mcpTransportTestHarness.ts";
+import { LatticeInterfaceBroker } from "./Services/LatticeInterfaceBroker.ts";
 import { CALL_TOOL_TOOL_NAME, FIND_TOOLS_TOOL_NAME } from "./toolFallback.ts";
 import type { ToolEntry } from "./toolRuntime.ts";
 
@@ -164,6 +167,29 @@ const upstreamCatalog = adaptToolsForActiveHost([
   ...NEVER_EXPOSED.map(tool),
 ]);
 
+// The tools Lattice's native app answers, under the names its MCP host gives them
+// (gpui/crates/lattice-gpui/src/mcp/tools/interface.rs in Lattice).
+const LATTICE_INTERFACE_TOOLS = [
+  "interface_map",
+  "interface_change",
+  "interface_undo",
+  "interface_reset",
+] as const;
+
+// The real declarations, so a dropped or renamed one fails the check below.
+const interfaceTools = (offered: boolean) =>
+  Effect.runSync(
+    makeLatticeInterfaceTools({
+      resolveWorkspaceRoot: () => Effect.succeed("/workspace"),
+      offered,
+    }).pipe(
+      Effect.provideService(LatticeInterfaceBroker, {
+        invoke: () => Effect.die("listing never calls a tool"),
+        complete: () => Effect.succeed(false),
+      }),
+    ),
+  );
+
 const listBody = { jsonrpc: "2.0", id: "list", method: "tools/list" };
 const namesOf = (body: unknown): string[] =>
   (body as { result: { tools: Array<{ name: string }> } }).result.tools.map((entry) => entry.name);
@@ -184,7 +210,7 @@ describe("Lattice host profile tool boundary", () => {
           provider,
         });
         const names = namesOf((yield* post(transport, "token-1", listBody)).body);
-        assert.deepEqual([...names].sort(), [...LATTICE_ALLOWLIST].sort());
+        assert.deepEqual(names.toSorted(), LATTICE_ALLOWLIST.toSorted());
       }),
   );
 
@@ -252,7 +278,7 @@ describe("Lattice host profile tool boundary", () => {
           provider,
         });
         const names = namesOf((yield* post(transport, "token-draft-1", listBody)).body);
-        assert.deepEqual([...names].sort(), [...LATTICE_ALLOWLIST].sort());
+        assert.deepEqual(names.toSorted(), LATTICE_ALLOWLIST.toSorted());
         for (const name of [FIND_TOOLS_TOOL_NAME, CALL_TOOL_TOOL_NAME]) {
           const response = yield* post(transport, "token-draft-1", {
             jsonrpc: "2.0",
@@ -262,6 +288,38 @@ describe("Lattice host profile tool boundary", () => {
           });
           // Every call on a draft is refused before the tool is looked up.
           assert.include(JSON.stringify(response.body), "caller_thread_pending");
+        }
+      }),
+  );
+
+  // Bounded check over every case: each provider, with the host offering its interface or
+  // not, in a running task or a pre-warmed draft chat.
+  it.effect(
+    "shows the four interface tools beside the allowlist only where the host offers them",
+    () =>
+      Effect.gen(function* () {
+        const cases = PROVIDER_DESCRIPTORS.flatMap(({ kind: provider }) =>
+          [true, false].flatMap((offered) =>
+            (["task", "draft"] as const).map((chat) => ({ provider, offered, chat })),
+          ),
+        );
+        for (const { provider, offered, chat } of cases) {
+          const transport = makeTransport({
+            threads: chat === "task" ? [makeThread(`thread-${provider}`, provider)] : [],
+            draftThreads: chat === "draft" ? ["thread-draft"] : [],
+            tools: [...upstreamCatalog, ...adaptToolsForActiveHost(interfaceTools(offered))],
+            provider,
+          });
+          const token = chat === "task" ? "token-1" : "token-draft-1";
+          const names = namesOf((yield* post(transport, token, listBody)).body);
+          const expected = offered
+            ? [...LATTICE_ALLOWLIST, ...LATTICE_INTERFACE_TOOLS]
+            : [...LATTICE_ALLOWLIST];
+          assert.deepEqual(
+            names.toSorted(),
+            expected.toSorted(),
+            JSON.stringify({ provider, offered, chat }),
+          );
         }
       }),
   );

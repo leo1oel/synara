@@ -1,0 +1,129 @@
+import { Effect, Fiber } from "effect";
+import { describe, expect, it } from "vitest";
+
+import { makeLatticeHostToolQueue } from "./Layers/LatticeHostToolQueue.ts";
+import { makeLatticeInterfaceBroker } from "./Layers/LatticeInterfaceBroker.ts";
+import { LatticeInterfaceBroker } from "./Services/LatticeInterfaceBroker.ts";
+import { isLatticeInterfaceOffered, makeLatticeInterfaceTools } from "./latticeInterfaceTools.ts";
+import type { McpToolCallResult } from "./protocol.ts";
+import type { ToolContext } from "./toolRuntime.ts";
+
+const context = {
+  principal: {
+    kind: "provider-session",
+    sessionKey: "s",
+    threadId: "t",
+    provider: "claudeAgent",
+    turnId: "turn",
+  },
+  callerThreadId: "t",
+  callerThreadLabel: "t",
+  callerSessionKey: "s",
+  callerProvider: "claudeAgent",
+  callerCapabilities: new Set(["thread:read", "thread:write"]),
+  callerTurnId: "turn",
+  assertCallerTurnActive: () => Effect.void,
+  jsonRpcRequestId: "r",
+} as ToolContext;
+
+const text = (result: McpToolCallResult) => {
+  const part = result.content[0];
+  if (part?.type !== "text") throw new Error("Expected a text tool result");
+  return JSON.parse(part.text) as unknown;
+};
+
+function setup(workspaceRoot: string | null) {
+  const hostTools = makeLatticeHostToolQueue({ pollTimeoutMs: 20 });
+  const broker = makeLatticeInterfaceBroker(hostTools, { toolTimeoutMs: 1_000 });
+  const tools = Effect.runSync(
+    makeLatticeInterfaceTools({
+      resolveWorkspaceRoot: () => Effect.succeed(workspaceRoot),
+      offered: true,
+    }).pipe(Effect.provideService(LatticeInterfaceBroker, broker)),
+  );
+  const tool = (name: string) => tools.find((entry) => entry.definition.name === name)!;
+  return { hostTools, broker, tool };
+}
+
+describe("Lattice interface tools", () => {
+  // Only a Lattice host that keeps an interface config can answer them, and it says so with the flag.
+  it("are offered only under the Lattice profile with the host's flag set to true", () => {
+    const cases: ReadonlyArray<
+      [profile: string | undefined, flag: string | undefined, offered: boolean]
+    > = [
+      ["lattice", "true", true],
+      [" Lattice ", " TRUE ", true],
+      ["lattice", undefined, false],
+      ["lattice", "false", false],
+      ["lattice", "1", false],
+      ["synara", "true", false],
+      [undefined, "true", false],
+    ];
+    for (const [profile, flag, offered] of cases) {
+      const environment: NodeJS.ProcessEnv = {};
+      if (profile !== undefined) environment.AGENT_HOST_PROFILE = profile;
+      if (flag !== undefined) environment.LATTICE_INTERFACE_TOOLS_ENABLED = flag;
+      expect(isLatticeInterfaceOffered(environment), JSON.stringify({ profile, flag })).toBe(
+        offered,
+      );
+    }
+  });
+
+  it("relay a change to the workspace's panel and answer with what Lattice returned", async () => {
+    const { hostTools, broker, tool } = setup("/papers/thesis");
+    const fiber = Effect.runFork(
+      tool("interface_change").handler(
+        { hide: ["titlebar.git", "titlebar.history", "titlebar.workspaces"] },
+        context,
+      ),
+    );
+    const delivery = await Effect.runPromise(hostTools.poll("/papers/thesis"));
+    expect(delivery).toMatchObject({
+      tool: "interface",
+      request: {
+        tool: "interface_change",
+        args: { hide: ["titlebar.git", "titlebar.history", "titlebar.workspaces"] },
+      },
+    });
+    const answer = {
+      changed: true,
+      change: 3,
+      did: ["Hid Git", "Hid History", "Hid Workspaces"],
+    };
+    await expect(
+      Effect.runPromise(
+        broker.complete("/papers/thesis", delivery!.request.id, { ok: true, result: answer }),
+      ),
+    ).resolves.toBe(true);
+    const result = await Effect.runPromise(Fiber.join(fiber));
+    expect(result.isError).toBeUndefined();
+    expect(text(result)).toEqual(answer);
+  });
+
+  it("answer a refusal with Lattice's code and reason, so the model can correct its call", async () => {
+    const { hostTools, broker, tool } = setup("/papers/thesis");
+    const fiber = Effect.runFork(
+      tool("interface_change").handler({ hide: ["way.settings"] }, context),
+    );
+    const delivery = await Effect.runPromise(hostTools.poll("/papers/thesis"));
+    await Effect.runPromise(
+      broker.complete("/papers/thesis", delivery!.request.id, {
+        ok: false,
+        error: { code: "interface_tool_refused", message: "way.settings is protected" },
+      }),
+    );
+    const result = await Effect.runPromise(Fiber.join(fiber));
+    expect(result.isError).toBe(true);
+    expect(text(result)).toEqual({
+      error: { code: "interface_tool_refused", message: "way.settings is protected" },
+    });
+  });
+
+  it("refuse a task with no workspace without offering the panel anything", async () => {
+    const { hostTools, tool } = setup(null);
+    const result = await Effect.runPromise(tool("interface_map").handler({}, context));
+    expect(result.isError).toBe(true);
+    expect(text(result)).toMatchObject({ error: { code: "interface_workspace_unavailable" } });
+    await expect(Effect.runPromise(hostTools.poll("/papers/thesis"))).resolves.toBeNull();
+  });
+});

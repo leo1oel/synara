@@ -8,7 +8,8 @@ export type LatticeHostTool =
   | "spreadsheet"
   | "projectDocument"
   | "editorComments"
-  | "presentation";
+  | "presentation"
+  | "interface";
 
 /** One tool request on its way to the host, tagged with the tool that answers it. */
 export interface LatticeHostToolDelivery {

@@ -15,6 +15,7 @@ import { LatticeBibliographyBrokerLive } from "./agentGateway/Layers/LatticeBibl
 import { LatticeSpreadsheetBrokerLive } from "./agentGateway/Layers/LatticeSpreadsheetBroker";
 import { LatticeProjectDocumentBrokerLive } from "./agentGateway/Layers/LatticeProjectDocumentBroker";
 import { LatticeEditorCommentsBrokerLive } from "./agentGateway/Layers/LatticeEditorCommentsBroker";
+import { LatticeInterfaceBrokerLive } from "./agentGateway/Layers/LatticeInterfaceBroker";
 import { LatticePresentationBrokerLive } from "./agentGateway/Layers/LatticePresentationBroker";
 import { LatticeHostToolQueueLive } from "./agentGateway/Layers/LatticeHostToolQueue";
 import { AgentGatewayOperationRepositoryLive } from "./agentGateway/Layers/AgentGatewayOperationRepository";
@@ -222,6 +223,7 @@ export function makeServerRuntimeServicesLayer(
     LatticeProjectDocumentBrokerLive,
     LatticeEditorCommentsBrokerLive,
     LatticePresentationBrokerLive,
+    LatticeInterfaceBrokerLive,
     LatticeHostToolQueueLive,
   ).pipe(Layer.provideMerge(tier2));
 

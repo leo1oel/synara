@@ -66,6 +66,7 @@ describe("Lattice bibliography relay protocol", () => {
       projectDocument: answerNothing,
       editorComments: answerNothing,
       presentation: answerNothing,
+      interface: answerNothing,
     });
     try {
       expect(fetchMock).toHaveBeenCalledWith(

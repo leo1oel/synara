@@ -120,6 +120,7 @@ import { LatticeBibliographyBrokerLive } from "./LatticeBibliographyBroker.ts";
 import { LatticeSpreadsheetBrokerLive } from "./LatticeSpreadsheetBroker.ts";
 import { LatticeProjectDocumentBrokerLive } from "./LatticeProjectDocumentBroker.ts";
 import { LatticeEditorCommentsBrokerLive } from "./LatticeEditorCommentsBroker.ts";
+import { LatticeInterfaceBrokerLive } from "./LatticeInterfaceBroker.ts";
 import { LatticePresentationBrokerLive } from "./LatticePresentationBroker.ts";
 import { recordCreatedWorktreeInPlan } from "../operationPlan.ts";
 import { makeAgentGatewayInFlightRequestRegistry } from "../inFlightRequestRegistry.ts";
@@ -1488,6 +1489,7 @@ function makeHarnessLayer(
         LatticeProjectDocumentBrokerLive,
         LatticeEditorCommentsBrokerLive,
         LatticePresentationBrokerLive,
+        LatticeInterfaceBrokerLive,
         credentialsLayer,
       ),
     ),
