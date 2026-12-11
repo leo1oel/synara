@@ -19,6 +19,7 @@ import { answerLatticeSpreadsheetRequest } from "./latticeSpreadsheetRelay";
 import { answerLatticeProjectDocumentRequest } from "./latticeProjectDocumentRelay";
 import { answerLatticeEditorCommentsRequest } from "./latticeEditorCommentsRelay";
 import { answerLatticePresentationRequest } from "./latticePresentationRelay";
+import { answerLatticeInterfaceRequest } from "./latticeInterfaceRelay";
 import { startLatticeHostToolRelay } from "./latticeHostToolRelay";
 import { startLatticeHostThemeRelay } from "./latticeHostThemeRelay";
 import { startLatticePopupDismissal } from "./latticePopupDismissal";
@@ -46,6 +47,7 @@ startLatticeHostToolRelay({
   projectDocument: answerLatticeProjectDocumentRequest,
   editorComments: answerLatticeEditorCommentsRequest,
   presentation: answerLatticePresentationRequest,
+  interface: answerLatticeInterfaceRequest,
 });
 startLatticeHostThemeRelay();
 startLatticePopupDismissal();

@@ -165,6 +165,7 @@ import { makeLatticePresentationTools } from "../latticePresentationTools.ts";
 import { makeLatticeSpreadsheetTools } from "../latticeSpreadsheetTools.ts";
 import { makeLatticeProjectDocumentTools } from "../latticeProjectDocumentTools.ts";
 import { makeLatticeEditorCommentsTools } from "../latticeEditorCommentsTools.ts";
+import { makeLatticeInterfaceTools } from "../latticeInterfaceTools.ts";
 import { LatticeBibliographyBroker } from "../Services/LatticeBibliographyBroker.ts";
 import { MateService } from "../../mates/Services/MateService.ts";
 import { isServerMatesEnabled } from "../../mates/matesGate.ts";
@@ -1735,6 +1736,10 @@ export const makeAgentGateway = Effect.gen(function* () {
     ACTIVE_AGENT_HOST_PROFILE.id === "lattice"
       ? yield* makeLatticePresentationTools({ resolveWorkspaceRoot: resolveLatticeWorkspaceRoot })
       : [];
+  const latticeInterfaceTools =
+    ACTIVE_AGENT_HOST_PROFILE.id === "lattice"
+      ? yield* makeLatticeInterfaceTools({ resolveWorkspaceRoot: resolveLatticeWorkspaceRoot })
+      : [];
   const latticeFigureTools =
     ACTIVE_AGENT_HOST_PROFILE.id === "lattice"
       ? yield* makeLatticeFigureTools({ resolveWorkspaceRoot: resolveLatticeWorkspaceRoot })
@@ -1993,6 +1998,7 @@ export const makeAgentGateway = Effect.gen(function* () {
       ...latticeProjectDocumentTools,
       ...latticeEditorCommentsTools,
       ...latticePresentationTools,
+      ...latticeInterfaceTools,
       ...latticeFigureTools,
       ...latticeFolderAccessTools,
       // Same switch as the todo.* RPCs: a build without Tasks offers agents no to-do tools.

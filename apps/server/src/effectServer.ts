@@ -19,6 +19,7 @@ import { latticeCanvasRouteLayer } from "./agentGateway/latticeCanvasHttpRoute";
 import { latticeSpreadsheetRouteLayer } from "./agentGateway/latticeSpreadsheetHttpRoute";
 import { latticeProjectDocumentRouteLayer } from "./agentGateway/latticeProjectDocumentHttpRoute";
 import { latticeEditorCommentsRouteLayer } from "./agentGateway/latticeEditorCommentsHttpRoute";
+import { latticeInterfaceRouteLayer } from "./agentGateway/latticeInterfaceHttpRoute";
 import { latticePresentationRouteLayer } from "./agentGateway/latticePresentationHttpRoute";
 import { latticeEmbedStorageRouteLayer } from "./agentGateway/latticeEmbedStorageHttpRoute";
 import { latticeHostToolsRouteLayer } from "./agentGateway/latticeHostToolsHttpRoute";
@@ -268,6 +269,7 @@ export const createEffectServer = Effect.fn(function* (
     latticeProjectDocumentRouteLayer,
     latticeEditorCommentsRouteLayer,
     latticePresentationRouteLayer,
+    latticeInterfaceRouteLayer,
     latticeHostToolsRouteLayer,
     latticeEmbedStorageRouteLayer,
     externalMcpRouteLayer,

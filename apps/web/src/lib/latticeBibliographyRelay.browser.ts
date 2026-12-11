@@ -97,6 +97,7 @@ it("relays cite from a fresh named embed through the host and submits the citati
       projectDocument: answerNothing,
       editorComments: answerNothing,
       presentation: answerNothing,
+      interface: answerNothing,
     });
     await vi.waitFor(() => expect(submissions).toHaveLength(1), { timeout: 2_000 });
     expect(hostRequests).toEqual([
