@@ -76,7 +76,11 @@ import {
 } from "../lib/terminalContext";
 import { extractTrailingBrowserAnnotations } from "../lib/browserAnnotations";
 import { setLiveLatticeHostContext } from "../lib/latticeHostContext";
-import { LATTICE_HOST_CONTEXT } from "../embedMode";
+import {
+  LATTICE_HOST_CONTEXT,
+  SYNARA_THREAD_TITLES,
+  type SynaraThreadTitlesMessage,
+} from "../embedMode";
 import { startLatticePopupDismissal } from "../latticePopupDismissal";
 import { isMacNavigatorPlatform, randomUUID } from "../lib/utils";
 import { STARRED_MODELS_STORAGE_KEY } from "../lib/starredModels";
@@ -3412,6 +3416,68 @@ describe("ChatView transcript geometry (full app)", () => {
         ]);
       });
       expect(hasDispatchedCommandType("thread.create")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  // Lattice keeps the History drawer rows of every chat opened this session, while the open
+  // chat's project history speaks only for that chat. A chat renamed while another is open
+  // reaches the drawer through the project's titles.
+  it("posts a chat's new title to Lattice when it is renamed while another chat is open", async () => {
+    sessionStorage.setItem(
+      "synara.poc.embed-mode",
+      JSON.stringify({
+        workspaceRoot: "/repo/project",
+        theme: "light",
+        surface: "chrome",
+        hostOrigin: window.location.origin,
+        locale: "en",
+      }),
+    );
+    onTestFinished(() => sessionStorage.removeItem("synara.poc.embed-mode"));
+    const earlierThreadId = "thread-embed-titles-earlier" as ThreadId;
+    const base = addThreadToSnapshot(
+      createSnapshotForTargetUser({
+        targetMessageId: "msg-user-embed-titles" as MessageId,
+        targetText: "embed titles",
+      }),
+      earlierThreadId,
+    );
+    const snapshot: OrchestrationReadModel = {
+      ...base,
+      threads: base.threads.map((thread) =>
+        thread.id === earlierThreadId ? { ...thread, title: "Earlier embed thread" } : thread,
+      ),
+    };
+    const restoreNativeApi = installDeterministicSendNativeApi({ projectThreadCommands: true });
+    onTestFinished(restoreNativeApi);
+    const postToHost = vi.spyOn(window.parent, "postMessage");
+    onTestFinished(() => postToHost.mockRestore());
+    const latestTitles = () =>
+      postToHost.mock.calls
+        .map(([message]) => message as SynaraThreadTitlesMessage | null)
+        .findLast((message) => message?.type === SYNARA_THREAD_TITLES);
+    const latestTitle = (threadId: string) =>
+      latestTitles()?.titles.find((entry) => entry.threadId === threadId)?.title;
+    const mounted = await mountChatView({ viewport: DEFAULT_VIEWPORT, snapshot });
+    try {
+      await waitForComposerEditor();
+      await vi.waitFor(() => {
+        expect(latestTitle(earlierThreadId)).toBe("Earlier embed thread");
+        expect(latestTitle(THREAD_ID)).toBe(THREAD_TITLE);
+      });
+
+      await page.getByRole("button", { name: /open chat history$/ }).click();
+      await page.getByRole("button", { name: 'Rename thread "Earlier embed thread"' }).click();
+      await page.getByRole("textbox").fill("Renamed while another is open");
+      await page.getByRole("button", { name: "Save" }).click();
+
+      await vi.waitFor(() => {
+        expect(latestTitles()).toMatchObject({ version: 1 });
+        expect(latestTitle(earlierThreadId)).toBe("Renamed while another is open");
+        expect(latestTitle(THREAD_ID)).toBe(THREAD_TITLE);
+      });
     } finally {
       await mounted.cleanup();
     }
