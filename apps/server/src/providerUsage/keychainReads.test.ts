@@ -4,6 +4,10 @@
 // a short TTL, a credential-file change or an explicit refresh, and a re-read for a rejected token
 // runs once per secret or explicit refresh, never twice within one usage refresh.
 
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -35,7 +39,12 @@ describe("classifySecurityResult", () => {
     ["empty output", null, " \n", { kind: "missing" }],
     ["exit 44", Object.assign(new Error("x"), { code: 44 }), "", { kind: "missing" }],
     ["a refused prompt", Object.assign(new Error("x"), { code: 51 }), "", { kind: "denied" }],
-    ["a timeout", Object.assign(new Error("x"), { killed: true }), "", { kind: "failed" }],
+    [
+      "a timeout",
+      Object.assign(new Error("x"), { killed: true }),
+      "",
+      { kind: "failed", unanswered: true },
+    ],
     ["a spawn error", Object.assign(new Error("x"), { code: "ENOENT" }), "", { kind: "failed" }],
   ] as const)("maps %s", (_label, error, stdout, expected) => {
     expect(classifySecurityResult(error, stdout)).toEqual(expected);
@@ -223,5 +232,61 @@ describe("readKeychainItemOnce", () => {
     expect(await Promise.all(reads)).toEqual([{ kind: "failed" }, { kind: "failed" }]);
     expect(await readKeychainItemOnce(ITEM, read)).toEqual({ kind: "failed" });
     expect(read).toHaveBeenCalledTimes(1);
+  });
+});
+
+// lattice-writer/lattice#1515: each Lattice launch asked once more for a refused item. The
+// refusal now outlives the server, until the host deletes the file (Restart agent) or a month
+// passes. Resetting the module's memory stands in for a new launch.
+describe("a refusal kept across launches", () => {
+  let home: string;
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), "keychain-refusals-"));
+    vi.stubEnv("SYNARA_HOME", home);
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  it.each([
+    ["denied", { kind: "denied" }],
+    ["unanswered", { kind: "failed", unanswered: true }],
+  ] as const)("does not read a %s item on the next launch", async (_label, first) => {
+    await readKeychainItemOnce(ITEM, reader(first));
+    __resetKeychainReadsForTests();
+    const read = reader({ kind: "granted", value: "x" });
+    expect(await readKeychainItemOnce(ITEM, read)).toEqual({ kind: "denied" });
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("asks again once Restart agent has deleted the file", async () => {
+    await readKeychainItemOnce(ITEM, reader({ kind: "denied" }));
+    fs.rmSync(path.join(home, "keychain-denials.json"));
+    __resetKeychainReadsForTests();
+    const read = reader({ kind: "granted", value: "x" });
+    expect(await readKeychainItemOnce(ITEM, read)).toEqual({ kind: "granted", value: "x" });
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks again after a month, and never keeps a spawn failure or an absent item", async () => {
+    await readKeychainItemOnce(ITEM, reader({ kind: "denied" }));
+    await readKeychainItemOnce({ service: "Other" }, reader({ kind: "failed" }));
+    await readKeychainItemOnce({ service: "Gone" }, reader({ kind: "missing" }));
+    expect(
+      Object.keys(JSON.parse(fs.readFileSync(path.join(home, "keychain-denials.json"), "utf8"))),
+    ).toHaveLength(1);
+    vi.advanceTimersByTime(31 * 24 * 60 * 60 * 1000);
+    __resetKeychainReadsForTests();
+    const read = reader({ kind: "granted", value: "x" });
+    expect(await readKeychainItemOnce(ITEM, read)).toEqual({ kind: "granted", value: "x" });
+  });
+
+  it("forgets the file entry when a later read is granted", async () => {
+    await readKeychainItemOnce(ITEM, reader({ kind: "denied" }));
+    fs.rmSync(path.join(home, "keychain-denials.json"));
+    __resetKeychainReadsForTests();
+    await readKeychainItemOnce(ITEM, reader({ kind: "granted", value: "x" }));
+    expect(fs.existsSync(path.join(home, "keychain-denials.json"))).toBe(false);
   });
 });
