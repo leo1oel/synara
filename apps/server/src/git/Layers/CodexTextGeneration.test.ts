@@ -180,6 +180,11 @@ type FakeCodexOptions = {
   codexHomeConfigMustNotContain?: string;
   requireConfigOverride?: string;
   forbidConfigOverride?: string;
+  /** What the private model catalog must list for the run's model. */
+  catalogMustAdvertise?: {
+    readonly effort?: string;
+    readonly serviceTierId?: string | null;
+  };
   requireToolIsolation?: boolean;
   expectedChildEnv?: Record<string, string>;
   forbiddenChildEnvKeys?: ReadonlyArray<string>;
@@ -234,6 +239,9 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexOptions) {
       SYNARA_FAKE_CODEX_CONFIG_OVERRIDE_MUST_CONTAIN: input.requireConfigOverride ?? "",
       SYNARA_FAKE_CODEX_CONFIG_OVERRIDE_MUST_NOT_CONTAIN: input.forbidConfigOverride ?? "",
       SYNARA_FAKE_CODEX_REQUIRE_TOOL_ISOLATION: input.requireToolIsolation ? "1" : "",
+      SYNARA_FAKE_CODEX_CATALOG_MUST_ADVERTISE_B64: input.catalogMustAdvertise
+        ? Buffer.from(JSON.stringify(input.catalogMustAdvertise)).toString("base64")
+        : "",
       SYNARA_FAKE_CODEX_EXPECTED_ENV_B64: Buffer.from(
         JSON.stringify(input.expectedChildEnv ?? {}),
       ).toString("base64"),
@@ -387,6 +395,12 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexOptions) {
         '  node -e \'const fs=require("node:fs"); const text=fs.readFileSync(process.argv[1],"utf8"); const match=/^model_catalog_json\\s*=\\s*"([^"]+)"/m.exec(text); if(!match) process.exit(1); const model=JSON.parse(fs.readFileSync(match[1],"utf8")).models[0]; if(model.apply_patch_tool_type!==null||model.experimental_supported_tools.length!==0||JSON.stringify(model.input_modalities)!=="[\\\"text\\\"]") process.exit(2);\' "$CODEX_HOME/config.toml" || {',
         '    printf "%s\n" "invalid text-only model catalog" >&2',
         "    exit 25",
+        "  }",
+        "fi",
+        'if [ -n "$SYNARA_FAKE_CODEX_CATALOG_MUST_ADVERTISE_B64" ]; then',
+        '  node -e \'const fs=require("node:fs"); const want=JSON.parse(Buffer.from(process.argv[2],"base64")); const match=/^model_catalog_json\\s*=\\s*"([^"]+)"/m.exec(fs.readFileSync(process.argv[1],"utf8")); if(!match) process.exit(1); const model=JSON.parse(fs.readFileSync(match[1],"utf8")).models[0]; if(want.effort&&!model.supported_reasoning_levels.some((level)=>level.effort===want.effort)) process.exit(2); const tiers=(model.service_tiers??[]).map((tier)=>tier.id); if(want.serviceTierId===null&&tiers.length>0) process.exit(3); if(want.serviceTierId&&!tiers.includes(want.serviceTierId)) process.exit(4);\' "$CODEX_HOME/config.toml" "$SYNARA_FAKE_CODEX_CATALOG_MUST_ADVERTISE_B64" || {',
+        '    printf "%s\\n" "model catalog does not advertise the run options" >&2',
+        "    exit 29",
         "  }",
         "fi",
         'node -e \'const expected=JSON.parse(Buffer.from(process.argv[1],"base64")); const forbidden=JSON.parse(Buffer.from(process.argv[2],"base64")); for(const [key,value] of Object.entries(expected)) if(process.env[key]!==value) process.exit(1); for(const key of forbidden) if(Object.hasOwn(process.env,key)) process.exit(2);\' "$SYNARA_FAKE_CODEX_EXPECTED_ENV_B64" "$SYNARA_FAKE_CODEX_FORBIDDEN_ENV_B64" || {',
@@ -1545,6 +1559,9 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGenerationLive", (it) => {
       {
         output: JSON.stringify({ subject: "Add important change", body: "" }),
         requireConfigOverride: 'service_tier="fast"',
+        // Codex omits a tier its catalog entry does not advertise, and reads
+        // `fast` as `priority`.
+        catalogMustAdvertise: { effort: "low", serviceTierId: "priority" },
       },
       Effect.gen(function* () {
         const textGeneration = yield* TextGeneration;
@@ -1571,6 +1588,7 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGenerationLive", (it) => {
       {
         output: JSON.stringify({ subject: "Add important change", body: "" }),
         forbidConfigOverride: "service_tier",
+        catalogMustAdvertise: { serviceTierId: null },
       },
       Effect.gen(function* () {
         const textGeneration = yield* TextGeneration;
@@ -1588,6 +1606,82 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGenerationLive", (it) => {
         });
 
         expect(generated.subject).toBe("Add important change");
+      }),
+    ),
+  );
+
+  it.effect("runs a Git writing task at its own catalog effort and Ultrafast tier", () =>
+    withFakeCodexEnv(
+      {
+        output: JSON.stringify({ subject: "Add important change", body: "" }),
+        requireConfigOverride: 'model_reasoning_effort="xhigh"',
+        catalogMustAdvertise: { effort: "xhigh", serviceTierId: "ultrafast" },
+      },
+      Effect.gen(function* () {
+        const textGeneration = yield* TextGeneration;
+        const generated = yield* textGeneration.generateCommitMessage({
+          cwd: process.cwd(),
+          branch: "feature/codex-ultrafast",
+          stagedSummary: "M README.md",
+          stagedPatch: "diff --git a/README.md b/README.md",
+          modelSelection: {
+            provider: "codex",
+            instanceId: "codex",
+            model: "gpt-6.2-sol",
+            options: { reasoningEffort: "xhigh", serviceTier: "ultrafast" },
+          },
+        });
+
+        expect(generated.subject).toBe("Add important change");
+      }),
+    ),
+  );
+
+  it.effect("runs a proofreading task at the effort its selection carries", () =>
+    withFakeCodexEnv(
+      {
+        output: JSON.stringify({ text: "Proofread." }),
+        requireConfigOverride: 'model_reasoning_effort="max"',
+        catalogMustAdvertise: { effort: "max", serviceTierId: "priority" },
+      },
+      Effect.gen(function* () {
+        const textGeneration = yield* TextGeneration;
+        const generated = yield* textGeneration.generateTextTask({
+          cwd: process.cwd(),
+          prompt: "Proofread: teh cat.",
+          modelSelection: {
+            provider: "codex",
+            instanceId: "codex",
+            model: "gpt-6.2-astra",
+            options: { reasoningEffort: "max", fastMode: true },
+          },
+        });
+
+        expect(generated.text).toBe("Proofread.");
+      }),
+    ),
+  );
+
+  it.effect("keeps a chat's own effort out of its thread title", () =>
+    withFakeCodexEnv(
+      {
+        output: JSON.stringify({ title: "Polish sidebar loading state" }),
+        requireConfigOverride: 'model_reasoning_effort="high"',
+      },
+      Effect.gen(function* () {
+        const textGeneration = yield* TextGeneration;
+        const generated = yield* textGeneration.generateThreadTitle({
+          cwd: process.cwd(),
+          message: "The sidebar loading state feels noisy and needs polish.",
+          modelSelection: {
+            provider: "codex",
+            instanceId: "codex",
+            model: "gpt-6.2-sol",
+            options: { reasoningEffort: "xhigh" },
+          },
+        });
+
+        expect(generated.title).toBe("Polish sidebar loading state");
       }),
     ),
   );
