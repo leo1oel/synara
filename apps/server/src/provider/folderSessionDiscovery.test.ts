@@ -26,6 +26,26 @@ async function writeAt(file: string, content: string, minutesAgo: number) {
   await utimes(file, when, when);
 }
 
+const userMessage = (prompt: string) => ({
+  type: "event_msg",
+  payload: { type: "user_message", message: prompt },
+});
+const toolCall = (output: string) => [
+  {
+    type: "response_item",
+    payload: {
+      type: "function_call",
+      name: "exec_command",
+      arguments: '{"cmd":"cat proofs.tex"}',
+      call_id: "call_1",
+    },
+  },
+  {
+    type: "response_item",
+    payload: { type: "function_call_output", call_id: "call_1", output },
+  },
+];
+
 beforeEach(async () => {
   root = await realpath(await mkdtemp(path.join(tmpdir(), "synara-folder-sessions-")));
   folder = path.join(root, "work", "paper-a");
@@ -332,7 +352,7 @@ describe("discoverCodexFolderSessions", () => {
 
   // Bug fixed here: an opened session started on Codex's static default, which a ChatGPT
   // sign-in refuses, so the chat continues on the session's own model instead. Records
-  // follow the rollouts Codex CLI 0.169 wrote for one answered and one refused turn.
+  // follow the rollouts Codex CLI 0.169 and 0.177 wrote for an answered and a refused turn.
   describe("the model a session continues on", () => {
     const meta = (id: string) => ({
       timestamp: "2026-12-11T10:07:59.877Z",
@@ -355,25 +375,6 @@ describe("discoverCodexFolderSessions", () => {
         sandbox_policy: { type: "read-only" },
       },
     });
-    const userMessage = (prompt: string) => ({
-      type: "event_msg",
-      payload: { type: "user_message", message: prompt },
-    });
-    const toolCall = (output: string) => [
-      {
-        type: "response_item",
-        payload: {
-          type: "function_call",
-          name: "exec_command",
-          arguments: '{"cmd":"cat proofs.tex"}',
-          call_id: "call_1",
-        },
-      },
-      {
-        type: "response_item",
-        payload: { type: "function_call_output", call_id: "call_1", output },
-      },
-    ];
     const answered = (model: string, prompt: string, extra: ReadonlyArray<unknown> = []) => [
       turnContext(model),
       userMessage(prompt),

@@ -25,9 +25,9 @@ export interface FolderSession {
   readonly updatedAt: string;
   /**
    * Codex only: the model of the latest turn the bounded reads show the model answering,
-   * one the account runs. Absent when they show no answered turn.
+   * one the account runs. Undefined when they show no answered turn.
    */
-  readonly model?: string;
+  readonly model?: string | undefined;
 }
 
 export interface FolderSessionDiscoveryInput {
@@ -458,6 +458,6 @@ export async function discoverCodexFolderSessions(
       title: oneLine(names.get(match.meta.id) ?? match.prompt ?? ""),
       cwd: match.meta.cwd,
       updatedAt: new Date(match.mtimeMs).toISOString(),
-      ...(match.model ? { model: match.model } : {}),
+      model: match.model,
     }));
 }
