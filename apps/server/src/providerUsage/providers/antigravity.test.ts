@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { runAntigravityHelperProcess } from "../../provider/antigravityCli";
 import { __resetProviderUsageCacheForTests, collectProviderUsageSnapshots } from "../index";
-import { antigravityUsageFetcher } from "./antigravity";
+import { __resetAntigravityVersionProbeForTests, antigravityUsageFetcher } from "./antigravity";
 
 vi.mock("../../provider/antigravityCli", () => ({ runAntigravityHelperProcess: vi.fn() }));
 
@@ -33,6 +33,7 @@ function nativeOutput(groups: unknown[], numTurns = 0) {
 afterEach(() => {
   run.mockReset();
   __resetProviderUsageCacheForTests();
+  __resetAntigravityVersionProbeForTests();
 });
 
 describe("Antigravity live limits", () => {
@@ -92,7 +93,6 @@ describe("Antigravity live limits", () => {
       .mockResolvedValueOnce(supportedVersion)
       .mockResolvedValueOnce(signedIn)
       .mockReturnValueOnce(initial.promise)
-      .mockResolvedValueOnce(supportedVersion)
       .mockResolvedValueOnce(signedOut);
     const selectedProfile = { ...ctx, instanceId: defaultInstanceIdForProvider("antigravity") };
     const query = { provider: "antigravity" } as const;
@@ -116,12 +116,52 @@ describe("Antigravity live limits", () => {
       { status: "ok", limits: [{ window: "5h", usedPercent: 50 }] },
     ]);
 
-    const signedOutSnapshots = await collectProviderUsageSnapshots(
+    const cachedSnapshots = await collectProviderUsageSnapshots(
       { ...selectedProfile, nowMs: 1_000 },
       query,
     );
-    expect(run).toHaveBeenCalledTimes(5);
+    expect(cachedSnapshots).toEqual(snapshots);
+    expect(run).toHaveBeenCalledTimes(3);
+
+    // An explicit refresh re-reads the login but not the already-validated version.
+    const signedOutSnapshots = await collectProviderUsageSnapshots(
+      { ...selectedProfile, nowMs: 2_000 },
+      { ...query, forceRefresh: true },
+    );
+    expect(run).toHaveBeenCalledTimes(4);
     expect(signedOutSnapshots).toMatchObject([{ status: "needs-auth", limits: [] }]);
+  });
+
+  it("keeps every helper's log in the scratch folder and probes the version once per binary", async () => {
+    run
+      .mockResolvedValueOnce(supportedVersion)
+      .mockResolvedValueOnce(signedIn)
+      .mockResolvedValueOnce({ code: 0, stderr: "", stdout: nativeOutput([]) })
+      .mockResolvedValueOnce(signedIn)
+      .mockResolvedValueOnce({ code: 0, stderr: "", stdout: nativeOutput([]) });
+
+    await antigravityUsageFetcher.fetch(ctx);
+    await antigravityUsageFetcher.fetch(ctx);
+
+    const commands = run.mock.calls.map((call) => call[1][0]);
+    expect(commands).toEqual(["--version", "models", "--print", "models", "--print"]);
+    for (const call of run.mock.calls) {
+      const args = call[1];
+      const logFile = args[args.indexOf("--log-file") + 1];
+      expect(logFile).toMatch(/synara-agy-usage-[^/]+\/agy\.log$/);
+    }
+  });
+
+  it("retries a helper without --log-file when this agy rejects the flag", async () => {
+    run
+      .mockResolvedValueOnce({ code: 1, stderr: "Error: unknown flag: --log-file", stdout: "" })
+      .mockResolvedValueOnce(supportedVersion)
+      .mockResolvedValueOnce(signedOut);
+
+    const snapshot = await antigravityUsageFetcher.fetch(ctx);
+
+    expect(snapshot.status).toBe("needs-auth");
+    expect(run.mock.calls[1]?.[1]).toEqual(["--version"]);
   });
 
   it.each(["agy 1.1.10", "version unavailable"])(
@@ -133,7 +173,7 @@ describe("Antigravity live limits", () => {
 
       expect(snapshot.status).toBe("error");
       expect(run).toHaveBeenCalledTimes(1);
-      expect(run.mock.calls[0]?.[1]).toEqual(["--version"]);
+      expect(run.mock.calls[0]?.[1][0]).toBe("--version");
     },
   );
 
@@ -143,7 +183,7 @@ describe("Antigravity live limits", () => {
     const snapshot = await antigravityUsageFetcher.fetch(ctx);
 
     expect(snapshot).toMatchObject({ status: "needs-auth", limits: [] });
-    expect(run.mock.calls.map((call) => call[1])).toEqual([["--version"], ["models"]]);
+    expect(run.mock.calls.map((call) => call[1][0])).toEqual(["--version", "models"]);
   });
 
   it("reports an error without running /usage when the sign-in check fails", async () => {

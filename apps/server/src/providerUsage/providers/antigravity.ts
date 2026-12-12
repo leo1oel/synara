@@ -80,10 +80,48 @@ function readLimits(stdout: string): ServerProviderUsageLimit[] | undefined {
   return limits;
 }
 
+// A binary that passed the version gate stays passed: it is probed once per
+// binary path, not on every usage read. Failures are never remembered, so an
+// upgrade or reinstall is picked up on the next read.
+const supportedBinaries = new Set<string>();
+
+/** Test-only: forget which binaries passed the version probe. */
+export function __resetAntigravityVersionProbeForTests(): void {
+  supportedBinaries.clear();
+}
+
+const UNKNOWN_FLAG = /unknown (flag|option|argument)|unrecognized (flag|option|argument)/i;
+
+// Without --log-file, agy writes one log per run under ~/.gemini/antigravity-cli/log,
+// which a periodic read fills with thousands of files. If this agy rejects the flag
+// for a subcommand, rerun without it rather than reporting the CLI as unavailable.
+async function runHelperWithTempLog(
+  binaryPath: string,
+  args: string[],
+  cwd: string,
+  options: { baseEnvironment: NodeJS.ProcessEnv; timeoutMs: number },
+) {
+  const run = (withLog: boolean) =>
+    runAntigravityHelperProcess(
+      binaryPath,
+      withLog ? [...args, "--log-file", join(cwd, "agy.log")] : args,
+      { cwd, ...options },
+    );
+  const logged = await run(true);
+  if (logged.code !== 0 && UNKNOWN_FLAG.test(`${logged.stdout}\n${logged.stderr}`)) {
+    return await run(false);
+  }
+  return logged;
+}
+
 export const antigravityUsageFetcher: ProviderUsageFetcher = {
   provider: PROVIDER,
-  // The native login can change without the profile launch context changing.
-  retainSnapshot: false,
+  // Each read starts agy, which can refresh the Google token and write the OS keychain,
+  // so reads inside the server's snapshot window must never reach it. Sign-in and binary
+  // changes show up when the entry expires or Usage & limits forces a refresh.
+  async cacheKey(ctx) {
+    return `${PROVIDER}:${ctx.antigravityBinaryPath?.trim() || "agy"}:${ctx.homeDir}`;
+  },
   async fetch(ctx) {
     const unavailable = () =>
       errorSnapshot(
@@ -98,26 +136,27 @@ export const antigravityUsageFetcher: ProviderUsageFetcher = {
     try {
       // A neutral cwd keeps the quota query outside projects and their local settings.
       cwd = await mkdtemp(join(tmpdir(), "synara-agy-usage-"));
-      const probe = await runAntigravityHelperProcess(binaryPath, ["--version"], {
-        cwd,
-        baseEnvironment,
-        timeoutMs: VERSION_PROBE_TIMEOUT_MS,
-      });
-      const version = parseGenericCliVersion(probe.stdout + "\n" + probe.stderr);
-      if (
-        probe.code !== 0 ||
-        version === null ||
-        compareSemverVersions(version, MINIMUM_NATIVE_USAGE_VERSION) < 0
-      ) {
-        return unavailable();
+      if (!supportedBinaries.has(binaryPath)) {
+        const probe = await runHelperWithTempLog(binaryPath, ["--version"], cwd, {
+          baseEnvironment,
+          timeoutMs: VERSION_PROBE_TIMEOUT_MS,
+        });
+        const version = parseGenericCliVersion(probe.stdout + "\n" + probe.stderr);
+        if (
+          probe.code !== 0 ||
+          version === null ||
+          compareSemverVersions(version, MINIMUM_NATIVE_USAGE_VERSION) < 0
+        ) {
+          return unavailable();
+        }
+        supportedBinaries.add(binaryPath);
       }
 
       // Signed out, `agy --print` opens Google's sign-in page in the default
       // browser, and NO_BROWSER does not stop it. `agy models` only prints
       // "Please sign in to view available models.", so check it first, as the
       // Providers page does.
-      const signInCheck = await runAntigravityHelperProcess(binaryPath, ["models"], {
-        cwd,
+      const signInCheck = await runHelperWithTempLog(binaryPath, ["models"], cwd, {
         baseEnvironment,
         timeoutMs: SIGN_IN_CHECK_TIMEOUT_MS,
       });

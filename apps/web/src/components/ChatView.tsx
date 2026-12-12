@@ -2640,7 +2640,17 @@ export default function ChatView({
       // upstream quote surface no longer needs a remount side effect.
       readLatticeAgentPanelOpenedMessage(event, config);
       const panelVisible = readLatticeAgentPanelVisibilityMessage(event, config);
-      if (panelVisible !== null) setPanelShownByHost(panelVisible, event.data.foreground !== false);
+      if (panelVisible !== null) {
+        setPanelShownByHost(panelVisible, event.data.foreground !== false);
+        // Usage polling stops while the panel is hidden; refetching restarts it. The server
+        // serves its cached snapshots, so this does not start provider CLIs.
+        if (panelVisible) {
+          void queryClient.refetchQueries({
+            queryKey: ["server", "allProviderUsage"],
+            type: "active",
+          });
+        }
+      }
     };
     postHostContextRequestToLattice(config);
     postPaperLibraryRequestToLattice(config);
@@ -2650,7 +2660,7 @@ export default function ChatView({
       setLiveLatticeHostContext(null);
       setLatticePaperLibrary(null);
     };
-  }, [isEmbed]);
+  }, [isEmbed, queryClient]);
 
   const clearLiveLatticeHostSelection = useCallback(() => {
     if (!isEmbed) return;

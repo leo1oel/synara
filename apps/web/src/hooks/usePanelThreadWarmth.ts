@@ -70,6 +70,11 @@ const hostPanelVisibility: HostPanelVisibility = {
   },
 };
 
+/** Non-reactive read of the host's panel visibility, for query polling decisions. */
+export function isPanelShownByHost(): boolean {
+  return panelShownByHost;
+}
+
 /** Whether the host shows the panel, as React state. */
 export function usePanelShownByHost(): boolean {
   return useSyncExternalStore(hostPanelVisibility.subscribe, hostPanelVisibility.shown);
