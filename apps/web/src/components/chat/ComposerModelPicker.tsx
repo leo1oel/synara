@@ -54,8 +54,9 @@ import {
   buildStarredModelOptionsPatch,
   buildStarredTabRows,
   claudeCliVersionNeededFor,
-  CODEX_ASTRA_MINIMUM_VERSION,
-  codexNeedsUpdateForAstra,
+  CODEX_NEWEST_MODEL_MINIMUM_VERSION,
+  CODEX_NEWEST_MODEL_NAME,
+  codexNeedsUpdateForNewestModel,
   type ComposerModelPickerRow as PickerRow,
   type ComposerModelPickerTab,
   composerModelDisplayName,
@@ -397,12 +398,15 @@ export function ComposerModelPicker(props: ComposerModelPickerProps) {
     tabAccount === null
       ? undefined
       : installedVersionFor(tabAccount.provider, tabAccount.instanceId);
-  // An installed Codex too old to list GPT-6 Astra leaves it out of the tab; say so.
-  const codexAstraUpdateHint =
+  // An installed Codex too old to list the newest model leaves it out of the tab; say so.
+  const codexModelUpdateHint =
     setupMessage === null &&
     tabAccount !== null &&
-    codexNeedsUpdateForAstra(tabAccount.provider, tabVersion)
-      ? t("lattice:codexUpdateForAstra", { version: CODEX_ASTRA_MINIMUM_VERSION })
+    codexNeedsUpdateForNewestModel(tabAccount.provider, tabVersion)
+      ? t("lattice:codexUpdateForNewestModel", {
+          version: CODEX_NEWEST_MODEL_MINIMUM_VERSION,
+          model: CODEX_NEWEST_MODEL_NAME,
+        })
       : null;
   // Load only the accounts represented in Starred, after the picker opens.
   const starredAccounts =
@@ -478,7 +482,7 @@ export function ComposerModelPicker(props: ComposerModelPickerProps) {
     }
     return null;
   })();
-  const providerUpdateHint = codexAstraUpdateHint ?? claudeModelUpdateHint;
+  const providerUpdateHint = codexModelUpdateHint ?? claudeModelUpdateHint;
 
   const rows =
     setupMessage !== null

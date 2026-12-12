@@ -53,17 +53,21 @@ export function composerModelDisplayName(provider: ProviderKind, name: string): 
 /** Marks the open picker so global mod+digit handlers (thread jump) yield to its rows. */
 export const MODEL_PICKER_POPUP_ATTRIBUTE = "data-model-picker-popup";
 
-// Codex's own catalog gates GPT-6 Astra on `minimal_client_version: 0.153.0`, so
-// an older installed Codex leaves it out of `model/list`. The picker shows Codex's
-// list as-is (an old client lacks the tool modes Astra needs), and says why instead.
-export const CODEX_ASTRA_MINIMUM_VERSION = "0.153.0";
+// Codex's own catalog gates each model on `minimal_client_version`, so an older
+// installed Codex leaves the newer models out of `model/list`. The picker shows
+// Codex's list as-is (an old client lacks the tool modes they need), and names the
+// newest model and the release that lists it instead. Codex 0.177.3's catalog gates
+// GPT-6.3 Astra on 0.177.0 and every older listed model on less, so one note covers
+// them all; move both values together when Codex's catalog leads with a newer model.
+export const CODEX_NEWEST_MODEL_NAME = "GPT-6.3 Astra";
+export const CODEX_NEWEST_MODEL_MINIMUM_VERSION = "0.177.0";
 
-/** True only for a known Codex version below the one that can list GPT-6 Astra. */
-export function codexNeedsUpdateForAstra(
+/** True only for a known Codex version below the one that can list the newest model. */
+export function codexNeedsUpdateForNewestModel(
   provider: ProviderKind,
   version: string | null | undefined,
 ): boolean {
-  return provider === "codex" && isKnownVersionBelow(version, CODEX_ASTRA_MINIMUM_VERSION);
+  return provider === "codex" && isKnownVersionBelow(version, CODEX_NEWEST_MODEL_MINIMUM_VERSION);
 }
 
 /**

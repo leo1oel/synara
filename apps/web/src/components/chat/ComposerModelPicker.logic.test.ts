@@ -12,7 +12,7 @@ import {
   buildStarredModelOptionsPatch,
   buildStarredTabRows,
   claudeCliVersionNeededFor,
-  codexNeedsUpdateForAstra,
+  codexNeedsUpdateForNewestModel,
   composerModelDisplayName,
   modelPickerShortcutRowIndex,
 } from "./ComposerModelPicker.logic";
@@ -306,20 +306,23 @@ describe("models an account refused", () => {
   });
 });
 
-describe("codexNeedsUpdateForAstra", () => {
-  it("flags only a known Codex version older than 0.153.0", () => {
-    expect(codexNeedsUpdateForAstra("codex", "0.152.9")).toBe(true);
-    expect(codexNeedsUpdateForAstra("codex", "0.99.0")).toBe(true);
-    expect(codexNeedsUpdateForAstra("codex", "0.153.0")).toBe(false);
-    expect(codexNeedsUpdateForAstra("codex", "0.167.0")).toBe(false);
-    expect(codexNeedsUpdateForAstra("codex", "1.0.0")).toBe(false);
+// GPT-6.3 Astra support: Codex 0.177.3's bundled catalog gives `gpt-6.3-astra`
+// `minimal_client_version: 0.177.0`, so any older Codex leaves it out of the tab.
+describe("codexNeedsUpdateForNewestModel", () => {
+  it("flags only a known Codex version older than 0.177.0", () => {
+    expect(codexNeedsUpdateForNewestModel("codex", "0.176.1")).toBe(true);
+    expect(codexNeedsUpdateForNewestModel("codex", "0.169.0")).toBe(true);
+    expect(codexNeedsUpdateForNewestModel("codex", "0.152.9")).toBe(true);
+    expect(codexNeedsUpdateForNewestModel("codex", "0.177.0")).toBe(false);
+    expect(codexNeedsUpdateForNewestModel("codex", "0.177.3")).toBe(false);
+    expect(codexNeedsUpdateForNewestModel("codex", "1.0.0")).toBe(false);
   });
 
   it("stays quiet without a parseable version or for other providers", () => {
-    expect(codexNeedsUpdateForAstra("codex", null)).toBe(false);
-    expect(codexNeedsUpdateForAstra("codex", undefined)).toBe(false);
-    expect(codexNeedsUpdateForAstra("codex", "unknown")).toBe(false);
-    expect(codexNeedsUpdateForAstra("claudeAgent", "0.100.0")).toBe(false);
+    expect(codexNeedsUpdateForNewestModel("codex", null)).toBe(false);
+    expect(codexNeedsUpdateForNewestModel("codex", undefined)).toBe(false);
+    expect(codexNeedsUpdateForNewestModel("codex", "unknown")).toBe(false);
+    expect(codexNeedsUpdateForNewestModel("claudeAgent", "0.100.0")).toBe(false);
   });
 });
 
