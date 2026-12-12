@@ -15,7 +15,11 @@ import type {
 import { mutationOptions, queryOptions, type QueryClient } from "@tanstack/react-query";
 import { ensureNativeApi } from "../nativeApi";
 import { createActivityRefreshThrottle } from "./activityRefreshThrottle";
-import { EXPENSIVE_READ_RETRY_OPTIONS, isRpcCapacityExceededError } from "./expensiveReadRetry";
+import {
+  EXPENSIVE_READ_RETRY_OPTIONS,
+  expensiveReadErrorRefetchInterval,
+  isRpcCapacityExceededError,
+} from "./expensiveReadRetry";
 import { preserveActivePullRequestActionGitFields } from "./pullRequestGitCache";
 import { isPullRequestsUnavailableError } from "./pullRequestErrors";
 import { capturePullRequestActionReadFence } from "./pullRequestMutationCoordinator";
@@ -39,6 +43,19 @@ export function isGitExpensiveReadCapacityError(
 }
 
 const GIT_EXPENSIVE_READ_RETRY_OPTIONS = EXPENSIVE_READ_RETRY_OPTIONS;
+
+/**
+ * A read refused for capacity is not retried by the query (the transport already retried it
+ * in place), so without a timer it would keep the error until focus, a reconnect, a file event
+ * or the success interval, which is minutes for status and branches. While the error stands,
+ * refetch on the capacity backoff; otherwise keep the query's own success interval.
+ */
+export function gitRefetchIntervalWithCapacityRecovery(
+  successInterval: number | false | undefined,
+) {
+  return (query: Parameters<typeof expensiveReadErrorRefetchInterval>[0]): number | false =>
+    expensiveReadErrorRefetchInterval(query) || (successInterval ?? false);
+}
 
 export const gitQueryKeys = {
   all: ["git"] as const,
@@ -497,7 +514,7 @@ export function gitStatusQueryOptions(cwd: string | null, enabled = true) {
     staleTime: GIT_STATUS_STALE_TIME_MS,
     refetchOnWindowFocus: true,
     refetchOnReconnect: "always",
-    refetchInterval: GIT_STATUS_REFETCH_INTERVAL_MS,
+    refetchInterval: gitRefetchIntervalWithCapacityRecovery(GIT_STATUS_REFETCH_INTERVAL_MS),
     ...GIT_EXPENSIVE_READ_RETRY_OPTIONS,
   });
 }
@@ -524,7 +541,7 @@ export function gitBranchPullRequestQueryOptions(cwd: string | null, enabled = t
     staleTime: GIT_STATUS_STALE_TIME_MS,
     refetchOnWindowFocus: true,
     refetchOnReconnect: "always",
-    refetchInterval: GIT_STATUS_REFETCH_INTERVAL_MS,
+    refetchInterval: gitRefetchIntervalWithCapacityRecovery(GIT_STATUS_REFETCH_INTERVAL_MS),
   });
 }
 
@@ -602,7 +619,7 @@ export function gitBranchesQueryOptions(cwd: string | null) {
     staleTime: GIT_BRANCHES_STALE_TIME_MS,
     refetchOnWindowFocus: true,
     refetchOnReconnect: true,
-    refetchInterval: GIT_BRANCHES_REFETCH_INTERVAL_MS,
+    refetchInterval: gitRefetchIntervalWithCapacityRecovery(GIT_BRANCHES_REFETCH_INTERVAL_MS),
   });
 }
 
@@ -706,7 +723,7 @@ export function gitWorkingTreeDiffStatsQueryOptions(input: {
     },
     enabled: (input.enabled ?? true) && input.cwd !== null && (scope !== "ref" || !!compareRef),
     staleTime: GIT_WORKING_TREE_DIFF_STALE_TIME_MS,
-    ...(refetchInterval !== undefined ? { refetchInterval } : {}),
+    refetchInterval: gitRefetchIntervalWithCapacityRecovery(refetchInterval),
     refetchOnWindowFocus: true,
     refetchOnReconnect: true,
     ...GIT_EXPENSIVE_READ_RETRY_OPTIONS,
@@ -767,7 +784,7 @@ export function gitWorkingTreeDiffQueryOptions(input: {
     },
     enabled: (input.enabled ?? true) && input.cwd !== null && (scope !== "ref" || !!compareRef),
     staleTime: GIT_WORKING_TREE_DIFF_STALE_TIME_MS,
-    ...(refetchInterval !== undefined ? { refetchInterval } : {}),
+    refetchInterval: gitRefetchIntervalWithCapacityRecovery(refetchInterval),
     refetchOnWindowFocus: true,
     refetchOnReconnect: true,
     ...GIT_EXPENSIVE_READ_RETRY_OPTIONS,

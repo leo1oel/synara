@@ -15,6 +15,7 @@ vi.mock("../nativeApi", () => ({
   ensureNativeApi: () => ({ git: { readWorkingTreeDiff, createDetachedWorktree } }),
 }));
 import {
+  gitBranchesQueryOptions,
   gitQueryKeys,
   gitStatusQueryOptions,
   withBranchPullRequest,
@@ -621,6 +622,26 @@ describe("git expensive-read capacity retry", () => {
     expect(options.retry(0, new Error("network"))).toBe(true);
     expect(options.retry(3, new Error("network"))).toBe(false);
     expect(options.retryDelay(0, capacityError as never)).toBe(375);
+  });
+
+  it("refetches a capacity-refused read on the backoff and keeps the success interval otherwise", () => {
+    const queries = [
+      gitStatusQueryOptions("/repo"),
+      gitBranchesQueryOptions("/repo"),
+      gitWorkingTreeDiffQueryOptions({ cwd: "/repo", refetchInterval: 4_000 }),
+    ];
+    const successIntervals = [300_000, 300_000, 4_000];
+    queries.forEach((options, index) => {
+      const interval = options.refetchInterval;
+      expect(typeof interval).toBe("function");
+      if (typeof interval !== "function") return;
+      const refused = { state: { error: capacityError, errorUpdateCount: 1 } };
+      const healthy = { state: { error: null } };
+      const failed = { state: { error: new Error("network"), errorUpdateCount: 1 } };
+      expect(interval(refused as never)).toBe(375);
+      expect(interval(healthy as never)).toBe(successIntervals[index]);
+      expect(interval(failed as never)).toBe(successIntervals[index]);
+    });
   });
 });
 
