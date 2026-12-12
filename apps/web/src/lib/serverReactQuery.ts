@@ -12,6 +12,8 @@ import type {
   ThreadId,
 } from "@synara/contracts";
 import { mutationOptions, queryOptions, type QueryClient } from "@tanstack/react-query";
+import { isLatticeEmbedDocument } from "~/embedMode";
+import { isPanelShownByHost } from "~/hooks/usePanelThreadWarmth";
 import { ensureNativeApi } from "~/nativeApi";
 import {
   readLatestServerConfigSnapshot,
@@ -758,7 +760,10 @@ export function serverAllProviderUsageQueryOptions(input: {
       : serverQueryKeys.allProviderUsage(hiddenProviders),
     enabled: (input.enabled ?? true) && request !== null,
     staleTime: 60_000,
-    refetchInterval: 60_000,
+    // Lattice keeps the frame mounted while its Agent panel is collapsed or hidden, and each
+    // poll can start provider CLIs. ChatView refetches when the panel is shown again, which
+    // also restarts this interval.
+    refetchInterval: () => (isLatticeEmbedDocument() && !isPanelShownByHost() ? false : 60_000),
     refetchOnWindowFocus: false,
     retry: false,
     // Hiding a provider drops its usage at once instead of blanking every view until the
