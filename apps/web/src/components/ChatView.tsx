@@ -203,6 +203,7 @@ import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { useLatticeComposerPrompt } from "./chat/useLatticeComposerPrompt";
 import { useLatticeTurnActivity } from "./chat/useLatticeTurnActivity";
 import { useLatticeThreadTitles } from "./chat/useLatticeThreadTitles";
+import { useLatticeUsageSnapshot } from "./chat/useLatticeUsageSnapshot";
 import { useUnavailableModelFallback } from "./chat/useUnavailableModelFallback";
 import { ComposerClaudeNotice } from "./chat/ComposerClaudeNotice";
 import {
@@ -5559,6 +5560,10 @@ export default function ChatView({
     enabled: isEmbed && !isInactiveSplitPane,
     projectId: activeProjectId,
     projectCwd: activeProject?.cwd ?? null,
+  });
+  useLatticeUsageSnapshot({
+    enabled: isEmbed && !isInactiveSplitPane,
+    hiddenProviders: settings.hiddenProviders,
   });
   // The prompt a follow-up chip last wrote: choosing another chip replaces it
   // while it is untouched, and anything the user typed is kept.

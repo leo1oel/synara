@@ -1,4 +1,4 @@
-import type { RuntimeMode } from "@synara/contracts";
+import type { ProviderKind, ProviderUsageStatus, RuntimeMode } from "@synara/contracts";
 import { workspaceRootsEqual } from "@synara/shared/threadWorkspace";
 import { parseLatticeHostTheme, type LatticeHostTheme } from "./latticeHostTheme";
 
@@ -79,6 +79,12 @@ export const SYNARA_TURN_ACTIVITY = "synara:turn-activity";
  * renamed while another is open reaches Lattice's History drawer through this.
  */
 export const SYNARA_THREAD_TITLES = "synara:thread-titles";
+/**
+ * `{ version: 1, providers: [...] }`: the provider usage this panel already holds, one entry per
+ * provider account. Lattice keeps the last one for the panels it docks (`app.agent-usage`), which
+ * read it without asking any provider for fresh numbers.
+ */
+export const SYNARA_USAGE_SNAPSHOT = "synara:usage-snapshot";
 export const SYNARA_OPEN_REVIEW = "synara:open-review";
 export const SYNARA_OPEN_FILE = "synara:open-file";
 export const SYNARA_CONFIRMATION_REQUEST = "synara:confirmation-request";
@@ -299,6 +305,39 @@ export interface SynaraThreadTitlesMessage {
   type: typeof SYNARA_THREAD_TITLES;
   version: 1;
   titles: ReadonlyArray<LatticeThreadTitle>;
+}
+
+/**
+ * One provider account's usage as Lattice's panels read it: the runtime's snapshot without the
+ * account ids and reset credits it also carries.
+ */
+export interface LatticeUsageProvider {
+  provider: ProviderKind;
+  /** The provider's display name, such as Claude. */
+  name: string;
+  /** The account's slug when the writer added more than one account of a provider. */
+  instanceId?: string;
+  status: ProviderUsageStatus;
+  /** When the provider last reported these numbers. */
+  updatedAt: string;
+  planName?: string;
+  /** The provider refused fresh numbers, so these are the last it gave. */
+  stale?: true;
+  /** Why the status is not ok, in the provider's words. */
+  detail?: string;
+  limits: ReadonlyArray<{
+    window: string;
+    usedPercent?: number;
+    resetsAt?: string;
+    windowDurationMins?: number;
+  }>;
+  usageLines: ReadonlyArray<{ label: string; value: string; subtitle?: string }>;
+}
+
+export interface SynaraUsageSnapshotMessage {
+  type: typeof SYNARA_USAGE_SNAPSHOT;
+  version: 1;
+  providers: ReadonlyArray<LatticeUsageProvider>;
 }
 
 export type LatticeComposerPromptMessage =
@@ -1452,6 +1491,17 @@ export function postTurnActivityToLattice(
 ): void {
   if (!config.hostOrigin) return;
   window.parent.postMessage(message, config.hostOrigin);
+}
+
+export function postUsageSnapshotToLattice(
+  config: EmbedModeConfig,
+  providers: ReadonlyArray<LatticeUsageProvider>,
+): void {
+  if (!config.hostOrigin) return;
+  window.parent.postMessage(
+    { type: SYNARA_USAGE_SNAPSHOT, version: 1, providers } satisfies SynaraUsageSnapshotMessage,
+    config.hostOrigin,
+  );
 }
 
 export function postThreadTitlesToLattice(

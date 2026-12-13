@@ -119,6 +119,57 @@ describe("Lattice interface tools", () => {
     });
   });
 
+  // LATT-138's agent-builds-panels in Lattice: the writer asks for an agent usage panel on the
+  // left, and Lattice answers with the panel's state, its console and a picture of the window.
+  it("relay panel_create and hand the model Lattice's picture of the window as an image", async () => {
+    const { hostTools, broker, tool } = setup("/papers/thesis");
+    const args = {
+      id: "agent-usage",
+      title: "Agent usage",
+      place: "left",
+      html: "<p>usage</p>",
+      app_read: ["agent-usage"],
+    };
+    const fiber = Effect.runFork(tool("panel_create").handler(args, context));
+    const delivery = await Effect.runPromise(hostTools.poll("/papers/thesis"));
+    expect(delivery).toMatchObject({ tool: "interface", request: { tool: "panel_create", args } });
+    const words = {
+      status: "running",
+      panel: { id: "agent-usage", title: "Agent usage", plugin: "dev.lattice-agent.agent-usage" },
+      console: [],
+    };
+    // The first bytes of a PNG file, base64-encoded.
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk";
+    await Effect.runPromise(
+      broker.complete("/papers/thesis", delivery!.request.id, {
+        ok: true,
+        result: { ...words, picture: { mimeType: "image/png", base64: png } },
+      }),
+    );
+    const result = await Effect.runPromise(Fiber.join(fiber));
+    expect(result.isError).toBeUndefined();
+    expect(text(result)).toEqual(words);
+    expect(result.content[1]).toEqual({ type: "image", data: png, mimeType: "image/png" });
+  });
+
+  it("keep a picture Lattice could not take in the words, with no image", async () => {
+    const { hostTools, broker, tool } = setup("/papers/thesis");
+    const fiber = Effect.runFork(tool("panel_update").handler({ id: "agent-usage" }, context));
+    const delivery = await Effect.runPromise(hostTools.poll("/papers/thesis"));
+    const answer = {
+      status: "running",
+      panel: { id: "agent-usage", title: "Agent usage", plugin: "dev.lattice-agent.agent-usage" },
+      console: [],
+      picture: "not captured: this system cannot capture the window",
+    };
+    await Effect.runPromise(
+      broker.complete("/papers/thesis", delivery!.request.id, { ok: true, result: answer }),
+    );
+    const result = await Effect.runPromise(Fiber.join(fiber));
+    expect(result.content).toHaveLength(1);
+    expect(text(result)).toEqual(answer);
+  });
+
   it("refuse a task with no workspace without offering the panel anything", async () => {
     const { hostTools, tool } = setup(null);
     const result = await Effect.runPromise(tool("interface_map").handler({}, context));
