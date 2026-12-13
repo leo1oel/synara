@@ -8,11 +8,18 @@ import { render } from "vitest-browser-react";
 import { serverQueryKeys } from "~/lib/serverReactQuery";
 
 const harness = vi.hoisted(() => ({ supported: true, update: vi.fn() }));
-vi.mock("~/nativeApi", () => ({
-  readNativeApiServerCapability: () => harness.supported,
-  onNativeApiServerCapabilitiesChange: () => () => undefined,
-  ensureNativeApi: () => ({ server: { updateSettings: harness.update } }),
-}));
+// Spreads the real module so a module this setting reaches through
+// serverReactQuery can import any other export; every API read gets the fake.
+vi.mock("~/nativeApi", async (importOriginal) => {
+  const api = { server: { updateSettings: harness.update } };
+  return {
+    ...(await importOriginal<typeof import("~/nativeApi")>()),
+    readNativeApi: () => api,
+    ensureNativeApi: () => api,
+    readNativeApiServerCapability: () => harness.supported,
+    onNativeApiServerCapabilitiesChange: () => () => undefined,
+  };
+});
 
 import { UsageLimitRecoverySetting } from "./UsageLimitRecoverySetting";
 
