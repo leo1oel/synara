@@ -42,6 +42,10 @@ import {
   sendEffectRpcExit,
 } from "../test/effectRpcWebSocketMock";
 import { resetWsNativeApiForTest } from "../wsNativeApi";
+// A cold React Compiler pass over ChatView's graph takes 95-148 s on a hosted runner
+// (.github/CI.md), about this file's whole 150 s hook deadline. Importing it here compiles it
+// while the file loads, where no hook or test deadline runs.
+import "./ChatView";
 
 const NOW_ISO = "2026-03-04T12:00:00.000Z";
 const EMBED_MODE_STORAGE_KEY = "synara.poc.embed-mode";
@@ -318,19 +322,12 @@ describe("embedded thread route on another project's thread", () => {
       serviceWorker: { url: "/mockServiceWorker.js" },
     });
     await waitForWsMockInterception();
-    // Warm the code-split routes so a cold transform cannot eat the first test's budget.
-    // A warmup that times out is ignored: the fetched chunks stay cached either way.
-    const warmup = await mountEmbeddedPanel(ALPHA_THREAD_ID);
-    try {
-      await vi.waitFor(() => expect(warmup.host.querySelector(COMPOSER_SELECTOR)).not.toBe(null), {
-        timeout: 80_000,
-        interval: 50,
-      });
-    } catch {
-      // Deliberately ignored, reason above.
-    } finally {
-      await warmup.cleanup();
-    }
+    // The tests' 20 s waits time the route, so the code-split route modules load first.
+    const preload = getRouter(createMemoryHistory({ initialEntries: [`/${ALPHA_THREAD_ID}`] }));
+    await Promise.all([
+      preload.loadRouteChunk(preload.routesById["/_chat"]),
+      preload.loadRouteChunk(preload.routesById["/_chat/$threadId"]),
+    ]);
   });
 
   afterAll(async () => {
