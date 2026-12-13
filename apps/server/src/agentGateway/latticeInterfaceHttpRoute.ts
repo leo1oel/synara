@@ -10,7 +10,9 @@ import { readMcpJsonBody } from "./httpRoute.ts";
 import { authenticateLatticeRelayRequest } from "./latticeRelayAuthentication.ts";
 
 export const LATTICE_INTERFACE_RESULT_PATH = "/api/lattice/interface-tools/result";
-export const LATTICE_INTERFACE_MAX_BODY_BYTES = 512 * 1024;
+// A panel tool's answer carries a PNG of the whole window, base64-encoded; at
+// full Retina resolution on a large display that runs to several megabytes.
+export const LATTICE_INTERFACE_MAX_BODY_BYTES = 16 * 1024 * 1024;
 
 const record = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);

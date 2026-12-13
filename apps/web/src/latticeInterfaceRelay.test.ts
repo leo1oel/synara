@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   answerLatticeInterfaceRequest,
   awaitInterfaceHostResult,
+  interfaceResultBody,
   LATTICE_INTERFACE_TOOL_RESULT,
 } from "./latticeInterfaceRelay";
 
@@ -35,12 +36,24 @@ const HOST = "https://lattice.test";
 describe("Lattice interface relay", () => {
   // Lattice's parser (parseToolEnvelope) refuses any key beyond these, so the
   // workspace must not ride along.
-  it("hands each interface tool to the Lattice window in the envelope Lattice accepts", async () => {
+  it("hands each interface and panel tool to the Lattice window in the envelope Lattice accepts", async () => {
     const calls = [
       { tool: "interface_map", args: {} },
       { tool: "interface_change", args: { hide: ["titlebar.git", "titlebar.history"] } },
       { tool: "interface_undo", args: {} },
       { tool: "interface_reset", args: {} },
+      {
+        tool: "panel_create",
+        args: {
+          id: "agent-usage",
+          title: "Agent usage",
+          place: "left",
+          html: "<p>usage</p>",
+          app_read: ["agent-usage"],
+        },
+      },
+      { tool: "panel_update", args: { id: "agent-usage" } },
+      { tool: "panel_remove", args: { id: "agent-usage" } },
     ];
     for (const { tool, args } of calls) {
       const { parent, answer, listeners } = installWindow();
@@ -118,6 +131,26 @@ describe("Lattice interface relay", () => {
         error: { code: "interface_tool_refused", message: "way.settings is protected" },
       },
     });
+  });
+
+  // The runtime route refuses a body over 16 MiB whole, and the tool would then wait out its
+  // deadline; only a panel answer's window picture grows that large.
+  it("sends a panel answer whose picture outgrows the route without the picture", () => {
+    const words = {
+      status: "running",
+      panel: { id: "agent-usage", title: "Agent usage", plugin: "dev.lattice-agent.agent-usage" },
+      console: [],
+    };
+    const fits = { mimeType: "image/png", base64: "A".repeat(1024 * 1024) };
+    expect(
+      JSON.parse(interfaceResultBody("r1", { ok: true, result: { ...words, picture: fits } })),
+    ).toEqual({ id: "r1", result: { ok: true, result: { ...words, picture: fits } } });
+    const tooLarge = { mimeType: "image/png", base64: "A".repeat(16 * 1024 * 1024) };
+    const sent = JSON.parse(
+      interfaceResultBody("r1", { ok: true, result: { ...words, picture: tooLarge } }),
+    );
+    expect(sent.result.result).toMatchObject(words);
+    expect(sent.result.result.picture).toMatch(/^not sent: /);
   });
 
   it("turns an answer that is neither a result nor a refusal into an invalid result", async () => {

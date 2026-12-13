@@ -12,16 +12,24 @@ import {
   type LatticeInterfaceBrokerShape,
   type LatticeInterfaceRequest,
   type LatticeInterfaceResult,
+  type LatticeInterfaceToolName,
 } from "../Services/LatticeInterfaceBroker.ts";
 import { LatticeHostToolQueueLive } from "./LatticeHostToolQueue.ts";
 
 export const LATTICE_INTERFACE_TOOL_TIMEOUT_MS = 30_000;
+// A panel call writes and installs the panel, gives its page up to 14 seconds to
+// load and then photographs the window (agent_panels/run.rs in Lattice), so a
+// page that loads slowly still answers well inside this.
+export const LATTICE_PANEL_TOOL_TIMEOUT_MS = 60_000;
+
+const isPanelTool = (tool: LatticeInterfaceToolName) => tool.startsWith("panel_");
 
 export function makeLatticeInterfaceBroker(
   hostTools: LatticeHostToolQueueShape,
   options?: {
     readonly randomId?: () => string;
     readonly toolTimeoutMs?: number;
+    readonly panelToolTimeoutMs?: number;
   },
 ): LatticeInterfaceBrokerShape {
   const pending = new Map<
@@ -35,16 +43,18 @@ export function makeLatticeInterfaceBroker(
   >();
   const randomId = options?.randomId ?? randomUUID;
   const toolTimeoutMs = options?.toolTimeoutMs ?? LATTICE_INTERFACE_TOOL_TIMEOUT_MS;
+  const panelToolTimeoutMs = options?.panelToolTimeoutMs ?? LATTICE_PANEL_TOOL_TIMEOUT_MS;
 
   return {
     invoke: (workspaceRoot, tool, args) =>
       Effect.callback<unknown, LatticeInterfaceBrokerError>((resume) => {
         const id = randomId();
+        const timeoutMs = isPanelTool(tool) ? panelToolTimeoutMs : toolTimeoutMs;
         const request = {
           id,
           tool,
           args,
-          expiresAt: Date.now() + toolTimeoutMs,
+          expiresAt: Date.now() + timeoutMs,
         } satisfies LatticeInterfaceRequest;
         const timer = setTimeout(() => {
           pending.delete(id);
@@ -53,11 +63,11 @@ export function makeLatticeInterfaceBroker(
             Effect.fail(
               new LatticeInterfaceBrokerError(
                 "interface_tool_timeout",
-                "Lattice did not answer the interface tool within 30 seconds. The Agent panel may be closed.",
+                `Lattice did not answer ${tool} within ${Math.round(timeoutMs / 1000)} seconds. The Agent panel may be closed.`,
               ),
             ),
           );
-        }, toolTimeoutMs);
+        }, timeoutMs);
         pending.set(id, {
           workspaceRoot,
           resolve: (value) => resume(Effect.succeed(value)),

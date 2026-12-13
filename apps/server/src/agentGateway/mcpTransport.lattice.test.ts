@@ -1,7 +1,8 @@
 // FILE: mcpTransport.lattice.test.ts
 // Purpose: Rule under the Lattice host profile: for every provider, the tool list the model is
-//          shown is exactly Lattice's allowlist (plus the four interface tools where the host
-//          offers them), and the find/call fallback (#2386) is neither advertised nor callable.
+//          shown is exactly Lattice's allowlist (plus the four interface tools and the three panel
+//          tools where the host offers them), and the find/call fallback (#2386) is neither
+//          advertised nor callable.
 //          The allowlist is typed here as it stood in a99d83223. The catalog is a sample (the
 //          allowlist under its upstream names plus a few other upstream tools), so the test fails
 //          when an allowlist entry is dropped or renamed or the fallback is advertised, but not
@@ -168,12 +169,15 @@ const upstreamCatalog = adaptToolsForActiveHost([
 ]);
 
 // The tools Lattice's native app answers, under the names its MCP host gives them
-// (gpui/crates/lattice-gpui/src/mcp/tools/interface.rs in Lattice).
+// (gpui/crates/lattice-gpui/src/mcp/tools/interface.rs and panel.rs in Lattice).
 const LATTICE_INTERFACE_TOOLS = [
   "interface_map",
   "interface_change",
   "interface_undo",
   "interface_reset",
+  "panel_create",
+  "panel_update",
+  "panel_remove",
 ] as const;
 
 // The real declarations, so a dropped or renamed one fails the check below.
@@ -295,7 +299,7 @@ describe("Lattice host profile tool boundary", () => {
   // Bounded check over every case: each provider, with the host offering its interface or
   // not, in a running task or a pre-warmed draft chat.
   it.effect(
-    "shows the four interface tools beside the allowlist only where the host offers them",
+    "shows the interface and panel tools beside the allowlist only where the host offers them",
     () =>
       Effect.gen(function* () {
         const cases = PROVIDER_DESCRIPTORS.flatMap(({ kind: provider }) =>

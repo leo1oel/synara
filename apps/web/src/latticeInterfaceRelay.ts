@@ -3,12 +3,17 @@ import type { LatticeHostToolContext } from "./latticeHostToolRelay";
 export const SYNARA_INTERFACE_TOOL_REQUEST = "synara:interface-tool-request";
 export const LATTICE_INTERFACE_TOOL_RESULT = "lattice:interface-tool-result";
 const RESULT_PATH = "/api/lattice/interface-tools/result";
+// LATTICE_INTERFACE_MAX_BODY_BYTES on the server.
+const RESULT_MAX_BODY_BYTES = 16 * 1024 * 1024;
 
 const INTERFACE_TOOLS: ReadonlySet<string> = new Set([
   "interface_map",
   "interface_change",
   "interface_undo",
   "interface_reset",
+  "panel_create",
+  "panel_update",
+  "panel_remove",
 ]);
 
 interface InterfaceRequest {
@@ -126,17 +131,48 @@ export function awaitInterfaceHostResult(
   });
 }
 
+/**
+ * The body the runtime route accepts. Only a panel answer's picture of the window
+ * can outgrow it; that answer goes without the picture, saying so, because the
+ * route would refuse it whole and the tool would wait out its deadline instead.
+ */
+export function interfaceResultBody(id: string, result: InterfaceResult): string {
+  const body = JSON.stringify({ id, result });
+  if (new TextEncoder().encode(body).byteLength <= RESULT_MAX_BODY_BYTES) return body;
+  const answer = result.result;
+  if (result.ok && record(answer) && answer.picture !== undefined) {
+    return JSON.stringify({
+      id,
+      result: {
+        ok: true,
+        result: {
+          ...answer,
+          picture: "not sent: the picture of the window is larger than the Agent panel relays",
+        },
+      },
+    });
+  }
+  return JSON.stringify({
+    id,
+    result: failure(
+      "interface_result_too_large",
+      "Lattice's answer is larger than the Agent panel relays.",
+    ),
+  });
+}
+
 async function submitResult(
   id: string,
   result: InterfaceResult,
   { token, workspaceRoot, signal }: LatticeHostToolContext,
 ): Promise<void> {
+  const body = interfaceResultBody(id, result);
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       const response = await fetch(`${RESULT_PATH}?${new URLSearchParams({ workspaceRoot })}`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ id, result }),
+        body,
         signal,
       });
       // 409: the tool call already ended (timed out or was interrupted).
