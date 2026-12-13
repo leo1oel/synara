@@ -540,9 +540,14 @@ function resolveEventKeys(event: ShortcutEventLike): Set<string> {
   return keys;
 }
 
-function matchesShortcutModifiers(
-  event: ShortcutEventLike,
-  shortcut: KeybindingShortcut,
+/**
+ * Whether a press holds exactly the shortcut's modifiers. `modKey` is ⌘ on a
+ * Mac and Ctrl elsewhere, and ⌘ and Ctrl are never each other's stand-in: on a
+ * Mac, Ctrl+K and Ctrl+H are the text field's own keys, not ⌘K and ⌘H.
+ */
+export function matchesShortcutModifiers(
+  event: Pick<ShortcutEventLike, "metaKey" | "ctrlKey" | "shiftKey" | "altKey">,
+  shortcut: Omit<KeybindingShortcut, "key">,
   platform = navigator.platform,
 ): boolean {
   const useMetaForMod = isMacPlatform(platform);

@@ -62,6 +62,8 @@ async function loadModule() {
 }
 
 beforeEach(() => {
+  // The shortcut key is ⌘ on a Mac and Ctrl elsewhere: these tests press a Mac's unless they say.
+  vi.stubGlobal("navigator", { platform: "MacIntel" });
   embed.config = {
     workspaceRoot: "/Users/me/paper",
     theme: "light",
@@ -73,6 +75,28 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+const MODIFIERS = ["meta", "ctrl", "alt", "shift"] as const;
+const everyModifierCombination = Array.from({ length: 16 }, (_, bits) =>
+  MODIFIERS.filter((_, index) => bits & (1 << index)),
+);
+// What a US Mac keyboard reports for K under ⌥ and ⇧.
+const keyForK = (held: readonly string[]) =>
+  held.includes("alt")
+    ? held.includes("shift")
+      ? "\uf8ff"
+      : "˚"
+    : held.includes("shift")
+      ? "K"
+      : "k";
+// lattice/gpui/islands/agent/relay.ts: a keymap combination as Lattice sends it.
+const relayedK = (held: readonly string[], primaryIsMeta: boolean) => ({
+  key: "k",
+  mod: held.includes(primaryIsMeta ? "meta" : "ctrl"),
+  ctrl: primaryIsMeta && held.includes("ctrl"),
+  shift: held.includes("shift"),
+  alt: held.includes("alt"),
 });
 
 describe("Lattice host shortcuts", () => {
@@ -145,6 +169,54 @@ describe("Lattice host shortcuts", () => {
       expect(event.stopImmediatePropagation).not.toHaveBeenCalled();
     }
     expect(postMessage).toHaveBeenCalledTimes(4);
+  });
+
+  // lattice-writer/lattice#1805: on a Mac, Ctrl+K (delete to the end of the
+  // line) and Ctrl+H (delete the character before the caret) did nothing in the
+  // Agent's prompt. This frame took them for Lattice's ⌘K and ⌘H, and Lattice's
+  // native app, which runs a key only by its exact combination
+  // (lattice-webview's bridge.js), dropped them. Every combination of ⌘, Ctrl,
+  // ⌥ and ⇧ the native app can keep, against every combination pressed.
+  it("hands Lattice exactly the combinations its native app runs, ⌘ and Ctrl apart", async () => {
+    for (const [platform, primaryIsMeta] of [
+      ["MacIntel", true],
+      ["Win32", false],
+    ] as const) {
+      vi.stubGlobal("navigator", { platform });
+      const { parent, hostMessage, press } = installFrame();
+      const { startLatticeHostShortcuts } = await loadModule();
+      startLatticeHostShortcuts();
+      // Off a Mac the native app's list cannot say the Windows key.
+      for (const kept of everyModifierCombination.filter(
+        (held) => primaryIsMeta || !held.includes("meta"),
+      )) {
+        hostMessage({
+          source: parent as never,
+          origin: HOST_ORIGIN,
+          data: {
+            type: LATTICE_HOST_SHORTCUTS,
+            version: 1,
+            shortcuts: [relayedK(kept, primaryIsMeta)],
+          },
+        });
+        for (const held of everyModifierCombination) {
+          const event = press({
+            key: keyForK(held),
+            code: "KeyK",
+            metaKey: held.includes("meta"),
+            ctrlKey: held.includes("ctrl"),
+            altKey: held.includes("alt"),
+            shiftKey: held.includes("shift"),
+          });
+          const isKept = held.join("+") === kept.join("+");
+          expect(
+            event.preventDefault.mock.calls.length,
+            `${platform}: ${held.join("+") || "no modifier"}+K with Lattice keeping ${kept.join("+") || "no modifier"}+K`,
+          ).toBe(isKept ? 1 : 0);
+        }
+      }
+      vi.unstubAllGlobals();
+    }
   });
 
   it("hears only its own Lattice host, and a later list replaces the earlier", async () => {
