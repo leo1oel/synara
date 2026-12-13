@@ -157,6 +157,11 @@ async function writeSettingsFile(baseDir: string, settings: unknown): Promise<st
 }
 
 beforeEach(() => {
+  // "Cursor Safe Storage" is a macOS Keychain item, and the usage poll takes its platform from
+  // the process: on a Linux runner Cursor is looked for under ~/.config and the Keychain is never
+  // asked, so every count would be 0 and the switched-off cases would pass without checking
+  // anything.
+  vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
   fakeSecurity.calls.length = 0;
   vi.spyOn(outboundHttp, "request").mockRejectedValue(new Error("no network in this test"));
 });
