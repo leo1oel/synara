@@ -10,7 +10,8 @@ import "../index.css";
 const route = vi.hoisted(() => ({ threadId: "git-workspace-a" }));
 vi.mock("@tanstack/react-router", () => ({ useParams: () => route.threadId }));
 vi.mock("../hooks/useDiffRouteSearch", () => ({ useDiffRouteSearch: () => ({}) }));
-vi.mock("../appSettings", () => ({
+vi.mock("../appSettings", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../appSettings")>()),
   useAppSettings: () => ({ settings: { codexHomePath: "" } }),
   getProviderStartOptions: () => undefined,
 }));
