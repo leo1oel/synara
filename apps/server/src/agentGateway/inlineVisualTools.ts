@@ -29,6 +29,7 @@ import { Effect, Schema, Semaphore } from "effect";
 import { writeInlineVisual } from "../inlineVisualStore.ts";
 import { stableGatewayDigest } from "./creationUtils.ts";
 import { mcpToolResultError, mcpToolResultJson } from "./protocol.ts";
+import { resolveAgentHostProfile } from "./hostProfile.ts";
 import { ToolInputError, errorText, readNumberArg } from "./toolInput.ts";
 import type { ToolEntry } from "./toolRuntime.ts";
 
@@ -36,8 +37,9 @@ import type { ToolEntry } from "./toolRuntime.ts";
 export const INLINE_VISUALS_PER_TURN_LIMIT = 6;
 const TRACKED_TURNS_MAX = 512;
 
-const DESCRIPTION = [
-  "Show a finished visual - stats, a chart, a table, a comparison, a checklist, a small calculator, or follow-up choices - inside your reply, as part of the answer. Use it only when a visual reads faster than text. For a standalone local website, use html with website=local. For an explicit artifact or sharing request prefer synara_write_artifact when available, otherwise use html with website=share. Website cards use their own full-page styling and open beside the chat. Never include secrets. The following inline layout guidance applies only to ordinary visuals.",
+function describeInlineVisual(websites: boolean): string {
+  return [
+  "Show a finished visual - stats, a chart, a table, a comparison, a checklist, a small calculator, or follow-up choices - inside your reply, as part of the answer. Use it only when a visual reads faster than text." + (websites ? " For a standalone local website, use html with website=local. For an explicit artifact or sharing request prefer synara_write_artifact when available, otherwise use html with website=share. Website cards use their own full-page styling and open beside the chat." : "") + " Never include secrets. The following inline layout guidance applies only to ordinary visuals.",
   `Call it before writing the reply. The result gives a short \`\`\`${INLINE_VISUAL_EMBED_FENCE} fenced block: write that block in your reply on its own lines exactly where the visual belongs, like a paragraph, with your text before and after it. A visual you do not place shows above the reply.`,
   "The reader sees the visual, so keep the text around it brief: state the key finding in words and do not describe the visual or say where it is.",
   // The component spec: the default.
@@ -66,6 +68,7 @@ const DESCRIPTION = [
   "Diagrams: nodes are rounded boxes with --surface fill and a --rule outline, edges in --muted-foreground with arrowheads, at most one highlighted node in --chart-accent; lay them out left to right and stack them below about 560px.",
   "Let content set the page's height: no 100vh; the frame grows to fit. Respect prefers-reduced-motion.",
 ].join(" ");
+}
 
 interface InlineVisualDraft {
   readonly title: string;
@@ -312,12 +315,15 @@ export function makeAgentGatewayInlineVisualTools(
     return visuals;
   };
 
+  // Websites, artifacts and sharing are not part of the Lattice host; its
+  // model never sees the parameter, and a stray one is dropped, not honoured.
+  const websites = resolveAgentHostProfile().id !== "lattice";
   const showVisual: ToolEntry = {
     requiredCapability: "thread:write",
     requiresActiveTurn: true,
     definition: {
       name: INLINE_VISUAL_TOOL_NAME,
-      description: DESCRIPTION,
+      description: describeInlineVisual(websites),
       inputSchema: {
         type: "object",
         properties: {
@@ -342,12 +348,16 @@ export function makeAgentGatewayInlineVisualTools(
             minLength: 1,
             description: `Only when blocks cannot express the visual: one complete, self-contained HTML document, at most ${INLINE_VISUAL_MAX_HTML_BYTES / 1024} KiB.`,
           },
-          website: {
-            type: "string",
-            enum: ["local", "share"],
-            description:
-              "Use for standalone self-contained HTML websites only. local creates a local website card. share also explains how to unlock publishing when Artifacts is unavailable. Neither option uploads the page.",
-          },
+          ...(websites
+            ? {
+                website: {
+                  type: "string",
+                  enum: ["local", "share"],
+                  description:
+                    "Use for standalone self-contained HTML websites only. local creates a local website card. share also explains how to unlock publishing when Artifacts is unavailable. Neither option uploads the page.",
+                },
+              }
+            : {}),
           height: {
             type: "integer",
             minimum: INLINE_VISUAL_MIN_HEIGHT,
@@ -366,8 +376,10 @@ export function makeAgentGatewayInlineVisualTools(
         openWorldHint: false,
       },
     },
-    handler: (args, context) =>
+    handler: (rawArgs, context) =>
       Effect.gen(function* () {
+        const { website: _website, ...ordinaryArgs } = rawArgs;
+        const args = websites ? rawArgs : ordinaryArgs;
         const draft = yield* Effect.try({
           try: () => readInlineVisualDraft(args),
           catch: (cause) => cause,

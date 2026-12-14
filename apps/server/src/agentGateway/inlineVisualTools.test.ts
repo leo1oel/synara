@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { assert, describe, it } from "@effect/vitest";
+import { afterEach, vi } from "vitest";
 import { Effect } from "effect";
 
 import { inlineVisualThreadDirectory, readInlineVisual } from "../inlineVisualStore.ts";
@@ -391,3 +392,32 @@ it.effect("keeps a successful visual when an identical overlapping retry fails",
     }),
   ),
 );
+
+// Websites, artifacts and Alto are outside the Lattice host (plan answer: keep-out).
+describe("synara_show_visual under the Lattice host profile", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  const catalogEntry = () => {
+    const [tool] = makeAgentGatewayInlineVisualTools({
+      attachmentsDir: tmpdir(),
+      appendVisualActivity: () => Effect.void,
+    });
+    return tool!;
+  };
+
+  it("offers no website parameter and no website, artifact or Alto text", () => {
+    vi.stubEnv("AGENT_HOST_PROFILE", "lattice");
+    const { definition } = catalogEntry();
+    const schema = JSON.stringify(definition.inputSchema);
+    for (const text of [definition.description, schema]) {
+      assert.notMatch(text, /website|artifact|alto|share/i);
+    }
+  });
+
+  it("still offers them to the standalone profile", () => {
+    vi.stubEnv("AGENT_HOST_PROFILE", "");
+    const { definition } = catalogEntry();
+    assert.match(definition.description, /website=local/);
+    assert.match(JSON.stringify(definition.inputSchema), /"website"/);
+  });
+});
