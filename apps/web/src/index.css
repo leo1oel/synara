@@ -3540,7 +3540,12 @@ html[data-synara-embed="true"] ::selection:window-inactive {
 
 [data-chat-scroll-container="true"] {
   --chat-scrollbar-alpha: 0;
-  --chat-scrollbar-thumb: rgb(0 0 0 / var(--chat-scrollbar-alpha));
+  /* Follows the foreground role, which the Lattice host theme sets in the embed. */
+  --chat-scrollbar-thumb: color-mix(
+    in srgb,
+    var(--foreground, black) calc(var(--chat-scrollbar-alpha) * 100%),
+    transparent
+  );
   --chat-scrollbar-track: transparent;
   @media (prefers-reduced-motion: no-preference) {
     transition-property: padding-right, --chat-scrollbar-alpha;
@@ -3549,10 +3554,6 @@ html[data-synara-embed="true"] ::selection:window-inactive {
        different curve, so the content would lag behind the rail. */
     transition-timing-function: var(--ease-out, cubic-bezier(0, 0, 0.2, 1));
   }
-}
-
-.dark [data-chat-scroll-container="true"] {
-  --chat-scrollbar-thumb: rgb(255 255 255 / var(--chat-scrollbar-alpha));
 }
 
 [data-chat-scroll-container="true"][data-chat-scrollbar-active="true"],
@@ -3573,12 +3574,7 @@ html[data-synara-embed="true"] ::selection:window-inactive {
 
 [data-chat-scroll-container="true"]::-webkit-scrollbar-thumb:hover,
 [data-chat-scroll-container="true"]::-webkit-scrollbar-thumb:active {
-  background-color: rgb(0 0 0 / 0.24);
-}
-
-.dark [data-chat-scroll-container="true"]::-webkit-scrollbar-thumb:hover,
-.dark [data-chat-scroll-container="true"]::-webkit-scrollbar-thumb:active {
-  background-color: rgb(255 255 255 / 0.24);
+  background-color: color-mix(in srgb, var(--foreground, black) 24%, transparent);
 }
 
 .turn-chip-strip {
