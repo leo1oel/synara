@@ -4,6 +4,8 @@ import {
   SYNARA_HOST_SHORTCUT,
   readEmbedMode,
 } from "./embedMode";
+import { matchesShortcutModifiers } from "./keybindings";
+import { getNavigatorPlatform } from "./lib/utils";
 
 /**
  * Lattice embeds this app in a cross-origin iframe, and a key pressed here
@@ -61,11 +63,18 @@ export function parseLatticeHostShortcuts(data: unknown): LatticeHostShortcut[] 
 }
 
 /**
- * Whether `press` is `shortcut`, matched exactly as Lattice matches its own
- * keys: ⌘? is ⌘⇧/, and with ⌥ held a digit or letter is read from the key's
- * position (⌥1 types ¡ on a Mac).
+ * Whether `press` is `shortcut`. The key is read as Lattice reads its own: ⌘?
+ * is ⌘⇧/, and with ⌥ held a digit or letter is read from the key's position
+ * (⌥1 types ¡ on a Mac). The modifiers must be exactly the shortcut's, as
+ * Lattice's native app relays a key only by its exact combination: Ctrl+K
+ * taken for ⌘K on a Mac reached Lattice as a key it does not run, and the
+ * Agent's prompt lost its own Ctrl+K and Ctrl+H (lattice-writer/lattice#1805).
  */
-export function pressMatchesHostShortcut(shortcut: LatticeHostShortcut, press: KeyPress): boolean {
+export function pressMatchesHostShortcut(
+  shortcut: LatticeHostShortcut,
+  press: KeyPress,
+  platform = getNavigatorPlatform(),
+): boolean {
   const key =
     press.altKey && /^(Digit\d|Key[A-Z])$/.test(press.code)
       ? press.code.slice(-1).toLocaleLowerCase()
@@ -74,11 +83,17 @@ export function pressMatchesHostShortcut(shortcut: LatticeHostShortcut, press: K
         : press.key.toLocaleLowerCase();
   return (
     shortcut.key === key &&
-    shortcut.shift === press.shiftKey &&
-    shortcut.alt === press.altKey &&
-    (shortcut.ctrl
-      ? press.ctrlKey && !press.metaKey
-      : shortcut.mod === (press.metaKey || press.ctrlKey))
+    matchesShortcutModifiers(
+      press,
+      {
+        metaKey: false,
+        ctrlKey: shortcut.ctrl,
+        modKey: shortcut.mod,
+        shiftKey: shortcut.shift,
+        altKey: shortcut.alt,
+      },
+      platform,
+    )
   );
 }
 
@@ -91,6 +106,7 @@ export function startLatticeHostShortcuts(): () => void {
   const config = readEmbedMode();
   const hostOrigin = config?.hostOrigin;
   if (!hostOrigin || window.parent === window) return () => undefined;
+  const platform = getNavigatorPlatform();
   let shortcuts: LatticeHostShortcut[] = [];
   const onMessage = (event: MessageEvent) => {
     if (event.source !== window.parent || event.origin !== hostOrigin) return;
@@ -100,7 +116,7 @@ export function startLatticeHostShortcuts(): () => void {
   const onKeyDown = (event: KeyboardEvent) => {
     // A key an IME is composing is text, whatever it matches.
     if (event.isComposing || event.defaultPrevented) return;
-    if (!shortcuts.some((shortcut) => pressMatchesHostShortcut(shortcut, event))) return;
+    if (!shortcuts.some((shortcut) => pressMatchesHostShortcut(shortcut, event, platform))) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     window.parent.postMessage(
