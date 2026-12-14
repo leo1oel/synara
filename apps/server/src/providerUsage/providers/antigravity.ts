@@ -1,5 +1,6 @@
 // FILE: providerUsage/providers/antigravity.ts
-// Purpose: Convert the native Antigravity `/usage` report into Synara's live usage snapshot.
+// Purpose: Convert the native Antigravity quota report (`agy usage`, or `/usage` on older CLIs)
+// into Synara's live usage snapshot.
 // The CLI owns Google sign-in, credential storage, and refresh.
 
 import { mkdtemp, rm } from "node:fs/promises";
@@ -24,9 +25,13 @@ const PROVIDER = "antigravity";
 const SOURCE = "antigravity-cli";
 // Earlier versions may send /usage to the model as a regular prompt in print mode.
 const MINIMUM_NATIVE_USAGE_VERSION = "1.1.11";
+// `agy usage` reads the quota without a model turn. Signed out, it says so and exits, where
+// `--print /usage` starts a Google sign-in.
+const USAGE_COMMAND_VERSION = "1.5.22";
 const VERSION_PROBE_TIMEOUT_MS = 3_000;
 const SIGN_IN_CHECK_TIMEOUT_MS = 10_000;
 const SIGN_IN_PROMPT = "Authentication required. Please visit the URL to log in";
+const USAGE_SIGN_IN_PROMPT = "Please sign in to view account usage";
 const WINDOW_MINUTES = { "5h": 300, weekly: 10_080 } as const;
 
 // Preserve the primary Gemini window labels selected by the existing usage rings.
@@ -54,14 +59,15 @@ function readLimit(value: unknown, groupName: string): ServerProviderUsageLimit 
   };
 }
 
-// Only accept the CLI-owned command result. A model response is never a quota report.
-function readLimits(stdout: string): ServerProviderUsageLimit[] | undefined {
+// Only accept the CLI-owned command result. A model response is never a quota report; only
+// print mode can run one, and `agy usage` reports no turn count.
+function readLimits(stdout: string, printMode: boolean): ServerProviderUsageLimit[] | undefined {
   const report = asRecord(JSON.parse(stdout));
   const command = asRecord(report?.command);
   const groups = asRecord(command?.data)?.groups;
   if (
     report?.status !== "SUCCESS" ||
-    report.num_turns !== 0 ||
+    (printMode && report.num_turns !== 0) ||
     command?.name !== "usage" ||
     !Array.isArray(groups)
   ) {
@@ -81,9 +87,9 @@ function readLimits(stdout: string): ServerProviderUsageLimit[] | undefined {
 }
 
 // A binary that passed the version gate stays passed: it is probed once per
-// binary path, not on every usage read. Failures are never remembered, so an
-// upgrade or reinstall is picked up on the next read.
-const supportedBinaries = new Set<string>();
+// binary path, not on every usage read, and its version picks the usage command.
+// Failures are never remembered, so an upgrade or reinstall is picked up on the next read.
+const supportedBinaries = new Map<string, string>();
 
 /** Test-only: forget which binaries passed the version probe. */
 export function __resetAntigravityVersionProbeForTests(): void {
@@ -99,7 +105,7 @@ async function runHelperWithTempLog(
   binaryPath: string,
   args: string[],
   cwd: string,
-  options: { baseEnvironment: NodeJS.ProcessEnv; timeoutMs: number },
+  options: { baseEnvironment: NodeJS.ProcessEnv; timeoutMs: number; stopOnStderr?: string },
 ) {
   const run = (withLog: boolean) =>
     runAntigravityHelperProcess(
@@ -136,20 +142,22 @@ export const antigravityUsageFetcher: ProviderUsageFetcher = {
     try {
       // A neutral cwd keeps the quota query outside projects and their local settings.
       cwd = await mkdtemp(join(tmpdir(), "synara-agy-usage-"));
-      if (!supportedBinaries.has(binaryPath)) {
+      let version = supportedBinaries.get(binaryPath);
+      if (version === undefined) {
         const probe = await runHelperWithTempLog(binaryPath, ["--version"], cwd, {
           baseEnvironment,
           timeoutMs: VERSION_PROBE_TIMEOUT_MS,
         });
-        const version = parseGenericCliVersion(probe.stdout + "\n" + probe.stderr);
+        const probedVersion = parseGenericCliVersion(probe.stdout + "\n" + probe.stderr);
         if (
           probe.code !== 0 ||
-          version === null ||
-          compareSemverVersions(version, MINIMUM_NATIVE_USAGE_VERSION) < 0
+          probedVersion === null ||
+          compareSemverVersions(probedVersion, MINIMUM_NATIVE_USAGE_VERSION) < 0
         ) {
           return unavailable();
         }
-        supportedBinaries.add(binaryPath);
+        version = probedVersion;
+        supportedBinaries.set(binaryPath, version);
       }
 
       // Signed out, `agy --print` opens Google's sign-in page in the default
@@ -165,32 +173,31 @@ export const antigravityUsageFetcher: ProviderUsageFetcher = {
       }
       if (signInCheck.code !== 0) return unavailable();
 
-      const result = await runAntigravityHelperProcess(
-        binaryPath,
-        [
-          "--print",
-          "/usage",
-          "--output-format",
-          "json",
-          "--print-timeout",
-          "10s",
-          "--settings",
-          '{"disableSlashCommands":false}',
-          "--disable-slash-commands=false",
-          "--log-file",
-          join(cwd, "agy.log"),
-        ],
-        {
-          cwd,
-          baseEnvironment,
-          timeoutMs: 12_000,
-          stopOnStderr: SIGN_IN_PROMPT,
-        },
-      );
-      if (result.stderr.includes(SIGN_IN_PROMPT))
+      const printMode = compareSemverVersions(version, USAGE_COMMAND_VERSION) < 0;
+      const usageOptions = { baseEnvironment, timeoutMs: 12_000, stopOnStderr: SIGN_IN_PROMPT };
+      const result = printMode
+        ? await runAntigravityHelperProcess(
+            binaryPath,
+            [
+              "--print",
+              "/usage",
+              "--output-format",
+              "json",
+              "--print-timeout",
+              "10s",
+              "--settings",
+              '{"disableSlashCommands":false}',
+              "--disable-slash-commands=false",
+              "--log-file",
+              join(cwd, "agy.log"),
+            ],
+            { cwd, ...usageOptions },
+          )
+        : await runHelperWithTempLog(binaryPath, ["usage", "--json"], cwd, usageOptions);
+      if (result.stderr.includes(SIGN_IN_PROMPT) || result.stderr.includes(USAGE_SIGN_IN_PROMPT))
         return needsAuthSnapshot(PROVIDER, ctx.nowMs, SOURCE);
       if (result.code === 0) {
-        const limits = readLimits(result.stdout);
+        const limits = readLimits(result.stdout, printMode);
         if (limits)
           return buildSnapshot({
             provider: PROVIDER,

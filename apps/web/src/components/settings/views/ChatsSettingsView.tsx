@@ -293,7 +293,10 @@ export function ChatsSettingsView(binding: AppSettingsBinding) {
           />
         )}
         {/* Inbox chat recaps stay out of the Lattice embed (the lattice profile keeps them off). */}
-        {CHAT_RECAPS_ON && !isSynaraEmbedMode() && recapsStatus !== "subscription_required" ? (
+        {CHAT_RECAPS_ON &&
+        !isSynaraEmbedMode() &&
+        recapsStatus !== "subscription_required" &&
+        recapsStatus !== "sign_in_required" ? (
           <BooleanSettingRow
             {...binding}
             id="setting-inbox-chat-recaps"

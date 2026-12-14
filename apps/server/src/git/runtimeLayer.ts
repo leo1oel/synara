@@ -12,6 +12,7 @@ import { DroidTextGenerationServiceLive } from "./Layers/DroidTextGeneration";
 import { makeOpenCodeTextGenerationServiceLive } from "./Layers/OpenCodeTextGeneration";
 import { PiTextGenerationServiceLive } from "./Layers/PiTextGeneration";
 import { ProviderTextGenerationLive } from "./Layers/ProviderTextGeneration";
+import { ProviderHealthLive } from "../provider/Layers/ProviderHealth";
 import { OpenCodeRuntimeLive } from "../provider/opencodeRuntime";
 import { ServerSettingsLive } from "../serverSettings";
 import {
@@ -29,7 +30,9 @@ const textGenerationProviderLayers = Effect.gen(function* () {
 }).pipe(Effect.provide(ProviderCredentialsLive.pipe(Layer.orDie)), Layer.unwrap);
 
 export const TextGenerationLayerLive = ProviderTextGenerationLive.pipe(
-  Layer.provide(ClaudeTextGenerationServiceLive),
+  // The same ProviderHealthLive reference as the server graph, so Claude text
+  // generation reads the one shared account snapshot and starts no extra probe.
+  Layer.provide(ClaudeTextGenerationServiceLive.pipe(Layer.provide(ProviderHealthLive))),
   Layer.provide(CodexTextGenerationServiceLive),
   Layer.provide(CursorTextGenerationServiceLive),
   Layer.provide(DroidTextGenerationServiceLive),

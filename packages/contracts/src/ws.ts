@@ -239,6 +239,7 @@ import {
   ProjectWriteFileInput,
 } from "./project";
 import { StudioListThreadOutputsInput } from "./studio";
+import { ArtifactRequest } from "./artifact";
 import { OrchestrationGetInlineVisualInput } from "./inlineVisual";
 import { FilesystemBrowseInput, FilesystemCreateFolderInput } from "./filesystem";
 import {
@@ -285,6 +286,7 @@ import {
   ServerListProviderUsageInput,
   ServerProviderStatusesUpdatedPayload,
   ServerSettingsUpdatedPayload,
+  ServerPreviewWebsiteInput,
   ServerStopLocalServerInput,
   ServerVoicePrewarmInput,
   ServerVoiceTranscriptionInput,
@@ -485,6 +487,7 @@ export const WS_METHODS = {
   serverDisconnectMcpConnector: "server.disconnectMcpConnector",
   serverGetMcpConnectorSetup: "server.getMcpConnectorSetup",
   serverListWorktrees: "server.listWorktrees",
+  serverPreviewWebsite: "server.previewWebsite",
   serverListLocalServers: "server.listLocalServers",
   serverStopLocalServer: "server.stopLocalServer",
   serverGetProviderUsageSnapshot: "server.getProviderUsageSnapshot",
@@ -755,6 +758,7 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(ORCHESTRATION_WS_METHODS.repairState, OrchestrationRepairStateInput),
   tagRequestBody(ORCHESTRATION_WS_METHODS.getTurnDiff, OrchestrationGetTurnDiffInput),
   tagRequestBody(ORCHESTRATION_WS_METHODS.getFullThreadDiff, OrchestrationGetFullThreadDiffInput),
+  tagRequestBody(ORCHESTRATION_WS_METHODS.artifact, ArtifactRequest),
   tagRequestBody(ORCHESTRATION_WS_METHODS.getInlineVisual, OrchestrationGetInlineVisualInput),
   tagRequestBody(ORCHESTRATION_WS_METHODS.replayEvents, OrchestrationReplayEventsInput),
   tagRequestBody(ORCHESTRATION_WS_METHODS.subscribeShell, OrchestrationSubscribeShellInput),
@@ -914,6 +918,7 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(WS_METHODS.serverDisconnectMcpConnector, McpConnectorDisconnectInput),
   tagRequestBody(WS_METHODS.serverGetMcpConnectorSetup, Schema.Struct({})),
   tagRequestBody(WS_METHODS.serverListWorktrees, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.serverPreviewWebsite, ServerPreviewWebsiteInput),
   tagRequestBody(WS_METHODS.serverListLocalServers, Schema.Struct({})),
   tagRequestBody(WS_METHODS.serverStopLocalServer, ServerStopLocalServerInput),
   tagRequestBody(WS_METHODS.serverGetProviderUsageSnapshot, ServerGetProviderUsageSnapshotInput),

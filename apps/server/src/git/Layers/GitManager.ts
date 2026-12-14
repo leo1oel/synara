@@ -1379,6 +1379,7 @@ export const makeGitManager = Effect.gen(function* () {
           baseBranch: existing.baseRefName,
           headBranch: existing.headRefName,
           title: existing.title,
+          isDraft: existing.isDraft,
         };
       }
 
@@ -1461,6 +1462,7 @@ export const makeGitManager = Effect.gen(function* () {
           baseBranch: existingAfterCreateConflict.baseRefName,
           headBranch: existingAfterCreateConflict.headRefName,
           title: existingAfterCreateConflict.title,
+          isDraft: existingAfterCreateConflict.isDraft,
         };
       }
 
@@ -1471,6 +1473,7 @@ export const makeGitManager = Effect.gen(function* () {
           baseBranch,
           headBranch: headContext.headBranch,
           title: prTitle,
+          isDraft: prOptions?.draft ?? false,
         };
       }
 
@@ -1481,6 +1484,7 @@ export const makeGitManager = Effect.gen(function* () {
         baseBranch: created.baseRefName,
         headBranch: created.headRefName,
         title: created.title,
+        isDraft: created.isDraft ?? prOptions?.draft ?? false,
       };
     });
 

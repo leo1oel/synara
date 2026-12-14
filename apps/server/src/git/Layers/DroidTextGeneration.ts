@@ -21,6 +21,7 @@ import {
 import {
   buildAutomationIntentPrompt,
   buildAutomationCompletionEvaluationPrompt,
+  buildMemoryNotesExtractionPrompt,
   buildBranchNamePrompt,
   buildCommitMessagePrompt,
   buildComposerPredictionPrompt,
@@ -326,6 +327,16 @@ const makeDroidTextGeneration = Effect.gen(function* () {
         input,
         (input) => buildTextTaskPrompt({ prompt: input.prompt }),
         (generated) => ({ text: generated.text.trim() }),
+      );
+    }),
+    extractMemoryNotes: Effect.fn("DroidTextGeneration.extractMemoryNotes")(function* (
+      input: OperationInputOf<"extractMemoryNotes">,
+    ) {
+      return yield* runDroidAcpOperation(
+        "extractMemoryNotes",
+        input,
+        (input) => buildMemoryNotesExtractionPrompt(input),
+        (generated) => generated,
       );
     }),
   };

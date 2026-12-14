@@ -333,6 +333,13 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
   const { t } = useTranslation();
 
   const { onAfterSelection } = props;
+  // Opening provider settings is navigation: dismiss first so the panel does not stay
+  // open over the route it just pushed (the navigation subscription would also catch it,
+  // but this keeps the close tied to the click that caused it).
+  const openProviderSettings = () => {
+    onAfterSelection?.();
+    appHistory.push("/settings?section=providers");
+  };
   const [modelSearchQuery, setModelSearchQuery] = useState("");
   const isNarrow = useIsMobile();
   const [expandedProvider, setExpandedProvider] = useState<ProviderKind | null>(null);
@@ -545,7 +552,12 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
         <MenuRadioGroup
           value={selectedInstanceId}
           onValueChange={(value) => {
-            if (!props.disabled && value) {
+            if (props.disabled || !value) return;
+            // The radio group also reports the checked row. Re-picking the active
+            // account dismisses without selecting a fallback when its model is missing.
+            if (provider === activeProvider && value === selectedInstanceId) {
+              onAfterSelection?.();
+            } else {
               handleInstanceChange(provider, value);
             }
           }}
@@ -1050,12 +1062,15 @@ export const ProviderModelPicker = function ProviderModelPicker(props: ProviderM
       ? t("common:symbol9", { value0: selectedAccount.label, value1: selectedModelLabel })
       : selectedModelLabel;
   const ProviderIcon = PROVIDER_ICON_COMPONENT_BY_PROVIDER[activeProvider];
-  const setMenuOpen = (nextOpen: boolean) => {
-    if (open === undefined) {
-      setUncontrolledMenuOpen(nextOpen);
-    }
-    onOpenChange?.(nextOpen);
-  };
+  const setMenuOpen = useCallback(
+    (nextOpen: boolean) => {
+      if (open === undefined) {
+        setUncontrolledMenuOpen(nextOpen);
+      }
+      onOpenChange?.(nextOpen);
+    },
+    [open, onOpenChange],
+  );
   const scheduleSelectionCommitted = () => {
     if (selectionCommitTimerRef.current !== null) {
       window.clearTimeout(selectionCommitTimerRef.current);
@@ -1079,6 +1094,20 @@ export const ProviderModelPicker = function ProviderModelPicker(props: ProviderM
     setMenuOpen(false);
     scheduleSelectionCommitted();
   };
+
+  // Navigation is a dismissal: an in-app route change while the panel is open (the
+  // "Add providers" row, a back gesture, a deep link) must not leave it floating over
+  // the new route. Both pushes and pops arrive on the same subscription.
+  useEffect(() => {
+    if (!isMenuOpen) return;
+    return appHistory.subscribe(() => setMenuOpen(false));
+  }, [isMenuOpen, setMenuOpen]);
+
+  // A picker that becomes disabled (the thread starts running, an approval opens) closes
+  // instead of leaving an inert panel the user cannot dismiss by picking anything.
+  useEffect(() => {
+    if (isMenuOpen && props.disabled) setMenuOpen(false);
+  }, [isMenuOpen, props.disabled, setMenuOpen]);
 
   const triggerButton = (
     <PickerTriggerButton

@@ -19,6 +19,7 @@ import * as AcpErrors from "./AcpErrors.ts";
 import {
   parseAntigravityCliModelLabel,
   resolveAntigravityCliModelLabel,
+  withAntigravityFileTokenStore,
 } from "../antigravityCli.ts";
 import {
   availableAuthMethodIds,
@@ -201,7 +202,9 @@ export function buildAntigravityAcpSpawnInput(
       ]),
     ],
     cwd,
-    env: buildProviderChildEnvironment({ provider: "antigravity", baseEnv }),
+    env: withAntigravityFileTokenStore(
+      buildProviderChildEnvironment({ provider: "antigravity", baseEnv }),
+    ),
   };
 }
 

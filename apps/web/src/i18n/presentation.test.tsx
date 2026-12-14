@@ -11,6 +11,7 @@ import {
   resolvePrStatePresentation,
   resolveIssueStatePresentation,
 } from "../components/pullRequest/pullRequestStatePresentation";
+import { SettingsSection } from "../components/settings/SettingsPanelPrimitives";
 
 describe("locale-aware presentation", () => {
   it("names weekdays", () => {
@@ -20,8 +21,7 @@ describe("locale-aware presentation", () => {
   });
 });
 
-it("keeps project names that match translation keys unchanged in settings groups", async () => {
-  const { SettingsSection } = await import("../components/settings/SettingsPanelPrimitives");
+it("keeps project names that match translation keys unchanged in settings groups", () => {
   expect(
     renderToStaticMarkup(
       <SettingsSection title="workspace:toast_settings" translateTitle={false}>

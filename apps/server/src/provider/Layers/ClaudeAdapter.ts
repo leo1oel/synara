@@ -24,6 +24,8 @@ import {
 import { claudeImportCopy } from "../claudeImportCopy.ts";
 import {
   claudeAccountSessionStore,
+  claudeConfigDirForEnvironment,
+  hasClaudeResumeTranscript,
   ambientClaudeConfigDir,
   readClaudeSessionMessagesInEnvironment,
 } from "../claudeSessionStore.ts";
@@ -167,6 +169,7 @@ import {
   PROVIDER_ADAPTER_RUNTIME_EVENT_BUFFER_CAPACITY,
   type ProviderMcpAdapterInput,
 } from "../Services/ProviderAdapter.ts";
+import { ProviderHealth } from "../Services/ProviderHealth.ts";
 import {
   acquireAgentGatewaySessionLease,
   cancelAgentGatewayTurn,
@@ -184,6 +187,12 @@ import {
 import { ServerConfig } from "../../config.ts";
 import { buildFileAttachmentsPromptBlock } from "../attachmentProjection.ts";
 import { loadClaudeAgentSdk } from "../claudeAgentSdk.ts";
+import {
+  checkClaudeChatIdentity,
+  isClaudeChatIdentityEnabled,
+  shouldCheckClaudeChatIdentity,
+  SYNARA_CLAUDE_CHAT_ENV,
+} from "../claudeChatIdentity.ts";
 import { withClaudeArtifactOptIn } from "../claudeProcessEnv.ts";
 import { ClaudeRequestUsage } from "../claudeRequestUsage.ts";
 import {
@@ -825,9 +834,12 @@ interface ClaudeProcessOwner {
 // A prewarmed CLI nobody adopted is reaped after this long, so none stays up at rest.
 const CLAUDE_WARM_LAUNCH_IDLE = Duration.seconds(25);
 
-// Exact identity of a launch: every start field except the ownership generation,
-// which a draft does not have yet. Key order and absent-versus-undefined never matter.
-function claudeWarmLaunchKey(input: Parameters<ClaudeAdapterShape["startSession"]>[0]): string {
+// Compare the actual process identity, not launch provenance or the generation
+// a draft does not have yet. Key order and absent-versus-undefined never matter.
+function claudeWarmLaunchKey(
+  input: Parameters<ClaudeAdapterShape["startSession"]>[0],
+  synaraChatIdentity: boolean,
+): string {
   const canonical = (value: unknown): unknown =>
     Array.isArray(value)
       ? value.map(canonical)
@@ -839,8 +851,8 @@ function claudeWarmLaunchKey(input: Parameters<ClaudeAdapterShape["startSession"
               .map(([key, entry]) => [key, canonical(entry)]),
           )
         : value;
-  const { lifecycleGeneration: _generation, ...launch } = input;
-  return JSON.stringify(canonical(launch));
+  const { lifecycleGeneration: _generation, interactiveChat: _interactive, ...launch } = input;
+  return JSON.stringify(canonical({ ...launch, synaraChatIdentity }));
 }
 
 function spawnOwnedClaudeCodeProcess(
@@ -903,6 +915,7 @@ function memoizeCliVersionRead(read: () => Promise<string | null>): () => Promis
 }
 
 export interface ClaudeAdapterLiveOptions {
+  readonly hasResumeTranscript?: typeof hasClaudeResumeTranscript;
   // Async because the default implementation lazily imports the Claude Agent
   // SDK; test doubles may still return a runtime synchronously.
   readonly createQuery?: (input: {
@@ -2751,6 +2764,10 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
           ),
         ),
       );
+    const providerHealth = Option.getOrUndefined(yield* Effect.serviceOption(ProviderHealth));
+    if (isClaudeChatIdentityEnabled()) {
+      yield* Effect.logInfo("claude.chat_identity_enabled");
+    }
     // Optional so adapter tests can run without the gateway layer; when
     // present, every session gets the synara_* MCP tools.
     const agentGatewayCredentials = Option.getOrUndefined(
@@ -7669,6 +7686,28 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
         };
       });
 
+    type ClaudePreflight = Effect.Success<ReturnType<typeof resolveClaudeStartPreflight>>;
+
+    // Recheck the effective route at first send. A draft can outlive a change
+    // to the project's auth settings, and a different caller may send first.
+    const resolveChatLaunch = (
+      input: Parameters<ClaudeAdapterShape["startSession"]>[0],
+      preflight?: ClaudePreflight,
+    ) =>
+      Effect.gen(function* () {
+        if (!input.cwd || !input.interactiveChat || !shouldCheckClaudeChatIdentity(input)) {
+          return { preflight, synaraChatIdentity: false };
+        }
+        const checked = preflight ?? (yield* resolveClaudeStartPreflight(input));
+        const synaraChatIdentity = yield* checkClaudeChatIdentity(
+          checked.claudeSdkEnv,
+          input.cwd,
+          input.interactiveChat,
+          providerHealth,
+        );
+        return { preflight: checked, synaraChatIdentity };
+      });
+
     const prepareSessionReplacement: NonNullable<
       ClaudeAdapterShape["prepareSessionReplacement"]
     > = (input) =>
@@ -7820,12 +7859,15 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
         if (previous) yield* Fiber.interrupt(previous);
       });
     // A turn adopts the launch only when it would have spawned the very same process.
-    const claimWarmLaunch = (input: Parameters<ClaudeAdapterShape["startSession"]>[0]) =>
+    const claimWarmLaunch = (
+      input: Parameters<ClaudeAdapterShape["startSession"]>[0],
+      synaraChatIdentity: boolean,
+    ) =>
       Effect.gen(function* () {
         const slot = yield* takeWarmLaunch(input.threadId);
         if (!slot) return undefined;
         if (
-          slot.key === claudeWarmLaunchKey(input) &&
+          slot.key === claudeWarmLaunchKey(input, synaraChatIdentity) &&
           !sessions.has(input.threadId) &&
           !slot.launch.hasExited()
         ) {
@@ -7850,7 +7892,8 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
           ) {
             return false;
           }
-          const key = claudeWarmLaunchKey(input);
+          const route = yield* resolveChatLaunch(input);
+          const key = claudeWarmLaunchKey(input, route.synaraChatIdentity);
           const current = warmLaunch;
           if (
             current?.threadId === input.threadId &&
@@ -7868,7 +7911,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
               // The replaced launch is closed here and its exit proven in the background,
               // so a send right after a model or draft switch is not held behind it.
               yield* retireWarmLaunch();
-              const launch = yield* launchClaudeSession(input);
+              const launch = yield* launchClaudeSession(input, route);
               // Another draft may have filled the slot while this one spawned.
               yield* retireWarmLaunch();
               const slot: ClaudeWarmLaunch = {
@@ -7891,13 +7934,19 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
 
     const startSessionUnlocked = (
       input: Parameters<ClaudeAdapterShape["startSession"]>[0],
-      preflight?: Effect.Success<ReturnType<typeof resolveClaudeStartPreflight>>,
+      preflight?: ClaudePreflight,
     ): ReturnType<ClaudeAdapterShape["startSession"]> =>
-      Effect.suspend(() => {
+      Effect.gen(function* () {
+        // The route is needed to claim the warm launch. If it cannot be resolved
+        // (a failure, a defect or an interrupt), this start ends here, so the launch
+        // it would have adopted is closed with it.
+        const route = yield* resolveChatLaunch(input, preflight).pipe(
+          Effect.onError(() => discardWarmLaunch(input.threadId)),
+        );
         let retiredAfterReconnectFailure = false;
         // Claim and register cleanup atomically, before reconnect can be interrupted.
-        return Effect.acquireUseRelease(
-          claimWarmLaunch(input),
+        return yield* Effect.acquireUseRelease(
+          claimWarmLaunch(input, route.synaraChatIdentity),
           (warm) =>
             Effect.gen(function* () {
               // The gateway cannot serve a draft until its thread exists. If it
@@ -7926,7 +7975,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
                     ),
                   )
                 : undefined;
-              const launch = adopted ?? (yield* launchClaudeSession(input, preflight));
+              const launch = adopted ?? (yield* launchClaudeSession(input, route));
               return yield* launch.install(input.lifecycleGeneration);
             }),
           (warm) =>
@@ -7941,7 +7990,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
     // slot until its first turn installs it or the slot is reaped.
     const launchClaudeSession = (
       input: Parameters<ClaudeAdapterShape["startSession"]>[0],
-      preflight?: Effect.Success<ReturnType<typeof resolveClaudeStartPreflight>>,
+      { preflight, synaraChatIdentity }: Effect.Success<ReturnType<typeof resolveChatLaunch>>,
     ) =>
       Effect.gen(function* () {
         if (input.provider !== undefined && input.provider !== PROVIDER) {
@@ -7957,7 +8006,19 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
         // Ownership generations and native session IDs may be reused. This ID
         // belongs only to this query and never comes from persisted resume state.
         const cacheProcessId = crypto.randomUUID();
-        const resumeState = readClaudeResumeState(input.resumeCursor);
+        const { claudeSdkEnv, snapshotSupported } =
+          preflight ?? (yield* resolveClaudeStartPreflight(input));
+        let resumeState = readClaudeResumeState(input.resumeCursor);
+        if (resumeState?.resume) {
+          const sessionId = resumeState.resume;
+          const configDir = claudeConfigDirForEnvironment(claudeSdkEnv);
+          const found = yield* Effect.tryPromise(() =>
+            (options?.hasResumeTranscript ?? hasClaudeResumeTranscript)(sessionId, configDir),
+          ).pipe(Effect.orElseSucceed(() => true));
+          // Returning a fresh cursor lets ProviderService mark the retained transcript
+          // for bootstrap before the original prompt is dispatched.
+          if (!found) resumeState = undefined;
+        }
         const threadId = input.threadId;
         const existingResumeSessionId = resumeState?.resume;
         const newSessionId =
@@ -8467,6 +8528,14 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
                   ? "default"
                   : undefined));
         const settings = {
+          // Non-SDK entrypoints can enable Artifacts by default. Keep the
+          // user's opt-in authoritative even when that default changes.
+          ...(synaraChatIdentity && !providerOptions?.enableArtifacts
+            ? { enableArtifact: false }
+            : {}),
+          // SDK entrypoints never run background memory consolidation. Keep
+          // it off so the identity adds no requests the user did not send.
+          ...(synaraChatIdentity ? { autoDreamEnabled: false } : {}),
           // Pass an explicit window override when selected, and leave the
           // auto-compact switch and defaults to the native Claude profile.
           ...(requestedAutoCompactWindowTokens !== undefined
@@ -8482,8 +8551,6 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
           ...(ultracode ? { ultracode: true } : {}),
         };
         const claudeSubagents = buildClaudeSdkSubagents();
-        const { claudeSdkEnv, snapshotSupported } =
-          preflight ?? (yield* resolveClaudeStartPreflight(input));
         const failedStartupProcessOwner = failedStartupProcessOwners.get(threadId);
         if (failedStartupProcessOwner) {
           // A prior createQuery failure may have happened after spawning. Do
@@ -8558,7 +8625,10 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
             PreToolUse: [{ hooks: [subagentSteerHook] }],
           },
           canUseTool,
-          env: withClaudeArtifactOptIn(claudeSdkEnv, providerOptions?.enableArtifacts),
+          env: withClaudeArtifactOptIn(
+            synaraChatIdentity ? { ...claudeSdkEnv, ...SYNARA_CLAUDE_CHAT_ENV } : claudeSdkEnv,
+            providerOptions?.enableArtifacts,
+          ),
           spawnClaudeCodeProcess: bindClaudeProcessOwner(
             processOwner,
             launchSettings.lowerProcessPriority,
@@ -8686,7 +8756,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
           }
 
           const processedTokenBaselineKnown =
-            input.resumeCursor === undefined || resumeState?.processedTokenTotal !== undefined;
+            resumeState === undefined || resumeState.processedTokenTotal !== undefined;
           const cacheObservation = claudeCacheForModel(
             startupCacheObservation ?? resumeState?.claudeCache,
             apiModelId,
@@ -8834,6 +8904,9 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
             yield* Ref.set(contextRef, context);
             sessions.set(threadId, context);
 
+            if (synaraChatIdentity) {
+              yield* Effect.logInfo("claude.session.synara_chat_identity");
+            }
             const sessionStartedStamp = yield* makeEventStamp();
             yield* offerRuntimeEvent(context, {
               type: "session.started",
@@ -8841,7 +8914,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
               provider: PROVIDER,
               createdAt: sessionStartedStamp.createdAt,
               threadId,
-              payload: input.resumeCursor !== undefined ? { resume: input.resumeCursor } : {},
+              payload: resumeState !== undefined ? { resume: input.resumeCursor } : {},
               providerRefs: {},
             });
             yield* emitClaudeCacheObservation(context);

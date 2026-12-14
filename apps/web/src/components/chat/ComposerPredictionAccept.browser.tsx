@@ -30,7 +30,7 @@ import { useChatTranscriptScroll } from "./useChatTranscriptScroll";
 import { useComposerSingleRow } from "./useComposerSingleRow";
 
 const nativeApi = vi.hoisted(() => ({ suggestion: "" }));
-vi.mock("~/nativeApi", () => {
+vi.mock("~/nativeApi", async (importOriginal) => {
   const api = {
     server: {
       generateComposerPrediction: async () => ({
@@ -40,7 +40,12 @@ vi.mock("~/nativeApi", () => {
     },
   };
   // The transcript scroll hook reaches appSettings, which imports ensureNativeApi.
-  return { readNativeApi: () => api, ensureNativeApi: () => api };
+  return {
+    // The composer also imports native helpers outside the prediction path.
+    ...(await importOriginal<typeof import("~/nativeApi")>()),
+    readNativeApi: () => api,
+    ensureNativeApi: () => api,
+  };
 });
 
 const THREAD_ID = ThreadId.makeUnsafe("thread-accept");
