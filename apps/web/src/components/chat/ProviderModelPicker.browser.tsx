@@ -1659,22 +1659,19 @@ describe("ProviderModelPicker dismissal", () => {
         providers: [providerStatus("codex")],
       },
       async () => {
-        // The test page runs in a frame, where settings go to the parent window
-        // (the Lattice host path); a top-level page pushes the route instead.
+        // The browser runner frames the page, so settings go to the parent window
+        // (the Lattice host path) instead of pushing the route.
         const postMessage = vi.spyOn(window.parent, "postMessage");
         const pushSpy = vi.spyOn(appHistory, "push").mockImplementation(() => undefined);
         try {
           await openMenu();
           await page.getByRole("menuitem", { name: "Add Providers" }).click();
           await waitForMenu(0);
-          if (window.parent === window) {
-            expect(pushSpy).toHaveBeenCalledWith("/settings?section=providers");
-          } else {
-            expect(postMessage).toHaveBeenCalledWith(
-              { type: SYNARA_OPEN_SETTINGS, section: "providers" },
-              "*",
-            );
-          }
+          expect(postMessage).toHaveBeenCalledWith(
+            { type: SYNARA_OPEN_SETTINGS, section: "providers" },
+            "*",
+          );
+          expect(pushSpy).not.toHaveBeenCalled();
         } finally {
           pushSpy.mockRestore();
           postMessage.mockRestore();
