@@ -262,7 +262,8 @@ describe("Antigravity live limits from `agy usage`", () => {
 
     const snapshot = await antigravityUsageFetcher.fetch(ctx);
 
-    expect(run.mock.calls[1]?.[1]).toEqual(["usage", "--json"]);
+    // The fork redirects agy's per-run log into the scratch directory with --log-file.
+    expect(run.mock.calls[1]?.[1]).toEqual(["usage", "--json", "--log-file", expect.any(String)]);
     expect(snapshot).toMatchObject({
       status: "ok",
       limits: [{ window: "Weekly", usedPercent: 75, windowDurationMins: 10_080 }],
