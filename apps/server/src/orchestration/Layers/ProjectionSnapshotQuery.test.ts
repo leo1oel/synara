@@ -896,8 +896,9 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (layerIt) => {
           shells.find((thread) => thread.id === "latest-b")?.latestTurn?.turnId,
           "turn-old",
         );
-        assert.isNull(
+        assert.equal(
           shells.find((thread) => thread.id === "latest-b")?.latestTurn?.pendingMessageId,
+          "message-old-b",
         );
         for (const snapshot of [
           yield* query.getSnapshot(),

@@ -160,20 +160,23 @@ export const antigravityUsageFetcher: ProviderUsageFetcher = {
         supportedBinaries.set(binaryPath, version);
       }
 
+      const printMode = compareSemverVersions(version, USAGE_COMMAND_VERSION) < 0;
       // Signed out, `agy --print` opens Google's sign-in page in the default
       // browser, and NO_BROWSER does not stop it. `agy models` only prints
       // "Please sign in to view available models.", so check it first, as the
-      // Providers page does.
-      const signInCheck = await runHelperWithTempLog(binaryPath, ["models"], cwd, {
-        baseEnvironment,
-        timeoutMs: SIGN_IN_CHECK_TIMEOUT_MS,
-      });
-      if (/\bsign in\b/i.test(`${signInCheck.stdout}\n${signInCheck.stderr}`)) {
-        return needsAuthSnapshot(PROVIDER, ctx.nowMs, SOURCE);
+      // Providers page does. `agy usage` reports a signed-out account itself
+      // without opening a browser, so it needs no pre-check.
+      if (printMode) {
+        const signInCheck = await runHelperWithTempLog(binaryPath, ["models"], cwd, {
+          baseEnvironment,
+          timeoutMs: SIGN_IN_CHECK_TIMEOUT_MS,
+        });
+        if (/\bsign in\b/i.test(`${signInCheck.stdout}\n${signInCheck.stderr}`)) {
+          return needsAuthSnapshot(PROVIDER, ctx.nowMs, SOURCE);
+        }
+        if (signInCheck.code !== 0) return unavailable();
       }
-      if (signInCheck.code !== 0) return unavailable();
 
-      const printMode = compareSemverVersions(version, USAGE_COMMAND_VERSION) < 0;
       const usageOptions = { baseEnvironment, timeoutMs: 12_000, stopOnStderr: SIGN_IN_PROMPT };
       const result = printMode
         ? await runAntigravityHelperProcess(

@@ -155,15 +155,27 @@ describe("POSIX process-tree controller", () => {
     ["S\n", 1, false],
   ] as const)("checks host liveness for status %j (exit %i)", async (stdout, status, live) => {
     process.env.SYNARA_PROCESS_PS_PATH = "/signed/lattice-process-snapshot";
-    const spawnSync = vi
-      .spyOn(processRuntime, "spawnProcessSync")
-      .mockImplementation(() => snapshotResult(stdout, status) as never);
+    const execFile = vi.spyOn(processRuntime, "execProcessFile").mockImplementation(((
+      _file: string,
+      _args: unknown,
+      _options: unknown,
+      callback: unknown,
+    ) => {
+      const error = status === 0 ? null : Object.assign(new Error("exit"), { code: status });
+      (callback as (error: Error | null, stdout: string, stderr: string) => void)(
+        error,
+        stdout,
+        "",
+      );
+      return {} as never;
+    }) as never);
 
     await expect(isProcessRunning(101, { platform: "darwin" })).resolves.toBe(live);
-    expect(spawnSync).toHaveBeenCalledExactlyOnceWith(
+    expect(execFile).toHaveBeenCalledExactlyOnceWith(
       "/signed/lattice-process-snapshot",
       ["-p", "101", "-o", "stat="],
       expect.objectContaining({ encoding: "utf8" }),
+      expect.any(Function),
     );
   });
 

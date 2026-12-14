@@ -286,11 +286,12 @@ describe("Antigravity live limits from `agy usage`", () => {
   it("keeps `/usage` in print mode before 1.5.22", async () => {
     run
       .mockResolvedValueOnce({ code: 0, stderr: "", stdout: "1.5.21" })
+      .mockResolvedValueOnce(signedIn)
       .mockResolvedValueOnce({ code: 0, stderr: "", stdout: nativeOutput([]) });
 
     const snapshot = await antigravityUsageFetcher.fetch(ctx);
 
-    expect(run.mock.calls[1]?.[1]?.slice(0, 2)).toEqual(["--print", "/usage"]);
+    expect(run.mock.calls[2]?.[1]?.slice(0, 2)).toEqual(["--print", "/usage"]);
     expect(snapshot.status).toBe("ok");
   });
 });

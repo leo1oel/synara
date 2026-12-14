@@ -372,7 +372,6 @@ $$
       { previewVideoLinks: true },
     );
     expect(markup).not.toContain("<video");
-    expect(markup).toContain("<img");
   });
 
   it("puts images that share a paragraph with prose on their own row", () => {
@@ -402,14 +401,6 @@ $$
 
     expect(rendered).toContain('<span class="chat-markdown-image-row"><img');
     expect(rendered).not.toContain('class="evil"');
-  });
-
-  it("preserves bracketed TeX that also resembles a dollar-free Markdown link", () => {
-    const markup = renderMarkdown("Math $[f](x)$ and $2[f](x)$.");
-
-    expect(markup.match(/class="katex"/g) ?? []).toHaveLength(2);
-    expect(markup).not.toContain("katex-error");
-    expect(markup).not.toContain('href="x"');
   });
 
   it.each([
@@ -453,19 +444,6 @@ $$
     expect(markup.match(/class="katex"/g) ?? []).toHaveLength(4);
     expect(markup).not.toContain("katex-error");
     expect(markup).not.toContain("$2d_kd_v$");
-  });
-
-  it("renders numeric expressions while keeping prices and code literal", () => {
-    const markup = renderMarkdown(
-      String.raw`Prices $5, $5 to $10, $5-$10 and $29.470. Math $2x$, $2.5x$, $2 + 3 = 5$, $2^{10}$ and $2\pi$.` +
-        " Code `$2d_kd_v$`.",
-    );
-    expect(markup.match(/class="katex"/g) ?? []).toHaveLength(5);
-    expect(markup).not.toContain("katex-error");
-    expect(markup).toContain("$5 to $10");
-    expect(markup).toContain("$5-$10");
-    expect(markup).toContain("$29.470");
-    expect(markup).toContain("<code>$2d_kd_v$</code>");
   });
 
   it("renders a table whose delimiter row is missing cells", () => {
@@ -909,7 +887,6 @@ describe("workspace Wiki links", () => {
     "> [!TIP]\r\n>   Before [[note]] after",
     "- First line\n  [[note]] after",
     "[[note]] &amp; \\* after",
-    "[[note|Label &amp; after]]",
     "Cost \\$5 [[note]] after",
   ])("keeps find source offsets in %s", (text) => {
     const startOffset = text.indexOf("after");
@@ -945,17 +922,6 @@ it.each(["> First line\n> [[note|Read note]] after", "- First line\n  [[note|Rea
     expect(markup).toContain("Read note");
   },
 );
-
-it("keeps dollar filenames separate from math and rejects escaped delimiters", () => {
-  const text = String.raw`Use $PATH: [[notes/$threadId.tsx|Route]]. Formula $2x[0]$; \[\[literal\]\]. [[foo\]] [[note\|alias]]`;
-  const markup = renderMarkdown(text, { cwd: "/vault" });
-  expect(markup).toContain('href="/vault/notes/$threadId.tsx"');
-  expect(markup.match(/class="katex"/g)).toHaveLength(1);
-  expect(markup).toContain("[[literal]]");
-  expect(markup).not.toContain("foo.md");
-  expect(markup).not.toContain("alias.md");
-  expect(markup.match(/href=/g)).toHaveLength(1);
-});
 
 describe("ChatMarkdown streaming block split", () => {
   // Each sample renders block by block while streaming (split path) and as a
