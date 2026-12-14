@@ -1,5 +1,4 @@
 {
-  "addInstructions": "添加指令",
   "addPath": "添加文件夹",
   "allProjects": "所有项目",
   "autonomyAskDetail": "开始前等待你的确认。",
@@ -67,7 +66,6 @@
   "newWork": "新工作",
   "noProjects": "请先添加一个项目。",
   "noSkills": "未找到技能。",
-  "orStartFrom": "或从以下开始",
   "parallelTasks": "并行任务",
   "parallelTasksDescription": "所有伙伴同时运行的任务数。其余任务在队列中等待。",
   "parallelTasksKeywords": "并行任务 并发 上限 队列 工作单元 同时",
@@ -122,7 +120,6 @@
   "skillsLoading": "正在扫描技能…",
   "startFrom": "起点",
   "startHint": "这只是起点。在它的聊天中，你可以让它去其他地方工作，或换用其他引擎。",
-  "startQuestion": "它从哪里开始？",
   "stepOf": "第 {{current}} 步，共 {{total}} 步",
   "taskEffort": "任务推理强度",
   "taskEffortDescription": "它的任务所用的推理强度。",
@@ -139,5 +136,11 @@
   "rulesEmpty": "还没有规则。",
   "ruleRemove": "移除",
   "workSection": "伙伴的工作方式",
-  "workSectionHint": "伙伴如何处理聊天、合并和队列。"
+  "workSectionHint": "伙伴如何处理聊天、合并和队列。",
+  "instructionsNewHint": "可选。每一轮都会发送。",
+  "nameRequired": "请先填写名称再创建。",
+  "newNamePlaceholder": "名称",
+  "newRolePlaceholder": "用途（可选）",
+  "presetSection": "只填充你尚未修改的内容",
+  "usePreset": "使用预设"
 }

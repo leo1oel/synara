@@ -1354,5 +1354,18 @@
   "sshCancel": "取消",
   "sshBack": "返回",
   "sshTryAgain": "重试",
-  "sshCommandLabel": "命令"
+  "sshCommandLabel": "命令",
+  "advanced_preferences": "偏好设置",
+  "providers_installAgent": "安装 {{provider}}",
+  "permanentlyDeleteThreadWithChildren_one": "永久删除“{{value0}}”及其 {{count}} 个子线程？\n\n这将永久移除它们及其对话历史。",
+  "permanentlyDeleteThreadWithChildren_other": "永久删除“{{value0}}”及其 {{count}} 个子线程？\n\n这将永久移除它们及其对话历史。",
+  "archivedRelativeTimeWithChildren_one": "{{time}}归档，含 {{count}} 个子线程",
+  "archivedRelativeTimeWithChildren_other": "{{time}}归档，含 {{count}} 个子线程",
+  "signInFlow_bodyBrowserCode": "请在打开的页面中登录。随后页面会显示一个代码，将其粘贴到下方即可完成。",
+  "signInFlow_stepWaitingCode": "正在等待浏览器中的代码",
+  "signInFlow_codeLabelRequired": "请粘贴登录后页面显示的代码。",
+  "signInFlow_codeRejected": "这不是登录页面中的代码。请重新复制后粘贴到此处。",
+  "quit_askBeforeQuitting": "退出前询问",
+  "quit_askBeforeQuittingDescription": "有对话正在运行时显示退出确认。关闭后，退出时不再询问。",
+  "quit_askBeforeQuittingReset": "退出前询问"
 }
