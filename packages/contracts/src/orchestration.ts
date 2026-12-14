@@ -994,7 +994,6 @@ export const OrchestrationLatestTurn = Schema.Struct({
   // durable link from that message to the turn it started.
   pendingMessageId: Schema.optional(Schema.NullOr(MessageId)),
   assistantMessageId: Schema.NullOr(MessageId),
-  pendingMessageId: Schema.optional(Schema.NullOr(MessageId)),
   sourceProposedPlan: Schema.optional(SourceProposedPlanReference),
 });
 export type OrchestrationLatestTurn = typeof OrchestrationLatestTurn.Type;

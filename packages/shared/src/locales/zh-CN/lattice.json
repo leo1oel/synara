@@ -993,5 +993,6 @@
   "claudeArtifactsOffDetail": "/{{command}} 需要 Claude 产物功能，此功能在 Synara 会话中默认关闭。请在“设置 → 提供商 → Claude”中开启“Artifacts、/design 和 /slides”，然后启动新会话。",
   "delegatedTasks_count_one": "{{count}} 个任务",
   "delegatedTasks_count_other": "{{count}} 个任务",
-  "requestedTasksCreated": "已创建请求的任务：{{value0}}/{{value1}}"
+  "requestedTasksCreated": "已创建请求的任务：{{value0}}/{{value1}}",
+  "namedToolCalls": "{{count}} 次调用"
 }

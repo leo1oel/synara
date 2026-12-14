@@ -599,7 +599,9 @@ describe("ChatMarkdown Lattice fork behaviours", () => {
 
   it("chips an absolute directory path that has no file extension", () => {
     const absoluteDir = "/Users/tester/.agents/skills/annotate-pr";
-    const markup = renderMarkdown(`Dir: \`${absoluteDir}\``, { cwd: "/Users/tester/chat-workspace" });
+    const markup = renderMarkdown(`Dir: \`${absoluteDir}\``, {
+      cwd: "/Users/tester/chat-workspace",
+    });
 
     expect(markup).toContain(`title="${absoluteDir}"`);
     expect(markup).not.toContain(`<code>${absoluteDir}</code>`);
@@ -729,9 +731,12 @@ describe("ChatMarkdown Lattice fork behaviours", () => {
   });
 
   it("renders fenced code with the shared code block chrome", () => {
-    const markup = renderMarkdown(["look at this:", "", "```ts", "const value = 1;", "```"].join("\n"), {
-      variant: "user",
-    });
+    const markup = renderMarkdown(
+      ["look at this:", "", "```ts", "const value = 1;", "```"].join("\n"),
+      {
+        variant: "user",
+      },
+    );
 
     expect(markup).toContain("chat-markdown-codeblock");
     expect(markup).toContain("const value = 1;");

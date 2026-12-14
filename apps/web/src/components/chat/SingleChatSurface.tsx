@@ -421,8 +421,6 @@ export function SingleChatSurface(props: {
     setDockOpen(props.threadId, !dockState.open);
   };
   const handleToggleDockTerminal = () => {
-    // The ⌘⌥J terminal dock is outside the Lattice panel, whose dock shows only the simulator.
-    if (embedMode) return;
     requestImmediateDockHydration("terminal");
     toggleDockTerminalPane(props.threadId);
   };
@@ -1474,7 +1472,7 @@ export function SingleChatSurface(props: {
               panelState={chatPanelState}
               onToggleDiff={handleToggleDiff}
               onToggleRightDock={handleToggleRightDock}
-              onToggleDockTerminal={handleToggleDockTerminal}
+              {...(embedMode ? {} : { onToggleDockTerminal: handleToggleDockTerminal })}
               onToggleBrowser={handleToggleBrowser}
               onOpenBrowserUrl={handleOpenBrowserUrl}
               onOpenTurnDiff={handleOpenTurnDiff}

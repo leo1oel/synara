@@ -344,5 +344,5 @@ Unknown condition keys evaluate to `false`.
 
 ### Inside Lattice
 
-Embedded in Lattice, these bindings yield to the host's own shortcuts. Lattice sends the keys its window can run at the moment (`lattice:host-shortcuts`), and the frame stops those before any binding here sees them and hands them back (`synara:host-shortcut`, [`latticeHostShortcuts.ts`](apps/web/src/latticeHostShortcuts.ts)). So ⌘P is Lattice's quick open and ⌘1 its first workspace while the Agent panel or a Git view has focus; every key Lattice does not claim keeps its meaning here.
+Embedded in Lattice, these bindings yield to the host's own shortcuts. Lattice sends the keys its window can run at the moment (`lattice:host-shortcuts`), and the frame stops those before any binding here sees them and hands them back (`synara:host-shortcut`, [`latticeHostShortcuts.ts`](apps/web/src/latticeHostShortcuts.ts)). So ⌘P is Lattice's quick open and ⌘1 its first workspace while the Agent panel or a Git view has focus; every key Lattice does not claim keeps its meaning here. The one exception is ⌘⌥J, which has no terminal dock to open in the Agent panel, so the chord passes through unhandled.
 A key is Lattice's only with exactly its modifiers, ⌘ and Ctrl told apart on a Mac, so ⌃K and ⌃H stay the text field's own (delete to the end of the line, delete the character before the caret).

@@ -5500,7 +5500,7 @@ export default function ChatView({
           refreshStatuses: () => refreshProviderStatuses({ silent: true }),
         })
       ).usable,
-    enqueueQueuedTurn: enqueueQueuedComposerTurn,
+    enqueueQueuedTurn: draftState.enqueueQueuedComposerTurn,
     sendQueuedTurn: (turn) => submitComposerTurn(undefined, "queue", turn),
     createThread: handleNewThread,
   });

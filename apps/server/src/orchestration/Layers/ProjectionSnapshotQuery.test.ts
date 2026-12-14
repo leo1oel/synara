@@ -1276,7 +1276,6 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (layerIt) => {
             requestedAt: "2026-02-24T00:00:08.000Z",
             startedAt: "2026-02-24T00:00:08.000Z",
             completedAt: "2026-02-24T00:00:08.000Z",
-            pendingMessageId: null,
             assistantMessageId: asMessageId("message-1"),
             sourceProposedPlan: {
               threadId: ThreadId.makeUnsafe("thread-1"),
@@ -2692,7 +2691,6 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (layerIt) => {
             requestedAt: "2026-03-03T00:00:05.000Z",
             startedAt: "2026-03-03T00:00:05.000Z",
             completedAt: "2026-03-03T00:00:05.000Z",
-            pendingMessageId: null,
             assistantMessageId: null,
           },
           latestUserMessageAt: "2026-03-03T00:00:02.500Z",

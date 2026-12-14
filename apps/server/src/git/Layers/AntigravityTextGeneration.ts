@@ -46,6 +46,7 @@ import {
   buildCommitMessagePrompt,
   buildComposerPredictionPrompt,
   buildDiffSummaryPrompt,
+  buildMemoryNotesExtractionPrompt,
   buildTextTaskPrompt,
   buildPrContentPrompt,
   buildThreadRecapPrompt,
@@ -579,6 +580,28 @@ const makeAntigravityTextGeneration = Effect.gen(function* () {
     return { text: generated.text.trim() };
   });
 
+  const extractMemoryNotes: TextGenerationShape["extractMemoryNotes"] = Effect.fn(
+    "AntigravityTextGeneration.extractMemoryNotes",
+  )(function* (input) {
+    const modelSelection = resolveAntigravityModelSelection(input);
+    if (!modelSelection) {
+      return yield* new TextGenerationError({
+        operation: "extractMemoryNotes",
+        detail: "Invalid Antigravity model selection.",
+      });
+    }
+    const { prompt, outputSchemaJson } = buildMemoryNotesExtractionPrompt(input);
+    return yield* runAcpTextGeneration(antigravityAcpConfig, {
+      childProcessSpawner,
+      operation: "extractMemoryNotes",
+      cwd: input.cwd,
+      prompt,
+      outputSchemaJson,
+      modelSelection,
+      providerOptions: input.providerOptions,
+    });
+  });
+
   return {
     generateCommitMessage,
     generatePrContent,
@@ -591,6 +614,7 @@ const makeAntigravityTextGeneration = Effect.gen(function* () {
     generateAutomationIntent,
     evaluateAutomationCompletion,
     generateTextTask,
+    extractMemoryNotes,
   } satisfies TextGenerationShape;
 });
 

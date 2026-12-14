@@ -993,5 +993,6 @@
   "claudeArtifactsOffDetail": "/{{command}} needs Claude Artifacts, which are off in Synara sessions by default. Turn on \"Artifacts, /design and /slides\" in Settings → Providers → Claude, then start a new session.",
   "delegatedTasks_count_one": "{{count}} task",
   "delegatedTasks_count_other": "{{count}} tasks",
-  "requestedTasksCreated": "{{value0}}/{{value1}} requested tasks created"
+  "requestedTasksCreated": "{{value0}}/{{value1}} requested tasks created",
+  "namedToolCalls": "{{count}} calls"
 }

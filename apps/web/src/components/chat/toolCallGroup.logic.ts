@@ -315,7 +315,7 @@ function summaryPartPhrase(
     case "tool":
       if (name) {
         return translate("chat:used", {
-          value0: `${name}${count > 1 ? ` (${countPhrase(count, "call")})` : ""}`,
+          value0: `${name}${count > 1 ? ` (${translate("lattice:namedToolCalls", { count })})` : ""}`,
         });
       }
       return one ? translate("lattice:used1Tool") : translate("lattice:usedTools", { count });

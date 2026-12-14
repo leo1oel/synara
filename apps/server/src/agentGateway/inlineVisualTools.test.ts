@@ -393,7 +393,7 @@ it.effect("keeps a successful visual when an identical overlapping retry fails",
   ),
 );
 
-// Websites, artifacts and Alto are outside the Lattice host (plan answer: keep-out).
+// Websites, artifacts and sharing are outside the Lattice host.
 describe("synara_show_visual under the Lattice host profile", () => {
   afterEach(() => vi.unstubAllEnvs());
 
@@ -412,6 +412,20 @@ describe("synara_show_visual under the Lattice host profile", () => {
     for (const text of [definition.description, schema]) {
       assert.notMatch(text, /website|artifact|alto|share/i);
     }
+  });
+
+  it.effect("stores a stray website argument as an ordinary html visual", () => {
+    vi.stubEnv("AGENT_HOST_PROFILE", "lattice");
+    return withTools(({ appended, call }) =>
+      Effect.gen(function* () {
+        const result = yield* call({ title: "Plain", html: html("Plain"), website: "share" });
+
+        assert.isNotTrue(result.isError, text(result));
+        assert.lengthOf(appended, 1);
+        assert.equal(appended[0]?.payload.format, "html");
+        assert.notProperty(appended[0]?.payload ?? {}, "shareRequested");
+      }),
+    );
   });
 
   it("still offers them to the standalone profile", () => {

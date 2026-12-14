@@ -338,6 +338,7 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
   // but this keeps the close tied to the click that caused it).
   const openProviderSettings = () => {
     onAfterSelection?.();
+    if (openEmbeddedProviderSettings()) return;
     appHistory.push("/settings?section=providers");
   };
   const [modelSearchQuery, setModelSearchQuery] = useState("");
@@ -611,11 +612,6 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
           : setOpenCodeFavoriteModelSlugs;
     setFavoriteModelSlugs((current) => toggleFavoriteModelKey(current, provider, instanceId, slug));
   };
-  const openProviderSettings = () => {
-    if (openEmbeddedProviderSettings()) return;
-    appHistory.push("/settings?section=providers");
-  };
-
   // `instanceId` pins the list to one account; without it the provider's selected one.
   const renderModelRadioGroup = (
     provider: ProviderKind,
