@@ -5,6 +5,23 @@ import {
 import { ServerEnvironment } from "../../environment/Services/ServerEnvironment";
 import { EnvironmentId, type HostConnection, type RemoteAgentCall } from "@synara/contracts";
 import { assert, describe, it } from "@effect/vitest";
+import { afterEach, vi } from "vitest";
+
+/** Watch gates are a Mates feature: this host grants Mates unless a test withholds Alto. */
+const matesHost = vi.hoisted(() => ({ altoGranted: true }));
+vi.mock("../../mates/matesGate.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../mates/matesGate.ts")>();
+  return {
+    ...actual,
+    isServerMatesEnabled: () => true,
+    requiresServerAlto: () => !matesHost.altoGranted,
+    checkServerAltoAccess: async () => matesHost.altoGranted,
+    checkServerAltoDecision: async () => (matesHost.altoGranted ? "pro" : "not-subscribed"),
+  };
+});
+afterEach(() => {
+  matesHost.altoGranted = true;
+});
 import type { ModelInfo, Options as ClaudeQueryOptions } from "@anthropic-ai/claude-agent-sdk";
 import type {
   AutomationCreateInput,
@@ -2643,6 +2660,8 @@ describe("AgentGateway", () => {
       )?.inputSchema.properties as Record<string, { description?: string }> | undefined;
       assert.property(updateAutomationProperties, "stopAfterConsecutiveFailures");
       assert.property(updateAutomationProperties, "target");
+      assert.property(createAutomationProperties, "watchGate");
+      assert.property(updateAutomationProperties, "watchGate");
     }).pipe(Effect.provide(gatewayLayer));
   });
 
@@ -3853,8 +3872,8 @@ describe("AgentGateway", () => {
         [
           {
             type: "thread.delete",
-            commandId: "agent:restart-child:compensate-delete",
-            threadId: "agent:restart-child",
+            commandId: CommandId.makeUnsafe("agent:restart-child:compensate-delete"),
+            threadId: ThreadId.makeUnsafe("agent:restart-child"),
           },
         ],
       );
@@ -5810,6 +5829,88 @@ describe("AgentGateway", () => {
     }).pipe(Effect.provide(gatewayLayer));
   });
 
+  for (const { provider, expected } of [
+    { provider: "codex", expected: "steer" },
+    { provider: "claudeAgent", expected: "steer" },
+    { provider: "cursor", expected: "queue" },
+  ] as const) {
+    it.effect(
+      `delivers a coordinator's added context to its live ${provider} task as ${expected}`,
+      () => {
+        const sourceId = MessageId.makeUnsafe("added-human-context");
+        const caller = makeThreadDetail(makeThreadShell("thread-parent"));
+        const source = {
+          id: sourceId,
+          role: "user" as const,
+          text: "Also keep the old endpoint",
+          attachments: [],
+          turnId: null,
+          streaming: false,
+          source: "native" as const,
+          createdAt: NOW,
+          updatedAt: NOW,
+        };
+        const liveChild = (providerName: string) =>
+          makeThreadShell("thread-child", {
+            session: {
+              threadId: ThreadId.makeUnsafe("thread-child"),
+              status: "running",
+              providerName,
+              runtimeMode: "approval-required",
+              activeTurnId: TurnId.makeUnsafe("turn-child-live"),
+              lastError: null,
+              updatedAt: NOW,
+            },
+          });
+        const { gatewayLayer, makeHarness } = makeHarnessLayer(
+          [makeThreadShell("thread-parent"), liveChild(provider)],
+          [],
+          {
+            hubCoordinator: true,
+            threadDetails: new Map([[caller.id, { ...caller, messages: [source] }]]),
+          },
+        );
+        return Effect.gen(function* () {
+          const harness = yield* makeHarness;
+          const response = yield* harness.callTool({
+            token: "token-parent",
+            name: "synara_send_message",
+            args: {
+              threadId: "thread-child",
+              message: "The user adds: keep the old endpoint.",
+              contextMessageIds: [sourceId],
+            },
+          });
+          assert.isFalse(isToolError(response.result), toolErrorText(response.result));
+          assert.equal(toolResultJson(response.result).dispatched, expected);
+          assert.lengthOf(harness.dispatched, 1);
+          const turn = harness.dispatched[0]!;
+          if (turn.type !== "thread.turn.start") throw new Error("Expected dispatched turn");
+          assert.equal(turn.threadId, "thread-child");
+          assert.equal(turn.dispatchMode, expected);
+          assert.equal(turn.dispatchOrigin, "agent");
+          // A retry after the task's turn ended resolves to a queued turn, but keeps the
+          // delivery id, so the first delivery is found instead of being sent twice.
+          harness.setThreadDetail(makeThreadDetail(makeThreadShell("thread-child")));
+          const retry = yield* harness.callTool({
+            token: "token-parent",
+            name: "synara_send_message",
+            args: {
+              threadId: "thread-child",
+              message: "The user adds: keep the old endpoint.",
+              contextMessageIds: [sourceId],
+            },
+          });
+          assert.isFalse(isToolError(retry.result), toolErrorText(retry.result));
+          assert.equal(toolResultJson(retry.result).dispatched, "queue");
+          const retried = harness.dispatched[1]!;
+          if (retried.type !== "thread.turn.start") throw new Error("Expected dispatched turn");
+          assert.equal(retried.message.messageId, turn.message.messageId);
+        }).pipe(Effect.provide(gatewayLayer));
+      },
+    );
+  }
+
   it.effect("passes an idle steer through so the reactor's live-state guard decides", () => {
     const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads);
     return Effect.gen(function* () {
@@ -6162,6 +6263,55 @@ describe("AgentGateway", () => {
       const payload = toolResultJson(response.result);
       assert.isTrue(payload.enabled as boolean);
       assert.deepEqual(payload.modelSelection, { provider: "codex", model: "gpt-5.5" });
+    }).pipe(Effect.provide(gatewayLayer));
+  });
+
+  it.effect("passes a heartbeat's watch gate through and rejects a malformed one", () => {
+    const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads);
+    return Effect.gen(function* () {
+      const harness = yield* makeHarness;
+      const watchGate = { type: "pr-checks" as const, repository: "acme/app", number: 12 };
+      const response = yield* harness.callTool({
+        token: "token-parent",
+        name: "synara_create_automation",
+        args: { name: "watch PR 12", prompt: "say what changed", everyMinutes: 10, watchGate },
+      });
+      const malformed = yield* harness.callTool({
+        token: "token-parent",
+        name: "synara_create_automation",
+        args: {
+          name: "watch a branch",
+          prompt: "say what changed",
+          watchGate: { type: "branch-head", branch: "--upload-pack=touch" },
+        },
+      });
+
+      assert.isFalse(isToolError(response.result), toolErrorText(response.result));
+      assert.deepEqual(harness.automationCreates[0]?.watchGate, watchGate);
+      assert.isTrue(isToolError(malformed.result));
+      assert.include(toolErrorText(malformed.result), "Invalid watch gate");
+      assert.equal(harness.automationCreates.length, 1);
+    }).pipe(Effect.provide(gatewayLayer));
+  });
+
+  it.effect("refuses a watch gate on a host without Mates access", () => {
+    const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads);
+    return Effect.gen(function* () {
+      matesHost.altoGranted = false;
+      const harness = yield* makeHarness;
+      const response = yield* harness.callTool({
+        token: "token-parent",
+        name: "synara_create_automation",
+        args: {
+          name: "watch PR 12",
+          prompt: "say what changed",
+          everyMinutes: 10,
+          watchGate: { type: "pr-checks", repository: "acme/app", number: 12 },
+        },
+      });
+      assert.isTrue(isToolError(response.result));
+      assert.include(toolErrorText(response.result), "only available to Mates");
+      assert.equal(harness.automationCreates.length, 0);
     }).pipe(Effect.provide(gatewayLayer));
   });
 

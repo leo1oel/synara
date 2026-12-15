@@ -34,6 +34,7 @@ import {
   buildCommitMessagePrompt,
   buildComposerPredictionPrompt,
   buildDiffSummaryPrompt,
+  buildMemoryNotesExtractionPrompt,
   buildTextTaskPrompt,
   buildPrContentPrompt,
   buildThreadRecapPrompt,
@@ -435,6 +436,16 @@ const makePiTextGeneration = Effect.gen(function* () {
         input,
         (input) => buildTextTaskPrompt({ prompt: input.prompt }),
         (generated) => ({ text: generated.text.trim() }),
+      );
+    }),
+    extractMemoryNotes: Effect.fn("PiTextGeneration.extractMemoryNotes")(function* (
+      input: OperationInputOf<"extractMemoryNotes">,
+    ) {
+      return yield* runPiOperation(
+        "extractMemoryNotes",
+        input,
+        (input) => buildMemoryNotesExtractionPrompt(input),
+        (generated) => generated,
       );
     }),
   };

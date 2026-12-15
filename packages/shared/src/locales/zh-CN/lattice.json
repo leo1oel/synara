@@ -893,8 +893,8 @@
   "usageAnalyticsTryAgain": "重试",
   "usageAnalyticsLoading": "正在加载用量…",
   "usageAnalyticsEmptyTitle": "这段时间没有用量",
-  "usageAnalyticsEmptyMac": "{{app}} 中的聊天，以及这台 Mac 上的 Claude Code 或 Codex 会话，会显示在这里。",
-  "usageAnalyticsEmptyDevice": "{{app}} 中的聊天，以及这台设备上的 Claude Code 或 Codex 会话，会显示在这里。",
+  "usageAnalyticsEmptyMac": "{{app}} 中的聊天，以及这台 Mac 上的 Claude Code、Codex 或 Antigravity 会话，会显示在这里。",
+  "usageAnalyticsEmptyDevice": "{{app}} 中的聊天，以及这台设备上的 Claude Code、Codex 或 Antigravity 会话，会显示在这里。",
   "usageAnalyticsEmptyApp": "你在 {{app}} 中运行的聊天消耗 token 后会显示在这里。",
   "usageAnalyticsChange": "较上一时段 {{arrow}} {{percent}}%",
   "usageAnalyticsApiCost": "API 费用",
@@ -993,5 +993,6 @@
   "claudeArtifactsOffDetail": "/{{command}} 需要 Claude 产物功能，此功能在 Synara 会话中默认关闭。请在“设置 → 提供商 → Claude”中开启“Artifacts、/design 和 /slides”，然后启动新会话。",
   "delegatedTasks_count_one": "{{count}} 个任务",
   "delegatedTasks_count_other": "{{count}} 个任务",
-  "requestedTasksCreated": "已创建请求的任务：{{value0}}/{{value1}}"
+  "requestedTasksCreated": "已创建请求的任务：{{value0}}/{{value1}}",
+  "namedToolCalls": "{{count}} 次调用"
 }

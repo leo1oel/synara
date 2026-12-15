@@ -58,7 +58,7 @@ import {
   captureCrashResumeRecord,
   persistCrashResumeRecord,
   type QuitResumeRecordRead,
-  readQuitResumeRecord,
+  readPendingQuitResumeRecord,
   resumeQuitInterruptedChats,
 } from "./orchestration/quitResume";
 import { reconcileRestartStuckTurns } from "./orchestration/startupTurnReconciliation";
@@ -316,7 +316,7 @@ export const createEffectServer = Effect.fn(function* (
       subscriptionsScope,
     }),
   );
-  const previousResumeRecord = yield* readQuitResumeRecord(config.quitResumeStatePath);
+  const previousResumeRecord = yield* readPendingQuitResumeRecord(config.quitResumeStatePath);
   let inMemoryCrashResume: QuitResumeRecordRead = { kind: "absent" };
   yield* startServerRuntimePipeline({
     orchestrationReactor,

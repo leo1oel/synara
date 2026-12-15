@@ -16,8 +16,10 @@ import {
   buildPrContentPrompt,
   buildTextTaskPrompt,
   buildThreadTitlePrompt,
+  buildMemoryNotesExtractionPrompt,
   COMPOSER_PREDICTION_CONTEXT_BUDGET,
   decodeStructuredTextGenerationOutput,
+  memoryNotesMessagesInPrompt,
   sanitizeComposerPrediction,
 } from "./textGenerationShared.ts";
 
@@ -42,6 +44,19 @@ describe("buildThreadTitlePrompt", () => {
     });
     expect(short.prompt).toContain("Summarize the conversation's current objective in 3 words.");
     expect(short.prompt).toContain("Never exceed 3 words.");
+  });
+});
+
+describe("buildMemoryNotesExtractionPrompt", () => {
+  it("includes exactly the whole messages memoryNotesMessagesInPrompt counts", () => {
+    const messages = Array.from({ length: 12 }, (_, index) => `${index} ${"z".repeat(2_500)}`);
+    const count = memoryNotesMessagesInPrompt(messages);
+    expect(count).toBeGreaterThan(0);
+    expect(count).toBeLessThan(messages.length);
+    const { prompt } = buildMemoryNotesExtractionPrompt({ messages, memoryIndex: "" });
+    expect(prompt).toContain(`[${count}] ${count - 1} `);
+    expect(prompt).not.toContain(`[${count + 1}]`);
+    expect(prompt.split("[truncated]")).toHaveLength(count + 1);
   });
 });
 

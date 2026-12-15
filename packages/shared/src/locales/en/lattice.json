@@ -893,8 +893,8 @@
   "usageAnalyticsTryAgain": "Try again",
   "usageAnalyticsLoading": "Loading usage…",
   "usageAnalyticsEmptyTitle": "No usage in this period",
-  "usageAnalyticsEmptyMac": "Chats in {{app}} and Claude Code or Codex sessions on this Mac show up here.",
-  "usageAnalyticsEmptyDevice": "Chats in {{app}} and Claude Code or Codex sessions on this device show up here.",
+  "usageAnalyticsEmptyMac": "Chats in {{app}} and Claude Code, Codex or Antigravity sessions on this Mac show up here.",
+  "usageAnalyticsEmptyDevice": "Chats in {{app}} and Claude Code, Codex or Antigravity sessions on this device show up here.",
   "usageAnalyticsEmptyApp": "Chats you run in {{app}} show up here as they use tokens.",
   "usageAnalyticsChange": "{{arrow}} {{percent}}% vs previous period",
   "usageAnalyticsApiCost": "API cost",
@@ -993,5 +993,6 @@
   "claudeArtifactsOffDetail": "/{{command}} needs Claude Artifacts, which are off in Synara sessions by default. Turn on \"Artifacts, /design and /slides\" in Settings → Providers → Claude, then start a new session.",
   "delegatedTasks_count_one": "{{count}} task",
   "delegatedTasks_count_other": "{{count}} tasks",
-  "requestedTasksCreated": "{{value0}}/{{value1}} requested tasks created"
+  "requestedTasksCreated": "{{value0}}/{{value1}} requested tasks created",
+  "namedToolCalls": "{{count}} calls"
 }

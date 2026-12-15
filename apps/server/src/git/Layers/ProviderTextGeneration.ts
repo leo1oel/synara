@@ -278,6 +278,10 @@ const makeProviderTextGeneration = Effect.gen(function* () {
       dispatch("generateTextTask", input, (service, routedInput) =>
         service.generateTextTask(routedInput),
       ),
+    extractMemoryNotes: (input) =>
+      dispatch("extractMemoryNotes", input, (service, routedInput) =>
+        service.extractMemoryNotes(routedInput),
+      ),
   } satisfies TextGen.TextGenerationShape;
 });
 

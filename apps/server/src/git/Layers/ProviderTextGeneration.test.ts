@@ -86,6 +86,9 @@ function createTextGenerationDouble(label: string) {
   const generateTextTask = vi.fn<TextGenerationShape["generateTextTask"]>(() =>
     Effect.succeed({ text: `${label} text` }),
   );
+  const extractMemoryNotes = vi.fn<TextGenerationShape["extractMemoryNotes"]>(() =>
+    Effect.succeed({ notes: [{ title: label, note: `${label} note`, quote: label }] }),
+  );
 
   return {
     service: {
@@ -100,6 +103,7 @@ function createTextGenerationDouble(label: string) {
       generateAutomationIntent,
       evaluateAutomationCompletion,
       generateTextTask,
+      extractMemoryNotes,
     } satisfies TextGenerationShape,
     generateCommitMessage,
     generatePrContent,
@@ -111,6 +115,7 @@ function createTextGenerationDouble(label: string) {
     generateAutomationIntent,
     evaluateAutomationCompletion,
     generateTextTask,
+    extractMemoryNotes,
   };
 }
 
@@ -490,6 +495,28 @@ describe("ProviderTextGenerationLive", () => {
     expect(codex.generateThreadTitle).not.toHaveBeenCalled();
     expect(cursor.generateThreadTitle).not.toHaveBeenCalled();
     expect(opencode.generateThreadTitle).not.toHaveBeenCalled();
+  });
+
+  it("routes memory reviews to the selected provider", async () => {
+    const { layer, claude, codex } = makeProviderTextGenerationTestLayer();
+
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        const textGeneration = yield* TextGeneration;
+        return yield* textGeneration.extractMemoryNotes({
+          cwd: "/repo",
+          messages: ["We always ship on Tuesdays."],
+          memoryIndex: "# Memory\n",
+          modelSelection: { provider: "claudeAgent", model: "claude-sonnet-4-6" },
+        });
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(result.notes).toEqual([{ title: "claude", note: "claude note", quote: "claude" }]);
+    expect(claude.extractMemoryNotes).toHaveBeenCalledWith(
+      expect.objectContaining({ messages: ["We always ship on Tuesdays."] }),
+    );
+    expect(codex.extractMemoryNotes).not.toHaveBeenCalled();
   });
 
   it.each(["droid:deepseek-v4-flash-0731", "droid/deepseek-v4-flash-0731"] as const)(

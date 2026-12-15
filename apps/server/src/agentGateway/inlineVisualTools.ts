@@ -29,6 +29,7 @@ import { Effect, Schema, Semaphore } from "effect";
 import { writeInlineVisual } from "../inlineVisualStore.ts";
 import { stableGatewayDigest } from "./creationUtils.ts";
 import { mcpToolResultError, mcpToolResultJson } from "./protocol.ts";
+import { resolveAgentHostProfile } from "./hostProfile.ts";
 import { ToolInputError, errorText, readNumberArg } from "./toolInput.ts";
 import type { ToolEntry } from "./toolRuntime.ts";
 
@@ -36,36 +37,41 @@ import type { ToolEntry } from "./toolRuntime.ts";
 export const INLINE_VISUALS_PER_TURN_LIMIT = 6;
 const TRACKED_TURNS_MAX = 512;
 
-const DESCRIPTION = [
-  "Show a finished visual - stats, a chart, a table, a comparison, a checklist, a small calculator, or follow-up choices - inside your reply, as part of the answer. Use it only when a visual reads faster than text.",
-  `Call it before writing the reply. The result gives a short \`\`\`${INLINE_VISUAL_EMBED_FENCE} fenced block: write that block in your reply on its own lines exactly where the visual belongs, like a paragraph, with your text before and after it. A visual you do not place shows above the reply.`,
-  "The reader sees the visual, so keep the text around it brief: state the key finding in words and do not describe the visual or say where it is.",
-  // The component spec: the default.
-  "Send blocks: a list of components the app draws with its own design system, in its theme and font size. Use blocks for everything they can express; the title is not shown.",
-  "Block types (field? is optional): " +
-    "markdown {text} short prose, lists, links, or a code fence. " +
-    "stats {items:[{label, value, detail?, trend?: up|down|flat, tone?}]} 1-6 headline numbers as tiles. " +
-    "bar-chart {title?, unit?, items:[{label, value, baseline?, highlight?}], sort?: none|value, baselineLabel?, valueLabel?, better?: lower|higher} horizontal bars; highlight the one that matters. For before/after, give each item its old value as baseline and its new value as value instead of separate before and after bars; name them with baselineLabel and valueLabel, and set better so changes are colored. " +
-    "line-chart {title?, unit?, labels:[x labels], series:[{name, values:[number|null, one per label]}]} trends over time. " +
-    "table {title?, columns:[{label, format?: text|number|percent}], rows:[[cell per column]], highlightRow?} cells are strings, numbers, or null. " +
-    "list {title?, style?: bullets|numbered|checklist|steps, items:[{title, detail?, status?: done|current|pending|failed, tone?}]} a checklist the reader can tick, or steps on a progress rail. " +
-    "callout {tone?: info|success|warning|danger, title?, text} one important note. " +
-    "compare {options:[{title, subtitle?, highlight?, points:[{label, value}]}]} 2-4 options side by side; use the same point labels in each and highlight the recommended one. " +
-    "calculator {title?, inputs:[{id, label, value, min?, max?, step?, unit?}], outputs:[{id?, label, formula, prefix?, unit?, decimals?, emphasis?}]} live results as the reader edits inputs; formulas use input ids and the ids of outputs above them, + - * / % ^, parentheses, and min max round floor ceil abs sqrt. " +
-    "choices {prompt?, options:[{label, description?, message?}]} 1-6 next steps; a click sends message (default label) as the reader's next message. " +
-    "tabs {tabs:[{label, blocks:[...]}]} 2-6 views of the same subject; tabs hold any block except tabs.",
-  "tone is neutral, accent, success, warning, or danger: accent marks the one thing that matters, the rest are statuses. Keep labels short, put units in unit instead of every value, and order blocks as the reader should read them: the answer first, then detail.",
-  // The HTML fallback.
-  "Send html instead of blocks only for what blocks cannot draw, such as a diagram, a map, or a custom interactive view: one complete, self-contained HTML document with inline <style> and <script>.",
-  "Network loads are blocked: fetch, remote URLs, external scripts, fonts, and images do not load. Draw with inline SVG, canvas, or HTML, and embed images as data: URIs.",
-  "Link clicks open http(s) URLs in the reader's browser. Navigating the frame stops the visual; the page cannot open windows or show dialogs, and storage is in-memory only.",
-  "Placement: borderless on the chat background, left-aligned with your reply text, as wide as the reply column (728px on desktop, about 360px on phones). Start the page with a short h3 when it needs a heading. No outer card, border, padding, banner, or page background.",
-  "Base styles already match the app: text at --font-size, h1-h4, p, small, hr, tables, and buttons, inputs, selects, checkboxes, and ranges with a visible focus ring. Helpers: class num right-aligns numbers; muted is secondary text; a .segmented group of buttons with aria-pressed is a segmented control; .tag with data-tone accent, success, warning, or danger is a status tag.",
-  "Theme variables on :root follow the app's theme live: --background --foreground --muted-foreground --secondary --border --rule (hairlines) --surface (a faint panel fill) --primary --primary-foreground --success --warning --destructive --ring --radius --font-sans --font-mono --font-size, and for data --chart-accent --chart-muted --chart-grid --series-1 to --series-6.",
-  'Use one accent (--chart-accent) for what matters and --chart-muted for the rest. Size by content, not the column: draw inline SVG at its viewBox size (max-width:100%;height:auto) and never use preserveAspectRatio="none". Keep text at the inherited size and never under 11px.',
-  "Diagrams: nodes are rounded boxes with --surface fill and a --rule outline, edges in --muted-foreground with arrowheads, at most one highlighted node in --chart-accent; lay them out left to right and stack them below about 560px.",
-  "Let content set the page's height: no 100vh; the frame grows to fit. Respect prefers-reduced-motion.",
-].join(" ");
+function describeInlineVisual(websites: boolean): string {
+  return [
+    "Show a finished visual - stats, a chart, a table, a comparison, a checklist, a small calculator, or follow-up choices - inside your reply, as part of the answer. Use it only when a visual reads faster than text." +
+      (websites
+        ? " For a standalone local website, use html with website=local. For an explicit artifact or sharing request prefer synara_write_artifact when available, otherwise use html with website=share. Website cards use their own full-page styling and open beside the chat. Never include secrets. The following inline layout guidance applies only to ordinary visuals."
+        : ""),
+    `Call it before writing the reply. The result gives a short \`\`\`${INLINE_VISUAL_EMBED_FENCE} fenced block: write that block in your reply on its own lines exactly where the visual belongs, like a paragraph, with your text before and after it. A visual you do not place shows above the reply.`,
+    "The reader sees the visual, so keep the text around it brief: state the key finding in words and do not describe the visual or say where it is.",
+    // The component spec: the default.
+    "Send blocks: a list of components the app draws with its own design system, in its theme and font size. Use blocks for everything they can express; the title is not shown.",
+    "Block types (field? is optional): " +
+      "markdown {text} short prose, lists, links, or a code fence. " +
+      "stats {items:[{label, value, detail?, trend?: up|down|flat, tone?}]} 1-6 headline numbers as tiles. " +
+      "bar-chart {title?, unit?, items:[{label, value, baseline?, highlight?}], sort?: none|value, baselineLabel?, valueLabel?, better?: lower|higher} horizontal bars; highlight the one that matters. For before/after, give each item its old value as baseline and its new value as value instead of separate before and after bars; name them with baselineLabel and valueLabel, and set better so changes are colored. " +
+      "line-chart {title?, unit?, labels:[x labels], series:[{name, values:[number|null, one per label]}]} trends over time. " +
+      "table {title?, columns:[{label, format?: text|number|percent}], rows:[[cell per column]], highlightRow?} cells are strings, numbers, or null. " +
+      "list {title?, style?: bullets|numbered|checklist|steps, items:[{title, detail?, status?: done|current|pending|failed, tone?}]} a checklist the reader can tick, or steps on a progress rail. " +
+      "callout {tone?: info|success|warning|danger, title?, text} one important note. " +
+      "compare {options:[{title, subtitle?, highlight?, points:[{label, value}]}]} 2-4 options side by side; use the same point labels in each and highlight the recommended one. " +
+      "calculator {title?, inputs:[{id, label, value, min?, max?, step?, unit?}], outputs:[{id?, label, formula, prefix?, unit?, decimals?, emphasis?}]} live results as the reader edits inputs; formulas use input ids and the ids of outputs above them, + - * / % ^, parentheses, and min max round floor ceil abs sqrt. " +
+      "choices {prompt?, options:[{label, description?, message?}]} 1-6 next steps; a click sends message (default label) as the reader's next message. " +
+      "tabs {tabs:[{label, blocks:[...]}]} 2-6 views of the same subject; tabs hold any block except tabs.",
+    "tone is neutral, accent, success, warning, or danger: accent marks the one thing that matters, the rest are statuses. Keep labels short, put units in unit instead of every value, and order blocks as the reader should read them: the answer first, then detail.",
+    // The HTML fallback.
+    "Send html instead of blocks only for what blocks cannot draw, such as a diagram, a map, or a custom interactive view: one complete, self-contained HTML document with inline <style> and <script>.",
+    "Network loads are blocked: fetch, remote URLs, external scripts, fonts, and images do not load. Draw with inline SVG, canvas, or HTML, and embed images as data: URIs.",
+    "Link clicks open http(s) URLs in the reader's browser. Navigating the frame stops the visual; the page cannot open windows or show dialogs, and storage is in-memory only.",
+    "Placement: borderless on the chat background, left-aligned with your reply text, as wide as the reply column (728px on desktop, about 360px on phones). Start the page with a short h3 when it needs a heading. No outer card, border, padding, banner, or page background.",
+    "Base styles already match the app: text at --font-size, h1-h4, p, small, hr, tables, and buttons, inputs, selects, checkboxes, and ranges with a visible focus ring. Helpers: class num right-aligns numbers; muted is secondary text; a .segmented group of buttons with aria-pressed is a segmented control; .tag with data-tone accent, success, warning, or danger is a status tag.",
+    "Theme variables on :root follow the app's theme live: --background --foreground --muted-foreground --secondary --border --rule (hairlines) --surface (a faint panel fill) --primary --primary-foreground --success --warning --destructive --ring --radius --font-sans --font-mono --font-size, and for data --chart-accent --chart-muted --chart-grid --series-1 to --series-6.",
+    'Use one accent (--chart-accent) for what matters and --chart-muted for the rest. Size by content, not the column: draw inline SVG at its viewBox size (max-width:100%;height:auto) and never use preserveAspectRatio="none". Keep text at the inherited size and never under 11px.',
+    "Diagrams: nodes are rounded boxes with --surface fill and a --rule outline, edges in --muted-foreground with arrowheads, at most one highlighted node in --chart-accent; lay them out left to right and stack them below about 560px.",
+    "Let content set the page's height: no 100vh; the frame grows to fit. Respect prefers-reduced-motion.",
+  ].join(" ");
+}
 
 interface InlineVisualDraft {
   readonly title: string;
@@ -101,6 +107,11 @@ function readInlineVisualDraft(args: Record<string, unknown>): InlineVisualDraft
   if (hasBlocks === hasHtml) {
     throw new ToolInputError('Send exactly one of "blocks" or "html".');
   }
+  if (
+    args.website !== undefined &&
+    (hasBlocks || (args.website !== "local" && args.website !== "share"))
+  )
+    throw new ToolInputError("A local website requires HTML and website=local or share.");
   if (hasBlocks) {
     const blocks = readSpecBlocks(args.blocks);
     const source = JSON.stringify({ blocks });
@@ -123,7 +134,28 @@ function readInlineVisualDraft(args: Record<string, unknown>): InlineVisualDraft
     );
   }
   const requestedHeight = readNumberArg(args, "height");
-  return { title, format: "html", source: html, height: clampHeight(requestedHeight), byteLength };
+  if (
+    args.website &&
+    (html.includes("\0") ||
+      Buffer.byteLength(
+        JSON.stringify({
+          artifactId: "0".repeat(32),
+          title,
+          language: "html",
+          source: html.trim(),
+        }),
+      ) > INLINE_VISUAL_MAX_HTML_BYTES)
+  )
+    throw new ToolInputError(
+      "A local website must fit in 256 KiB including JSON escaping and contain no null bytes.",
+    );
+  return {
+    title,
+    format: args.website ? "website" : "html",
+    source: html,
+    height: clampHeight(requestedHeight),
+    byteLength,
+  };
 }
 
 function clampHeight(height: number | undefined): number {
@@ -286,12 +318,15 @@ export function makeAgentGatewayInlineVisualTools(
     return visuals;
   };
 
+  // Websites, artifacts and sharing are not part of the Lattice host; its
+  // model never sees the parameter, and a stray one is dropped, not honoured.
+  const websites = resolveAgentHostProfile().id !== "lattice";
   const showVisual: ToolEntry = {
     requiredCapability: "thread:write",
     requiresActiveTurn: true,
     definition: {
       name: INLINE_VISUAL_TOOL_NAME,
-      description: DESCRIPTION,
+      description: describeInlineVisual(websites),
       inputSchema: {
         type: "object",
         properties: {
@@ -316,6 +351,16 @@ export function makeAgentGatewayInlineVisualTools(
             minLength: 1,
             description: `Only when blocks cannot express the visual: one complete, self-contained HTML document, at most ${INLINE_VISUAL_MAX_HTML_BYTES / 1024} KiB.`,
           },
+          ...(websites
+            ? {
+                website: {
+                  type: "string",
+                  enum: ["local", "share"],
+                  description:
+                    "Use for standalone self-contained HTML websites only. local creates a local website card. share also explains how to unlock publishing when Artifacts is unavailable. Neither option uploads the page.",
+                },
+              }
+            : {}),
           height: {
             type: "integer",
             minimum: INLINE_VISUAL_MIN_HEIGHT,
@@ -334,8 +379,10 @@ export function makeAgentGatewayInlineVisualTools(
         openWorldHint: false,
       },
     },
-    handler: (args, context) =>
+    handler: (rawArgs, context) =>
       Effect.gen(function* () {
+        const { website: _website, ...ordinaryArgs } = rawArgs;
+        const args = websites ? rawArgs : ordinaryArgs;
         const draft = yield* Effect.try({
           try: () => readInlineVisualDraft(args),
           catch: (cause) => cause,
@@ -349,6 +396,7 @@ export function makeAgentGatewayInlineVisualTools(
         const sha256 = createHash("sha256").update(draft.source, "utf8").digest("hex");
         const digest = stableGatewayDigest({
           kind: "inline-visual",
+          website: args.website,
           threadId: context.callerThreadId,
           turnId,
           sha256,
@@ -394,6 +442,9 @@ export function makeAgentGatewayInlineVisualTools(
             payload: {
               visualId,
               format: draft.format,
+              ...(draft.format === "website"
+                ? { artifactId: digest, shareRequested: args.website === "share" }
+                : {}),
               title: draft.title,
               height: draft.height,
               byteLength: draft.byteLength,
@@ -412,7 +463,10 @@ export function makeAgentGatewayInlineVisualTools(
           visualId,
           title: draft.title,
           embed,
-          message: `Place the visual in your reply by writing this block on its own lines where it belongs:\n${embed}\nState the key finding in words around it; do not describe the visual or say where it is.`,
+          message:
+            draft.format === "website"
+              ? "A local website card is ready. The original stays local. Use synara_read_website to retrieve it. Only the creator can publish from Share."
+              : `Place the visual in your reply by writing this block on its own lines where it belongs:\n${embed}\nState the key finding in words around it; do not describe the visual or say where it is.`,
         });
       }).pipe(
         publicationLock.withPermit,

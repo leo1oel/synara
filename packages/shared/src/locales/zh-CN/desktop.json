@@ -114,13 +114,11 @@
   "synaraCouldNotSafelyOpenYourLocalData": "Synara 无法安全打开本地数据。",
   "yourLocalSynaraDataIsInUseByAnother": "其他进程正在使用您的 Synara 本地数据。",
   "closeAnyOtherSynaraAppOrDevelopmentServerUsing": "{{value0}}\n\n请关闭正在使用此数据的其他 Synara 应用或开发服务器，然后重试。如果问题持续，请打开日志查看具体的锁错误。您的数据未被更改。\n\n日志文件：\n{{value1}}",
-  "quit4": "退出 {{value0}}？",
   "noSuggestions": "无建议",
   "copyImage": "复制图片",
   "synaraSWindowCrashedTimesInARow": "Synara 窗口已连续崩溃 {{value0}} 次。",
   "synaraSWindowStoppedUnexpectedly": "Synara 窗口意外停止。",
   "synaraSWindowStopped": "Synara 窗口已停止",
-  "closeTheWindow": "关闭 {{app}} 窗口？",
   "downloadThatRelease": "下载该版本",
   "downloadTheLatestSynaraRelease": "下载最新版 Synara",
   "theWindowSRendererProcessExited": "窗口渲染器进程已退出（{{reason}}）。",
@@ -130,5 +128,8 @@
   "automaticUpdatesAreNotAvailableBecauseNoUpdateFeed": "未配置更新源，无法自动更新。",
   "automaticUpdatesAreOnlyAvailableInPackagedProductionBuilds": "仅打包的生产构建支持自动更新。",
   "automaticUpdatesAreDisabledByTheSYNARADISABLEAUTO": "SYNARA_DISABLE_AUTO_UPDATE 设置已禁用自动更新。",
-  "automaticUpdatesOnLinuxRequireRunningTheAppImageBuild": "Linux 上的自动更新需要运行 AppImage 构建。"
+  "automaticUpdatesOnLinuxRequireRunningTheAppImageBuild": "Linux 上的自动更新需要运行 AppImage 构建。",
+  "notEnoughDiskSpaceToUpdateSynara": "磁盘空间不足，无法更新 Synara",
+  "synaraNeedsToBackUpItsDatabaseBeforeUpgradingIt": "Synara 在升级数据库之前需要先备份。",
+  "aboutIsNeededInButOnlyIsFreeFreeUpDiskSpaceThenTryAgain": "{{value1}} 中需要约 {{value0}}，但仅剩 {{value2}} 可用。请释放磁盘空间后重试。"
 }
