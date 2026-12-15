@@ -9284,7 +9284,7 @@ restartRollbackRouting.layer("ProviderServiceLive restart-based rollback", (it) 
         const provider = yield* ProviderService;
         const directory = yield* ProviderSessionDirectory;
         const threadId = asThreadId("thread-droid-continuation-invalid");
-        const session = yield* provider.startSession(threadId, {
+        yield* provider.startSession(threadId, {
           provider: "droid",
           threadId,
           cwd: "/tmp/project",
@@ -9300,7 +9300,7 @@ restartRollbackRouting.layer("ProviderServiceLive restart-based rollback", (it) 
           provider: "droid",
           threadId,
           createdAt: "2026-07-14T14:00:00.000Z",
-          ...(session.lifecycleGeneration !== undefined
+          ...(before.lifecycleGeneration !== undefined
             ? { lifecycleGeneration: String(before.lifecycleGeneration) }
             : {}),
           payload: { exitKind: "error", reason: "context full", continuationInvalid: true },

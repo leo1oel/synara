@@ -1702,9 +1702,7 @@ describe("Antigravity ACP adapter", () => {
         const turn = yield* adapter.sendTurn({ threadId, input: "read the log", attachments: [] });
         yield* Effect.promise(() => waitFor(() => fake.prompts.length === 1));
         fake.rejectPrompt(0, text);
-        const events = Array.from(
-          yield* Fiber.join(collector).pipe(Effect.timeout("3 seconds")),
-        );
+        const events = Array.from(yield* Fiber.join(collector).pipe(Effect.timeout("3 seconds")));
         expect(events.filter((event) => event.type === "turn.completed")).toEqual([
           expect.objectContaining({
             turnId: turn.turnId,
@@ -1739,9 +1737,7 @@ describe("Antigravity ACP adapter", () => {
         yield* adapter.sendTurn({ threadId, input: "hello", attachments: [] });
         yield* Effect.promise(() => waitFor(() => fake.prompts.length === 1));
         fake.rejectPrompt(0, "model overloaded");
-        const events = Array.from(
-          yield* Fiber.join(collector).pipe(Effect.timeout("3 seconds")),
-        );
+        const events = Array.from(yield* Fiber.join(collector).pipe(Effect.timeout("3 seconds")));
         const exited = events.find((event) => event.type === "session.exited");
         expect(exited?.payload).not.toHaveProperty("continuationInvalid");
       }),
