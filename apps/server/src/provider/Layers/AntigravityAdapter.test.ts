@@ -1,4 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { ANTIGRAVITY_CONTEXT_OVERFLOW_MESSAGE } from "../antigravityContextOverflow.ts";
 import type * as Acp from "@agentclientprotocol/sdk";
 import {
   ApprovalRequestId,
@@ -101,11 +102,11 @@ function makeControllableRuntime(
   };
   const finishPrompt = (stopReason: Acp.StopReason, index = pendingPrompts.length - 1) =>
     Effect.runSync(Deferred.succeed(pendingPrompts[index]!, { stopReason }));
-  const rejectPrompt = (index: number) =>
+  const rejectPrompt = (index: number, errorMessage = "Steering was rejected") =>
     Effect.runSync(
       Deferred.fail(
         pendingPrompts[index]!,
-        new AcpErrors.AcpRequestError({ code: -32602, errorMessage: "Steering was rejected" }),
+        new AcpErrors.AcpRequestError({ code: -32602, errorMessage }),
       ),
     );
 
@@ -1682,6 +1683,69 @@ describe("Antigravity ACP adapter", () => {
       ],
     ]);
     expect(JSON.stringify(warnings)).not.toContain("fixture prompt");
+  });
+
+  it.each([
+    "agent executor error: pre-invocation hook: context summarization: serializing trajectory for context summary: no messages fit within the context token budget",
+    "could not convert a single message before hitting truncation",
+  ])("ends a turn as a context overflow and invalidates the native session: %s", async (text) => {
+    const fake = makeControllableRuntime();
+    await runWithAdapter({ makeRuntime: fake.makeRuntime }, (adapter) =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.makeUnsafe("thread-agy-overflow");
+        const collector = yield* adapter.streamEvents.pipe(
+          Stream.takeUntil((event) => event.type === "session.exited"),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* adapter.startSession(startInput(threadId));
+        const turn = yield* adapter.sendTurn({ threadId, input: "read the log", attachments: [] });
+        yield* Effect.promise(() => waitFor(() => fake.prompts.length === 1));
+        fake.rejectPrompt(0, text);
+        const events = Array.from(
+          yield* Fiber.join(collector).pipe(Effect.timeout("3 seconds")),
+        );
+        expect(events.filter((event) => event.type === "turn.completed")).toEqual([
+          expect.objectContaining({
+            turnId: turn.turnId,
+            payload: expect.objectContaining({
+              state: "failed",
+              errorMessage: ANTIGRAVITY_CONTEXT_OVERFLOW_MESSAGE,
+            }),
+          }),
+        ]);
+        expect(ANTIGRAVITY_CONTEXT_OVERFLOW_MESSAGE).toContain("上下文已满");
+        expect(events.find((event) => event.type === "session.exited")).toMatchObject({
+          payload: { exitKind: "error", continuationInvalid: true },
+        });
+        expect(yield* adapter.hasSession(threadId)).toBe(false);
+        // The failed turn may already have edited files, so it is never re-sent.
+        expect(fake.prompts).toHaveLength(1);
+      }),
+    );
+  });
+
+  it("keeps the native session cursor for an ordinary prompt failure", async () => {
+    const fake = makeControllableRuntime();
+    await runWithAdapter({ makeRuntime: fake.makeRuntime }, (adapter) =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.makeUnsafe("thread-agy-ordinary-failure");
+        const collector = yield* adapter.streamEvents.pipe(
+          Stream.takeUntil((event) => event.type === "session.exited"),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* adapter.startSession(startInput(threadId));
+        yield* adapter.sendTurn({ threadId, input: "hello", attachments: [] });
+        yield* Effect.promise(() => waitFor(() => fake.prompts.length === 1));
+        fake.rejectPrompt(0, "model overloaded");
+        const events = Array.from(
+          yield* Fiber.join(collector).pipe(Effect.timeout("3 seconds")),
+        );
+        const exited = events.find((event) => event.type === "session.exited");
+        expect(exited?.payload).not.toHaveProperty("continuationInvalid");
+      }),
+    );
   });
 
   it("refuses to replace a conversation it could not resume", async () => {

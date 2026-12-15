@@ -9276,6 +9276,63 @@ restartRollbackRouting.layer("ProviderServiceLive restart-based rollback", (it) 
       yield* provider.stopSession({ threadId });
     }),
   );
+
+  it.effect(
+    "drops the native cursor and rebuilds from the transcript after an unresumable session exit",
+    () =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        const directory = yield* ProviderSessionDirectory;
+        const threadId = asThreadId("thread-droid-continuation-invalid");
+        const session = yield* provider.startSession(threadId, {
+          provider: "droid",
+          threadId,
+          cwd: "/tmp/project",
+          runtimeMode: "full-access",
+        });
+        const before = Option.getOrThrow(yield* directory.getBinding(threadId));
+        assert.isNotNull(before.resumeCursor);
+
+        yield* restartRollbackRouting.droid.waitForRuntimeSubscribers();
+        restartRollbackRouting.droid.emit({
+          type: "session.exited",
+          eventId: asEventId("runtime-continuation-invalid-exit"),
+          provider: "droid",
+          threadId,
+          createdAt: "2026-07-14T14:00:00.000Z",
+          ...(session.lifecycleGeneration !== undefined
+            ? { lifecycleGeneration: String(before.lifecycleGeneration) }
+            : {}),
+          payload: { exitKind: "error", reason: "context full", continuationInvalid: true },
+        });
+        yield* waitUntilEffect(
+          () =>
+            directory
+              .getBinding(threadId)
+              .pipe(Effect.map(Option.exists((current) => current.resumeCursor === null))),
+          500,
+          10,
+          "cursor cleared by the unresumable exit",
+        );
+        const after = Option.getOrThrow(yield* directory.getBinding(threadId));
+        assert.equal(
+          asRuntimePayloadRecord(after.runtimePayload).priorTranscriptBootstrapPending,
+          true,
+        );
+
+        const restarted = yield* provider.startSessionWithOutcome!(threadId, {
+          provider: "droid",
+          threadId,
+          cwd: "/tmp/project",
+          runtimeMode: "full-access",
+        });
+        assert.equal(restarted.priorTranscriptBootstrapPending, true);
+        const lastStart = restartRollbackRouting.droid.startSession.mock.calls.at(-1)?.[0];
+        assert.equal(lastStart?.resumeCursor, undefined);
+
+        yield* provider.stopSession({ threadId });
+      }),
+  );
 });
 
 const idleCleanup = makeProviderServiceLayer({ runtimeIdleStopMs: 100 });

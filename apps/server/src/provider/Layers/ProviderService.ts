@@ -2332,7 +2332,14 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                     ? null
                     : currentActiveTurnId;
             const lastError = runtimeLastErrorForEvent(event);
-            const resumeCursor = liveResumeCursor ?? binding.resumeCursor;
+            // An unresumable native conversation must not hand its cursor to the
+            // next start; null clears it and the next session rebuilds from the
+            // retained transcript instead.
+            const continuationInvalid =
+              event.type === "session.exited" && event.payload.continuationInvalid === true;
+            const resumeCursor = continuationInvalid
+              ? null
+              : (liveResumeCursor ?? binding.resumeCursor);
             const eventStatus = runtimeStatusForEvent(event, activeTurnId);
             // Cursor capture happens before the write lock. An event that began
             // before shutdown can therefore queue behind the stopped snapshot;
@@ -2356,6 +2363,12 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 lastRuntimeEvent: preserveShutdownStop ? "provider.stopAll" : event.type,
                 lastRuntimeEventAt: preserveShutdownStop ? shutdownStartedAt : event.createdAt,
                 ...(lastError !== undefined ? { lastError } : {}),
+                ...(continuationInvalid
+                  ? {
+                      [PRIOR_TRANSCRIPT_BOOTSTRAP_PENDING]: true,
+                      continuationResetRequested: true,
+                    }
+                  : {}),
                 ...(runtimeEventRetiredGatewayTurnAuthority(event)
                   ? { [AGENT_GATEWAY_CREDENTIAL_ROTATION_REQUIRED]: true }
                   : {}),
