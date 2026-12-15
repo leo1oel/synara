@@ -302,6 +302,8 @@ const SessionExitedPayload = Schema.Struct({
   reason: Schema.optional(TrimmedNonEmptyStringSchema),
   recoverable: Schema.optional(Schema.Boolean),
   exitKind: Schema.optional(RuntimeSessionExitKind),
+  /** The provider's native conversation cannot be resumed; drop its cursor and rebuild from the transcript. */
+  continuationInvalid: Schema.optional(Schema.Boolean),
 });
 export type SessionExitedPayload = typeof SessionExitedPayload.Type;
 

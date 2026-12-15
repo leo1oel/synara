@@ -45,6 +45,10 @@ import {
 import { ChildProcessSpawner } from "effect/unstable/process";
 import type * as Acp from "@agentclientprotocol/sdk";
 
+import {
+  ANTIGRAVITY_CONTEXT_OVERFLOW_MESSAGE,
+  isAntigravityContextOverflow,
+} from "../antigravityContextOverflow.ts";
 import { buildAcpSynaraMcpServers } from "../../agentGateway/mcpInjection.ts";
 import { ACTIVE_AGENT_HOST_PROFILE } from "../../agentGateway/hostProfile.ts";
 import {
@@ -407,6 +411,7 @@ export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependenc
       options?: {
         readonly exitKind?: "graceful" | "error";
         readonly reason?: string;
+        readonly continuationInvalid?: boolean;
         readonly awaitTermination?: boolean;
       },
     ) =>
@@ -443,6 +448,7 @@ export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependenc
                 payload: {
                   exitKind: options?.exitKind ?? "graceful",
                   ...(options?.reason ? { reason: options.reason } : {}),
+                  ...(options?.continuationInvalid ? { continuationInvalid: true } : {}),
                 },
               });
             }).pipe(Effect.ensuring(completeTeardown));
@@ -1670,18 +1676,25 @@ export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependenc
               Effect.gen(function* () {
                 yield* waitForQueuedTurnEventsDrained(ctx);
                 if (ctx.pendingTurnInterrupted) return;
+                const contextOverflow = isAntigravityContextOverflow(error.message);
+                const errorMessage = contextOverflow
+                  ? ANTIGRAVITY_CONTEXT_OVERFLOW_MESSAGE
+                  : error.message;
                 const settled = yield* settleTurn(ctx, turnId, {
                   state: "failed",
                   stopReason: null,
-                  errorMessage: error.message,
+                  errorMessage,
                   item: { prompt: promptParts, error },
                 });
                 // A failed prompt leaves the agy child unusable; drop it from
                 // routing so the next send recovers instead of reusing it.
+                // On context overflow the native conversation itself is dead,
+                // so the exit also tells ProviderService to drop its cursor.
                 if (settled) {
                   yield* stopSessionInternal(ctx, {
                     exitKind: "error",
-                    reason: error.message,
+                    reason: errorMessage,
+                    ...(contextOverflow ? { continuationInvalid: true } : {}),
                     awaitTermination: false,
                   });
                 }
