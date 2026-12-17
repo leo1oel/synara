@@ -87,6 +87,12 @@ type EditorCommand =
   | "debugBreakpoint"
   | (string & {});
 
+/** Monaco contributions that start only from an idle callback; see where they are requested. */
+const IDLE_STARTED_CONTRIBUTIONS = [
+  "editor.contrib.InlayHints",
+  "editor.contrib.codeActionController",
+];
+
 const SHORTCUT_COMMANDS: Record<EditorShortcutCommand, EditorCommand> = {
   "editor.commands": "commands",
   "editor.rename": "rename",
@@ -583,6 +589,10 @@ export default function MonacoEditorSurface(props: SurfaceProps) {
           active = { instance: editor, editor, entry };
         }
         const { editor } = active;
+        // Monaco starts these controllers from an idle callback with no
+        // deadline, which a busy page can starve indefinitely, leaving the
+        // hints and the lightbulb off. Asking for a contribution instantiates it.
+        for (const id of IDLE_STARTED_CONTRIBUTIONS) editor.getContribution(id);
         const viewKey = diff ? "diff" : "file";
         const view = entry.viewStates.get(viewKey);
         if (view) editor.restoreViewState(view);
