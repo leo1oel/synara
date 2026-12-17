@@ -1,7 +1,3 @@
-// Accepting a multi-row composer prediction with Tab (or Right Arrow), in a composer that
-// floats over a transcript following its end: the swap from ghost text to draft must not
-// pass through a collapsed composer, or the reader at the end is left short of it.
-
 import "../../index.css";
 
 import type { LegendListRef } from "@legendapp/list/react";
@@ -100,7 +96,6 @@ function AcceptHarness({ direction, width = 640 }: { direction: "ltr" | "rtl"; w
     isInactiveSplitPane: false,
   });
 
-  // The chat's accept branch: accept on the editor's current state, write the full draft.
   const onCommandKeyDown = (key: string, event: KeyboardEvent) => {
     if (key !== "Tab" && key !== "ArrowRight") return false;
     const editor = editorRef.current;
@@ -160,7 +155,6 @@ function AcceptHarness({ direction, width = 640 }: { direction: "ltr" | "rtl"; w
                 onCommandKeyDown={onCommandKeyDown}
               />
             </div>
-            {/* The row keeps its controls beside the editor; the block adds a footer row. */}
             {singleRow ? (
               <button type="button" className="col-start-3 row-start-1">
                 Send
@@ -190,7 +184,6 @@ const ghostRows = () => {
   );
 };
 
-/** The composer layout of every frame painted until `stop`. */
 function recordPaintedLayouts() {
   const form = document.querySelector<HTMLElement>('[data-testid="accept-form"]')!;
   const layouts: string[] = [];
@@ -242,7 +235,6 @@ describe("accepting a composer prediction with Tab", () => {
       .toBe(LONG_SUGGESTION);
     await waitForFrames(6);
 
-    // Never painted as the collapsed single row on the way from ghost to draft.
     expect(paintedLayouts.stop()).not.toContain("row");
     expect(gapFromEnd()).toBeLessThan(1);
     expect(document.querySelector('[data-testid="composer-prediction"]')).toBeNull();

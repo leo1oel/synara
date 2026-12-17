@@ -21,11 +21,7 @@ export function useDiffPanelShortcuts({
 }: {
   keybindings: ResolvedKeybindingsConfig;
   enabled: boolean;
-  /**
-   * The diff surface the shortcuts drive. The panel stays mounted (with warm
-   * queries) while another editor pane is shown, so the shortcuts only act
-   * when this surface is actually displayed.
-   */
+  /** The panel stays mounted with warm queries while another editor pane shows, so shortcuts act only when this surface is displayed. */
   surfaceRef: RefObject<HTMLElement | null>;
   onNavigate: (direction: DiffChangeNavigationDirection) => void;
   onToggleWordWrap: () => void;

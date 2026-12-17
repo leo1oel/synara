@@ -173,8 +173,6 @@ describe("useThreadPullRequests requireLiveStatus", () => {
       requireLiveStatus: true,
       seed: seedLiveStatusWithoutBranchPullRequest,
     });
-    // Status resolved without a live PR and the stored-PR query has not
-    // returned: the raw lastKnownPr must not badge the thread.
     expect(map.get(THREAD)).toBeNull();
   });
 

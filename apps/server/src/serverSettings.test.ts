@@ -58,7 +58,6 @@ describe("ServerSettingsService", () => {
         yield* service.updateSettings({ autoResumeAfterUsageLimits: false });
         yield* service.updateSettings({ autoResumeAfterUsageLimits: false });
         yield* service.updateSettings({ autoResumeAfterUsageLimits: true });
-        // Public settings patches cannot restore an earlier server-owned epoch.
         const spoofed = Schema.decodeUnknownSync(ServerSettingsPatchSchema)({
           usageLimitRecoveryEpoch: 0,
         });
@@ -160,7 +159,6 @@ describe("ServerSettingsService", () => {
           sourceControlWritingStyle: "custom",
           sourceControlCustomInstructions: "Use short bullets.\nKeep titles concise.",
         });
-        // A fresh service over the same isolated settings path proves reload, not just cached state.
         return yield* Effect.gen(function* () {
           const restarted = yield* ServerSettingsService;
           yield* restarted.start;
@@ -566,7 +564,6 @@ describe("ServerSettingsService", () => {
       }),
     );
 
-    // The rest of the settings and the OpenCode-compatible model survive.
     expect(result.settingsFileExists).toBe(true);
     expect(result.settings.enableProviderUpdateChecks).toBe(false);
     expect(result.settings.textGenerationModelSelection).toMatchObject({
@@ -845,8 +842,6 @@ describe("ServerSettingsService", () => {
                 enabled: false,
                 config: { homePath: "/tmp/claude-work" },
               },
-              // Enabled, but Gemini has no text-generation implementation, so
-              // fallback must continue to the next supported driver.
               gemini_work: {
                 driver: "gemini",
                 enabled: true,
@@ -1386,7 +1381,6 @@ describe("gateBetaOnlyProviders", () => {
     const gated = gateBetaOnlyProviders(withOmpEnabled, ompGatedOff);
     expect(gated.providers.omp.enabled).toBe(false);
     expect(gated.providers.codex.enabled).toBe(true);
-    // The input object is untouched — the persisted value survives.
     expect(withOmpEnabled.providers.omp.enabled).toBe(true);
   });
 

@@ -17,7 +17,6 @@ import { PullRequestActorLabel } from "./PullRequestActorLabel";
 import { GitHubItemStateGlyph } from "./PullRequestStateGlyph";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 
-/** How a row names its item in accessible labels: "pull request #42", "issue #7". */
 export function githubInboxItemLabel(item: Pick<GitHubInboxItem, "kind" | "number">): string {
   return item.kind === "issue"
     ? t("lattice:issue", { number: item.number })
@@ -36,9 +35,7 @@ export const PullRequestRow = function PullRequestRow({
   entry: GitHubInboxItem;
   sort?: GitHubInboxSort;
   selected: boolean;
-  /** Several projects in view: adds the preferred local context to the second line. */
   showProjectTitle?: boolean;
-  /** The preferred project's glyph, shown before its name when the project title is shown. */
   projectIcon?: ReactNode;
   onClick: (entry: GitHubInboxItem) => void;
   onTogglePinned: (entry: GitHubInboxItem) => void;
@@ -62,8 +59,6 @@ export const PullRequestRow = function PullRequestRow({
   return (
     <div
       className={cn(
-        // The list bleeds past the column padding and this padding pays it back, so the hover
-        // surface keeps a halo while the title still sits on the filter bar's vertical.
         "group flex w-full items-stretch rounded-lg text-left transition-colors",
         selected
           ? "bg-[color-mix(in_srgb,var(--color-text-foreground)_7%,transparent)]"

@@ -1,4 +1,3 @@
-// Read only the Factory encryption key through OS utilities, never a module from Factory's home.
 import { execFile } from "node:child_process";
 import nodePath from "node:path";
 import { tmpdir } from "node:os";
@@ -12,8 +11,6 @@ import {
 } from "../keychainReads";
 import type { ProviderUsageContext } from "../types";
 
-// keytar stores a generic credential named service/account with a UTF-8 blob on Windows.
-// This fixed script imports only the OS CredReadW/CredFree API; no profile or third-party module.
 const WINDOWS_KEY_READER = `
 $ErrorActionPreference = 'Stop'
 $PSModuleAutoLoadingPreference = 'None'
@@ -85,7 +82,6 @@ export async function readDroidSecureKey(
       if (ctx.env[key]) env[key] = ctx.env[key];
     }
   } else if (ctx.platform === "win32" && source === "keyring") {
-    // SystemRoot comes from the server's OS environment, never provider settings or credential data.
     const systemRoot = process.env.SystemRoot;
     if (!systemRoot || !nodePath.win32.isAbsolute(systemRoot)) return null;
     executable = nodePath.win32.join(

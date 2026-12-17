@@ -30,7 +30,6 @@ function ownsExecutionResources(
   );
 }
 
-/** Capture once before preparing files; cancellation must use the same owning frame. */
 export function captureExecutionResourceRequester(): WorkspaceResourceRequester {
   const frame = readWorkspaceFrame();
   const context = readExecutionContext();
@@ -74,7 +73,6 @@ export function isDesktopFrameResourceUrl(rawUrl: string | undefined): boolean {
   }
 }
 
-/** A logical resource URL is data, not an iframe navigation or a caller-selected host. */
 function resourceFromDesktopFrameUrl(rawUrl: string): RemoteResource {
   const context = readExecutionContext();
   const frame = readWorkspaceFrame();
@@ -194,9 +192,7 @@ export function resolveWsHttpUrl(
       if (absoluteUrl.protocol === "http:" || absoluteUrl.protocol === "https:") {
         return absoluteUrl.toString();
       }
-    } catch {
-      // Relative resource paths still require a real backend origin below.
-    }
+    } catch {}
     if (!window.desktopBridge) {
       const browserUrl = new URL(rawPath, window.location.origin);
       if (browserUrl.protocol === "http:" || browserUrl.protocol === "https:") {
@@ -232,10 +228,6 @@ export function resolveWsHttpUrl(
 
 const MANAGED_ATTACHMENT_ID_PATTERN = /^att_v2_[0-9a-f]{32}$/;
 
-/**
- * The small transcript copy of a sent image. Only managed attachments can have
- * one; a host without it serves the original for the same request.
- */
 export function toAttachmentThumbnailUrl(attachmentId: string): string | undefined {
   if (!MANAGED_ATTACHMENT_ID_PATTERN.test(attachmentId)) return undefined;
   if (readExecutionContext()?.remote) {

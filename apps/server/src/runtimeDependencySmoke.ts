@@ -1,7 +1,3 @@
-// FILE: runtimeDependencySmoke.ts
-// Purpose: Exercises lazy runtime imports inside the packaged app without starting provider sessions.
-// Layer: Release verification entrypoint
-
 import { strict as assert } from "node:assert";
 import { mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createRequire, syncBuiltinESMExports } from "node:module";
@@ -25,7 +21,6 @@ import {
   refreshProviderRuntimeAvailability,
 } from "./provider/providerRuntimes.ts";
 
-// Exercise the actual sibling entry and its owned child, not an in-process import.
 async function verifyOfflineCompactorRuntime(): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "synara-compactor-runtime-smoke-"));
   const entry = fileURLToPath(new URL("./compactDatabase.mjs", import.meta.url));
@@ -101,8 +96,6 @@ if (!piOnly) {
   await verifyRemoteTlsRuntime();
   if (smokeMode === "remote-tls") process.exit(0);
 
-  // Running these external imports from app.asar exposes peers that the
-  // development install can hide.
   await loadAcpSdk();
   await loadClaudeAgentSdk();
 }
@@ -173,7 +166,6 @@ if (providerRuntimeAvailability("pi") !== "missing") {
       authPath,
       modelsPath: null,
       allowModelNetwork: false,
-      // Do not enumerate ambient credentials or refresh any provider on startup.
       refreshOnCreate: false,
     });
     const model = runtime.getModel("openai", "gpt-5.4");
@@ -202,7 +194,6 @@ if (providerRuntimeAvailability("pi") !== "missing") {
               request.url === "https://api.openai.com/v1/responses",
               "Unexpected smoke endpoint.",
             );
-            // Boolean assertions cannot include an unexpected credential in a diff.
             assert(
               request.headers.get("authorization") === `Bearer ${token}`,
               "Unexpected smoke auth.",
@@ -242,7 +233,6 @@ if (piOnly) process.exit(0);
 await import("open");
 await import("node-pty");
 await import("@xterm/headless");
-// Connectors load the MCP SDK's OAuth client on first use.
 await import("@modelcontextprotocol/sdk/client/auth.js");
 
 const checkpointFiles = await Effect.runPromise(

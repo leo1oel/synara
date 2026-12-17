@@ -13,7 +13,7 @@ import type {
   ThreadId,
 } from "@synara/contracts";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { lazy, type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ChevronDownIcon, InfoIcon } from "~/lib/icons";
 import { Input } from "~/components/ui/input";
 import {
@@ -42,11 +42,11 @@ import {
   summarizeGitResult,
 } from "./GitActionsControl.logic";
 import { GIT_ACTION_ICON_CLASS, GitActionGlyph } from "./gitActionGlyphs";
-import { GitCommitDialog, type GitCommitDialogSubmission } from "./GitCommitDialog";
-import {
-  GitCreatePrDialog,
-  type GitCreatePrDialogBrowserRequest,
-  type GitCreatePrDialogSubmission,
+import { MountOnFirstOpen } from "./MountOnFirstOpen";
+import type { GitCommitDialogSubmission } from "./GitCommitDialog";
+import type {
+  GitCreatePrDialogBrowserRequest,
+  GitCreatePrDialogSubmission,
 } from "./GitCreatePrDialog";
 import { getProviderStartOptions, gitWritingModelSelection, useAppSettings } from "~/appSettings";
 import { formatClockDuration } from "~/session-logic";
@@ -147,6 +147,14 @@ export interface LatticeGitActions {
   refreshMenuAvailability: () => void;
 }
 
+const GitCommitDialog = lazy(() =>
+  import("./GitCommitDialog").then((module) => ({ default: module.GitCommitDialog })),
+);
+
+const GitCreatePrDialog = lazy(() =>
+  import("./GitCreatePrDialog").then((module) => ({ default: module.GitCreatePrDialog })),
+);
+
 interface GitActionsControlProps {
   gitCwd: string | null;
   activeThreadId: ThreadId | null;
@@ -162,9 +170,6 @@ interface GitActionsControlProps {
   // control unless Pull is the current action or a pull is already running — used
   // next to Hand off / New thread while Environment owns the rest of git actions.
   visibleWhen?: "always" | "pull-available";
-  // Lets a parent capture "run commit & push for this instance's repo" so a global
-  // keyboard shortcut can trigger it without duplicating the action logic. Called with
-  // `null` on unmount/dependency change so a stale trigger never lingers.
   onRegisterCommitAndPushTrigger?: ((trigger: (() => void) | null) => void) | undefined;
 }
 
@@ -213,9 +218,6 @@ interface RunGitActionWithToastInput {
   afterSuccess?: (result: GitRunStackedActionResult) => void;
 }
 
-// Overrides captured when the Create PR dialog opens from a surface with a
-// pre-resolved git status (e.g. the post-push toast CTA); null means "open
-// against the live status".
 interface CreatePrDialogState {
   statusOverride: GitStatusWithPullRequest | null;
   statusOverrideSource: GitStatusWithPullRequest | null;
@@ -250,8 +252,6 @@ function resolveProgressDescription(progress: ActiveGitActionProgress): string |
   return formatElapsedDescription(progress.hookStartedAtMs ?? progress.phaseStartedAtMs);
 }
 
-// Map a header quick action onto its shared glyph name; null falls back to a hint icon.
-// Every push-family action collapses to "push" so the button matches the picker rows.
 function resolveGitQuickActionGlyph(quickAction: GitQuickAction): GitGlyphName | null {
   if (quickAction.kind === "open_pr") return "view_pr";
   if (quickAction.kind === "run_pull") return "sync";
@@ -269,10 +269,6 @@ function GitQuickActionIcon({ quickAction }: { quickAction: GitQuickAction }) {
   return <InfoIcon className={GIT_ACTION_ICON_CLASS} />;
 }
 
-// The commit-and-push behavior moves between menu items with git state: on a feature
-// branch with pending changes it is the `commit_push` item, while on the default branch
-// (or with ahead-only commits) it lives under the `push` item. Both the panel row's
-// enabled state and the global shortcut resolve their target through this one rule.
 function findRunnableCommitPushMenuItem(items: GitActionMenuItem[]): GitActionMenuItem | null {
   return (
     items.find((item) => (item.id === "commit_push" || item.id === "push") && !item.disabled) ??
@@ -316,7 +312,7 @@ export default function GitActionsControl({
   const isPanel = variant === "panel";
   const createBranchNameFieldId = useId();
   const { settings } = useAppSettings();
-  // Manual memoization kept: this file does not compile under React Compiler (see compile-report).
+  // Manual memoization kept: React Compiler cannot compile this component.
   const providerOptions = useMemo(
     () =>
       getProviderStartOptions(
@@ -342,8 +338,7 @@ export default function GitActionsControl({
       settings.textGenerationSpeed,
     ],
   );
-  // Shell-only slice: the full derived Thread gets a new reference on every
-  // streamed delta, which re-rendered this always-mounted control per token.
+  // Shell-only slice: the full derived Thread gets a new reference every streamed delta, re-rendering this always-mounted control per token.
   const activeThread = useStore(
     useMemo(() => createThreadGitActionsMetadataSelector(activeThreadId), [activeThreadId]),
   );
@@ -381,7 +376,6 @@ export default function GitActionsControl({
     gitBranchesQueryOptions(gitCwd),
   );
   const branchList = branchListData ?? null;
-  // Default to true while loading so we don't flash init controls.
   const isRepo = branchList?.isRepo ?? true;
   const hasOriginRemote = branchList?.hasOriginRemote ?? false;
   const currentBranch = branchList?.branches.find((branch) => branch.current)?.name ?? null;
@@ -574,8 +568,6 @@ export default function GitActionsControl({
           progress.lastOutputLine = null;
           break;
         case "action_finished":
-          // The terminal stream response owns the final toast so success is rendered once.
-          // Its server-side status refresh is detached, keeping this event-to-response gap short.
           return;
         case "action_failed":
           progress.failure = event;
@@ -630,9 +622,6 @@ export default function GitActionsControl({
     });
   }, [gitStatusForActions, threadToastData, t]);
 
-  // Single entry point for every "Create PR" surface: opens the PR dialog when a
-  // PR can be created, opens the existing PR when one is already open, and
-  // explains unavailability otherwise.
   const openCreatePrDialog = useCallback(
     (input?: {
       statusOverride?: GitStatusWithPullRequest | null;
@@ -1111,8 +1100,6 @@ export default function GitActionsControl({
     [createPrDialogRuntimeStatus, defaultBranchName, hasOriginRemote, isGitActionRunning],
   );
 
-  // The Commit dialog always resolves against live status — unlike Create PR it is never
-  // opened from a surface carrying a post-push snapshot.
   const commitDialogContext = useMemo<GitDialogContext>(
     () => ({
       gitStatus: gitStatusForActions,
@@ -1177,8 +1164,6 @@ export default function GitActionsControl({
   const handleCommitDialogSubmit = useCallback(
     (submission: GitCommitDialogSubmission) => {
       setIsCommitDialogOpen(false);
-      // Create PR owns its own authoring dialog (title/description/draft), so the
-      // commit dialog hands off instead of dispatching a PR chain itself.
       if (submission.action === "create_pr") {
         openCreatePrDialog();
         return;
@@ -1221,8 +1206,6 @@ export default function GitActionsControl({
       return;
     }
     if (quickAction.action) {
-      // PR-creating quick actions go through the Create PR dialog so the user
-      // can review title/description/draft before the chain runs.
       if (quickAction.action === "create_pr" || quickAction.action === "commit_push_pr") {
         openCreatePrDialog();
         return;
@@ -1381,8 +1364,6 @@ export default function GitActionsControl({
 
   useEffect(() => {
     if (!onRegisterCommitAndPushTrigger) return;
-    // Pull-only header instances must not steal the Environment panel's commit &
-    // push shortcut registration, including while they are hidden.
     if (visibleWhen === "pull-available") return;
     const target = findRunnableCommitPushMenuItem(gitActionMenuItems);
     if (!target) {
@@ -1561,8 +1542,6 @@ export default function GitActionsControl({
   const showPromotedPullAction = promotedPull !== null;
   if (visibleWhen === "pull-available") {
     if (!promotedPull) return null;
-    // Pull-only chrome: Environment already owns commit/push/PR dialogs, so this
-    // instance must not mount a second copy of them beside the panel control.
     if (hideQuickActionLabel) {
       return (
         <ChatHeaderIconButton
@@ -1666,28 +1645,31 @@ export default function GitActionsControl({
     </>
   );
 
-  // The git action dialogs are identical across surfaces; only the trigger differs.
   const gitActionDialogs = (
     <>
-      <GitCreatePrDialog
-        open={createPrDialog !== null}
-        onOpenChange={(open) => {
-          if (!open) setCreatePrDialog(null);
-        }}
-        context={createPrDialogContext}
-        onSubmit={handleCreatePrDialogSubmit}
-        onOpenInBrowser={handleCreatePrDialogBrowser}
-      />
+      <MountOnFirstOpen open={createPrDialog !== null}>
+        <GitCreatePrDialog
+          open={createPrDialog !== null}
+          onOpenChange={(open) => {
+            if (!open) setCreatePrDialog(null);
+          }}
+          context={createPrDialogContext}
+          onSubmit={handleCreatePrDialogSubmit}
+          onOpenInBrowser={handleCreatePrDialogBrowser}
+        />
+      </MountOnFirstOpen>
 
-      <GitCommitDialog
-        open={isCommitDialogOpen}
-        onOpenChange={(open) => {
-          if (!open) setIsCommitDialogOpen(false);
-        }}
-        context={commitDialogContext}
-        onSubmit={handleCommitDialogSubmit}
-        onOpenFile={openChangedFileInEditor}
-      />
+      <MountOnFirstOpen open={isCommitDialogOpen}>
+        <GitCommitDialog
+          open={isCommitDialogOpen}
+          onOpenChange={(open) => {
+            if (!open) setIsCommitDialogOpen(false);
+          }}
+          context={commitDialogContext}
+          onSubmit={handleCommitDialogSubmit}
+          onOpenFile={openChangedFileInEditor}
+        />
+      </MountOnFirstOpen>
 
       <Dialog
         open={pendingDefaultBranchAction !== null}
@@ -1985,8 +1967,6 @@ export default function GitActionsControl({
     );
   }
 
-  // The diff toolbar's icon-only Git control is a capsule, like the groups around it; the chat
-  // header keeps the flat-edged split button.
   const GitSplitGroup = hideQuickActionLabel ? ButtonGroup : ChatHeaderSplitGroup;
   const GitSplitDivider = hideQuickActionLabel ? ButtonGroupSeparator : ChatHeaderSplitDivider;
   const splitVariant = hideQuickActionLabel ? "ghost" : "chrome-outline";

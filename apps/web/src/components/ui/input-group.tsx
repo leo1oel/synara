@@ -59,7 +59,6 @@ function InputGroupAddon({
       className={cn(inputGroupAddonVariants({ align }), className)}
       data-align={align}
       data-slot="input-group-addon"
-      // Pointer convenience only: the input it focuses is the keyboard path.
       role="presentation"
       onMouseDown={(e) => {
         const target = e.target as HTMLElement;

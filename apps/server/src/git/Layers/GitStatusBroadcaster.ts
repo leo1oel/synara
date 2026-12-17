@@ -59,6 +59,29 @@ export const GitStatusBroadcasterLive = Layer.effect(
       >,
     });
 
+    // `refreshGeneration` marks which refresh a load belongs to and `readEpoch` which
+    // single-flight read: a load that finished after a newer refresh must not write its
+    // older result into the cache or be joined by later reads.
+    let nextGeneration = 0;
+    const bumpBoundedCounter = (counters: Map<string, number>, cwd: string) => {
+      const next = ++nextGeneration;
+      counters.delete(cwd);
+      counters.set(cwd, next);
+      while (counters.size > 256) {
+        const oldest = counters.keys().next().value;
+        if (oldest === undefined) break;
+        counters.delete(oldest);
+      }
+      return next;
+    };
+    const refreshGenerationByCwd = new Map<string, number>();
+    const readEpochByCwd = new Map<string, number>();
+    const currentRefreshGeneration = (cwd: string) => refreshGenerationByCwd.get(cwd) ?? 0;
+    const currentReadEpoch = (cwd: string) => readEpochByCwd.get(cwd) ?? 0;
+    const advanceRefreshGeneration = (cwd: string) =>
+      bumpBoundedCounter(refreshGenerationByCwd, cwd);
+    const advanceReadEpoch = (cwd: string) => bumpBoundedCounter(readEpochByCwd, cwd);
+
     // Single-flight coalesce concurrent read-only git status loads for the same
     // cwd so bursty sidebar/header/panel mounts share one subprocess wave instead
     // of multiplying git executions. Refreshes are never coalesced: a refresh is
@@ -71,10 +94,12 @@ export const GitStatusBroadcasterLive = Layer.effect(
     const inFlightStatusByKey = new Map<string, Deferred.Deferred<StatusFlightOutcome, unknown>>();
 
     const singleFlightStatus = <E, R>(
-      key: string,
-      compute: Effect.Effect<GitStatusResult, E, R>,
+      cwd: string,
+      compute: (readEpoch: number) => Effect.Effect<GitStatusResult, E, R>,
     ): Effect.Effect<GitStatusResult, E, R> =>
       Effect.suspend(() => {
+        const readEpoch = readEpochByCwd.get(cwd) ?? advanceReadEpoch(cwd);
+        const key = `${cwd}\0${readEpoch}`;
         const existing = inFlightStatusByKey.get(key);
         if (existing) {
           return (Deferred.await(existing) as Effect.Effect<StatusFlightOutcome, E>).pipe(
@@ -82,21 +107,16 @@ export const GitStatusBroadcasterLive = Layer.effect(
               (outcome): Effect.Effect<GitStatusResult, E, R> =>
                 outcome._tag === "settled"
                   ? Effect.succeed(outcome.status)
-                  : // The leader was interrupted or died before producing a result.
-                    // Its entry is already gone, so this waiter starts (or joins) a new flight.
-                    singleFlightStatus(key, compute),
+                  : singleFlightStatus(cwd, compute),
             ),
           );
         }
         return Effect.gen(function* () {
           const deferred = yield* Deferred.make<StatusFlightOutcome, unknown>();
           inFlightStatusByKey.set(key, deferred);
-          return yield* compute.pipe(
+          return yield* compute(readEpoch).pipe(
             Effect.tap((status) => Deferred.succeed(deferred, { _tag: "settled", status })),
             Effect.tapError((error) => Deferred.fail(deferred, error)),
-            // Runs on success, failure, interruption and defects. Completing is a
-            // no-op once the flight settled; otherwise it releases every waiter so
-            // none is left pending behind a leader that will never finish.
             Effect.ensuring(
               Effect.suspend(() => {
                 if (inFlightStatusByKey.get(key) === deferred) {
@@ -109,12 +129,35 @@ export const GitStatusBroadcasterLive = Layer.effect(
         });
       });
 
+    const isCacheWriteAllowed = (
+      cwd: string,
+      options?: { readonly refreshGeneration?: number; readonly readEpoch?: number },
+    ) => {
+      if (
+        options?.refreshGeneration !== undefined &&
+        currentRefreshGeneration(cwd) !== options.refreshGeneration
+      ) {
+        return false;
+      }
+      if (options?.readEpoch !== undefined && currentReadEpoch(cwd) !== options.readEpoch) {
+        return false;
+      }
+      return true;
+    };
+
     const updateCachedLocalStatus = (
       cwd: string,
       local: GitStatusLocalResult,
-      options?: { readonly publish?: boolean },
+      options?: {
+        readonly publish?: boolean;
+        readonly refreshGeneration?: number;
+        readonly readEpoch?: number;
+      },
     ) =>
       Effect.gen(function* () {
+        if (!isCacheWriteAllowed(cwd, options)) {
+          return local;
+        }
         const nextLocal = makeCachedStatusValue(local);
         const shouldPublish = yield* Ref.modify(cacheRef, (cache) => {
           const previous = cache.get(cwd) ?? { local: null, remote: null };
@@ -135,9 +178,16 @@ export const GitStatusBroadcasterLive = Layer.effect(
     const updateCachedRemoteStatus = (
       cwd: string,
       remote: GitStatusRemoteResult | null,
-      options?: { readonly publish?: boolean },
+      options?: {
+        readonly publish?: boolean;
+        readonly refreshGeneration?: number;
+        readonly readEpoch?: number;
+      },
     ) =>
       Effect.gen(function* () {
+        if (!isCacheWriteAllowed(cwd, options)) {
+          return remote;
+        }
         const nextRemote = makeCachedStatusValue(remote);
         const shouldPublish = yield* Ref.modify(cacheRef, (cache) => {
           const previous = cache.get(cwd) ?? { local: null, remote: null };
@@ -155,20 +205,37 @@ export const GitStatusBroadcasterLive = Layer.effect(
         return remote;
       });
 
-    const loadStatus = (cwd: string, options?: { readonly publish?: boolean }) => {
-      const load = Effect.gen(function* () {
+    const loadStatus = (
+      cwd: string,
+      options?: {
+        readonly publish?: boolean;
+        readonly refreshGeneration?: number;
+        readonly readEpoch?: number;
+      },
+    ) =>
+      Effect.gen(function* () {
         const status = yield* gitManager.status({ cwd });
         const local = yield* updateCachedLocalStatus(cwd, splitLocalStatus(status), options);
         const remote = yield* updateCachedRemoteStatus(cwd, splitRemoteStatus(status), options);
+        // Advance read epoch on authoritative refresh commit so warm reads started mid-refresh cannot be joined afterwards.
+        if (
+          options?.refreshGeneration !== undefined &&
+          currentRefreshGeneration(cwd) === options.refreshGeneration
+        ) {
+          advanceReadEpoch(cwd);
+        }
         return mergeGitStatusParts(local, remote) as GitStatusResult;
       });
-      return options?.publish ? load : singleFlightStatus(cwd, load);
-    };
 
     // Status is local git state only, so every read goes to git; the cache above only
     // fingerprints the last result so stream subscribers hear about real changes.
     const getStatus: GitStatusBroadcasterShape["getStatus"] = (input) =>
-      loadStatus(normalizeCwd(input.cwd));
+      Effect.suspend(() => {
+        const normalizedCwd = normalizeCwd(input.cwd);
+        return singleFlightStatus(normalizedCwd, (readEpoch) =>
+          loadStatus(normalizedCwd, { readEpoch }),
+        );
+      });
 
     const refreshStatus: GitStatusBroadcasterShape["refreshStatus"] = (cwd) =>
       Effect.gen(function* () {
@@ -180,7 +247,9 @@ export const GitStatusBroadcasterLive = Layer.effect(
           entries.delete(normalizedCwd);
           return { generation: cache.generation + 1, entries };
         });
-        return yield* loadStatus(normalizedCwd, { publish: true });
+        const refreshGeneration = advanceRefreshGeneration(normalizedCwd);
+        advanceReadEpoch(normalizedCwd);
+        return yield* loadStatus(normalizedCwd, { publish: true, refreshGeneration });
       });
 
     const getBranchPullRequest: GitStatusBroadcasterShape["getBranchPullRequest"] = (input) =>

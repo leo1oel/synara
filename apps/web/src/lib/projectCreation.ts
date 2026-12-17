@@ -1,8 +1,3 @@
-// FILE: projectCreation.ts
-// Purpose: Shared project-create flow for UI entrypoints that need duplicate recovery.
-// Layer: Web orchestration helper
-// Exports: createOrRecoverProjectFromPath
-
 import {
   type NativeApi,
   type OrchestrationShellSnapshot,
@@ -34,13 +29,10 @@ function buildProjectTitleFromWorkspaceRoot(workspaceRoot: string): string {
   return workspaceRoot.split(/[/\\]/).findLast((segment) => segment.length > 0) ?? workspaceRoot;
 }
 
-// Creates a project row for a folder, recovering the existing server project when
-// the create command races an already-linked workspace root.
 export async function createOrRecoverProjectFromPath(input: {
   api: NativeApi;
   workspaceRoot: string;
   name?: string;
-  /** Extra source folders of a multi-folder project; `workspaceRoot` is the primary one. */
   additionalFolders?: ReadonlyArray<string>;
   createIfMissing?: boolean;
   reuseExistingWorkspaceRoot?: boolean;

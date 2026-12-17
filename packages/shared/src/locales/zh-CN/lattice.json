@@ -994,5 +994,6 @@
   "delegatedTasks_count_one": "{{count}} 个任务",
   "delegatedTasks_count_other": "{{count}} 个任务",
   "requestedTasksCreated": "已创建请求的任务：{{value0}}/{{value1}}",
-  "namedToolCalls": "{{count}} 次调用"
+  "namedToolCalls": "{{count}} 次调用",
+  "backgroundCompactionTokenNote": "即使最终用不上，摘要也可能消耗 token。"
 }

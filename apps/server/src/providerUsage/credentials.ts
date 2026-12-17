@@ -12,7 +12,7 @@ import fs from "node:fs/promises";
 import nodePath from "node:path";
 
 import { decodeJwtClaims } from "../jwtClaims";
-import { fetchJson } from "./http";
+import { fetchJson, providerUsageReadSignal } from "./http";
 import {
   classifySecurityResult,
   KEYCHAIN_PROMPT_TIMEOUT_MS,
@@ -22,7 +22,6 @@ import {
 
 const DEFAULT_OAUTH_REFRESH_TIMEOUT_MS = 15_000;
 
-/** Build a short, non-secret identity for cache partitioning without retaining credentials. */
 export function credentialFingerprint(secret: string): string {
   return createHash("sha256").update(secret).digest("base64url").slice(0, 18);
 }
@@ -37,9 +36,7 @@ export type OAuthRefreshResult =
     }
   | {
       readonly ok: false;
-      /** HTTP status of the token-endpoint response; undefined on a transport failure. */
       readonly status?: number;
-      /** OAuth error code from a 4xx body (e.g. "refresh_token_reused"), when identifiable. */
       readonly errorCode?: string;
     };
 
@@ -51,11 +48,6 @@ export async function readJsonFile(path: string): Promise<unknown | null> {
   }
 }
 
-/**
- * Persist a credential JSON file atomically (temp file + rename in the same directory) with
- * owner-only permissions, so a crash mid-write can never leave a truncated auth file and a
- * concurrent reader always sees either the old or the new credential. Throws on failure.
- */
 export async function writeJsonFileAtomic(path: string, value: unknown): Promise<void> {
   const directory = nodePath.dirname(path);
   const tempPath = nodePath.join(
@@ -72,8 +64,6 @@ export async function writeJsonFileAtomic(path: string, value: unknown): Promise
   }
 }
 
-/** Extract the OAuth error code from a token-endpoint 4xx body, tolerating the common shapes:
- * `{error: {code}}`, `{error: {error}}`, `{error: "code"}`, `{code}`. */
 function oauthErrorCode(json: unknown): string | undefined {
   if (!json || typeof json !== "object") {
     return undefined;
@@ -93,22 +83,14 @@ function oauthErrorCode(json: unknown): string | undefined {
   return typeof record.code === "string" && record.code.length > 0 ? record.code : undefined;
 }
 
-/**
- * Redeem a refresh token with the provider's token endpoint. Never logs secrets. Returns a
- * discriminated result so callers can tell a bad refresh token (`errorCode`, e.g.
- * `refresh_token_reused`) from a transient endpoint failure — the two demand opposite reactions
- * (re-read the CLI's rotated credential vs. retry later).
- */
 export async function refreshOAuthAccessToken(input: {
   service: string;
   refreshUrl: string;
   allowedOrigins: ReadonlyArray<string>;
   refreshToken: string;
   clientId: string;
-  /** Google-style token endpoints require the confidential-client secret next to `client_id`. */
   clientSecret?: string;
   scope?: string;
-  /** OAuth token endpoints commonly require form encoding; JSON stays for the ones that don't. */
   bodyFormat?: "json" | "form";
   timeoutMs?: number;
 }): Promise<OAuthRefreshResult> {
@@ -202,6 +184,9 @@ export function readKeychainSecret(input: {
   if (input.account) {
     args.push("-a", input.account);
   }
+  // Not passed to the `security` child: aborting a shared in-flight read would be remembered as a
+  // failed item (keychainReads.ts), and a stopped refresh would then never re-ask.
+  if (providerUsageReadSignal().aborted) return Promise.resolve({ kind: "missing" });
   return readKeychainItemOnce(
     { service: input.service, account: input.account },
     () =>
@@ -229,10 +214,7 @@ export async function readKeychainPassword(input: {
   return outcome.kind === "granted" ? outcome.value : null;
 }
 
-/**
- * Some CLIs store the JSON credential in the keychain hex-encoded (Claude Code on macOS),
- * others store raw JSON. Try direct JSON first, then hex-decode then parse.
- */
+/** Claude Code stores the keychain credential hex-encoded, other CLIs raw JSON; try JSON first, then hex. */
 export function decodeKeychainJson(value: string): unknown | null {
   const trimmed = value.trim();
   const tryParse = (candidate: string): unknown | null => {
@@ -259,7 +241,6 @@ export function decodeKeychainJson(value: string): unknown | null {
   return null;
 }
 
-/** Decode a JWT's `exp` claim into epoch milliseconds, or null when not parseable. */
 export function decodeJwtExpMs(jwt: string | undefined): number | null {
   const exp = decodeJwtClaims(jwt)?.exp;
   return typeof exp === "number" && Number.isFinite(exp) ? exp * 1000 : null;

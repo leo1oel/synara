@@ -92,7 +92,7 @@ const { __resetProviderUsageCacheForTests, collectProviderUsageSnapshots, listPr
   await import("./index");
 const { ServerConfig } = await import("../config");
 const { ServerSettingsService } = await import("../serverSettings");
-const { __resetClaudeUsageRateLimitState, __setClaudeAuthNudgeDepsForTests } =
+const { __resetClaudeUsageRateLimitState, __setClaudeSessionUsageReaderForTests } =
   await import("./providers/claude");
 const { __resetDroidUsageRateLimitState } = await import("./providers/droid");
 const { __resetKeychainReadsForTests } = await import("./keychainReads");
@@ -225,17 +225,14 @@ beforeEach(() => {
   __resetClaudeUsageRateLimitState();
   __resetDroidUsageRateLimitState();
   __resetKeychainReadsForTests();
-  // No test may exec a real `claude` binary or take the process-wide auth-status lock.
-  __setClaudeAuthNudgeDepsForTests({
-    acquireLock: async () => () => {},
-    runAuthStatus: async () => {},
-  });
+  // No test may start a real `claude` binary for a session usage read.
+  __setClaudeSessionUsageReaderForTests(async () => null);
   stubUsageEndpoints();
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
-  __setClaudeAuthNudgeDepsForTests(null);
+  __setClaudeSessionUsageReaderForTests(null);
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -380,29 +377,28 @@ describe("keychain prompts across usage refreshes", () => {
     expect(callsFor("cursor-access-token")).toBe(2);
   });
 
-  it("re-reads the Claude item once after the CLI refreshes an expired token", async () => {
+  it("reads an expired Claude item once and takes usage from a session", async () => {
     const homeDir = makeHome();
-    let stored = JSON.stringify({
-      claudeAiOauth: {
-        accessToken: "expired",
-        expiresAt: NOW_MS - MINUTE_MS,
-        scopes: ["user:profile"],
-      },
-    });
     fakeSecurity.items.set(itemKey(CLAUDE_SERVICE, "tester"), () => ({
       kind: "granted",
-      value: stored,
+      value: JSON.stringify({
+        claudeAiOauth: {
+          accessToken: "expired",
+          expiresAt: NOW_MS - MINUTE_MS,
+          scopes: ["user:profile"],
+        },
+      }),
     }));
-    __setClaudeAuthNudgeDepsForTests({
-      acquireLock: async () => () => {},
-      runAuthStatus: async () => {
-        stored = claudeKeychainValue("rotated");
-      },
-    });
+    const sessionReader = vi.fn(async () => ({
+      rateLimits: { five_hour: { utilization: 12 } },
+      subscriptionType: undefined,
+    }));
+    __setClaudeSessionUsageReaderForTests(sessionReader);
 
     const snapshots = await pollRounds(homeDir, 5);
 
-    expect(callsFor(CLAUDE_SERVICE)).toBe(2);
+    expect(callsFor(CLAUDE_SERVICE)).toBe(1);
+    expect(sessionReader).toHaveBeenCalled();
     expect(snapshots.find((snapshot) => snapshot.provider === "claudeAgent")?.status).toBe("ok");
   });
 

@@ -44,13 +44,6 @@ import { IconButton } from "../ui/icon-button";
 /** How tall the expanded view lets a page grow before it scrolls the dialog. */
 const EXPANDED_MAX_HEIGHT = 20_000;
 
-/**
- * An inline visual. The box holds the agent's expected height while the
- * document loads, then fits the height the page reports, so the transcript
- * grows once rather than jumping. Growth only re-measures the list row; it is
- * never a follow signal. A reader who scrolls over the frame still detaches
- * follow through `onScrollIntent`, since those gestures never reach the host.
- */
 export function InlineVisualFrame(props: {
   readonly threadId: ThreadId;
   readonly visual: InlineVisualActivityPayload;
@@ -83,7 +76,6 @@ function SandboxedInlineVisualFrame({
   const visualDocument = useQuery(
     inlineVisualQueryOptions({ threadId, visualId: visual.visualId }),
   );
-  // Reload mounts a fresh frame (and clears a stopped one) without refetching.
   const [generation, setGeneration] = useState(0);
   const [stopped, setStopped] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -97,8 +89,6 @@ function SandboxedInlineVisualFrame({
   };
   const html = visualDocument.data;
 
-  // No caption row: the page is part of the reply and lines up with its text.
-  // The title names the figure and frame for assistive technology instead.
   return (
     <figure className="group/inline-visual relative m-0 min-w-0" aria-label={visual.title}>
       {html !== undefined && !stopped ? (
@@ -355,7 +345,6 @@ function InlineVisualDocument({
       } else if (message.type === "escape") {
         callbacks.current.onEscape?.();
       }
-      // Untrusted HTML cannot open host URLs, even during user activation.
     };
     window.addEventListener("message", onMessage);
     return () => {
@@ -365,11 +354,7 @@ function InlineVisualDocument({
   }, [maxHeight]);
 
   const onLoad = () => {
-    // srcdoc loads exactly once per browsing context. A second load in the same
-    // context means the page navigated its own frame (desktop blocks that; a
-    // browser cannot), so stop showing it. A frame re-inserted into the
-    // document, where the list cannot move it intact, gets a new context and
-    // its own srcdoc again: that is a fresh first load, not a navigation.
+    // srcdoc loads once per browsing context; a second load there means the page navigated its own frame (desktop blocks it), so stop showing it.
     const frameWindow = frameRef.current?.contentWindow ?? null;
     if (frameWindow !== loadedWindow.current) {
       loadedWindow.current = frameWindow;
@@ -381,7 +366,6 @@ function InlineVisualDocument({
       return;
     }
     setLoaded(true);
-    // Covers a theme change that landed while the page was parsing.
     frameRef.current?.contentWindow?.postMessage(inlineVisualThemeMessage(theme), "*");
   };
   const height = contentHeight ?? fitHeight(reservedHeight, maxHeight);
@@ -399,8 +383,7 @@ function InlineVisualDocument({
       referrerPolicy="no-referrer"
       onLoad={onLoad}
       className="block w-full border-0 bg-transparent"
-      // A frame whose color scheme differs from its document's paints an
-      // opaque canvas, so the blank document would flash until the page is in.
+      // A frame whose color scheme differs from its document's paints an opaque canvas, so the blank document would flash until the page is in.
       style={{ height, colorScheme }}
       data-inline-visual-frame=""
     />

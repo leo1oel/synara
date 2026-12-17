@@ -10,14 +10,13 @@ import type { FileDiffMetadata } from "@pierre/diffs/react";
 import type { DraftThreadState } from "../composerDraftStore";
 import type { RepoDiffScope } from "../repoDiffScopeStore";
 import { REPO_DIFF_SCOPE_LABELS, resolveRepoDiffScopeLabel } from "../repoDiffScopeStore";
-import { hasLiveTurnTailWork, isLatestTurnSettled } from "../session-logic";
+import { deriveLatestTurnLiveness } from "../session-logic";
 import { buildLocalDraftThread } from "./ChatView.logic";
 import { buildFileDiffRenderKey, resolveFileDiffPath } from "../lib/diffRendering";
 import type { ChatMessage, Thread } from "../types";
 
 export type DiffViewKind = "repo" | "turn";
 
-/** Distinguishes all-turns vs last-turn when no specific turn id is selected. */
 export type DiffPanelTurnScopeIntent = "all" | "last";
 
 export type DiffPanelViewSource =
@@ -59,7 +58,6 @@ export function isDiffPanelRepoScopeOption(value: string): value is DiffPanelRep
   );
 }
 
-// Reuse the chat-view draft fallback so diff surfaces keep working before the first server turn exists.
 export function resolveDiffPanelThread(input: {
   threadId: ThreadId | null | undefined;
   serverThread: Thread | undefined;
@@ -85,7 +83,6 @@ export function resolveInitialDiffViewKind(selectedTurnId: TurnId | null): DiffV
   return selectedTurnId === null ? "repo" : "turn";
 }
 
-/** Relaxed cadence for the open review pane — git invalidation handles turn boundaries. */
 export const DIFF_PANEL_REPO_LIVE_REFETCH_INTERVAL_MS = 10_000;
 
 export function resolveDiffPanelRepoLiveRefresh(input: {
@@ -94,18 +91,7 @@ export function resolveDiffPanelRepoLiveRefresh(input: {
   messages: ReadonlyArray<Pick<ChatMessage, "role" | "streaming" | "turnId">>;
   activities: Thread["activities"];
 }): boolean {
-  if (!input.latestTurn?.startedAt) {
-    return false;
-  }
-
-  const hasLiveTail = hasLiveTurnTailWork({
-    latestTurn: input.latestTurn,
-    messages: input.messages,
-    activities: input.activities,
-    session: input.session,
-  });
-
-  return !isLatestTurnSettled(input.latestTurn, input.session) || hasLiveTail;
+  return deriveLatestTurnLiveness(input).live;
 }
 
 export function resolveDiffPanelRepoLiveRefetchIntervalMs(input: {
@@ -125,7 +111,6 @@ export function resolveDiffPanelRepoLiveRefetchIntervalMs(input: {
   return DIFF_PANEL_REPO_LIVE_REFETCH_INTERVAL_MS;
 }
 
-/** Gate expensive git/diff fetches so a hidden or collapsed review pane stays idle. */
 export function resolveDiffPanelQueriesEnabled(input: {
   diffOpen: boolean;
   queriesEnabled?: boolean;
@@ -232,7 +217,6 @@ export function isStaleDiffTurnSelection(
   return !orderedTurnDiffSummaries.some((summary) => summary.turnId === selectedTurnId);
 }
 
-/** Radio value for the left diff-source picker; null when a specific older turn is active. */
 export function resolveDiffPanelScopePickerValue(input: {
   viewSource: DiffPanelViewSource;
   latestTurnId: TurnId | null;
@@ -255,7 +239,6 @@ export function resolveDiffPanelScopePickerValue(input: {
   return null;
 }
 
-/** Each live snapshot and its final checkpoint must have a distinct cached patch. */
 export function resolveTurnDiffCacheScope(summary: Thread["turnDiffSummaries"][number]): string {
   return `turn:${summary.turnId}:${summary.checkpointRef ?? ""}:${summary.status ?? ""}`;
 }
@@ -372,17 +355,7 @@ export function areAllRenderableFilesCollapsed(
   return files.every((fileDiff) => collapsedFiles.has(buildFileDiffRenderKey(fileDiff)));
 }
 
-/**
- * Track whether the diff viewport is in a "select all then copy" gesture so the copy
- * handler can substitute the full raw diff instead of the few mounted rows the
- * virtualizer left in the DOM.
- *
- * The diff surface renders into shadow DOM, so a native Cmd/Ctrl+A actually selects the
- * surrounding light-DOM page and the resulting `copy` event never travels through the
- * viewport element. We listen on `document`: the keydown still passes through the
- * viewport (so we can tell the select-all happened there), and this state machine decides
- * whether the very next copy should be hijacked.
- */
+/** The diff renders in shadow DOM, so native Cmd/Ctrl+A selects the light-DOM page and copy never reaches the viewport; listen on document. */
 export function resolveDiffSelectAllArmed(
   previous: boolean,
   event: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey">,

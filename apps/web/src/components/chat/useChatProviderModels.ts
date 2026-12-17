@@ -53,11 +53,8 @@ interface ChatProviderModelsInput {
   activeProject: Project | undefined;
   composerDraft: ReturnType<typeof useComposerThreadDraft>;
   settings: AppSettings;
-  /** Agent new chats start on (see useNewChatDefault). */
   newChatDefault: NewChatDefault;
   resolvedThreadWorktreePath: string | null;
-  // The picker may leave the thread's provider: picking another one hands the
-  // thread off to it in place when the next message is sent.
   allowProviderHandoff?: boolean;
 }
 
@@ -91,12 +88,10 @@ export function useChatProviderModels({
       activeThread.messages.length > 0 ||
       activeThread.session !== null),
   );
-  // Side chats import source history as fork-import rows. Those imports must not lock the
-  // provider picker before the Side produces its first native turn (#810).
+  // Side chats import source history as fork-import rows; those must not lock the provider picker before the first native turn (#810).
   const hasProviderLockingActivity = Boolean(
     activeThread && threadHasProviderLockingActivity(activeThread),
   );
-  // The provider the thread's conversation runs on.
   const boundProvider: ProviderKind | null = hasProviderLockingActivity
     ? (sessionProvider ?? threadProvider ?? selectedProviderByThreadId ?? null)
     : null;
@@ -110,7 +105,6 @@ export function useChatProviderModels({
           ? activeThread.modelSelection.instanceId
           : undefined) ??
         boundProvider);
-  // A provider explicitly picked over the bound one is a pending handoff.
   const handoffProvider: ProviderKind | null =
     allowProviderHandoff === true &&
     boundProvider !== null &&
@@ -118,7 +112,6 @@ export function useChatProviderModels({
     selectedProviderByThreadId !== boundProvider
       ? selectedProviderByThreadId
       : null;
-  // So is another account of the bound provider.
   const handoffAccountPending =
     allowProviderHandoff === true &&
     boundProvider !== null &&
@@ -187,8 +180,6 @@ export function useChatProviderModels({
     selectedProvider,
     candidateInstanceId,
   );
-  // An explicit enabled choice can report its own setup error; only implicit
-  // selection may switch to a healthy sibling.
   const usableFallback =
     providerStatusesReconciled && candidateInstanceId !== configuredInstanceId
       ? findUsableProviderStatus(
@@ -267,7 +258,6 @@ export function useChatProviderModels({
   } = useProviderModelCatalog({
     selectedProvider,
     selectedProviderInstanceId,
-    // Browsing a provider tab requests just that account through refreshModels.
     discoveryEnabled: false,
     cwd: providerModelDiscoveryCwd,
     modelHintByProvider: composerModelHintByProvider,
@@ -385,9 +375,6 @@ export function useChatProviderModels({
     selectedRuntimeModel,
   ]);
   const providerOptionsForDispatch = useMemo(
-    // A seeded overlay (group worker routing) sits on top of the user's own
-    // start options instead of replacing them wholesale, so a send on any
-    // provider the user picks still dispatches their configured options.
     () =>
       mergeProviderStartOptions(
         getProviderStartOptions(settings, selectedProviderInstanceId),
@@ -444,8 +431,6 @@ export function useChatProviderModels({
     () =>
       buildSearchableModelOptions({
         providerOptions: providerInstances
-          // Search mirrors the picker: disabled instances are not actionable,
-          // and a thread that cannot hand off is locked to its exact account.
           .filter(
             (instance) =>
               instance.enabled &&

@@ -735,6 +735,33 @@ export function LatticeProvidersSettingsPanel({
             onChange={(turnIdleTimeout) => updateSettings({ turnIdleTimeout })}
           />
           <SettingsRow
+            id="setting-background-compaction"
+            title={t("settings:backgroundCompaction")}
+            description={t("settings:backgroundCompactionDescription")}
+            status={t("lattice:backgroundCompactionTokenNote")}
+            resetAction={
+              settings.backgroundCompactionEnabled !== defaults.backgroundCompactionEnabled ? (
+                <SettingResetButton
+                  label={t("settings:backgroundCompaction")}
+                  onClick={() =>
+                    updateSettings({
+                      backgroundCompactionEnabled: defaults.backgroundCompactionEnabled,
+                    })
+                  }
+                />
+              ) : null
+            }
+            control={
+              <Switch
+                checked={settings.backgroundCompactionEnabled}
+                onCheckedChange={(checked) =>
+                  updateSettings({ backgroundCompactionEnabled: Boolean(checked) })
+                }
+                aria-label={t("settings:backgroundCompaction")}
+              />
+            }
+          />
+          <SettingsRow
             id="setting-keep-synara-responsive"
             title={t("settings:keepSynaraResponsive")}
             description={t("settings:giveAgentProcessesAndTheirCommandsAModeratelyLower")}

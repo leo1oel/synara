@@ -1185,5 +1185,15 @@
   "toolsRunning": "{{value0}} 个正在运行",
   "toolsRunning_one": "{{value0}} 个正在运行",
   "toolsRunning_other": "{{value0}} 个正在运行",
-  "toolCallDetails_toolCalls": "工具调用"
+  "toolCallDetails_toolCalls": "工具调用",
+  "mermaidDiagram": "Mermaid 图表",
+  "mermaidOpenFullScreen": "全屏打开",
+  "mermaidRendering": "正在渲染图表…",
+  "mermaidResetZoom": "重置缩放",
+  "visualData": "数据",
+  "expandVisual": "展开",
+  "visualValue": "数值",
+  "visualChange": "变化",
+  "miniChatDockInNotch": "停靠到刘海",
+  "miniChatOpenInApp": "在 {{app}} 中打开"
 }

@@ -333,5 +333,19 @@
   "diffRefreshing": "正在刷新差异…",
   "closeSourceControl": "关闭源代码管理",
   "projectRepositoriesUnavailableHealthyRepositoriesAreStillShown_one": "无法访问 {{count}} 个项目仓库。其他正常仓库仍会显示。",
-  "projectRepositoriesUnavailableHealthyRepositoriesAreStillShown_other": "无法访问 {{count}} 个项目仓库。其他正常仓库仍会显示。"
+  "projectRepositoriesUnavailableHealthyRepositoriesAreStillShown_other": "无法访问 {{count}} 个项目仓库。其他正常仓库仍会显示。",
+  "approve": "批准",
+  "approving": "正在批准…",
+  "approveActions": "批准操作",
+  "reviewOnGitHub": "在 GitHub 上审阅",
+  "requestReview": "请求审阅",
+  "passingChecks_one": "{{count}} 项检查通过",
+  "passingChecks_other": "{{count}} 项检查通过",
+  "labelCount_one": "{{count}} 个标签",
+  "labelCount_other": "{{count}} 个标签",
+  "noLabels": "没有标签",
+  "addLabelsOnGitHub": "在 GitHub 上添加标签",
+  "editTitle": "编辑标题",
+  "pullRequestTitleUpdated": "标题已更新",
+  "couldNotRenameThePullRequest": "无法重命名拉取请求"
 }

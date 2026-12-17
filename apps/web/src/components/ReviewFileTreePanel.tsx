@@ -32,8 +32,7 @@ import { DisclosureChevron } from "./ui/DisclosureChevron";
 import { IconButton } from "./ui/icon-button";
 import { SearchInput } from "./ui/search-input";
 
-// Forwards its ref and spreads incoming props so directory rows can act as the
-// Collapsible trigger (Base UI injects onClick/aria/data + ref onto this element).
+// Forward the ref and spread props: Base UI injects onClick/aria/data and ref onto this element as the Collapsible trigger.
 const ReviewTreeRow = forwardRef<
   HTMLButtonElement,
   {
@@ -62,8 +61,9 @@ const ReviewTreeRow = forwardRef<
   );
 });
 
-// Manual memoization kept: this file does not compile under React Compiler (see compile-report).
-const ReviewFileTreeNodes = memo(function ReviewFileTreeNodes(props: {
+const ReviewFileTreeNodes = memo(ReviewFileTreeNodeList);
+
+function ReviewFileTreeNodeList(props: {
   nodes: ReadonlyArray<FileDiffTreeNode>;
   depth: number;
   selectedFilePath: string | null;
@@ -77,9 +77,6 @@ const ReviewFileTreeNodes = memo(function ReviewFileTreeNodes(props: {
       {props.nodes.map((node) => {
         if (node.kind === "file") {
           return (
-            // Namespace keys by kind: a diff that replaces a file with a
-            // same-named directory (delete `foo`, add `foo/bar`) yields sibling
-            // file and directory nodes sharing the same path.
             <ReviewTreeRow
               key={`file:${node.path}`}
               depth={props.depth}
@@ -131,7 +128,7 @@ const ReviewFileTreeNodes = memo(function ReviewFileTreeNodes(props: {
       })}
     </>
   );
-});
+}
 
 export const ReviewFileTreePanel = function ReviewFileTreePanel(props: {
   files: ReadonlyArray<FileDiffMetadata>;
@@ -145,14 +142,8 @@ export const ReviewFileTreePanel = function ReviewFileTreePanel(props: {
   const { t } = useTranslation();
 
   const [query, setQuery] = useState("");
-  // Default fully expanded (the diff file set is known upfront and usually
-  // small), so we track which directories the user has *collapsed* rather than
-  // an expanded allow-list. While searching, collapse state is ignored so every
-  // match stays visible.
   const [collapsedPaths, setCollapsedPaths] = useState<ReadonlySet<string>>(() => new Set());
 
-  // Rebuild only when the file set or query changes; collapse toggles and
-  // unrelated re-renders reuse the tree instead of re-sorting every directory.
   const filteredFiles = useMemo(
     () => filterRenderableFilesForSearch(props.files, query),
     [props.files, query],

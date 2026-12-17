@@ -1,13 +1,3 @@
-// FILE: skillsCatalog.ts
-// Purpose: Generic Agent Skill discovery primitives (frontmatter parsing, SKILL.md
-//          walking) plus the unified cross-provider skills catalog backing Synara
-//          portable skills. Aggregates `~/.synara/skills` with every provider-native
-//          skills folder, deduping by name with provider-native copies winning for
-//          the active provider.
-// Layer: Server provider discovery helper
-// Exports: parseSkillFrontmatter, collectSkillsFromRoots, discoverSkillsCatalog,
-//          mergeSkillsIntoCatalog, filterDisabledSkills, ensureSynaraSkillsDir
-
 import * as fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import * as nodePath from "node:path";
@@ -50,11 +40,8 @@ export interface SkillRoot {
   readonly managedKind?: ProviderManagedSkillKind;
   /** Prefix used by plugin-provided skills whose native invocation is namespaced. */
   readonly namespace?: string;
-  /** Provider-owned plugin caches should not traverse linked content outside the install. */
   readonly followSymlinks?: boolean;
 }
-
-// ── Frontmatter parsing ──────────────────────────────────────────────
 
 function stripYamlQuotes(value: string): string {
   const trimmed = value.trim();
@@ -128,8 +115,6 @@ function readMetadataShortDescription(parsed: object): string | undefined {
   return typeof value === "string" ? value.trim() : undefined;
 }
 
-// Reads Agent Skills frontmatter as YAML so block scalars (`description: >-`) and nested maps
-// parse correctly. Frontmatter that is not valid YAML falls back to the lenient line reader.
 export function parseSkillFrontmatter(markdown: string): Record<string, FrontmatterValue> {
   const normalized = markdown.replace(/\r\n/g, "\n");
   const match = /^---\s*\n([\s\S]*?)\n---\s*(?:\n|$)/.exec(normalized);
@@ -139,8 +124,7 @@ export function parseSkillFrontmatter(markdown: string): Record<string, Frontmat
   const block = match[1] ?? "";
 
   try {
-    // Skill files can come from untrusted repositories: `uniqueKeys: false` skips the quadratic
-    // duplicate-key check, and `logLevel: "error"` keeps unusual tags from printing process warnings.
+    // Skill files can be untrusted: uniqueKeys false skips a quadratic check, logLevel error silences tag warnings.
     const parsed: unknown = loadYamlSync().parse(block, { uniqueKeys: false, logLevel: "error" });
     if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
       const record: Record<string, FrontmatterValue> = {};
@@ -159,9 +143,7 @@ export function parseSkillFrontmatter(markdown: string): Record<string, Frontmat
       }
       return record;
     }
-  } catch {
-    // Not valid YAML: use the line reader below.
-  }
+  } catch {}
 
   const record: Record<string, FrontmatterValue> = {};
   const lines = block.split("\n");
@@ -228,8 +210,6 @@ function readBooleanField(
   return undefined;
 }
 
-// ── Filesystem walking ───────────────────────────────────────────────
-
 export function ancestorsFromDeepest(cwd: string): string[] {
   const resolved = nodePath.resolve(cwd);
   const ancestors: string[] = [];
@@ -270,10 +250,6 @@ async function isWalkableSkillDirectory(
   }
 }
 
-// Skills may be nested one namespace deep, e.g. `.cursor/skills/skills-sh/find-skills`.
-// Subdirectories are visited concurrently but results are flattened in sorted name
-// order so name-dedup always picks the same winner across runs. Provider skill
-// folders may be symlinked, so directory checks intentionally follow symlinks.
 async function isReadableMarkdownFile(
   parentPath: string,
   dirent: import("node:fs").Dirent,
@@ -310,9 +286,7 @@ export async function collectSkillMarkdownPaths(
       if (stat.isFile()) {
         return [skillPath];
       }
-    } catch {
-      // Keep walking; this directory may be a namespace rather than a skill.
-    }
+    } catch {}
 
     if (depth >= 2) {
       return [];
@@ -468,8 +442,6 @@ async function collectSkillDescriptorsFromRoots(
   return skillsPerRoot.flat();
 }
 
-// Scans all roots concurrently, then dedupes by name in root order so earlier
-// roots keep precedence. Within a root, SKILL.md path order is preserved.
 export async function collectSkillsFromRoots(
   roots: ReadonlyArray<SkillRoot>,
 ): Promise<ProviderSkillDescriptor[]> {
@@ -484,28 +456,18 @@ export async function collectSkillsFromRoots(
   return [...byName.values()];
 }
 
-// ── Unified cross-provider catalog ───────────────────────────────────
-
 export interface SkillsCatalogDiscoveryInput {
-  /** Optional workspace cwd; when present, project-level skill folders are included. */
   readonly cwd?: string | null;
   readonly homeDir: string;
-  /** Active Claude profile; replaces only the Claude home origin. */
   readonly claudeConfigDir?: string | undefined;
-  /** Synara base dir (usually `~/.synara`); skills live in `{base}/skills`. */
   readonly synaraBaseDir: string;
-  /** Provider whose native copies should win when the same skill exists in several roots. */
   readonly provider?: ProviderKind | null;
-  /** Settings needs every origin; composer/provider pickers keep one winner by name. */
   readonly includeDuplicateOrigins?: boolean;
-  /** Bypass the short-lived discovery cache. */
   readonly forceReload?: boolean;
-  /** Provider-configured agent dir (pi/omp) — overrides the default profile root. */
   readonly agentDir?: string | null;
 }
 
 export interface SkillsCatalogRootInput extends SkillsCatalogDiscoveryInput {
-  /** Native provider scans can opt out; the catalog itself always includes Synara. */
   readonly includeSynaraRoot?: boolean;
 }
 
@@ -525,8 +487,6 @@ const HOME_ORIGIN_ORDER = [
 ] as const;
 export type SkillsCatalogOrigin = (typeof HOME_ORIGIN_ORDER)[number] | "project";
 
-// Composer skill pickers refetch aggressively (per keystroke, per provider); a
-// short TTL absorbs that burst while still picking up new skill files quickly.
 const SKILLS_CATALOG_CACHE_TTL_MS = 15_000;
 const SKILLS_CATALOG_CACHE_MAX_ENTRIES = 64;
 
@@ -571,9 +531,7 @@ export async function ensureSynaraSkillsDir(synaraBaseDir: string): Promise<stri
   try {
     await fs.mkdir(dir, { recursive: true });
     ensuredSynaraSkillsDirs.add(dir);
-  } catch {
-    // Discovery still works without the folder; reads simply return nothing.
-  }
+  } catch {}
   return dir;
 }
 
@@ -1207,8 +1165,6 @@ const SKILL_ORIGIN_ROOTS = {
     projectRootNames: [".synara"],
   },
   codex: {
-    // Keep Synara's existing Codex-local root. Official Codex discovery uses
-    // `.agents/skills`, which is represented separately by the shared origin.
     homeRoots: (input) => [nodePath.join(input.homeDir, ".codex", "skills")],
     projectRootNames: [".codex"],
   },
@@ -1256,7 +1212,6 @@ const SKILL_ORIGIN_ROOTS = {
       nodePath.join(input.homeDir, ".codeium", "windsurf", "skills"),
       nodePath.join(input.homeDir, ".codeium", "windsurf-next", "skills"),
       nodePath.join(input.homeDir, ".codeium", "windsurf-insiders", "skills"),
-      // Keep the original path as a compatibility fallback for early Devin CLI builds.
       nodePath.join(input.homeDir, ".devin", "skills"),
     ],
     projectRootNames: [".devin", ".cognition", ".windsurf"],
@@ -1297,8 +1252,6 @@ function projectRootNamesForOrigin(origin: SkillsHomeOrigin): readonly string[] 
   return SKILL_ORIGIN_ROOTS[origin].projectRootNames;
 }
 
-// Native copies first so an agent keeps using its own skill, then Synara as the
-// portable fallback, then the remaining provider homes for cross-provider reuse.
 function preferredOriginsForProvider(
   provider: ProviderKind | null | undefined,
 ): ReadonlyArray<SkillsHomeOrigin> {
@@ -1348,8 +1301,6 @@ function rootsForOrderedOrigins(
     })),
   );
   const homeRootPaths = new Set(homeRoots.map((root) => nodePath.resolve(root.path)));
-  // A profile override replaces the default Claude home even if its path is
-  // seen again while walking the project ancestors.
   if (input.claudeConfigDir) {
     homeRootPaths.add(nodePath.resolve(input.homeDir, ".claude", "skills"));
   }
@@ -1366,10 +1317,7 @@ function rootsForOrderedOrigins(
           }
           seenRootNames.add(rootName);
           const rootPath = nodePath.join(ancestor, rootName, "skills");
-          // A cwd under the home dir reaches the home skill folders as
-          // "project ancestors"; skip them here so each folder is scanned once
-          // and keeps its true origin scope. Precedence is unchanged because
-          // project and home roots share the same origin ordering.
+          // A cwd under home reaches home skill folders as project ancestors; skip them so each folder is scanned once with its true origin.
           if (homeRootPaths.has(nodePath.resolve(rootPath))) {
             continue;
           }
@@ -1472,7 +1420,6 @@ export async function discoverSkillsCatalog(
   }
 }
 
-// Provider-native discovery results win on name conflicts; catalog entries fill the gaps.
 export function mergeSkillsIntoCatalog(input: {
   readonly native: ReadonlyArray<ProviderSkillDescriptor>;
   readonly catalog: ReadonlyArray<ProviderSkillDescriptor>;

@@ -1,13 +1,3 @@
-// FILE: GitPanel.tsx
-// Purpose: Source-control staging pane for the right dock (staged/unstaged lists + per-file diff).
-// Layer: Chat right-dock UI
-// Depends on: gitReactQuery (diff queries + stage/unstage mutations), diffRendering (patch parsing),
-//             @pierre/diffs FileDiff for the per-file viewer.
-//
-// The pane derives its cwd like DockTerminalPane (thread worktree or project cwd) and reads the
-// staged/unstaged patches, parsing them into file lists. Stage/unstage are index mutations routed
-// through GitCore; on settle we invalidate the per-cwd git caches so both lists stay in sync.
-
 import { type FileDiffMetadata } from "@pierre/diffs/react";
 import {
   type GitReadWorkingTreeDiffResult,
@@ -65,9 +55,6 @@ import { t, useTranslation } from "~/i18n";
 
 type GitPanelSection = "staged" | "unstaged";
 
-// Selection is keyed by section + working-tree path (not the content-hashed
-// render key) so it survives a file moving between the staged and unstaged
-// lists after a stage/unstage action.
 interface SelectedFile {
   section: GitPanelSection;
   path: string;
@@ -259,8 +246,7 @@ export function GitPanel(props: {
   const queryClient = useQueryClient();
   const { resolvedTheme } = useTheme();
   const theme = resolvedTheme as "light" | "dark";
-  // Shell-only, like DockTerminalPane: only `worktreePath` is read here, and the
-  // full thread selector would re-render the pane on every streamed token.
+  // Only `worktreePath` is read; the full thread selector would re-render the pane on every streamed token.
   const threadWorkspace = useStore(
     useMemo(() => createThreadWorkspaceMetadataSelector(props.hostThreadId), [props.hostThreadId]),
   );
@@ -330,7 +316,6 @@ export function GitPanel(props: {
     if (!cwd || paths.length === 0) return;
     stageMutation.mutate(paths);
   };
-  // A staged rename also stages its old path's deletion; reset both sides.
   const unstage = (files: FileDiffMetadata[]) => {
     const paths = files.flatMap((file) => resolveFileDiffIndexPaths(file));
     if (!cwd || paths.length === 0) return;

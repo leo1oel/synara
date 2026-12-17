@@ -93,17 +93,9 @@ import {
 } from "./githubInbox.logic";
 import { useTranslation, t, getFormatLocale } from "~/i18n";
 
-// Without the route's Ask dock the list is a slim column and the detail takes the rest; with it
-// open the page is three even columns (list, detail, chat). When the window is too small for
-// that, the list gives way first (down to where its compact filter bar still works), then the dock (to its own floor),
-// and the detail, which is the content, last.
 const LIST_MIN_WIDTH = 16 * 16;
-/** Below this the detail header and tab row get cramped; the list gives way before it does. */
 const DETAIL_PREFERRED_MIN_WIDTH = 22 * 16;
-/** The hard floor a drag of the list handle can leave the detail. */
 const DETAIL_MIN_WIDTH = 18 * 16;
-// With the dock open the page is three even columns (list at half of what the dock leaves);
-// without it the list stays a slim column and the detail gets the room for its info column.
 const LIST_DEFAULT_WIDTH_DOCK_OPEN = `clamp(${LIST_MIN_WIDTH}px, 50%, calc(100% - ${DETAIL_PREFERRED_MIN_WIDTH}px))`;
 const LIST_DEFAULT_WIDTH_DOCK_CLOSED = `clamp(${LIST_MIN_WIDTH}px, 32%, 26rem)`;
 const LIST_KEYBOARD_RESIZE_STEP = 16;
@@ -113,11 +105,9 @@ function clampListWidth(width: number, containerWidth: number): number {
   return Math.round(Math.min(max, Math.max(LIST_MIN_WIDTH, width)));
 }
 
-/** A list width set by dragging, for the current dock state only. */
 interface DraggedListWidth {
   dockOpen: boolean;
   width: number;
-  /** Share of the list + detail width, for the separator's value. */
   percent: number;
 }
 
@@ -175,10 +165,6 @@ function truncatedListNote(
   return `${shown} ${more}`;
 }
 
-/**
- * Drag or arrow-key handle on the list column's right edge. The width it sets holds until the Ask
- * dock opens or closes, which returns the columns to their fractions.
- */
 function ListColumnResizeHandle({
   percent,
   columnRef,
@@ -250,7 +236,6 @@ function ListColumnResizeHandle({
 function ListSkeleton() {
   const { t } = useTranslation();
 
-  // Mirrors the loaded list's row height and spacing so the switch doesn't jump.
   return (
     <div className="space-y-0.5" aria-busy="true" aria-label={t("git:loadingCodeReview")}>
       {Array.from({ length: 7 }, (_, index) => (
@@ -263,7 +248,6 @@ function ListSkeleton() {
 function DetailEmptyState() {
   const { t } = useTranslation();
 
-  // Quiet and centered; not a card.
   return (
     <div className="flex h-full flex-col items-center justify-center gap-1.5 px-6 text-center">
       <GitPullRequestIcon
@@ -298,7 +282,6 @@ function GitHubInboxDetail({
     repository: selection.repository,
     number: selection.number,
   };
-  // Keyed by identity so switching items remounts the panel and resets its tab and scroll.
   const key = `${selection.kind}:${pullRequestDetailInputKey(input)}`;
   return selection.kind === "issue" ? (
     <GitHubIssueDetailPanel
@@ -322,16 +305,11 @@ function GitHubInboxDetail({
   );
 }
 
-/** The route's side chat, as the page uses it. */
 export interface GitHubInboxSidechatHost {
-  /** Opens the item's side chat dock (reusing its live chat) without sending anything. */
   ask: (target: GitHubItemAgentTarget) => void;
-  /** Sends a question into the item's side chat, starting one when there is none. */
   askQuestion: (target: GitHubItemAgentTarget, question: string) => void;
   askPending: boolean;
-  /** The selected item's side chats, newest first. */
   sidechats: ReadonlyArray<GitHubItemInfoThread>;
-  /** Shows one of them in the dock, opening the dock when it is closed. */
   openSidechat: (threadId: ThreadId) => void;
 }
 
@@ -347,9 +325,7 @@ export function GitHubInbox({
 }: {
   search: GitHubInboxSearch;
   onSearchChange: (patch: GitHubInboxSearchPatch) => void;
-  /** The route's side chat. Absent hides the floating composer and the Threads row. */
   sidechat?: GitHubInboxSidechatHost;
-  /** Whether the route's Ask dock is open; the column fractions reset when it changes. */
   dockOpen?: boolean;
   embedded?: boolean;
   scopedProjectId?: ProjectId | null;
@@ -426,8 +402,6 @@ export function GitHubInbox({
   const { initialError, backgroundError } = pullRequestQueryErrorState(listQuery);
   const listData = listQuery.data;
 
-  // Large result sets: keep typing responsive while React catches the rows up in a
-  // lower-priority render. Virtualization can wait for measured need.
   const query = search.q ?? "";
   const deferredQuery = useDeferredValue(query.trim().toLowerCase());
   const entries = selectVisibleInboxItems(listData?.items ?? [], filters, {
@@ -437,7 +411,6 @@ export function GitHubInbox({
     preferredProjectId: selection?.projectId,
   });
   const groups = groupVisibleInboxItems(entries);
-  // While searching, every section opens so a match is never hidden behind a fold.
   const expandedSections: ReadonlyArray<PullRequestListGroupKey> =
     settings.githubInboxExpandedSections ?? DEFAULT_EXPANDED_INBOX_SECTIONS;
   type FoldableSection = Exclude<PullRequestListGroupKey, "pinned" | "all">;
@@ -463,7 +436,6 @@ export function GitHubInbox({
   const scopedErrors = inboxErrorsInScope(listData?.errors ?? [], filters);
   const rateLimitedError = scopedErrors.find((error) => error.reason === "rate-limited");
   const unavailableErrors = scopedErrors.filter((error) => error.reason !== "rate-limited");
-  // A GitLab failure is about `glab` itself (missing, signed out), so its fix is shown verbatim.
   const gitlabErrorMessages = [
     ...new Set(
       unavailableErrors
@@ -475,7 +447,6 @@ export function GitHubInbox({
     (error) => !isGitLabRepositoryReference(error.repository),
   ).length;
 
-  // ── Filters: a change persists and drops that filter's one-visit URL override ──
   const setKind = (kind: GitHubInboxKindFilter) => {
     updateSettings({ githubInboxKind: kind });
     if (search.type !== undefined) onSearchChange({ type: undefined });
@@ -499,9 +470,7 @@ export function GitHubInbox({
     onSearchChange(CLEARED_GITHUB_INBOX_FILTER_SEARCH);
   };
 
-  // ── Rows ──
   const selectItem = (item: GitHubInboxItem) => onSearchChange(githubInboxSelectionForItem(item));
-  // A pasted PR or issue link (or #number) that names one loaded item opens it.
   const pasteReference = (text: string): boolean => {
     const item = resolveInboxItemReference(text, listData?.items ?? []);
     if (!item) return false;
@@ -559,15 +528,11 @@ export function GitHubInbox({
     ) : null;
   };
 
-  // ── Layout ──
   const columnRef = useRef<HTMLElement>(null);
   const [draggedList, setDraggedList] = useState<DraggedListWidth | null>(null);
-  // A drag holds only for the dock state it happened in: opening or closing the chat returns the
-  // columns to their fractions, as the dock itself re-pins to its share on open.
   const draggedListWidth = draggedList?.dockOpen === dockOpen ? draggedList : null;
   const showList = !isMobile || selection === null;
   const showDetail = !isMobile || selection !== null;
-  // Narrow windows swap the list for the detail; going back returns focus to the row it opened.
   const goBackToList = () => {
     const rowToRestore = selection;
     onSearchChange(CLEARED_GITHUB_INBOX_SELECTION);
@@ -791,7 +756,6 @@ export function GitHubInbox({
       {showDetail ? (
         <section
           aria-label={t("git:itemDetails")}
-          // The detail's own parts pad for the chat dock; the page gives them more room.
           className={cn("flex min-h-0 min-w-0 flex-1 flex-col", !isMobile && "px-3 pt-2")}
         >
           {selection ? (

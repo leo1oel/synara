@@ -29,8 +29,6 @@ import { newThreadId } from "~/lib/utils";
 import { useStore } from "~/store";
 import { t, useTranslation } from "~/i18n";
 
-// The context chips above the question: the composer toolbar's own picker trigger (project,
-// environment), on the secondary ink because here they frame the question rather than lead it.
 const CHIP_CLASS_NAME = cn(
   COMPOSER_TOOLBAR_PICKER_TRIGGER_CLASS_NAME,
   "max-w-full cursor-default text-muted-foreground hover:bg-transparent",
@@ -47,11 +45,9 @@ export function GitHubItemFloatingComposer({
   className,
 }: {
   placeholder: string;
-  /** Projects the question can be asked in; more than one makes the project chip a picker. */
   projects: ReadonlyArray<{ projectId: ProjectId; projectTitle: string }>;
   projectId: ProjectId;
   onProjectChange: (projectId: ProjectId) => void;
-  /** Entries of the "+" menu. */
   plusMenu: ReactNode;
   pending: boolean;
   onSubmit: (text: string) => void;
@@ -69,7 +65,6 @@ export function GitHubItemFloatingComposer({
   const providerInstances = useMemo(() => getProviderInstanceOptions(settings), [settings]);
   const providerStatuses = useProviderStatusesForLocalConfig();
   const refreshProviderStatuses = useRefreshProviderStatusesNow();
-  // Voice notes are transcribed on the Codex ChatGPT session whatever the side chat's provider.
   const voiceProviderTarget = useMemo(
     () =>
       resolveVoiceTranscriptionTarget({
@@ -195,7 +190,6 @@ export function GitHubItemFloatingComposer({
               }
             />
           ) : null}
-          {/* The send control every composer uses. */}
           <Button
             variant="prominent"
             size="icon-xs"

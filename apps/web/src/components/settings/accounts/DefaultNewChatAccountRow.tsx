@@ -28,7 +28,6 @@ interface NewChatAccountOption {
   readonly label: string;
 }
 
-// Every enabled account of every enabled, visible agent, in the agent order Settings uses.
 function listNewChatAccountOptions(
   settings: AppSettingsBinding["settings"],
   disabledProviders: ReadonlyArray<ProviderKind>,
@@ -40,7 +39,6 @@ function listNewChatAccountOptions(
     const providerLabel = PROVIDER_DISPLAY_NAMES[kind];
     return providerAccounts.map((account) => ({
       account,
-      // A lone default account is just the agent; otherwise name the account too.
       label:
         account.isDefault && providerAccounts.length === 1
           ? providerLabel

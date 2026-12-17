@@ -75,13 +75,14 @@ import {
   claudeHomeEnvironment,
   makeClaudeAdapterLive as makeClaudeAdapterLiveBase,
   type ClaudeAdapterLiveOptions,
-  type ClaudeOwnedProcess,
 } from "./ClaudeAdapter.ts";
+import type { ClaudeOwnedProcess } from "../claudeOwnedProcess.ts";
 import { claudeIsolatedHomePath } from "../claudeEnvironment.ts";
 import {
   resetUnavailableModelsForTest,
   unavailableModelsFor,
 } from "../providerModelAvailability.ts";
+import { claudeConfigDirForEnvironment } from "../claudeSessionStore.ts";
 
 vi.mock("effect", async (importOriginal) => {
   const actual = await importOriginal<typeof import("effect")>();
@@ -280,9 +281,6 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
         this.pendingNext = pending;
         return pending;
       },
-      // The SDK query is an async generator: `return()` settles only after the pending
-      // `next()` does, so a consumer that awaits it while Claude is idle waits until
-      // something else (close, a message) settles that read.
       return: async () => {
         await this.pendingNext?.catch(() => undefined);
         return { done: true, value: undefined };
@@ -531,6 +529,7 @@ function makeHarness(config?: {
 }
 
 function makeMultiQueryHarness(config?: {
+  readonly makeCompactionStore?: ClaudeAdapterLiveOptions["makeCompactionStore"];
   readonly baseDir?: string;
   readonly failCreateAt?: number;
   readonly gatewayCredentials?: AgentGatewayCredentialsShape;
@@ -542,6 +541,7 @@ function makeMultiQueryHarness(config?: {
     readonly options: ClaudeQueryOptions;
   }> = [];
   let layer = makeClaudeAdapterLive({
+    ...(config?.makeCompactionStore ? { makeCompactionStore: config.makeCompactionStore } : {}),
     hasResumeTranscript: async () => true,
     createQuery: (input) => {
       if (queries.length === config?.failCreateAt) {
@@ -682,7 +682,6 @@ function emitSuccessResult(
   } as unknown as SDKMessage);
 }
 
-// One request leg Claude Code reports as `authentication_failed`, then its result.
 function emitAuthenticationFailedLeg(
   query: FakeClaudeQuery,
   input: {
@@ -841,7 +840,6 @@ function effortLevelFromOptions(options: ClaudeQueryOptions | undefined): string
 const THREAD_ID = ThreadId.makeUnsafe("thread-claude-1");
 const RESUME_THREAD_ID = ThreadId.makeUnsafe("thread-claude-resume");
 
-// `name` or `name:alias`.
 function fakeSlashCommand(entry: string) {
   const [name = entry, alias] = entry.split(":");
   const command = { name, description: name, argumentHint: "" };
@@ -972,7 +970,12 @@ describe("ClaudeAdapterLive", () => {
 
       const createInput = harness.getLastCreateQueryInput();
       assert.equal(createInput?.options.env?.ANTHROPIC_AUTH_TOKEN, "work-token");
-      assert.equal(createInput?.options.env?.HOME, "/tmp/claude-home-work");
+      const discoveryEnv = createInput?.options.env;
+      assert.ok(discoveryEnv);
+      assert.equal(
+        claudeConfigDirForEnvironment(discoveryEnv),
+        path.resolve("/tmp/claude-home-work/.claude"),
+      );
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
@@ -1536,7 +1539,6 @@ describe("ClaudeAdapterLive", () => {
 
       const createInput = harness.getLastCreateQueryInput();
       assert.deepEqual(createInput?.options.settingSources, ["user", "project", "local"]);
-      // Pinned, so a settings `permissions.defaultMode` cannot silently stop the prompts.
       assert.equal(createInput?.options.permissionMode, "default");
       assert.equal(createInput?.options.allowDangerouslySkipPermissions, undefined);
       const systemPrompt = createInput?.options.systemPrompt;
@@ -1551,7 +1553,6 @@ describe("ClaudeAdapterLive", () => {
       assert.equal(systemPrompt.preset, "claude_code");
       assert.equal(systemPrompt.excludeDynamicSections, true);
       assert.include(systemPrompt.append ?? "", SYNARA_HARNESS_POLICY_MARKER);
-      // This characterization harness intentionally omits gateway credentials.
       assert.include(systemPrompt.append ?? "", "Synara MCP control is unavailable");
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
@@ -1572,7 +1573,6 @@ describe("ClaudeAdapterLive", () => {
       const originalQuery = harness.getLastCreateQueryInput();
       assert.isDefined(originalQuery);
       assert.isUndefined(autoCompactWindowFromOptions(originalQuery?.options));
-      // Auto stays Auto: the next turn must not hit the spawn-fixed window guard.
       yield* adapter.sendTurn({
         threadId: THREAD_ID,
         input: "still auto",
@@ -1656,8 +1656,6 @@ describe("ClaudeAdapterLive", () => {
 
           const createInput = harness.getLastCreateQueryInput();
           assert.equal(createInput?.options.model, "claude-sonnet-5");
-          // Non-max effort rides in flag settings so it can change live;
-          // `max` has no Settings equivalent and stays a spawn option.
           if (effort === "max") {
             assert.equal(createInput?.options.effort, "max");
             assert.equal(effortLevelFromOptions(createInput?.options), undefined);
@@ -1768,7 +1766,6 @@ describe("ClaudeAdapterLive", () => {
         } as unknown as SDKMessage);
       const blocked = { fast_mode_state: "off", fast_mode_disabled_reason: "extra_usage_disabled" };
       emitResult("result-1", blocked);
-      // An unchanged state is not republished.
       emitResult("result-2", blocked);
       emitResult("result-3", { fast_mode_state: "cooldown" });
 
@@ -1833,8 +1830,6 @@ describe("ClaudeAdapterLive", () => {
         runtimeMode: "full-access",
       });
 
-      // First full-access turn: desired mode equals the spawn mode, so the
-      // redundant control request is skipped (provable first-turn state).
       yield* adapter.sendTurn({
         threadId: session.threadId,
         input: "First turn",
@@ -1842,10 +1837,6 @@ describe("ClaudeAdapterLive", () => {
       });
       assert.deepEqual(harness.query.setPermissionModeCalls, []);
 
-      // Second turn wants the SAME desired mode, but the CLI's mode is no longer
-      // provable once a prompt has run, so the request is sent unconditionally
-      // (the pre-optimization behavior, with no equality skip against a tracked
-      // mode).
       yield* adapter.sendTurn({
         threadId: session.threadId,
         input: "Second turn",
@@ -1887,7 +1878,6 @@ describe("ClaudeAdapterLive", () => {
         attachments: [],
       });
 
-      // The steer rides the live turn: same turn id, no new turn boundary.
       assert.equal(String(steered.turnId), String(turn.turnId));
 
       const createInput = harness.getLastCreateQueryInput();
@@ -2128,8 +2118,6 @@ describe("ClaudeAdapterLive", () => {
         runtimeMode: "full-access",
       });
 
-      // Plan differs from the spawn mode (bypassPermissions) -> request is sent
-      // even though this is the first turn.
       yield* adapter.sendTurn({
         threadId: session.threadId,
         input: "Plan this",
@@ -2138,8 +2126,6 @@ describe("ClaudeAdapterLive", () => {
       });
       assert.deepEqual(harness.query.setPermissionModeCalls, ["plan"]);
 
-      // A following default turn auto-closes the stale plan turn and restores the
-      // base bypassPermissions mode -> request is sent again.
       yield* adapter.sendTurn({
         threadId: session.threadId,
         input: "Now build it",
@@ -2148,8 +2134,6 @@ describe("ClaudeAdapterLive", () => {
       });
       assert.deepEqual(harness.query.setPermissionModeCalls, ["plan", "bypassPermissions"]);
 
-      // The first-turn skip window has closed, so a third identical default turn
-      // re-sends unconditionally rather than skipping.
       yield* adapter.sendTurn({
         threadId: session.threadId,
         input: "Keep going",
@@ -3430,7 +3414,6 @@ describe("ClaudeAdapterLive", () => {
         assert.equal(data.nickname, "Review the database layer");
       }
 
-      // The subagent's assistant text streams on the child thread, never the parent.
       const textDeltas = runtimeEvents.filter(
         (event) =>
           event.type === "content.delta" && event.payload.delta.includes("Reviewing the migration"),
@@ -3441,7 +3424,6 @@ describe("ClaudeAdapterLive", () => {
         true,
       );
 
-      // Subagent usage (assistant per-call + task_progress) feeds only the child meter.
       const usageEvents = runtimeEvents.filter(
         (event) => event.type === "thread.token-usage.updated",
       );
@@ -3559,7 +3541,6 @@ describe("ClaudeAdapterLive", () => {
         },
       } as unknown as SDKMessage);
 
-      // A heartbeat already in flight when the command finished.
       harness.query.emit({
         type: "tool_progress",
         tool_use_id: "tool-bash-1-heartbeat-1",
@@ -3585,8 +3566,6 @@ describe("ClaudeAdapterLive", () => {
         runtimeEvents.some((event) => event.providerRefs?.providerThreadId !== undefined),
         false,
       );
-      // Heartbeats report on the Bash call itself, so they update its row
-      // instead of opening one row per heartbeat; a late one cannot reopen it.
       const progress = runtimeEvents.flatMap((event) =>
         event.type === "tool.progress" ? [event.payload] : [],
       );
@@ -3599,9 +3578,6 @@ describe("ClaudeAdapterLive", () => {
     );
   });
 
-  // Subagent conversations arrive as complete assistant/user messages only — the CLI
-  // forwards no stream events for them — so every message after the first, and every
-  // tool call, must project from the snapshots alone.
   it.effect("projects a complete-message subagent conversation onto the child thread", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
@@ -3725,7 +3701,6 @@ describe("ClaudeAdapterLive", () => {
         true,
       );
 
-      // Every assistant message's text projects — not just the first one.
       const childDeltaText = childEvents
         .filter((event) => event.type === "content.delta")
         .map((event) => (event.type === "content.delta" ? event.payload.delta : ""))
@@ -3738,8 +3713,6 @@ describe("ClaudeAdapterLive", () => {
       );
       assert.equal(childMessageCompletions.length, 2);
 
-      // Tool calls from complete assistant messages open on the child thread and
-      // complete when the matching tool_result arrives.
       const toolStarted = childEvents.find(
         (event) =>
           event.type === "item.started" && event.providerRefs?.providerItemId === "tool-grep-1",
@@ -3759,7 +3732,6 @@ describe("ClaudeAdapterLive", () => {
         assert.equal(toolCompleted.payload.status, "completed");
       }
 
-      // The subagent's internal tool never leaks onto the parent thread.
       assert.equal(
         runtimeEvents.some(
           (event) =>
@@ -3797,8 +3769,6 @@ describe("ClaudeAdapterLive", () => {
         session_id: "sdk-session-bg",
         uuid: "bg-change-1",
       } as unknown as SDKMessage);
-      // Same task again plus additions: only the non-ambient addition is
-      // announced, and the ambient task is left out of the notice's task list.
       harness.query.emit({
         type: "system",
         subtype: "background_tasks_changed",
@@ -3810,7 +3780,6 @@ describe("ClaudeAdapterLive", () => {
         session_id: "sdk-session-bg",
         uuid: "bg-change-2",
       } as unknown as SDKMessage);
-      // An ambient-only addition announces nothing.
       harness.query.emit({
         type: "system",
         subtype: "background_tasks_changed",
@@ -3823,7 +3792,6 @@ describe("ClaudeAdapterLive", () => {
         session_id: "sdk-session-bg",
         uuid: "bg-change-ambient",
       } as unknown as SDKMessage);
-      // Removal-only change announces nothing.
       harness.query.emit({
         type: "system",
         subtype: "background_tasks_changed",
@@ -3831,8 +3799,6 @@ describe("ClaudeAdapterLive", () => {
         session_id: "sdk-session-bg",
         uuid: "bg-change-3",
       } as unknown as SDKMessage);
-      // Sentinel unknown subtype closes the collection window; its warning
-      // arriving third proves the removal produced no notice.
       harness.query.emit({
         type: "system",
         subtype: "permission_denied",
@@ -3850,8 +3816,6 @@ describe("ClaudeAdapterLive", () => {
       const firstNotice = warnings[0];
       assert.equal(firstNotice?.type, "runtime.warning");
       if (firstNotice?.type === "runtime.warning") {
-        // The SDK message rides on detail so ingestion can tell background
-        // notices apart from plain runtime warnings.
         const detail = firstNotice.payload.detail as Record<string, unknown>;
         assert.equal(detail.subtype, "background_tasks_changed");
       }
@@ -3917,8 +3881,6 @@ describe("ClaudeAdapterLive", () => {
           session_id: "sdk-session-vcs",
           uuid: "vcs-1",
         } as unknown as SDKMessage);
-        // The sentinel proves known Git notifications do not become warnings;
-        // publication URLs and branches never become trusted metadata either.
         harness.query.emit({
           type: "system",
           subtype: "permission_denied",
@@ -3961,9 +3923,6 @@ describe("ClaudeAdapterLive", () => {
         runtimeMode: "full-access",
       });
 
-      // The SDK can patch the individual task before the aggregate snapshot
-      // lands. The patch must not pre-seed the announce diff, or the snapshot
-      // would treat the task as already known and never emit the notice.
       harness.query.emit({
         type: "system",
         subtype: "task_updated",
@@ -3979,8 +3938,6 @@ describe("ClaudeAdapterLive", () => {
         session_id: "sdk-session-bg-race",
         uuid: "bg-race-change-1",
       } as unknown as SDKMessage);
-      // Sentinel unknown subtype closes the collection window; the notice must
-      // arrive before it.
       harness.query.emit({
         type: "system",
         subtype: "permission_denied",
@@ -4173,9 +4130,6 @@ describe("ClaudeAdapterLive", () => {
           usage: { input_tokens: 10, output_tokens: 5 },
         },
       } as unknown as SDKMessage);
-      // The user stopped the task; the SDK settles it — in the real stream a
-      // terminal task_updated patch lands first (retiring the run), then the
-      // task_notification follows.
       harness.query.emit({
         type: "system",
         subtype: "task_updated",
@@ -4195,9 +4149,6 @@ describe("ClaudeAdapterLive", () => {
         session_id: "sdk-session-zombie",
         uuid: "task-notification-zombie",
       } as unknown as SDKMessage);
-      // ...but a message already in flight arrives with the same tag. It must
-      // not resurrect the settled child (a new synthetic turn would pin the
-      // strip row on "Running" forever).
       harness.query.emit({
         type: "assistant",
         session_id: "sdk-session-zombie",
@@ -4209,8 +4160,6 @@ describe("ClaudeAdapterLive", () => {
           usage: { input_tokens: 4, output_tokens: 2 },
         },
       } as unknown as SDKMessage);
-      // The Task tool_result for a stopped task arrives error-shaped; the
-      // settled status must stamp a "stopped" agent state onto the item.
       harness.query.emit({
         type: "user",
         session_id: "sdk-session-zombie",
@@ -4229,8 +4178,6 @@ describe("ClaudeAdapterLive", () => {
         },
       } as unknown as SDKMessage);
 
-      // Second subagent settles via task_notification alone (no terminal
-      // task_updated) — the other real-world settle order.
       harness.query.emit({
         type: "system",
         subtype: "task_started",
@@ -4288,8 +4235,6 @@ describe("ClaudeAdapterLive", () => {
         const childEvents = runtimeEvents.filter(
           (event) => event.providerRefs?.providerThreadId === toolUseId,
         );
-        // Exactly one child turn: started once, completed once at settle, and
-        // the zombie tail neither streams text nor reopens a turn.
         assert.equal(childEvents.filter((event) => event.type === "turn.started").length, 1);
         assert.equal(childEvents.filter((event) => event.type === "turn.completed").length, 1);
         const lastChildEvent = childEvents.at(-1);
@@ -4357,8 +4302,6 @@ describe("ClaudeAdapterLive", () => {
       assert.equal(harness.query.interruptCalls.length, 0);
       assert.equal(harness.query.backgroundTasksCalls.length, 0);
 
-      // Without a known task id (task_started not seen yet) the stop is queued —
-      // never backgrounded — and fires the moment task_started maps the tool use.
       yield* adapter.interruptTurn(session.threadId, undefined, "tool-task-pending");
       assert.equal(harness.query.backgroundTasksCalls.length, 0);
       assert.deepEqual(harness.query.stopTaskCalls, ["task-stop-1"]);
@@ -4373,7 +4316,6 @@ describe("ClaudeAdapterLive", () => {
         session_id: "sdk-session-stop",
         uuid: "task-started-pending-1",
       } as unknown as SDKMessage);
-      // Wait for the stream handler to process the mapping and fire the queued stop.
       for (let i = 0; i < 10_000 && harness.query.stopTaskCalls.length < 2; i += 1) {
         yield* Effect.yieldNow;
       }
@@ -4412,9 +4354,6 @@ describe("ClaudeAdapterLive", () => {
         });
         const query = harness.queries[0]!;
 
-        // The child shares the parent's MCP transport. Stop only the child
-        // provider task, but tombstone/drain the parent gateway turn so an
-        // indistinguishable late child browser request cannot survive Stop.
         const childStopFiber = yield* adapter
           .interruptTurn(session.threadId, undefined, "tool-task-pending")
           .pipe(Effect.forkChild);
@@ -4475,8 +4414,6 @@ describe("ClaudeAdapterLive", () => {
         attachments: [],
       });
       const query = harness.queries[0]!;
-      // The result clears the adapter turn before ProviderService persists the
-      // terminal event, so a Stop in that window still names the turn.
       emitSuccessResult(query, "sdk-session-settled-stop", "result-settled-stop", {
         input_tokens: 1,
       });
@@ -4591,8 +4528,6 @@ describe("ClaudeAdapterLive", () => {
         session_id: "sdk-session-steer",
         uuid: "task-started-steer-1",
       } as unknown as SDKMessage);
-      // Wait for the stream handler to register the subagent run before steering it:
-      // it pulls the next SDK message only after handling this one.
       for (
         let i = 0;
         i < 10_000 && harness.query.iteratorNextCalls <= nextCallsBeforeTaskStart;
@@ -4601,14 +4536,12 @@ describe("ClaudeAdapterLive", () => {
         yield* Effect.yieldNow;
       }
 
-      // No pending steer: the hook stays a clean passthrough.
       assert.deepEqual(yield* invokeHook("task-steer-1"), {});
 
       yield* adapter.steerSubagent(session.threadId, "tool-task-steer-1", {
         input: "Focus on the tests",
       });
 
-      // Main-thread hook calls carry no agent_id and must never drain the queue.
       assert.deepEqual(yield* invokeHook(undefined), {});
 
       const delivered = yield* invokeHook("task-steer-1");
@@ -4620,7 +4553,6 @@ describe("ClaudeAdapterLive", () => {
         },
       });
 
-      // The queue drained: a second delivery attempt passes through untouched.
       assert.deepEqual(yield* invokeHook("task-steer-1"), {});
 
       const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
@@ -4681,8 +4613,6 @@ describe("ClaudeAdapterLive", () => {
         session_id: "sdk-session-steer-attach",
         uuid: "task-started-steer-attach-1",
       } as unknown as SDKMessage);
-      // Wait for the stream handler to register the subagent run before steering it:
-      // it pulls the next SDK message only after handling this one.
       for (
         let i = 0;
         i < 10_000 && harness.query.iteratorNextCalls <= nextCallsBeforeTaskStart;
@@ -4711,8 +4641,6 @@ describe("ClaudeAdapterLive", () => {
           ),
         );
 
-      // Drains the microtask queue so the stream fiber ingests task_started
-      // (and registers the subagent run) before the steer is queued.
       assert.deepEqual(yield* invokeHook(), {});
 
       yield* adapter.steerSubagent(session.threadId, "tool-task-steer-attach-1", {
@@ -4874,7 +4802,6 @@ describe("ClaudeAdapterLive", () => {
         runtimeMode: "full-access",
       });
 
-      // Workflow run itself: no tool_use_id, identified by task_type/workflow_name.
       harness.query.emit({
         type: "system",
         subtype: "task_started",
@@ -4886,7 +4813,6 @@ describe("ClaudeAdapterLive", () => {
         uuid: "workflow-started-1",
       } as unknown as SDKMessage);
 
-      // Member agent spawned by the workflow: no Task tool call, so no tool_use_id.
       harness.query.emit({
         type: "system",
         subtype: "task_started",
@@ -4928,8 +4854,6 @@ describe("ClaudeAdapterLive", () => {
         uuid: "workflow-agent-notification-1",
       } as unknown as SDKMessage);
 
-      // Ambient shell tasks (each Bash call an agent makes) are not workflow
-      // members even while exactly one workflow is live.
       harness.query.emit({
         type: "system",
         subtype: "task_started",
@@ -4941,8 +4865,6 @@ describe("ClaudeAdapterLive", () => {
         uuid: "ambient-bash-started-1",
       } as unknown as SDKMessage);
 
-      // Task-tool subagent spawns (tool_use_id + subagent_type) belong to the
-      // subagent strip; they must not double as workflow member rows.
       harness.query.emit({
         type: "system",
         subtype: "task_started",
@@ -4954,8 +4876,6 @@ describe("ClaudeAdapterLive", () => {
         uuid: "strip-subagent-started-1",
       } as unknown as SDKMessage);
 
-      // A second concurrent workflow makes membership ambiguous: later agent
-      // tasks must stay untagged instead of guessing.
       harness.query.emit({
         type: "system",
         subtype: "task_started",
@@ -5272,7 +5192,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         },
       } as unknown as SDKMessage);
 
-      // task_started carries the full script text as `prompt`.
       harness.query.emit({
         type: "system",
         subtype: "task_started",
@@ -5286,8 +5205,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         uuid: "workflow-meta-started",
       } as unknown as SDKMessage);
 
-      // Member agents emit no task events of their own; the workflow's own
-      // progress carries "<phase>: <label>" descriptions.
       harness.query.emit({
         type: "system",
         subtype: "task_progress",
@@ -5299,8 +5216,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         uuid: "workflow-meta-progress",
       } as unknown as SDKMessage);
 
-      // Older Workflow results omit taskType but still carry the launch
-      // identifiers needed for resume and transcript polling.
       harness.query.emit({
         type: "user",
         session_id: "sdk-session-workflow-meta",
@@ -5336,8 +5251,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         uuid: "workflow-meta-updated",
       } as unknown as SDKMessage);
 
-      // The final notification can arrive after the terminal status patch. It
-      // must still backfill authoritative per-agent state from output_file.
       harness.query.emit({
         type: "system",
         subtype: "task_notification",
@@ -5489,8 +5402,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         session_id: "sdk-session-workflow-poll",
         uuid: "workflow-poll-started",
       } as unknown as SDKMessage);
-      // Progress description supplies the label the poller zips onto the
-      // journal's first started agent.
       harness.query.emit({
         type: "system",
         subtype: "task_progress",
@@ -5530,7 +5441,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
 
       const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
 
-      // Settle the workflow so the poller fiber is interrupted.
       harness.query.emit({
         type: "system",
         subtype: "task_notification",
@@ -5580,8 +5490,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         path.join(transcriptDir, "journal.jsonl"),
         `${JSON.stringify({ type: "started", key: "v2:abc", agentId: "agent-live-1" })}\n`,
       );
-      // The transcript is the only place effort appears: assistant lines carry
-      // it as a top-level field next to `message`.
       writeFileSync(
         path.join(transcriptDir, "agent-agent-live-1.jsonl"),
         `${JSON.stringify({
@@ -5596,7 +5504,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           timestamp: "2026-07-14T22:49:14.490Z",
         })}\n`,
       );
-      // The settled output file carries model/state but no effort.
       const outputFile = path.join(transcriptDir, "workflow-output.json");
       writeFileSync(
         outputFile,
@@ -5682,9 +5589,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         },
       } as unknown as SDKMessage);
 
-      // Wait for the poller to fold the transcript (and its effort) into the
-      // runtime state before the run settles. Real-time wait: the poller runs
-      // on the live runtime, while this test body is on the test clock.
       while (
         !seen.some(
           (event) => event.type === "task.progress" && event.payload.workflowAgents !== undefined,
@@ -5693,8 +5597,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 10)));
       }
 
-      // Regression: a terminal task_updated tears the poller down first; the
-      // later task_notification must still see the runtime state to backfill.
       harness.query.emit({
         type: "system",
         subtype: "task_updated",
@@ -5847,7 +5749,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     );
   });
 
-  // A success envelope can still carry an error; assistant.error is optional in the SDK contract.
   it.effect.each([
     { label: "plain success", isError: false, assistantError: undefined, expected: "completed" },
     {
@@ -5967,8 +5868,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           },
         } as unknown as SDKMessage);
 
-        // Claude Agent SDK currently follows the structured assistant error with a
-        // nominal success result. The structured error must remain authoritative.
         firstQuery.emit({
           type: "result",
           subtype: "success",
@@ -6409,7 +6308,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       if (completed.type === "turn.completed") {
         assert.equal(String(completed.turnId), String(turn.turnId));
         assert.equal(completed.payload.state, "completed");
-        // The blocked leg's work still belongs to this turn.
         assert.equal(completed.payload.mainLoopTokens, 130);
       }
       const events = observed.events;
@@ -6472,7 +6370,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           );
           assert.notMatch(completed.payload.errorMessage ?? "", /auth login/);
         }
-        // The login is fine, so the session stays up for the next message.
         assert.isFalse(events.some((event) => event.type === "session.exited"));
         assert.equal(harness.query.closeCalls, 0);
         assert.isTrue(yield* adapter.hasSession(THREAD_ID));
@@ -6488,7 +6385,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     return Effect.gen(function* () {
       const { adapter, observed, turn, nextPrompt } = yield* startInPlaceRetryTurn(harness);
 
-      // Process-cumulative cost and model usage, as Claude reports them on results.
       const cumulative = (cost: number) => ({
         total_cost_usd: cost,
         modelUsage: {
@@ -6510,12 +6406,10 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       if (completed.type === "turn.completed") {
         assert.equal(String(completed.turnId), String(turn.turnId));
         assert.equal(completed.payload.state, "interrupted");
-        // The stop settles the blocked result, so its cost stays with this turn.
         assert.equal(completed.payload.claudeResultObserved, true);
         assert.equal(completed.payload.totalCostUsd, 2);
       }
 
-      // The cancelled retry never re-prompts; the next prompt is the user's.
       yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 1_500)));
       yield* adapter.sendTurn({ threadId: THREAD_ID, input: "next", attachments: [] });
       assert.equal(promptText(yield* nextPrompt), "next");
@@ -6530,7 +6424,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         ...cumulative(3),
       } as unknown as SDKMessage);
       const next = yield* observed.next("turn.completed");
-      // The next turn pays only for itself.
       assert.equal(next.type === "turn.completed" ? next.payload.totalCostUsd : undefined, 1);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
@@ -6539,7 +6432,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
   });
 
   describe("expired login", () => {
-    // A direct credential in the runner's environment would disable the retry.
     beforeEach(() => {
       for (const key of CLAUDE_DIRECT_CREDENTIAL_ENV_KEYS) vi.stubEnv(key, "");
     });
@@ -6594,7 +6486,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         if (completed.type === "turn.completed") {
           assert.equal(String(completed.turnId), String(turn.turnId));
           assert.equal(completed.payload.state, "completed");
-          // The failed leg's work still belongs to this turn.
           assert.equal(completed.payload.mainLoopTokens, 130);
         }
         const events = observed.events;
@@ -6677,7 +6568,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           assert.equal(completed.payload.httpStatus, 401);
           assert.match(completed.payload.errorMessage ?? "", /claude auth login --claudeai/);
         }
-        // The final failure reads exactly as it did without the retry.
         assert.equal(
           observed.events.filter(
             (event) =>
@@ -6728,7 +6618,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           assert.equal(completed.payload.state, "interrupted");
         }
         assert.isTrue(refreshAborted);
-        // The cancelled retry never re-prompts; the next prompt is the user's.
         yield* adapter.sendTurn({ threadId: THREAD_ID, input: "next", attachments: [] });
         assert.equal(promptText(yield* nextPrompt), "next");
       }).pipe(
@@ -6912,7 +6801,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         attachments: [],
       });
 
-      // The Claude SDK surfaces an external SIGTERM as this error string.
       harness.query.fail(new Error("Claude Code process exited with code 143"));
 
       yield* Effect.yieldNow;
@@ -6920,7 +6808,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       yield* Effect.yieldNow;
       runtimeEventsFiber.interruptUnsafe();
 
-      // A graceful termination must not surface a runtime.error toast.
       assert.equal(
         runtimeEvents.some((event) => event.type === "runtime.error"),
         false,
@@ -6937,7 +6824,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         );
       }
 
-      // The session is torn down so the next message resumes from the cursor.
       assert.equal(
         runtimeEvents.some((event) => event.type === "session.exited"),
         true,
@@ -7122,9 +7008,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
   });
 
   it.effect("stops an idle session without waiting on the SDK query's pending read", () => {
-    // Regression: quit left Claude running. Interrupting the stream awaited the SDK
-    // generator's return(), which queues behind a read that never settles while
-    // Claude is idle, so teardown never reached query.close() or the process tree.
     const harness = makeHarness();
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
@@ -7321,8 +7204,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       assert.equal(spawnCalls, 1);
       assert.equal(teardownCalls, 1);
 
-      // The second attempt retries teardown and fails before createQuery can
-      // spawn another process.
       assert.isTrue(Exit.isFailure(yield* Effect.exit(adapter.startSession(input))));
       assert.equal(createCalls, 1);
       assert.equal(spawnCalls, 1);
@@ -7395,8 +7276,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       assert.equal(spawnCalls, 1);
       assert.equal(teardownCalls, 1);
 
-      // The retry must fail while reaping the retained owner, before another
-      // temporary process can be spawned.
       assert.isTrue(Exit.isFailure(yield* Effect.exit(listCommands(input))));
       assert.equal(spawnCalls, 1);
       assert.equal(teardownCalls, 2);
@@ -7801,12 +7680,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
   });
 
   it.effect("stopSession does not throw into the SDK prompt consumer", () => {
-    // The SDK consumes user messages via `for await (... of prompt)`.
-    // Stopping a session must end that loop cleanly — not throw an error.
-    //
-    // FakeClaudeQuery.close() masks this by resolving pending iterators
-    // before the shutdown propagates. Override it to match real SDK behavior
-    // where close() does not resolve the prompt consumer.
     const query = new FakeClaudeQuery();
     (query as { close: () => void }).close = () => {
       query.closeCalls += 1;
@@ -7816,7 +7689,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
 
     const layer = makeClaudeAdapterLive({
       createQuery: (input) => {
-        // Simulate the SDK consuming the prompt iterable
         (async () => {
           try {
             for await (const _message of input.prompt) {
@@ -7886,7 +7758,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           runtimeMode: "full-access",
         });
 
-        // High-frequency reasoning telemetry — must never reach the timeline.
         for (let i = 0; i < 3; i += 1) {
           harness.query.emit({
             type: "system",
@@ -7898,7 +7769,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           } as unknown as SDKMessage);
         }
 
-        // Slash-command list refresh: menu bookkeeping, never a transcript warning.
         harness.query.emit({
           type: "system",
           subtype: "commands_changed",
@@ -7907,7 +7777,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           uuid: "00000000-0000-4000-8000-000000000001",
         } as SDKMessage);
 
-        // Incremental task patches we intentionally drop — must not warn either.
         for (let i = 0; i < 3; i += 1) {
           harness.query.emit({
             type: "system",
@@ -7917,8 +7786,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           } as unknown as SDKMessage);
         }
 
-        // Early retries pass unseen, like Claude Code's transient retry line; from
-        // the third attempt (or on a rate limit) one stable line names the cause.
         for (const attempt of [1, 2, 3]) {
           harness.query.emit({
             type: "system",
@@ -7944,8 +7811,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           uuid: "retry-rate-limit",
         } as unknown as SDKMessage);
 
-        // Loop status lines: `info` and an unblocking Stop hook's feedback stay
-        // out; a warning-level line and a Stop hook that blocked the turn show.
         for (const [index, line] of [
           { level: "info", content: "Checking hooks" },
           { level: "notice", content: "Stop says: all good" },
@@ -7961,7 +7826,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           } as unknown as SDKMessage);
         }
 
-        // Footer toasts, memory and UI bookkeeping never reach the transcript.
         for (const subtype of ["notification", "memory_recall", "ui_state", "turn_duration"]) {
           harness.query.emit({
             type: "system",
@@ -7993,7 +7857,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           } as unknown as SDKMessage);
         }
 
-        // A refusal nothing retried ends the reply, so it says why.
         harness.query.emit({
           type: "system",
           subtype: "model_refusal_no_fallback",
@@ -8004,7 +7867,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           uuid: "refusal-no-fallback",
         } as unknown as SDKMessage);
 
-        // Unknown subtypes go to the server log, not the transcript.
         for (const subtype of ["future_unknown_subtype", "another_unknown_subtype"]) {
           for (let i = 0; i < 2; i += 1) {
             harness.query.emit({
@@ -8016,7 +7878,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           }
         }
 
-        // Sentinel that produces a real event so the collector terminates.
         harness.query.emit({
           type: "system",
           subtype: "task_progress",
@@ -8357,7 +8218,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         ],
         { isError: false },
       );
-      // The gateway refused this one (say, a retired turn): nothing may show.
       emitPlanCall("tool-plan-2", 1, [{ content: "Refused step", status: "pending" }], {
         isError: true,
       });
@@ -8370,7 +8230,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         ],
         { isError: false },
       );
-      // The model leaves its last step in_progress; a normal end checks it off.
       emitSuccessResult(harness.query, "sdk-session-update-plan", "result-update-plan", {
         input_tokens: 1,
         output_tokens: 1,
@@ -9508,7 +9367,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
             requestId: "request-tool-use-bash-1",
           },
         );
-        // Before the fix the tool grant auto-allowed this call without a prompt.
         const bashRequested = yield* Effect.raceFirst(
           Stream.runHead(adapter.streamEvents),
           Effect.promise(() => bashPermissionPromise).pipe(
@@ -9623,9 +9481,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         "worker-xhigh",
       ]);
 
-      // Worker tiers carry only an effort override (model inherits so the Agent
-      // tool's `model` input composes), and the system prompt teaches the model
-      // to pick them per task complexity.
       const workerHigh = createInput?.options.agents?.["worker-high"];
       assert.equal(workerHigh?.effort, "high");
       assert.equal(workerHigh?.model, undefined);
@@ -9822,8 +9677,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           return opened;
         });
 
-      // MCP tools are the case that regressed: they classify as `mcp_tool_call`
-      // item-wise, and the approval must still carry the canonical request type.
       const mcpOpened = yield* requestTypeFor("mcp__synara__computer_launch_app", {
         app: "kcalc",
       });
@@ -10151,7 +10004,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         turnIds.push(String(turn.turnId));
       }
 
-      // Each turn carried a 64 KiB assistant message; none of it may stay resident.
       const snapshot = yield* adapter.readThread(session.threadId);
       assert.deepEqual(
         snapshot.turns.map((turn) => String(turn.id)),
@@ -10406,7 +10258,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         assert.deepEqual(harness.query.applyFlagSettingsCalls, []);
         assert.equal(harness.query.closeCalls, 0);
         assert.isUndefined((yield* adapter.listSessions())[0]?.activeTurnId);
-        // The original profile remains usable after the rejected request.
         yield* adapter.sendTurn({
           threadId: THREAD_ID,
           input: "continue",
@@ -10452,8 +10303,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         attachments: [],
       });
 
-      // Neither model is pinned, so no flag setting is sent, but the effective
-      // budget still changes with the model and must be re-announced.
       assert.deepEqual(harness.query.setModelCalls, ["claude-fable-5-1[1m]"]);
       assert.deepEqual(harness.query.applyFlagSettingsCalls, []);
       const configuredEvents = Array.from(yield* Fiber.join(configuredEventsFiber));
@@ -10503,7 +10352,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       });
       assert.deepEqual(harness.query.applyFlagSettingsCalls, [{ alwaysThinkingEnabled: true }]);
 
-      // The same toggle value on the next turn stays quiet.
       yield* adapter.sendTurn({
         threadId: session.threadId,
         input: "continue",
@@ -10552,7 +10400,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         { effortLevel: "xhigh", ultracode: true, fastMode: true },
       ]);
 
-      // The same selection on the next turn stays quiet.
       yield* adapter.sendTurn({
         threadId: session.threadId,
         input: "continue",
@@ -10567,7 +10414,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         { effortLevel: "xhigh", ultracode: true, fastMode: true },
       ]);
 
-      // Returning to defaults clears the keys from the flag-settings layer.
       yield* adapter.sendTurn({
         threadId: session.threadId,
         input: "wrap up",
@@ -10582,7 +10428,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         { effortLevel: null, ultracode: null, fastMode: null },
       ]);
 
-      // No restart happened at any point: the original spawn is the only one.
       assert.deepEqual(harness.query.setModelCalls, []);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
@@ -10660,7 +10505,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           assert.equal(harness.createInputs[1]!.options.resume, oldSessionId);
         }
         if (boundary === "conversation reset" || boundary === "zero reset result") {
-          // Reset is authoritative even if a message still carries the old identity.
           query.emit({
             type: "conversation_reset",
             new_conversation_id: newSessionId,
@@ -10694,8 +10538,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         const completed = events.find((event) => event.type === "turn.completed");
         assert.equal(completed?.type, "turn.completed");
         if (completed?.type === "turn.completed" && boundary === "resumed process") {
-          // Claude Code may restore the session's saved totals into a resumed
-          // process's first result, so it only becomes the baseline.
           assert.isUndefined(completed.payload.modelUsage);
           assert.isUndefined(completed.payload.totalCostUsd);
           const after = yield* collectCompletion();
@@ -10718,8 +10560,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
               webSearchRequests: 0,
             });
           }
-          // A later native identity change starts fresh accounting, not another
-          // restored baseline: the resume flag is a one-result obligation.
           const changed = yield* collectCompletion();
           yield* adapter.sendTurn({ threadId: THREAD_ID, input: "new identity", attachments: [] });
           emitResult(newSessionId, "identity-accounting-result", 10, 20, 30, 40, 1);
@@ -10753,7 +10593,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
               event.payload.message.includes("conversation_reset"),
           ),
         );
-        // Session identities and turn content never enter the appended prefix.
         for (const input of harness.createInputs) {
           assert.deepEqual(input.options.systemPrompt, systemPrompt);
         }
@@ -10821,11 +10660,8 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       emitSuccessResult(harness.query, "sdk-session-fallback", "result-1");
       yield* Fiber.join(turnCompletedFiber);
 
-      // The reroute only covers the completed turn: completion switches the
-      // session back so the fallback cannot pin every subsequent turn to Opus.
       assert.deepEqual(harness.query.setModelCalls, ["claude-fable-5"]);
 
-      // The next turn already runs on the selection; no extra control request.
       yield* adapter.sendTurn({
         threadId: session.threadId,
         input: "continue",
@@ -11227,8 +11063,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
   });
 
   it.effect("shows the Monitor event that woke the agent into a synthetic turn", () => {
-    // The SDK stream never forwards the notification turn; the CLI only writes it
-    // to the session transcript under CLAUDE_CONFIG_DIR.
     const configDir = mkdtempSync(path.join(os.tmpdir(), "claude-monitor-transcript-"));
     const sessionId = "a77129eb-d5c5-4fb7-b76f-a535378bad2b";
     const projectDir = path.join(configDir, "projects", "-tmp-claude-adapter-test");
@@ -11296,7 +11130,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         usage: {},
         origin: { kind: "task-notification" },
       } as unknown as SDKMessage);
-      // The transcript read runs beside the stream and may land after the turn ends.
       yield* Deferred.await(secondCompleted);
       yield* Deferred.await(monitorEventSeen);
 
@@ -11372,8 +11205,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       });
       yield* Deferred.await(firstCompleted);
 
-      // Background output opens a synthetic UI turn. The next user prompt closes
-      // that turn before Claude emits an SDK result for it.
       emitAssistantUsage(
         harness.query,
         "sdk-resultless-accounting",
@@ -11385,7 +11216,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       yield* Deferred.await(syntheticStarted);
       yield* adapter.sendTurn({ threadId: THREAD_ID, input: "next", attachments: [] });
 
-      // A larger late snapshot from the closed request must stay quarantined.
       emitAssistantUsage(
         harness.query,
         "sdk-resultless-accounting",
@@ -11416,7 +11246,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           .map((event) => (event.payload as Record<string, unknown>).claudeResultObserved),
         [true, false, true],
       );
-      // A result settles its turn's cache reads; a resultless turn sums its requests'.
       assert.deepEqual(
         events.flatMap((event) =>
           event.type === "turn.completed" ? [event.payload.mainLoopCacheReadTokens] : [],
@@ -11940,8 +11769,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         assert.ok(warning.payload.message.includes("80%"));
       }
 
-      // The second oversized request must not emit another warning; the turn
-      // completed without a second runtime.warning in the stream.
       const thread = yield* adapter.readThread(session.threadId);
       assert.ok(thread.turns.length >= 1);
     }).pipe(
@@ -12011,6 +11838,110 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
+  });
+
+  it.effect.each([
+    { fail: "", expected: "the compacted copy" },
+    { fail: "spawn", expected: "the original session if the copy fails to start" },
+    { fail: "async", expected: "the original session after asynchronous initialization failure" },
+  ])("resumes $expected", ({ fail }) => {
+    const id = "550e8400-e29b-41d4-a716-446655440000";
+    const copyId = "550e8400-e29b-41d4-a716-446655440001";
+    return Effect.gen(function* () {
+      const baseDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const store = {
+        fork: vi.fn(async () => copyId),
+        verify: vi.fn(async () => true),
+        discard: vi.fn(async () => {}),
+      };
+      let copyStarts = 0;
+      const harness = makeMultiQueryHarness({
+        baseDir,
+        makeCompactionStore: () => store,
+        onCreate: (opts) => {
+          // The first launch compacts the copy. The second one resumes it for chat.
+          if (opts.resume === copyId && ++copyStarts === 2) {
+            if (fail === "spawn") throw new Error("Copy failed to start");
+            Object.assign(harness.queries.at(-1)!, {
+              initializationResult: async () => {
+                if (fail === "async") throw new Error("CLI exited before initialization");
+              },
+            });
+          }
+        },
+      });
+      yield* Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const modelSelection = { provider: "claudeAgent" as const, model: "claude-sonnet-4-6" };
+        const input = { threadId: THREAD_ID, modelSelection, attachments: [], input: "hello" };
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: "claudeAgent",
+          modelSelection: { ...modelSelection, model: "claude-opus-4-6" },
+          cwd: baseDir,
+          runtimeMode: "full-access",
+          backgroundCompactionEnabled: true,
+          lifecycleGeneration: "g1",
+          providerOptions: { claudeAgent: { homePath: baseDir } },
+        });
+        const source = harness.queries[0]!;
+        Object.assign(source, {
+          getSettings: async () => ({
+            effective: Object.assign({}, ...source.applyFlagSettingsCalls),
+          }),
+        });
+        source.setContextUsageResponse({
+          apiUsage: null,
+          categories: [],
+          totalTokens: 161000,
+          maxTokens: 200000,
+          rawMaxTokens: 200000,
+          percentage: 80.5,
+          gridRows: [],
+          model: modelSelection.model,
+          memoryFiles: [],
+          mcpTools: [],
+          agents: [],
+          autoCompactThreshold: 167000,
+          isAutoCompactEnabled: true,
+        });
+        yield* adapter.sendTurn(input, { usePreparedClaudeCompaction: true });
+        emitAssistantUsage(source, id, "complete", "done", { input_tokens: 161000 });
+        emitSuccessResult(source, id, "first-result");
+        yield* Effect.promise(() => vi.waitFor(() => assert.lengthOf(harness.queries, 2)));
+        const copy = harness.queries[1]!;
+        assert.equal(harness.createInputs[1]?.options.resume, copyId);
+        assert.deepEqual(harness.createInputs[1]?.options.tools, []);
+        copy.emit({
+          type: "system",
+          subtype: "compact_boundary",
+          compact_metadata: { trigger: "manual", pre_tokens: 161000, post_tokens: 2000 },
+          session_id: copyId,
+          uuid: "boundary",
+        } as unknown as SDKMessage);
+        emitSuccessResult(copy, copyId, "summary-result");
+        yield* Effect.promise(() =>
+          vi.waitFor(() => assert.equal(store.verify.mock.calls.length, 1)),
+        );
+        const claim = adapter.prepareClaudeCompactionSwap!;
+        assert.isUndefined(yield* claim(input, "wrong-generation"));
+        assert.isUndefined(yield* claim({ ...input, input: "/compact" }, "g1"));
+        assert.isUndefined(
+          yield* claim(
+            { ...input, modelSelection: { ...modelSelection, model: "claude-opus-4-6" } },
+            "g1",
+          ),
+        );
+        const start = yield* claim(input, "g1");
+        assert.isDefined(start);
+        const resumed = yield* start!("g2");
+        assert.propertyVal(resumed.resumeCursor, "resume", fail ? id : copyId);
+        assert.equal(store.discard.mock.calls.length, fail ? 1 : 0);
+        if (!fail) assert.notProperty(resumed.resumeCursor, "resumeSessionAt");
+        const turn = yield* adapter.sendTurn(input);
+        assert.propertyVal(turn.resumeCursor, "turnCount", 1);
+      }).pipe(Effect.provide(harness.layer));
+    }).pipe(Effect.provide(NodeServices.layer));
   });
 
   it.effect("uses the SDK's live context usage and auto-compact threshold at completion", () => {
@@ -12527,14 +12458,12 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
 
-      // Start session in approval-required mode so canUseTool fires.
       const session = yield* adapter.startSession({
         threadId: THREAD_ID,
         provider: "claudeAgent",
         runtimeMode: "approval-required",
       });
 
-      // Drain the session startup events (started, configured, state.changed).
       yield* Stream.take(adapter.streamEvents, 3).pipe(Stream.runDrain);
 
       yield* adapter.sendTurn({
@@ -12570,7 +12499,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         return;
       }
 
-      // Simulate Claude calling AskUserQuestion with structured questions.
       const askInput = {
         questions: [
           {
@@ -12591,7 +12519,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         requestId: "request-tool-ask-1",
       });
 
-      // The adapter should emit a user-input.requested event.
       const requestedEvent = yield* Stream.runHead(adapter.streamEvents);
       assert.equal(requestedEvent._tag, "Some");
       if (requestedEvent._tag !== "Some") {
@@ -12609,14 +12536,12 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         providerItemId: ProviderItemId.makeUnsafe("tool-ask-1"),
       });
 
-      // Respond with the user's answers.
       yield* adapter.respondToUserInput(
         session.threadId,
         ApprovalRequestId.makeUnsafe(requestId!),
         { Framework: "React" },
       );
 
-      // The adapter should emit a user-input.resolved event.
       const resolvedEvent = yield* Stream.runHead(adapter.streamEvents);
       assert.equal(resolvedEvent._tag, "Some");
       if (resolvedEvent._tag !== "Some") {
@@ -12633,13 +12558,11 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         providerItemId: ProviderItemId.makeUnsafe("tool-ask-1"),
       });
 
-      // The canUseTool promise should resolve with the answers in SDK format.
       const permissionResult = yield* Effect.promise(() => permissionPromise);
       assert.equal((permissionResult as PermissionResult).behavior, "allow");
       const updatedInput = (permissionResult as { updatedInput: Record<string, unknown> })
         .updatedInput;
       assert.deepEqual(updatedInput.answers, { "Which framework?": "React" });
-      // Original questions should be passed through.
       assert.deepEqual(updatedInput.questions, askInput.questions);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
@@ -12747,8 +12670,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
 
-      // In full-access mode, regular tools are auto-approved.
-      // AskUserQuestion should still go through the user-input flow.
       const session = yield* adapter.startSession({
         threadId: THREAD_ID,
         provider: "claudeAgent",
@@ -12784,7 +12705,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         requestId: "request-tool-ask-2",
       });
 
-      // Should still get user-input.requested even in full-access mode.
       const requestedEvent = yield* Stream.runHead(adapter.streamEvents);
       assert.equal(requestedEvent._tag, "Some");
       if (requestedEvent._tag !== "Some" || requestedEvent.value.type !== "user-input.requested") {
@@ -12799,7 +12719,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         { "Deploy to which env?": "Staging" },
       );
 
-      // Drain the resolved event.
       yield* Stream.runHead(adapter.streamEvents);
 
       const permissionResult = yield* Effect.promise(() => permissionPromise);
@@ -13551,8 +13470,6 @@ describe("ClaudeAdapterLive forkThread", () => {
           options: { dir: "/repo/source", upToMessageId: "assistant-uuid-9" },
         },
       ]);
-      // The SDK fork remaps message uuids, so the fork cursor must resume the
-      // new session id without inheriting `resumeSessionAt` or tracked tasks.
       assert.deepEqual(result, {
         threadId: RESUME_THREAD_ID,
         resumeCursor: {
@@ -13682,7 +13599,6 @@ describe("ClaudeAdapterLive forkThread", () => {
           threadId: String(THREAD_ID),
           resume: SOURCE_SESSION_ID,
           resumeSessionAt: "assistant-banana",
-          // A boundary from another native session (e.g. before /clear) is not usable.
           turnBoundaries: [
             { turnId: "turn-apple", sessionId: "older-session", assistantUuid: "assistant-apple" },
           ],
@@ -13788,8 +13704,6 @@ describe("ClaudeAdapterLive forkThread", () => {
 
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
-      // A live context restarts its turn log at [] on resume; the persisted
-      // cumulative count must win.
       yield* adapter.startSession({
         threadId: THREAD_ID,
         provider: "claudeAgent",
@@ -13980,8 +13894,6 @@ describe("Claude explicit native compaction", () => {
             "turnId" in message &&
             message.turnId === first.turnId
           ) {
-            // Publish the terminal, then hold its producer until its consumer
-            // has inspected the session and dispatched the following turn.
             return offered.pipe(Effect.tap(() => Deferred.await(nextTurnStarted)));
           }
           return offered;
@@ -14104,7 +14016,6 @@ describe("Claude explicit native compaction", () => {
       });
       assert.equal(off.artifacts, "disabled");
       assert.equal(on.artifacts, "available");
-      // A later lookup still answers for its own opt-in.
       assert.equal((yield* discover(false)).artifacts, "disabled");
       assert.equal((yield* discover(true)).artifacts, "available");
     }).pipe(
@@ -14123,8 +14034,6 @@ describe("Claude explicit native compaction", () => {
         runtimeMode: "full-access",
         providerOptions: { claudeAgent: { enableArtifacts: true } },
       });
-      // The setting was turned off afterwards: a thread-less lookup describes a
-      // new session, which would not get Artifacts.
       const result = yield* adapter.listCommands!({
         provider: "claudeAgent",
         cwd: "/tmp/project",
@@ -14139,8 +14048,6 @@ describe("Claude explicit native compaction", () => {
 
   for (const enableArtifacts of [false, true]) {
     it.effect(`reports Claude artifact availability (setting ${enableArtifacts})`, () => {
-      // One session per harness: the fake query is shared, so stopping a first
-      // session would end the stream of a second one.
       const harness = makeHarness();
       harness.query.supportedCommandList = [fakeSlashCommand("design"), fakeSlashCommand("slides")];
       return Effect.gen(function* () {
@@ -14164,8 +14071,6 @@ describe("Claude explicit native compaction", () => {
         harness.query.supportedCommandList = [fakeSlashCommand("design")];
         const withoutSlides = yield* discover();
         assert.equal(withoutSlides.artifacts, enableArtifacts ? "unavailable" : "disabled");
-        // Claude stopped listing `/slides`; it stays discoverable so the composer can
-        // explain why, without duplicating the `/design` Claude still reports.
         assert.deepEqual(
           withoutSlides.commands.map((command) => command.name),
           ["design", "slides"],
@@ -15404,8 +15309,6 @@ describe("Claude cache preflight", () => {
       const [usage] = yield* Fiber.join(settledUsage);
       assert.equal(usage?.type, "thread.token-usage.updated");
       if (usage?.type === "thread.token-usage.updated") {
-        // The sparse hook is still persisted by the accounting-only result.
-        // Stats must distinguish this same-process hook from a native restart.
         assert.deepInclude(usage.payload.usage.claudeCache, {
           source: "session-start",
           processId: observation?.processId,
@@ -15714,7 +15617,6 @@ describe("Claude subagent tracking", () => {
       const outerEvents = events.filter((event) => onChild(event, OUTER));
       const innerEvents = events.filter((event) => onChild(event, INNER));
 
-      // The parent only hears about its own subagent's lifecycle.
       assert.deepEqual(
         rootEvents.filter((event) => event.type === "runtime.warning").map(detailTaskIds),
         [],
@@ -15742,7 +15644,6 @@ describe("Claude subagent tracking", () => {
         false,
       );
 
-      // The outer subagent's own background work and nested spawn land on its thread.
       assert.deepEqual(
         outerEvents
           .filter((event) => event.type === "runtime.warning")
@@ -15766,7 +15667,6 @@ describe("Claude subagent tracking", () => {
         ),
         true,
       );
-      // Briefs are surfaced on each child thread as user messages from the launcher.
       const briefOf = (childEvents: ProviderRuntimeEvent[]) =>
         childEvents
           .filter(
@@ -15777,7 +15677,6 @@ describe("Claude subagent tracking", () => {
       assert.deepEqual(briefOf(outerEvents), ["Run the background command, then spawn Inner."]);
       assert.deepEqual(briefOf(innerEvents), ["Run echo nested."]);
 
-      // The nested subagent's own conversation runs on its own child thread.
       assert.equal(
         innerEvents.some(
           (event) =>
@@ -15849,8 +15748,6 @@ describe("Claude subagent tracking", () => {
                 input: { command: cmdWithParent, run_in_background: true },
               },
             ]),
-            // SDK emits background_tasks_changed before task_started with parent_task_id
-            // and the raw command as description (no tool.input.description set).
             system("background_tasks_changed", {
               tasks: [
                 {
@@ -15876,7 +15773,6 @@ describe("Claude subagent tracking", () => {
             userMessage(OUTER, [
               trackingToolResult(BG_WITH_PARENT, "Command running in background."),
             ]),
-            // Also verify matching by raw command when parent_task_id is omitted.
             subagentAssistant(OUTER, [
               {
                 type: "tool_use",
@@ -15926,8 +15822,6 @@ describe("Claude subagent tracking", () => {
           .map((event) => payloadRecord(event).message);
         assert.deepEqual(outerWarnings, [cmdWithParent, cmdByFallback]);
 
-        // On Stop, the subagent's own background Bash tasks retire on the subagent's
-        // child thread rather than leaking or leaving open entries there.
         assert.deepEqual(taskCompletions(events), [
           { taskId: "task-outer-bash", status: "stopped", toolUseId: OUTER, onRoot: true },
           { taskId: "bash-parent-id", status: "stopped", toolUseId: undefined, onRoot: false },
@@ -16006,7 +15900,6 @@ describe("Claude subagent tracking", () => {
         (event) => event.type === "turn.completed" && onChild(event, BG),
       );
       assert.equal(payloadRecord(childCompleted!).state, "failed");
-      // A background spawn never forwards its prompt; the launching call supplies the brief.
       assert.deepEqual(
         events
           .filter(
@@ -16024,8 +15917,6 @@ describe("Claude subagent tracking", () => {
     );
   });
 
-  // Feeds `messages`, waits for the event `ready` names (the one the last
-  // message produces), then stops the session and returns every event.
   const eventsThroughStop = (
     harness: ReturnType<typeof makeHarness>,
     messages: ReadonlyArray<SDKMessage>,
@@ -16062,7 +15953,6 @@ describe("Claude subagent tracking", () => {
   const isRootTurnCompleted = (event: ProviderRuntimeEvent) =>
     event.type === "turn.completed" && isRootEvent(event);
 
-  // A background Agent whose launching call returned, ending the root turn.
   const backgroundLaunch = (toolUseId: string, taskId: string, announced: boolean) => [
     rootToolUse(0, toolUseId, "Agent", {
       description: "Background job",
@@ -16091,8 +15981,6 @@ describe("Claude subagent tracking", () => {
     success(),
   ];
 
-  // Without the background snapshot, only the live run still knows the task:
-  // async_launched took it out of the foreground.
   for (const announced of [true, false]) {
     it.effect(
       `names a background subagent's launching tool call when Stop retires it (announced: ${announced})`,
@@ -16188,7 +16076,6 @@ describe("Claude subagent tracking", () => {
               ],
             }),
           ],
-          // The completed task is suppressed; the live sibling proves the snapshot drained.
           (event) => event.type === "runtime.warning" && detailTaskIds(event).includes(LIVE_TASK),
         );
         assert.deepEqual(
@@ -16365,7 +16252,6 @@ describe("Claude subagent tracking", () => {
       );
       assert.isDefined(childCompleted);
       assert.equal(payloadRecord(childCompleted!).state, "interrupted");
-      // The parent's launching call ends with the subagent stopped, not done.
       const launchClosed = events.find(
         (event) =>
           isRootEvent(event) &&
@@ -16463,7 +16349,6 @@ describe("Claude subagent tracking", () => {
               session_id: SESSION,
               uuid: nextUuid(),
             } as unknown as SDKMessage,
-            // Zombie tail, then a real notification that arrives after all.
             system("task_progress", {
               task_id: "task-limited",
               tool_use_id: FG,
@@ -16507,7 +16392,6 @@ describe("Claude subagent tracking", () => {
             },
             { taskId: "task-limited", status: "failed", toolUseId: FG, turnId: rootTurnId },
           ]);
-          // Late progress cannot mark the settled task live again.
           assert.equal(
             events
               .slice(turnCompletedIndex)
@@ -16696,8 +16580,6 @@ describe("Claude subagent tracking", () => {
                   status: "completed",
                   summary: "Done.",
                 }),
-            // Queued telemetry can arrive after the terminal event. It must not
-            // keep the runtime alive or put a finished task back into Working.
             system("task_progress", { task_id: taskId, description: "Stale progress" }),
             system("task_updated", {
               task_id: taskId,
@@ -16705,7 +16587,6 @@ describe("Claude subagent tracking", () => {
             }),
             system("background_tasks_changed", { tasks: [] }),
             system("background_tasks_changed", { tasks: [task, other] }),
-            // The same native id can be resumed. Only a new start reopens it.
             system("task_started", { ...task, tool_use_id: BG, is_backgrounded: true }),
             system("task_progress", { task_id: taskId, description: "Resumed progress" }),
             system("task_updated", {
@@ -16932,8 +16813,6 @@ describe("Claude subagent tracking", () => {
             }),
           );
         }
-        // Contexts can expire before their compact task identity mapping: SDK
-        // launches without task_started still create contexts from their traffic.
         for (let i = 0; i < 205; i += 1) {
           const id = `toolu_no_task_start_${i}`;
           harness.query.emit(
@@ -16944,7 +16823,6 @@ describe("Claude subagent tracking", () => {
             userMessage(null, [trackingToolResult(id, "Done")], { status: "completed" }),
           );
         }
-        // A retired identity is no longer safe to attribute from a late tail alone.
         harness.query.emit(
           subagentAssistant("toolu_retained_0", [{ type: "text", text: "RETIRED TAIL" }]),
         );
@@ -16956,8 +16834,6 @@ describe("Claude subagent tracking", () => {
             usage: { total_tokens: 1, tool_uses: 1, duration_ms: 1 },
           }),
         );
-        // Recent resumes keep their original identity; explicit native identity on
-        // an older SendMessage recovers safely without reusing its unrelated tool id.
         for (const i of [204, 0]) {
           const alias = `toolu_resume_history_${i}`;
           harness.query.emit(
@@ -17232,13 +17108,11 @@ describe("Claude subagent tracking", () => {
   });
 
   describe("steer delivery", () => {
-    // Yields until `done` holds; a small limit just lets forked work run.
     const yieldUntil = (done: () => boolean, limit = 10_000) =>
       Effect.gen(function* () {
         for (let i = 0; i < limit && !done(); i += 1) yield* Effect.yieldNow;
       });
 
-    // The stream fiber pulls the next SDK message only after handling this one.
     const emitAndSettle = (
       harness: ReturnType<typeof makeHarness>,
       messages: ReadonlyArray<SDKMessage>,
@@ -17269,7 +17143,6 @@ describe("Claude subagent tracking", () => {
         uuid: nextUuid(),
       }) as unknown as SDKMessage;
 
-    // The second prompt is the steer; the first started the turn.
     const steerCommandUuid = (harness: ReturnType<typeof makeHarness>) =>
       Effect.promise(async () => {
         const prompts = harness.getLastCreateQueryInput()!.prompt[Symbol.asyncIterator]();
@@ -17293,7 +17166,6 @@ describe("Claude subagent tracking", () => {
         });
         yield* yieldUntil(() => harness.query.backgroundTasksCalls.length > 0);
 
-        // No tool use id: every foreground task moves, like the CLI's Ctrl+B.
         assert.deepEqual(harness.query.backgroundTasksCalls, [undefined]);
         assert.isString(yield* steerCommandUuid(harness));
       }).pipe(
@@ -17330,7 +17202,6 @@ describe("Claude subagent tracking", () => {
           "toolu_still_queued",
         ]);
 
-        // Work Claude starts after reading the steer is its answer to it.
         yield* emitAndSettle(harness, [
           commandLifecycle(commandUuid!, "started"),
           ...foregroundBash(2, "toolu_after_read", "task-after-read"),
@@ -17607,12 +17478,10 @@ it.effect(
         },
       });
 
-      // Fresh zero-turn session skips blocking getContextUsage completely.
       const observation = yield* adapter.getClaudeCacheObservation!(session.threadId);
       assert.equal(observation, undefined);
       assert.equal(harness.query.getContextUsageCalls, 0);
 
-      // First sendTurn must enqueue the prompt immediately without blocking on supportedModels().
       const turn = yield* adapter
         .sendTurn({
           threadId: session.threadId,

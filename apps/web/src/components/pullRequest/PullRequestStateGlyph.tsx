@@ -1,12 +1,3 @@
-// FILE: PullRequestStateGlyph.tsx
-// Purpose: State glyphs for GitHub items: a pull request (open/draft/closed/merged/conflicts),
-//          an issue (open/closed/not planned), and the inbox item glyph that picks between them.
-//          Shared by the list rows, the item header, and the dock tab chip. Icon and color come
-//          from pullRequestStatePresentation, the same mapping the sidebar thread badge and
-//          kanban chip use, so every surface renders a given state identically.
-// Layer: Pull request presentation
-// Exports: PullRequestStateGlyph, IssueStateGlyph, GitHubItemStateGlyph, pullRequestStateLabel
-
 import type {
   GitHubInboxItem,
   GitHubIssueState,
@@ -49,9 +40,6 @@ export function pullRequestStateLabel(
   return t("chat:closed");
 }
 
-// Draft always shows as draft (a draft isn't heading for a merge); an open non-draft PR
-// with conflicts shows the conflict glyph — precedence lives in resolvePrStatePresentation
-// so the thread badge, kanban chip, and every PR surface agree.
 export function PullRequestStateGlyph({
   state,
   isDraft,
@@ -108,7 +96,6 @@ export function IssueStateGlyph({
   );
 }
 
-/** The state glyph of an inbox row, whichever kind it is. */
 export function GitHubItemStateGlyph({
   item,
   size,

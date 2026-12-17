@@ -138,9 +138,7 @@ function localizeUsageDetail(translate: typeof t, snapshot: ServerProviderUsageS
 export function providerUsageAccountLabel(
   snapshot: Pick<ServerProviderUsageSnapshot, "provider" | "instanceId">,
   account: {
-    /** The account's resolved name. */
     readonly label: string | undefined;
-    /** The name the user saved for it, if any. */
     readonly customName: string | undefined;
   },
   translate: typeof t = t,
@@ -291,7 +289,6 @@ export function ProviderUsageSettingsPanel() {
     [...providerInstances.values()],
     settings.hiddenProviders,
   );
-  // Disabled accounts keep their saved choice; only deleted accounts are discarded.
   const savedRailUsageInstanceIds = (
     settings.railUsageInstanceIds ?? settings.railUsageProviders
   ).filter((instanceId) => providerInstances.has(instanceId));
@@ -312,10 +309,7 @@ export function ProviderUsageSettingsPanel() {
     },
   });
 
-  // Use the live payload only. Inventing error placeholders for omitted providers
-  // would count as "connected" and hide unsigned cards.
-  // Loaded settings remove stale cached accounts immediately while a fresh
-  // batch is still in flight. Keep cached usage visible until settings arrive.
+  // Use the live payload only: invented error placeholders for omitted providers would count as connected and hide unsigned cards.
   const activeSnapshots = serverSettingsQuery.data
     ? (usageQuery.data ?? []).filter((snapshot) => {
         const instance = providerInstances.get(snapshot.instanceId ?? snapshot.provider);
@@ -437,7 +431,6 @@ export function ProviderUsageSettingsPanel() {
 
   return (
     <>
-      {/* Presentation preferences belong to the controlling app, not the selected host. */}
       {!readWorkspaceFrame() ? appUsageSettings : null}
       <SettingsSectionShell
         title="settings:providerUsage"

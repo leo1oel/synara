@@ -15,7 +15,6 @@ import { FIELD_CONTROL_CLASS_NAME, FIELD_MULTILINE_CONTENT_CLASS_NAME } from "..
 import { cn } from "~/lib/utils";
 
 interface FileLineCommentBoxProps {
-  // Pre-formatted target label, e.g. "line 12" or "lines 3-5".
   lineLabel: string;
   top: number;
   left: number;
@@ -31,7 +30,6 @@ export function FileLineCommentBox(props: FileLineCommentBoxProps) {
   const [value, setValue] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
-  // Focus the field as soon as the box opens so the user can type immediately.
   useEffect(() => {
     textareaRef.current?.focus();
   }, []);
@@ -54,8 +52,6 @@ export function FileLineCommentBox(props: FileLineCommentBoxProps) {
       onCancel();
       return;
     }
-    // Cmd/Ctrl+Enter commits; a bare Enter inserts a newline so multi-line
-    // requests stay possible.
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
       event.preventDefault();
       submit();
@@ -66,8 +62,6 @@ export function FileLineCommentBox(props: FileLineCommentBoxProps) {
     <div
       className="editor-file-viewer__comment-box"
       style={{ top: props.top, left: props.left, width: props.width }}
-      // Keep clicks/selection inside the box from reaching the file surface
-      // (context menu, selection toolbar, the gutter affordance).
       onMouseDown={(event) => event.stopPropagation()}
       onMouseUp={(event) => event.stopPropagation()}
       onClick={(event) => event.stopPropagation()}

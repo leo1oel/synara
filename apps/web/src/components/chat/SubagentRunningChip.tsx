@@ -20,7 +20,6 @@ export function SubagentRunningChip({
   onClick,
 }: {
   runningCount: number;
-  /** Where the card is relative to the viewport. */
   direction: "above" | "below";
   visible: boolean;
   onClick: () => void;

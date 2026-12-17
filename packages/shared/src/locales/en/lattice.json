@@ -994,5 +994,6 @@
   "delegatedTasks_count_one": "{{count}} task",
   "delegatedTasks_count_other": "{{count}} tasks",
   "requestedTasksCreated": "{{value0}}/{{value1}} requested tasks created",
-  "namedToolCalls": "{{count}} calls"
+  "namedToolCalls": "{{count}} calls",
+  "backgroundCompactionTokenNote": "A summary can use tokens even if it is never needed."
 }

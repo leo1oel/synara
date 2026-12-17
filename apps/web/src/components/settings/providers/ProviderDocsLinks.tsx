@@ -59,7 +59,6 @@ export function ProviderDocsLinks({
   setupGuide,
 }: {
   docs: ProviderInstallSettings["docs"];
-  /** The provider's setup guide, shown first beside the CLI docs. */
   setupGuide?: { readonly title: string; readonly href: string };
 }) {
   const { t } = useTranslation();

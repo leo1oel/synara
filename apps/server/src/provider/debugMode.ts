@@ -1,7 +1,3 @@
-// FILE: debugMode.ts
-// Purpose: Applies Synara's provider-independent evidence-first Debug instructions.
-// Layer: Provider prompt policy
-
 import type { ProviderInteractionMode } from "@synara/contracts";
 
 import { ACTIVE_AGENT_HOST_PROFILE } from "../agentGateway/hostProfile.ts";

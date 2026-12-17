@@ -21,6 +21,10 @@ import {
 import { ShortcutKbd } from "./kbd";
 import { SWITCH_THUMB_CLASS_NAME, SWITCH_TRACK_CLASS_NAME } from "./switch";
 import { observeHostDismissiblePopup } from "~/latticePopupDismissal";
+import { inPortalContainer } from "./portalContainer";
+
+/** Opens in the trigger's own window (see portalContainer.tsx). */
+const MenuContainedPortal = inPortalContainer(MenuPrimitive.Portal);
 
 const MenuCreateHandle = MenuPrimitive.createHandle;
 
@@ -35,7 +39,6 @@ function observeMenuPositioner(element: HTMLElement | null): (() => void) | unde
 }
 
 type MenuProps = MenuPrimitive.Root.Props & {
-  /** Keep a controlled menu open while one of its portalled submenus is being entered. */
   keepOpenOnSubmenuInteraction?: boolean;
 };
 
@@ -75,7 +78,6 @@ function MenuTrigger({ className, children, ...props }: MenuPrimitive.Trigger.Pr
   );
 }
 
-/** Low-level popup foundation. App surfaces should use ComposerPickerMenuPopup instead. */
 function MenuPopupBase({
   children,
   className,
@@ -94,12 +96,7 @@ function MenuPopupBase({
   alignOffset?: MenuPrimitive.Positioner.Props["alignOffset"];
   side?: MenuPrimitive.Positioner.Props["side"];
   anchor?: MenuPrimitive.Positioner.Props["anchor"];
-  /** Root menus default to flipping only along their own axis (no top/bottom fallback for
-   *  a side-placed menu); pass `{ fallbackAxisSide: "end" }` for side-placed root menus so
-   *  they drop below the anchor when neither side fits. */
   collisionAvoidance?: MenuPrimitive.Positioner.Props["collisionAvoidance"];
-  /** `bare`: no surface chrome or body wrapper; `className` styles the popup itself (a surface
-   *  with its own look, such as SynMate's kit menu). */
   surface?: "default" | "composer" | "bare";
   pickerSize?: "small" | "normal" | undefined;
 }) {
@@ -115,12 +112,10 @@ function MenuPopupBase({
         : null;
 
   const isComposerSurface = surface === "composer";
-  // Composer and bare popups take the caller's className; the default one gives it to the
-  // positioner.
   const popupOwnsClassName = surface !== "default";
 
   return (
-    <MenuPrimitive.Portal>
+    <MenuContainedPortal>
       <MenuPrimitive.Positioner
         ref={observeMenuPositioner}
         align={align}
@@ -165,7 +160,7 @@ function MenuPopupBase({
           )}
         </MenuPrimitive.Popup>
       </MenuPrimitive.Positioner>
-    </MenuPrimitive.Portal>
+    </MenuContainedPortal>
   );
 }
 
@@ -187,8 +182,7 @@ function MenuItem({
     <MenuPrimitive.Item
       className={cn(
         COMPOSER_PICKER_MENU_OPTION_CLASS_NAME,
-        // text-destructive (not -foreground): these items sit on the popup surface, so they
-        // need the red accent itself — the foreground token is for text on a destructive fill.
+        // text-destructive, not -foreground: items sit on the popup surface, and the foreground token is for text on a destructive fill.
         "data-inset:ps-8 data-[variant=destructive]:text-destructive",
         className,
       )}
@@ -207,11 +201,6 @@ function MenuCheckboxItem({
   variant: variantProp,
   ...props
 }: MenuPrimitive.CheckboxItem.Props & {
-  /**
-   * `default`: a trailing ✓ only while checked. `switch`: a trailing toggle.
-   * `checkbox`: a visible box in the leading icon slot, empty while unchecked, so the row
-   * reads as an opt-in setting rather than a selected option.
-   */
   variant?: "default" | "switch" | "checkbox";
 }) {
   const variant = variantProp ?? "default";
@@ -235,7 +224,6 @@ function MenuCheckboxItem({
     >
       {variant === "checkbox" ? (
         <>
-          {/* Sized and inset like a MenuItem's leading icon so labels stay aligned. */}
           <span aria-hidden className={cn(CHECKBOX_BOX_CLASS_NAME, "-mx-0.5 size-3.5 sm:size-3.5")}>
             <MenuPrimitive.CheckboxItemIndicator className={CHECKBOX_INDICATOR_CLASS_NAME}>
               <CheckboxCheckGlyph className="size-2.5 sm:size-2.5" />
@@ -374,9 +362,6 @@ function MenuGroupLabel({
 }) {
   return (
     <MenuPrimitive.GroupLabel
-      // Shared section/group label style: matches the composer picker section
-      // headers (e.g. "Effort"). Picker menus may still override padding-block
-      // via the `--picker-section-py` token on `[data-slot="menu-label"]`.
       className={cn(
         "px-2 py-1.5 font-normal text-ui leading-snug text-muted-foreground data-inset:ps-9 sm:data-inset:ps-8",
         className,
@@ -424,7 +409,6 @@ function MenuShortcut({ className, children, ...props }: React.ComponentProps<"k
 }
 
 type MenuSubProps = MenuPrimitive.SubmenuRoot.Props & {
-  /** Keep a hover-open submenu mounted when focus moves into its portalled popup. */
   keepOpenOnFocusOut?: boolean;
 };
 
@@ -440,8 +424,7 @@ function FocusStableMenuSub({
     nextOpen,
     eventDetails,
   ) => {
-    // Base UI can report focus-out while the pointer is already inside the submenu's
-    // portalled popup. Let the parent menu's outside/sibling handling own real dismissal.
+    // Base UI can report focus-out while the pointer is inside the portalled submenu; leave real dismissal to the parent menu.
     if (!nextOpen && eventDetails.reason === "focus-out") return;
     if (controlledOpen === undefined) setUncontrolledOpen(nextOpen);
     onOpenChange?.(nextOpen, eventDetails);
@@ -466,8 +449,6 @@ function MenuSub({ keepOpenOnFocusOut: keepOpenOnFocusOutProp, ...props }: MenuS
   );
 }
 
-/** Unstyled submenu trigger for bespoke layouts (e.g. the effort slider card's stacked
- *  model label). Prefer `MenuSubTrigger` for regular option rows. */
 function MenuSubTriggerBase(props: MenuPrimitive.SubmenuTrigger.Props) {
   return <MenuPrimitive.SubmenuTrigger data-slot="menu-sub-trigger-base" {...props} />;
 }
@@ -512,7 +493,6 @@ function MenuSubPopup({
   align?: MenuPrimitive.Positioner.Props["align"];
   sideOffset?: MenuPrimitive.Positioner.Props["sideOffset"];
   alignOffset?: MenuPrimitive.Positioner.Props["alignOffset"];
-  /** Cascade direction; `inline-start` when the parent menu already opened toward the start. */
   side?: "inline-end" | "inline-start";
   surface?: "default" | "composer";
   pickerSize?: "small" | "normal";
