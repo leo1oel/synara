@@ -6864,8 +6864,16 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
       Effect.promise(async () => {
         const stderr = context.processOwner.stderr;
         if (stderr) await stderr.settled();
+        // The SDK aborts its own controller when the process dies, and a pending write can
+        // then reject with "Operation aborted" before the exit error: the exit code is the
+        // truer cause when the process has failed on its own.
+        const exitCode = context.processOwner.process?.exitCode;
+        const exited =
+          message === "Operation aborted" && typeof exitCode === "number" && exitCode !== 0
+            ? `Claude Code process exited with code ${exitCode}`
+            : message;
         return describeClaudeProcessExit({
-          message,
+          message: exited,
           stderr: stderr?.text(),
           homeDir: serverConfig.homeDir,
         });
