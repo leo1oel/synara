@@ -482,7 +482,7 @@ describe("GitStatusBroadcasterLive", () => {
     );
   });
 
-  it.each([0, 256])("serves the newest status after overlapping refreshes, %i others", async (count) => {
+  it.each([0, 256])("newest status wins after overlapping refreshes, %i others", async (count) => {
     const firstGate = Effect.runSync(Deferred.make<void>());
     const firstStatus: GitStatusResult = { ...baseStatus, branch: "old", aheadCount: 0 };
     const secondStatus: GitStatusResult = { ...baseStatus, branch: "new", aheadCount: 3 };
