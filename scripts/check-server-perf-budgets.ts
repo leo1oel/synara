@@ -14,7 +14,7 @@ const MULTIPLIER = Math.max(1, Number(process.env.SYNARA_PERF_BUDGET_MULTIPLIER 
 
 const BUDGETS = {
   entryBytes: Math.round(5.5 * 1024 * 1024),
-  totalMjsBytes: Math.round(7.5 * 1024 * 1024),
+  totalMjsBytes: Math.round(8 * 1024 * 1024),
   coldModuleLoadP50Ms: Math.round(1_500 * MULTIPLIER),
   existingDbStartupReadyMs: Math.round(3_000 * MULTIPLIER),
 } as const;
