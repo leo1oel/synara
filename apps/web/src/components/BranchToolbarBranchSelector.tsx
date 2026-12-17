@@ -434,8 +434,8 @@ export function BranchToolbarBranchSelector({
     branchStatusQuery.data !== undefined
       ? branchStatusQuery.data.branch
       : (branches.find((branch) => branch.current)?.name ?? null);
-  const rememberedWorktreeBaseBranch = useProjectEnvironmentStore(
-    (state) => (projectId ? state.worktreeBaseBranchByProjectId[projectId] : undefined),
+  const rememberedWorktreeBaseBranch = useProjectEnvironmentStore((state) =>
+    projectId ? state.worktreeBaseBranchByProjectId[projectId] : undefined,
   );
   const defaultWorktreeBaseBranch = resolveDefaultWorktreeBaseBranch({
     rememberedBranch: rememberedWorktreeBaseBranch,
