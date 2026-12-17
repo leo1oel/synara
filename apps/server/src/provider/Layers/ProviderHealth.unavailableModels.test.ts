@@ -9,7 +9,7 @@ import type { ServerProviderStatus } from "@synara/contracts";
 import { assert, it } from "@effect/vitest";
 import { Effect, Fiber, FileSystem, Layer, Sink, Stream } from "effect";
 import { ChildProcessSpawner } from "effect/unstable/process";
-import { afterEach, beforeEach } from "vitest";
+import { afterEach, beforeEach, vi } from "vitest";
 
 import { ServerConfig } from "../../config";
 import { ServerSettingsService } from "../../serverSettings";
@@ -22,11 +22,33 @@ import { ProviderHealthLive } from "./ProviderHealth";
 
 const encoder = new TextEncoder();
 
-// What `claude auth status` reports; a test switches it to another account.
-let claudeAccount = '{"loggedIn":true,"authMethod":"claude.ai"}';
+// The account the probe session's startup result reports; a test switches it to
+// another account. Health reads the account from that session, not from a
+// `claude auth status` process, so the session is the seam to stand in for.
+const claudeAccounts = vi.hoisted(() => ({
+  subscription: {
+    email: "work@example.com",
+    subscriptionType: "Claude Pro",
+    tokenSource: "claude.ai",
+    apiProvider: "firstParty",
+  },
+  apiKey: {
+    tokenSource: "none",
+    apiKeySource: "ANTHROPIC_API_KEY",
+    apiProvider: "firstParty",
+  },
+  signedOut: { tokenSource: "none", apiProvider: "firstParty" },
+}));
+let claudeAccount: object = claudeAccounts.subscription;
 
-// Claude answers its probes as a current CLI signed in as `claudeAccount`; every
-// other CLI is absent.
+vi.mock("../claudeProbeSession.ts", () => ({
+  withClaudeProbeSession: async (
+    _input: unknown,
+    use: (query: { initializationResult: () => Promise<{ account: object }> }) => Promise<unknown>,
+  ) => use({ initializationResult: async () => ({ account: claudeAccount }) }),
+}));
+
+// Claude answers its version probe as a current CLI; every other CLI is absent.
 const spawnerLayer = Layer.succeed(
   ChildProcessSpawner.ChildProcessSpawner,
   ChildProcessSpawner.make((command) => {
@@ -38,9 +60,7 @@ const spawnerLayer = Layer.succeed(
     const result =
       binary === "claude" && joined === "--version"
         ? { stdout: "2.1.296 (Claude Code)\n", code: 0 }
-        : binary === "claude" && joined === "auth status"
-          ? { stdout: `${claudeAccount}\n`, code: 0 }
-          : { stdout: "", code: 127 };
+        : { stdout: "", code: 127 };
     return Effect.succeed(
       ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(0x7ff_f_fffd),
@@ -76,7 +96,7 @@ const healthLayer = (baseDir: string) =>
 it.layer(NodeServices.layer)("ProviderHealth unavailable models", (it) => {
   beforeEach(() => {
     resetUnavailableModelsForTest();
-    claudeAccount = '{"loggedIn":true,"authMethod":"claude.ai"}';
+    claudeAccount = claudeAccounts.subscription;
   });
   afterEach(() => resetUnavailableModelsForTest());
 
@@ -141,7 +161,7 @@ it.layer(NodeServices.layer)("ProviderHealth unavailable models", (it) => {
         });
 
         // Signed in with an API key instead of the claude.ai account.
-        claudeAccount = '{"loggedIn":true,"authMethod":"api_key"}';
+        claudeAccount = claudeAccounts.apiKey;
         assert.deepStrictEqual(refusedModels(yield* health.refresh), ["claude-opus-5"]);
       }).pipe(Effect.provide(healthLayer(baseDir)));
     }),
@@ -158,7 +178,7 @@ it.layer(NodeServices.layer)("ProviderHealth unavailable models", (it) => {
         const health = yield* ProviderHealth;
         yield* health.refresh;
         recordUnavailableModel({ instanceId: "claudeAgent", model: "claude-fable-5-1", reason });
-        claudeAccount = "Not logged in · Please run /login";
+        claudeAccount = claudeAccounts.signedOut;
         assert.strictEqual(refusedModels(yield* health.refresh), undefined);
       }).pipe(Effect.provide(healthLayer(baseDir)));
     }),
