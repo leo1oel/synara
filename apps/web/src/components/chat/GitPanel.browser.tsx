@@ -408,11 +408,12 @@ describe("GitPanel", () => {
     await page.getByRole("button", { name: "More Git actions" }).click();
     await page.getByRole("menuitem", { name: "Commit", exact: true }).click();
 
+    // The commit dialog is a lazy chunk: wait for it before reading its parts.
+    await expect.element(page.getByRole("textbox", { name: "Commit message" })).toBeVisible();
     const description = document.querySelector<HTMLElement>('[data-slot="dialog-description"]');
     expect(description).not.toBeNull();
     expect(description!.textContent).toBe("feature/source-control");
     expect(getComputedStyle(description!).fontSize).toBe("14px");
-    await expect.element(page.getByRole("textbox", { name: "Commit message" })).toBeVisible();
   });
 
   it("shows the source branch, base branch and editable title for Create PR", async () => {
