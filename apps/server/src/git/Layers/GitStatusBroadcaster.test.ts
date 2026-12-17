@@ -444,7 +444,7 @@ describe("GitStatusBroadcasterLive", () => {
     );
   });
 
-  it("does not let a read that was in flight across a refresh serve or overwrite later reads", async () => {
+  it("starts a new git read for a status read after a refresh instead of joining one begun before it", async () => {
     const staleGate = Effect.runSync(Deferred.make<void>());
     const oldStatus: GitStatusResult = { ...baseStatus, branch: "old", upstreamBranch: "old" };
     const newStatus: GitStatusResult = { ...baseStatus, branch: "new", upstreamBranch: "new" };
@@ -482,7 +482,7 @@ describe("GitStatusBroadcasterLive", () => {
     );
   });
 
-  it.each([0, 256])("guards overlapping refreshes after %i other repositories", async (count) => {
+  it.each([0, 256])("serves the newest status after overlapping refreshes and %i other repositories", async (count) => {
     const firstGate = Effect.runSync(Deferred.make<void>());
     const firstStatus: GitStatusResult = { ...baseStatus, branch: "old", aheadCount: 0 };
     const secondStatus: GitStatusResult = { ...baseStatus, branch: "new", aheadCount: 3 };

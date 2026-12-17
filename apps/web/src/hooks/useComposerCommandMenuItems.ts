@@ -195,6 +195,8 @@ interface ThreadMentionSources {
   readonly threads: readonly ComposerThreadMentionSource[];
   readonly projects: readonly Project[];
   readonly currentThreadId: string | null;
+  /** Lattice's embed lists only the open project's chats; undefined means every project. */
+  readonly scopeProjectId?: string | null;
 }
 
 function buildThreadMentionCandidates(input: ThreadMentionSources): ThreadMentionCandidate[] {
@@ -221,7 +223,7 @@ export function resolveThreadMentionForThreadId(input: {
   readonly currentThreadId: string | null;
   readonly threadId: string;
 }): { name: string; path: string } | null {
-  const candidate = buildThreadMentionCandidates({ ...input, query: "" }).find(
+  const candidate = buildThreadMentionCandidates(input).find(
     ({ thread }) => thread.id === input.threadId,
   );
   if (!candidate) return null;
