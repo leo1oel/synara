@@ -268,7 +268,7 @@ export function describeExternalMcpPermissions(
     descriptions.push(zh ? "读取所选项目中的其他任务" : "Read other tasks in selected projects");
   }
   if (capabilities.includes("tasks:message")) {
-    descriptions.push(translate("settings:externalPermission_sendMessages"));
+    descriptions.push(zh ? "发送后续消息" : "Send follow-up messages");
   }
   if (capabilities.includes("runtime:local")) {
     descriptions.push(zh ? "使用共享的本地检出" : "Use the shared local checkout");

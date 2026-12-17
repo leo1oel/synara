@@ -6026,6 +6026,7 @@ export default function ChatView({
       },
     );
   }, [activeProjectIdForNewChat, handleNewThread]);
+  const removeThreadFromSplitViews = useSplitViewStore((store) => store.removeThreadFromSplitViews);
   const onDeleteEmbedChat = useCallback(
     async (targetThreadId: ThreadId, targetThreadTitle: string) => {
       if (!isEmbed) return;

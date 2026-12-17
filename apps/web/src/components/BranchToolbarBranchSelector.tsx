@@ -86,7 +86,8 @@ import { t, useTranslation } from "~/i18n";
 export type BranchSelectorVariant = "toolbar" | "panel";
 
 interface BranchToolbarBranchSelectorProps {
-  projectId: ProjectId;
+  /** Absent in Lattice's Changes view, which has no project and never picks a worktree base. */
+  projectId?: ProjectId;
   activeProjectCwd: string;
   activeThreadBranch: string | null;
   activeWorktreePath: string | null;
@@ -434,7 +435,7 @@ export function BranchToolbarBranchSelector({
       ? branchStatusQuery.data.branch
       : (branches.find((branch) => branch.current)?.name ?? null);
   const rememberedWorktreeBaseBranch = useProjectEnvironmentStore(
-    (state) => state.worktreeBaseBranchByProjectId[projectId],
+    (state) => (projectId ? state.worktreeBaseBranchByProjectId[projectId] : undefined),
   );
   const defaultWorktreeBaseBranch = resolveDefaultWorktreeBaseBranch({
     rememberedBranch: rememberedWorktreeBaseBranch,
@@ -597,7 +598,7 @@ export function BranchToolbarBranchSelector({
     const api = readNativeApi();
     if (!api || !branchCwd || isBranchActionPending) return;
 
-    if (isSelectingWorktreeBase) {
+    if (isSelectingWorktreeBase && projectId) {
       useProjectEnvironmentStore.getState().setProjectWorktreeBaseBranch(projectId, branch.name);
       onSetThreadWorkspace({ branch: branch.name, worktreePath: null });
       setIsBranchMenuOpen(false);

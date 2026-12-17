@@ -523,6 +523,7 @@ describe("wsNativeApi", () => {
       settings: {
         autoResumeAfterUsageLimits: false,
         usageLimitRecoveryEpoch: 0,
+        backgroundCompactionEnabled: false,
         enableAssistantStreaming: true,
         enableProviderUpdateChecks: true,
         keepAwakeMode: "off",

@@ -2,6 +2,7 @@ import type { PullRequestComment, PullRequestDetail } from "@synara/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 
+import { t } from "~/i18n";
 import { pullRequestCommentMutationOptions } from "~/lib/pullRequestReactQuery";
 import { PullRequestCommentCard } from "./PullRequestCommentCard";
 import {

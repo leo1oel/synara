@@ -10060,7 +10060,12 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
             permissionMode: "plan" as PermissionMode,
             persistSession: false,
             env,
-            spawnClaudeCodeProcess: bindClaudeProcessOwner(processOwner, false),
+            // Never aborted: query.close() and the teardown below end this process.
+            spawnClaudeCodeProcess: bindClaudeProcessOwner(
+              processOwner,
+              false,
+              new AbortController().signal,
+            ),
           },
         });
       } catch (cause) {

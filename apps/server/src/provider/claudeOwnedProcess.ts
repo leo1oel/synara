@@ -12,7 +12,10 @@ export type ClaudeOwnedProcess = ClaudeSpawnedProcess & ProcessExitHandle;
 // to our stderr and keeps the tail for the failure card).
 export function spawnOwnedClaudeCodeProcess(
   options: ClaudeSpawnOptions,
-  behavior: { readonly lowerPriority?: boolean; readonly stderr?: "inherit" | "ignore" | "pipe" } = {},
+  behavior: {
+    readonly lowerPriority?: boolean;
+    readonly stderr?: "inherit" | "ignore" | "pipe";
+  } = {},
 ): ClaudeOwnedProcess {
   return spawnProcess(options.command, options.args, {
     lowerPriority: behavior.lowerPriority ?? false,
