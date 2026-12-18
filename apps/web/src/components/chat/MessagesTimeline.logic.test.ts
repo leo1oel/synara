@@ -514,6 +514,21 @@ describe("deriveTerminalAssistantMessageIds", () => {
   });
 });
 
+describe("steering replies", () => {
+  // Source: lattice-writer/lattice#1899 part B - the answer to a steering message sat inside the closing "Worked for" block.
+  it("marks the answer to a steering message terminal when the turn keeps going", () => {
+    expect(
+      deriveTerminalAssistantMessageIds([
+        { id: "u1", role: "user", createdAt: "2026-01-01T00:00:00Z" },
+        { id: "a0", role: "assistant", createdAt: "2026-01-01T00:00:10Z" },
+        { id: "u2", role: "user", createdAt: "2026-01-01T00:01:00Z", dispatchMode: "steer" },
+        { id: "reply", role: "assistant", createdAt: "2026-01-01T00:01:10Z" },
+        { id: "closing", role: "assistant", createdAt: "2026-01-01T00:08:00Z" },
+      ]),
+    ).toEqual(new Set(["a0", "reply", "closing"]));
+  });
+});
+
 describe("deriveContinuedAssistantMessageIds", () => {
   it("marks answers a wake carried on, but not ones a user message ended", () => {
     const messages = [
@@ -1247,6 +1262,35 @@ describe("deriveMessagesTimelineRows", () => {
       (row): row is MessageTimelineRow =>
         row.kind === "message" && row.message.id === MessageId.makeUnsafe(id),
     );
+
+  const steerEntry = (id: string, createdAt: string): TimelineEntry => {
+    const entry = userEntry(id, createdAt);
+    return entry.kind === "message"
+      ? { ...entry, message: { ...entry.message, dispatchMode: "steer" } }
+      : entry;
+  };
+  const turn = (extra: TimelineEntry[]): TimelineEntry[] => [
+    userEntry("u1", "2026-01-01T00:00:00Z"),
+    assistantEntry("a0", "2026-01-01T00:00:10Z", { text: "starting" }),
+    steerEntry("u2", "2026-01-01T00:01:00Z"),
+    ...extra,
+  ];
+
+  describe("steering replies", () => {
+    it("keeps the answer out of the closing block's folded items", () => {
+      const rows = deriveMessagesTimelineRows({
+        ...baseInput,
+        timelineEntries: turn([
+          assistantEntry("reply", "2026-01-01T00:01:10Z", { text: "long answer" }),
+          workEntry("w1", "2026-01-01T00:02:00Z", "Ran ssh"),
+          assistantEntry("closing", "2026-01-01T00:08:00Z", { text: "done" }),
+        ]),
+      });
+
+      expect(collapsedSignature(messageRow(rows, "closing")!)).toEqual(["work:w1"]);
+      expect(messageRow(rows, "reply")).toBeDefined();
+    });
+  });
 
   it("treats an untagged reply after the last request as part of the live turn", () => {
     const entries = [

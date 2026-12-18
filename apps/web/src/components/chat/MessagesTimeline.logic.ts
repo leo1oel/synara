@@ -768,6 +768,7 @@ export interface TimelineDurationMessage {
   createdAt: string;
   turnId?: string | null;
   completedAt?: string | undefined;
+  dispatchMode?: "queue" | "steer";
 }
 
 interface TimelineDiffMessage {
@@ -1305,6 +1306,9 @@ export function deriveTerminalAssistantMessageIds(
 ): Set<string> {
   const terminalAssistantMessageIds = new Set<string>();
   let latestAssistantMessageId: string | null = null;
+  // A running turn answers a steering message in place, then keeps working and closes with a later message; without its own boundary the answer folds into that closing "Worked for" block.
+  let steerReplyId: string | null = null;
+  let awaitingSteerReply = false;
 
   for (const message of messages) {
     if (message.role !== "assistant") {
@@ -1312,7 +1316,16 @@ export function deriveTerminalAssistantMessageIds(
         terminalAssistantMessageIds.add(latestAssistantMessageId);
         latestAssistantMessageId = null;
       }
+      steerReplyId = null;
+      awaitingSteerReply = message.role === "user" && message.dispatchMode === "steer";
       continue;
+    }
+    if (awaitingSteerReply) {
+      steerReplyId = message.id;
+      awaitingSteerReply = false;
+    } else if (steerReplyId !== null && latestAssistantMessageId === steerReplyId) {
+      terminalAssistantMessageIds.add(steerReplyId);
+      steerReplyId = null;
     }
     latestAssistantMessageId = message.id;
   }
@@ -2455,7 +2468,7 @@ function collapseSettledTurns(
         continue;
       }
       if (prev.kind === "message" && prev.message.role === "assistant") {
-        if (prev.message.asyncUserInput) break;
+        if (prev.message.asyncUserInput || terminalAssistantMessageIds.has(prev.message.id)) break;
         foldIndices.push(scan);
         continue;
       }

@@ -376,6 +376,35 @@ describe("Antigravity ACP adapter", () => {
       watchdog.mockRestore();
     }
   });
+  it("stretches the idle timeout while the agent waits on a running background command", async () => {
+    // Source: lattice-writer/lattice#1899 part A - agy sends no ACP updates while it waits on its own background task.
+    const fake = makeControllableRuntime();
+    const watchdog = vi.spyOn(acpSupport, "forkAcpAdapterTurnIdleWatchdog");
+    try {
+      await runWithAdapter(
+        { makeRuntime: fake.makeRuntime, readTurnIdleTimeout: () => "10" },
+        (adapter) =>
+          Effect.gen(function* () {
+            const threadId = ThreadId.makeUnsafe("thread-agy-idle-background");
+            yield* adapter.startSession(startInput(threadId));
+            const turn = yield* adapter.sendTurn({ threadId, input: "Wait", attachments: [] });
+            const params = watchdog.mock.calls.at(-1)![0];
+            expect(params.currentIdleTimeoutMs?.()).toBe(600_000);
+            fake.emit(
+              toolCall("bg-ssh", "inProgress", { CommandLine: "ssh node tail -f job.log" }),
+            );
+            yield* Effect.sleep(50);
+            expect(params.currentIdleTimeoutMs?.()).toBe(30 * 60_000 + 600_000);
+            fake.emit(toolCall("bg-ssh", "completed", { CommandLine: "ssh node tail -f job.log" }));
+            yield* Effect.sleep(50);
+            expect(params.currentIdleTimeoutMs?.()).toBe(600_000);
+            yield* adapter.interruptTurn(threadId, turn.turnId);
+          }),
+      );
+    } finally {
+      watchdog.mockRestore();
+    }
+  });
   it.each([true, false])(
     "discovers and reapplies grouped ACP model IDs on resume without CLI substitution (configOnly=%s)",
     async (omitLegacyModels) => {
