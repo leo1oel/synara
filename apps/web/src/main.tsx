@@ -31,11 +31,14 @@ import { installGlassOverlayCutout } from "./lib/glassOverlayCutout";
 import { trackProductNavigation } from "./lib/productAnalytics";
 import { installRendererErrorDiagnostics } from "./lib/rendererErrorDiagnostics";
 import { applyHostLocale } from "./i18n";
+import { installFeedbackLog } from "./lib/feedbackLog";
 
 // The embed handshake carries Lattice's language, so it is applied before the first render.
 initializeEmbedMode();
 applyHostLocale();
 
+const disposeFeedbackLog = installFeedbackLog();
+if (import.meta.hot) import.meta.hot.dispose(() => disposeFeedbackLog?.());
 const disposeRendererDiagnostics = installRendererErrorDiagnostics();
 if (import.meta.hot) import.meta.hot.dispose(() => disposeRendererDiagnostics?.());
 startLatticeAgentQualityRelay();
@@ -57,8 +60,6 @@ startLatticeHostShortcuts();
 revealHubsRailItemOnce();
 wrapEmbedDiffLinesOnce();
 const router = getRouter(appHistory);
-// Start loading the active chat route chunk immediately before the first React
-// commit so RestoreOrCreateChatRoute navigates without waiting on a post-mount effect.
 void Promise.resolve(router.loadRouteChunk(router.routesById["/_chat/$threadId"])).catch(
   () => undefined,
 );
@@ -73,10 +74,7 @@ if (readWorkspaceFrame()) document.documentElement.dataset.workspaceFrame = "tru
 
 if (isDesktopPresentation) {
   document.documentElement.dataset.runtime = "electron";
-  // Desktop windows backed by macOS vibrancy or the Hyprland compositor blur are transparent
-  // (see getWindowMaterialOptions in apps/desktop). A `backdrop-filter` cannot hide page
-  // content over a see-through region there, so floating overlays get the page cut out from
-  // under them instead.
+  // Vibrancy and Hyprland blur windows are transparent, so backdrop-filter cannot hide page content; cut the page out under overlays.
   if (readDesktopWindowTranslucency() !== null) {
     document.documentElement.dataset.windowTransparent = "true";
     const disposeGlassOverlayCutout = installGlassOverlayCutout(rootElement);

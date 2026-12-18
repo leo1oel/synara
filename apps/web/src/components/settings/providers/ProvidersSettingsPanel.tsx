@@ -1,10 +1,3 @@
-// FILE: ProvidersSettingsPanel.tsx
-// Purpose: Settings → Providers. The drag-sortable Agents list with enablement, picker
-//          visibility, provider-wide CLI options, and updates; process priority; and
-//          provider update checks. Accounts live on the Accounts page.
-// Layer: Settings panel
-// Exports: ProvidersSettingsPanel, ProvidersSettingsPanelProps
-
 import {
   PROVIDER_DISPLAY_NAMES,
   type ProviderInstanceId,
@@ -96,6 +89,7 @@ import {
   providerUpdateFailureMessage,
   providerUpdateStatusLabel,
 } from "./providerUpdateLabels";
+import { settleAfter } from "~/lib/settle";
 
 export function setProviderListMembership(
   current: ReadonlyArray<ProviderKind>,
@@ -113,7 +107,6 @@ export type ProvidersSettingsPanelProps = AppSettingsBinding & {
   readonly providerTargets?: ReadonlyArray<ProviderKind>;
   readonly resetEpoch: number;
   readonly updateSettingsAndWait: (patch: Partial<AppSettings>) => Promise<void>;
-  /** Opens the Accounts page on one provider's accounts. */
   readonly onManageAccounts: (provider: ProviderKind) => void;
 };
 
@@ -261,13 +254,15 @@ function SynaraProvidersSettingsPanel({
       if (providerEnablementMutationInFlightRef.current) return;
       providerEnablementMutationInFlightRef.current = true;
       setProviderEnablementMutationPending(true);
-      // `.finally` instead of try/finally: React Compiler skips components that use it.
-      await (async () => {
-        await writeServerDisabledProviders(queryClient, nextDisabledProviders);
-      })().finally(() => {
-        providerEnablementMutationInFlightRef.current = false;
-        setProviderEnablementMutationPending(false);
-      });
+      await settleAfter(
+        async () => {
+          await writeServerDisabledProviders(queryClient, nextDisabledProviders);
+        },
+        () => {
+          providerEnablementMutationInFlightRef.current = false;
+          setProviderEnablementMutationPending(false);
+        },
+      );
     },
     [queryClient],
   );
@@ -373,13 +368,15 @@ function SynaraProvidersSettingsPanel({
     if (refreshProvidersInFlightRef.current) return;
     refreshProvidersInFlightRef.current = true;
     setRefreshingProviders(true);
-    // `.finally` instead of try/finally: React Compiler skips components that use it.
-    await (async () => {
-      await refreshProviderStatuses();
-    })().finally(() => {
-      refreshProvidersInFlightRef.current = false;
-      setRefreshingProviders(false);
-    });
+    await settleAfter(
+      async () => {
+        await refreshProviderStatuses();
+      },
+      () => {
+        refreshProvidersInFlightRef.current = false;
+        setRefreshingProviders(false);
+      },
+    );
   };
 
   const renderDisabledProviderRow = (option: ProviderVisibilityOption) => (
@@ -414,7 +411,6 @@ function SynaraProvidersSettingsPanel({
     updateSettings({
       hiddenProviders: defaults.hiddenProviders,
       providerOrder: defaults.providerOrder,
-      // Provider-wide CLI options only; accounts stay as they are.
       ...createProviderCliFieldsResetPatch(defaults),
     });
     setOpenInstallProviders(createClosedProviderInstallDisclosureState());

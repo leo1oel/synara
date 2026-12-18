@@ -286,7 +286,6 @@ export function selectPrimaryProviderUsageDisplayRow(
   }, null);
 }
 
-/** App-owned sign-in guidance; CLI commands come verbatim from provider metadata. */
 export function localizedProviderUsageNeedsAuthDetail(
   provider: string | null | undefined,
   translate: typeof t = t,

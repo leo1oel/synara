@@ -32,7 +32,6 @@ export function ContextWindowMeter(props: {
   const [open, setOpen] = useState(false);
   const nowMs = useNowMs(open && usage.claudeCache != null, 10_000);
   const display = deriveContextWindowMeterDisplay(usage);
-  // Auto reads as the window it resolved to ("400k" for a 367k threshold), not "Auto".
   const autoCompactTargetLabel =
     activeWindowLabel === "Auto"
       ? (formatContextWindowSelectionLabel(inferContextWindowSelectionValue(usage.maxTokens)) ??
@@ -129,7 +128,6 @@ export function ContextWindowMeter(props: {
               {t("lattice:tokensUsedSoFar", { tokens: display.tokenUsageLabel })}
             </div>
           )}
-          {/* The usage line already ends in the limit ("30k / 367k"). */}
           {usage.maxTokens !== null && !display.hasReliableTokenRatio ? (
             <div className="text-ui leading-snug text-muted-foreground">
               {t("lattice:activeContextLimitTokens", {

@@ -27,7 +27,6 @@ import { buildDiffPanelUnsafeCSS, resolveDiffThemeName } from "~/lib/diffRenderi
 import { cn } from "~/lib/utils";
 import { FileDiffHeader } from "./FileDiffHeader";
 
-// Keep diff virtualization tuning in one place so every diff surface scrolls identically.
 const DIFF_VIRTUALIZER_CONFIG = {
   overscrollSize: 400,
   intersectionObserverMargin: 600,
@@ -65,16 +64,12 @@ type FileDiffCardOptions = NonNullable<FileDiffProps<unknown>["options"]>;
 
 export type DiffLineClickProps = Parameters<NonNullable<FileDiffCardOptions["onLineClick"]>>[0];
 
-// A single themed file diff with Synara's custom file header. Bakes in the shared
-// `unsafeCSS` theming so every surface renders with the chat code font and
-// themed addition/deletion backgrounds.
 export function FileDiffCard(props: {
   fileDiff: FileDiffMetadata;
   theme: "light" | "dark";
   diffStyle?: "unified" | "split";
   overflow?: "scroll" | "wrap";
   collapsed?: boolean;
-  /** Trailing header chrome (actions menu, collapse chevron). */
   renderHeaderTrailing?: () => ReactNode;
   onLineClick?: ((line: DiffLineClickProps) => void) | undefined;
 }) {

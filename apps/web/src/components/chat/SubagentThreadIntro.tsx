@@ -39,7 +39,6 @@ function durationMs(startedAt: string | null, endedAt: string | null, nowMs: num
   return Number.isNaN(start) || Number.isNaN(end) || end < start ? null : end - start;
 }
 
-// "Running · 12s", "Done in 8s", "Failed after 3s", "Stopped after 4s".
 export function subagentThreadStateLabel(
   statusKind: SubagentStatusKind | null,
   elapsedMs: number | null,

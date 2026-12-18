@@ -12,7 +12,6 @@ import { COMPOSER_STACKED_PANEL_ICON_CLASS_NAME } from "./composerStackedPanelSt
 
 interface ComposerRunningAgentsCapsuleProps {
   count: number;
-  /** Opens the Subagents list beside the chat. */
   onShow?: (() => void) | undefined;
 }
 

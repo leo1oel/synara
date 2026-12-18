@@ -42,9 +42,7 @@ export interface GeneratedMarkdownImageProps {
   /** `thumbnail` is the smaller frame used under tool-call rows. */
   size?: "prose" | "thumbnail";
   onImageExpand?: ((preview: ExpandedImagePreview) => void) | undefined;
-  /** Shown instead of the error card when the image cannot load (for example, the original link). */
   fallback?: ReactNode;
-  /** The expand button's name; defaults to the generic "Expand image". */
   expandAriaLabel?: string | undefined;
 }
 
@@ -53,7 +51,6 @@ function stopPropagation(event: MouseEvent<HTMLElement>) {
 }
 
 export function GeneratedMarkdownImage(props: GeneratedMarkdownImageProps) {
-  // An explicit retry resets failed/granted state and resolves a fresh owner-scoped handle.
   const [retryRevision, setRetryRevision] = useState(0);
   return (
     <GeneratedMarkdownImageContent
@@ -131,8 +128,7 @@ function GeneratedMarkdownImageContent(
       grantQuery.isSuccess &&
       isLocalPreviewGrantUsable(grantQuery.data)
     ) {
-      // Freeze the loaded preview. Another file pane may renew the same cache
-      // entry; that must not make historical chat images download again.
+      // Freeze the loaded preview: another file pane may renew the same cache entry, which must not make historical chat images download again.
       setPreviewGrant(grantQuery.data);
     }
   }, [needsGrant, previewGrant, grantQuery.data, grantQuery.isFetching, grantQuery.isSuccess]);
@@ -147,24 +143,20 @@ function GeneratedMarkdownImageContent(
       onPreviewReady: () => {
         canRenewLoadedPreview.current = true;
       },
-      // A released offscreen preview can outlive its grant or the host's grant store.
-      // Renew once after actual success; a newly issued but unreadable grant needs Retry.
+      // A released offscreen preview can outlive its grant; renew once after real success, and a newly issued but unreadable grant needs Retry.
       onPreviewError: () => {
         if (sourcePath === null) return;
         setNeedsGrant(true);
         if (!previewGrant || !canRenewLoadedPreview.current) return;
         canRenewLoadedPreview.current = false;
         setRenewingGrant(true);
-        // Keep the frozen URL until fresh bytes are authorized. Clearing it first could
-        // restore cached grant data or issue another ungranted workspace request.
+        // Keep the frozen URL until fresh bytes are authorized; clearing it first could restore cached grant data or issue an ungranted request.
         void queryClient
           .fetchQuery({ ...grantOptions, retry: retryLocalPreviewGrant })
           .then((grant) => {
             if (mounted.current && isLocalPreviewGrantUsable(grant)) setPreviewGrant(grant);
           })
-          .catch(() => {
-            // The failed preview retains its error card and explicit Retry action.
-          })
+          .catch(() => {})
           .finally(() => {
             if (mounted.current) setRenewingGrant(false);
           });
@@ -216,8 +208,6 @@ function GeneratedMarkdownImageContent(
       });
   };
 
-  // The enclosing Markdown link owns activation; keep grant recovery but avoid
-  // nesting expansion/download controls inside that link, including on errors.
   if (props.isLinked) {
     return (
       <span className="chat-generated-image">

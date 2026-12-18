@@ -57,11 +57,8 @@ interface ChatTranscriptPaneProps {
   activeThreadId: string;
   activeTurnId?: TurnId | null;
   activeTurnInProgress: boolean;
-  /** Subagent rows with a child still at work, shown at the end of their answer. */
   liveSubagentRunEntryIds?: ReadonlySet<string>;
-  /** What the transcript's subagent cards read from the chat (child threads, controls). */
   subagentRun?: Omit<SubagentRunContextValue, "visibility"> | null;
-  /** The newest card with subagents at work; drives the floating "N running" chip. */
   runningSubagentRun?: { entryId: string; runningCount: number } | null;
   subagentThread?: ComponentProps<typeof MessagesTimeline>["subagentThread"];
   collapseFinishedTurns?: boolean;
@@ -139,14 +136,12 @@ interface ChatTranscriptPaneProps {
   messageChangeSignal?: ComponentProps<typeof MessagesTimeline>["messageChangeSignal"];
   hubWorkItemsByMessageId?: ComponentProps<typeof MessagesTimeline>["hubWorkItemsByMessageId"];
   timestampFormat: TimestampFormat;
-  /** Sound the message trail moves with (macOS desktop setting). */
   messageTrailAudioSource?: MessageTrailAudioSource;
   /** Core Audio UID of the microphone the trail listens to; "" follows the Mac default. */
   messageTrailMicrophoneId?: string;
   turnDiffSummaryByAssistantMessageId: Map<MessageId, TurnDiffSummary>;
   turnTimingByTurnId?: ComponentProps<typeof MessagesTimeline>["turnTimingByTurnId"];
   conversationOnly?: boolean;
-  /** Stored thread-level error, rendered in flow above the transcript. */
   threadError?: string | null;
   recoverableTurnId?: ComponentProps<typeof MessagesTimeline>["recoverableTurnId"];
   turnRecoveryDisabled?: boolean;
@@ -275,11 +270,6 @@ export const ChatTranscriptPane = memo(function ChatTranscriptPane({
       : {}),
   };
 
-  // Left-edge navigation trail: one tick per sent message. Current + visible
-  // highlights are pushed up from MessagesTimeline as the viewport scrolls. They
-  // flow through a stable store (not pane state) so scroll updates re-render only
-  // the trail, not the memoized timeline; reset on thread switch so stale
-  // highlights can't linger.
   const [activeTrailStore] = useState(() => createActiveTrailStore());
   const [fallbackFindHighlightStore] = useState(() => createThreadFindHighlightStore());
   const findHighlightStore = findHighlightStoreProp ?? fallbackFindHighlightStore;
@@ -343,8 +333,6 @@ export const ChatTranscriptPane = memo(function ChatTranscriptPane({
     [],
   );
 
-  // Subagent cards report whether they are on screen; the "N running" chip
-  // shows only while the card of the subagents still at work is not.
   const [subagentRunVisibility] = useState(() => createSubagentRunVisibilityStore());
   const subagentRunContextValue = useMemo<SubagentRunContextValue | null>(
     () => (subagentRun ? { ...subagentRun, visibility: subagentRunVisibility } : null),
@@ -379,8 +367,6 @@ export const ChatTranscriptPane = memo(function ChatTranscriptPane({
         terminalWorkspaceTerminalTabActive ? "pointer-events-none invisible" : "",
       )}
     >
-      {/* The thread error renders in flow above the transcript rather than as
-          a floating overlay, so it can never cover message content. */}
       {!agentActivityDetail &&
       threadError &&
       !visibleTimelineEntries.some(
@@ -539,8 +525,6 @@ export const ChatTranscriptPane = memo(function ChatTranscriptPane({
           <ScrollToBottomButton
             visible={scrollButtonVisible}
             onClick={onScrollToBottom}
-            // Follow the same right inset as transcript rows so the button centers in the
-            // visible chat column while the side panel overlays the viewport edge.
             frameStyle={scrollButtonFrameStyle}
           />
         ) : null}

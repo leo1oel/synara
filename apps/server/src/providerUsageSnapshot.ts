@@ -1,6 +1,3 @@
-// FILE: providerUsageSnapshot.ts
-// Purpose: Read provider-specific local usage archives for recent usage snapshots.
-
 import { createHash, type Hash } from "node:crypto";
 import type { Dirent, Stats } from "node:fs";
 import fs from "node:fs/promises";
@@ -22,22 +19,13 @@ const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 const LOOKBACK_7D_MS = 7 * ONE_DAY_MS;
 const LOOKBACK_30D_MS = LOOKBACK_DAYS * ONE_DAY_MS;
 const USAGE_CACHE_TTL_MS = 30_000;
-// Keep enough recent archives to make the 30d summary materially different from 7d
-// for heavy local usage without scanning the full historical archive every refresh.
 const MAX_RECENT_USAGE_FILES = 2_000;
 const PROVIDER_USAGE_FILE_READ_CONCURRENCY = 16;
 const CODEX_SESSION_READ_CHUNK_BYTES = 64 * 1024;
 const MAX_CODEX_SESSION_LINE_BYTES = 1024 * 1024;
 const MAX_CLAUDE_TRANSCRIPT_LINE_BYTES = 1024 * 1024;
-// Reads reuse one buffer of this size per transcript. A month of transcripts can be
-// gigabytes, and a fresh buffer per read left that much garbage behind each snapshot.
 const CLAUDE_TRANSCRIPT_READ_CHUNK_BYTES = 64 * 1024;
-// Both Claude samplers read a `usage` object (`message.usage` or `toolUseResult.usage`).
-// Claude Code writes transcripts with JSON.stringify, which emits that key verbatim, so
-// a record without these bytes yields no sample. Most transcript bytes are tool output
-// and prompts (over 90% of a measured 4 GB month). Testing the raw bytes first spares
-// decoding and parsing them only to discard the result, which was most of the backend's
-// allocation in the first minute after launch.
+// Testing raw bytes for the usage key first spares decoding tool output and prompts (over 90% of a measured 4 GB month).
 const CLAUDE_USAGE_KEY_BYTES = Buffer.from('"usage"');
 // Usage samples kept across refreshes in the per-transcript cache. A sample plus its
 // dedupe key costs roughly 200 bytes, so this bounds the cache near 20 MB. Newest
@@ -82,12 +70,6 @@ interface ClaudeTranscriptFile {
   readonly mtimeMs: number;
 }
 
-/**
- * What one transcript contributed on its last read. `offset` sits just past the last
- * newline that was parsed, so a later read resumes there when the transcript has only
- * grown. A final record without its newline yet is parsed into `tailSamples` for the
- * current snapshot but not committed, and is read again once it is complete.
- */
 interface ClaudeTranscriptCacheEntry {
   readonly ino: number;
   readonly size: number;
@@ -120,27 +102,17 @@ export interface ClaudeUsageCacheBudget {
 }
 
 const usageSnapshotCache = new Map<string, CachedUsageSnapshot>();
-// Entries are replaced, never mutated, so overlapping refreshes cannot corrupt them.
 const claudeTranscriptCache = new Map<string, ClaudeTranscriptCacheEntry>();
 const packedClaudeTranscripts = new Map<string, PackedClaudeTranscript>();
 const EMPTY_KEYS: ReadonlySet<string> = new Set();
-// Archive reads are plain promises that outlive the request that started them. A first
-// snapshot on a heavy user's machine reads for several seconds, and those reads kept a
-// backend that was asked to quit alive until they finished.
+// Archive reads outlive their request; a first snapshot on a heavy machine takes seconds and kept a quitting backend alive.
 let usageScanController = new AbortController();
 
-/**
- * Server shutdown: abandons in-flight usage archive reads and refuses new ones. Their
- * partial results are neither cached nor returned. The controller stays aborted on
- * purpose: a usage request that reaches the server while it is shutting down would
- * otherwise start a fresh multi-second read that holds the process open, which is what
- * the cancellation exists to prevent.
- */
+/** The controller stays aborted on purpose: a usage request during shutdown would start a multi-second read that holds the process open. */
 export function stopProviderUsageScans(): void {
   usageScanController.abort();
 }
 
-/** Server start: allows reads again in a process where an earlier server stopped them. */
 export function resumeProviderUsageScans(): void {
   if (usageScanController.signal.aborted) {
     usageScanController = new AbortController();
@@ -214,8 +186,6 @@ async function safeStat(path: string): Promise<Stats | null> {
   }
 }
 
-// Bounds archive reads so a cold stats load does useful parallel work without
-// flooding the filesystem with thousands of simultaneous readFile calls.
 export async function mapWithConcurrency<T, R>(
   items: ReadonlyArray<T>,
   concurrency: number,
@@ -581,9 +551,7 @@ function readClaudeToolResultSample(input: {
   };
 }
 
-// Claude Code stores transcripts under `<CLAUDE_CONFIG_DIR>/projects`, defaulting to
-// `~/.claude/projects`. Honor the override so the Profile reads the SAME transcripts
-// the active Claude provider does (the adapter inherits `process.env`).
+// Honor CLAUDE_CONFIG_DIR so the Profile reads the same transcripts as the active Claude provider.
 export function resolveClaudeProjectsRoot(homeDir: string): string {
   const configDir = process.env.CLAUDE_CONFIG_DIR?.trim();
   return nodePath.join(configDir || nodePath.join(homeDir, ".claude"), "projects");
@@ -613,8 +581,6 @@ async function listRecentClaudeTranscriptFiles(
     }
   }
 
-  // A transcript last written before the 30d window holds no sample inside it, so it
-  // is not opened at all.
   const cutoffMs = nowMs - LOOKBACK_30D_MS;
   const files = await mapWithConcurrency(
     candidates,
@@ -637,10 +603,8 @@ async function listRecentClaudeTranscriptFiles(
 type FileHandle = Awaited<ReturnType<typeof fs.open>>;
 
 interface ClaudeTranscriptScan {
-  // Samples from newline-terminated records, with the dedupe keys they claimed.
   readonly samples: ClaudeUsageSample[];
   readonly dedupeKeys: ReadonlyArray<string>;
-  // Samples from a final record that has no newline yet.
   readonly tailSamples: ClaudeUsageSample[];
   readonly nextOffset: number;
   readonly prefixDigest: string;
@@ -648,19 +612,7 @@ interface ClaudeTranscriptScan {
   readonly complete: boolean;
 }
 
-/**
- * Claude transcripts are unbounded: a long-running session writes hundreds of megabytes
- * into one file, and a snapshot reads PROVIDER_USAGE_FILE_READ_CONCURRENCY of them at
- * once. Reading one into a string costs its full size in the heap plus a second copy for
- * the line split, so a few large transcripts are enough to exhaust old space and abort the
- * backend. Read fixed-size chunks into one reused buffer and cap individual records so
- * malformed or tool-heavy lines cannot recreate the same problem inside a line reader.
- *
- * Scans bytes [start, end) and reports the offset just past the last newline, the same
- * append-tail contract as `readAppendedLines` in claudeWorkflowRuntime.ts. That helper
- * reads the whole appended range into one string and skips files over 5 MB, so it cannot
- * serve unbounded transcripts; this reads in chunks instead.
- */
+/** Claude transcripts are unbounded (hundreds of MB); read fixed chunks into one reused buffer and cap records, or the heap is exhausted. */
 async function scanClaudeTranscript(input: {
   readonly handle: FileHandle;
   readonly path: string;
@@ -674,7 +626,6 @@ async function scanClaudeTranscript(input: {
   const samples: ClaudeUsageSample[] = [];
   const tailSamples: ClaudeUsageSample[] = [];
   const newKeys = new Set<string>();
-  // JSON.parse allocates a fresh copy of every session id and model name; share one.
   const strings = new Map<string, string>();
   const intern = (value: string): string => {
     const existing = strings.get(value);
@@ -741,8 +692,7 @@ async function scanClaudeTranscript(input: {
     }
   };
 
-  // `retain` copies a piece that must outlive the read buffer: the unfinished record at
-  // the end of a read, which the next read overwrites.
+  // `retain` copies a piece that must outlive the read buffer, such as the unfinished record at the end of a read.
   const appendLineChunk = (chunk: Buffer, retain = false): void => {
     if (skippingOversizedLine || chunk.length === 0) {
       return;
@@ -759,8 +709,7 @@ async function scanClaudeTranscript(input: {
 
   const finishLine = (): void => {
     if (!skippingOversizedLine) {
-      // collectLine reads the bytes synchronously, so a line inside one read chunk
-      // can be a view of that chunk instead of a copy.
+      // collectLine reads bytes synchronously, so a line inside one read chunk can be a view of that chunk instead of a copy.
       collectLine(
         lineChunks.length === 1 ? lineChunks[0]! : Buffer.concat(lineChunks, lineBytes),
         lineIndex,
@@ -794,8 +743,7 @@ async function scanClaudeTranscript(input: {
           break;
         }
         const chunk = buffer.subarray(0, bytesRead);
-        // Commit a digest only through the last complete record. A partial tail
-        // is parsed again later and must not become part of the cached prefix.
+        // Commit a digest only through the last complete record; a partial tail is re-parsed later and must not enter the cached prefix.
         const lastNewline = chunk.lastIndexOf(0x0a);
         if (lastNewline >= 0) {
           hash.update(chunk.subarray(0, lastNewline + 1));
@@ -819,13 +767,10 @@ async function scanClaudeTranscript(input: {
         position += bytesRead;
       }
 
-      // Match readFile/split behavior for a final record that has not been newline-terminated.
       if (complete && lineBytes > 0 && !skippingOversizedLine) {
         collectLine(Buffer.concat(lineChunks, lineBytes), lineIndex, false);
       }
     } catch {
-      // A transcript that vanishes or fails partway through yields what was read by then,
-      // which is the same outcome as a truncated archive. It is not cached.
       complete = false;
     }
   }
@@ -944,11 +889,6 @@ export async function readClaudeUsageSamples(
   }
 }
 
-/**
- * Reads a transcript through the per-file cache: unchanged files are not opened, grown
- * files are parsed from the stored offset only, and shrunk, replaced, or rewritten
- * files are parsed from the start.
- */
 async function readCachedClaudeUsageSamples(
   file: ClaudeTranscriptFile,
   signal?: AbortSignal,
@@ -1070,7 +1010,6 @@ function pruneClaudeTranscriptCache(
   }
 }
 
-/** Usage samples from every Claude transcript written in the last 30 days. */
 export async function readRecentClaudeUsageSamples(
   projectsRoot: string,
   nowMs: number = Date.now(),
@@ -1084,7 +1023,6 @@ export async function readRecentClaudeUsageSamples(
     (file) => readCachedClaudeUsageSamples(file, signal),
     signal,
   );
-  // A cancelled read is partial: report nothing rather than undercount.
   signal?.throwIfAborted();
   pruneClaudeTranscriptCache(transcriptFiles, budget);
   return samplesByFile.flat();
@@ -1222,7 +1160,6 @@ async function getCachedProviderUsageSnapshot(input: {
 
   const { signal } = usageScanController;
   if (signal.aborted) {
-    // The server is shutting down: answer from what is cached and start nothing.
     return existing?.value ?? null;
   }
   const pending: Promise<ServerGetProviderUsageSnapshotResult> = loadProviderUsageSnapshot({
@@ -1232,7 +1169,6 @@ async function getCachedProviderUsageSnapshot(input: {
     .catch(() => null)
     .then((value) => {
       if (signal.aborted) {
-        // Keep what was cached before this read instead of a partial result.
         if (usageSnapshotCache.get(cacheKey)?.pending === pending) {
           usageSnapshotCache.set(cacheKey, {
             expiresAtMs: existing?.expiresAtMs ?? 0,
@@ -1274,8 +1210,6 @@ export const getProviderUsageSnapshot = Effect.fn(function* (
   });
 });
 
-// Reused by the live-usage batch (providerUsage/index.ts) to enrich live snapshots with the
-// locally-derived 24h/7d/30d token-total lines for providers that keep on-disk archives.
 export async function loadLocalProviderUsageLines(input: {
   provider: ProviderKind;
   homeDir: string;

@@ -1,9 +1,3 @@
-// FILE: ProviderAccountEditor.tsx
-// Purpose: One account's detail view on the Accounts page: status and sign-in, identity
-//          (name, accent), runtime, environment, and remove or reset.
-// Layer: Settings UI
-// Exports: ProviderAccountEditor
-
 import {
   PROVIDER_DISPLAY_NAMES,
   type ProviderInstanceConfig,
@@ -57,15 +51,12 @@ import { ProviderInstanceEnvironmentEditor } from "./ProviderInstanceEnvironment
 
 export function ProviderAccountEditor(props: {
   config: ProviderInstallSettings;
-  /** The account to edit. */
   accountId: string;
   providerStatusByInstance: ReadonlyMap<string, ServerProviderStatus>;
-  /** Usage snapshots by account, fetched once for the whole Accounts page. */
   usageByInstance: ReadonlyMap<string, ServerProviderUsageSnapshot>;
   settings: AppSettings;
   updateSettings: (patch: Partial<AppSettings>) => void;
   updateSettingsAndWait: (patch: Partial<AppSettings>) => Promise<void>;
-  /** The shown account was removed. */
   onAccountRemoved: () => void;
 }) {
   const { t } = useTranslation();
@@ -100,7 +91,6 @@ export function ProviderAccountEditor(props: {
     counts.set(command, (counts.get(command) ?? 0) + 1);
     return counts;
   }, new Map<string, number>());
-  // Restore appearance and enablement while retaining the account's name and launch overrides.
   const resetDefaultAccount = () => {
     const explicit = props.settings.providerInstances[provider];
     if (!explicit) return;
@@ -154,7 +144,6 @@ export function ProviderAccountEditor(props: {
           SETTINGS_INSET_RADIUS_CLASS_NAME,
           "min-w-0 flex-1 overflow-hidden",
         )}
-        // Remount per account so a pending debounced edit can never land on another one.
         key={instanceId}
         role="group"
         aria-label={t("settings:account", { value0: account.label })}
@@ -302,8 +291,6 @@ export function ProviderAccountEditor(props: {
           ) : null}
         </ProviderAccountEditorSection>
 
-        {/* A migrated Codex account is routed by its saved identity; an environment of
-            its own would make the server drop that route, so none is offered. */}
         {legacyCodexAccountId === null ? (
           <ProviderAccountEditorSection title={t("chat:general_environmentPanel")}>
             <ProviderInstanceEnvironmentEditor
@@ -331,7 +318,6 @@ export function ProviderAccountEditor(props: {
   );
 }
 
-// One titled band of the account editor; bands are separated by hairlines.
 function ProviderAccountEditorSection(props: { title: string; children: ReactNode }) {
   return (
     <section className="space-y-2 border-b border-[color:var(--color-border)] px-3 py-3 last:border-b-0">

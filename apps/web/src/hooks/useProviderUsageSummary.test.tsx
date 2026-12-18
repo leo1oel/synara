@@ -73,8 +73,6 @@ function readProviderUsageSummary(input: {
   fetchOpenUsageData?: boolean;
   hiddenProviders?: ReadonlyArray<ProviderKind>;
 }) {
-  // Capture into a ref-style holder: the hook only runs inside the closure, so a
-  // plain `let` would narrow to `never` after the guard (TS can't see <Probe/> run).
   const captured: { current: ReturnType<typeof useProviderUsageSummary> | null } = {
     current: null,
   };

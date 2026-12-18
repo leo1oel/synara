@@ -17,7 +17,6 @@ import { pathIsWithin } from "./claudePluginSkills.ts";
 import { leadingSlashTokenName } from "./promptSkillReferences.ts";
 import { skillNameKey } from "./skillsCatalog.ts";
 
-// Per-skill cap keeps a single oversized SKILL.md from eating the turn budget.
 const MAX_INLINE_SKILL_CONTENT_CHARS = 24_000;
 
 const INLINE_SKILLS_HEADER =
@@ -58,13 +57,8 @@ export function shouldInlineSkillForProvider(
     case "antigravity":
       return true;
     case "codex":
-      // Codex loads .codex and .agents skills natively, plus ~/.synara/skills
-      // registered via skills/extraRoots/set. Only foreign provider roots
-      // need inline instructions alongside their structured skill reference.
       return [".claude", ".cursor"].some((dir) => segments.has(dir));
     case "cursor":
-      // cursor-agent natively scans .cursor/.agents/.claude/.codex skill roots;
-      // only Synara-owned paths need inlining.
       return segments.has(".synara");
     case "claudeAgent":
       // Claude Code loads .claude/skills folders itself, and the active account can
@@ -87,19 +81,13 @@ export function shouldInlineSkillForProvider(
           (segments.has("devin") || segments.has("cognition")))
       );
     case "pi":
-      // Pi loads its own skill set; anything resolved from a cross-provider
-      // folder is portable and must be inlined.
       return CROSS_PROVIDER_SKILL_DIR_NAMES.some((dir) => segments.has(dir));
     default:
-      // Antigravity/Grok/Droid/OpenCode have no native skill support.
       return true;
   }
 }
 
-/**
- * The `.claude` skill Claude Code loads itself for this input: its `/name` must be the
- * first token of the final prompt, after every prefix Synara adds.
- */
+/** Claude Code loads this skill itself, so its /name must be the first token of the final prompt. */
 function claudeNativelyLoadedSkill(
   providerInput: string,
   skills: ReadonlyArray<ProviderSkillReference>,
@@ -146,8 +134,7 @@ export function selectSkillsToInline(input: {
   if (input.provider !== "claudeAgent") {
     return skills.filter((skill) => shouldInlineSkillForProvider(input.provider, skill.path));
   }
-  // Mid-sentence, or behind Synara's goal, debug, project or recap text, `/name` reaches
-  // Claude as plain words, so even a `.claude` skill must travel inline.
+  // Mid-sentence or behind Synara's prefixes, /name reaches Claude as plain words, so even a .claude skill must go inline.
   const native =
     input.providerInput === undefined
       ? undefined
@@ -166,7 +153,6 @@ export function selectNativelyServedSkills(input: {
   });
 }
 
-/** Reads each skill file once per turn; unreadable files are skipped. Keyed by path. */
 export async function loadInlineSkillBlocks(
   skills: ReadonlyArray<ProviderSkillReference>,
 ): Promise<ReadonlyMap<string, string>> {
@@ -225,7 +211,6 @@ export function formatInlineSkillInstructions(input: {
       ? `${text}\n\n${block}`
       : `${text.length === 0 ? "" : `${text}\n\n`}${INLINE_SKILLS_HEADER}\n\n${block}`;
     if (candidate.length > input.maxChars) {
-      // Keep whatever already fits instead of overflowing the provider turn budget.
       break;
     }
     text = candidate;

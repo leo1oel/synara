@@ -134,7 +134,6 @@ import { useTranslation } from "~/i18n";
 
 const EMPTY_PULL_REQUEST_LINKS: ReadonlyArray<OrchestrationThreadPullRequestLink> = [];
 
-/** Shares the menu/stack action and loads its settings only when the control is shown. */
 function PullRequestAutoFixToggle(props: {
   threadId: ThreadId;
   url: string;
@@ -151,7 +150,6 @@ function PullRequestAutoFixToggle(props: {
     autoFixMutation.mutate(
       { threadId, enabled, pullRequestUrl },
       {
-        // Once someone finds the checkbox, the composer hint has done its job.
         onSuccess: () => {
           if (enabled) updateSettings({ dismissedPullRequestAutoFixHint: true });
         },
@@ -198,15 +196,9 @@ function PullRequestAutoFixToggle(props: {
   );
 }
 
-/** Icon-only action sharing the "View PR" row (copy link, open in GitHub). */
 const MENU_INLINE_ACTION_CLASS_NAME = "shrink-0 px-1.5";
-/** Right-aligned secondary value on a menu row (diff stat, count, current status).
- *  The label grows instead of this span using `ml-auto`: sub-trigger chevrons already carry
- *  `margin-inline-start: auto`, and two auto margins would split the free space and float
- *  the value mid-row instead of flush against the chevron. */
+/** The label grows instead of this span using ml-auto: sub-trigger chevrons already have an auto margin, so two would float the value mid-row. */
 const MENU_TRAILING_CLASS_NAME = "shrink-0 pl-3 text-muted-foreground tabular-nums";
-/** The root menu opens to the left of the docked panel, so submenus keep cascading that way
- *  instead of folding back over the panel. Base UI flips them when there is no room. */
 const SUBMENU_SIDE = "inline-start";
 
 const MERGE_METHOD_LABELS: Record<PullRequestMergeMethod, string> = {
@@ -254,7 +246,6 @@ function checksToneIcon(tone: PullRequestChecksTone) {
   }
 }
 
-// Popup row that is clickable only when it has a URL: plain div without one, MenuItem with one.
 function MenuRow({
   url,
   onOpenUrl,
@@ -320,7 +311,6 @@ function CommentsMenuRow({
 
   const display = describePullRequestComment(comment);
   return (
-    // items-stretch overrides the menu-option default items-center for this column layout.
     <MenuRow
       url={comment.url}
       onOpenUrl={onOpenUrl}
@@ -367,7 +357,6 @@ function MenuPlaceholder({ text }: { text: string }) {
   return <div className="px-3 py-3 text-center text-ui text-muted-foreground">{text}</div>;
 }
 
-/** Menu row label + optional trailing value, laid out like the reference PR menu. */
 function MenuRowLabel({
   icon,
   label,
@@ -397,13 +386,11 @@ export function EnvironmentPullRequestSection({
   onClose,
 }: {
   gitCwd: string | null;
-  /** Gate polling on the panel being open (mirrors the Local Servers section). */
   enabled: boolean;
   activeThreadId: ThreadId | null;
   projectId: ProjectId | null;
   configuredRepositories: ReadonlyArray<{ readonly nameWithOwner: string }>;
   showDiffColors?: boolean;
-  /** Open non-PR URLs in the in-app browser panel. */
   onOpenUrl: (url: string) => void;
   onClose: () => void;
 }) {
@@ -462,18 +449,12 @@ export function EnvironmentPullRequestSection({
   const repositoryBelongsToProject = configuredRepositories.some(
     (repository) => repository.nameWithOwner.toLowerCase() === pullRequestRepository?.toLowerCase(),
   );
-  // Merge / Status go through the GitHub-backed PR actions, which are keyed by project +
-  // repository. A PR from a repository the project does not own only gets link actions.
   const actionInput: PullRequestDetailInput | null =
     displayPr && projectId && pullRequestRepository && repositoryBelongsToProject
       ? { projectId, repository: pullRequestRepository, number: displayPr.number }
       : null;
   const autoFixAvailable =
     PULL_REQUEST_AUTO_FIX_ON && activeThreadId !== null && displayPr?.state === "open";
-  // Merge capabilities (allowed methods, stack state) and the merged/closed timestamps only
-  // live on the detail query. Fetch it lazily while the menu is open so the row itself stays
-  // as cheap as before. With Auto-fix CI it also loads once while the panel is open,
-  // because the stack rows and their checkboxes come from its stack entries.
   const detailQuery = useQuery({
     ...pullRequestDetailQueryOptions(actionInput, { pollingEnabled: false }),
     enabled: actionInput !== null && (menuOpen || (enabled && autoFixAvailable)),
@@ -539,7 +520,6 @@ export function EnvironmentPullRequestSection({
     ) : null;
 
   if (!displayPr) {
-    // Linking needs a server thread; drafts keep the section hidden as before.
     if (threadPullRequestLinks === null) return null;
     return (
       <EnvironmentLabeledSection label={t("git:general_environmentPullRequest")}>
@@ -562,7 +542,6 @@ export function EnvironmentPullRequestSection({
   const settledState = displayPr.state !== "open" ? displayPr.state : null;
   const autoFixStates = autoFixQuery.data?.states ?? [];
   const autoFixState = findPullRequestAutoFixState(autoFixStates, displayPr.url);
-  // The other PRs of this PR's stack, each with its own Auto-fix CI checkbox.
   const stackRows =
     autoFixAvailable && detailQuery.data?.stack
       ? detailQuery.data.stack.entries.filter((entry) => entry.number !== displayPr.number)
@@ -572,7 +551,6 @@ export function EnvironmentPullRequestSection({
     linkedPullRequests.map((link) => pullRequestLinkKey(link.pullRequest.url)),
   );
   const displayPrIsLinked = linkedPullRequestKeys.has(displayPrKey);
-  // The thread's other linked PRs; stack siblings already have their own rows above.
   const stackRowKeys = new Set(stackRows.map((entry) => pullRequestLinkKey(entry.url)));
   const otherLinkedPullRequests = linkedPullRequests
     .filter((link) => {
@@ -592,7 +570,6 @@ export function EnvironmentPullRequestSection({
     mergeability: displayPr.mergeability,
   });
   const loading = snapshotQuery.isLoading;
-  // Any failed refetch should be visible; otherwise stale rows look current.
   const failed = snapshotQuery.isError;
   const statePresentation = resolvePrStatePresentation(displayPr);
   const StateIcon = PR_STATE_PRESENTATION_ICONS[statePresentation.iconKind];
@@ -612,7 +589,6 @@ export function EnvironmentPullRequestSection({
     onClose();
   };
 
-  // Linked PRs from the project's repositories open in the PR pane; others open on GitHub.
   const openLinkedPullRequest = (target: { url: string; number: number }) => {
     const repository = parseGitHubRepositoryNameWithOwnerFromPullRequestUrl(target.url);
     const ownedRepository = configuredRepositories.find(
@@ -645,8 +621,6 @@ export function EnvironmentPullRequestSection({
     onClose();
   };
 
-  // Repair / Add to chat attach a context card to the composer; the panel closes so the
-  // new bubble is visible above the editor right away.
   const attachContextCard = (scope: PullRequestContextScope) => {
     if (!activeThreadId) {
       return;
@@ -710,13 +684,9 @@ export function EnvironmentPullRequestSection({
   const actionPending = actionMutation.isPending;
   const detail = detailQuery.data ?? null;
   const stackAssessment = detail?.stack ? assessPullRequestStack(detail.stack) : null;
-  // Merge is gated on the detail query: the git snapshot knows nothing about allowed merge
-  // methods, stack state, or review blockers, so offering Merge before detail resolves could
-  // send an action GitHub rejects. Until then the entry stays disabled with a status hint.
   const allowedMergeMethods: PullRequestMergeMethod[] = detail
     ? (["merge", "squash", "rebase"] as const).filter((method) => detail.mergeCapabilities[method])
     : [];
-  // Local snapshot facts first (draft, conflicts) so the reason shows before detail loads.
   const mergeBlocker = displayPr.isDraft
     ? "Mark the pull request ready for review before merging"
     : displayPr.mergeability === "conflicting"
@@ -748,9 +718,7 @@ export function EnvironmentPullRequestSection({
     : displayPr.isDraft
       ? t("git:column_draft")
       : t("git:readyForReview");
-  // The git snapshot has no merged/closed timestamp; the lazily fetched detail does.
   const settledAt = settledState === "merged" ? detail?.mergedAt : detail?.closedAt;
-  // formatRelativeTime is the compact list form ("12h"); a sentence needs "12h ago".
   const settledAgo = settledAt ? formatRelativeTime(settledAt, undefined, formatLocale) : null;
   const statusTrailing =
     settledState && settledAgo
@@ -811,10 +779,6 @@ export function EnvironmentPullRequestSection({
             }
           />
         </MenuTrigger>
-        {/* Opens beside the row (the panel docks on the right, so screen-left) like a hover
-            card, rather than dropping down over the rest of the panel. Base UI flips it to
-            the other side when there is no room, and falls back below the row when neither
-            side fits (narrow windows). */}
         <ComposerPickerMenuPopup
           align="start"
           side="left"
@@ -822,8 +786,6 @@ export function EnvironmentPullRequestSection({
           collisionAvoidance={{ fallbackAxisSide: "end" }}
           className="w-72 min-w-72"
         >
-          {/* One visual row, three menu items: the link actions ride along with "View PR"
-              instead of taking rows of their own. */}
           <div className="flex items-center gap-0.5">
             <MenuItem className="min-w-0 flex-1" onClick={() => openPullRequest()}>
               <MenuRowLabel
@@ -933,9 +895,7 @@ export function EnvironmentPullRequestSection({
                       }
                     />
                   ) : (
-                    // shrink-0 children: when the list overflows max-h-64, flex would otherwise
-                    // shrink the rows (their line-clamp overflow-hidden spans have no automatic
-                    // minimum size) and clip the text instead of scrolling.
+                    // Children are shrink-0 because line-clamp overflow-hidden spans have no minimum size, so flex would clip the text instead of scrolling.
                     <div className="flex max-h-64 flex-col gap-0.5 overflow-y-auto [&>*]:shrink-0">
                       {comments.map((comment) => (
                         <CommentsMenuRow
@@ -955,7 +915,6 @@ export function EnvironmentPullRequestSection({
                 </ComposerPickerMenuSubPopup>
               </MenuSub>
 
-              {/* Repair hands work to the composer as a context card (never pasted text). */}
               <MenuSub keepOpenOnFocusOut>
                 <MenuSubTrigger disabled={repairDisabled} data-testid="pr-repair-trigger">
                   <MenuRowLabel
@@ -1010,8 +969,6 @@ export function EnvironmentPullRequestSection({
                 </ComposerPickerMenuSubPopup>
               </MenuSub>
 
-              {/* Opt-in: the server watches this PR's checks and starts a fix turn in this
-                  chat when they fail. Stays open on toggle so the new state is visible. */}
               {autoFixAvailable && activeThreadId ? (
                 <PullRequestAutoFixToggle
                   threadId={activeThreadId}
@@ -1083,7 +1040,6 @@ export function EnvironmentPullRequestSection({
                     onValueChange={(value) => {
                       if (value === "draft" && !displayPr.isDraft) runAction("draft");
                       if (value === "ready" && displayPr.isDraft) runAction("ready");
-                      // Closing is one more status option, but it still confirms first.
                       if (value === "closed") setConfirmAction({ kind: "close" });
                     }}
                   >
@@ -1152,8 +1108,6 @@ export function EnvironmentPullRequestSection({
         </ComposerPickerMenuPopup>
       </Menu>
 
-      {/* The rest of the stack, like Claude Code's PR list: each open PR gets its own
-          Auto-fix CI checkbox. Fixes still run in this chat, one at a time. */}
       {stackRows.map((entry) => {
         const presentation = resolvePrStatePresentation(entry);
         const EntryIcon = PR_STATE_PRESENTATION_ICONS[presentation.iconKind];
@@ -1238,7 +1192,6 @@ export function EnvironmentPullRequestSection({
         onConfirm={(action) => {
           if (action.kind === "close") {
             runAction("close");
-            // Re-check against the loaded capabilities: the dialog may outlive a refetch.
           } else if (detail && allowedMergeMethods.includes(action.method)) {
             runAction("merge", action.method);
           }

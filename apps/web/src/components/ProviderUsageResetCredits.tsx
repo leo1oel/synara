@@ -132,7 +132,6 @@ export function ProviderUsageResetCredits({
   const consumeMutation = useMutation({
     mutationFn: consumeCodexResetCredit,
     onSuccess: (result, attempt) => {
-      // Every recognized outcome completes the attempt, even if the subsequent usage read fails.
       try {
         finishCodexResetAttempt(attempt);
       } catch {

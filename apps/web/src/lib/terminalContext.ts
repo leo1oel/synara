@@ -229,8 +229,6 @@ export function appendTerminalContextsToPrompt(
   return trimmedPrompt.length > 0 ? `${trimmedPrompt}\n\n${contextBlock}` : contextBlock;
 }
 
-// Edits operate on visible bubble text. Reattach the hidden composer metadata
-// blocks from the original message so resend keeps the same references.
 export function appendOriginalComposerPromptBlocks(input: {
   editedPrompt: string;
   originalPrompt: string;
@@ -327,8 +325,6 @@ export function deriveDisplayedUserMessageState(
     options.hideImageOnlyBootstrapPrompt === true &&
     extractedAssistantSelections.promptText.trim() === IMAGE_ONLY_BOOTSTRAP_PROMPT;
   return {
-    // Keep the internal bootstrap prompt hidden while still giving image-only
-    // user messages a visible bubble in the transcript.
     visibleText: hidePrompt
       ? IMAGE_ONLY_VISIBLE_PLACEHOLDER
       : extractedAssistantSelections.promptText,

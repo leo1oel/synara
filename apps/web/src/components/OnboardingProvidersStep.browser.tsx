@@ -177,7 +177,6 @@ it("keeps the default agent connected while re-enabling it alongside a custom in
     await codexSwitch.click();
     await expect.element(connected).toBeVisible();
   } finally {
-    // A rejected save settles after settings are refetched, still disabled here.
     finishWrite();
   }
   await expect.element(disabled).toBeVisible();

@@ -1,6 +1,3 @@
-// Historical notes published verbatim on both surfaces. Each surface owns
-// its release list, ordering and any platform-specific copy.
-/** A single highlight inside a release. */
 export interface ChangelogFeature {
   readonly id: string;
   readonly title: string;
@@ -10,7 +7,6 @@ export interface ChangelogFeature {
   readonly details?: string;
 }
 
-/** One released version, with its date label and feature highlights. */
 export interface ChangelogEntry {
   readonly version: string;
   readonly date: string;
@@ -20,6 +16,835 @@ export interface ChangelogEntry {
 }
 
 const archive = {
+  "2.4.1": {
+    date: "Dec 16",
+    features: [
+      {
+        id: "follow-a-run-from-the-mac-notch",
+        title: "Follow a run from the Mac notch",
+        description:
+          "With Synara Alto, hover over the Notch island and right-click a chat. Related tool calls now fold together. Expand a group to see what ran, how long it took and which files changed, with additions and deletions for each file. Finished turns follow your Fold finished turns setting.",
+      },
+      {
+        id: "inspect-a-failed-command-without-leaving-your-app",
+        title: "Inspect a failed command without leaving your app",
+        description:
+          "Click a command in the island to read its output and exit code. Select the error text to copy it, or open a file edit to compare the diff. Long results scroll separately. For output over 8,000 characters, the preview keeps the beginning and end. In the main chat, existing Codex conversations now show saved output, exit codes and inline diffs too. Partial diffs omit line counts.",
+      },
+      {
+        id: "prepare-long-chats-for-the-next-message",
+        title: "Prepare long chats for the next message",
+        description:
+          "Turn on Background compaction in Settings → Chats → Conversation to reduce pauses when context fills up. It is off by default because a summary can cost tokens even if you never use it.",
+      },
+      {
+        id: "keep-typing-while-claude-prepares-a-summary",
+        title: "Keep typing while Claude prepares a summary",
+        description:
+          "With auto-compact enabled, Claude Code compacts a copy between turns. Send a message before it finishes and the original session continues immediately. Synara uses the copy only after checking the summary, the smaller context and both transcripts. Codex 0.169.0 and later handle compaction natively and respect your existing account or profile setting.",
+      },
+      {
+        id: "explore-large-mermaid-diagrams",
+        title: "Explore large Mermaid diagrams",
+        description:
+          "Open a diagram full screen to trace a long path. Zoom from 50% to 300%, drag to pan and click the percentage to fit the diagram again. Press Escape to return to the conversation. Copy still gives you the Mermaid source.",
+      },
+      {
+        id: "mark-chats-as-read-from-projects",
+        title: "Mark chats as read from Projects",
+        description:
+          "Use the double check mark in the Projects header to clear unread chats across Spaces on this computer. Chats in hubs, snoozed chats and chats on other computers keep their status.",
+      },
+      {
+        id: "run-project-setup-from-a-paired-iphone-or-ipad",
+        title: "Run project setup from a paired iPhone or iPad",
+        description:
+          "A compatible paired client can ask the host to run the project’s saved setup action in a new worktree. Setup continues for up to ten minutes even if the phone disconnects. Reconnecting can retrieve the result without installing dependencies twice.",
+      },
+      {
+        id: "give-the-composer-more-room",
+        title: "Give the composer more room",
+        description:
+          "Once a chat starts, compact views such as pop-outs, Design, the editor and Mates tasks drop the Local and branch pickers. Permissions, the model and the context indicator stay within reach. New chats still let you choose where to work.",
+      },
+      {
+        id: "find-matches-with-fewer-file-reads",
+        title: "Find matches with fewer file reads",
+        description:
+          "Workspace content search stops scheduling reads once it has enough matches in order. It can cancel work when a search is abandoned and uses a faster path for plain ASCII while preserving Unicode matching.",
+      },
+      {
+        id: "count-changes-in-large-untracked-files-with-less-memory",
+        title: "Count changes in large untracked files with less memory",
+        description:
+          "Git status reads untracked files in small chunks instead of loading each file into memory. Binary files are still detected throughout the scan. Files over 512 MiB skip line counting.",
+      },
+      {
+        id: "load-less-code-at-startup",
+        title: "Load less code at startup",
+        description:
+          "The Notch island now uses Synara’s existing icon renderer. This removes a separate rendering library from the initial web bundle while keeping provider and tool icons consistent.",
+      },
+      {
+        id: "release-old-conversations-when-switching-chats",
+        title: "Release old conversations when switching chats",
+        description:
+          "The chat window can now release earlier transcripts held by old callbacks. Tool output and nested activity count toward the thread cache limit, including data that arrives late. Visible chats, active work and pending decisions stay protected.",
+      },
+      {
+        id: "reduce-background-interference-with-claude-sign-in",
+        title: "Reduce background interference with Claude sign-in",
+        description:
+          "Health and usage checks no longer run claude auth status, and the periodic credential check is gone. This reduces the risk of interrupting a login renewal. A request that receives an authentication error during a turn can still retry once.",
+      },
+      {
+        id: "keep-git-status-current-after-a-refresh",
+        title: "Keep Git status current after a refresh",
+        description:
+          "A slow status check can no longer replace a newer result after a refresh. Local checks also skip remote lookups when the view does not need them.",
+      },
+      {
+        id: "keep-diagrams-steady-as-they-load",
+        title: "Keep diagrams steady as they load",
+        description:
+          "A placeholder holds the diagram’s place while it renders, avoiding a flash of source code. If rendering fails, the original code remains readable.",
+      },
+      {
+        id: "read-the-speed-menu-over-a-translucent-picker",
+        title: "Read the speed menu over a translucent picker",
+        description:
+          "Standard, Fast and Ultrafast now have a more opaque background in translucent windows so model names underneath no longer show through.",
+      },
+      {
+        id: "keep-attachments-inside-their-folder",
+        title: "Keep attachments inside their folder",
+        description:
+          "Synara rejects relative paths that climb above the attachments directory, including paths that mix forward slashes and backslashes.",
+      },
+    ],
+  },
+  "2.4.0": {
+    date: "Dec 15",
+    features: [
+      {
+        id: "start-a-chat-from-any-mac-app",
+        title: "Start a chat from any Mac app",
+        description:
+          "Press Shift–Command–Space while Synara is running. Quick chat opens over your current app with your last project selected. Choose the project, model and access level, attach a file or screenshot, then press Enter. Quick chat is in Beta and free on macOS.",
+      },
+      {
+        id: "keep-the-conversation-beside-your-work",
+        title: "Keep the conversation beside your work",
+        description:
+          "Sending the first message expands the composer into an always-on-top mini chat. Watch the reply stream across Spaces, follow up there or open the same thread in the main window from its title bar. You can also right-click an existing chat and choose Pop Out in New Window. Mini chat is free on macOS.",
+      },
+      {
+        id: "see-which-agents-need-you-at-the-top-of-your-mac",
+        title: "See which agents need you at the top of your Mac",
+        description:
+          "With Synara Alto, hover over the Notch island to see requests for approval or input, work in progress and replies ready for review. On a display without a notch, look for a small pill at the top center.",
+      },
+      {
+        id: "reply-from-the-notch-island",
+        title: "Reply from the Notch island",
+        description:
+          "Right-click or Control-click a chat in the list to dock it. Read recent messages, respond to a pending approval, send a reply or stop the running turn. Choose Pop out to continue in a floating mini chat.",
+      },
+      {
+        id: "make-the-mac-shortcuts-and-notifications-yours",
+        title: "Make the Mac shortcuts and notifications yours",
+        description:
+          "Change or remove Quick chat in Settings → Keyboard shortcuts. If you use Shift–Command–Space for editor hints, choose another shortcut. Alto users can switch off the island under Settings → Notifications. Existing Mac installations get a one-time introduction with an option to open a mini chat.",
+      },
+      {
+        id: "put-a-prompt-aside-without-losing-it",
+        title: "Put a prompt aside without losing it",
+        description:
+          "Press Escape or use the shortcut again before sending. Your text is there when you reopen Quick chat. If the main window is closed, the shortcut brings Synara forward first.",
+      },
+      {
+        id: "read-mermaid-diagrams-in-replies-and-markdown-files",
+        title: "Read Mermaid diagrams in replies and Markdown files",
+        description:
+          "Ask an agent to draw a flowchart in a Mermaid code block, or preview a README that contains one. The diagram appears once the block settles. Copy gives you the editable source, and finding text in the thread reveals that source so you can search it.",
+      },
+      {
+        id: "keep-reading-when-a-diagram-cannot-render",
+        title: "Keep reading when a diagram cannot render",
+        description:
+          "Synara shows the code while a reply streams and falls back to it for invalid diagrams, blocks over 50,000 characters and flowcharts with image nodes. Diagrams load as you scroll near them and follow the current theme.",
+      },
+      {
+        id: "comment-on-several-parts-of-an-artifact-at-once",
+        title: "Comment on several parts of an Artifact at once",
+        description:
+          "Select a heading, a chart and its legend, then describe the change once in the composer below the preview. Click a selection again or remove its chip to leave it out. Press Enter or use the arrow to submit the set together.",
+      },
+      {
+        id: "send-an-external-mcp-follow-up-to-an-existing-chat",
+        title: "Send an External MCP follow-up to an existing chat",
+        description:
+          "Enable Send follow-up messages in Advanced permissions when creating an integration. The new synara_send_message tool starts a turn in an idle thread or queues the message behind an active turn. Existing integrations keep their permissions.",
+      },
+      {
+        id: "retry-an-integration-message-without-posting-twice",
+        title: "Retry an integration message without posting twice",
+        description:
+          "Reuse the same requestId for the same integration, thread and message. Match the returned messageId in synara_read_task to confirm delivery. Sending to a task the integration did not create also requires Read other project tasks.",
+      },
+      {
+        id: "remember-the-starting-branch-for-each-project",
+        title: "Remember the starting branch for each project",
+        description:
+          "Pick a branch in From once and later chats in that project reuse it. If you have never picked one or it disappears, Synara falls back to the branch checked out in the project folder.",
+      },
+      {
+        id: "start-new-chat-worktrees-from-a-fresh-base",
+        title: "Start new chat worktrees from a fresh base",
+        description:
+          "When your base is only behind its upstream, Synara can start from the newer remote commit without moving your local branch. If the fetch takes more than five seconds or fails, creation can continue with the last known state. Turn off Fetch before creating worktrees in Settings → Worktrees to always start locally.",
+      },
+      {
+        id: "keep-local-commits-and-copied-changes-together",
+        title: "Keep local commits and copied changes together",
+        description:
+          "A branch with unpublished or diverging work keeps its local starting point. Copying uncommitted changes also uses the local commit. The new fetch setting applies to chat worktrees. Automations, handoffs and agent-created threads keep their previous behavior.",
+      },
+      {
+        id: "review-a-pull-request-beside-the-chat",
+        title: "Review a pull request beside the chat",
+        description:
+          "The dock now matches Code review. Switch between Summary, Changes and Timeline, see added and removed line counts, check the source and target branches, and review checks, labels and conflicts. The title pencil, approval and merge actions are available in the same panel.",
+      },
+      {
+        id: "switch-between-computers-in-mates",
+        title: "Switch between computers in Mates",
+        description:
+          "When another computer shares Mates, choose a computer above the list. Each has its own SynMate, pinned Mates and Needs you section. An amber dot marks a computer waiting for you, and remote rows show the last activity time. Mates is in Beta with Alto.",
+      },
+      {
+        id: "jump-to-the-right-mate-by-keyboard",
+        title: "Jump to the right Mate by keyboard",
+        description:
+          "Command–1 through Command–9 follow the list on screen. The command palette still finds Mates across computers. When SynMate is working alone, the sidebar explains that instead of showing an empty team.",
+      },
+      {
+        id: "transfer-less-data-while-agents-work",
+        title: "Transfer less data while agents work",
+        description:
+          "Synara sends smaller changes to connected clients, compresses supported remote streams and avoids resending unchanged browser previews. A scripted workload measured 4.68 MB versus 15.99 MB, down 70.7% across WebSocket traffic and estimated desktop messaging. The simulated iOS cases were unchanged. Actual savings depend on the workload.",
+      },
+      {
+        id: "resume-sidebar-updates-after-a-disconnect",
+        title: "Resume sidebar updates after a disconnect",
+        description:
+          "On reconnect, Synara can pick up from the last update it received. If automatic recovery runs out of retries, Retry updates requests a fresh snapshot. An incomplete replay can no longer be mistaken for a successful refresh.",
+      },
+      {
+        id: "continue-an-approved-oh-my-pi-plan-in-the-same-turn",
+        title: "Continue an approved Oh My Pi plan in the same turn",
+        description:
+          "Choose Approve and execute on the active OMP plan to begin implementation and return the composer to Default. Refine plan, cancellation and answers to expired requests leave Plan mode in place. A trailing newline can no longer hide the approval question.",
+      },
+      {
+        id: "inspect-files-while-planning-with-antigravity",
+        title: "Inspect files while planning with Antigravity",
+        description:
+          "In Plan mode, Antigravity can ask once for a file read, search or supported inspection command. Writes and general execution stay blocked. Synara uses native Plan when available and handles the decision to leave it in the active turn. Initial file reads retain the title required by the provider.",
+      },
+      {
+        id: "finish-tracking-opencode-background-commands",
+        title: "Finish tracking OpenCode background commands",
+        description:
+          "A command can finish before its row appears or while the event stream is disconnected. Synara keeps early exit events and checks the OpenCode V2 shell record on reconnect so completed work can clear and the idle runtime can shut down.",
+      },
+      {
+        id: "capture-the-browser-at-the-requested-size",
+        title: "Capture the browser at the requested size",
+        description:
+          "Restored page zoom could change the size of screenshots after resizing a tab. Captures now use the display scale and retry once if the first image is empty or rejected. The panel restores its own zoom afterward.",
+      },
+      {
+        id: "keep-other-people-s-commits-out-of-your-diff",
+        title: "Keep other people’s commits out of your diff",
+        description:
+          "When your local base is only behind its upstream, branch comparisons, ahead counts and generated pull request descriptions use the upstream baseline so you can see what your branch actually changed.",
+      },
+      {
+        id: "keep-drafts-and-attachments-when-a-retry-fails",
+        title: "Keep drafts and attachments when a retry fails",
+        description:
+          "Closing a temporary chat can take time while its terminal shuts down. Cleanup now checks for a retry before discarding the draft. If deletion fails or the result is uncertain, your local text and attachments remain available.",
+      },
+      {
+        id: "see-why-an-automation-stopped-after-a-restart",
+        title: "See why an automation stopped after a restart",
+        description:
+          "When repeated failures disable an automation, Synara saves the failed run and its stop notice together. A late result, a read or an archive action can no longer overwrite the newer failure details.",
+      },
+      {
+        id: "prevent-a-late-steer-from-starting-another-turn",
+        title: "Prevent a late steer from starting another turn",
+        description:
+          "Clients can name the exact running turn they intend to steer. If it has ended or another turn has taken its place, the host rejects that message before saving it. Queued follow-ups and clients that omit the target keep their existing behavior.",
+      },
+      {
+        id: "keep-old-previews-from-replacing-a-newer-capture",
+        title: "Keep old previews from replacing a newer capture",
+        description:
+          "A browser preview that arrives after its tab closes, the panel hides or a newer capture takes over is discarded. Returning to the panel no longer brings back the outdated image.",
+      },
+      {
+        id: "reduce-data-returned-by-the-account-api-database",
+        title: "Reduce data returned by the Account API database",
+        description:
+          "Automatic Inbox sync no longer reads back an entire saved recap. Repeated host and account checks request fewer fields while retaining identity and access checks. This server change rolls out independently of desktop updates.",
+      },
+      {
+        id: "keep-the-provider-guide-and-developer-checks-current",
+        title: "Keep the provider guide and developer checks current",
+        description:
+          "The architecture guide now lists Oh My Pi among all ten providers. Shared helpers replace repeated workarounds, and the editor shortcut test waits for Monaco to load before checking which window handles the shortcut.",
+      },
+    ],
+  },
+  "2.3.0": {
+    date: "Dec 14",
+    features: [
+      {
+        id: "approve-a-pull-request-or-edit-its-title-in-code-review",
+        title: "Approve a pull request or edit its title in Code review",
+        description:
+          "Read the diff, approve the change or continue your review on GitHub. To rename a pull request, select the pencil beside its title. Enter or clicking away saves the edit, Escape cancels it, and a rejected edit restores the previous title.",
+      },
+      {
+        id: "mention-a-mate-by-name",
+        title: "Mention a Mate by name",
+        description:
+          "Type @ in Chats or Mates and choose a Mate by name and role. Select the mention later to open the right conversation, even after a rename. A mention links to the chat without sending a message, assigning work or sharing the other conversation.",
+      },
+      {
+        id: "open-saved-artifacts-from-mates-replies",
+        title: "Open saved Artifacts from Mates replies",
+        description:
+          "A preview now appears where the Mate placed it in the answer. If the reply leaves out the preview, Synara adds a card when the turn finishes. Choose Open to return to the original thread with the Artifact selected.",
+      },
+      {
+        id: "follow-background-commands-in-opencode",
+        title: "Follow background commands in OpenCode",
+        description:
+          "When OpenCode hands a shell command off to the background and reports its process, you can follow it in the transcript and Environment panel. The indicator follows the reported process, so a wrapper that exits early can clear the indicator before the underlying build ends.",
+      },
+      {
+        id: "report-a-bug-from-the-sidebar",
+        title: "Report a bug from the sidebar",
+        description:
+          "On desktop or mobile, Report a bug opens a form with space for reproduction steps. If delivery fails, your draft stays available for another attempt. General feedback stays separate.",
+      },
+      {
+        id: "know-what-goes-into-a-bug-report",
+        title: "Know what goes into a bug report",
+        description:
+          "Synara 2.3.0 Stable sends the category and details you submit. It does not automatically attach an error log, your chat history or the contents of your project. Include the steps to reproduce the issue and leave out secrets.",
+      },
+      {
+        id: "read-comparisons-and-copy-the-underlying-data",
+        title: "Read comparisons and copy the underlying data",
+        description:
+          "Inline visuals can lead with the main figure and show before and after values together. Wide tables turn into cards in narrow chats. Expand opens a larger view, and Copy data gives you Markdown tables to paste into a report.",
+      },
+      {
+        id: "check-merge-readiness-at-a-glance",
+        title: "Check merge readiness at a glance",
+        description:
+          "Switch between Summary, Changes and Timeline while keeping the line counts visible on Changes. Expand checks and labels below the title, see conflicts when they exist and identify long branch names by their endings.",
+      },
+      {
+        id: "see-which-model-a-subagent-used",
+        title: "See which model a subagent used",
+        description:
+          "Each compact run row shows the agent, status and elapsed time alongside the provider, full model name and available reasoning effort. You can compare runs without opening each one.",
+      },
+      {
+        id: "get-back-to-work-sooner-on-desktop",
+        title: "Get back to work sooner on desktop",
+        description:
+          "The window can appear while the local server starts. Synara loads less-used panels and Mates assets on demand. On quit, the window can close while pending provider work finishes within a bounded wait.",
+      },
+      {
+        id: "reconnect-to-several-computers-with-less-waiting",
+        title: "Reconnect to several computers with less waiting",
+        description:
+          "Synara can request access to paired hosts together and reuse recent workspace state on reconnect. A missing host need not hold up the others. Long remote threads do less work before showing their latest messages.",
+      },
+      {
+        id: "keep-the-first-words-of-a-reply-prompt",
+        title: "Keep the first words of a reply prompt",
+        description:
+          "Across all ten built-in providers, Synara passes the first text fragment through immediately and groups small follow-up fragments for up to 40 milliseconds. It flushes pending text at tool and reasoning boundaries to preserve reading order.",
+      },
+      {
+        id: "return-to-recent-work-with-less-reloading",
+        title: "Return to recent work with less reloading",
+        description:
+          "Synara keeps a bounded set of recent threads, highlighted code and Artifact previews ready for reuse. Moving the pointer over a long transcript needs fewer layout checks, and offscreen videos wait until you scroll closer.",
+      },
+      {
+        id: "choose-what-stays-on-the-rail",
+        title: "Choose what stays on the rail",
+        description:
+          "Spaces, Kanban, pull requests, automations and Studio start in the overflow menu on the default rail. Use Customize to bring favorites back. Secondary text and icons take a subtle cool tint that adapts to the theme in light and dark modes.",
+      },
+      {
+        id: "reduce-background-work-between-turns",
+        title: "Reduce background work between turns",
+        description:
+          "Inbox reuses an identity check only within one sync pass and checks again if the token changes. Routine billing refreshes avoid rewriting unchanged accounts, and idle Mates need fewer database reads.",
+      },
+      {
+        id: "stay-signed-in-across-desktop-restarts",
+        title: "Stay signed in across desktop restarts",
+        description:
+          "Changing local ports no longer loses the desktop session. If an account check is slow or interrupted, retry from the rail or Connections settings. Expired or revoked sessions still require sign-in.",
+      },
+      {
+        id: "keep-rewound-replies-out-of-the-conversation",
+        title: "Keep rewound replies out of the conversation",
+        description:
+          "Late text and completion events for removed turns can no longer bring a reply back after a rewind, including during recovery after a restart. New turns can still reuse a provider item ID.",
+      },
+      {
+        id: "keep-claude-accounts-connected-to-the-macos-keychain",
+        title: "Keep Claude accounts connected to the macOS Keychain",
+        description:
+          "A custom Claude home path now keeps access to the login Keychain and uses a separate account entry. Existing sessions stay under the selected .claude folder. Global CLI preferences stored in .claude.json one level above it do not carry over automatically.",
+      },
+      {
+        id: "use-the-full-space-below-panel-headers",
+        title: "Use the full space below panel headers",
+        description:
+          "The Artifact preview fills the dock below its title instead of shifting to the right. Inbox, Mates, the editor and maximized panels leave room for sidebar navigation and history controls.",
+      },
+      {
+        id: "read-long-code-lines-and-recreate-a-removed-mate",
+        title: "Read long code lines and recreate a removed Mate",
+        description:
+          "Code blocks in Mates wrap by default so long commands stay inside the message. If you remove a Mate and the same proposal comes back, you get a fresh card you can act on.",
+      },
+      {
+        id: "respect-approval-boundaries-in-delegated-work",
+        title: "Respect approval boundaries in delegated work",
+        description:
+          "A Mate that requires approval cannot silently take full control of a thread with broader permissions. Delegated reports can also finish without holding up other work waiting to settle.",
+      },
+      {
+        id: "keep-composer-suggestions-tied-to-the-right-reply",
+        title: "Keep composer suggestions tied to the right reply",
+        description:
+          "When an agent posts a later update without a new request, the composer keeps the original response paired with your question when preparing suggestions.",
+      },
+      {
+        id: "guard-local-writes-after-a-database-rollback",
+        title: "Guard local writes after a database rollback",
+        description:
+          "If SQLite ends a transaction unexpectedly, Synara blocks subsequent writes in that transaction from being saved independently. The guard covers both Node and Bun.",
+      },
+      {
+        id: "find-the-right-shortcut-for-closing-a-thread-tab",
+        title: "Find the right shortcut for closing a thread tab",
+        description:
+          "The keyboard reference now documents Cmd+W on macOS and Ctrl+W on Windows and Linux when the terminal is neither focused nor open as a workspace. The shortcut itself is unchanged.",
+      },
+    ],
+  },
+  "2.2.0": {
+    date: "Dec 13",
+    features: [
+      {
+        id: "build-a-website-in-chat",
+        title: "Build a website in chat",
+        description:
+          "Ask for a self-contained HTML page, open its thumbnail in the right dock and request changes while you preview it. Anyone can save an HTML copy locally, including people using Synara without an account.",
+      },
+      {
+        id: "turn-a-local-page-into",
+        title: "Turn a local page into an Artifact with Alto",
+        description:
+          "Choose Make public on the card or in the dock to create a private draft. Closing the confirmation leaves it private. Without Alto, Keep local returns to your work and Upgrade to Alto opens plan settings.",
+      },
+      {
+        id: "point-to-the-exact-change",
+        title: "Point to the exact change you want",
+        description:
+          "Ask a supported agent for an HTML or React JSX Artifact. Select an element in the preview and send a comment from the composer. For example, pick a chart legend and ask the agent to move it below the plot.",
+      },
+      {
+        id: "share-one-revision-at-a",
+        title: "Share one revision at a time",
+        description:
+          "Choose Share → Publish page to share the displayed revision. Anyone with the link can interact without signing in. Visitors cannot edit the page or see the chat. Further changes stay private until you choose Update public page, which keeps the link.",
+      },
+      {
+        id: "control-how-long-a-link",
+        title: "Control how long a link works",
+        description:
+          "Revoke link disables the current URL. Publishing again creates a fresh one. Revoke before deleting the chat, since deleting a chat leaves its published page online. Signed-in creators can still revoke links and export HTML after Alto expires.",
+      },
+      {
+        id: "design-for-a-self-contained",
+        title: "Design for a self-contained page",
+        description:
+          "Bundle the data and code your page needs. Published pages block external dependencies and network requests, and visitor changes reset on reload. Hosting pauses after the Alto renewal grace period and resumes on renewal for links you kept.",
+      },
+      {
+        id: "work-directly-with-a-mate",
+        title: "Work directly with a Mate",
+        description:
+          "A Mate can check the linked checkout, inspect the branch and local changes, edit files and run checks in the current chat. It can continue an existing task or delegate work that needs its own workspace. Provider permissions still apply.",
+      },
+      {
+        id: "run-up-to-12-tasks",
+        title: "Run up to 12 tasks across Mates",
+        description:
+          "One Mate can now run several delegated tasks at once. The shared default rises from 3 to 8. A saved value of 3 also becomes 8 on upgrade. Choose 1–12 in Settings → Mates → Parallel tasks to adjust it. Ordinary Hubs keep their limit of 8. Paired clients can read the host’s ceiling.",
+      },
+      {
+        id: "add-context-while-a-task",
+        title: "Add context while a task runs",
+        description:
+          "A Mate or Hub coordinator can pass a correction to a running Codex, Claude or Pi worker in the same task slot. Other engines queue the message. Retrying delivery after the turn ends no longer sends the same instruction twice.",
+      },
+      {
+        id: "keep-cursor-working-through-follow",
+        title: "Keep Cursor working through follow-ups",
+        description:
+          "Send another message while a Cursor Mate starts or works. Messages wait in the composer and go out in order as turns finish, so typing a follow-up no longer restarts the running turn. You can still choose Steer or Stop yourself.",
+      },
+      {
+        id: "follow-a-task-to-completion",
+        title: "Follow a task to completion",
+        description:
+          "See live activity in the Mate chat and get a recap tied to the completed turn. If the recap fails, the Mate can still report observed results and link the task or pull request. An unrelated reply no longer hides the update.",
+      },
+      {
+        id: "reuse-watches-and-catch-delayed",
+        title: "Reuse watches and catch delayed reminders",
+        description:
+          "Asking for the same active schedule again reuses it. If the chat is busy when a one-time check comes due, the check can wait up to an hour for the conversation to free up.",
+      },
+      {
+        id: "state-a-preference-once",
+        title: "State a preference once",
+        description:
+          "An explicit preference in English or Italian can qualify for Mate memory in a single message. Memory settings and filters for credentials and requests to forget still apply.",
+      },
+      {
+        id: "decide-when-to-open-a",
+        title: "Decide when to open a pull request",
+        description:
+          "Review the branch and project on the task card. Yes now opens the PR and Not now leaves it unpublished. Mates reuse existing PRs, preserve draft status and wait until the PR is ready before asking about a merge.",
+      },
+      {
+        id: "create-a-mate-from-scratch",
+        title: "Create a Mate from scratch",
+        description:
+          "New mate starts blank. Set the name, role, appearance, instructions, projects and engine on one screen. Choose “Use a preset” to fill untouched fields. Choose Blank to remove just the preset’s contributions. Create points out any missing fields.",
+      },
+      {
+        id: "open-connectors-from-the-mates",
+        title: "Open Connectors from the Mates sidebar",
+        description:
+          "The footer reads MCP connected when at least one connector is connected. Select it to manage connectors on this computer. Stop all remains in the app menu and each Mate’s menu.",
+      },
+      {
+        id: "open-images-below-a-mate",
+        title: "Open images below a Mate reply",
+        description:
+          "Attachments, Markdown images and local image links appear together under the message. Click a preview or press Enter to open the viewer. If a preview is unavailable, the original link remains usable.",
+      },
+      {
+        id: "reopen-a-delegated-task-in",
+        title: "Reopen a delegated task in its project",
+        description:
+          "Opening Synara on a delegated Mate thread keeps the sidebar in the right project without briefly switching to Hubs or listing the task twice. In WebKit, mascot eyes follow the curved face while idle and working, respecting reduced motion.",
+      },
+      {
+        id: "keep-mate-conversations-in-synara",
+        title: "Keep Mate conversations in Synara’s Codex history",
+        description:
+          "SynMate and custom Mate coordinator chats resume in Synara’s private Codex store. Existing chats carry context into a private thread on the next turn. Earlier Codex entries stay untouched. Ordinary chats, Hubs and delegated tasks keep their usual history.",
+      },
+      {
+        id: "play-a-local-video-directly",
+        title: "Play a local video directly in a reply",
+        description:
+          "Supported video links and file references in assistant replies now include a player. Playback starts when you choose it. The filename still opens the file and its menu, and hosts without streaming support offer a download.",
+      },
+      {
+        id: "seek-through-a-render-while",
+        title: "Seek through a render while work continues",
+        description:
+          "If a render replaces a video while you watch, Synara checks that each requested range belongs to the same file revision. This prevents a seek from stitching together frames from different exports, including over a remote connection.",
+      },
+      {
+        id: "archive-finished-child-threads-together",
+        title: "Archive finished child threads together",
+        description:
+          "With Nest agent-created threads enabled, archive a parent from the sidebar to include its finished nested work. Restore it to bring back just the threads archived with it. Drafts, pinned or snoozed threads, active work and tasks waiting for input or usage recovery stay separate.",
+      },
+      {
+        id: "clear-activity-in-one-click",
+        title: "Clear Activity in one click",
+        description:
+          "Use the double check mark beside the Activity filters to mark everything as read. It applies across projects even when a project filter is active. The same action remains in the menu.",
+      },
+      {
+        id: "see-progress-on-a-slow",
+        title: "See progress on a slow launch",
+        description:
+          "A progress indicator appears below the logo after 1.5 seconds. On macOS, Synara reuses memory while checking the database backup after an update. Recovery reads the affected threads first and can fall back to the full history.",
+      },
+      {
+        id: "recover-from-a-temporary-alto",
+        title: "Recover from a temporary Alto check failure",
+        description:
+          "Mates, Hubs and Inbox distinguish an unavailable check from a confirmed refusal. A previously verified account keeps its existing paid period and offline grace while Synara retries. Mates and Inbox can refresh without reconnecting the whole session or repeating your actions.",
+      },
+      {
+        id: "track-costs-across-model-switches",
+        title: "Track costs across model switches",
+        description:
+          "Usage now assigns reported costs to the turn and provider that produced them, reconciles Claude response blocks and estimates uncovered requests individually. Long-prompt rates apply only when request size is known. Consented daily reports group trends by provider and model, with custom names grouped under Other.",
+      },
+      {
+        id: "resume-codex-conversations-more-reliably",
+        title: "Resume Codex conversations more reliably",
+        description:
+          "When two sessions try to continue the same conversation, Synara now records ownership before making the lock visible. A second session can no longer mistake a lock still being created for an abandoned one.",
+      },
+      {
+        id: "check-the-current-idle-provider",
+        title: "Check the current idle provider defaults",
+        description:
+          "The provider guide now reflects the existing behavior. By default Synara keeps at most one idle provider process warm and stops it after 90 seconds of inactivity.",
+      },
+      {
+        id: "reduce-background-subscription-checks",
+        title: "Reduce background subscription checks",
+        description:
+          "Desktop refreshes now ask only for access status. Opening Settings still fetches the full plan catalog, and checkout checks remain independent. Overlapping refreshes can share a successful lookup after checking the account again.",
+      },
+      {
+        id: "keep-live-activity-updates-in",
+        title: "Keep Live Activity updates in sync",
+        description:
+          "The account service now reads watched turns and completion preview recipients together. Both lists reflect the same moment in time. Polling frequency and notification delivery stay the same.",
+      },
+      {
+        id: "store-published-pages-in-a",
+        title: "Store published pages in a private R2 bucket",
+        description:
+          "Operators can opt into private object storage without changing share links. Synara checks access on each view and verifies copied pages before switching storage. SQL-only deployments remain supported. Back up both stores before migrating.",
+      },
+      {
+        id: "check-artifact-limits-in-the",
+        title: "Check Artifact limits in the web build",
+        description:
+          "A new build check verifies that the web app reads the same Artifact size limit as the shared contracts. This catches packaging mistakes before they reach a release.",
+      },
+      {
+        id: "read-usage-summaries-with-fewer",
+        title: "Read usage summaries with fewer queries",
+        description:
+          "The account API can now fetch your usage summary in two database queries. The activity grid still covers 366 days, while lifetime totals include older activity. Existing databases retain their secondary index until operators verify the new queries.",
+      },
+    ],
+  },
+  "2.1.0": {
+    date: "Dec 12",
+    features: [
+      {
+        id: "stay-in-the-conversation-while",
+        title: "Stay in the conversation while Mates work",
+        description:
+          "A Mate can send short updates before starting a task, asking a teammate or setting a watch. When its task ends, look in the same chat for the branch, pull request and checks it ran.",
+      },
+      {
+        id: "pick-an-engine-once",
+        title: "Pick an engine once",
+        description:
+          "Choose a provider and model from an idle Mate chat. The choice carries over to future sessions and scheduled check-ins. If saving fails, the chat tells you.",
+      },
+      {
+        id: "follow-a-handoff-in-either",
+        title: "Follow a handoff in either chat",
+        description:
+          "The receiving Mate gets a message with the brief and runs its own tasks. The sender shows who took the work and summarizes the outcome without repeating the other conversation.",
+      },
+      {
+        id: "review-a-pull-request-in",
+        title: "Review a pull request in chat",
+        description:
+          "A finished task can ask whether to merge its PR. Choose Yes, merge to approve that exact revision or Not now to dismiss the request. GitHub restrictions and any enabled merge proof still apply.",
+      },
+      {
+        id: "watch-for-changes-and-share",
+        title: "Watch for changes and share project notes",
+        description:
+          "Mates can watch PR checks, a branch tip or a URL and wake when the result changes. They can capture project facts from new messages and share notes across the team.",
+      },
+      {
+        id: "know-which-mate-needs-you",
+        title: "Know which Mate needs you",
+        description:
+          "Notifications identify the sender. A late result from a superseded turn stays quiet, and stopping work no longer produces a success recap. Working mascots glance around while keeping their heads still.",
+      },
+      {
+        id: "start-a-hub-in-one",
+        title: "Start a Hub in one step",
+        description:
+          "Retry an interrupted setup and open the coordinator chat directly. Activity brings decisions, workers and tasks together. Context keeps the Library, memory and linked repositories in one place.",
+      },
+      {
+        id: "switch-hubs-without-losing-your",
+        title: "Switch Hubs without losing your place",
+        description:
+          "Late responses no longer replace the current Hub or a newer document revision. Search the Library one page at a time. Restoring a Hub leaves chats you had already archived alone.",
+      },
+      {
+        id: "pair-a-phone-with-a",
+        title: "Pair a phone with a headless host",
+        description:
+          "Run synara remote code on a linked server to get a single-use code and a terminal QR code. The CLI waits for the device and prints approval instructions when needed. Headless Linux is in early access.",
+      },
+      {
+        id: "manage-connectors-from-a-paired",
+        title: "Manage connectors from a paired device",
+        description:
+          "On a compatible iPhone or iPad, add a remote connector by URL or from the catalog, reconnect it or remove it. This requires a loopback sign-in redirect. Servers without sign-in connect immediately without desktop confirmation. Stdio and proposals stay on the computer.",
+      },
+      {
+        id: "reconnect-after-a-network-interruption",
+        title: "Reconnect after a network interruption",
+        description:
+          "The host frees connection slots held by phones that stopped responding. Stream renewal keeps the old stream until a replacement is ready, and an abnormal disconnect can trigger a fresh connection.",
+      },
+      {
+        id: "type-an-ssh-destination-directly",
+        title: "Type an SSH destination directly",
+        description:
+          "Add Host accepts user@host and user@IPv4 alongside existing OpenSSH aliases. You can connect without creating an alias first.",
+      },
+      {
+        id: "steer-without-splitting-the-conversation",
+        title: "Steer without splitting the conversation",
+        description:
+          "Messages sent during a response stay with the live turn. Queued and steering messages appear once, including when a split pane changes width. Older saved conversations keep their original grouping.",
+      },
+      {
+        id: "fix-a-failed-prompt-in",
+        title: "Fix a failed prompt in place",
+        description:
+          "If a turn fails before producing output, edit and resend its original request. A completed conversation can also move to another provider while its old session restarts.",
+      },
+      {
+        id: "see-what-a-script-actually",
+        title: "See what a script actually called",
+        description:
+          "Code Mode shows the MCP tools invoked inside an execute step and updates them as work progresses. File chips ignore multiline tool output, and links containing several file URLs open the first target.",
+      },
+      {
+        id: "bring-a-terminal-beside-the",
+        title: "Bring a terminal beside the chat",
+        description:
+          "Press ⌘⌥J on macOS or Ctrl+Alt+J on Windows and Linux to open the right terminal or hide it again. Bind rightDock.toggle to reopen the last pane. Closing the final tab collapses the dock.",
+      },
+      {
+        id: "toggle-the-sidebar-with-s",
+        title: "Toggle the sidebar with ⌘S or Ctrl+S",
+        description:
+          "The editor still saves while its controls have focus. Windows and Linux terminals keep Ctrl+S for the shell. The model picker also closes reliably on Escape, navigation and outside clicks.",
+      },
+      {
+        id: "more-room-around-the-conversation",
+        title: "More room around the conversation",
+        description:
+          "Move the floating browser into the bottom corner beside the composer when space allows. The scrollbar appears on hover or scroll. Updated sidebar contrast and spacing separate work summaries from answers, and chat stays mounted as split view loads.",
+      },
+      {
+        id: "copy-designs-and-refresh-browser",
+        title: "Copy designs and refresh browser permissions",
+        description:
+          "Copy as PNG keeps the clipboard action tied to your click or shortcut. Refreshing browser sources clears stale consent so an earlier choice cannot carry into a different session.",
+      },
+      {
+        id: "sign-in-to-antigravity-and",
+        title: "Sign in to Antigravity and track usage",
+        description:
+          "Start Google sign-in from Synara. Account checks and agent launches use the same home. Analytics reads per-request token and model data from local conversations, including outside sessions in This Mac.",
+      },
+      {
+        id: "restore-codex-writing-tools",
+        title: "Restore Codex writing tools",
+        description:
+          "Titles, commit messages and other generated text work with the stricter configuration checks in Codex CLI 0.177.1. Agents can also rename their own chat.",
+      },
+      {
+        id: "recover-a-missing-claude-transcript",
+        title: "Recover a missing Claude transcript",
+        description:
+          "Synara checks for a missing local conversation before sending the next turn. Eligible Claude chats and writing helpers now identify Synara as their client while keeping the selected model, effort and approvals.",
+      },
+      {
+        id: "retry-a-failed-start-and",
+        title: "Retry a failed start and stop busy agents",
+        description:
+          "A failed provider start no longer permanently blocks the thread. OpenCode sends the main stop request alongside subagent requests on shared servers. Pi waits for its model list before deciding a model is unavailable.",
+      },
+      {
+        id: "more-predictable-git-operations",
+        title: "More predictable Git operations",
+        description:
+          "Pull avoids racing a separate upstream fetch. A failed Git check reports the error, and Synara recognizes a plain folder even when Git prints messages in another language.",
+      },
+      {
+        id: "less-repeated-work-in-long",
+        title: "Less repeated work in long chats",
+        description:
+          "Synara reuses completed transcript rows while the live response grows, limits retained detail and reuses unchanged workspace snapshots. Repairs and relevant session changes invalidate cached data.",
+      },
+      {
+        id: "release-memory-between-bursts-of",
+        title: "Release memory between bursts of work",
+        description:
+          "The desktop backend can return unused heap memory after activity settles. Smaller caches and less frequent idle polling reduce background work while keeping stall detection active.",
+      },
+      {
+        id: "start-safely-after-an-update",
+        title: "Start safely after an update",
+        description:
+          "On supported Macs, Synara can clone the database before migration and compress the backup later. If cloning is unsafe it uses the usual snapshot. Low disk space gets a clear explanation, and interrupted replay resumes where it stopped.",
+      },
+      {
+        id: "quit-with-a-clear-picture",
+        title: "Quit with a clear picture of active work",
+        description:
+          "Quit immediately when the local backend reports no active work. If new work starts before you confirm, the list refreshes. Background tasks are listed separately. Closing a Mac window keeps work running.",
+      },
+      {
+        id: "desktop-details-across-platforms",
+        title: "Desktop details across platforms",
+        description:
+          "macOS fullscreen gives the sidebar controls their space back. Voice recording follows the latest microphone choice. Hyprland window controls work through the compositor, and Linux terminals do less work during launch and resize.",
+      },
+      {
+        id: "more-reliable-tool-and-session",
+        title: "More reliable tool and session setup",
+        description:
+          "Computer Paste uses a schema compatible with stricter tool validators. Provider launches filter environment keys consistently across letter cases, and ACP session replay uses one clock to decide when loading has settled.",
+      },
+    ],
+  },
   "1.1.0": {
     date: "Nov 2",
     features: [
@@ -4190,7 +5015,6 @@ export function archivedRelease(version: keyof typeof archive): ChangelogEntry {
   return { version, ...archive[version] };
 }
 
-// Older releases with different highlights on each surface still share some entries.
 const highlights = {
   "cursor-launch-fallbacks": {
     title: "Cursor launch fallback is much sturdier",

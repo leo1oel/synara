@@ -1838,5 +1838,17 @@
   "artifactPick": "选择要评论的元素",
   "artifactCommentHint": "你想修改什么？",
   "artifactCommentLimit": "请先从输入框中移除一条评论，再添加新的。",
-  "artifactAdd": "添加到对话"
+  "artifactAdd": "添加到对话",
+  "reportABug": "报告错误",
+  "popOutInNewWindow": "在新窗口中弹出",
+  "notchLaunch_title": "全新的刘海岛和迷你聊天",
+  "notchLaunch_description": "在屏幕顶部跟进你的聊天，或把某个聊天弹出到始终置顶的小窗口。",
+  "notchLaunch_islandTitle": "刘海岛",
+  "notchLaunch_islandPlan": "Synara Alto",
+  "notchLaunch_islandText": "悬停刘海即可查看你的聊天。右键点击某个聊天可直接在此回复。",
+  "notchLaunch_miniChatTitle": "迷你聊天",
+  "notchLaunch_miniChatText": "右键点击某个聊天，然后选择 {{menuItem}}。",
+  "notchLaunch_miniChatShortcutText": "在任意应用中按 {{shortcut}}，或右键点击某个聊天并选择 {{menuItem}}。",
+  "notchLaunch_dismiss": "知道了",
+  "notchLaunch_confirm": "打开迷你聊天"
 }

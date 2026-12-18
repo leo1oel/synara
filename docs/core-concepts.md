@@ -375,8 +375,12 @@ tools (see [Providers](providers.md)).
 
 Most visuals are component specs: the agent sends data, and Synara draws it with its own
 components, so a visual matches the app, the current light or dark theme, custom theme colors, and
-the chat font size. Bar charts can compare before and after on each row, with the change in
-percent. Tables sort when you click a column header and fold after ten rows.
+the chat font size. Data in a visual sits in one panel under its title, with an optional subtitle and
+a source line at the bottom; **Copy data** copies it as Markdown tables and **Expand** opens it
+larger. One headline number can lead the panel. Bar charts can compare before and after on each
+row, with the change in percent colored when the agent says whether lower or higher is better.
+Table cells can show status labels. Tables sort when you click a column header and fold after ten
+rows; wide tables stack each row into a card in a narrow chat.
 Calculators recompute as you move a slider or type a value. Checklists can be ticked. Clicking a
 follow-up choice sends it as your next message, or adds it to the composer for review if it already holds text, attachments, or context. What you change in a visual is kept while you scroll. Anything the components cannot draw,
 such as a diagram, the agent sends as a self-contained HTML page instead; the rest of this section
@@ -566,6 +570,21 @@ A task runs in one of two common environments.
 
 A worktree is another working directory attached to the same Git repository. It shares repository
 history while keeping files and branch state separate.
+
+New worktrees start from the base branch you last picked for that project. Until you pick one, or if
+that branch no longer exists, they start from the branch checked out in the project folder.
+
+Before creating a chat's worktree, Synara fetches that base branch from its remote. If your local branch
+has no commits of its own, the worktree starts from the newest remote commit; your local branch does not
+move. If it has unpushed commits, or you copy uncommitted changes into the worktree, it starts from your
+local commit. When the remote does not answer within 5 seconds, Synara uses the last version it fetched.
+Turn off **Fetch before creating worktrees** in **Settings → Worktrees** to always start from the local
+branch as it is.
+
+If the project has a setup action, it runs in the new worktree before the first message is sent. From
+the desktop app it runs in the chat's terminal. From a paired iPhone or iPad, and for automations and
+agent-created tasks, the host computer runs it in the background with the same `SYNARA_PROJECT_ROOT`
+and `SYNARA_WORKTREE_PATH` variables, for up to 10 minutes. It keeps going if the phone disconnects.
 
 When a managed worktree copies changes from an existing checkout, untracked nested repositories and
 linked worktrees stay in the source checkout. Relative symbolic links remain relative in the new

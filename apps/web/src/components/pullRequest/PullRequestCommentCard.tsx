@@ -37,8 +37,6 @@ export function PullRequestCommentCard({
   comment: PullRequestComment;
   prUrl: string;
   workspaceRoot: string;
-  /** Long threads start older comments collapsed so the tab doesn't eagerly render
-   *  dozens of markdown trees. */
   defaultOpen?: boolean;
 }) {
   const { t, formatLocale } = useTranslation();

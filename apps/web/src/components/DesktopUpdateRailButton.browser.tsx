@@ -109,8 +109,6 @@ function RailFixture({
     canvasAvailable: true,
     matesAvailable: false,
   });
-  // The compact rail has two fewer fixed destinations. Three compact shortcuts and
-  // one full-rail shortcut exercise the same nearly-full real rail before an update.
   const shortcutCount = (rail === "full" ? 1 : 3) + extraShortcuts;
   return (
     <QueryClientProvider client={client}>

@@ -11,6 +11,10 @@ import { ScrollArea } from "~/components/ui/scroll-area";
 import { FluidHoverSurface } from "./fluid-hover-surface";
 import { APP_TRANSLUCENT_POPUP_SURFACE_BASE_CLASS_NAME } from "../chat/composerPickerStyles";
 import { observeHostDismissiblePopup } from "~/latticePopupDismissal";
+import { inPortalContainer } from "./portalContainer";
+
+/** Opens in the trigger's own window (see portalContainer.tsx). */
+const ComboboxContainedPortal = inPortalContainer(ComboboxPrimitive.Portal);
 
 const ComboboxContext = React.createContext<{
   chipsRef: React.RefObject<Element | null> | null;
@@ -171,7 +175,7 @@ function ComboboxPopup({
   const anchor = anchorProp ?? chipsRef;
 
   return (
-    <ComboboxPrimitive.Portal>
+    <ComboboxContainedPortal>
       <ComboboxPrimitive.Positioner
         ref={observeHostDismissiblePopup}
         align={align}
@@ -199,7 +203,7 @@ function ComboboxPopup({
           </ComboboxPrimitive.Popup>
         </span>
       </ComboboxPrimitive.Positioner>
-    </ComboboxPrimitive.Portal>
+    </ComboboxContainedPortal>
   );
 }
 

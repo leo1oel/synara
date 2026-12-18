@@ -444,7 +444,6 @@ describe("composerSlashCommands", () => {
     expect(shouldHideProviderNativeCommandFromComposerMenu("codex", "status")).toBe(false);
   });
 
-  // #218: OpenCode lists native /review but does not honor bare `/review` text turns.
   it("keeps app-level /review for opencode and does not treat review as text-native", () => {
     const availableCommands = getAvailableComposerSlashCommands({
       provider: "opencode",
@@ -462,7 +461,6 @@ describe("composerSlashCommands", () => {
     expect(shouldHideProviderNativeCommandFromComposerMenu("opencode", "review")).toBe(true);
     expect(providerSupportsTextNativeReviewCommand("opencode", ["review", "status"])).toBe(false);
     expect(providerSupportsTextNativeReviewCommand("opencode", [{ name: "review" }])).toBe(false);
-    // Other providers with a native review still use text pass-through.
     expect(providerSupportsTextNativeReviewCommand("claudeAgent", ["review"])).toBe(true);
   });
 
@@ -513,6 +511,23 @@ describe("composerSlashCommands", () => {
         canOfferDesignCommand: true,
       });
       expect(commands).not.toContain("automation");
+      expect(commands).toContain("goal");
+    });
+
+    // Lattice's agent panel must not send text to Synara's team (/feedback, alias /bug).
+    it.each(["claudeAgent", "codex"] as const)("does not offer /feedback for %s", (provider) => {
+      vi.spyOn(embedMode, "isSynaraEmbedMode").mockReturnValue(true);
+      const commands = getAvailableComposerSlashCommands({
+        provider,
+        supportsFastSlashCommand: true,
+        canOfferCompactCommand: true,
+        canOfferReviewCommand: true,
+        canOfferForkCommand: true,
+        canOfferSideCommand: true,
+        canOfferExportCommand: true,
+        canOfferDesignCommand: true,
+      });
+      expect(commands).not.toContain("feedback");
       expect(commands).toContain("goal");
     });
   });
@@ -628,7 +643,6 @@ describe("composerSlashCommands", () => {
 
       expect(availableCommands).toContain("fork");
       expect(shouldHideProviderNativeCommandFromComposerMenu(provider, "fork")).toBe(true);
-      // Native /branch stays independent: it is no longer aliased to /fork.
       expect(shouldHideProviderNativeCommandFromComposerMenu(provider, "branch")).toBe(false);
       expect(hasProviderNativeSlashCommand(provider, ["branch"], "fork")).toBe(false);
     }

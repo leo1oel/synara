@@ -139,8 +139,6 @@ function sectionRank(section: string): number {
   return originRank(section);
 }
 
-// Creates one canonical row per normalized skill name. Duplicate provider copies
-// stay visible as sources instead of letting the first origin hide the rest.
 export function buildSettingsSkillGroups(
   skills: ReadonlyArray<ProviderSkillDescriptor>,
 ): SettingsSkillGroup[] {

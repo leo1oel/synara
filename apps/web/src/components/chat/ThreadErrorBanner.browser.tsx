@@ -40,7 +40,6 @@ describe("ThreadErrorBanner", () => {
 
     await hide.click();
     await expect.element(show).toHaveAttribute("aria-expanded", "false");
-    // The error text is rendered once, collapsed or expanded.
     expect(page.getByText("Provider request failed", { exact: false }).elements()).toHaveLength(1);
   });
 
@@ -86,7 +85,6 @@ describe("ThreadErrorBanner", () => {
     await expect.element(page.getByRole("button", { name: "Copied error" })).toBeVisible();
 
     await screen.rerender(<ThreadErrorBanner error="A different provider error" />);
-    // Short errors fit in the collapsed text, so there is nothing to expand.
     await expect.element(page.getByRole("button", { name: /details/ })).not.toBeInTheDocument();
     await expect
       .element(page.getByRole("button", { name: "Copy error", exact: true }))

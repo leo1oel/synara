@@ -1099,7 +1099,6 @@
   "synaraSwitchedBranchesAndKeptYourChangesInA": "Synara 已切换分支。由于无法无冲突地将更改恢复到此分支，您的更改已保留在暂存中。",
   "alreadyExistsCloseAnyRunningGitOperationRemoveThe": "{{value0}} 已存在。请先结束正在运行的 Git 操作；确认没有操作运行后，移除残留的锁文件，然后重试。",
   "theLinkMayBeIncompleteExpiredOrAlreadyUsed": "链接可能不完整、已过期或已使用。请从 Synara 服务器生成新的配对链接后重试。",
-  "diagnosticsIncludeAppVersionOSProviderModelModesAnd": "诊断信息包含应用版本、操作系统、提供商/模型、模式和会话状态，绝不包含提示词、消息、路径或日志。",
   "useOneCodexResetThisSpendsOneBankedReset": "使用一次 Codex 重置？\n这将消耗一次已积攒的重置机会，且无法撤销。Synara 会先检查您的当前账户和用量。",
   "theCaptureIsAttachedButSynaraCouldNotVerify": "捕获内容已附加，但 Synara 无法验证其草稿元数据。如果重新加载后内容缺失，Synara 会再次附加。",
   "nameTheGroupThatHoldsProjectsYouHavenT": "为尚未归入空间的项目所在分组命名。这是本地偏好设置，不会改变其中项目的位置。",
@@ -1234,5 +1233,12 @@
   "video_downloadVideo": "下载视频",
   "video_couldNotDownload": "无法下载视频",
   "video_downloadTooLarge": "这个连接支持下载最大 {{maxMiB}} MiB 的视频。",
-  "video_retryPreview": "重试视频预览"
+  "video_retryPreview": "重试视频预览",
+  "bugReportPrompt": "发生了什么？你期望的是什么？如果可以，请附上复现步骤。",
+  "sendBugReport": "发送错误报告",
+  "bugReportDisclosure": "Synara 会发送你选择的类别和详细说明，并在可用时自动附上此窗口最近的错误日志。日志只包含操作名称、错误类别、行号和列号以及耗时。",
+  "feedbackSendsCategoryAndDetails": "Synara 会发送你选择的类别和你填写的详细说明。",
+  "quickChat_shortcutUnavailable": "快速聊天快捷键不可用",
+  "quickChat_shortcutTaken": "{{shortcut}} 已被其他应用占用。",
+  "quickChat_changeShortcutHint": "可在“设置 → 键盘快捷键”中更改。"
 }

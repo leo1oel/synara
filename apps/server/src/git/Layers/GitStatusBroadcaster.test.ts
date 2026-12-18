@@ -51,6 +51,7 @@ interface TestState {
   statusCalls: number;
   pullRequestLookups: Array<{ branch: string; upstreamRef: string | null }>;
   lookupPullRequest: Effect.Effect<GitBranchPullRequest | null, GitManagerServiceError>;
+  statusImpl?: () => Effect.Effect<GitStatusResult, GitManagerServiceError>;
   /** Holds every status read open after it captured the current status. */
   statusGate?: Effect.Effect<void>;
 }
@@ -77,7 +78,7 @@ function makeTestLayer(state: TestState) {
     status: () =>
       Effect.suspend(() => {
         state.statusCalls += 1;
-        // Captured before the gate, like git subprocesses that already ran.
+        if (state.statusImpl) return state.statusImpl();
         const status = state.currentStatus;
         return state.statusGate ? Effect.as(state.statusGate, status) : Effect.succeed(status);
       }),
@@ -415,7 +416,6 @@ describe("GitStatusBroadcasterLive", () => {
         yield* Fiber.interrupt(leader);
         yield* Deferred.succeed(gate, undefined);
 
-        // The waiter takes over with its own read instead of hanging forever.
         expect(yield* Fiber.join(waiter)).toEqual(baseStatus);
         expect(state.statusCalls).toBe(2);
       }),
@@ -440,6 +440,82 @@ describe("GitStatusBroadcasterLive", () => {
         expect(yield* Fiber.join(beforeCommit)).toEqual(baseStatus);
         expect(yield* Fiber.join(afterCommit)).toEqual({ ...baseStatus, aheadCount: 1 });
         expect(state.statusCalls).toBe(2);
+      }),
+    );
+  });
+
+  it("starts a new git read for a status read after a refresh instead of joining one begun before it", async () => {
+    const staleGate = Effect.runSync(Deferred.make<void>());
+    const oldStatus: GitStatusResult = { ...baseStatus, branch: "old", upstreamBranch: "old" };
+    const newStatus: GitStatusResult = { ...baseStatus, branch: "new", upstreamBranch: "new" };
+    let statusCall = 0;
+    const state = makeState({
+      currentStatus: oldStatus,
+      statusImpl: () => {
+        statusCall += 1;
+        if (statusCall === 1) return Effect.as(Deferred.await(staleGate), oldStatus);
+        return Effect.succeed(newStatus);
+      },
+    });
+
+    await runBroadcasterTest(
+      state,
+      Effect.gen(function* () {
+        const broadcaster = yield* GitStatusBroadcaster;
+        const pendingOldRead = yield* broadcaster
+          .getStatus({ cwd: "/repo" })
+          .pipe(Effect.forkScoped);
+        yield* Effect.sleep("10 millis");
+
+        const refreshed = yield* broadcaster.refreshStatus("/repo");
+        expect(refreshed.branch).toBe("new");
+
+        // The refresh moved the read epoch, so this read starts its own git read
+        // instead of joining the one that began before the mutation.
+        const postRefreshRead = yield* broadcaster.getStatus({ cwd: "/repo" });
+        expect(postRefreshRead.branch).toBe("new");
+
+        yield* Deferred.succeed(staleGate, undefined);
+        expect((yield* Fiber.join(pendingOldRead)).branch).toBe("old");
+        expect(state.statusCalls).toBe(3);
+      }),
+    );
+  });
+
+  it.each([0, 256])("newest status wins after overlapping refreshes, %i others", async (count) => {
+    const firstGate = Effect.runSync(Deferred.make<void>());
+    const firstStatus: GitStatusResult = { ...baseStatus, branch: "old", aheadCount: 0 };
+    const secondStatus: GitStatusResult = { ...baseStatus, branch: "new", aheadCount: 3 };
+    let statusCall = 0;
+    const state = makeState({
+      currentStatus: firstStatus,
+      statusImpl: () => {
+        statusCall += 1;
+        if (statusCall === 1) {
+          return Effect.as(Deferred.await(firstGate), firstStatus);
+        }
+        return Effect.succeed(secondStatus);
+      },
+    });
+
+    await runBroadcasterTest(
+      state,
+      Effect.gen(function* () {
+        const broadcaster = yield* GitStatusBroadcaster;
+        const olderRefresh = yield* broadcaster.refreshStatus("/repo").pipe(Effect.forkScoped);
+        yield* Effect.sleep("10 millis");
+
+        for (let i = 0; i < count; i++) yield* broadcaster.refreshStatus("/other-" + i);
+        const newerRefresh = yield* broadcaster.refreshStatus("/repo");
+        expect(newerRefresh.branch).toBe("new");
+
+        yield* Deferred.succeed(firstGate, undefined);
+        expect((yield* Fiber.join(olderRefresh)).branch).toBe("old");
+
+        const after = yield* broadcaster.getStatus({ cwd: "/repo" });
+        expect(after.branch).toBe("new");
+        expect(after.aheadCount).toBe(3);
+        expect(state.statusCalls).toBe(3 + count);
       }),
     );
   });

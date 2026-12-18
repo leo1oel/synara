@@ -181,6 +181,19 @@ it("saves the turn inactivity timeout from the Lattice page", async () => {
   expect(updateSettings).toHaveBeenCalledWith({ turnIdleTimeout: "off" });
 });
 
+// The Lattice embed has no Chats page, where upstream keeps this switch (off by default).
+it("turns background compaction on from the Lattice page and warns about token cost", async () => {
+  const updateSettings = vi.fn();
+  await render(<ProvidersSettingsPanel {...props} updateSettings={updateSettings} />);
+  const control = page.getByRole("switch", { name: "Background compaction" });
+  await expect.element(control).not.toBeChecked();
+  await control.click();
+  expect(updateSettings).toHaveBeenCalledWith({ backgroundCompactionEnabled: true });
+  expect(control.element().closest('[data-slot="settings-row"]')?.textContent).toContain(
+    "A summary can use tokens even if it is never needed.",
+  );
+});
+
 it("shows each provider's installation beside its picker switch", async () => {
   await render(<ProvidersSettingsPanel {...props} />);
   const openCode = t("settings:isUnavailableInTheProviderPicker", {

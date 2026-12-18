@@ -44,11 +44,6 @@ export type SettingsNavGroupId =
   | "workspace"
   | "system";
 
-/**
- * Deep-link scroll targets inside settings panels. Each id is shared by its DOM owner and callers
- * that navigate with `?target=…`; the settings route resolves every target after the active panel
- * mounts.
- */
 export const SETTINGS_TARGETS = {
   providerUpdates: "provider-updates",
   providerInstalls: "provider-installs",
@@ -95,20 +90,11 @@ export type SettingsNavItem = {
   group: SettingsNavGroupId;
   label: string;
   description: string;
-  /** Basename of a SVG under `/central-icons-reversed`. */
   icon: string;
   eyebrow: string;
-  /**
-   * Maturity label shown beside the section name, in the sidebar and on the
-   * panel's own heading. Absent for a settled feature; one source so the two
-   * places can never disagree about what is still in beta.
-   */
   badge?: string;
 };
 
-// Keep English source keys here: callers translate at render time, while section/row ids stay stable.
-// The pinned group (Profile, Accounts) sits above every titled group and has no visible
-// heading, the way an account row tops a system settings sidebar.
 export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
   id: SettingsNavGroupId;
   label: string;
@@ -123,13 +109,11 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
   { id: "system", label: "common:themeOptions_system" },
 ] as const;
 
-/** Sections that exist only where their Beta-only feature is on. */
 const SETTINGS_SECTION_BETA_FEATURES: Partial<Record<SettingsSectionId, string>> = {
   connectors: MCP_CONNECTORS_BETA_FEATURE,
   mates: MATES_BETA_FEATURE,
 };
 
-/** False for a Beta-only section on Stable: no nav entry, search result, or deep link. */
 export function isSettingsSectionAvailable(
   section: SettingsSectionId,
   isOn: (feature: string) => boolean = isBetaFeatureOn,
@@ -325,12 +309,6 @@ export const SETTINGS_NAV_ITEMS: readonly SettingsNavItem[] = ALL_SETTINGS_NAV_I
   (item) => isSettingsSectionAvailable(item.id),
 );
 
-/**
- * Stable DOM id for a settings row, derived from its (string) title. Shared by the row that
- * renders the anchor and by the search index that deep-links to it via `?target=…`, so the
- * two can't drift. Panels stay mounted and render null while inactive, so the slug only needs
- * to be unique within a section.
- */
 export function settingRowAnchorId(title: string): string {
   const slug = title
     .toLowerCase()
@@ -339,16 +317,10 @@ export function settingRowAnchorId(title: string): string {
   return `setting-${slug}`;
 }
 
-/** Stable scroll target for one account's row on the Accounts page. */
 export function providerAccountAnchorId(instanceId: string): string {
   return `setting-account-${instanceId.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
 }
 
-/**
- * Route search for opening a settings page (optionally scrolled to a row). Page-scoped keys
- * — an open account, a provider filter — belong to the page they were opened on, so moving
- * to any page clears them.
- */
 export function settingsPageSearch(section: SettingsSectionId | undefined, target?: string) {
   return {
     section: section === "general" ? undefined : section,
@@ -358,7 +330,6 @@ export function settingsPageSearch(section: SettingsSectionId | undefined, targe
   };
 }
 
-/** Stable scroll target for one provider's card on the Accounts page. */
 export function providerAccountsSectionId(provider: string): string {
   return `accounts-${provider.toLowerCase()}`;
 }
@@ -379,7 +350,6 @@ export function normalizeSettingsSection(value: unknown): SettingsSectionId {
   );
 }
 
-/** Sections whose state lives on the computer that runs the agents, so Settings can open them on a connected computer. */
 const HOST_SETTINGS_SECTIONS: ReadonlySet<SettingsSectionId> = new Set([
   "accounts",
   "worktrees",
