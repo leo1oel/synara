@@ -185,6 +185,7 @@ const ANTIGRAVITY_TURN_IDLE_TIMEOUT_MS = resolveAcpTurnIdleTimeoutMs({
 // `agy acp` keeps working after end_turn when a background command finishes, reporting and replying again; the turn waits for quiet.
 const ANTIGRAVITY_BACKGROUND_QUIET_MS = 2_500;
 const ANTIGRAVITY_BACKGROUND_POLL_MS = 250;
+const ANTIGRAVITY_CHILD_WORK_OBSERVE_INTERVAL_MS = 5_000;
 const ANTIGRAVITY_BACKGROUND_MAX_WAIT_MS = 30 * 60_000;
 
 export const takeAntigravitySynaraHarnessPolicyTextPart = (
@@ -195,6 +196,14 @@ export const takeAntigravitySynaraHarnessPolicyTextPart = (
     provider: PROVIDER,
     scopedGatewayConnectionAvailable,
   });
+
+// While `session/prompt` is open and agy waits on its own background shell or subagents it sends no ACP updates, so the idle watchdog must see that work itself.
+const hasAntigravityBackgroundWork = (ctx: {
+  readonly runningToolCallIds: ReadonlySet<string>;
+  readonly subagentChildren: ReadonlyMap<string, ReadonlyArray<AntigravityChildWork>>;
+}) =>
+  ctx.runningToolCallIds.size > 0 ||
+  [...ctx.subagentChildren.values()].some((children) => children.some((child) => child.atWork));
 
 export interface AntigravityAdapterDependencies extends TurnIdlePolicy {
   readonly makeRuntime?: typeof makeAntigravityAcpRuntime;
@@ -673,6 +682,41 @@ export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependenc
         );
       });
 
+    const scanSubagentChildren = (ctx: AntigravitySessionContext, turnId: TurnId) =>
+      Effect.gen(function* () {
+        const children = yield* readAntigravityChildWork({
+          profile: ctx.antigravityProfile,
+          sessionId: ctx.acpSessionId,
+          toolCallIds: new Set(ctx.subagentCalls.keys()),
+        }).pipe(Effect.timeoutOption(1_000));
+        if (ctx.activeTurnId !== turnId || ctx.stopped || ctx.pendingTurnInterrupted) {
+          return undefined;
+        }
+        const observed = Option.getOrUndefined(children);
+        if (!observed) return undefined;
+        const previous = ctx.subagentChildren;
+        ctx.subagentChildren = observed.children;
+        for (const [id, current] of observed.children) {
+          if (JSON.stringify(current) === JSON.stringify(previous.get(id))) continue;
+          const call = ctx.subagentCalls.get(id);
+          if (call) {
+            ctx.lastTurnActivityAt = Date.now();
+            yield* emitToolCall(ctx, call.toolCall, turnId, call.rawPayload);
+          }
+        }
+        return observed;
+      });
+
+    const forkAntigravityChildWorkObserver = (ctx: AntigravitySessionContext, turnId: TurnId) =>
+      Effect.gen(function* () {
+        while (ctx.activeTurnId === turnId && !ctx.stopped) {
+          yield* Effect.sleep(ANTIGRAVITY_CHILD_WORK_OBSERVE_INTERVAL_MS);
+          // The background wait scans on its own cadence once the prompt has returned.
+          if (ctx.backgroundWaitTurnId === turnId) return;
+          if (ctx.subagentCalls.size > 0) yield* scanSubagentChildren(ctx, turnId);
+        }
+      }).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(ctx.scope));
+
     const awaitBackgroundCommands = (
       ctx: AntigravitySessionContext,
       turnId: TurnId,
@@ -686,27 +730,12 @@ export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependenc
         while (ctx.activeTurnId === turnId && !ctx.stopped) {
           if (ctx.pendingTurnInterrupted) return;
           if (Date.now() >= nextChildScanAt && ctx.subagentCalls.size > 0) {
-            const children = yield* readAntigravityChildWork({
-              profile: ctx.antigravityProfile,
-              sessionId: ctx.acpSessionId,
-              toolCallIds: new Set(ctx.subagentCalls.keys()),
-            }).pipe(Effect.timeoutOption(1_000));
+            const observed = yield* scanSubagentChildren(ctx, turnId);
             nextChildScanAt = Date.now() + 1_000;
             if (ctx.activeTurnId !== turnId || ctx.stopped || ctx.pendingTurnInterrupted) return;
-            const observed = Option.getOrUndefined(children);
             if (observed) {
               if (waking !== observed.waking) ctx.lastTurnActivityAt = Date.now();
               waking = observed.waking;
-              const previous = ctx.subagentChildren;
-              ctx.subagentChildren = observed.children;
-              for (const [id, current] of observed.children) {
-                if (JSON.stringify(current) === JSON.stringify(previous.get(id))) continue;
-                const call = ctx.subagentCalls.get(id);
-                if (call) {
-                  ctx.lastTurnActivityAt = Date.now();
-                  yield* emitToolCall(ctx, call.toolCall, turnId, call.rawPayload);
-                }
-              }
             }
           }
           const childrenAtWork = [...ctx.subagentChildren.values()].some((children) =>
@@ -1764,12 +1793,13 @@ export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependenc
             turnId,
             idleTimeoutMs,
             currentIdleTimeoutMs: () =>
-              ctx.backgroundWaitTurnId === turnId
+              ctx.backgroundWaitTurnId === turnId || hasAntigravityBackgroundWork(ctx)
                 ? ANTIGRAVITY_BACKGROUND_MAX_WAIT_MS + idleTimeoutMs
                 : idleTimeoutMs,
             checkIntervalMs: ANTIGRAVITY_TURN_WATCHDOG_INTERVAL_MS,
             onIdleTimeout: (idleMs) => failTurnAsTimedOut(ctx, turnId, idleMs),
           });
+          yield* forkAntigravityChildWorkObserver(ctx, turnId);
         }
 
         return {
