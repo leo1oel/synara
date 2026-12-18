@@ -1276,7 +1276,6 @@ describe("deriveMessagesTimelineRows", () => {
     ...extra,
   ];
 
-
   describe("steering replies", () => {
     it("keeps the answer out of the closing block's folded items", () => {
       const rows = deriveMessagesTimelineRows({
