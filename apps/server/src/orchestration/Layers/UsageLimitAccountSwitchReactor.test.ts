@@ -169,7 +169,14 @@ const fixture = (
             if (options.handoff !== "fails") {
               model = {
                 ...model,
-                threads: [{ ...model.threads[0]!, modelSelection: command.modelSelection! }],
+                threads: [
+                  {
+                    ...model.threads[0]!,
+                    modelSelection: command.modelSelection!,
+                    // The wait-for-reset recovery cancels itself on any selection change, marking the turn stopped.
+                    usageLimitRecoveryCancelledTurnId: refusedTurn,
+                  },
+                ],
               };
             }
             const publishOutcome = publishActivity(
