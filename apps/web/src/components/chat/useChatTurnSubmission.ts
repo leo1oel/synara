@@ -1,0 +1,1092 @@
+import { withQuote } from "~/lib/replyQuote";
+import type { ThreadId } from "@synara/contracts";
+import { flushWorkspaceEditors } from "~/lib/workspaceEditorSession";
+import { resolveComputerInvocationMode } from "@synara/shared/computerInvocation";
+import { resolveComputerControlDefault } from "~/computerControlMode";
+import { projectFoldersSessionIssue } from "@synara/shared/projectFolders";
+import {
+  prepareComputerPermissionGuide,
+  readLocalComputerPermissionBridge,
+} from "~/lib/computerProvisioning";
+import { useCallback, useLayoutEffect, useRef } from "react";
+import { hasActiveComposerSend } from "~/lib/composerSendOwnership";
+import { hasActiveDraftThreadDispatch } from "~/lib/draftThreadDispatch";
+import { COMPOSER_TURN_UNCERTAIN, settlePendingComposerTurn } from "~/lib/composerTurnSettlement";
+import {
+  appendLatticeHostContextToPrompt,
+  consumeDispatchedLatticeHostSelection,
+  refreshLatticeHostContextForSend,
+} from "../../lib/latticeHostContext";
+import {
+  filterPromptProviderMentionReferences,
+  filterPromptSkillReferences,
+} from "~/lib/composerMentions";
+import { resolveProviderSendAvailabilityWithRefresh } from "~/lib/providerAvailability";
+import { newMessageId, randomUUID } from "~/lib/utils";
+import { readNativeApi } from "~/nativeApi";
+import { cloneComposerImageAttachment } from "../../composerDraftDomain";
+import {
+  stageQueuedComposerImageBlobs,
+  useComposerDraftStore,
+  type QueuedComposerChatTurn,
+} from "../../composerDraftStore";
+import { appendAssistantSelectionsToPrompt } from "../../lib/assistantSelections";
+import { appendBrowserAnnotationsToPrompt } from "../../lib/browserAnnotations";
+import { appendPastedTextsToPrompt } from "../../lib/composerPastedText";
+import {
+  SAVED_COMPOSER_IMAGE_RESTORE_ERROR,
+  findPendingBlobComposerAttachments,
+  formatOutgoingComposerPrompt,
+  hydratePendingBlobComposerAttachments,
+  stageUploadComposerAttachments,
+} from "../../lib/composerSend";
+import { appendFileCommentsToPrompt } from "../../lib/fileComments";
+import { appendPullRequestContextsToPrompt } from "../../lib/pullRequestContext";
+import { prepareQueuedComposerResumeAfterSend } from "../../lib/queuedComposerDrain";
+import {
+  IMAGE_ONLY_BOOTSTRAP_PROMPT,
+  appendTerminalContextsToPrompt,
+} from "../../lib/terminalContext";
+import { setPendingUserInputCustomAnswer } from "../../pendingUserInput";
+import { resolvePlanFollowUpSubmission } from "../../proposedPlan";
+import { buildSourceProposedPlanReference } from "../../session-logic";
+import {
+  buildBlockedComposerSendToastCopy,
+  buildExpiredTerminalContextToastCopy,
+  createWorktreeSetupResolution,
+  deriveComposerSendState,
+  queuedChatTurnDispatchFields,
+  queuedPlanFollowUpDispatchFields,
+  resolveBlockedComposerSendReason,
+  resolveComposerSendDispatchMode,
+  resolveEnvironmentPanelPreferenceAfterFirstSend,
+  resolveQueuedTurnDispatchSettings,
+  turnNeedsProviderHandoff,
+  type BlockedComposerSendReason,
+} from "../ChatView.logic";
+import { toastManager } from "../ui/toast";
+import type { ChatTurnSubmissionInput } from "./chatSendTypes";
+import { handleChatAutomationSend } from "./handleChatAutomationSend";
+import { prepareChatSendWorkspace } from "./prepareChatSendWorkspace";
+import {
+  buildQueuedComposerPreviewText,
+  composerPromptStillMatchesRestoredQueuedDraft,
+} from "./queuedComposerPreview";
+import { resolveChatPromptCaptures } from "./resolveChatPromptCaptures";
+import { useChatTurnExecution } from "./useChatTurnExecution";
+import { useStore } from "../../store";
+import { getThreadFromState } from "../../threadDerivation";
+
+const QUEUED_DRAFT_CONTENT_FIELDS = [
+  "prompt",
+  "promptHistorySavedDraft",
+  "images",
+  "files",
+  "assistantSelections",
+  "browserAnnotations",
+  "fileComments",
+  "terminalContexts",
+  "pastedTexts",
+  "pullRequestContexts",
+  "skills",
+  "mentions",
+  "restoredSourceProposedPlan",
+] as const;
+
+function notifyBlockedComposerSend(threadId: ThreadId, reason: BlockedComposerSendReason): void {
+  const copy = buildBlockedComposerSendToastCopy(reason);
+  toastManager.add({
+    id: `composer-send-blocked:${threadId}`,
+    type: copy.type,
+    title: copy.title,
+    description: copy.description,
+  });
+}
+
+export function useChatTurnSubmission(input: ChatTurnSubmissionInput) {
+  const {
+    threadId,
+    hasLiveTurn,
+    mateFollowUpMode: mateFollowUpModeOption,
+    canSendWithProviderHandoff,
+    lateComposerSendHandlersRef,
+    activeThread,
+    isConnecting,
+    sendPreflightInFlightRef,
+    sendInFlightRef,
+    composerReplyQuoteRef,
+    showPlanFollowUpPrompt,
+    activeProposedPlan,
+    canQueueFollowUp,
+    clearComposerInput,
+    scheduleComposerFocus,
+    activeProject,
+    threadWorkspaceCwd,
+    refreshProviderStatuses,
+    isServerThread,
+    hasNativeUserMessages,
+    chatWorkspaceRoot,
+    isHomeChatContainer,
+    isGroupContainer,
+    resolvedThreadWorktreePath,
+    resolvedThreadWorkingDirectory,
+    currentActiveGitBranch,
+    isContainerLandingProject,
+    syncServerShellSnapshot,
+    gitBranchSourceCwd,
+    setStoreThreadError,
+    queryClient,
+    isCenteredEmptyLanding,
+    setEnvironmentPanelPreferenceOpen,
+    environmentPanelPreferenceOpen,
+    setTailAnchor,
+    setThreadError,
+    setComposerHighlightedItemId,
+    settings,
+    isVoiceTranscribing,
+    waitForPendingComposerImages,
+    turnDispatchSettings,
+    computerControlChangeSequence,
+    armTranscriptAutoFollow,
+    tailAnchorScrollInFlightRef,
+    providerStatuses,
+    setOptimisticUserMessages,
+  } = input;
+  const {
+    isAwaitingTurnStart,
+    isSendBusy,
+    worktreeSetupResolutionRef,
+    setWorktreeSetupPendingAction,
+    beginLocalDispatch,
+  } = input.localDispatchState;
+  const {
+    activePendingProgress,
+    activePendingUserInputKey,
+    pendingUserInputAnswersByRequestIdRef,
+    setPendingUserInputAnswersByRequestId,
+  } = input.pendingInteractions;
+  const {
+    composerEditorRef,
+    promptRef,
+    composerImages,
+    composerFiles,
+    composerAssistantSelections,
+    composerBrowserAnnotations,
+    composerFileComments,
+    composerTerminalContexts,
+    composerPastedTexts,
+    composerPullRequestContexts,
+    restoredQueuedSourceProposedPlanRef,
+    enqueueQueuedComposerTurn,
+    setComposerDraftPrompt,
+    setComposerTrigger,
+    clearProjectDraftThreadId,
+    setDraftThreadContext,
+    promptHistoryNavigationRef,
+    applyingPromptHistoryNavigationRef,
+    expectedPromptHistoryPromptRef,
+    clearComposerDraftContent,
+    setComposerDraftInteractionMode,
+    setComposerCursor,
+  } = input.draftState;
+  const { selectedComposerSkillsRef, selectedComposerMentionsRef } = input.composerReferences;
+  const { selectedProvider, selectedModel, selectedPromptEffort } = input.providerModels;
+  const {
+    pendingAutomationConversationRef,
+    setPendingAutomationConversation,
+    pendingAutomationConversation,
+    activeThreadIdRef,
+    hasLiveTurnRef,
+    automationProjects,
+    setAutomationDraftWarningContext,
+    setAutomationDraftForm,
+    setAutomationDraftWarnings,
+    setAcknowledgedAutomationWarnings,
+    setAutomationDraftOpen,
+  } = input.automationState;
+  const { prepareAutomationFormForCreate, createAutomationFromForm } = input.automationCreation;
+  // Defaulted here, not in the parameter list: the React Compiler bails out on that pattern.
+  const mateFollowUpMode = mateFollowUpModeOption ?? null;
+  const anchorSentMessagesToTopRef = useRef(settings.anchorSentMessagesToTop);
+  useLayoutEffect(() => {
+    anchorSentMessagesToTopRef.current = settings.anchorSentMessagesToTop;
+  }, [settings.anchorSentMessagesToTop]);
+
+  const executePreparedTurn = useChatTurnExecution(input);
+
+  const onSend = useCallback(
+    async (
+      e?: { preventDefault: () => void },
+      requestedDispatchMode?: "queue" | "steer",
+      queuedTurn?: QueuedComposerChatTurn,
+    ): Promise<boolean> => {
+      const dispatchMode = resolveComposerSendDispatchMode({
+        mateFollowUpMode,
+        requestedDispatchMode,
+        isQueuedTurn: queuedTurn !== undefined,
+        hasLiveTurn,
+        turnStarting: isAwaitingTurnStart,
+        behavior: settings.followUpBehavior,
+      });
+      e?.preventDefault();
+      const api = readNativeApi();
+      const lateSendHandlers = lateComposerSendHandlersRef.current;
+      if (
+        !api ||
+        !lateSendHandlers ||
+        !activeThread ||
+        activeThread.sidechatExpiredAt ||
+        isVoiceTranscribing
+      ) {
+        return false;
+      }
+      const sendInFlight =
+        hasActiveComposerSend(activeThread.id) ||
+        hasActiveDraftThreadDispatch(activeThread.id) ||
+        isSendBusy ||
+        sendPreflightInFlightRef.current ||
+        sendInFlightRef.current;
+      if (sendInFlight || isConnecting) {
+        const blockedReason = resolveBlockedComposerSendReason({
+          sendInFlight,
+          sessionStarting: isConnecting,
+          hasComposerContent:
+            (composerEditorRef.current?.readSnapshot().value ?? promptRef.current).trim().length >
+              0 ||
+            composerImages.length > 0 ||
+            composerFiles.length > 0,
+        });
+        if (blockedReason !== null && !queuedTurn) {
+          notifyBlockedComposerSend(activeThread.id, blockedReason);
+        }
+        return false;
+      }
+      sendPreflightInFlightRef.current = true;
+      const previous = await settlePendingComposerTurn(
+        api,
+        activeThread.id,
+        queuedTurn?.id,
+      ).finally(() => {
+        sendPreflightInFlightRef.current = false;
+      });
+      if (previous.status === "unknown") {
+        setThreadError(activeThread.id, COMPOSER_TURN_UNCERTAIN);
+        return false;
+      }
+      if (previous.status === "accepted") {
+        setThreadError(activeThread.id, null);
+        return queuedTurn !== undefined && previous.queuedTurnId === queuedTurn.id;
+      }
+      const hasPendingCacheReview = () =>
+        getThreadFromState(useStore.getState(), activeThread.id)?.claudeCacheReview != null;
+      if (hasPendingCacheReview()) return false;
+      const resumeQueueAfterSend =
+        !queuedTurn || dispatchMode === "steer"
+          ? prepareQueuedComposerResumeAfterSend(activeThread.id)
+          : undefined;
+      sendPreflightInFlightRef.current = true;
+      const editorSaved = await flushWorkspaceEditors(
+        queryClient,
+        threadWorkspaceCwd ?? chatWorkspaceRoot,
+      ).catch(() => false);
+      sendPreflightInFlightRef.current = false;
+      if (!editorSaved) {
+        setThreadError(
+          threadId,
+          "Could not save editor changes. Resolve the save error before sending; your prompt and file draft are preserved.",
+        );
+        return false;
+      }
+      if (!queuedTurn) {
+        sendPreflightInFlightRef.current = true;
+        const imagesReady = await waitForPendingComposerImages();
+        sendPreflightInFlightRef.current = false;
+        if (!imagesReady) return false;
+      }
+      if (
+        !activePendingProgress &&
+        (!queuedTurn ||
+          turnNeedsProviderHandoff({
+            thread: activeThread,
+            modelSelection: queuedTurn.modelSelection,
+          })) &&
+        canSendWithProviderHandoff?.(queuedTurn?.modelSelection) === false
+      ) {
+        return false;
+      }
+      if (hasPendingCacheReview()) return false;
+      if (activePendingProgress) {
+        const activeQuestion = activePendingProgress.activeQuestion;
+        const liveComposerSnapshot = composerEditorRef.current?.readSnapshot() ?? null;
+        const livePendingAnswerText = liveComposerSnapshot?.value ?? promptRef.current;
+        const currentDraftAnswer =
+          activePendingUserInputKey && activeQuestion
+            ? pendingUserInputAnswersByRequestIdRef.current[activePendingUserInputKey]?.[
+                activeQuestion.id
+              ]
+            : undefined;
+        const answerOverrides =
+          activeQuestion && livePendingAnswerText.trim().length > 0
+            ? {
+                [activeQuestion.id]: setPendingUserInputCustomAnswer(
+                  currentDraftAnswer,
+                  livePendingAnswerText,
+                ),
+              }
+            : undefined;
+        if (activePendingUserInputKey && answerOverrides) {
+          const nextRequestAnswers = {
+            ...pendingUserInputAnswersByRequestIdRef.current[activePendingUserInputKey],
+            ...answerOverrides,
+          };
+          pendingUserInputAnswersByRequestIdRef.current = {
+            ...pendingUserInputAnswersByRequestIdRef.current,
+            [activePendingUserInputKey]: nextRequestAnswers,
+          };
+          setPendingUserInputAnswersByRequestId((existing) => ({
+            ...existing,
+            [activePendingUserInputKey]: nextRequestAnswers,
+          }));
+        }
+        return lateSendHandlers.advanceActivePendingUserInput(answerOverrides);
+      }
+      const queuedChatTurn = queuedTurn ?? null;
+      let dispatchSettings = resolveQueuedTurnDispatchSettings(
+        turnDispatchSettings,
+        queuedChatTurn,
+      );
+      const computerControlSequenceForSend = computerControlChangeSequence.current;
+      const liveComposerSnapshot =
+        queuedChatTurn === null ? (composerEditorRef.current?.readSnapshot() ?? null) : null;
+      const liveDraftForSend = useComposerDraftStore.getState().draftsByThreadId[activeThread.id];
+      let promptForSend =
+        queuedChatTurn?.prompt ?? liveComposerSnapshot?.value ?? promptRef.current;
+      const replyQuote = queuedChatTurn === null ? (composerReplyQuoteRef?.current ?? null) : null;
+      if (replyQuote && promptForSend.trim()) promptForSend = withQuote(promptForSend, replyQuote);
+      if (queuedChatTurn === null) {
+        const mode = resolveComputerInvocationMode({
+          messageText: promptForSend,
+          enableComputerControl: resolveComputerControlDefault(settings.computerControlEnabled),
+        });
+        dispatchSettings = {
+          ...dispatchSettings,
+          computerControlMode: mode,
+          enableComputerControl: mode !== "off",
+        };
+      }
+      let composerImagesForSend =
+        queuedChatTurn?.images ?? liveDraftForSend?.images ?? composerImages;
+      if (queuedChatTurn === null) {
+        const pendingBlobAttachments = findPendingBlobComposerAttachments({
+          persistedAttachments: liveDraftForSend?.persistedAttachments ?? [],
+          images: composerImagesForSend,
+        });
+        if (pendingBlobAttachments.length > 0) {
+          const hydratedPendingImages =
+            await hydratePendingBlobComposerAttachments(pendingBlobAttachments);
+          if (hydratedPendingImages.length !== pendingBlobAttachments.length) {
+            for (const image of hydratedPendingImages) URL.revokeObjectURL(image.previewUrl);
+            setThreadError(activeThread.id, SAVED_COMPOSER_IMAGE_RESTORE_ERROR);
+            return false;
+          }
+          composerImagesForSend = [...composerImagesForSend, ...hydratedPendingImages];
+        }
+      }
+      const composerFilesForSend = queuedChatTurn?.files ?? composerFiles;
+      if (hasPendingCacheReview()) return false;
+      const composerAssistantSelectionsForSend =
+        queuedChatTurn?.assistantSelections ?? composerAssistantSelections;
+      const composerBrowserAnnotationsForSend =
+        queuedChatTurn?.browserAnnotations ?? composerBrowserAnnotations;
+      const composerFileCommentsForSend = queuedChatTurn?.fileComments ?? composerFileComments;
+      const composerTerminalContextsForSend =
+        queuedChatTurn?.terminalContexts ?? composerTerminalContexts;
+      const composerPastedTextsForSend = queuedChatTurn?.pastedTexts ?? composerPastedTexts;
+      const composerPullRequestContextsForSend =
+        queuedChatTurn?.pullRequestContexts ?? composerPullRequestContexts;
+      const selectedComposerSkillsForSend =
+        queuedChatTurn?.skills ?? selectedComposerSkillsRef.current;
+      const selectedComposerMentionsForSend =
+        queuedChatTurn?.mentions ?? selectedComposerMentionsRef.current;
+      const selectedProviderForSend = queuedChatTurn?.selectedProvider ?? selectedProvider;
+      const selectedModelForSend = queuedChatTurn?.selectedModel ?? selectedModel;
+      const selectedPromptEffortForSend =
+        queuedChatTurn?.selectedPromptEffort ?? selectedPromptEffort;
+      const selectedModelSelectionForSend = dispatchSettings.modelSelection;
+      const providerOptionsForDispatchForSend = dispatchSettings.providerOptions;
+      const runtimeModeForSend = dispatchSettings.runtimeMode;
+      let interactionModeForSend = dispatchSettings.interactionMode;
+      const envModeForSend = dispatchSettings.envMode;
+      const {
+        trimmedPrompt: trimmed,
+        sendableTerminalContexts: sendableComposerTerminalContexts,
+        expiredTerminalContextCount,
+        sendablePastedTexts: sendableComposerPastedTexts,
+        sendablePullRequestContexts: sendableComposerPullRequestContexts,
+        hasSendableContent,
+      } = deriveComposerSendState({
+        prompt: promptForSend,
+        imageCount: composerImagesForSend.length,
+        fileCount: composerFilesForSend.length,
+        assistantSelectionCount: composerAssistantSelectionsForSend.length,
+        browserAnnotationCount: composerBrowserAnnotationsForSend.length,
+        fileCommentCount: composerFileCommentsForSend.length,
+        terminalContexts: composerTerminalContextsForSend,
+        pastedTexts: composerPastedTextsForSend,
+        pullRequestContexts: composerPullRequestContextsForSend,
+      });
+      let trimmedPromptForSend = trimmed;
+      const restoredQueuedPlanDraftSource =
+        queuedChatTurn === null &&
+        restoredQueuedSourceProposedPlanRef.current?.threadId === activeThread.id &&
+        composerPromptStillMatchesRestoredQueuedDraft(
+          restoredQueuedSourceProposedPlanRef.current.restoredPrompt,
+          promptForSend,
+        )
+          ? restoredQueuedSourceProposedPlanRef.current
+          : null;
+      const isLivePlanFollowUpSubmission =
+        queuedChatTurn === null &&
+        restoredQueuedPlanDraftSource === null &&
+        showPlanFollowUpPrompt &&
+        activeProposedPlan !== null;
+      const hasStructuredPlanFollowUpContent =
+        composerImagesForSend.length > 0 ||
+        composerFilesForSend.length > 0 ||
+        composerAssistantSelectionsForSend.length > 0 ||
+        composerBrowserAnnotationsForSend.length > 0 ||
+        composerFileCommentsForSend.length > 0 ||
+        sendableComposerTerminalContexts.length > 0 ||
+        sendableComposerPastedTexts.length > 0;
+      if (isLivePlanFollowUpSubmission) {
+        const followUp = resolvePlanFollowUpSubmission({
+          draftText: trimmed,
+          planMarkdown: activeProposedPlan.planMarkdown,
+        });
+        if (hasStructuredPlanFollowUpContent) {
+          promptForSend = followUp.text;
+          interactionModeForSend = followUp.interactionMode;
+          trimmedPromptForSend = followUp.text.trim();
+        } else {
+          if (canQueueFollowUp && dispatchMode === "queue") {
+            clearComposerInput(activeThread.id);
+            scheduleComposerFocus();
+            enqueueQueuedComposerTurn(activeThread.id, {
+              id: randomUUID(),
+              kind: "plan-follow-up",
+              createdAt: new Date().toISOString(),
+              previewText: followUp.text.trim(),
+              text: followUp.text,
+              interactionMode: followUp.interactionMode,
+              selectedProvider,
+              selectedModel,
+              selectedPromptEffort,
+              ...queuedPlanFollowUpDispatchFields(turnDispatchSettings),
+            });
+            return true;
+          }
+          clearComposerInput(activeThread.id);
+          scheduleComposerFocus();
+          return lateSendHandlers.submitPlanFollowUp({
+            text: followUp.text,
+            interactionMode: followUp.interactionMode,
+            dispatchMode,
+            ...(resumeQueueAfterSend ? { resumeQueueAfterSend } : {}),
+          });
+        }
+      }
+      const hasNoStructuredComposerContext =
+        composerImagesForSend.length === 0 &&
+        composerFilesForSend.length === 0 &&
+        composerAssistantSelectionsForSend.length === 0 &&
+        composerBrowserAnnotationsForSend.length === 0 &&
+        composerFileCommentsForSend.length === 0 &&
+        sendableComposerTerminalContexts.length === 0 &&
+        sendableComposerPastedTexts.length === 0 &&
+        selectedComposerMentionsForSend.length === 0;
+      const hasPromptOnlySendableContent = hasNoStructuredComposerContext;
+      const handledSlashCommand = await lateSendHandlers.handleStandaloneSlashCommand(
+        trimmedPromptForSend,
+        { promptOnly: hasPromptOnlySendableContent },
+      );
+      if (typeof handledSlashCommand === "object") {
+        promptForSend = handledSlashCommand.prompt;
+        trimmedPromptForSend = handledSlashCommand.prompt.trim();
+      } else if (handledSlashCommand) {
+        pendingAutomationConversationRef.current = null;
+        setPendingAutomationConversation(null);
+        return true;
+      }
+      const sourceProposedPlanForSend =
+        queuedChatTurn?.sourceProposedPlan ??
+        restoredQueuedPlanDraftSource?.sourceProposedPlan ??
+        (isLivePlanFollowUpSubmission && activeProposedPlan && interactionModeForSend === "default"
+          ? buildSourceProposedPlanReference({
+              threadId: activeThread.id,
+              proposedPlan: activeProposedPlan,
+            })
+          : undefined);
+      if (hasPendingCacheReview()) return false;
+      if (!hasSendableContent) {
+        if (expiredTerminalContextCount > 0) {
+          const toastCopy = buildExpiredTerminalContextToastCopy(
+            expiredTerminalContextCount,
+            "empty",
+          );
+          toastManager.add({
+            type: "warning",
+            title: toastCopy.title,
+            description: toastCopy.description,
+          });
+        }
+        return false;
+      }
+      if (!activeProject) {
+        if (queuedChatTurn === null) notifyBlockedComposerSend(activeThread.id, "no-project");
+        return false;
+      }
+      if (queuedChatTurn === null && !isLivePlanFollowUpSubmission) {
+        const handled = await handleChatAutomationSend({
+          threadId,
+          pendingAutomationConversation,
+          trimmedPromptForSend,
+          threadWorkspaceCwd,
+          activeProject,
+          api,
+          activeThreadIdRef,
+          pendingAutomationConversationRef,
+          hasLiveTurn,
+          hasLiveTurnRef,
+          hasPromptOnlySendableContent,
+          promptRef,
+          setComposerDraftPrompt,
+          activeThread,
+          setComposerTrigger,
+          armTranscriptAutoFollow,
+          setPendingAutomationConversation,
+          automationProjects,
+          selectedModelSelectionForSend,
+          setAutomationDraftWarningContext,
+          setAutomationDraftForm,
+          setAutomationDraftWarnings,
+          setAcknowledgedAutomationWarnings,
+          setAutomationDraftOpen,
+          prepareAutomationFormForCreate,
+          createAutomationFromForm,
+          providerOptionsForDispatchForSend,
+        });
+        if (handled) return true;
+      }
+      if (hasPendingCacheReview()) return false;
+      if (dispatchSettings.computerControlMode === "request") {
+        const appSnap = readLocalComputerPermissionBridge();
+        const activeThreadBeforeCheck = activeThreadIdRef.current;
+        const draftBeforeCheck = promptRef.current;
+        sendPreflightInFlightRef.current = true;
+        const ready = await prepareComputerPermissionGuide({
+          ...(appSnap
+            ? {
+                getPermissionState: appSnap.getState,
+                startPermissionSetup: appSnap.startPermissionSetup,
+              }
+            : {}),
+          isCurrent: () =>
+            activeThreadIdRef.current === activeThreadBeforeCheck &&
+            computerControlChangeSequence.current === computerControlSequenceForSend &&
+            (queuedChatTurn !== null || promptRef.current === draftBeforeCheck),
+        })
+          .catch((error) => {
+            toastManager.add({
+              type: "error",
+              title: "Computer permission setup could not start",
+              description: String(error),
+            });
+            return false;
+          })
+          .finally(() => {
+            sendPreflightInFlightRef.current = false;
+          });
+        if (!ready) return false;
+      }
+      sendPreflightInFlightRef.current = true;
+      const sendProviderAvailability = await resolveProviderSendAvailabilityWithRefresh({
+        provider: selectedModelSelectionForSend.provider,
+        instanceId: selectedModelSelectionForSend.instanceId,
+        statuses: providerStatuses,
+        refreshStatuses: () => refreshProviderStatuses({ silent: true }),
+      }).finally(() => {
+        sendPreflightInFlightRef.current = false;
+      });
+      if (!sendProviderAvailability.usable) {
+        toastManager.add({
+          type: "error",
+          title: sendProviderAvailability.unavailableReason,
+        });
+        return false;
+      }
+      const projectFolderIssue =
+        (activeProject.additionalFolders?.length ?? 0) > 0
+          ? projectFoldersSessionIssue({ provider: selectedModelSelectionForSend.provider })
+          : null;
+      if (projectFolderIssue !== null) {
+        toastManager.add({ type: "error", title: projectFolderIssue });
+        return false;
+      }
+      if (hasPendingCacheReview()) return false;
+
+      const captures = await resolveChatPromptCaptures({
+        api,
+        activeThread,
+        promptForSend,
+        composerImagesForSend,
+        composerFilesForSend,
+        composerAssistantSelectionsForSend,
+      });
+      composerImagesForSend = captures.composerImagesForSend;
+      if (hasPendingCacheReview()) return false;
+
+      if (canQueueFollowUp && dispatchMode === "queue" && queuedChatTurn === null) {
+        if (sendPreflightInFlightRef.current) return false;
+        const queuedTurnId = randomUUID();
+        sendPreflightInFlightRef.current = true;
+        const queuedImagesForPersistence = await stageQueuedComposerImageBlobs({
+          threadId: activeThread.id,
+          queuedTurnId,
+          images: composerImagesForSend,
+        })
+          .catch(() => {
+            setThreadError(
+              activeThread.id,
+              "Could not save queued images. Your draft is still available.",
+            );
+            return null;
+          })
+          .finally(() => {
+            sendPreflightInFlightRef.current = false;
+          });
+        if (queuedImagesForPersistence === null) return false;
+
+        const currentDraft = useComposerDraftStore.getState().draftsByThreadId[activeThread.id];
+        const draftIsUnchanged = QUEUED_DRAFT_CONTENT_FIELDS.every(
+          (field) => liveDraftForSend?.[field] === currentDraft?.[field],
+        );
+        enqueueQueuedComposerTurn(activeThread.id, {
+          id: queuedTurnId,
+          kind: "chat",
+          createdAt: new Date().toISOString(),
+          previewText: buildQueuedComposerPreviewText({
+            trimmedPrompt: trimmed,
+            images: queuedImagesForPersistence,
+            files: composerFilesForSend,
+            assistantSelections: composerAssistantSelectionsForSend,
+            browserAnnotations: composerBrowserAnnotationsForSend,
+            terminalContexts: sendableComposerTerminalContexts,
+            fileComments: composerFileCommentsForSend,
+            pastedTexts: sendableComposerPastedTexts,
+            pullRequestContexts: sendableComposerPullRequestContexts,
+          }),
+          prompt: promptForSend,
+          images: queuedImagesForPersistence,
+          files: composerFilesForSend,
+          assistantSelections: composerAssistantSelectionsForSend,
+          browserAnnotations: composerBrowserAnnotationsForSend,
+          fileComments: composerFileCommentsForSend,
+          terminalContexts: sendableComposerTerminalContexts,
+          pastedTexts: sendableComposerPastedTexts,
+          pullRequestContexts: sendableComposerPullRequestContexts,
+          skills: selectedComposerSkillsForSend,
+          mentions: selectedComposerMentionsForSend,
+          selectedProvider: selectedProviderForSend,
+          selectedModel: selectedModelForSend,
+          selectedPromptEffort: selectedPromptEffortForSend,
+          ...queuedChatTurnDispatchFields(dispatchSettings, sourceProposedPlanForSend),
+          envMode: envModeForSend,
+        });
+        setThreadError(activeThread.id, null);
+        if (draftIsUnchanged) {
+          if (activeThreadIdRef.current === activeThread.id) {
+            clearComposerInput(activeThread.id);
+            scheduleComposerFocus();
+          } else {
+            clearComposerDraftContent(activeThread.id);
+          }
+        }
+        return true;
+      }
+      sendPreflightInFlightRef.current = true;
+      const workspace = await prepareChatSendWorkspace({
+        activeThread,
+        isServerThread,
+        hasNativeUserMessages,
+        composerImagesForSend,
+        trimmedPromptForSend,
+        composerFilesForSend,
+        composerAssistantSelectionsForSend,
+        composerBrowserAnnotationsForSend,
+        sendableComposerTerminalContexts,
+        composerFileCommentsForSend,
+        sendableComposerPastedTexts,
+        selectedModelSelectionForSend,
+        selectedModelForSend,
+        activeProject,
+        chatWorkspaceRoot,
+        isHomeChatContainer,
+        isGroupContainer,
+        resolvedThreadWorktreePath,
+        runtimeModeForSend,
+        envModeForSend,
+        resolvedThreadWorkingDirectory,
+        currentActiveGitBranch,
+        isContainerLandingProject,
+        api,
+        syncServerShellSnapshot,
+        clearProjectDraftThreadId,
+        setDraftThreadContext,
+        gitBranchSourceCwd,
+        setStoreThreadError,
+        queryClient,
+      }).finally(() => {
+        sendPreflightInFlightRef.current = false;
+      });
+      if (workspace === false) return false;
+      if (sendInFlightRef.current || hasActiveComposerSend(activeThread.id)) return false;
+      if (hasPendingCacheReview()) return false;
+      const {
+        threadIdForSend,
+        title,
+        targetProjectIdForSend,
+        targetProjectKindForSend,
+        targetProjectCwdForSend,
+        targetProjectDefaultModelSelectionForSend,
+        nextRuntimeModeForSend,
+        nextThreadEnvMode,
+        nextThreadBranch,
+        nextThreadWorktreePath,
+        nextThreadWorkingDirectory,
+        nextAssociatedWorktreePath,
+        nextAssociatedWorktreeBranch,
+        nextAssociatedWorktreeRef,
+        shouldResumeSettledLocalThread,
+        currentActiveGitBranchForSend,
+        baseBranchForWorktree,
+        setupScriptForWorktree,
+        worktreeSetupScriptName,
+        worktreeCopiesLocalChanges,
+      } = workspace;
+      const messageIdForSend = newMessageId();
+      const worktreeSetupResolution = baseBranchForWorktree
+        ? createWorktreeSetupResolution()
+        : null;
+      worktreeSetupResolutionRef.current = worktreeSetupResolution;
+      if (worktreeSetupResolution) {
+        setWorktreeSetupPendingAction(null);
+      }
+
+      sendInFlightRef.current = true;
+      beginLocalDispatch({
+        expectedUserMessageId: messageIdForSend,
+        ...(baseBranchForWorktree
+          ? {
+              worktreeSetupStepId: "create-branch" as const,
+              setupScriptName: worktreeSetupScriptName,
+              copyLocalChanges: worktreeCopiesLocalChanges,
+            }
+          : {}),
+      });
+
+      const content = {
+        prompt: promptForSend,
+        images: [...composerImagesForSend],
+        files: [...composerFilesForSend],
+        assistantSelections: [...composerAssistantSelectionsForSend],
+        browserAnnotations: composerBrowserAnnotationsForSend.map((annotation) => ({
+          ...annotation,
+          source: { ...annotation.source },
+        })),
+        fileComments: [...composerFileCommentsForSend],
+        terminalContexts: [...sendableComposerTerminalContexts],
+        pastedTexts: [...sendableComposerPastedTexts],
+        pullRequestContexts: [...sendableComposerPullRequestContexts],
+        skills: [...selectedComposerSkillsForSend],
+        mentions: [...selectedComposerMentionsForSend],
+      };
+      const messageTextForSend = appendBrowserAnnotationsToPrompt(
+        appendPullRequestContextsToPrompt(
+          appendPastedTextsToPrompt(
+            appendFileCommentsToPrompt(
+              appendTerminalContextsToPrompt(
+                appendAssistantSelectionsToPrompt(promptForSend, content.assistantSelections),
+                content.terminalContexts,
+              ),
+              content.fileComments,
+            ),
+            content.pastedTexts,
+          ),
+          content.pullRequestContexts,
+        ),
+        content.browserAnnotations,
+        messageIdForSend,
+      );
+      const messageCreatedAt = new Date().toISOString();
+      const outgoingTextSeed =
+        messageTextForSend || (content.images.length > 0 ? IMAGE_ONLY_BOOTSTRAP_PROMPT : "");
+      const refreshedHostContext = await refreshLatticeHostContextForSend();
+      const outgoingMessageText = appendLatticeHostContextToPrompt(
+        formatOutgoingComposerPrompt({
+          provider: selectedProviderForSend,
+          model: selectedModelForSend,
+          effort: selectedPromptEffortForSend,
+          text: outgoingTextSeed,
+        }),
+        refreshedHostContext,
+      );
+      const mentionedSkillsForSend = filterPromptSkillReferences(
+        outgoingMessageText,
+        selectedComposerSkillsForSend,
+        selectedProviderForSend,
+      );
+      const mentionedPluginMentionsForSend = filterPromptProviderMentionReferences(
+        outgoingMessageText,
+        selectedComposerMentionsForSend,
+      );
+      const turnAttachmentsPromise = stageUploadComposerAttachments({
+        threadId: threadIdForSend,
+        images: content.images,
+        files: content.files,
+        assistantSelections: content.assistantSelections,
+      });
+      void turnAttachmentsPromise.catch(() => undefined);
+      const optimisticAttachments = [
+        ...content.assistantSelections,
+        ...content.images.map((image) => {
+          const preview = queuedChatTurn === null ? image : cloneComposerImageAttachment(image);
+          const sharesQueuedBlob =
+            queuedChatTurn !== null &&
+            preview.previewUrl === image.previewUrl &&
+            image.previewUrl.startsWith("blob:");
+          return {
+            type: "image" as const,
+            id: image.id,
+            name: image.name,
+            mimeType: image.mimeType,
+            sizeBytes: image.sizeBytes,
+            ...(sharesQueuedBlob ? {} : { previewUrl: preview.previewUrl }),
+          };
+        }),
+        ...content.files.map((file) => ({
+          type: "file" as const,
+          id: file.id,
+          name: file.name,
+          mimeType: file.mimeType,
+          sizeBytes: file.sizeBytes,
+        })),
+      ];
+      if (isCenteredEmptyLanding) {
+        setEnvironmentPanelPreferenceOpen(
+          resolveEnvironmentPanelPreferenceAfterFirstSend({
+            isCenteredEmptyLanding,
+            settingsDefaultOpen: settings.environmentPanelDefaultOpen,
+            currentPreferenceOpen: environmentPanelPreferenceOpen,
+          }),
+        );
+      }
+      setOptimisticUserMessages((existing) => [
+        ...existing,
+        {
+          id: messageIdForSend,
+          role: "user",
+          text: outgoingMessageText,
+          dispatchMode,
+          ...(queuedChatTurn === null ? {} : { queuedTurnId: queuedChatTurn.id }),
+          ...(optimisticAttachments.length > 0 ? { attachments: optimisticAttachments } : {}),
+          ...(mentionedSkillsForSend.length > 0 ? { skills: mentionedSkillsForSend } : {}),
+          ...(mentionedPluginMentionsForSend.length > 0
+            ? { mentions: mentionedPluginMentionsForSend }
+            : {}),
+          createdAt: messageCreatedAt,
+          streaming: false,
+          source: "native",
+        },
+      ]);
+      // Read the preference after async preflight so toggling it during preparation cannot leave an invisible anchor owning the scroll.
+      armTranscriptAutoFollow(threadIdForSend, true);
+      const anchorSentMessage = anchorSentMessagesToTopRef.current;
+      tailAnchorScrollInFlightRef.current = anchorSentMessage;
+      setTailAnchor(
+        anchorSentMessage ? { threadId: threadIdForSend, messageId: messageIdForSend } : null,
+      );
+
+      setThreadError(threadIdForSend, null);
+      if (expiredTerminalContextCount > 0) {
+        const toastCopy = buildExpiredTerminalContextToastCopy(
+          expiredTerminalContextCount,
+          "omitted",
+        );
+        toastManager.add({
+          type: "warning",
+          title: toastCopy.title,
+          description: toastCopy.description,
+        });
+      }
+      if (queuedChatTurn === null) {
+        promptHistoryNavigationRef.current = null;
+        applyingPromptHistoryNavigationRef.current = false;
+        expectedPromptHistoryPromptRef.current = null;
+        promptRef.current = "";
+        clearComposerDraftContent(threadIdForSend, { preservePreviewUrls: true });
+        if (isLivePlanFollowUpSubmission) {
+          setComposerDraftInteractionMode(threadIdForSend, interactionModeForSend);
+        }
+        setComposerHighlightedItemId(null);
+        setComposerCursor(0);
+        setComposerTrigger(null);
+        // A clicked submit button steals focus; return it after the controlled draft reset.
+        scheduleComposerFocus();
+      }
+
+      const sent = await executePreparedTurn({
+        nextThreadEnvMode,
+        nextThreadBranch,
+        nextThreadWorktreePath,
+        nextAssociatedWorktreePath,
+        nextAssociatedWorktreeBranch,
+        nextAssociatedWorktreeRef,
+        turnDispatchSettings: dispatchSettings,
+        api,
+        targetProjectCwdForSend,
+        threadIdForSend,
+        worktreeSetupResolution,
+        baseBranchForWorktree,
+        worktreeCopiesLocalChanges,
+        worktreeSetupScriptName,
+        selectedModelSelectionForSend,
+        selectedModelForSend,
+        targetProjectDefaultModelSelectionForSend,
+        targetProjectIdForSend,
+        title,
+        nextRuntimeModeForSend,
+        interactionModeForSend,
+        nextThreadWorkingDirectory,
+        activeThread,
+        targetProjectKindForSend,
+        setupScriptForWorktree,
+        messageCreatedAt,
+        turnAttachmentsPromise,
+        messageIdForSend,
+        outgoingMessageText,
+        mentionedSkillsForSend,
+        mentionedPluginMentionsForSend,
+        dispatchMode,
+        sourceProposedPlanForSend,
+        shouldResumeSettledLocalThread,
+        currentActiveGitBranchForSend,
+        queuedChatTurn,
+        content,
+      });
+      if (sent) consumeDispatchedLatticeHostSelection(outgoingMessageText);
+      // A message the user sends by hand (or steers from the queue) resumes a queue
+      // paused by Stop; it goes first and the queue follows once its turn ends.
+      if (sent) resumeQueueAfterSend?.();
+      return sent;
+    },
+    [
+      threadId,
+      hasLiveTurn,
+      isAwaitingTurnStart,
+      mateFollowUpMode,
+      lateComposerSendHandlersRef,
+      activeThread,
+      isConnecting,
+      sendPreflightInFlightRef,
+      sendInFlightRef,
+      composerReplyQuoteRef,
+      turnDispatchSettings,
+      computerControlChangeSequence,
+      showPlanFollowUpPrompt,
+      activeProposedPlan,
+      canQueueFollowUp,
+      clearComposerInput,
+      scheduleComposerFocus,
+      activeProject,
+      threadWorkspaceCwd,
+      refreshProviderStatuses,
+      isServerThread,
+      hasNativeUserMessages,
+      chatWorkspaceRoot,
+      isHomeChatContainer,
+      isGroupContainer,
+      resolvedThreadWorktreePath,
+      resolvedThreadWorkingDirectory,
+      currentActiveGitBranch,
+      isContainerLandingProject,
+      syncServerShellSnapshot,
+      gitBranchSourceCwd,
+      setStoreThreadError,
+      queryClient,
+      isCenteredEmptyLanding,
+      setEnvironmentPanelPreferenceOpen,
+      environmentPanelPreferenceOpen,
+      setTailAnchor,
+      setThreadError,
+      setComposerHighlightedItemId,
+      settings,
+      isSendBusy,
+      worktreeSetupResolutionRef,
+      setWorktreeSetupPendingAction,
+      beginLocalDispatch,
+      isVoiceTranscribing,
+      waitForPendingComposerImages,
+      activePendingProgress,
+      activePendingUserInputKey,
+      pendingUserInputAnswersByRequestIdRef,
+      setPendingUserInputAnswersByRequestId,
+      composerEditorRef,
+      promptRef,
+      composerImages,
+      composerFiles,
+      composerAssistantSelections,
+      composerBrowserAnnotations,
+      composerFileComments,
+      composerTerminalContexts,
+      composerPastedTexts,
+      composerPullRequestContexts,
+      restoredQueuedSourceProposedPlanRef,
+      enqueueQueuedComposerTurn,
+      setComposerDraftPrompt,
+      setComposerTrigger,
+      clearProjectDraftThreadId,
+      setDraftThreadContext,
+      promptHistoryNavigationRef,
+      applyingPromptHistoryNavigationRef,
+      expectedPromptHistoryPromptRef,
+      clearComposerDraftContent,
+      setComposerDraftInteractionMode,
+      setComposerCursor,
+      selectedComposerSkillsRef,
+      selectedComposerMentionsRef,
+      selectedProvider,
+      selectedModel,
+      selectedPromptEffort,
+      pendingAutomationConversationRef,
+      setPendingAutomationConversation,
+      pendingAutomationConversation,
+      activeThreadIdRef,
+      hasLiveTurnRef,
+      automationProjects,
+      setAutomationDraftWarningContext,
+      setAutomationDraftForm,
+      setAutomationDraftWarnings,
+      setAcknowledgedAutomationWarnings,
+      setAutomationDraftOpen,
+      armTranscriptAutoFollow,
+      tailAnchorScrollInFlightRef,
+      prepareAutomationFormForCreate,
+      createAutomationFromForm,
+      providerStatuses,
+      setOptimisticUserMessages,
+      executePreparedTurn,
+      canSendWithProviderHandoff,
+    ],
+  );
+  return { onSend };
+}

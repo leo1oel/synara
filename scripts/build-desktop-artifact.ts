@@ -1,8 +1,4 @@
 #!/usr/bin/env node
-// FILE: build-desktop-artifact.ts
-// Purpose: Stages and builds packaged desktop artifacts plus updater metadata for GitHub releases.
-// Layer: Release/build script
-// Depends on: apps/desktop package metadata, electron-builder, and GitHub release config.
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -14,15 +10,35 @@ import rootPackageJson from "../package.json" with { type: "json" };
 import desktopPackageJson from "../apps/desktop/package.json" with { type: "json" };
 import serverPackageJson from "../apps/server/package.json" with { type: "json" };
 
-import { BRAND_ASSET_PATHS } from "./lib/brand-assets.ts";
+import {
+  evaluatePackagedBundleSize,
+  formatBundleBudgetReport,
+  readBundleSizeBudget,
+} from "./check-bundle-size.ts";
+import { startBuildStage } from "./lib/build-timing.ts";
+import { retargetStagedEntry } from "./lib/desktop-artifact-naming.ts";
+import { verifyPortableBuild } from "./lib/portable-build.ts";
+import { desktopIconAssetPaths } from "./lib/brand-assets.ts";
 import {
   createDesktopPlatformBuildConfig,
   MAC_APPSNAP_HELPER_STAGE_PATH,
+  MAC_DEVICE_HELPER_RESOURCE_PATH,
+  MAC_ICON_ASSET_NAME,
+  MAC_ICON_COMPOSER_DEPLOYMENT_TARGET,
+  MAC_WINDOW_MATERIAL_ADDON_STAGE_PATH,
   validateDesktopNativeBuildHost,
 } from "./lib/desktop-platform-build-config.ts";
-import { SYNARA_PRODUCTION_BUNDLE_ID } from "@synara/shared/desktopIdentity";
+import { stageCloudflared } from "./lib/cloudflared.ts";
+import { preserveDependencyDiagnostics } from "./lib/desktop-bundle-files.ts";
+import { stageDesktopRuntimeResources } from "./lib/desktop-runtime-resources.ts";
+import { minifyStagedDesktopDependencies } from "./lib/desktop-stage-minify.ts";
+import {
+  SYNARA_PACKAGED_DESKTOP_FLAVORS,
+  type SynaraPackagedDesktopFlavor,
+} from "@synara/shared/desktopIdentity";
+import { createDesktopArtifactIdentity } from "./lib/desktop-artifact-identity.ts";
 import { parseBooleanEnvValue } from "./lib/env-bool.ts";
-import { finalizeSignedMacDmg } from "./lib/mac-dmg-finalize.ts";
+import { finalizeSignedMacDmg, rebuildUnsignedMacDmg } from "./lib/mac-dmg-finalize.ts";
 import { finalizeMacUpdateZip } from "./lib/mac-update-zip-finalize.ts";
 import {
   RELEASE_LOCKFILE_PATH,
@@ -30,48 +46,47 @@ import {
   RELEASE_WORKSPACE_MANIFEST_PATHS,
 } from "./lib/release-workspace-manifests.ts";
 import { resolveCatalogDependencies } from "./lib/resolve-catalog.ts";
+import { settleConcurrently } from "./lib/settle-concurrently.ts";
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { Config, Data, Effect, FileSystem, Layer, Logger, Option, Path, Schema } from "effect";
+import {
+  Config,
+  Data,
+  Effect,
+  Exit,
+  Fiber,
+  FileSystem,
+  Layer,
+  Logger,
+  Option,
+  Path,
+  Schema,
+  Stream,
+} from "effect";
 import { Command, Flag } from "effect/unstable/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
+import { WINDOWS_CMD_SHIM_SHELL } from "./lib/windows-cmd-shim.ts";
 
 const BuildPlatform = Schema.Literals(["mac", "linux", "win"]);
 const BuildArch = Schema.Literals(["arm64", "x64", "universal"]);
+const BuildFlavor = Schema.Literals(SYNARA_PACKAGED_DESKTOP_FLAVORS);
 const requireFromScriptsWorkspace = createRequire(new URL("./package.json", import.meta.url));
 
 const RepoRoot = Effect.service(Path.Path).pipe(
   Effect.flatMap((path) => path.fromFileUrl(new URL("..", import.meta.url))),
 );
-const ProductionMacIconSource = Effect.zipWith(
-  RepoRoot,
-  Effect.service(Path.Path),
-  (repoRoot, path) => path.join(repoRoot, BRAND_ASSET_PATHS.productionMacIconPng),
-);
-const ProductionMacLegacyIconSource = Effect.zipWith(
-  RepoRoot,
-  Effect.service(Path.Path),
-  (repoRoot, path) => path.join(repoRoot, BRAND_ASSET_PATHS.productionMacLegacyIconPng),
-);
-const ProductionLinuxIconSource = Effect.zipWith(
-  RepoRoot,
-  Effect.service(Path.Path),
-  (repoRoot, path) => path.join(repoRoot, BRAND_ASSET_PATHS.productionLinuxIconPng),
-);
-const ProductionWindowsIconSource = Effect.zipWith(
-  RepoRoot,
-  Effect.service(Path.Path),
-  (repoRoot, path) => path.join(repoRoot, BRAND_ASSET_PATHS.productionWindowsIconIco),
-);
+const iconSourceFor = (assetPath: string) =>
+  Effect.zipWith(RepoRoot, Effect.service(Path.Path), (repoRoot, path) =>
+    path.join(repoRoot, assetPath),
+  );
 const NodePtySmokeScript = Effect.zipWith(RepoRoot, Effect.service(Path.Path), (repoRoot, path) =>
   path.join(repoRoot, "scripts/node-pty-smoke.mjs"),
 );
-const AppSnapHelperBuildScript = Effect.zipWith(
-  RepoRoot,
-  Effect.service(Path.Path),
-  (repoRoot, path) => path.join(repoRoot, "apps/desktop/scripts/build-appsnap-helper.mjs"),
-);
+const desktopBuildScript = (name: string) =>
+  Effect.zipWith(RepoRoot, Effect.service(Path.Path), (repoRoot, path) =>
+    path.join(repoRoot, "apps/desktop/scripts", name),
+  );
 const encodeJsonString = Schema.encodeEffect(Schema.UnknownFromJsonString);
 
 interface PlatformConfig {
@@ -100,6 +115,7 @@ const PLATFORM_CONFIG: Record<typeof BuildPlatform.Type, PlatformConfig> = {
 
 interface BuildCliInput {
   readonly platform: Option.Option<typeof BuildPlatform.Type>;
+  readonly flavor: Option.Option<SynaraPackagedDesktopFlavor>;
   readonly target: Option.Option<string>;
   readonly arch: Option.Option<typeof BuildArch.Type>;
   readonly buildVersion: Option.Option<string>;
@@ -109,6 +125,9 @@ interface BuildCliInput {
   readonly outputDir: Option.Option<string>;
   readonly skipBuild: Option.Option<boolean>;
   readonly keepStage: Option.Option<boolean>;
+  readonly prepareOnly: boolean;
+  readonly stageDir: Option.Option<string>;
+  readonly checkSizeBudget: boolean;
   readonly signed: Option.Option<boolean>;
   readonly verbose: Option.Option<boolean>;
   readonly mockUpdates: Option.Option<boolean>;
@@ -199,6 +218,7 @@ function resolvePythonForNodeGyp(): string | undefined {
 
 interface ResolvedBuildOptions {
   readonly platform: typeof BuildPlatform.Type;
+  readonly flavor: SynaraPackagedDesktopFlavor;
   readonly target: string;
   readonly arch: typeof BuildArch.Type;
   readonly version: string | undefined;
@@ -208,6 +228,9 @@ interface ResolvedBuildOptions {
   readonly outputDir: string;
   readonly skipBuild: boolean;
   readonly keepStage: boolean;
+  readonly prepareOnly: boolean;
+  readonly stageDir: string | undefined;
+  readonly checkSizeBudget: boolean;
   readonly signed: boolean;
   readonly verbose: boolean;
   readonly mockUpdates: boolean;
@@ -216,6 +239,10 @@ interface ResolvedBuildOptions {
 
 interface StagePackageJson {
   readonly name: string;
+  readonly productName: string;
+  readonly synaraDesktopFlavor: SynaraPackagedDesktopFlavor;
+  /** Linux only: `<executableName>.desktop` is the source of Electron's app_id and WM_CLASS. */
+  readonly desktopName?: string;
   readonly version: string;
   readonly buildVersion: string;
   readonly synaraCommitHash: string;
@@ -304,7 +331,18 @@ export const resolveBuildOptions = Effect.fn("resolveBuildOptions")(function* (
   }
 
   const target = mergeOptions(input.target, env.target, PLATFORM_CONFIG[platform].defaultTarget);
+  // Flavor is deliberately a build flag, never inherited from a source launcher's SYNARA_DESKTOP_FLAVOR variable.
+  const flavor = Option.getOrElse(input.flavor, () => "production" as const);
+  const artifactIdentity = yield* Effect.try({
+    try: () => createDesktopArtifactIdentity({ platform, flavor }),
+    catch: (cause) => new BuildScriptError({ message: String(cause), cause }),
+  });
   const arch = mergeOptions(input.arch, env.arch, getDefaultArch(platform));
+  if (flavor === "remote" && (platform === "mac" ? arch !== "arm64" : arch !== "x64")) {
+    return yield* new BuildScriptError({
+      message: "Synara Remote supports macOS ARM64 and Windows/Linux x64 artifacts.",
+    });
+  }
   const version = mergeOptions(input.buildVersion, env.version, undefined);
   const sourceCommit = mergeOptions(input.sourceCommit, env.sourceCommit, undefined);
   const sourceTag = mergeOptions(input.sourceTag, env.sourceTag, undefined);
@@ -315,8 +353,8 @@ export const resolveBuildOptions = Effect.fn("resolveBuildOptions")(function* (
   const envVerbose = yield* resolveBooleanEnv("SYNARA_DESKTOP_VERBOSE", env.verbose);
   const envMockUpdates = yield* resolveBooleanEnv("SYNARA_DESKTOP_MOCK_UPDATES", env.mockUpdates);
   const releaseDir = resolveBooleanFlag(input.mockUpdates, envMockUpdates)
-    ? "release-mock"
-    : "release";
+    ? `${artifactIdentity.releaseDirectoryName}-mock`
+    : artifactIdentity.releaseDirectoryName;
   const outputDir = path.resolve(
     repoRoot,
     mergeOptions(input.outputDir, env.outputDir, releaseDir),
@@ -332,9 +370,32 @@ export const resolveBuildOptions = Effect.fn("resolveBuildOptions")(function* (
     env.mockUpdateServerPort,
     undefined,
   );
+  const stageDir = Option.match(input.stageDir, {
+    onNone: () => undefined,
+    onSome: (dir) => path.resolve(dir),
+  });
+  if (input.prepareOnly && stageDir === undefined) {
+    return yield* new BuildScriptError({
+      message: "--prepare-only needs --stage-dir, the directory the packaging run continues from.",
+    });
+  }
+  if (input.prepareOnly && signed) {
+    return yield* new BuildScriptError({
+      message: "--prepare-only never signs; pass --signed only to the packaging run.",
+    });
+  }
+  if (stageDir !== undefined) {
+    const relative = path.relative(repoRoot, stageDir);
+    if (relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))) {
+      return yield* new BuildScriptError({
+        message: `--stage-dir must be outside the repository so the release worktree stays clean: ${stageDir}`,
+      });
+    }
+  }
 
   return {
     platform,
+    flavor,
     target,
     arch,
     version,
@@ -344,6 +405,9 @@ export const resolveBuildOptions = Effect.fn("resolveBuildOptions")(function* (
     outputDir,
     skipBuild,
     keepStage,
+    prepareOnly: input.prepareOnly,
+    stageDir,
+    checkSizeBudget: input.checkSizeBudget,
     signed,
     verbose,
     mockUpdates,
@@ -353,21 +417,40 @@ export const resolveBuildOptions = Effect.fn("resolveBuildOptions")(function* (
 
 const commandOutputOptions = (verbose: boolean) =>
   ({
-    stdout: verbose ? "inherit" : "ignore",
+    stdout: verbose ? "inherit" : "pipe",
     stderr: "inherit",
   }) as const;
 
 const runCommand = Effect.fn("runCommand")(function* (command: ChildProcess.Command) {
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const child = yield* commandSpawner.spawn(command);
+  const collectStdout = child.stdout.pipe(
+    Stream.decodeText(),
+    Stream.runCollect,
+    Effect.map((chunks) => chunks.join("")),
+    Effect.orElseSucceed(() => ""),
+  );
+  const collectStdoutFiber = yield* collectStdout.pipe(Effect.forkChild);
   const exitCode = yield* child.exitCode;
+  const stdout = yield* Effect.race(
+    Fiber.join(collectStdoutFiber),
+    Effect.sleep("500 millis").pipe(Effect.as("")),
+  );
 
   if (exitCode !== 0) {
+    const outputTail = stdout.trimEnd().split("\n").slice(-30).join("\n");
     return yield* new BuildScriptError({
-      message: `Command exited with non-zero exit code (${exitCode})`,
+      message: `Command exited with non-zero exit code (${exitCode}).${outputTail ? `\n${outputTail}` : ""}`,
     });
   }
 });
+
+function timedBuildStage<A, E, R>(stage: string, work: Effect.Effect<A, E, R>) {
+  return Effect.suspend(() => {
+    const finish = startBuildStage(stage);
+    return work.pipe(Effect.onExit((exit) => Effect.sync(() => finish(Exit.isSuccess(exit)))));
+  });
+}
 
 function generateMacIconSet(
   sourcePng: string,
@@ -405,20 +488,31 @@ function generateMacIconSet(
   });
 }
 
-function stageMacIcons(stageResourcesDir: string, verbose: boolean) {
+function stageMacIcons(
+  stageResourcesDir: string,
+  verbose: boolean,
+  flavor: typeof BuildFlavor.Type,
+) {
   return Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const modernIconSource = yield* ProductionMacIconSource;
+    const iconPaths = desktopIconAssetPaths(flavor);
+    const modernIconSource = yield* iconSourceFor(iconPaths.macIconPng);
     if (!(yield* fs.exists(modernIconSource))) {
       return yield* new BuildScriptError({
-        message: `Production macOS icon source is missing at ${modernIconSource}`,
+        message: `${flavor} macOS icon source is missing at ${modernIconSource}`,
       });
     }
-    const legacyIconSource = yield* ProductionMacLegacyIconSource;
+    const legacyIconSource = yield* iconSourceFor(iconPaths.macLegacyIconPng);
     if (!(yield* fs.exists(legacyIconSource))) {
       return yield* new BuildScriptError({
-        message: `Production legacy macOS icon source is missing at ${legacyIconSource}`,
+        message: `${flavor} legacy macOS icon source is missing at ${legacyIconSource}`,
+      });
+    }
+    const iconComposerSource = yield* iconSourceFor(iconPaths.macIconComposer);
+    if (!(yield* fs.exists(iconComposerSource))) {
+      return yield* new BuildScriptError({
+        message: `${flavor} macOS Icon Composer source is missing at ${iconComposerSource}`,
       });
     }
 
@@ -436,25 +530,53 @@ function stageMacIcons(stageResourcesDir: string, verbose: boolean) {
       })`sips -z 512 512 ${modernIconSource} --out ${iconPngPath}`,
     );
 
-    // The solid ICNS is the bundle icon on every macOS release; Icon Composer glass alters the mark.
     yield* runCommand(
       ChildProcess.make({
         ...commandOutputOptions(verbose),
       })`sips -z 1024 1024 ${legacyIconSource} --out ${dockIconPngPath}`,
     );
 
-    yield* generateMacIconSet(legacyIconSource, iconIcnsPath, tmpRoot, path, verbose);
+    const bundleIconSource =
+      iconPaths.macBundleLegacyIconPng === undefined
+        ? legacyIconSource
+        : yield* iconSourceFor(iconPaths.macBundleLegacyIconPng);
+    if (!(yield* fs.exists(bundleIconSource))) {
+      return yield* new BuildScriptError({
+        message: `${flavor} macOS bundle icon source is missing at ${bundleIconSource}`,
+      });
+    }
+    yield* generateMacIconSet(bundleIconSource, iconIcnsPath, tmpRoot, path, verbose);
+
+    // macOS 26 renders Liquid Glass only from a layered Icon Composer asset; older releases ignore Assets.car and keep the solid mark.
+    const assetCatalogPath = path.join(stageResourcesDir, "Assets.car");
+    const precompiledCatalog = process.env.SYNARA_MAC_ICON_CATALOG?.trim();
+    if (precompiledCatalog) {
+      // Release CI compiles this architecture-independent catalog on macOS 26 while native code keeps the macOS 15 SDK.
+      yield* fs.copyFile(precompiledCatalog, assetCatalogPath);
+    } else {
+      yield* runCommand(
+        ChildProcess.make({
+          ...commandOutputOptions(verbose),
+        })`xcrun actool ${iconComposerSource} --compile ${stageResourcesDir} --platform macosx --minimum-deployment-target ${MAC_ICON_COMPOSER_DEPLOYMENT_TARGET} --app-icon ${MAC_ICON_ASSET_NAME} --include-all-app-icons --output-partial-info-plist ${path.join(tmpRoot, "icon-partial.plist")} --output-format human-readable-text`,
+      );
+    }
+
+    if (!(yield* fs.exists(assetCatalogPath))) {
+      return yield* new BuildScriptError({
+        message: `actool completed but the icon asset catalog was not found at ${assetCatalogPath}`,
+      });
+    }
   });
 }
 
-function stageLinuxIcons(stageResourcesDir: string) {
+function stageLinuxIcons(stageResourcesDir: string, flavor: typeof BuildFlavor.Type) {
   return Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const iconSource = yield* ProductionLinuxIconSource;
+    const iconSource = yield* iconSourceFor(desktopIconAssetPaths(flavor).linuxIconPng);
     if (!(yield* fs.exists(iconSource))) {
       return yield* new BuildScriptError({
-        message: `Production icon source is missing at ${iconSource}`,
+        message: `${flavor} icon source is missing at ${iconSource}`,
       });
     }
 
@@ -463,14 +585,39 @@ function stageLinuxIcons(stageResourcesDir: string) {
   });
 }
 
-function stageWindowsIcons(stageResourcesDir: string) {
+const FLAVOR_NEUTRAL_ICON_RESOURCES = [
+  "app-icon-macos.png",
+  "app-icon-linux.png",
+  "app-icon-windows.ico",
+  "synara.png",
+] as const;
+
+function assertFlavorNeutralIconResources(stageResourcesDir: string) {
   return Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const iconSource = yield* ProductionWindowsIconSource;
+    for (const fileName of FLAVOR_NEUTRAL_ICON_RESOURCES) {
+      const stagedPath = path.join(stageResourcesDir, fileName);
+      if (yield* fs.exists(stagedPath)) continue;
+      const sourcePath = yield* iconSourceFor(path.join("apps/desktop/resources", fileName));
+      if (!(yield* fs.exists(sourcePath))) {
+        return yield* new BuildScriptError({
+          message: `Flavor-neutral icon resource is missing at ${sourcePath}`,
+        });
+      }
+      yield* fs.copyFile(sourcePath, stagedPath);
+    }
+  });
+}
+
+function stageWindowsIcons(stageResourcesDir: string, flavor: typeof BuildFlavor.Type) {
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const iconSource = yield* iconSourceFor(desktopIconAssetPaths(flavor).windowsIconIco);
     if (!(yield* fs.exists(iconSource))) {
       return yield* new BuildScriptError({
-        message: `Production Windows icon source is missing at ${iconSource}`,
+        message: `${flavor} Windows icon source is missing at ${iconSource}`,
       });
     }
 
@@ -570,7 +717,7 @@ const verifyStagedNodePty = Effect.fn("verifyStagedNodePty")(function* (
         SYNARA_NODE_PTY_SMOKE_REQUIRE_ROOT: stageAppDir,
       },
       ...commandOutputOptions(verbose),
-      shell: process.platform === "win32",
+      shell: WINDOWS_CMD_SHIM_SHELL,
     })`node ${smokeScript}`,
   );
 });
@@ -604,9 +751,7 @@ function parsePatchAddedLines(patchContents: string): PatchFileExpectation[] {
   return expectations.filter((expectation) => expectation.addedLines.length > 0);
 }
 
-// Package managers can silently skip tracked patches when the staged install
-// diverges from the repo setup (that shipped broken Windows provider updates
-// in v0.5.2–v0.5.5), so fail the build unless every patched line is present.
+// Package managers can silently skip tracked patches (broke Windows updates in v0.5.2-v0.5.5), so fail if any is missing.
 const verifyStagedPatchedDependencies = Effect.fn("verifyStagedPatchedDependencies")(function* (
   repoRoot: string,
   stageAppDir: string,
@@ -645,6 +790,7 @@ const installFrozenStageDependencies = Effect.fn("installFrozenStageDependencies
   repoRoot: string,
   stageAppDir: string,
   platform: typeof BuildPlatform.Type,
+  arch: typeof BuildArch.Type,
   verbose: boolean,
 ) {
   const path = yield* Path.Path;
@@ -668,39 +814,33 @@ const installFrozenStageDependencies = Effect.fn("installFrozenStageDependencies
     "[desktop-artifact] Installing staged production dependencies from the repository lockfile...",
   );
   if (platform === "win") {
-    // Bun 1.3.12 needs a platform-only lockfile rewrite while resolving this
-    // copied workspace on Windows even though the repository-level frozen
-    // install already passed. Its --production flag also forces frozen mode,
-    // so use the equivalent dependency omission and allow only the temporary
-    // staging copy to update; the verified source lockfile remains untouched.
+    // Bun 1.3.12 rewrites the lockfile on Windows, and --production forces frozen, so omit dev deps and let only the staging copy update.
     yield* runCommand(
       ChildProcess.make({
         cwd: stageAppDir,
         ...commandOutputOptions(verbose),
-        // Windows needs shell mode to resolve .cmd shims (e.g. bun.cmd).
-        shell: process.platform === "win32",
+        shell: WINDOWS_CMD_SHIM_SHELL,
       })`bun install --omit=dev --ignore-scripts --linker hoisted`,
     );
   } else {
+    // Optional per-CPU packages (Claude SDK, esbuild, msgpackr) must match the target, not the host: CI builds Intel on Apple Silicon.
+    const cpu = arch === "universal" ? "*" : arch;
     yield* runCommand(
       ChildProcess.make({
         cwd: stageAppDir,
         ...commandOutputOptions(verbose),
-      })`bun install --frozen-lockfile --ignore-scripts --linker hoisted`,
+      })`bun install --frozen-lockfile --ignore-scripts --linker hoisted --cpu=${cpu}`,
     );
   }
 
   if (platform === "linux") {
-    // node-pty's npm package does not ship Linux prebuilds. Keep the frozen
-    // install's blanket lifecycle-script block, then rebuild only node-pty so
-    // npm supplies node-gyp to its install script and compiles the native
-    // binding required by the packaged terminal.
+    // node-pty ships no Linux prebuilds: rebuild it with npm, with an explicit prefix so npm ignores Bun-specific scoped overrides.
     yield* Effect.log("[desktop-artifact] Building staged Linux node-pty binding...");
     yield* runCommand(
       ChildProcess.make({
         cwd: stageAppDir,
         ...commandOutputOptions(verbose),
-      })`npm rebuild node-pty --foreground-scripts`,
+      })`npm rebuild node-pty --foreground-scripts --prefix ${path.join(stageAppDir, "node_modules", "node-pty")}`,
     );
   }
 
@@ -718,22 +858,24 @@ const installFrozenStageDependencies = Effect.fn("installFrozenStageDependencies
 const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   platform: typeof BuildPlatform.Type,
   target: string,
-  productName: string,
+  artifactIdentity: ReturnType<typeof createDesktopArtifactIdentity>,
   signed: boolean,
   mockUpdates: boolean,
   mockUpdateServerPort: string | undefined,
+  flavor: SynaraPackagedDesktopFlavor,
 ) {
   const buildConfig: Record<string, unknown> = {
-    appId: SYNARA_PRODUCTION_BUNDLE_ID,
-    productName,
-    artifactName: "Synara-${version}-${arch}.${ext}",
+    ...artifactIdentity.buildConfig,
     directories: {
       buildResources: "apps/desktop/resources",
     },
     forceCodeSigning: signed,
   };
   const publishConfig = resolveGitHubPublishConfig();
-  if (publishConfig) {
+  if (artifactIdentity.identity.usesScriptedUpdates) {
+    // Experimental bundles must never contain a Stable updater feed, even when built from the release workflow's shell.
+    buildConfig.publish = null;
+  } else if (publishConfig) {
     buildConfig.publish = [publishConfig];
   } else if (mockUpdates) {
     buildConfig.publish = [
@@ -762,6 +904,8 @@ const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     platform,
     target,
     signed,
+    adHocSign: artifactIdentity.identity.usesScriptedUpdates && !signed,
+    flavor,
     ...(windowsAzureSignOptions ? { windowsAzureSignOptions } : {}),
   } as const;
 
@@ -777,35 +921,42 @@ const assertPlatformBuildResources = Effect.fn("assertPlatformBuildResources")(f
   platform: typeof BuildPlatform.Type,
   stageResourcesDir: string,
   verbose: boolean,
+  flavor: typeof BuildFlavor.Type,
 ) {
   if (platform === "mac") {
-    yield* stageMacIcons(stageResourcesDir, verbose);
+    yield* stageMacIcons(stageResourcesDir, verbose, flavor);
+    yield* assertFlavorNeutralIconResources(stageResourcesDir);
     return;
   }
 
   if (platform === "linux") {
-    yield* stageLinuxIcons(stageResourcesDir);
+    yield* stageLinuxIcons(stageResourcesDir, flavor);
+    yield* assertFlavorNeutralIconResources(stageResourcesDir);
     return;
   }
 
   if (platform === "win") {
-    yield* stageWindowsIcons(stageResourcesDir);
+    yield* stageWindowsIcons(stageResourcesDir, flavor);
+    yield* assertFlavorNeutralIconResources(stageResourcesDir);
     return;
   }
 });
 
-const stageMacAppSnapHelper = Effect.fn("stageMacAppSnapHelper")(function* (
+const stageMacNativeBuild = Effect.fn("stageMacNativeBuild")(function* (
+  label: string,
+  buildScriptName: string,
+  stagePath: string,
   stageAppDir: string,
   arch: typeof BuildArch.Type,
   verbose: boolean,
 ) {
   const path = yield* Path.Path;
   const fs = yield* FileSystem.FileSystem;
-  const buildScript = yield* AppSnapHelperBuildScript;
-  const outputPath = path.join(stageAppDir, MAC_APPSNAP_HELPER_STAGE_PATH);
+  const buildScript = yield* desktopBuildScript(buildScriptName);
+  const outputPath = path.join(stageAppDir, stagePath);
 
   yield* fs.makeDirectory(path.dirname(outputPath), { recursive: true });
-  yield* Effect.log(`[desktop-artifact] Building native AppSnap helper (${arch})...`);
+  yield* Effect.log(`[desktop-artifact] Building native ${label} (${arch})...`);
   yield* runCommand(
     ChildProcess.make({
       cwd: stageAppDir,
@@ -815,8 +966,232 @@ const stageMacAppSnapHelper = Effect.fn("stageMacAppSnapHelper")(function* (
 
   if (!(yield* fs.exists(outputPath))) {
     return yield* new BuildScriptError({
-      message: `AppSnap helper build completed but output was not found at ${outputPath}`,
+      message: `${label} build completed but output was not found at ${outputPath}`,
     });
+  }
+});
+
+const assertPackagedMacDeviceHelper = Effect.fn("assertPackagedMacDeviceHelper")(function* (
+  stageDistDir: string,
+  productName: string,
+) {
+  const path = yield* Path.Path;
+  const fs = yield* FileSystem.FileSystem;
+  const entries = yield* fs.readDirectory(stageDistDir);
+  for (const entry of entries) {
+    const packagedEntryPath = path.join(stageDistDir, entry);
+    const packagedEntryStat = yield* fs
+      .stat(packagedEntryPath)
+      .pipe(Effect.catch(() => Effect.succeed(null)));
+    if (!packagedEntryStat || packagedEntryStat.type !== "Directory") continue;
+
+    const helperRoot = path.join(
+      packagedEntryPath,
+      `${productName}.app`,
+      "Contents",
+      MAC_DEVICE_HELPER_RESOURCE_PATH,
+    );
+    if (
+      (yield* fs.exists(path.join(helperRoot, "build.sh"))) &&
+      (yield* fs.exists(path.join(helperRoot, "Sources/main.swift")))
+    ) {
+      return;
+    }
+  }
+  return yield* new BuildScriptError({
+    message: `Packaged macOS app is missing physical device helper sources under Contents/${MAC_DEVICE_HELPER_RESOURCE_PATH}`,
+  });
+});
+
+const PREPARED_STAGE_MARKER = "prepared-stage.json";
+
+const PreparedDesktopStage = Schema.Struct({
+  schema: Schema.Literal(1),
+  platform: BuildPlatform,
+  arch: BuildArch,
+  flavor: BuildFlavor,
+  commitHash: Schema.String,
+  lockfileSha256: Schema.String,
+});
+type PreparedDesktopStage = typeof PreparedDesktopStage.Type;
+const decodePreparedDesktopStage = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(PreparedDesktopStage),
+);
+
+type StageMode = "single" | "prepare" | "package";
+
+const openDesktopStage = Effect.fn("openDesktopStage")(function* (
+  options: ResolvedBuildOptions,
+  mode: StageMode,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  if (mode === "single" || options.stageDir === undefined) {
+    const mkdir = options.keepStage ? fs.makeTempDirectory : fs.makeTempDirectoryScoped;
+    return yield* mkdir({
+      prefix: `synara-desktop-${options.flavor}-${options.platform}-stage-`,
+    });
+  }
+  const stageRoot = options.stageDir;
+  if (mode === "prepare") {
+    if ((yield* fs.exists(stageRoot)) && (yield* fs.readDirectory(stageRoot)).length > 0) {
+      return yield* new BuildScriptError({
+        message: `--prepare-only needs a new or empty --stage-dir: ${stageRoot}`,
+      });
+    }
+    yield* fs.makeDirectory(stageRoot, { recursive: true });
+    return stageRoot;
+  }
+  if (!(yield* fs.exists(path.join(stageRoot, PREPARED_STAGE_MARKER)))) {
+    return yield* new BuildScriptError({
+      message: `${stageRoot} was not completed by a --prepare-only run (no ${PREPARED_STAGE_MARKER}).`,
+    });
+  }
+  if (!options.keepStage) {
+    yield* Effect.addFinalizer(() => fs.remove(stageRoot, { recursive: true }).pipe(Effect.ignore));
+  }
+  return stageRoot;
+});
+
+const assertPreparedDesktopStage = Effect.fn("assertPreparedDesktopStage")(function* (
+  stageRoot: string,
+  stageAppDir: string,
+  expected: PreparedDesktopStage,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const prepared = yield* fs.readFileString(path.join(stageRoot, PREPARED_STAGE_MARKER)).pipe(
+    Effect.flatMap(decodePreparedDesktopStage),
+    Effect.mapError(
+      (cause) =>
+        new BuildScriptError({
+          message: `Unreadable ${PREPARED_STAGE_MARKER} in ${stageRoot}.`,
+          cause,
+        }),
+    ),
+  );
+  const mismatched = (Object.keys(expected) as Array<keyof PreparedDesktopStage>).filter(
+    (key) => prepared[key] !== expected[key],
+  );
+  if (mismatched.length > 0) {
+    return yield* new BuildScriptError({
+      message: `${stageRoot} was prepared for another build (${mismatched.map((key) => `${key}: ${prepared[key]} != ${expected[key]}`).join(", ")}).`,
+    });
+  }
+  for (const packagedPath of ["dist", "apps/desktop/dist-electron", "apps/server/dist"]) {
+    if (yield* fs.exists(path.join(stageAppDir, packagedPath))) {
+      return yield* new BuildScriptError({
+        message: `${stageRoot} was already packaged (${packagedPath} exists); prepare a new stage.`,
+      });
+    }
+  }
+});
+
+const prepareDesktopStage = Effect.fn("prepareDesktopStage")(function* (
+  options: ResolvedBuildOptions,
+  repoRoot: string,
+  stageAppDir: string,
+  desktopResources: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const stageResourcesDir = path.join(stageAppDir, "apps/desktop/resources");
+
+  yield* fs.makeDirectory(path.join(stageAppDir, "apps/desktop"), { recursive: true });
+  yield* fs.makeDirectory(path.join(stageAppDir, "apps/server"), { recursive: true });
+
+  yield* Effect.log("[desktop-artifact] Staging release resources...");
+  yield* fs.copy(desktopResources, stageResourcesDir);
+
+  if (options.platform === "mac" || options.platform === "linux") {
+    const provisionCua = path.join(repoRoot, "apps/desktop/scripts/provision-cua-driver.mjs");
+    const cuaDestination = path.join(stageResourcesDir, "cua-driver");
+    const cuaPlatform = options.platform === "mac" ? "darwin" : "linux";
+    yield* Effect.log("[desktop-artifact] Verifying and staging pinned Cua Driver...");
+    yield* timedBuildStage(
+      "cua-provision",
+      runCommand(
+        ChildProcess.make({
+          cwd: repoRoot,
+          ...commandOutputOptions(options.verbose),
+        })`node ${provisionCua} --destination ${cuaDestination} --platform ${cuaPlatform} --arch ${options.arch}`,
+      ),
+    );
+  }
+  if (options.platform === "mac") {
+    yield* timedBuildStage(
+      "appsnap-helper",
+      stageMacNativeBuild(
+        "AppSnap helper",
+        "build-appsnap-helper.mjs",
+        MAC_APPSNAP_HELPER_STAGE_PATH,
+        stageAppDir,
+        options.arch,
+        options.verbose,
+      ),
+    );
+    yield* timedBuildStage(
+      "window-material-addon",
+      stageMacNativeBuild(
+        "window-material addon",
+        "build-window-material-addon.mjs",
+        MAC_WINDOW_MATERIAL_ADDON_STAGE_PATH,
+        stageAppDir,
+        options.arch,
+        options.verbose,
+      ),
+    );
+  }
+
+  yield* timedBuildStage(
+    "cloudflared-provision",
+    Effect.tryPromise({
+      try: () =>
+        stageCloudflared(
+          path.join(stageResourcesDir, "cloudflared"),
+          options.platform,
+          options.arch,
+        ),
+      catch: (cause) =>
+        new BuildScriptError({
+          message: "Could not stage the verified Cloudflare connector.",
+          cause,
+        }),
+    }),
+  );
+
+  yield* timedBuildStage(
+    "production-dependencies",
+    installFrozenStageDependencies(
+      repoRoot,
+      stageAppDir,
+      options.platform,
+      options.arch,
+      options.verbose,
+    ),
+  );
+
+  const minifySummary = yield* timedBuildStage(
+    "minify-staged-dependencies",
+    Effect.try({
+      try: () =>
+        minifyStagedDesktopDependencies(stageAppDir, {
+          diagnostics: preserveDependencyDiagnostics(process.env),
+        }),
+      catch: (cause) =>
+        new BuildScriptError({
+          message:
+            cause instanceof Error
+              ? cause.message
+              : "Failed to minify staged desktop dependencies.",
+          cause,
+        }),
+    }),
+  );
+  if (!minifySummary.skipped && minifySummary.entries.length > 0) {
+    yield* Effect.log(
+      `[desktop-artifact] Minified ${minifySummary.entries.length} staged JS bundle(s) (-${(minifySummary.totalSavedBytes / (1024 * 1024)).toFixed(2)} MiB).`,
+    );
   }
 });
 
@@ -826,6 +1201,10 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
   const repoRoot = yield* RepoRoot;
   const path = yield* Path.Path;
   const fs = yield* FileSystem.FileSystem;
+  const artifactIdentity = createDesktopArtifactIdentity({
+    platform: options.platform,
+    flavor: options.flavor,
+  });
 
   const platformConfig = PLATFORM_CONFIG[options.platform];
   if (!platformConfig) {
@@ -950,11 +1329,16 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
       });
     }
   }
-  const mkdir = options.keepStage ? fs.makeTempDirectory : fs.makeTempDirectoryScoped;
-  const stageRoot = yield* mkdir({
-    prefix: `synara-desktop-${options.platform}-stage-`,
-  });
+  const mode: StageMode = options.prepareOnly
+    ? "prepare"
+    : options.stageDir !== undefined
+      ? "package"
+      : "single";
+  const stageRoot = yield* openDesktopStage(options, mode);
 
+  yield* Effect.log(
+    `[desktop-artifact] ${mode === "prepare" ? "Preparing" : "Packaging"} stage: ${stageRoot}`,
+  );
   const stageAppDir = path.join(stageRoot, "app");
   const stageResourcesDir = path.join(stageAppDir, "apps/desktop/resources");
   const distDirs = {
@@ -963,63 +1347,103 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
     serverDist: path.join(repoRoot, "apps/server/dist"),
   };
   const bundledClientEntry = path.join(distDirs.serverDist, "client/index.html");
-
-  if (!options.skipBuild) {
-    yield* Effect.log("[desktop-artifact] Building desktop/server/web artifacts...");
-    yield* runCommand(
-      ChildProcess.make({
-        cwd: repoRoot,
-        ...commandOutputOptions(options.verbose),
-        // Windows needs shell mode to resolve .cmd shims (e.g. bun.cmd).
-        shell: process.platform === "win32",
-      })`bun run build:desktop`,
-    );
+  const preparedStage: PreparedDesktopStage = {
+    schema: 1,
+    platform: options.platform,
+    arch: options.arch,
+    flavor: options.flavor,
+    commitHash,
+    lockfileSha256: resolvedLockfileSha256,
+  };
+  if (mode === "package") {
+    yield* assertPreparedDesktopStage(stageRoot, stageAppDir, preparedStage);
   }
 
-  for (const [label, dir] of Object.entries(distDirs)) {
-    if (!(yield* fs.exists(dir))) {
-      return yield* new BuildScriptError({
-        message: `Missing ${label} at ${dir}. Run 'bun run build:desktop' first.`,
+  if (mode !== "prepare") {
+    if (options.skipBuild && process.env.SYNARA_PORTABLE_BUILD_MANIFEST) {
+      yield* Effect.try({
+        try: () =>
+          verifyPortableBuild(
+            repoRoot,
+            commitHash,
+            JSON.parse(readFileSync(process.env.SYNARA_PORTABLE_BUILD_MANIFEST!, "utf8")),
+          ),
+        catch: (cause) =>
+          new BuildScriptError({ message: "Shared release build verification failed.", cause }),
       });
     }
+    if (!options.skipBuild) {
+      yield* Effect.log("[desktop-artifact] Building desktop/server/web artifacts...");
+      yield* timedBuildStage(
+        "javascript-build",
+        runCommand(
+          ChildProcess.make({
+            cwd: repoRoot,
+            ...commandOutputOptions(options.verbose),
+            shell: WINDOWS_CMD_SHIM_SHELL,
+          })`bun run build:desktop`,
+        ),
+      );
+    }
+
+    for (const [label, dir] of Object.entries(distDirs)) {
+      if (!(yield* fs.exists(dir))) {
+        return yield* new BuildScriptError({
+          message: `Missing ${label} at ${dir}. Run 'bun run build:desktop' first.`,
+        });
+      }
+    }
+
+    if (!(yield* fs.exists(bundledClientEntry))) {
+      return yield* new BuildScriptError({
+        message: `Missing bundled server client at ${bundledClientEntry}. Run 'bun run build:desktop' first.`,
+      });
+    }
+
+    yield* validateBundledClientAssets(path.dirname(bundledClientEntry));
   }
 
-  if (!(yield* fs.exists(bundledClientEntry))) {
-    return yield* new BuildScriptError({
-      message: `Missing bundled server client at ${bundledClientEntry}. Run 'bun run build:desktop' first.`,
-    });
+  if (mode !== "package") {
+    yield* prepareDesktopStage(options, repoRoot, stageAppDir, distDirs.desktopResources);
   }
-
-  yield* validateBundledClientAssets(path.dirname(bundledClientEntry));
-
-  yield* fs.makeDirectory(path.join(stageAppDir, "apps/desktop"), { recursive: true });
-  yield* fs.makeDirectory(path.join(stageAppDir, "apps/server"), { recursive: true });
+  if (mode === "prepare") {
+    const marker = yield* encodeJsonString(preparedStage);
+    yield* fs.writeFileString(path.join(stageRoot, PREPARED_STAGE_MARKER), `${marker}\n`);
+    yield* Effect.log(`[desktop-artifact] Prepared stage for packaging: ${stageRoot}`);
+    return;
+  }
 
   yield* Effect.log("[desktop-artifact] Staging release app...");
   yield* fs.copy(distDirs.desktopDist, path.join(stageAppDir, "apps/desktop/dist-electron"));
-  yield* fs.copy(distDirs.desktopResources, stageResourcesDir);
   yield* fs.copy(distDirs.serverDist, path.join(stageAppDir, "apps/server/dist"));
 
-  yield* assertPlatformBuildResources(options.platform, stageResourcesDir, options.verbose);
+  yield* timedBuildStage(
+    "platform-icons",
+    assertPlatformBuildResources(
+      options.platform,
+      stageResourcesDir,
+      options.verbose,
+      options.flavor,
+    ),
+  );
 
-  if (options.platform === "mac") {
-    yield* stageMacAppSnapHelper(stageAppDir, options.arch, options.verbose);
-  }
-
-  // electron-builder is filtering out stageResourcesDir directory in the AppImage for production
-  yield* fs.copy(stageResourcesDir, path.join(stageAppDir, "apps/desktop/prod-resources"));
+  yield* stageDesktopRuntimeResources(
+    stageResourcesDir,
+    path.join(stageAppDir, "apps/desktop/prod-resources"),
+  );
 
   const resolvedBuildConfig = yield* createBuildConfig(
     options.platform,
     options.target,
-    desktopPackageJson.productName ?? "Synara",
+    artifactIdentity,
     options.signed,
     options.mockUpdates,
     options.mockUpdateServerPort,
+    options.flavor,
   );
 
   const stagePackageJson: StagePackageJson = {
-    name: "synara-desktop",
+    ...artifactIdentity.packageMetadata,
     version: appVersion,
     buildVersion: appVersion,
     synaraCommitHash: commitHash,
@@ -1043,15 +1467,12 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
     },
   };
 
-  yield* installFrozenStageDependencies(repoRoot, stageAppDir, options.platform, options.verbose);
-
   const stagePackageJsonString = yield* encodeJsonString(stagePackageJson);
   yield* fs.writeFileString(path.join(stageAppDir, "package.json"), `${stagePackageJsonString}\n`);
 
   if (options.platform === "linux") {
     yield* verifyStagedNodePty(stageAppDir, options.verbose);
   }
-
   const buildEnv: NodeJS.ProcessEnv = {
     ...process.env,
   };
@@ -1080,15 +1501,18 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
   }
 
   yield* Effect.log(
-    `[desktop-artifact] Building ${options.platform}/${options.target} (arch=${options.arch}, version=${appVersion})...`,
+    `[desktop-artifact] Building ${options.flavor} ${options.platform}/${options.target} (arch=${options.arch}, version=${appVersion})...`,
   );
   const electronBuilderCliPath = requireFromScriptsWorkspace.resolve("electron-builder/cli.js");
-  yield* runCommand(
-    ChildProcess.make({
-      cwd: stageAppDir,
-      env: buildEnv,
-      ...commandOutputOptions(options.verbose),
-    })`${process.execPath} ${electronBuilderCliPath} ${platformConfig.cliFlag} --${options.arch} --publish never`,
+  yield* timedBuildStage(
+    "electron-packaging",
+    runCommand(
+      ChildProcess.make({
+        cwd: stageAppDir,
+        env: buildEnv,
+        ...commandOutputOptions(options.verbose),
+      })`${process.execPath} ${electronBuilderCliPath} ${platformConfig.cliFlag} --${options.arch} --publish never`,
+    ),
   );
 
   const stageDistDir = path.join(stageAppDir, "dist");
@@ -1098,43 +1522,81 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
     });
   }
 
-  if (options.platform === "mac" && options.target === "dmg" && options.signed) {
-    yield* Effect.log("[desktop-artifact] Notarizing and validating signed macOS DMG...");
-    const finalizedDmg = yield* Effect.try({
+  if (options.platform === "mac") {
+    yield* assertPackagedMacDeviceHelper(stageDistDir, artifactIdentity.identity.displayName);
+  }
+
+  if (options.platform === "mac" && options.target === "dmg" && !options.signed) {
+    yield* Effect.log("[desktop-artifact] Rebuilding unsigned macOS DMG from the final app...");
+    yield* Effect.try({
       try: () =>
-        finalizeSignedMacDmg({
+        rebuildUnsignedMacDmg({
           stageDistDir,
-          appleApiKey: buildEnv.APPLE_API_KEY,
-          appleApiKeyId: buildEnv.APPLE_API_KEY_ID,
-          appleApiIssuer: buildEnv.APPLE_API_ISSUER,
+          productName: artifactIdentity.identity.displayName,
           verbose: options.verbose,
         }),
       catch: (cause) =>
         new BuildScriptError({
-          message: "macOS DMG signing/notarization finalization failed.",
+          message: "Unsigned macOS DMG finalization failed.",
           cause,
         }),
     });
-    yield* Effect.log(
-      `[desktop-artifact] Signed and notarized macOS DMG (${finalizedDmg.dmgFileName}).`,
-    );
   }
 
   if (options.platform === "mac") {
-    yield* Effect.log("[desktop-artifact] Repacking and validating macOS update zip...");
-    const finalizedZip = yield* Effect.tryPromise({
-      try: () =>
-        finalizeMacUpdateZip({
-          stageDistDir,
-          signed: options.signed,
-          verbose: options.verbose,
-        }),
-      catch: (cause) =>
-        new BuildScriptError({
-          message: "macOS update zip finalization failed.",
-          cause,
-        }),
-    });
+    const updateZip = timedBuildStage(
+      "update-zip",
+      // Wait for archive subprocesses and extraction cleanup before the build scope removes the staging directory on interruption.
+      Effect.tryPromise({
+        try: () =>
+          finalizeMacUpdateZip({
+            stageDistDir,
+            signed: options.signed,
+            verbose: options.verbose,
+            requireUpdateManifest: !artifactIdentity.identity.usesScriptedUpdates,
+            ...(artifactIdentity.identity.usesScriptedUpdates
+              ? { expectedBundleIdentifier: artifactIdentity.identity.bundleId }
+              : {}),
+          }),
+        catch: (cause) =>
+          new BuildScriptError({
+            message: "macOS update zip finalization failed.",
+            cause,
+          }),
+      }).pipe(Effect.uninterruptible),
+    );
+    let finalizedZip: Effect.Success<typeof updateZip>;
+    if (options.target === "dmg" && options.signed) {
+      yield* Effect.log(
+        "[desktop-artifact] Notarizing the signed macOS DMG while repacking the update zip...",
+      );
+      const finalizeDmg = Effect.tryPromise({
+        try: () =>
+          finalizeSignedMacDmg({
+            stageDistDir,
+            appleApiKey: buildEnv.APPLE_API_KEY,
+            appleApiKeyId: buildEnv.APPLE_API_KEY_ID,
+            appleApiIssuer: buildEnv.APPLE_API_ISSUER,
+            verbose: options.verbose,
+          }),
+        catch: (cause) =>
+          new BuildScriptError({
+            message: "macOS DMG signing/notarization finalization failed.",
+            cause,
+          }),
+      });
+      const [finalizedDmg, zip] = yield* timedBuildStage(
+        "dmg-notarization-and-update-zip",
+        settleConcurrently(finalizeDmg, updateZip),
+      );
+      finalizedZip = zip;
+      yield* Effect.log(
+        `[desktop-artifact] Signed and notarized macOS DMG (${finalizedDmg.dmgFileName}).`,
+      );
+    } else {
+      yield* Effect.log("[desktop-artifact] Repacking and validating macOS update zip...");
+      finalizedZip = yield* updateZip;
+    }
     if (finalizedZip.removedZipBlockmapPath) {
       yield* Effect.log(
         `[desktop-artifact] Removed stale macOS zip blockmap (${path.basename(finalizedZip.removedZipBlockmapPath)}).`,
@@ -1143,6 +1605,41 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
   }
 
   const stageEntries = yield* fs.readDirectory(stageDistDir);
+  if (options.checkSizeBudget) {
+    const productName = artifactIdentity.identity.displayName;
+    const appDirs = stageEntries
+      .map((entry) =>
+        options.platform === "mac"
+          ? path.join(stageDistDir, entry, `${productName}.app`)
+          : path.join(stageDistDir, entry),
+      )
+      .filter((dir) =>
+        existsSync(
+          path.join(
+            dir,
+            options.platform === "mac" ? "Contents/Resources" : "resources",
+            "app.asar",
+          ),
+        ),
+      );
+    const appDir = appDirs[0];
+    if (appDirs.length !== 1 || !appDir) {
+      return yield* new BuildScriptError({
+        message: `Expected one unpacked desktop app in ${stageDistDir}, found ${appDirs.length}.`,
+      });
+    }
+    const report = evaluatePackagedBundleSize({
+      platform: options.platform,
+      arch: options.arch,
+      assetsDir: stageDistDir,
+      appDir,
+      budgets: readBundleSizeBudget(path.join(repoRoot, "scripts/bundle-size-budget.json"))
+        .packaged,
+    });
+    const summary = formatBundleBudgetReport(report);
+    if (!report.passed) return yield* new BuildScriptError({ message: summary });
+    yield* Effect.log(summary);
+  }
   yield* fs.makeDirectory(options.outputDir, { recursive: true });
 
   const copiedArtifacts: string[] = [];
@@ -1151,10 +1648,7 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
     const stat = yield* fs.stat(from).pipe(Effect.catch(() => Effect.succeed(null)));
     if (!stat || stat.type !== "File") continue;
 
-    const outputEntry =
-      options.platform === "mac" && options.arch !== "arm64" && entry === "latest-mac.yml"
-        ? `latest-mac-${options.arch}.yml`
-        : entry;
+    const outputEntry = retargetStagedEntry(entry, options.platform, options.arch);
     const to = path.join(options.outputDir, outputEntry);
     yield* fs.copyFile(from, to);
     copiedArtifacts.push(to);
@@ -1172,6 +1666,10 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
 });
 
 const buildDesktopArtifactCli = Command.make("build-desktop-artifact", {
+  flavor: Flag.choice("flavor", BuildFlavor.literals).pipe(
+    Flag.withDescription("Packaged identity: production (default), canary, cua, or remote."),
+    Flag.optional,
+  ),
   platform: Flag.choice("platform", BuildPlatform.literals).pipe(
     Flag.withDescription("Build platform (env: SYNARA_DESKTOP_PLATFORM)."),
     Flag.optional,
@@ -1215,6 +1713,22 @@ const buildDesktopArtifactCli = Command.make("build-desktop-artifact", {
   keepStage: Flag.boolean("keep-stage").pipe(
     Flag.withDescription("Keep temporary staging files (env: SYNARA_DESKTOP_KEEP_STAGE)."),
     Flag.optional,
+  ),
+  prepareOnly: Flag.boolean("prepare-only").pipe(
+    Flag.withDescription(
+      "Stage desktop resources, Cua, native helpers, cloudflared and production dependencies into --stage-dir, then stop. Reads no portable outputs, macOS icon catalog or signing inputs.",
+    ),
+  ),
+  stageDir: Flag.string("stage-dir").pipe(
+    Flag.withDescription(
+      "Stage directory outside the repository. With --prepare-only it must be empty; without it, packaging continues from a stage that --prepare-only completed.",
+    ),
+    Flag.optional,
+  ),
+  checkSizeBudget: Flag.boolean("check-size-budget").pipe(
+    Flag.withDescription(
+      "Verify the staged installer and unpacked app against release size budgets.",
+    ),
   ),
   signed: Flag.boolean("signed").pipe(
     Flag.withDescription(

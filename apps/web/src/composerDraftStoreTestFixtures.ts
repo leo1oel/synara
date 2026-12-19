@@ -1,12 +1,48 @@
 import { ThreadId, type ModelSelection, type ProviderModelOptions } from "@synara/contracts";
+import { vi } from "vitest";
 import {
   useComposerDraftStore,
   type ComposerFileAttachment,
   type ComposerImageAttachment,
+  type QueuedComposerChatTurn,
   type QueuedComposerTurn,
 } from "./composerDraftStore";
+import { executionKey } from "./lib/hosts/executionContext";
 import type { TerminalContextDraft } from "./lib/terminalContext";
 import type { BrowserAnnotationDraft } from "./lib/browserAnnotations";
+
+function createTestBrowserStorage(): Storage {
+  const entries = new Map<string, string>();
+  return {
+    get length() {
+      return entries.size;
+    },
+    clear: () => entries.clear(),
+    getItem: (key) => entries.get(key) ?? null,
+    key: (index) => Array.from(entries.keys())[index] ?? null,
+    removeItem: (key) => {
+      entries.delete(key);
+    },
+    setItem: (key, value) => {
+      entries.set(key, value);
+    },
+  };
+}
+
+export function deleteComposerImageBlobDatabaseForTests(): Promise<void> {
+  if (typeof indexedDB === "undefined") return Promise.resolve();
+  return new Promise((resolve) => {
+    const request = indexedDB.deleteDatabase(executionKey("synara-composer-images"));
+    request.addEventListener("success", () => resolve());
+    request.addEventListener("error", () => resolve());
+    request.addEventListener("blocked", () => resolve());
+  });
+}
+
+export function stubComposerDraftBrowserStorage(): void {
+  vi.stubGlobal("localStorage", createTestBrowserStorage());
+  vi.stubGlobal("sessionStorage", createTestBrowserStorage());
+}
 
 export function makeBrowserAnnotation(
   input: Partial<BrowserAnnotationDraft> & { id: string },
@@ -125,7 +161,7 @@ export function makeQueuedTurn(id: string): QueuedComposerTurn {
 export function makeQueuedChatTurn(
   id: string,
   image?: ComposerImageAttachment,
-): QueuedComposerTurn {
+): QueuedComposerChatTurn {
   return {
     id,
     kind: "chat",
@@ -139,6 +175,7 @@ export function makeQueuedChatTurn(
     terminalContexts: [makeTerminalContext({ id: `ctx-${id}` })],
     fileComments: [],
     pastedTexts: [],
+    pullRequestContexts: [],
     skills: [{ name: "check-code", path: "/skills/check-code" }],
     mentions: [{ name: "repo", path: "/mentions/repo" }],
     selectedProvider: "codex",
@@ -159,22 +196,18 @@ export function makeQueuedChatTurn(
 }
 
 export function resetComposerDraftStore() {
-  useComposerDraftStore.setState({
-    draftsByThreadId: {},
-    draftThreadsByThreadId: {},
-    projectDraftThreadIdByProjectId: {},
-    stickyModelSelectionByProvider: {},
-    stickyActiveProvider: null,
-  });
+  useComposerDraftStore.setState(useComposerDraftStore.getInitialState(), true);
 }
 
 export function modelSelection(
   provider: ModelSelection["provider"],
   model: string,
   options?: ModelSelection["options"],
+  instanceId?: string,
 ): ModelSelection {
   return {
     provider,
+    ...(instanceId ? { instanceId } : {}),
     model,
     ...(options ? { options } : {}),
   } as ModelSelection;

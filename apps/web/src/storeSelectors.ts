@@ -1,10 +1,10 @@
-// FILE: storeSelectors.ts
-// Purpose: Stable Zustand selectors for entity lookups and lightweight sidebar projections.
-// Exports: Selector factories used by routes and sidebar-heavy components.
-
 import type { ProjectId, ThreadEnvironmentMode, ThreadId } from "@synara/contracts";
+import { isAutomationRunThread } from "@synara/shared/automationMode";
+import { isSidechatThread, sidechatContextMatchesGitHubItem } from "@synara/shared/sidechatThread";
+import { collectSubagentDescendants } from "@synara/shared/threadHierarchy";
 
-import type { AppState } from "./storeState";
+import { EMPTY_THREAD_IDS, type AppState } from "./storeState";
+import { ACCOUNT_RATE_LIMIT_ACTIVITY_KINDS } from "./lib/rateLimits";
 import { resolveThreadDisplayProvider } from "./lib/threadDisplayProvider";
 import { collectByIds, getThreadFromState, getThreadsFromState } from "./threadDerivation";
 import type {
@@ -114,25 +114,132 @@ export function createAllThreadsSelector(): (state: AppState) => readonly Thread
   };
 }
 
-/** Shell-only projection of all threads, in `threadIds` order.
- *
- *  It reads only `threadIds` + `threadShellById`, so it never rebuilds for message/activity
- *  *content* changes — but it is NOT fully stable while a turn streams: `ThreadShell.updatedAt`
- *  is part of the shell, and `threadShellsEqual` compares it, so every delta that advances
- *  `updatedAt` writes a new shell and yields a new array here. That comparison has to stay:
- *  the shell is where `updatedAt` lives, and the sidebar both sorts by it
- *  (`components/Sidebar.logic.ts`) and renders it (`components/SidebarSearchPalette.tsx`).
- *
- *  So: cheaper and far less churny than `createAllThreadsSelector` (one new array per delta
- *  instead of rebuilding every thread's message/activity lists), but subscribers that must not
- *  re-render during streaming should select a narrower slice (e.g.
- *  `createThreadWorkspaceMetadataSelector`) rather than relying on this being stable. */
+function notificationShellsEqual(left: ThreadShell | undefined, right: ThreadShell | undefined) {
+  return (
+    left === right ||
+    (left !== undefined &&
+      right !== undefined &&
+      left.title === right.title &&
+      left.projectId === right.projectId &&
+      left.snoozedUntil === right.snoozedUntil &&
+      left.parentThreadId === right.parentThreadId &&
+      left.pendingBackgroundTaskCount === right.pendingBackgroundTaskCount &&
+      left.pendingInteractions === right.pendingInteractions &&
+      left.hasPendingApprovals === right.hasPendingApprovals &&
+      left.hasPendingUserInput === right.hasPendingUserInput)
+  );
+}
+
+export function createNotificationThreadsSelector(): (state: AppState) => readonly Thread[] {
+  let previousThreadIds: readonly ThreadId[] | undefined;
+  let previousThreadShellById = {} as AppState["threadShellById"];
+  let previousThreadSessionById = {} as AppState["threadSessionById"];
+  let previousThreadTurnStateById = {} as AppState["threadTurnStateById"];
+  let previousActivityIdsByThreadId = {} as AppState["activityIdsByThreadId"];
+  let previousActivityByThreadId = {} as AppState["activityByThreadId"];
+  let previousThreads: readonly Thread[] = [];
+
+  return (state) => {
+    const shellInputsUnchanged =
+      previousThreadIds === state.threadIds &&
+      (previousThreadShellById === state.threadShellById ||
+        (state.threadIds ?? EMPTY_THREAD_IDS).every((id) =>
+          notificationShellsEqual(previousThreadShellById?.[id], state.threadShellById?.[id]),
+        ));
+    previousThreadShellById = state.threadShellById;
+    if (
+      shellInputsUnchanged &&
+      previousThreadSessionById === state.threadSessionById &&
+      previousThreadTurnStateById === state.threadTurnStateById &&
+      previousActivityIdsByThreadId === state.activityIdsByThreadId &&
+      previousActivityByThreadId === state.activityByThreadId
+    ) {
+      return previousThreads;
+    }
+
+    previousThreadIds = state.threadIds;
+    previousThreadSessionById = state.threadSessionById;
+    previousThreadTurnStateById = state.threadTurnStateById;
+    previousActivityIdsByThreadId = state.activityIdsByThreadId;
+    previousActivityByThreadId = state.activityByThreadId;
+    previousThreads = getThreadsFromState(state);
+    return previousThreads;
+  };
+}
+
+export interface AccountRateLimitThreadActivities {
+  readonly activities: Thread["activities"];
+}
+
+const EMPTY_RATE_LIMIT_THREADS: readonly AccountRateLimitThreadActivities[] = [];
+
+/** Narrowed to rate-limit activities so a streaming turn does not re-render usage chips on every store flush. */
+export function createAccountRateLimitThreadsSelector(): (
+  state: AppState,
+) => readonly AccountRateLimitThreadActivities[] {
+  let previousThreadIds: AppState["threadIds"] | undefined;
+  let previousActivityIdsByThreadId: AppState["activityIdsByThreadId"] | undefined;
+  let previousActivityByThreadId: AppState["activityByThreadId"] | undefined;
+  let previousResult: readonly AccountRateLimitThreadActivities[] = EMPTY_RATE_LIMIT_THREADS;
+
+  return (state) => {
+    if (
+      previousThreadIds === state.threadIds &&
+      previousActivityIdsByThreadId === state.activityIdsByThreadId &&
+      previousActivityByThreadId === state.activityByThreadId
+    ) {
+      return previousResult;
+    }
+
+    previousThreadIds = state.threadIds;
+    previousActivityIdsByThreadId = state.activityIdsByThreadId;
+    previousActivityByThreadId = state.activityByThreadId;
+
+    const nextResult: AccountRateLimitThreadActivities[] = [];
+    for (const threadId of state.threadIds ?? []) {
+      const activityIds = state.activityIdsByThreadId?.[threadId];
+      const activityById = state.activityByThreadId?.[threadId];
+      if (!activityIds || activityIds.length === 0 || !activityById) {
+        continue;
+      }
+      let matched: Thread["activities"][number][] | undefined;
+      for (const activityId of activityIds) {
+        const activity = activityById[activityId];
+        if (activity && ACCOUNT_RATE_LIMIT_ACTIVITY_KINDS.has(activity.kind)) {
+          (matched ??= []).push(activity);
+        }
+      }
+      if (matched) {
+        nextResult.push({ activities: matched });
+      }
+    }
+
+    const unchanged =
+      nextResult.length === previousResult.length &&
+      nextResult.every((entry, entryIndex) => {
+        const previousEntry = previousResult[entryIndex];
+        return (
+          previousEntry !== undefined &&
+          entry.activities.length === previousEntry.activities.length &&
+          entry.activities.every(
+            (activity, activityIndex) => previousEntry.activities[activityIndex] === activity,
+          )
+        );
+      });
+    if (unchanged) {
+      return previousResult;
+    }
+
+    previousResult = nextResult.length > 0 ? nextResult : EMPTY_RATE_LIMIT_THREADS;
+    return previousResult;
+  };
+}
+
+/** Not stable while streaming: updatedAt lives in the shell and the sidebar sorts by it, so each advancing delta yields a new array. */
 export function createThreadShellsSelector(): (state: AppState) => readonly ThreadShell[] {
   return (state) => collectByIds(state.threadIds, state.threadShellById, EMPTY_THREAD_SHELLS);
 }
 
-/** True when no known thread has any messages (vacuously true with zero threads).
- *  Reads message id lists only, so streaming content updates do not invalidate it. */
 export function createAllThreadsMessagelessSelector(): (state: AppState) => boolean {
   let previousThreadIds: readonly ThreadId[] | undefined;
   let previousMessageIdsByThreadId: AppState["messageIdsByThreadId"] | undefined;
@@ -151,6 +258,36 @@ export function createAllThreadsMessagelessSelector(): (state: AppState) => bool
     previousResult = (state.threadIds ?? []).every(
       (threadId) => (state.messageIdsByThreadId?.[threadId]?.length ?? 0) === 0,
     );
+    return previousResult;
+  };
+}
+
+export type ThreadShellSettings = Omit<ThreadShell, "updatedAt">;
+
+function threadShellSettingsEqual(left: ThreadShell, right: ThreadShell): boolean {
+  for (const key of new Set([...Object.keys(left), ...Object.keys(right)])) {
+    if (key !== "updatedAt" && left[key as keyof ThreadShell] !== right[key as keyof ThreadShell]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function createThreadShellSettingsSelector(
+  threadId: ThreadId | null | undefined,
+): (state: AppState) => ThreadShellSettings | undefined {
+  let previousSource: ThreadShell | undefined;
+  let previousResult: ThreadShell | undefined;
+
+  return (state) => {
+    const source = threadId ? state.threadShellById?.[threadId] : undefined;
+    if (source === previousSource) {
+      return previousResult;
+    }
+    previousSource = source;
+    if (!source || !previousResult || !threadShellSettingsEqual(source, previousResult)) {
+      previousResult = source;
+    }
     return previousResult;
   };
 }
@@ -179,7 +316,6 @@ export function createThreadWorkspaceMetadataSelector(
       return EMPTY_THREAD_WORKSPACE_METADATA;
     }
 
-    // Shell-only: avoid subscribing preview panes to live message/activity detail slices.
     const source = state.threadShellById?.[threadId];
     const envMode = source?.envMode;
     const worktreePath = source?.worktreePath ?? null;
@@ -199,6 +335,61 @@ export function createThreadWorkspaceMetadataSelector(
       envMode === undefined && worktreePath === null && workingDirectory === null
         ? EMPTY_THREAD_WORKSPACE_METADATA
         : { envMode, worktreePath, workingDirectory };
+    return previousResult;
+  };
+}
+
+export interface ThreadGitActionsMetadata {
+  readonly worktreePath: string | null;
+  readonly branch: string | null;
+  readonly associatedWorktreeBranch: string | null | undefined;
+  readonly createBranchFlowCompleted: boolean;
+  readonly title: string | undefined;
+}
+
+const EMPTY_THREAD_GIT_ACTIONS_METADATA: ThreadGitActionsMetadata = {
+  worktreePath: null,
+  branch: null,
+  associatedWorktreeBranch: null,
+  createBranchFlowCompleted: false,
+  title: undefined,
+};
+
+export function createThreadGitActionsMetadataSelector(
+  threadId: ThreadId | null | undefined,
+): (state: AppState) => ThreadGitActionsMetadata {
+  let previousResult = EMPTY_THREAD_GIT_ACTIONS_METADATA;
+
+  return (state) => {
+    if (!threadId) {
+      return EMPTY_THREAD_GIT_ACTIONS_METADATA;
+    }
+    const source = state.threadShellById?.[threadId];
+    if (!source) {
+      previousResult = EMPTY_THREAD_GIT_ACTIONS_METADATA;
+      return previousResult;
+    }
+    const worktreePath = source.worktreePath ?? null;
+    const branch = source.branch ?? null;
+    const associatedWorktreeBranch = source.associatedWorktreeBranch;
+    const createBranchFlowCompleted = source.createBranchFlowCompleted ?? false;
+    const title = source.title;
+    if (
+      previousResult.worktreePath === worktreePath &&
+      previousResult.branch === branch &&
+      previousResult.associatedWorktreeBranch === associatedWorktreeBranch &&
+      previousResult.createBranchFlowCompleted === createBranchFlowCompleted &&
+      previousResult.title === title
+    ) {
+      return previousResult;
+    }
+    previousResult = {
+      worktreePath,
+      branch,
+      associatedWorktreeBranch,
+      createBranchFlowCompleted,
+      title,
+    };
     return previousResult;
   };
 }
@@ -232,6 +423,68 @@ export function createSidebarThreadSummariesSelector(): (
   };
 }
 
+/** The sidebar summary updatedAt freezes while streaming but the shell updatedAt advances per message; the kanban heartbeat needs the latter. */
+const EMPTY_LAST_ACTIVITY_TIMESTAMP: Readonly<Record<string, number | null>> = Object.freeze({});
+
+export function createLastActivityTimestampSelector(): (
+  state: AppState,
+) => Readonly<Record<string, number | null>> {
+  let previousThreadIds: readonly ThreadId[] | undefined;
+  let previousThreadShellById: AppState["threadShellById"] | undefined;
+  let previousResult: Readonly<Record<string, number | null>> = EMPTY_LAST_ACTIVITY_TIMESTAMP;
+  let previousShellUpdatedAtByThreadId: Record<string, string | undefined> = {};
+
+  return (state) => {
+    if (
+      state.threadIds === previousThreadIds &&
+      state.threadShellById === previousThreadShellById
+    ) {
+      return previousResult;
+    }
+    previousThreadIds = state.threadIds;
+    previousThreadShellById = state.threadShellById;
+
+    if (!previousThreadIds || previousThreadIds.length === 0) {
+      previousResult = EMPTY_LAST_ACTIVITY_TIMESTAMP;
+      previousShellUpdatedAtByThreadId = {};
+      return previousResult;
+    }
+
+    let anyChanged = false;
+    for (const threadId of previousThreadIds) {
+      const stamp = previousThreadShellById?.[threadId]?.updatedAt;
+      if (stamp !== previousShellUpdatedAtByThreadId[threadId]) {
+        anyChanged = true;
+        break;
+      }
+    }
+    if (!anyChanged) {
+      return previousResult;
+    }
+    const nextShellUpdatedAtByThreadId: Record<string, string | undefined> = {};
+    for (const threadId of previousThreadIds) {
+      const stamp = previousThreadShellById?.[threadId]?.updatedAt;
+      nextShellUpdatedAtByThreadId[threadId] = stamp;
+    }
+    previousShellUpdatedAtByThreadId = nextShellUpdatedAtByThreadId;
+
+    const nextResult: Record<string, number | null> = {};
+    let hasEntry = false;
+    for (const threadId of previousThreadIds) {
+      const stamp = nextShellUpdatedAtByThreadId[threadId];
+      if (!stamp) {
+        // A pruned shell must read as no durable stamp so the heartbeat never falls back to the frozen sidebar summary.
+        continue;
+      }
+      const parsed = Date.parse(stamp);
+      nextResult[threadId] = Number.isFinite(parsed) ? parsed : null;
+      hasEntry = true;
+    }
+    previousResult = hasEntry ? nextResult : EMPTY_LAST_ACTIVITY_TIMESTAMP;
+    return previousResult;
+  };
+}
+
 export function createComposerThreadMentionSourcesSelector(): (
   state: AppState,
 ) => readonly ComposerThreadMentionSource[] {
@@ -250,7 +503,7 @@ export function createComposerThreadMentionSourcesSelector(): (
 
     const nextSources = (threadIds ?? []).flatMap((threadId) => {
       const thread = summaryById[threadId];
-      return thread
+      return thread && !thread.parentThreadId && !isSidechatThread(thread)
         ? [
             {
               id: thread.id,
@@ -290,9 +543,89 @@ export function createComposerThreadMentionSourcesSelector(): (
   };
 }
 
-export function createSidebarDisplayThreadsSelector(): (
-  state: AppState,
-) => readonly SidebarThreadSummary[] {
+export interface SidebarThreadVisibilityOptions {
+  readonly hideAutomationRunThreads?: boolean;
+  readonly includeSnoozed?: boolean;
+  readonly includeSubagents?: boolean;
+}
+
+export function collectSnoozedThreadIds(
+  threads: readonly Pick<SidebarThreadSummary, "id" | "parentThreadId" | "snoozedUntil">[],
+): ReadonlySet<ThreadId> {
+  const snoozed = threads.filter((thread) => thread.snoozedUntil != null);
+  const ids = new Set(snoozed.map((thread) => thread.id));
+  for (const thread of snoozed) {
+    for (const descendant of collectSubagentDescendants(threads, thread.id)) {
+      ids.add(descendant.id);
+    }
+  }
+  return ids;
+}
+
+export function isSidebarThreadVisible(
+  thread: SidebarThreadSummary,
+  options?: SidebarThreadVisibilityOptions,
+): boolean {
+  if (isSidechatThread(thread)) return false;
+  if (thread.parentThreadId && !options?.includeSubagents) return false;
+  if (thread.snoozedUntil != null && !options?.includeSnoozed) return false;
+  if (!options?.hideAutomationRunThreads) return true;
+  if (thread.isPinned) return true;
+  return !isAutomationRunThread(thread);
+}
+
+function createSortedSidechatSummariesSelector(
+  matches: (thread: SidebarThreadSummary) => boolean,
+): (state: AppState) => readonly SidebarThreadSummary[] {
+  const selectSidebarSummaries = createSidebarThreadSummariesSelector();
+  let previousSummaries: readonly SidebarThreadSummary[] | undefined;
+  let previousSidechats: readonly SidebarThreadSummary[] = [];
+
+  return (state) => {
+    const summaries = selectSidebarSummaries(state);
+    if (summaries === previousSummaries) return previousSidechats;
+    previousSummaries = summaries;
+    const nextSidechats = summaries
+      .filter((thread) => thread.archivedAt == null && matches(thread))
+      .toSorted(
+        (left, right) =>
+          Date.parse(right.sidechatLastActivityAt ?? right.updatedAt ?? right.createdAt) -
+          Date.parse(left.sidechatLastActivityAt ?? left.updatedAt ?? left.createdAt),
+      );
+    if (
+      nextSidechats.length === previousSidechats.length &&
+      nextSidechats.every((thread, index) => thread === previousSidechats[index])
+    ) {
+      return previousSidechats;
+    }
+    previousSidechats = nextSidechats;
+    return previousSidechats;
+  };
+}
+
+export function createSidechatSummariesForSourceSelector(
+  sourceThreadId: ThreadId,
+): (state: AppState) => readonly SidebarThreadSummary[] {
+  return createSortedSidechatSummariesSelector(
+    (thread) => thread.sidechatSourceThreadId === sourceThreadId,
+  );
+}
+
+export function createSidechatSummariesForGitHubItemSelector(item: {
+  readonly projectId?: ProjectId;
+  readonly repository: string;
+  readonly number: number;
+}): (state: AppState) => readonly SidebarThreadSummary[] {
+  return createSortedSidechatSummariesSelector(
+    (thread) =>
+      (item.projectId === undefined || thread.projectId === item.projectId) &&
+      sidechatContextMatchesGitHubItem(thread.sidechatContext, item),
+  );
+}
+
+export function createSidebarDisplayThreadsSelector(
+  options?: SidebarThreadVisibilityOptions,
+): (state: AppState) => readonly SidebarThreadSummary[] {
   const selectSidebarSummaries = createSidebarThreadSummariesSelector();
   let previousSummaries: readonly SidebarThreadSummary[] | undefined;
   let previousDisplaySummaries: readonly SidebarThreadSummary[] = [];
@@ -305,44 +638,16 @@ export function createSidebarDisplayThreadsSelector(): (
 
     previousSummaries = sidebarSummaries;
     previousDisplaySummaries = sidebarSummaries.filter(
-      (thread) => !thread.parentThreadId && thread.archivedAt == null,
+      (thread) =>
+        !thread.parentThreadId &&
+        thread.archivedAt == null &&
+        isSidebarThreadVisible(thread, options),
     );
     return previousDisplaySummaries;
   };
 }
 
-// Sidebar tree source: unlike the flat display selector above, this keeps
-// child (subagent) threads so buildProjectThreadTree can nest them under
-// their parent row behind the "N subagents" expand toggle. Flat consumers
-// (pinned rows, search palette) should keep using the display selector.
-export function createSidebarTreeThreadsSelector(): (
-  state: AppState,
-) => readonly SidebarThreadSummary[] {
-  const selectSidebarSummaries = createSidebarThreadSummariesSelector();
-  let previousSummaries: readonly SidebarThreadSummary[] | undefined;
-  let previousTreeSummaries: readonly SidebarThreadSummary[] = [];
-
-  return (state) => {
-    const sidebarSummaries = selectSidebarSummaries(state);
-    if (sidebarSummaries === previousSummaries) {
-      return previousTreeSummaries;
-    }
-
-    previousSummaries = sidebarSummaries;
-    previousTreeSummaries = sidebarSummaries.filter((thread) => thread.archivedAt == null);
-    return previousTreeSummaries;
-  };
-}
-
-/**
- * Last time each project was actually *used*, i.e. when a thread of that project last received a
- * user message (falling back to the thread's creation time for threads never written to).
- *
- * Deliberately not `Project.updatedAt`: that timestamp only moves when project *metadata* changes
- * (creation, rename, pin, scripts), so ranking by it surfaces the most recently created project
- * instead of the one you were last talking in. Deliberately not thread `updatedAt` either: that
- * churns on every streamed token and would rebuild this map continuously.
- */
+/** Not Project.updatedAt (moves only on metadata changes) and not thread updatedAt (churns on every streamed token). */
 export function createProjectLastActivityAtSelector(): (
   state: AppState,
 ) => ReadonlyMap<ProjectId, string> {

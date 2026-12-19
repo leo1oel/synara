@@ -1,0 +1,72 @@
+import { ThreadId } from "@synara/contracts";
+import { beforeEach, expect, it, vi } from "vitest";
+import { render } from "vitest-browser-react";
+
+import { useComputerPreviewStore } from "../../computerPreviewStore";
+import { ComputerPreviewPopover } from "./ComputerPreviewPopover";
+
+const fixture = vi.hoisted(() => ({
+  agentActive: false,
+  visibleDesktop: false,
+  stopRequested: false,
+  stop: vi.fn(),
+}));
+
+vi.mock("~/hooks/useThreadComputerStateSeed", () => ({
+  useThreadComputerStateSeed: () => {},
+}));
+vi.mock("~/hooks/useComputerDesktopControl", () => ({
+  useComputerDesktopControl: () => ({
+    agentActive: fixture.agentActive,
+    visibleDesktop: fixture.visibleDesktop,
+    stopRequested: fixture.stopRequested,
+    stop: fixture.stop,
+    stopError: null,
+  }),
+}));
+vi.mock("../computer/useComputerImageStream", () => ({
+  useComputerImageStream: () => ({
+    status: { kind: "streaming" },
+    dimensions: { width: 100, height: 100 },
+  }),
+}));
+vi.mock("../../appSettings", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../appSettings")>()),
+  useAppSettings: () => ({ settings: { autoOpenComputerPane: true } }),
+}));
+vi.mock("../../computerStateStore", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../computerStateStore")>()),
+  useComputerStateStore: (selector: (store: unknown) => unknown) =>
+    selector({ threadStatesByThreadId: {}, lastActionByThreadId: {} }),
+}));
+
+const threadId = ThreadId.makeUnsafe("preview-thread");
+
+const session = () => useComputerPreviewStore.getState().sessionsByThreadId[threadId];
+
+beforeEach(() => {
+  useComputerPreviewStore.getState().clear();
+  fixture.agentActive = false;
+  fixture.visibleDesktop = false;
+  fixture.stopRequested = false;
+  fixture.stop.mockReset();
+});
+
+it("keeps a background session armed until the thread is viewed, then goes live", async () => {
+  useComputerPreviewStore.getState().requestPreviewSurface(threadId);
+  expect(session()?.phase).toBe("armed");
+
+  const screen = await render(<ComputerPreviewPopover threadId={threadId} />);
+  await expect.poll(() => session()?.phase).toBe("live");
+  await screen.unmount();
+});
+
+it("hides for the rest of the task when closed", async () => {
+  useComputerPreviewStore.getState().requestPreviewSurface(threadId);
+  const screen = await render(<ComputerPreviewPopover threadId={threadId} />);
+  await expect.poll(() => session()?.phase).toBe("live");
+
+  await screen.getByRole("button", { name: "Hide the computer preview", exact: false }).click();
+  await expect.poll(() => session()?.phase).toBe("hidden-for-task");
+  await screen.unmount();
+});

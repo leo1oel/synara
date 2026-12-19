@@ -1,11 +1,3 @@
-/**
- * TextGeneration - Effect service contract for AI-generated Git content.
- *
- * Generates commit messages and pull request titles/bodies from repository
- * context prepared by Git services.
- *
- * @module TextGeneration
- */
 import { ServiceMap } from "effect";
 import type { Effect } from "effect";
 import type {
@@ -14,48 +6,49 @@ import type {
   ModelSelection,
   ProviderStartOptions,
   ServerGenerateAutomationIntentResult,
+  SourceControlWritingStyle,
 } from "@synara/contracts";
 
 import type { TextGenerationError } from "../Errors.ts";
 
+export interface SourceControlWritingPreferences {
+  readonly style: SourceControlWritingStyle;
+  readonly customInstructions: string;
+  readonly recentCommitSubjects: readonly string[];
+  readonly recentPrTitles: readonly string[];
+}
+
 export interface CommitMessageGenerationInput {
+  writingPreferences?: SourceControlWritingPreferences;
   cwd: string;
   branch: string | null;
   stagedSummary: string;
   stagedPatch: string;
   codexHomePath?: string;
-  /** When true, the model also returns a semantic branch name for the change. */
   includeBranch?: boolean;
-  /** Model to use for generation. Defaults to gpt-5.4-mini if not specified. */
   model?: string;
-  /** Optional provider-aware selection for providers that need more than a raw model slug. */
   modelSelection?: ModelSelection;
-  /** Optional provider startup overrides, such as custom binary paths or server URLs. */
   providerOptions?: ProviderStartOptions;
 }
 
 export interface CommitMessageGenerationResult {
   subject: string;
   body: string;
-  /** Only present when `includeBranch` was set on the input. */
   branch?: string | undefined;
 }
 
 export interface PrContentGenerationInput {
+  writingPreferences?: SourceControlWritingPreferences;
   cwd: string;
   baseBranch: string;
   headBranch: string;
   commitSummary: string;
   diffSummary: string;
   diffPatch: string;
-  /** Optional repository pull request template to fill instead of the default body shape. */
   prTemplate?: string | undefined;
   codexHomePath?: string;
-  /** Model to use for generation. Defaults to gpt-5.4-mini if not specified. */
   model?: string;
-  /** Optional provider-aware selection for providers that need more than a raw model slug. */
   modelSelection?: ModelSelection;
-  /** Optional provider startup overrides, such as custom binary paths or server URLs. */
   providerOptions?: ProviderStartOptions;
 }
 
@@ -68,11 +61,8 @@ export interface DiffSummaryGenerationInput {
   cwd: string;
   patch: string;
   codexHomePath?: string;
-  /** Model to use for generation. Defaults to gpt-5.4-mini if not specified. */
   model?: string;
-  /** Optional provider-aware selection for providers that need more than a raw model slug. */
   modelSelection?: ModelSelection;
-  /** Optional provider startup overrides, such as custom binary paths or server URLs. */
   providerOptions?: ProviderStartOptions;
 }
 
@@ -84,11 +74,8 @@ export interface BranchNameGenerationInput {
   cwd: string;
   message: string;
   attachments?: ReadonlyArray<ChatAttachment> | undefined;
-  /** Model to use for generation. Defaults to gpt-5.4-mini if not specified. */
   model?: string;
-  /** Optional provider-aware selection for providers that need more than a raw model slug. */
   modelSelection?: ModelSelection;
-  /** Optional provider startup overrides, such as custom binary paths or server URLs. */
   providerOptions?: ProviderStartOptions;
 }
 
@@ -99,12 +86,11 @@ export interface BranchNameGenerationResult {
 export interface ThreadTitleGenerationInput {
   cwd: string;
   message: string;
+  context?: "conversation";
+  maxWords?: number;
   attachments?: ReadonlyArray<ChatAttachment> | undefined;
-  /** Model to use for generation. Defaults to gpt-5.4-mini if not specified. */
   model?: string;
-  /** Optional provider-aware selection for providers that need more than a raw model slug. */
   modelSelection?: ModelSelection;
-  /** Optional provider startup overrides, such as custom binary paths or server URLs. */
   providerOptions?: ProviderStartOptions;
 }
 
@@ -118,16 +104,26 @@ export interface ThreadRecapGenerationInput {
   newMaterial: string;
   currentState?: string | undefined;
   codexHomePath?: string;
-  /** Model to use for generation. Defaults to gpt-5.4-mini if not specified. */
   model?: string;
-  /** Optional provider-aware selection for providers that need more than a raw model slug. */
   modelSelection?: ModelSelection;
-  /** Optional provider startup overrides, such as custom binary paths or server URLs. */
   providerOptions?: ProviderStartOptions;
 }
 
 export interface ThreadRecapGenerationResult {
   recap: string;
+}
+
+export interface ComposerPredictionGenerationInput {
+  cwd: string;
+  conversation: string;
+  codexHomePath?: string;
+  model?: string;
+  modelSelection?: ModelSelection;
+  providerOptions?: ProviderStartOptions;
+}
+
+export interface ComposerPredictionGenerationResult {
+  suggestion: string | null;
 }
 
 export interface AutomationIntentGenerationInput {
@@ -136,7 +132,20 @@ export interface AutomationIntentGenerationInput {
   defaultMode?: AutomationMode;
   nowIso: string;
   codexHomePath?: string;
-  /** Model to use for generation. Defaults to gpt-5.4-mini if not specified. */
+  model?: string;
+  modelSelection?: ModelSelection;
+  providerOptions?: ProviderStartOptions;
+}
+
+export type AutomationIntentGenerationResult = ServerGenerateAutomationIntentResult;
+
+/** A host-owned request answered in one tool-less turn (Lattice proofreading). */
+export interface TextTaskGenerationInput {
+  cwd: string;
+  /** The complete request; the host owns its instructions and reply contract. */
+  prompt: string;
+  codexHomePath?: string;
+  /** Model to use for generation. Uses the Git writing default if not specified. */
   model?: string;
   /** Optional provider-aware selection for providers that need more than a raw model slug. */
   modelSelection?: ModelSelection;
@@ -144,7 +153,10 @@ export interface AutomationIntentGenerationInput {
   providerOptions?: ProviderStartOptions;
 }
 
-export type AutomationIntentGenerationResult = ServerGenerateAutomationIntentResult;
+export interface TextTaskGenerationResult {
+  /** The model's complete answer, unmodified apart from surrounding whitespace. */
+  text: string;
+}
 
 export interface AutomationCompletionEvaluationInput {
   cwd: string;
@@ -155,11 +167,8 @@ export interface AutomationCompletionEvaluationInput {
   runAssistantText: string;
   threadContext?: string | undefined;
   codexHomePath?: string;
-  /** Model to use for generation. Defaults to gpt-5.4-mini if not specified. */
   model?: string;
-  /** Optional provider-aware selection for providers that need more than a raw model slug. */
   modelSelection?: ModelSelection;
-  /** Optional provider startup overrides, such as custom binary paths or server URLs. */
   providerOptions?: ProviderStartOptions;
 }
 
@@ -169,6 +178,41 @@ export interface AutomationCompletionEvaluationResult {
   reason: string;
 }
 
+export interface ProjectDigestGenerationInput {
+  cwd: string;
+  previousSummary?: string | undefined;
+  activity: string;
+  coverage: string;
+  pinnedFocus: string;
+  codexHomePath?: string;
+  model?: string;
+  modelSelection?: ModelSelection;
+  providerOptions?: ProviderStartOptions;
+}
+
+export interface ProjectDigestGenerationResult {
+  summary: string;
+  focusItems: ReadonlyArray<{
+    title: string;
+    kind: "task" | "message" | "artifact" | "blocker";
+    source: string;
+  }>;
+}
+
+export interface MemoryNotesExtractionInput {
+  cwd: string;
+  messages: ReadonlyArray<string>;
+  memoryIndex: string;
+  codexHomePath?: string;
+  model?: string;
+  modelSelection?: ModelSelection;
+  providerOptions?: ProviderStartOptions;
+}
+
+export interface MemoryNotesExtractionResult {
+  notes: ReadonlyArray<{ title: string; note: string; quote: string }>;
+}
+
 export type TextGenerationOperation =
   | "generateCommitMessage"
   | "generatePrContent"
@@ -176,101 +220,108 @@ export type TextGenerationOperation =
   | "generateBranchName"
   | "generateThreadTitle"
   | "generateThreadRecap"
+  | "generateComposerPrediction"
+  | "generateProjectDigest"
   | "generateAutomationIntent"
-  | "evaluateAutomationCompletion";
+  | "evaluateAutomationCompletion"
+  | "generateTextTask"
+  | "extractMemoryNotes";
 
-/**
- * TextGenerationShape - Service API for AI-generated Git and thread text.
- */
 export interface TextGenerationShape {
-  /**
-   * Generate a commit message from staged change context.
-   */
   readonly generateCommitMessage: (
     input: CommitMessageGenerationInput,
   ) => Effect.Effect<CommitMessageGenerationResult, TextGenerationError>;
 
-  /**
-   * Generate pull request title/body from branch and diff context.
-   */
   readonly generatePrContent: (
     input: PrContentGenerationInput,
   ) => Effect.Effect<PrContentGenerationResult, TextGenerationError>;
 
-  /**
-   * Generate a GitHub-style markdown summary for an existing diff patch.
-   */
   readonly generateDiffSummary: (
     input: DiffSummaryGenerationInput,
   ) => Effect.Effect<DiffSummaryGenerationResult, TextGenerationError>;
 
-  /**
-   * Generate a concise branch name from a user message.
-   */
   readonly generateBranchName: (
     input: BranchNameGenerationInput,
   ) => Effect.Effect<BranchNameGenerationResult, TextGenerationError>;
 
-  /**
-   * Generate a concise chat-thread title from the first user message.
-   */
   readonly generateThreadTitle: (
     input: ThreadTitleGenerationInput,
   ) => Effect.Effect<ThreadTitleGenerationResult, TextGenerationError>;
 
-  /**
-   * Generate a compact chat recap for the UI side panel.
-   */
   readonly generateThreadRecap: (
     input: ThreadRecapGenerationInput,
   ) => Effect.Effect<ThreadRecapGenerationResult, TextGenerationError>;
 
-  /**
-   * Convert a composer automation invocation into a structured creation intent.
-   */
+  readonly generateComposerPrediction: (
+    input: ComposerPredictionGenerationInput,
+  ) => Effect.Effect<ComposerPredictionGenerationResult, TextGenerationError>;
+  readonly generateProjectDigest: (
+    input: ProjectDigestGenerationInput,
+  ) => Effect.Effect<ProjectDigestGenerationResult, TextGenerationError>;
+
   readonly generateAutomationIntent: (
     input: AutomationIntentGenerationInput,
   ) => Effect.Effect<AutomationIntentGenerationResult, TextGenerationError>;
 
-  /**
-   * Decide whether a completed heartbeat run satisfies its saved stop clause.
-   */
   readonly evaluateAutomationCompletion: (
     input: AutomationCompletionEvaluationInput,
   ) => Effect.Effect<AutomationCompletionEvaluationResult, TextGenerationError>;
+
+  /**
+   * Answer a host-owned request as plain text, with no tools and no workspace
+   * access, so the request cannot read or edit files whatever it asks.
+   */
+  readonly generateTextTask: (
+    input: TextTaskGenerationInput,
+  ) => Effect.Effect<TextTaskGenerationResult, TextGenerationError>;
+
+  /**
+   * Pick the conventions, preferences and facts worth remembering from a user's messages.
+   */
+  readonly extractMemoryNotes: (
+    input: MemoryNotesExtractionInput,
+  ) => Effect.Effect<MemoryNotesExtractionResult, TextGenerationError>;
 }
 
-/**
- * CodexTextGeneration - Provider-specific Codex implementation for git text generation.
- */
 export class CodexTextGeneration extends ServiceMap.Service<
   CodexTextGeneration,
   TextGenerationShape
 >()("synara/git/Services/TextGeneration/CodexTextGeneration") {}
 
-/**
- * OpenCodeTextGeneration - Provider-specific OpenCode implementation for git text generation.
- */
+export class ClaudeTextGeneration extends ServiceMap.Service<
+  ClaudeTextGeneration,
+  TextGenerationShape
+>()("synara/git/Services/TextGeneration/ClaudeTextGeneration") {}
+
 export class OpenCodeTextGeneration extends ServiceMap.Service<
   OpenCodeTextGeneration,
   TextGenerationShape
 >()("synara/git/Services/TextGeneration/OpenCodeTextGeneration") {}
 
-/**
- * KiloTextGeneration - Provider-specific Kilo implementation for git text generation.
- */
-export class KiloTextGeneration extends ServiceMap.Service<
-  KiloTextGeneration,
-  TextGenerationShape
->()("synara/git/Services/TextGeneration/KiloTextGeneration") {}
-
-/**
- * CursorTextGeneration - Provider-specific Cursor implementation for git text generation.
- */
 export class CursorTextGeneration extends ServiceMap.Service<
   CursorTextGeneration,
   TextGenerationShape
 >()("synara/git/Services/TextGeneration/CursorTextGeneration") {}
+
+export class DroidTextGeneration extends ServiceMap.Service<
+  DroidTextGeneration,
+  TextGenerationShape
+>()("synara/git/Services/TextGeneration/DroidTextGeneration") {}
+
+/**
+ * AntigravityTextGeneration - Provider-specific Antigravity ACP implementation for git text generation.
+ */
+export class AntigravityTextGeneration extends ServiceMap.Service<
+  AntigravityTextGeneration,
+  TextGenerationShape
+>()("synara/git/Services/TextGeneration/AntigravityTextGeneration") {}
+
+/**
+ * PiTextGeneration - Provider-specific Pi SDK implementation for git text generation.
+ */
+export class PiTextGeneration extends ServiceMap.Service<PiTextGeneration, TextGenerationShape>()(
+  "synara/git/Services/TextGeneration/PiTextGeneration",
+) {}
 
 /**
  * TextGeneration - Service tag for commit and PR text generation.

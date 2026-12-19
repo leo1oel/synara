@@ -1,18 +1,16 @@
 import type * as React from "react";
 
-import { cn } from "~/lib/utils";
+import { splitShortcutLabel } from "~/keybindings";
+import { cn, isMacNavigatorPlatform } from "~/lib/utils";
+
+const KBD_CLASS_NAME =
+  "pointer-events-none inline-flex h-5 min-w-5 select-none items-center justify-center gap-1 rounded bg-muted px-1 font-medium font-sans text-muted-foreground text-ui leading-snug [&_svg:not([class*='size-'])]:size-3";
+
+const SHORTCUT_KBD_CLASS_NAME =
+  "h-5 gap-0.5 rounded-full bg-foreground/5 px-2 text-muted-foreground dark:bg-foreground/12";
 
 function Kbd({ className, ...props }: React.ComponentProps<"kbd">) {
-  return (
-    <kbd
-      className={cn(
-        "pointer-events-none inline-flex h-5 min-w-5 select-none items-center justify-center gap-1 rounded bg-muted px-1 font-medium font-sans text-muted-foreground text-xs [&_svg:not([class*='size-'])]:size-3",
-        className,
-      )}
-      data-slot="kbd"
-      {...props}
-    />
-  );
+  return <kbd className={cn(KBD_CLASS_NAME, className)} data-slot="kbd" {...props} />;
 }
 
 function KbdGroup({ className, ...props }: React.ComponentProps<"kbd">) {
@@ -25,4 +23,65 @@ function KbdGroup({ className, ...props }: React.ComponentProps<"kbd">) {
   );
 }
 
-export { Kbd, KbdGroup };
+function ShortcutKbd({
+  shortcutLabel,
+  className,
+  groupClassName,
+  ...props
+}: Omit<React.ComponentProps<"kbd">, "children"> & {
+  shortcutLabel: string;
+  groupClassName?: string;
+}) {
+  const parts = shortcutKbdParts(shortcutLabel);
+  return (
+    <Kbd
+      aria-label={shortcutLabel}
+      {...props}
+      className={cn(SHORTCUT_KBD_CLASS_NAME, groupClassName, className)}
+    >
+      {parts.map((part) => (
+        <span key={part.text} className={part.className}>
+          {part.text}
+        </span>
+      ))}
+    </Kbd>
+  );
+}
+
+function shortcutKbdParts(shortcutLabel: string): { text: string; className: string }[] {
+  const parts = splitShortcutLabel(shortcutLabel);
+  if (parts.join("") !== shortcutLabel) return [{ text: shortcutLabel, className: "truncate" }];
+  return parts.map((part, index) => ({
+    text: part,
+    className: index === parts.length - 1 ? "shrink-0" : "min-w-0 truncate",
+  }));
+}
+
+export function createShortcutKbdElement(shortcutLabel: string, className?: string): HTMLElement {
+  const kbd = document.createElement("kbd");
+  kbd.dataset.slot = "kbd";
+  kbd.setAttribute("aria-label", shortcutLabel);
+  kbd.className = cn(KBD_CLASS_NAME, SHORTCUT_KBD_CLASS_NAME, className);
+  for (const part of shortcutKbdParts(shortcutLabel)) {
+    const span = document.createElement("span");
+    span.className = part.className;
+    span.textContent = part.text;
+    kbd.appendChild(span);
+  }
+  return kbd;
+}
+
+export function getSubmitShortcutKeyShortcuts(): string {
+  return isMacNavigatorPlatform() ? "Meta+Enter" : "Control+Enter";
+}
+
+function SubmitShortcutKbd({ className }: { className?: string }) {
+  return (
+    <ShortcutKbd
+      shortcutLabel={isMacNavigatorPlatform() ? "⌘↵" : "Ctrl ↵"}
+      {...(className ? { className } : {})}
+    />
+  );
+}
+
+export { Kbd, KbdGroup, ShortcutKbd, SubmitShortcutKbd };

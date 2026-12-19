@@ -2,10 +2,24 @@ import {
   BrowserAutomationError,
   BrowserAutomationErrorMessages,
   BrowserFixedAutomationErrorInvariants,
+  BrowserTimeoutMs,
   type BrowserAutomationErrorInput,
   type BrowserMcpToolErrorEnvelope,
 } from "@synara/contracts";
 import { Schema } from "effect";
+
+export const browserInputErrorCode = (argumentsValue: unknown) => {
+  if (
+    argumentsValue !== null &&
+    typeof argumentsValue === "object" &&
+    "timeoutMs" in argumentsValue &&
+    argumentsValue.timeoutMs !== undefined &&
+    !Schema.is(BrowserTimeoutMs)(argumentsValue.timeoutMs)
+  ) {
+    return "BrowserInvalidTimeout" as const;
+  }
+  return "BrowserInvalidArguments" as const;
+};
 
 type BrowserFixedAutomationErrorCode = keyof typeof BrowserFixedAutomationErrorInvariants;
 type BrowserContextualAutomationErrorInput = Exclude<
@@ -33,6 +47,9 @@ export const makeBrowserAutomationError = (
     ...invariant,
     ...(input.operationId === undefined ? {} : { operationId: input.operationId }),
     ...(input.tabId === undefined ? {} : { tabId: input.tabId }),
+    ...(fixedInvariant || contextualInput.cause === undefined
+      ? {}
+      : { cause: contextualInput.cause }),
   });
 };
 

@@ -1,0 +1,156 @@
+import { useTranslation } from "~/i18n";
+
+import type {
+  ApprovalRequestId,
+  ProviderApprovalDecision,
+  RuntimeMode,
+  ThreadId,
+} from "@synara/contracts";
+import { useEffect, useMemo, useState } from "react";
+
+import { isReasoningUpdateWorkEntry } from "~/components/chat/agentActivity.logic";
+import { respondToThreadApproval } from "~/components/chat/respondToThreadApproval";
+import { toastManager } from "~/components/ui/toast";
+import { interruptThreadTurn } from "~/lib/threadTurnInterrupt";
+import { useComposerDraftStore } from "../../composerDraftStore";
+import {
+  canSessionAnswerPendingRequests,
+  derivePendingApprovals,
+  derivePendingUserInputs,
+  deriveWorkLogEntries,
+  type PendingApproval,
+} from "../../session-logic";
+import { useStore } from "../../store";
+import { createThreadSelector } from "../../storeSelectors";
+import { retainThreadDetailSubscription } from "../../threadDetailSubscriptionRetention";
+import type { TaskStatusKind } from "./tasks.logic";
+import { settleAfter } from "~/lib/settle";
+
+const RECENT_ACTIVITY_LIMIT = 4;
+
+export function useTaskAgentThread(threadId: ThreadId, statusKind: TaskStatusKind) {
+  const { t } = useTranslation();
+
+  useEffect(() => retainThreadDetailSubscription(threadId), [threadId]);
+  const thread = useStore(useMemo(() => createThreadSelector(threadId), [threadId]));
+
+  const canAnswer = canSessionAnswerPendingRequests(thread?.session ?? null);
+  const latestTurnId = thread?.latestTurn?.turnId;
+  const pendingApprovals = useMemo(
+    () =>
+      thread && canAnswer
+        ? derivePendingApprovals(thread.activities, thread.pendingInteractions, {
+            authoritativeHasPending: thread.hasPendingApprovals,
+            latestTurnId,
+          })
+        : [],
+    [canAnswer, latestTurnId, thread],
+  );
+  const hasPendingUserInput = useMemo(
+    () =>
+      thread && canAnswer
+        ? derivePendingUserInputs(thread.activities, thread.pendingInteractions, {
+            authoritativeHasPending: thread.hasPendingUserInput,
+            latestTurnId,
+          }).length > 0
+        : false,
+    [canAnswer, latestTurnId, thread],
+  );
+  const recentActivity = useMemo(() => {
+    if (!thread || !latestTurnId || statusKind === "starting") return [];
+    return deriveWorkLogEntries(thread.activities, latestTurnId, {
+      visibleTurnIds: new Set([latestTurnId]),
+      activeTurnId: statusKind === "running" ? latestTurnId : null,
+      activeTurnStartedAt: thread.latestTurn?.startedAt ?? null,
+      latestTurnState: thread.latestTurn?.state ?? null,
+      latestTurnCompletedAt: thread.latestTurn?.completedAt ?? null,
+      translate: t,
+    })
+      .filter(
+        (entry) =>
+          entry.tone !== "thinking" &&
+          !isReasoningUpdateWorkEntry(entry) &&
+          entry.activityKind !== "approval.requested" &&
+          entry.activityKind !== "approval.resolved",
+      )
+      .slice(-RECENT_ACTIVITY_LIMIT);
+  }, [latestTurnId, statusKind, thread, t]);
+  const latestReply = useMemo(() => {
+    if (!thread || statusKind !== "review") return null;
+    const reply = thread.messages.findLast(
+      (message) =>
+        message.role === "assistant" &&
+        message.turnId === latestTurnId &&
+        message.text.trim().length > 0,
+    );
+    return reply?.text.trim() ?? null;
+  }, [latestTurnId, statusKind, thread]);
+
+  return { thread, pendingApprovals, hasPendingUserInput, recentActivity, latestReply };
+}
+
+export function useTaskAgentActions(
+  threadId: ThreadId,
+  threadRuntimeMode: RuntimeMode | undefined,
+) {
+  const { t } = useTranslation();
+
+  const [respondingKey, setRespondingKey] = useState<string | null>(null);
+  const [isStopping, setIsStopping] = useState(false);
+
+  const respondToApproval = async (
+    requestId: ApprovalRequestId,
+    decision: ProviderApprovalDecision,
+    lifecycleGeneration?: string,
+    requestKind?: PendingApproval["requestKind"],
+  ) => {
+    setRespondingKey(requestId);
+    await settleAfter(
+      async () => {
+        try {
+          await respondToThreadApproval({
+            threadId,
+            requestId,
+            decision,
+            lifecycleGeneration,
+            requestKind,
+            runtimeMode:
+              useComposerDraftStore.getState().draftsByThreadId[threadId]?.runtimeMode ??
+              threadRuntimeMode ??
+              "approval-required",
+          });
+        } catch (error) {
+          toastManager.add({
+            type: "error",
+            title: t("workspace:couldnTSendYourAnswer"),
+            description: error instanceof Error ? error.message : t("common:tryAgainFromTheChat"),
+          });
+        }
+      },
+      () => {
+        setRespondingKey(null);
+      },
+    );
+  };
+  const stop = async () => {
+    setIsStopping(true);
+    await settleAfter(
+      async () => {
+        try {
+          await interruptThreadTurn(threadId);
+        } catch (error) {
+          toastManager.add({
+            type: "error",
+            title: t("common:couldnTStopTheAgent"),
+            description: error instanceof Error ? error.message : t("common:unexpectedError"),
+          });
+        }
+      },
+      () => {
+        setIsStopping(false);
+      },
+    );
+  };
+
+  return { respondingKey, isStopping, respondToApproval, stop };
+}

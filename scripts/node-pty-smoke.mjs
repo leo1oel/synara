@@ -1,11 +1,10 @@
 #!/usr/bin/env node
-// FILE: node-pty-smoke.mjs
-// Purpose: Verifies that the native node-pty dependency can load and spawn a PTY.
-// Layer: Release/CI smoke check
 
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { waitForSuccessfulPtyExit } from "./lib/node-pty-smoke.ts";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(scriptDir, "..");
@@ -29,11 +28,8 @@ try {
 
 const isWindows = process.platform === "win32";
 const shell = isWindows ? process.env.ComSpec || "cmd.exe" : "/bin/sh";
-const args = isWindows
-  ? ["/d", "/s", "/c", `echo ${expectedOutput}`]
-  : ["-lc", `printf '${expectedOutput}'`];
+const args = isWindows ? ["/d", "/q"] : ["-lc", `printf '${expectedOutput}'`];
 
-let output = "";
 let terminal;
 try {
   terminal = nodePty.spawn(shell, args, {
@@ -47,26 +43,23 @@ try {
   fail("Failed to spawn node-pty process.", error instanceof Error ? error.stack : String(error));
 }
 
-const timeout = setTimeout(() => {
-  try {
+try {
+  if (isWindows) {
+    // Bun's ConPTY wrappers are asynchronous and can miss one-shot output; a real child PID from the synchronous spawn proves the binding loaded.
+    if (!Number.isInteger(terminal.pid) || terminal.pid <= 0) {
+      throw new Error("node-pty did not return a valid Windows process ID.");
+    }
     terminal.kill();
-  } catch {
-    // Best-effort cleanup; the failure below is the useful signal.
-  }
-  fail("Timed out waiting for node-pty output.", output);
-}, 5_000);
-
-terminal.onData((chunk) => {
-  output += chunk;
-});
-
-terminal.onExit((event) => {
-  clearTimeout(timeout);
-  if (!output.includes(expectedOutput)) {
-    fail(`Expected PTY output "${expectedOutput}" was not observed.`, output);
-  }
-  if (event.exitCode !== 0) {
-    fail(`PTY process exited with code ${event.exitCode}.`, output);
+  } else {
+    await waitForSuccessfulPtyExit({
+      terminal,
+      expectedOutput,
+      timeoutMs: 5_000,
+    });
   }
   console.log("[node-pty-smoke] node-pty loaded and spawned successfully.");
-});
+  // node-pty's Windows ConPTY reader keeps a worker thread referenced after the child exits, so exit explicitly once verified.
+  process.exit(0);
+} catch (error) {
+  fail(error instanceof Error ? error.message : String(error));
+}

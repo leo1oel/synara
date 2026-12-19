@@ -1,7 +1,3 @@
-// FILE: browserUsePipeServer.ts
-// Purpose: Exposes the canonical high-level browser host over a private local RPC pipe.
-// Layer: Desktop browser automation bridge
-
 import * as Crypto from "node:crypto";
 import * as FS from "node:fs";
 import * as Net from "node:net";
@@ -18,12 +14,9 @@ import { BrowserAutomationHostError } from "./browserAutomation/hostErrors";
 import type { DesktopBrowserManager } from "./browserManager";
 
 const FRAME_HEADER_BYTES = 4;
-// 8 MiB PNG sidecars expand to about 10.7 MiB in base64; 12 MiB keeps the
-// contract maximum plus bounded structured content inside one correlated frame.
+// 8 MiB PNG sidecars become about 10.7 MiB in base64; 12 MiB fits that plus bounded structured content.
 const MAX_MESSAGE_BYTES = 12 * 1024 * 1024;
-// The gateway accepts JSON-RPC batches of up to 50 messages and currently
-// opens one short-lived pipe connection per browser call. Keep enough room for
-// a full batch plus control traffic while retaining a finite local bound.
+// The gateway accepts batches of up to 50 messages and opens one pipe per browser call; keep room for a full batch.
 const MAX_CLIENTS = 64;
 const MAX_IN_FLIGHT_REQUESTS = 16;
 const MAX_QUEUED_OUTPUT_BYTES = 1024 * 1024;
@@ -48,7 +41,8 @@ interface RpcRequest {
 
 interface PipeClient {
   readonly socket: Net.Socket;
-  pending: Buffer;
+  pendingChunks: Buffer[];
+  pendingBytes: number;
   inFlightRequests: number;
   sessionId: string | null;
   threadId: ThreadId | null;
@@ -57,6 +51,8 @@ interface PipeClient {
 }
 
 export interface BrowserHostPipeServerOptions {
+  readonly vault?: import("./browserAutomation/browserVault").BrowserVault;
+  readonly vaultCapture?: import("./browserAutomation/browserVaultCapture").BrowserVaultCapture;
   readonly pipePath?: string;
   readonly capability?: string;
   readonly platform?: NodeJS.Platform;
@@ -64,6 +60,7 @@ export interface BrowserHostPipeServerOptions {
   readonly automationHost?: Pick<DesktopBrowserAutomationHost, "executeTool">;
   readonly maxInFlightRequests?: number;
   readonly maxQueuedOutputBytes?: number;
+  readonly browserSessionReady?: Promise<void>;
 }
 
 function asObject(value: unknown): Record<string, unknown> | null {
@@ -107,9 +104,7 @@ export function resolveDefaultBrowserHostPipePath(
   if (platform === "win32") {
     return `\\\\.\\pipe\\${PIPE_NAME_PREFIX}-${suffix}`;
   }
-  // Darwin limits sockaddr_un paths to roughly 104 bytes, while OS.tmpdir()
-  // normally expands to a long /var/folders/... path. /tmp keeps the address
-  // bounded; the per-user directory is still created and verified as 0700.
+  // Darwin limits sockaddr_un paths to about 104 bytes and OS.tmpdir() is long, so the socket lives under /tmp.
   const uid = process.getuid?.();
   const privateDirectory = uid === undefined ? PIPE_DIR : `${PIPE_DIR}-${uid}`;
   return Path.join("/tmp", privateDirectory, `${suffix}.sock`);
@@ -124,14 +119,7 @@ export function resolveConfiguredBrowserHostPipePath(
   return configured || resolveDefaultBrowserHostPipePath(platform);
 }
 
-/** @deprecated Compatibility export for callers using the former IAB name. */
-export const resolveDefaultBrowserUsePipePath = resolveDefaultBrowserHostPipePath;
-/** @deprecated Compatibility export for callers using the former IAB name. */
-export const resolveConfiguredBrowserUsePipePath = resolveConfiguredBrowserHostPipePath;
-
 export const SYNARA_BROWSER_HOST_PIPE_PATH = resolveConfiguredBrowserHostPipePath();
-/** @deprecated Compatibility alias for old packaged backend builds. */
-export const SYNARA_BROWSER_USE_PIPE_PATH = SYNARA_BROWSER_HOST_PIPE_PATH;
 
 export function resolveBrowserHostPipeBackendEnv(
   inheritedEnv: NodeJS.ProcessEnv,
@@ -152,9 +140,6 @@ export function resolveBrowserHostPipeBackendEnv(
   return backendEnv;
 }
 
-/** @deprecated Compatibility export for the former function name. */
-export const resolveBrowserUsePipeBackendEnv = resolveBrowserHostPipeBackendEnv;
-
 function encodeFrame(message: unknown): Buffer {
   const payload = Buffer.from(JSON.stringify(message), "utf8");
   const header = Buffer.alloc(FRAME_HEADER_BYTES);
@@ -164,6 +149,19 @@ function encodeFrame(message: unknown): Buffer {
     header.writeUInt32BE(payload.length, 0);
   }
   return Buffer.concat([header, payload]);
+}
+
+function expectedFrameLength(chunks: ReadonlyArray<Buffer>): number | null {
+  const header = Buffer.alloc(FRAME_HEADER_BYTES);
+  let copied = 0;
+  for (const chunk of chunks) {
+    if (copied >= FRAME_HEADER_BYTES) break;
+    copied += chunk.copy(header, copied, 0, Math.min(chunk.length, FRAME_HEADER_BYTES - copied));
+  }
+  if (copied < FRAME_HEADER_BYTES) return FRAME_HEADER_BYTES;
+  const length = OS.endianness() === "LE" ? header.readUInt32LE(0) : header.readUInt32BE(0);
+  if (length > MAX_MESSAGE_BYTES) return null;
+  return FRAME_HEADER_BYTES + length;
 }
 
 function decodeFrames(
@@ -226,9 +224,12 @@ export class BrowserHostPipeServer {
   private readonly pipePath: string;
   private readonly platform: NodeJS.Platform;
   private readonly automationHost: Pick<DesktopBrowserAutomationHost, "executeTool">;
+  private readonly disposeAutomationHost: (() => Promise<void>) | undefined;
+  private readonly drainAutomationHost: (() => Promise<void>) | undefined;
   private readonly maxInFlightRequests: number;
   private readonly maxQueuedOutputBytes: number;
   private readonly capability: string;
+  private readonly browserSessionReady: Promise<void> | undefined;
   private started = false;
 
   constructor(
@@ -245,12 +246,27 @@ export class BrowserHostPipeServer {
     this.capability = capability;
     this.maxInFlightRequests = normalized.maxInFlightRequests ?? MAX_IN_FLIGHT_REQUESTS;
     this.maxQueuedOutputBytes = normalized.maxQueuedOutputBytes ?? MAX_QUEUED_OUTPUT_BYTES;
-    const hostOptions = normalized.requestOpenPanel
-      ? { requestOpenPanel: normalized.requestOpenPanel }
-      : {};
-    this.automationHost =
-      normalized.automationHost ?? new DesktopBrowserAutomationHost(browserManager, hostOptions);
+    this.browserSessionReady = normalized.browserSessionReady;
+    const hostOptions = {
+      ...(normalized.requestOpenPanel ? { requestOpenPanel: normalized.requestOpenPanel } : {}),
+      ...(normalized.vault ? { vault: normalized.vault } : {}),
+      ...(normalized.vaultCapture ? { vaultCapture: normalized.vaultCapture } : {}),
+    };
+    if (normalized.automationHost) {
+      this.automationHost = normalized.automationHost;
+      this.disposeAutomationHost = undefined;
+      this.drainAutomationHost = undefined;
+    } else {
+      const automationHost = new DesktopBrowserAutomationHost(browserManager, hostOptions);
+      this.automationHost = automationHost;
+      this.disposeAutomationHost = () => automationHost.dispose();
+      this.drainAutomationHost = () => automationHost.waitForIdle();
+    }
     this.server = Net.createServer((socket) => this.handleConnection(socket));
+  }
+
+  async waitForIdle(): Promise<void> {
+    await this.drainAutomationHost?.();
   }
 
   async start(): Promise<void> {
@@ -283,6 +299,7 @@ export class BrowserHostPipeServer {
     }
     this.sockets.clear();
     this.clients.clear();
+    await this.disposeAutomationHost?.();
     if (this.started) {
       await new Promise<void>((resolve) => this.server.close(() => resolve()));
       this.started = false;
@@ -297,7 +314,8 @@ export class BrowserHostPipeServer {
     }
     const client: PipeClient = {
       socket,
-      pending: Buffer.alloc(0),
+      pendingChunks: [],
+      pendingBytes: 0,
       inFlightRequests: 0,
       sessionId: null,
       threadId: null,
@@ -318,12 +336,28 @@ export class BrowserHostPipeServer {
   }
 
   private handleData(client: PipeClient, chunk: Buffer): void {
-    const decoded = decodeFrames(Buffer.concat([client.pending, chunk]));
+    // Re-concatenating on every chunk made reassembling a 10 MiB frame quadratic (~1 GiB of memmove) on the main process loop.
+    client.pendingChunks.push(chunk);
+    client.pendingBytes += chunk.length;
+    const expectedFrameBytes = expectedFrameLength(client.pendingChunks);
+    if (expectedFrameBytes === null) {
+      client.socket.destroy();
+      return;
+    }
+    if (client.pendingBytes < expectedFrameBytes) {
+      return;
+    }
+    const decoded = decodeFrames(
+      client.pendingChunks.length === 1
+        ? client.pendingChunks[0]!
+        : Buffer.concat(client.pendingChunks, client.pendingBytes),
+    );
     if (!decoded) {
       client.socket.destroy();
       return;
     }
-    client.pending = decoded.remaining;
+    client.pendingChunks = decoded.remaining.length > 0 ? [decoded.remaining] : [];
+    client.pendingBytes = decoded.remaining.length;
     for (const raw of decoded.messages) {
       if (client.inFlightRequests >= this.maxInFlightRequests) {
         const id = parseRpcRequest(raw)?.id;
@@ -457,7 +491,7 @@ export class BrowserHostPipeServer {
       });
     }
     client.threadId = threadId as ThreadId;
-    return this.automationHost.executeTool({
+    const toolRequest = {
       sessionId,
       provider,
       threadId: threadId as ThreadId,
@@ -465,7 +499,9 @@ export class BrowserHostPipeServer {
       arguments: request?.arguments ?? {},
       ...(workspaceRoot === undefined ? {} : { workspaceRoot }),
       signal,
-    } satisfies BrowserAutomationToolRequest);
+    } satisfies BrowserAutomationToolRequest;
+    if (!this.browserSessionReady) return this.automationHost.executeTool(toolRequest);
+    return this.browserSessionReady.then(() => this.automationHost.executeTool(toolRequest));
   }
 
   private write(client: PipeClient, message: unknown): WriteResult {

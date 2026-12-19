@@ -3,52 +3,42 @@ import {
   type ModelSlug,
   type ProviderNativeCommandDescriptor,
   type ProviderMentionReference,
+  type ProviderInstanceId,
   type ProviderKind,
   type ProviderPluginDescriptor,
   type ProviderSkillDescriptor,
 } from "@synara/contracts";
-import { memo, useEffect, useRef, type ReactNode } from "react";
+import { type ReactNode } from "react";
 import { type ComposerTriggerKind } from "../../composer-logic";
 import { type ComposerSlashCommand } from "../../composerSlashCommands";
 import {
   BotIcon,
   BrainIcon,
-  BugIcon,
   ChangesIcon,
-  ClockIcon,
+  CircleAlertIcon,
   DeviceLaptopIcon,
-  EraserIcon,
-  FastModeIcon,
   GitBranchIcon,
-  GitForkIcon,
-  InfoIcon,
-  ListTodoIcon,
   type LucideIcon,
-  MessageCircleIcon,
-  Minimize2,
   PluginIcon,
   SkillCubeIcon,
-  TemporaryThreadIcon,
   TerminalIcon,
   WorktreeIcon,
 } from "~/lib/icons";
+import { type ProviderCommandNotice } from "~/lib/claudeArtifactCommands";
+import { slashCommandIcon } from "~/lib/slashCommandIcons";
 import { formatSkillScope } from "~/lib/providerDiscovery";
 import { cn } from "~/lib/utils";
-import {
-  Command,
-  CommandGroup,
-  CommandGroupLabel,
-  CommandItem,
-  CommandList,
-  CommandSeparator,
-} from "../ui/command";
 import { FileEntryIcon } from "./FileEntryIcon";
 import { ProviderIcon } from "../ProviderIcon";
+import { ConnectorIcon } from "../ConnectorIcon";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
-  COMPOSER_COMMAND_MENU_ITEM_ACTIVE_CLASS_NAME,
-  COMPOSER_COMMAND_MENU_ITEM_CLASS_NAME,
-  COMPOSER_COMMAND_MENU_SURFACE_CLASS_NAME,
-} from "./composerPickerStyles";
+  COMPOSER_MENU_PANEL_GLYPH_CLASS_NAME,
+  COMPOSER_MENU_PANEL_GROUP_LABEL_CLASS_NAME,
+  ComposerMenuPanel,
+  type ComposerMenuPanelGroup,
+} from "./ComposerMenuPanel";
+import { t, useTranslation } from "~/i18n";
 
 function humanizeProviderCommandName(command: string): string {
   return command
@@ -59,45 +49,82 @@ function humanizeProviderCommandName(command: string): string {
 }
 
 function commandMenuTitle(
+  translate: typeof t,
   item: Extract<ComposerCommandItem, { type: "slash-command" | "provider-native-command" }>,
 ): string {
   switch (item.command) {
     case "clear":
-      return "Clear";
+      return t("chat:clear");
     case "compact":
-      return "Compact Context";
+      return t("chat:compactContext");
     case "model":
-      return "Model";
+      return t("chat:detail_model");
     case "fast":
-      return "Fast Mode";
+      return t("chat:fastMode");
     case "plan":
-      return "Plan Mode";
+      return t("chat:planMode");
+    case "debug":
+      return t("chat:debugMode");
     case "default":
-      return "Default Mode";
+      return t("chat:defaultMode");
     case "review":
-      return "Code Review";
+      return t("chat:codeReview");
     case "fork":
-      return "Fork";
+      return t("workspace:fork");
     case "side":
-      return "Sidechat";
+      return t("chat:sidechat");
     case "status":
-      return "Status";
+      return t("chat:detail_status");
     case "subagents":
-      return "Subagents";
+      return t("chat:subagents");
     case "feedback":
-      return "Feedback Synara";
+      return translate("workspace:feedbackSynara");
+    case "computer-use":
+      return translate("settings:computerUse");
+    case "export":
+      return translate("lattice:export");
+    case "goal":
+      return translate("chat:goal");
+    case "rename":
+      return translate("workspace:rename");
+    case "automation":
+      return translate("lattice:automation");
+    case "mcp":
+      return translate("lattice:mCPServers");
     default:
       return humanizeProviderCommandName(item.command);
   }
 }
 
-function commandMenuTrailingMeta(item: ComposerCommandItem): string | null {
+function localizeSkillScope(translate: typeof t, scope: string | undefined): string {
+  switch (scope?.trim().toLowerCase() ?? "") {
+    case "":
+    case "personal":
+      return translate("settings:personal");
+    case "project":
+      return translate("chat:detail_project");
+    case "user":
+      return translate("lattice:user");
+    case "system":
+      return translate("common:themeOptions_system");
+    case "plugin":
+      return translate("lattice:plugin");
+    default:
+      return formatSkillScope(scope);
+  }
+}
+
+function commandMenuTrailingMeta(translate: typeof t, item: ComposerCommandItem): string | null {
   if (item.type === "agent") {
-    return "delegate task to subagent";
+    return translate("lattice:delegateTaskToSubagent");
   }
 
   if (item.type === "plugin") {
-    return "Plugin";
+    return translate("lattice:plugin");
+  }
+
+  if (item.type === "connector") {
+    return translate("lattice:connector");
   }
 
   if (item.type === "thread") {
@@ -105,23 +132,21 @@ function commandMenuTrailingMeta(item: ComposerCommandItem): string | null {
   }
 
   if (item.type === "local-root") {
-    return "Local";
+    return translate("computer:worktreeMode_local");
   }
 
   if (item.type === "skill") {
-    return formatSkillScope(item.skill.scope);
+    return localizeSkillScope(translate, item.skill.scope);
   }
 
   if (item.type === "model") {
-    return "Model";
+    return translate("chat:detail_model");
   }
 
   if (item.type === "slash-command" || item.type === "provider-native-command") {
     return `/${item.command}`;
   }
 
-  // Right-align the parent path so many same-named entries (e.g. worktrees) stay
-  // distinguishable without crowding the name column.
   if (item.type === "path") {
     return item.description.length > 0 ? item.description : null;
   }
@@ -129,8 +154,64 @@ function commandMenuTrailingMeta(item: ComposerCommandItem): string | null {
   return null;
 }
 
-function commandMenuSecondaryText(item: ComposerCommandItem): string | null {
-  if (item.type === "slash-command" || item.type === "provider-native-command") {
+/** Built-in command descriptions, translated here so the shared definitions stay plain data. */
+function localizedSlashCommandDescription(translate: typeof t, command: string): string | null {
+  switch (command) {
+    case "clear":
+      return translate("common:startAFreshThreadAndClearTheCurrentConversation");
+    case "compact":
+      return translate("common:compactTheCurrentThreadContextToFreeSpace");
+    case "model":
+      return translate("common:switchResponseModelForThisThread");
+    case "plan":
+      return translate("common:switchThisThreadIntoPlanMode");
+    case "debug":
+      return translate("common:switchThisThreadIntoEvidenceFirstDebugMode");
+    case "default":
+      return translate("common:switchThisThreadBackToNormalChatMode");
+    case "review":
+      return translate("common:startACodeReviewForCurrentChanges");
+    case "fork":
+      return translate("common:forkThisThreadIntoLocalOrANewWorktree");
+    case "side":
+      return translate("common:openAGuardedSideFromThisThreadOptionallyOn");
+    case "status":
+      return translate("common:showContextUsageAndRateLimitStatus");
+    case "subagents":
+      return translate("common:insertAPromptThatAsksTheAssistantToDelegate");
+    case "computer-use":
+      return translate("common:useSynaraComputerForThisRequestOnly");
+    case "fast":
+      return translate("common:turnFastModeOnOrOffForThisThread");
+    case "export":
+      return translate("common:downloadThisThreadAsAZIPArchiveThreadJson");
+    case "goal":
+      return translate("common:setEditPauseResumeOrClearThisThreadS");
+    case "rename":
+      return translate("common:regenerateThisThreadTitleOrSetAnExactTitle");
+    case "feedback":
+      return translate("common:sendFeedbackToTheSynaraTeam");
+    case "automation":
+      return translate("common:createAScheduledAutomationFromThisPrompt");
+    case "mcp":
+      return translate("lattice:showThisAgentSMCPServersSign");
+    default:
+      return null;
+  }
+}
+
+function commandMenuSecondaryText(translate: typeof t, item: ComposerCommandItem): string | null {
+  // The menu is driven from the composer, so focus never reaches the warning icon:
+  // the row itself has to say why the command will not work.
+  if (item.type === "provider-native-command" && item.notice) {
+    return item.notice.summary;
+  }
+
+  if (item.type === "slash-command") {
+    return localizedSlashCommandDescription(translate, item.command) ?? item.description;
+  }
+
+  if (item.type === "provider-native-command") {
     return item.description;
   }
 
@@ -140,9 +221,12 @@ function commandMenuSecondaryText(item: ComposerCommandItem): string | null {
 
   if (
     item.type === "plugin" ||
+    item.type === "connector" ||
     item.type === "skill" ||
     item.type === "local-root" ||
-    item.type === "thread"
+    item.type === "thread" ||
+    item.type === "paper" ||
+    item.type === "mate"
   ) {
     return item.description;
   }
@@ -180,6 +264,7 @@ export type ComposerCommandItem =
       command: ProviderNativeCommandDescriptor["name"];
       label: string;
       description: string;
+      notice?: ProviderCommandNotice | null;
     }
   | {
       id: string;
@@ -199,6 +284,7 @@ export type ComposerCommandItem =
       id: string;
       type: "model";
       provider: ProviderKind;
+      instanceId: ProviderInstanceId;
       model: ModelSlug;
       label: string;
       description: string;
@@ -216,6 +302,31 @@ export type ComposerCommandItem =
       type: "thread";
       threadId: string;
       provider: ProviderKind;
+      mention: ProviderMentionReference;
+      label: string;
+      description: string;
+    }
+  | {
+      id: string;
+      type: "paper";
+      arxivId: string;
+      citationKey?: string;
+      view: "blog" | "fulltext";
+      mention: ProviderMentionReference;
+      label: string;
+      description: string;
+    }
+  | {
+      id: string;
+      type: "mate";
+      mention: ProviderMentionReference;
+      label: string;
+      description: string;
+    }
+  | {
+      id: string;
+      type: "connector";
+      connectorName: string;
       mention: ProviderMentionReference;
       label: string;
       description: string;
@@ -243,40 +354,56 @@ type ComposerCommandGroupModel = {
   items: ComposerCommandItem[];
 };
 
-const COMPOSER_COMMAND_GROUP_LABEL_CLASSNAME =
-  "px-2 pt-1.5 pb-1 text-[11px] font-normal text-muted-foreground/60";
-
 export function groupCommandItems(
   items: ComposerCommandItem[],
   triggerKind: ComposerTriggerKind | null,
   groupSlashCommandSections: boolean,
 ): ComposerCommandGroupModel[] {
   if (triggerKind === "mention") {
+    const fileItems = items.filter((item) => item.type === "path");
+    const paperItems = items.filter((item) => item.type === "paper");
+    const connectorItems = items.filter((item) => item.type === "connector");
     const pluginItems = items.filter((item) => item.type === "plugin");
     const threadItems = items.filter((item) => item.type === "thread");
-    const localItems = items.filter((item) => item.type === "local-root" || item.type === "path");
+    const mateItems = items.filter((item) => item.type === "mate");
+    const localItems = items.filter((item) => item.type === "local-root");
     const agentItems = items.filter((item) => item.type === "agent");
     const otherItems = items.filter(
       (item) =>
+        item.type !== "connector" &&
         item.type !== "plugin" &&
         item.type !== "thread" &&
+        item.type !== "mate" &&
         item.type !== "local-root" &&
         item.type !== "path" &&
+        item.type !== "paper" &&
         item.type !== "agent",
     );
 
     const groups: ComposerCommandGroupModel[] = [];
+    if (fileItems.length > 0) {
+      groups.push({ id: "files", label: "Files", items: fileItems });
+    }
+    if (paperItems.length > 0) {
+      groups.push({ id: "papers", label: "Papers", items: paperItems });
+    }
+    if (connectorItems.length > 0) {
+      groups.push({ id: "connectors", label: "Connectors", items: connectorItems });
+    }
     if (pluginItems.length > 0) {
-      groups.push({ id: "plugins", label: "Plugins", items: pluginItems });
+      groups.push({ id: "plugins", label: t("common:plugin_pluginsTab"), items: pluginItems });
     }
     if (threadItems.length > 0) {
-      groups.push({ id: "chats", label: "Chats", items: threadItems });
+      groups.push({ id: "chats", label: t("workspace:general_chats"), items: threadItems });
+    }
+    if (mateItems.length > 0) {
+      groups.push({ id: "mates", label: "Mates", items: mateItems });
     }
     if (localItems.length > 0) {
-      groups.push({ id: "local", label: "Local", items: localItems });
+      groups.push({ id: "local", label: t("computer:worktreeMode_local"), items: localItems });
     }
     if (agentItems.length > 0) {
-      groups.push({ id: "subagents", label: "Subagents", items: agentItems });
+      groups.push({ id: "subagents", label: t("chat:subagents"), items: agentItems });
     }
     if (otherItems.length > 0) {
       groups.push({ id: "other", label: null, items: otherItems });
@@ -300,18 +427,72 @@ export function groupCommandItems(
 
   const groups: ComposerCommandGroupModel[] = [];
   if (builtInItems.length > 0) {
-    groups.push({ id: "built-in", label: "Built-in", items: builtInItems });
+    groups.push({ id: "built-in", label: t("chat:builtIn"), items: builtInItems });
   }
   if (providerItems.length > 0) {
-    groups.push({ id: "provider", label: "Provider", items: providerItems });
+    groups.push({
+      id: "provider",
+      label: t("workspace:models_customModelProvider"),
+      items: providerItems,
+    });
   }
   if (skillItems.length > 0) {
-    groups.push({ id: "skills", label: "Skills", items: skillItems });
+    groups.push({ id: "skills", label: t("common:plugin_skillsSection"), items: skillItems });
   }
   if (otherItems.length > 0) {
     groups.push({ id: "other", label: null, items: otherItems });
   }
   return groups;
+}
+
+function CommandNoticeBadge(props: { notice: string }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={<span role="img" aria-label={props.notice} className="inline-flex items-center" />}
+      >
+        <CircleAlertIcon className="size-3.5 text-warning" />
+      </TooltipTrigger>
+      <TooltipPopup
+        side="top"
+        align="end"
+        className="max-w-72 whitespace-normal text-ui-sm leading-snug"
+      >
+        {props.notice}
+      </TooltipPopup>
+    </Tooltip>
+  );
+}
+
+/** Mention groups whose result count is unbounded enough to need its own viewport. */
+const BROWSABLE_MENTION_GROUP_IDS = new Set(["files", "papers"]);
+const BROWSABLE_MENTION_GROUP_ROW_CAP = 4;
+
+function localizeGroupLabel(translate: typeof t, group: ComposerCommandGroupModel): string | null {
+  switch (group.id) {
+    case "files":
+      return translate("workspace:toolCallDetails_filesSection");
+    case "papers":
+      return translate("lattice:papers");
+    case "plugins":
+      return translate("common:plugin_pluginsTab");
+    case "chats":
+      return translate("workspace:general_chats");
+    case "local":
+      return translate("computer:worktreeMode_local");
+    case "subagents":
+      return translate("chat:subagents");
+    case "built-in":
+      return translate("chat:builtIn");
+    case "provider":
+      return translate("workspace:models_customModelProvider");
+    case "skills":
+      return translate("common:plugin_skillsSection");
+    case "connectors":
+      return translate("settings:connectors");
+    default:
+      return group.label;
+  }
 }
 
 export function ComposerCommandMenu(props: {
@@ -325,87 +506,77 @@ export function ComposerCommandMenu(props: {
   onHighlightedItemChange: (itemId: string | null) => void;
   onSelect: (item: ComposerCommandItem) => void;
 }) {
-  const itemRefs = useRef<Record<string, HTMLElement | null>>({});
+  const { t } = useTranslation();
+
   const groups = groupCommandItems(
     props.items,
     props.triggerKind,
     props.groupSlashCommandSections ?? true,
   );
-  const shouldRenderList = props.items.length > 0 || props.triggerKind === "mention";
-
-  useEffect(() => {
-    if (!props.activeItemId) {
-      return;
-    }
-
-    itemRefs.current[props.activeItemId]?.scrollIntoView({
-      block: "nearest",
-    });
-  }, [props.activeItemId]);
+  const panelGroups: ComposerMenuPanelGroup[] = groups.map((group) => ({
+    id: group.id,
+    // Files and papers can each return dozens of rows; count them and cap
+    // their height so Plugins, Chats, Local, and Subagents stay in view.
+    label:
+      group.label && BROWSABLE_MENTION_GROUP_IDS.has(group.id)
+        ? `${localizeGroupLabel(t, group)} · ${group.items.length}`
+        : localizeGroupLabel(t, group),
+    ...(BROWSABLE_MENTION_GROUP_IDS.has(group.id) &&
+    group.items.length > BROWSABLE_MENTION_GROUP_ROW_CAP
+      ? { boundedViewport: true, labelTrailing: t("lattice:scrollToBrowse") }
+      : {}),
+    rows: group.items.map((item) => ({
+      id: item.id,
+      icon: commandMenuItemGlyph(item, props.resolvedTheme),
+      title:
+        item.type === "slash-command" || item.type === "provider-native-command"
+          ? commandMenuTitle(t, item)
+          : item.label,
+      secondary: commandMenuSecondaryText(t, item),
+      trailing:
+        item.type === "provider-native-command" && item.notice ? (
+          <span className="inline-flex items-center gap-1.5">
+            {commandMenuTrailingMeta(t, item)}
+            <CommandNoticeBadge notice={item.notice.detail} />
+          </span>
+        ) : (
+          commandMenuTrailingMeta(t, item)
+        ),
+    })),
+  }));
+  const itemsById = new Map(props.items.map((item) => [item.id, item]));
+  // A bare `@` already lists project files, so the "type to search" hint is
+  // only an invitation while there is no Files group to read instead.
+  const showFileSearchHint =
+    props.triggerKind === "mention" && !groups.some((group) => group.id === "files");
 
   return (
-    <Command
-      autoHighlight={false}
-      mode="none"
-      onItemHighlighted={(highlightedValue) => {
-        props.onHighlightedItemChange(
-          typeof highlightedValue === "string" ? highlightedValue : null,
-        );
+    <ComposerMenuPanel
+      groups={panelGroups}
+      activeRowId={props.activeItemId}
+      onHighlightRow={props.onHighlightedItemChange}
+      onSelectRow={(rowId) => {
+        const item = itemsById.get(rowId);
+        if (item) props.onSelect(item);
       }}
-    >
-      <div className={COMPOSER_COMMAND_MENU_SURFACE_CLASS_NAME}>
-        {shouldRenderList ? (
-          <CommandList className="max-h-72 scroll-py-1 p-1">
-            {groups.map((group, groupIndex) => (
-              <div key={group.id}>
-                {groupIndex > 0 ? <CommandSeparator className="my-0.5" /> : null}
-                <CommandGroup>
-                  {group.label ? (
-                    <CommandGroupLabel className={COMPOSER_COMMAND_GROUP_LABEL_CLASSNAME}>
-                      {group.label}
-                    </CommandGroupLabel>
-                  ) : null}
-                  {group.items.map((item) => (
-                    <ComposerCommandMenuItem
-                      key={item.id}
-                      item={item}
-                      resolvedTheme={props.resolvedTheme}
-                      isActive={props.activeItemId === item.id}
-                      itemRef={(node) => {
-                        itemRefs.current[item.id] = node;
-                      }}
-                      onHighlight={props.onHighlightedItemChange}
-                      onSelect={props.onSelect}
-                    />
-                  ))}
-                </CommandGroup>
-              </div>
-            ))}
-            {props.triggerKind === "mention" ? (
-              <>
-                {groups.length > 0 ? <CommandSeparator className="my-0.5" /> : null}
-                {/* This footer is informational copy, not a selectable result group. */}
-                <div className="pt-0.5 pb-2">
-                  <p
-                    className={cn(
-                      COMPOSER_COMMAND_GROUP_LABEL_CLASSNAME,
-                      "px-2 py-0 font-medium text-muted-foreground text-xs",
-                    )}
-                  >
-                    Files
-                  </p>
-                  <p className="px-2 pt-0.5 text-[11px] text-muted-foreground/55">
-                    Type to search for files
-                  </p>
-                </div>
-              </>
-            ) : null}
-          </CommandList>
-        ) : null}
-        {props.items.length === 0 && (
+      footer={
+        showFileSearchHint ? (
+          /* This footer is informational copy, not a selectable result group. */
+          <div className="pt-0.5 pb-2">
+            <p className={cn(COMPOSER_MENU_PANEL_GROUP_LABEL_CLASS_NAME, "px-2 py-0")}>
+              {t("workspace:toolCallDetails_filesSection")}
+            </p>
+            <p className="px-2 pt-0.5 text-ui-sm text-[var(--color-text-foreground-tertiary)]">
+              {t("workspace:typeToSearchForFiles")}
+            </p>
+          </div>
+        ) : null
+      }
+      status={
+        props.items.length === 0 ? (
           <p
             className={cn(
-              "text-muted-foreground/50 text-[11px]",
+              "text-[var(--color-text-foreground-tertiary)] text-ui-sm",
               props.isLoading
                 ? "flex h-[calc(1.625rem+0.5rem)] items-center px-2 text-left"
                 : "px-2 py-1.5",
@@ -413,58 +584,30 @@ export function ComposerCommandMenu(props: {
           >
             {props.isLoading
               ? props.triggerKind === "mention"
-                ? "Searching mentions..."
+                ? t("chat:searchingMentions")
                 : props.triggerKind === "skill"
-                  ? "Loading skills..."
-                  : "Loading commands..."
+                  ? t("chat:loadingSkills")
+                  : t("chat:loadingCommands")
               : (props.emptyStateText ??
                 (props.triggerKind === "mention"
-                  ? "No matching plugin, chat, or file."
+                  ? t("chat:noMatchingPluginChatOrFile")
                   : props.triggerKind === "skill"
-                    ? "No matching skill."
-                    : "No matching command."))}
+                    ? t("chat:noMatchingSkill")
+                    : t("chat:noMatchingCommand")))}
           </p>
-        )}
-      </div>
-    </Command>
+        ) : null
+      }
+    />
   );
 }
 
-// Single icon column shared by every menu row. Rows differ only by the glyph,
-// its color, and the name — slot geometry stays constant so files, folders,
-// skills, plugins, commands, and agents line up identically.
-const COMPOSER_COMMAND_ITEM_ICON_SLOT_CLASSNAME =
-  "flex size-4 shrink-0 items-center justify-center text-muted-foreground/60";
-
-// Files mirror the recap / diff changed-files treatment (FileEntryIcon at
-// size-3.5 with the same dimmed foreground) so a file reads identically whether
-// it appears in a turn summary or in the composer.
 const COMPOSER_COMMAND_ITEM_FILE_ICON_CLASSNAME =
   "size-3.5 text-[var(--color-text-foreground)] opacity-70 dark:opacity-80";
 
-const COMPOSER_COMMAND_ITEM_GLYPH_CLASSNAME = "size-3.5";
-
-// Reuse the app's existing icon components for each concept so the command menu
-// stays coherent with how plan/fork/review/model/etc. appear everywhere else.
-// Don't introduce bespoke glyphs here — map to the shared `~/lib/icons` exports.
-const SLASH_COMMAND_ICONS: Record<string, LucideIcon> = {
-  clear: EraserIcon,
-  compact: Minimize2,
-  model: BrainIcon,
-  fast: FastModeIcon,
-  plan: ListTodoIcon,
-  default: MessageCircleIcon,
-  review: BugIcon,
-  fork: GitForkIcon,
-  side: TemporaryThreadIcon,
-  status: InfoIcon,
-  subagents: BotIcon,
-  feedback: BugIcon,
-  automation: ClockIcon,
-};
+const COMPOSER_COMMAND_ITEM_GLYPH_CLASSNAME = COMPOSER_MENU_PANEL_GLYPH_CLASS_NAME;
 
 function commandMenuSlashGlyph(command: string, fallback: LucideIcon): ReactNode {
-  const Icon = SLASH_COMMAND_ICONS[command] ?? fallback;
+  const Icon = slashCommandIcon(command, fallback);
   return <Icon className={COMPOSER_COMMAND_ITEM_GLYPH_CLASSNAME} />;
 }
 
@@ -499,101 +642,23 @@ function commandMenuItemGlyph(item: ComposerCommandItem, theme: "light" | "dark"
     case "slash-command":
       return commandMenuSlashGlyph(item.command, TerminalIcon);
     case "provider-native-command":
-      // Provider native commands surface skills (e.g. Claude exposes skills as
-      // slash commands), so default to the skill block glyph used for skill
-      // tokens in the composer/timeline — named commands still keep their icon.
       return commandMenuSlashGlyph(item.command, SkillCubeIcon);
     case "model":
       return <BrainIcon className={cls} />;
+    case "mate":
     case "agent":
       return <BotIcon className={cls} />;
     case "plugin":
       return <PluginIcon className={cls} />;
     case "thread":
       return <ProviderIcon provider={item.provider} className={cls} />;
+    case "paper":
+      return <SkillCubeIcon className={cls} />;
+    case "connector":
+      return <ConnectorIcon name={item.connectorName} className={cls} />;
     case "skill":
       return <SkillCubeIcon className={cls} />;
     default:
       return null;
   }
 }
-
-function ComposerCommandItemIcon(props: {
-  item: ComposerCommandItem;
-  resolvedTheme: "light" | "dark";
-  isActive: boolean;
-}) {
-  return (
-    <span
-      className={cn(
-        COMPOSER_COMMAND_ITEM_ICON_SLOT_CLASSNAME,
-        props.isActive && "text-foreground/70",
-      )}
-    >
-      {commandMenuItemGlyph(props.item, props.resolvedTheme)}
-    </span>
-  );
-}
-
-// Props are destructured rather than read off a `props` object: `itemRef` lands on a JSX `ref`,
-// which makes React Compiler treat it as a ref — and through `props.itemRef` that verdict spreads
-// to the whole `props` object, so every later `props.x` read looks like a ref access during render
-// and the component bails out of compilation entirely. Separate bindings keep the verdict on
-// `itemRef` alone. Do not collapse these back into a `props` parameter.
-const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem({
-  item,
-  resolvedTheme,
-  isActive,
-  itemRef,
-  onHighlight,
-  onSelect,
-}: {
-  item: ComposerCommandItem;
-  resolvedTheme: "light" | "dark";
-  isActive: boolean;
-  itemRef: (node: HTMLElement | null) => void;
-  onHighlight: (itemId: string | null) => void;
-  onSelect: (item: ComposerCommandItem) => void;
-}) {
-  const secondaryText = commandMenuSecondaryText(item);
-  const trailingMeta = commandMenuTrailingMeta(item);
-
-  return (
-    <CommandItem
-      ref={itemRef}
-      value={item.id}
-      className={cn(
-        COMPOSER_COMMAND_MENU_ITEM_CLASS_NAME,
-        isActive && COMPOSER_COMMAND_MENU_ITEM_ACTIVE_CLASS_NAME,
-      )}
-      onMouseMove={() => {
-        if (!isActive) onHighlight(item.id);
-      }}
-      onMouseDown={(event) => {
-        event.preventDefault();
-      }}
-      onClick={() => {
-        onSelect(item);
-      }}
-    >
-      <ComposerCommandItemIcon item={item} resolvedTheme={resolvedTheme} isActive={isActive} />
-      <div className="min-w-0 flex flex-1 items-center gap-3">
-        <div className="min-w-0 flex flex-1 items-center gap-1.5 overflow-hidden">
-          <span className="shrink-0 text-[11.5px] font-medium text-foreground/80">
-            {item.type === "slash-command" || item.type === "provider-native-command"
-              ? commandMenuTitle(item)
-              : item.label}
-          </span>
-          {secondaryText ? (
-            <span className="truncate text-[11px] text-muted-foreground/55">{secondaryText}</span>
-          ) : null}
-        </div>
-        {trailingMeta ? (
-          <span className="shrink-0 pl-2 text-right text-[10.5px] text-muted-foreground/42">
-            {trailingMeta}
-          </span>
-        ) : null}
-      </div>
-    </CommandItem>
-  );
-});

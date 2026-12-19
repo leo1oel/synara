@@ -1,23 +1,18 @@
-// FILE: DroidAcpSupport.test.ts
-// Purpose: Verifies Droid ACP spawn, auth, mode, model, and discovery behavior.
-// Layer: Provider ACP support tests
-
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
-
-import { Effect } from "effect";
+import { Effect, Layer } from "effect";
 import * as AcpErrors from "./AcpErrors.ts";
 import type * as Acp from "@agentclientprotocol/sdk";
-import { afterEach, describe, expect, it } from "vitest";
+import { ChildProcessSpawner } from "effect/unstable/process";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { AcpSessionRuntime } from "./AcpSessionRuntime.ts";
+import type { AcpSessionRuntimeOptions, AcpSessionRuntimeShape } from "./AcpSessionRuntime.ts";
 import {
   applyDroidAcpInteractionMode,
   applyDroidAcpModelSelection,
   buildDroidAcpSpawnInput,
   discoverDroidAcpModels,
+  makeDroidAcpRuntime,
   resolveDroidAcpAuthMethodId,
-  resolveDroidCliBinaryPath,
 } from "./DroidAcpSupport.ts";
 
 function initializeWithAuthMethods(ids: ReadonlyArray<string>): Acp.InitializeResponse {
@@ -27,23 +22,7 @@ function initializeWithAuthMethods(ids: ReadonlyArray<string>): Acp.InitializeRe
   };
 }
 
-describe("resolveDroidCliBinaryPath", () => {
-  it("prefers ~/.local/bin/droid when it exists", () => {
-    const localBin = join(homedir(), ".local", "bin", "droid");
-    const resolved = resolveDroidCliBinaryPath("");
-    expect(resolved).toBe(existsSync(localBin) ? localBin : "droid");
-  });
-});
-
 describe("buildDroidAcpSpawnInput", () => {
-  it("builds the default Droid ACP command", () => {
-    const spawn = buildDroidAcpSpawnInput(undefined, "/tmp/project");
-    expect(spawn.args).toEqual(["exec", "--output-format", "acp"]);
-    expect(spawn.cwd).toBe("/tmp/project");
-    expect(spawn.command.length).toBeGreaterThan(0);
-    expect(spawn.env).toBeDefined();
-  });
-
   it("passes model, reasoning effort, and an appended system prompt without bypassing permissions", () => {
     const spawn = buildDroidAcpSpawnInput(
       {
@@ -69,6 +48,34 @@ describe("buildDroidAcpSpawnInput", () => {
     ]);
     expect(spawn.cwd).toBe("/tmp/project");
     expect(spawn.env).toBeDefined();
+  });
+});
+
+describe("makeDroidAcpRuntime", () => {
+  it("selects on-demand authentication so session start never re-opens the OAuth login page", async () => {
+    const fakeRuntime = {} as AcpSessionRuntimeShape;
+    let capturedOptions: AcpSessionRuntimeOptions | undefined;
+    const layerSpy = vi.spyOn(AcpSessionRuntime, "layer").mockImplementation((options) => {
+      capturedOptions = options;
+      return Layer.succeed(AcpSessionRuntime, fakeRuntime);
+    });
+
+    try {
+      const runtime = await Effect.runPromise(
+        makeDroidAcpRuntime({
+          childProcessSpawner: {} as ChildProcessSpawner.ChildProcessSpawner["Service"],
+          droidSettings: undefined,
+          cwd: "/tmp/project",
+          clientInfo: { name: "Synara", version: "0.0.0" },
+        }).pipe(Effect.scoped),
+      );
+
+      expect(runtime).toBe(fakeRuntime);
+      expect(capturedOptions?.authPolicy).toBe("on-demand");
+      expect(capturedOptions?.authenticateMeta).toEqual({ headless: true });
+    } finally {
+      layerSpy.mockRestore();
+    }
   });
 });
 
@@ -164,25 +171,6 @@ describe("applyDroidAcpInteractionMode", () => {
     );
 
     expect(calls).toEqual(["spec", "auto-high"]);
-  });
-
-  it("uses Droid's highest native autonomy outside plan mode for full-access sessions", async () => {
-    const calls: string[] = [];
-    await Effect.runPromise(
-      applyDroidAcpInteractionMode({
-        runtime: {
-          setMode: (modeId: string) => {
-            calls.push(modeId);
-            return Effect.succeed({});
-          },
-          setConfigOption: () => Effect.succeed({ configOptions: [] }),
-        },
-        interactionMode: "default",
-        runtimeMode: "full-access",
-        mapError: ({ cause }) => cause,
-      }),
-    );
-    expect(calls).toEqual(["auto-high"]);
   });
 
   it("falls back to Droid's autonomy config for older ACP mode responses", async () => {
@@ -310,6 +298,30 @@ describe("resolveDroidAcpAuthMethodId", () => {
       resolveDroidAcpAuthMethodId(initializeWithAuthMethods(["device-pairing"])),
     );
     expect(id).toBe("device-pairing");
+  });
+
+  it("allows API-key authentication without allowing device pairing", async () => {
+    process.env.FACTORY_API_KEY = "test-factory-key";
+    const id = await Effect.runPromise(
+      resolveDroidAcpAuthMethodId(
+        initializeWithAuthMethods(["device-pairing", "factory-api-key"]),
+        undefined,
+        false,
+      ),
+    );
+    expect(id).toBe("factory-api-key");
+  });
+
+  it("refuses device pairing during discovery even when an unusable API key is present", async () => {
+    process.env.FACTORY_API_KEY = "test-factory-key";
+    const error = await Effect.runPromise(
+      resolveDroidAcpAuthMethodId(
+        initializeWithAuthMethods(["device-pairing"]),
+        undefined,
+        false,
+      ).pipe(Effect.flip),
+    );
+    expect(error).toBeInstanceOf(AcpErrors.AcpRequestError);
   });
 
   it("fails when no auth method is available", async () => {

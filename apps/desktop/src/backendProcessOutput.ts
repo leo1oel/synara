@@ -1,8 +1,6 @@
-// FILE: backendProcessOutput.ts
-// Purpose: Tee piped backend output into startup detectors and the configured log destination.
-
 export interface BackendOutputDetector {
-  push(chunk: Buffer): void;
+  push(chunk: Buffer, source: "stdout" | "stderr"): void;
+  end?(source: "stdout" | "stderr"): void;
 }
 
 export interface CaptureBackendProcessOutputInput {
@@ -15,10 +13,6 @@ export interface CaptureBackendProcessOutputInput {
 }
 
 export interface BackendProcessOutputCapture {
-  /**
-   * Resolves after both child streams have closed, so detectors have consumed
-   * every buffered chunk before callers classify a process exit.
-   */
   readonly drained: Promise<void>;
 }
 
@@ -28,6 +22,7 @@ export function captureBackendProcessOutput(
   const attachStream = (
     stream: NodeJS.ReadableStream | null | undefined,
     writeFallback: (chunk: Buffer) => void,
+    source: "stdout" | "stderr",
   ): Promise<void> => {
     if (!stream) return Promise.resolve();
 
@@ -39,7 +34,7 @@ export function captureBackendProcessOutput(
         writeFallback(buffer);
       }
       for (const detector of input.detectors) {
-        detector.push(buffer);
+        detector.push(buffer, source);
       }
     });
 
@@ -48,18 +43,19 @@ export function captureBackendProcessOutput(
       const resolveOnce = () => {
         if (resolved) return;
         resolved = true;
+        for (const detector of input.detectors) {
+          detector.end?.(source);
+        }
         resolve();
       };
       stream.once("end", resolveOnce);
       stream.once("close", resolveOnce);
-      // Child stdio closes after an error; consume the error without treating
-      // it as proof that all buffered data events have already been delivered.
       stream.once("error", () => undefined);
     });
   };
 
-  const stdoutDrained = attachStream(input.stdout, input.writeStdout);
-  const stderrDrained = attachStream(input.stderr, input.writeStderr);
+  const stdoutDrained = attachStream(input.stdout, input.writeStdout, "stdout");
+  const stderrDrained = attachStream(input.stderr, input.writeStderr, "stderr");
   return {
     drained: Promise.all([stdoutDrained, stderrDrained]).then(() => undefined),
   };

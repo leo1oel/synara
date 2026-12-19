@@ -5,12 +5,36 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" href="/favicon.ico" sizes="48x48" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <script>
+      if (new URLSearchParams(window.location.search).has("embed")) {
+        document.documentElement.dataset.synaraEmbedBoot = "true";
+      }
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <!--
+      Web fonts are network-backed and non-essential for first paint. A plain
+      render-blocking stylesheet would also hold back the deferred module
+      script below (scripts wait for pending stylesheets), so an offline or
+      captive network could leave the boot splash up until the request timed
+      out. Preload keeps the fetch at normal priority without blocking, then
+      the sheet is promoted once it arrives.
+    -->
     <link
       href="https://fonts.googleapis.com/css2?family=Cal+Sans&family=DM+Sans:ital,opsz,wght@0,9..40,300..800;1,9..40,300..800&family=Geist:wght@100..900&family=Geist+Mono:wght@100..900&family=Inter:opsz,wght@14..32,100..900&display=swap"
-      rel="stylesheet"
+      rel="preload"
+      as="style"
+      onload="
+        this.onload = null;
+        this.rel = 'stylesheet';
+      "
     />
+    <noscript>
+      <link
+        href="https://fonts.googleapis.com/css2?family=Cal+Sans&family=DM+Sans:ital,opsz,wght@0,9..40,300..800;1,9..40,300..800&family=Geist:wght@100..900&family=Geist+Mono:wght@100..900&family=Inter:opsz,wght@14..32,100..900&display=swap"
+        rel="stylesheet"
+      />
+    </noscript>
     <title>Synara</title>
     <style>
       /* Boot splash — shown while the JS bundle is parsing and React mounts.
@@ -19,9 +43,13 @@
       body {
         margin: 0;
         padding: 0;
-        background: transparent;
         /* Prevent a white flash before the app's own styles load. */
         color-scheme: light dark;
+      }
+      /* Only `html`: an unlayered `body` background here would override the layered
+         `body` rule in index.css that paints the whole-window glass coat. */
+      html {
+        background: transparent;
       }
       #root {
         min-height: 100vh;
@@ -44,6 +72,37 @@
           app-boot-splash-in 420ms ease-out forwards,
           app-boot-splash-pulse 2.4s ease-in-out 420ms infinite;
       }
+      html[data-synara-embed-boot="true"] .app-boot-splash__icon {
+        display: none;
+      }
+      /* Both startup screens use the same delay. Keep the logo centered when
+         the indicator appears, including before React and the app CSS load. */
+      .app-boot-splash__progress {
+        position: absolute;
+        top: calc(100% + 20px);
+        opacity: 0;
+        animation: app-boot-splash-in 180ms ease-out 1.5s forwards;
+      }
+      .app-boot-splash > .app-boot-splash__progress {
+        top: calc(50% + 76px);
+        color: light-dark(#71717a, #a1a1aa);
+      }
+      .app-boot-splash > .app-boot-splash__progress::before {
+        content: "";
+        display: block;
+        width: 18px;
+        height: 18px;
+        box-sizing: border-box;
+        border: 2px solid;
+        border-right-color: transparent;
+        border-radius: 50%;
+        animation: app-boot-spin 1s linear 1.5s infinite;
+      }
+      @keyframes app-boot-spin {
+        to {
+          transform: rotate(1turn);
+        }
+      }
       @keyframes app-boot-splash-in {
         to {
           opacity: 1;
@@ -65,6 +124,9 @@
         .app-boot-splash__icon {
           animation: app-boot-splash-in 200ms ease-out forwards;
         }
+        .app-boot-splash > .app-boot-splash__progress::before {
+          animation: none;
+        }
       }
     </style>
   </head>
@@ -72,6 +134,7 @@
     <div id="root">
       <div class="app-boot-splash" aria-hidden="true">
         <img class="app-boot-splash__icon" src="/synara-logo.svg" alt="" draggable="false" />
+        <span class="app-boot-splash__progress"></span>
       </div>
     </div>
     <script type="module" src="/src/bootstrap.ts"></script>

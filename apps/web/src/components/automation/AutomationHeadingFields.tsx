@@ -1,0 +1,135 @@
+import { useEffect, useRef, useState } from "react";
+
+import { automationNameError, automationPromptError } from "~/lib/automationForm";
+import { useCommitDraft, useCommitDraftBlurHandlers } from "~/lib/automationInlineDraft";
+import { cn } from "~/lib/utils";
+import { useTranslation } from "~/i18n";
+
+const HEADING_FIELD_CLASS =
+  "-mx-2 w-full rounded-md bg-transparent px-2 outline-none transition-colors hover:bg-foreground/[0.03] focus-visible:bg-foreground/[0.04] disabled:hover:bg-transparent";
+
+// Commits are trimmed before comparing so a whitespace-only edit reverts instead of round-tripping a no-op update.
+const trimDraft = (value: string) => value.trim();
+
+export function AutomationNameField({
+  value,
+  onCommit,
+  disabled,
+  title,
+}: {
+  readonly value: string;
+  readonly onCommit: (value: string) => void;
+  readonly disabled?: boolean | undefined;
+  readonly title?: string | undefined;
+}) {
+  const { t } = useTranslation();
+
+  const draft = useCommitDraft({
+    value,
+    onCommit,
+    validate: automationNameError,
+    normalize: trimDraft,
+  });
+  const { onBlur, revertAndBlur } = useCommitDraftBlurHandlers(draft);
+  return (
+    <input
+      value={draft.draft}
+      disabled={disabled}
+      title={title}
+      aria-label={t("automation:automationName")}
+      aria-invalid={draft.error !== null || undefined}
+      placeholder={t("automation:automationName")}
+      onChange={(event) => draft.setDraft(event.target.value)}
+      onBlur={onBlur}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          event.currentTarget.blur();
+        } else if (event.key === "Escape") {
+          revertAndBlur(event.currentTarget);
+        }
+      }}
+      className={cn(
+        HEADING_FIELD_CLASS,
+        "py-1 font-heading text-2xl font-normal text-foreground placeholder:text-[var(--color-text-foreground-tertiary)]",
+      )}
+    />
+  );
+}
+
+export function AutomationPromptField({
+  value,
+  onCommit,
+  disabled,
+  title,
+}: {
+  readonly value: string;
+  readonly onCommit: (value: string) => void;
+  readonly disabled?: boolean | undefined;
+  readonly title?: string | undefined;
+}) {
+  const { t } = useTranslation();
+
+  const draft = useCommitDraft({
+    value,
+    onCommit,
+    validate: automationPromptError,
+    normalize: trimDraft,
+  });
+  const { onBlur, revertAndBlur } = useCommitDraftBlurHandlers(draft);
+  return (
+    <textarea
+      value={draft.draft}
+      disabled={disabled}
+      title={title}
+      aria-label={t("automation:form_promptAriaLabel")}
+      aria-invalid={draft.error !== null || undefined}
+      placeholder={t("automation:whatShouldThisAutomationDoOnEachRun")}
+      rows={1}
+      onChange={(event) => draft.setDraft(event.target.value)}
+      onBlur={onBlur}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+          event.preventDefault();
+          event.currentTarget.blur();
+        } else if (event.key === "Escape") {
+          revertAndBlur(event.currentTarget);
+        }
+      }}
+      className={cn(
+        HEADING_FIELD_CLASS,
+        "field-sizing-content resize-none whitespace-pre-wrap py-1.5 text-[0.9375rem] leading-relaxed text-muted-foreground placeholder:text-[var(--color-text-foreground-tertiary)] focus-visible:text-foreground",
+      )}
+    />
+  );
+}
+
+/** A failed save rolls the fields back and toasts, so Saved shows only on a success transition. */
+export function AutomationSaveStatus({
+  saving,
+  failed,
+}: {
+  readonly saving: boolean;
+  readonly failed: boolean;
+}) {
+  const { t } = useTranslation();
+
+  const [showSaved, setShowSaved] = useState(false);
+  const wasSaving = useRef(saving);
+  useEffect(() => {
+    const finished = wasSaving.current && !saving;
+    wasSaving.current = saving;
+    if (!finished || failed) return undefined;
+    setShowSaved(true);
+    const timer = setTimeout(() => setShowSaved(false), 2000);
+    return () => clearTimeout(timer);
+  }, [saving, failed]);
+  return (
+    <p
+      aria-live="polite"
+      className="h-4 text-ui leading-snug text-[var(--color-text-foreground-tertiary)]"
+    >
+      {saving ? t("common:saving") : showSaved ? t("workspace:saved") : ""}
+    </p>
+  );
+}

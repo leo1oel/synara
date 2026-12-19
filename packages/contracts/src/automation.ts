@@ -13,15 +13,11 @@ import {
   TrimmedNonEmptyString,
   TurnId,
 } from "./baseSchemas";
-import {
-  ModelSelection,
-  ProviderInteractionMode,
-  ProviderKind,
-  ProviderStartOptions,
-  RuntimeMode,
-} from "./orchestration";
+import { ModelSelection, ProviderKind, ProviderStartOptions, RuntimeMode } from "./orchestration";
 
 export const DEFAULT_AUTOMATION_RUNTIME_MODE: RuntimeMode = "approval-required";
+export const AutomationInteractionMode = Schema.Literals(["default", "plan"]);
+export type AutomationInteractionMode = typeof AutomationInteractionMode.Type;
 
 const AutomationIsoDateTime = IsoDateTime.check(
   Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/),
@@ -41,6 +37,10 @@ export type AutomationCronExpression = typeof AutomationCronExpression.Type;
 export const AutomationSchedule = Schema.Union([
   Schema.Struct({ type: Schema.Literal("manual") }),
   Schema.Struct({
+    type: Schema.Literal("project-event"),
+    projectId: ProjectId,
+  }),
+  Schema.Struct({
     type: Schema.Literal("once"),
     runAt: AutomationIsoDateTime,
   }),
@@ -53,7 +53,6 @@ export const AutomationSchedule = Schema.Union([
     timeOfDay: AutomationTimeOfDay,
     timezone: Schema.optional(AutomationTimezone),
   }),
-  // Runs at `timeOfDay` on every weekday (Mon-Fri) in the optional schedule timezone.
   Schema.Struct({
     type: Schema.Literal("weekdays"),
     timeOfDay: AutomationTimeOfDay,
@@ -76,15 +75,6 @@ export type AutomationSchedule = typeof AutomationSchedule.Type;
 export const AutomationWorktreeMode = Schema.Literals(["auto", "local", "worktree"]);
 export type AutomationWorktreeMode = typeof AutomationWorktreeMode.Type;
 
-/**
- * Automation execution model. It selects *where* runs execute; it never restricts
- * which stop conditions an automation may use.
- * - `standalone`: every run creates a fresh thread + turn (project task on a schedule).
- * - `heartbeat`: every run continues an existing target thread (a self-resuming loop).
- * - `dedicated`: the first run creates a thread the automation owns, and every later
- *   run continues that same thread — one growing conversation instead of one thread
- *   per run, without ever writing into somebody else's thread.
- */
 export const AutomationMode = Schema.Literals(["standalone", "heartbeat", "dedicated"]);
 export type AutomationMode = typeof AutomationMode.Type;
 
@@ -100,6 +90,7 @@ export const DEFAULT_AUTOMATION_HEARTBEAT_COOLDOWN_SECONDS = 60;
 export const AutomationTrigger = Schema.Union([
   Schema.Struct({ type: Schema.Literal("manual") }),
   Schema.Struct({ type: Schema.Literal("scheduled") }),
+  Schema.Struct({ type: Schema.Literal("project-event") }),
 ]);
 export type AutomationTrigger = typeof AutomationTrigger.Type;
 
@@ -155,10 +146,9 @@ export const AutomationPermissionSnapshot = Schema.Struct({
   modelSelection: ModelSelection,
   providerOptions: Schema.optional(ProviderStartOptions),
   completionPolicyVersion: Schema.optional(NonNegativeInt),
-  /** Stable one-based iteration ordinal claimed for this run. */
   iterationNumber: Schema.optional(PositiveInt),
   runtimeMode: RuntimeMode,
-  interactionMode: ProviderInteractionMode,
+  interactionMode: AutomationInteractionMode,
   worktreeMode: AutomationWorktreeMode,
   allowedCapabilities: Schema.Array(AutomationAllowedCapability),
   createdAt: AutomationIsoDateTime,
@@ -184,13 +174,25 @@ export type AutomationRetryPolicy = typeof AutomationRetryPolicy.Type;
 export const AutomationMisfirePolicy = Schema.Literals(["skip", "coalesce", "run-latest"]);
 export type AutomationMisfirePolicy = typeof AutomationMisfirePolicy.Type;
 
+export const AutomationDisabledReason = Schema.Literals([
+  "failures",
+  "max-iterations",
+  "completion",
+  "schedule",
+  "user",
+]);
+export type AutomationDisabledReason = typeof AutomationDisabledReason.Type;
+
 export const DEFAULT_AUTOMATION_MINIMUM_INTERVAL_SECONDS = 60;
 export const DEFAULT_AUTOMATION_FAST_INTERVAL_MAX_ITERATIONS = 10;
 export const DEFAULT_AUTOMATION_MAX_RUNTIME_SECONDS = 60 * 60;
+export const DEFAULT_AUTOMATION_STOP_AFTER_CONSECUTIVE_FAILURES = 3;
 export const DEFAULT_AUTOMATION_RETRY_POLICY: AutomationRetryPolicy = { type: "none" };
 export const DEFAULT_AUTOMATION_MISFIRE_POLICY: AutomationMisfirePolicy = "coalesce";
 export const DEFAULT_AUTOMATION_COMPLETION_POLICY = { type: "none" } as const;
 export const DEFAULT_AUTOMATION_STOP_CONFIDENCE_THRESHOLD = 0.8;
+export const AUTOMATION_NAME_MAX_LENGTH = 160;
+export const AUTOMATION_PROMPT_MAX_LENGTH = 64_000;
 
 export const AutomationCompletionPolicy = Schema.Union([
   Schema.Struct({ type: Schema.Literal("none") }),
@@ -204,52 +206,103 @@ export const AutomationCompletionPolicy = Schema.Union([
 ]);
 export type AutomationCompletionPolicy = typeof AutomationCompletionPolicy.Type;
 
+export const AUTOMATION_WATCH_GATE_URL_MAX_LENGTH = 2_000;
+export const AUTOMATION_WATCH_GATE_WAKES_PER_DAY = 4;
+
+/** Never a shell command: the agent that writes the watch must not be able to run anything through it. */
+export const AutomationWatchGate = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("pr-checks"),
+    repository: TrimmedNonEmptyString.check(Schema.isPattern(/^[\w.-]+\/[\w.-]+$/)),
+    number: PositiveInt,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("branch-head"),
+    /** A branch name, never an option or a revision expression. */
+    branch: TrimmedNonEmptyString.check(
+      Schema.isMaxLength(255),
+      Schema.isPattern(/^(?!-)(?!.*\.\.)[\w./-]+$/),
+    ),
+    remote: Schema.optional(
+      TrimmedNonEmptyString.check(Schema.isMaxLength(100), Schema.isPattern(/^(?!-)[\w.-]+$/)),
+    ),
+    projectId: Schema.optional(ProjectId),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("url"),
+    url: TrimmedNonEmptyString.check(Schema.isMaxLength(AUTOMATION_WATCH_GATE_URL_MAX_LENGTH)),
+  }),
+]);
+export type AutomationWatchGate = typeof AutomationWatchGate.Type;
+
+export const AutomationWatchGateValue = Schema.Record(
+  Schema.String,
+  Schema.String.check(Schema.isMaxLength(200)),
+);
+export type AutomationWatchGateValue = typeof AutomationWatchGateValue.Type;
+
+export const AutomationWatchGateState = Schema.Struct({
+  value: Schema.NullOr(AutomationWatchGateValue),
+  checkedAt: AutomationIsoDateTime,
+  lastChange: Schema.NullOr(
+    Schema.Struct({
+      from: AutomationWatchGateValue,
+      to: AutomationWatchGateValue,
+      at: AutomationIsoDateTime,
+      woke: Schema.Boolean,
+    }),
+  ),
+  wakeDay: Schema.NullOr(Schema.String.check(Schema.isMaxLength(10))),
+  wakesOnDay: NonNegativeInt,
+  consecutiveErrors: NonNegativeInt,
+  lastError: Schema.NullOr(Schema.String.check(Schema.isMaxLength(500))),
+});
+export type AutomationWatchGateState = typeof AutomationWatchGateState.Type;
+
 export const AutomationDefinition = Schema.Struct({
   id: AutomationId,
   projectId: ProjectId,
   sourceThreadId: Schema.NullOr(ThreadId),
-  name: TrimmedNonEmptyString.check(Schema.isMaxLength(160)),
-  prompt: TrimmedNonEmptyString.check(Schema.isMaxLength(64_000)),
+  name: TrimmedNonEmptyString.check(Schema.isMaxLength(AUTOMATION_NAME_MAX_LENGTH)),
+  prompt: TrimmedNonEmptyString.check(Schema.isMaxLength(AUTOMATION_PROMPT_MAX_LENGTH)),
   schedule: AutomationSchedule,
   enabled: Schema.Boolean,
   nextRunAt: Schema.NullOr(AutomationIsoDateTime),
   modelSelection: ModelSelection,
   providerOptions: Schema.optional(ProviderStartOptions),
   runtimeMode: RuntimeMode,
-  interactionMode: ProviderInteractionMode,
+  interactionMode: AutomationInteractionMode,
   worktreeMode: AutomationWorktreeMode,
   mode: AutomationMode,
-  /**
-   * Thread continued on each wake: the user-chosen target for heartbeat, or the
-   * automation's own thread for dedicated (server-assigned after its first run).
-   * Always null for standalone automations.
-   */
   targetThreadId: Schema.NullOr(ThreadId),
-  /** Suggested agent-created automations require an explicit user resolution. */
   proposalState: Schema.optional(Schema.NullOr(AutomationProposalState)).pipe(
     Schema.withDecodingDefault(() => null),
   ),
-  /** Successful-run attention policy. Null legacy rows decode as the default "all". */
   notificationPolicy: Schema.optional(AutomationNotificationPolicy).pipe(
     Schema.withDecodingDefault(() => DEFAULT_AUTOMATION_NOTIFICATION_POLICY),
   ),
-  /** Minimum quiet period after the continued thread's last completed turn. */
   heartbeatCooldownSeconds: Schema.optional(NonNegativeInt).pipe(
     Schema.withDecodingDefault(() => DEFAULT_AUTOMATION_HEARTBEAT_COOLDOWN_SECONDS),
   ),
-  /** Hard cap on total runs before the automation auto-disables. Null = unbounded. */
   maxIterations: Schema.NullOr(PositiveInt),
-  /** When true, a failed run disables the automation (stops a runaway loop). */
-  stopOnError: Schema.Boolean,
-  /** Natural language stop condition, evaluated in every mode. */
+  stopAfterConsecutiveFailures: Schema.optional(Schema.NullOr(PositiveInt)).pipe(
+    Schema.withDecodingDefault(() => DEFAULT_AUTOMATION_STOP_AFTER_CONSECUTIVE_FAILURES),
+  ),
+  consecutiveFailureCount: Schema.optional(NonNegativeInt).pipe(
+    Schema.withDecodingDefault(() => 0),
+  ),
+  disabledReason: Schema.optional(Schema.NullOr(AutomationDisabledReason)).pipe(
+    Schema.withDecodingDefault(() => null),
+  ),
+  disabledAt: Schema.optional(Schema.NullOr(AutomationIsoDateTime)).pipe(
+    Schema.withDecodingDefault(() => null),
+  ),
   completionPolicy: Schema.optional(AutomationCompletionPolicy).pipe(
     Schema.withDecodingDefault(() => DEFAULT_AUTOMATION_COMPLETION_POLICY),
   ),
-  /** Increments whenever the persisted stop policy changes; run snapshots use it for stale checks. */
   completionPolicyVersion: Schema.optional(NonNegativeInt).pipe(
     Schema.withDecodingDefault(() => 0),
   ),
-  /** Save time for the current completion policy; used only for legacy run snapshots. */
   completionPolicyUpdatedAt: Schema.optional(AutomationIsoDateTime).pipe(
     Schema.withDecodingDefault(() => "1970-01-01T00:00:00.000Z"),
   ),
@@ -260,8 +313,10 @@ export const AutomationDefinition = Schema.Struct({
   acknowledgedRisks: Schema.Array(
     Schema.Literals(["full-access", "local-checkout", "fast-interval"]),
   ),
-  /** Number of runs created so far; used to enforce maxIterations. */
   iterationCount: NonNegativeInt,
+  managedByProject: Schema.optional(Schema.Boolean).pipe(Schema.withDecodingDefault(() => false)),
+  watchGate: Schema.optional(Schema.NullOr(AutomationWatchGate)),
+  watchGateState: Schema.optional(Schema.NullOr(AutomationWatchGateState)),
   createdAt: AutomationIsoDateTime,
   updatedAt: AutomationIsoDateTime,
   archivedAt: Schema.NullOr(AutomationIsoDateTime),
@@ -273,8 +328,8 @@ const AutomationDefinitionConfig = Schema.Struct({
   sourceThreadId: Schema.optional(Schema.NullOr(ThreadId)).pipe(
     Schema.withDecodingDefault(() => null),
   ),
-  name: TrimmedNonEmptyString.check(Schema.isMaxLength(160)),
-  prompt: TrimmedNonEmptyString.check(Schema.isMaxLength(64_000)),
+  name: TrimmedNonEmptyString.check(Schema.isMaxLength(AUTOMATION_NAME_MAX_LENGTH)),
+  prompt: TrimmedNonEmptyString.check(Schema.isMaxLength(AUTOMATION_PROMPT_MAX_LENGTH)),
   schedule: AutomationSchedule,
   enabled: Schema.optional(Schema.Boolean).pipe(Schema.withDecodingDefault(() => true)),
   modelSelection: ModelSelection,
@@ -282,7 +337,7 @@ const AutomationDefinitionConfig = Schema.Struct({
   runtimeMode: Schema.optional(RuntimeMode).pipe(
     Schema.withDecodingDefault(() => DEFAULT_AUTOMATION_RUNTIME_MODE),
   ),
-  interactionMode: Schema.optional(ProviderInteractionMode).pipe(
+  interactionMode: Schema.optional(AutomationInteractionMode).pipe(
     Schema.withDecodingDefault(() => "default" as const),
   ),
   worktreeMode: Schema.optional(AutomationWorktreeMode).pipe(
@@ -306,7 +361,9 @@ const AutomationDefinitionConfig = Schema.Struct({
   maxIterations: Schema.optional(Schema.NullOr(PositiveInt)).pipe(
     Schema.withDecodingDefault(() => null),
   ),
-  stopOnError: Schema.optional(Schema.Boolean).pipe(Schema.withDecodingDefault(() => true)),
+  stopAfterConsecutiveFailures: Schema.optional(Schema.NullOr(PositiveInt)),
+  /** @deprecated Use stopAfterConsecutiveFailures. */
+  stopOnError: Schema.optional(Schema.Boolean),
   completionPolicy: Schema.optional(AutomationCompletionPolicy).pipe(
     Schema.withDecodingDefault(() => DEFAULT_AUTOMATION_COMPLETION_POLICY),
   ),
@@ -325,6 +382,7 @@ const AutomationDefinitionConfig = Schema.Struct({
   acknowledgedRisks: Schema.optional(
     Schema.Array(Schema.Literals(["full-access", "local-checkout", "fast-interval"])),
   ).pipe(Schema.withDecodingDefault(() => [])),
+  watchGate: Schema.optional(Schema.NullOr(AutomationWatchGate)),
 });
 
 export const AutomationCreateInput = AutomationDefinitionConfig;
@@ -334,14 +392,18 @@ export const AutomationUpdateInput = Schema.Struct({
   id: AutomationId,
   projectId: Schema.optional(ProjectId),
   sourceThreadId: Schema.optional(Schema.NullOr(ThreadId)),
-  name: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(160))),
-  prompt: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(64_000))),
+  name: Schema.optional(
+    TrimmedNonEmptyString.check(Schema.isMaxLength(AUTOMATION_NAME_MAX_LENGTH)),
+  ),
+  prompt: Schema.optional(
+    TrimmedNonEmptyString.check(Schema.isMaxLength(AUTOMATION_PROMPT_MAX_LENGTH)),
+  ),
   schedule: Schema.optional(AutomationSchedule),
   enabled: Schema.optional(Schema.Boolean),
   modelSelection: Schema.optional(ModelSelection),
   providerOptions: Schema.optional(ProviderStartOptions),
   runtimeMode: Schema.optional(RuntimeMode),
-  interactionMode: Schema.optional(ProviderInteractionMode),
+  interactionMode: Schema.optional(AutomationInteractionMode),
   worktreeMode: Schema.optional(AutomationWorktreeMode),
   mode: Schema.optional(AutomationMode),
   targetThreadId: Schema.optional(Schema.NullOr(ThreadId)),
@@ -349,6 +411,8 @@ export const AutomationUpdateInput = Schema.Struct({
   notificationPolicy: Schema.optional(AutomationNotificationPolicy),
   heartbeatCooldownSeconds: Schema.optional(NonNegativeInt),
   maxIterations: Schema.optional(Schema.NullOr(PositiveInt)),
+  stopAfterConsecutiveFailures: Schema.optional(Schema.NullOr(PositiveInt)),
+  /** @deprecated Use stopAfterConsecutiveFailures. */
   stopOnError: Schema.optional(Schema.Boolean),
   completionPolicy: Schema.optional(AutomationCompletionPolicy),
   minimumIntervalSeconds: Schema.optional(PositiveInt),
@@ -358,6 +422,7 @@ export const AutomationUpdateInput = Schema.Struct({
   acknowledgedRisks: Schema.optional(
     Schema.Array(Schema.Literals(["full-access", "local-checkout", "fast-interval"])),
   ),
+  watchGate: Schema.optional(Schema.NullOr(AutomationWatchGate)),
 });
 export type AutomationUpdateInput = typeof AutomationUpdateInput.Type;
 

@@ -1,18 +1,18 @@
+import { t } from "~/i18n";
 // FILE: ComposerExtrasMenu.tsx
-// Purpose: Hosts the composer `+` menu for attachments and quick composer mode toggles.
+// Purpose: Hosts the composer `+` menu for file attachments.
 // Layer: Chat composer presentation
-// Depends on: shared menu primitives, icon buttons, and caller-owned composer state callbacks.
+// Depends on: shared menu primitives, icon buttons, and the caller-owned attachment callback.
 
 import { type ProviderInteractionMode } from "@synara/contracts";
 import { useId, useRef, type ChangeEvent } from "react";
-import { GoTasklist } from "react-icons/go";
 
-import { PaperclipIcon, PlusIcon } from "~/lib/icons";
+import { BugIcon, ListTodoIcon, MessageCircleIcon, PaperclipIcon, PlusIcon } from "~/lib/icons";
+import { cn } from "~/lib/utils";
 import { ComposerPickerMenuPopup, ComposerPickerMenuSubPopup } from "./ComposerPickerMenuPopup";
 import { Button } from "../ui/button";
 import {
   Menu,
-  MenuCheckboxItem,
   MenuItem,
   MenuRadioGroup,
   MenuRadioItem,
@@ -28,7 +28,9 @@ export const ComposerExtrasMenu = function ComposerExtrasMenu(props: {
   fastModeEnabled: boolean;
   onAddAttachments: (files: File[]) => void;
   onToggleFastMode: () => void;
-  onSetPlanMode: (enabled: boolean) => void;
+  onInteractionModeChange: (mode: ProviderInteractionMode) => void;
+  attachmentsOnly?: boolean;
+  triggerClassName?: string;
 }) {
   const inputId = useId();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -59,12 +61,12 @@ export const ComposerExtrasMenu = function ComposerExtrasMenu(props: {
             <Button
               size="icon-sm"
               variant="chrome"
-              className="shrink-0 rounded-md"
-              aria-label="Composer extras"
+              className={cn("shrink-0 rounded-md", props.triggerClassName)}
+              aria-label={t("chat:composerExtras_extras")}
             />
           }
         >
-          <PlusIcon aria-hidden="true" className="size-4 text-primary" />
+          <PlusIcon aria-hidden="true" className="size-4" />
         </MenuTrigger>
         <ComposerPickerMenuPopup align="start">
           <MenuItem
@@ -73,28 +75,50 @@ export const ComposerExtrasMenu = function ComposerExtrasMenu(props: {
             }}
           >
             <PaperclipIcon className="size-4 shrink-0" />
-            Add files
+            {t("workspace:addFiles")}
           </MenuItem>
 
-          <MenuSeparator />
-          <MenuCheckboxItem
-            checked={props.interactionMode === "plan"}
-            variant="switch"
-            onCheckedChange={(checked) => {
-              props.onSetPlanMode(checked === true);
-            }}
-          >
-            <span className="inline-flex items-center gap-2">
-              <GoTasklist className="size-4 shrink-0" />
-              Plan mode
-            </span>
-          </MenuCheckboxItem>
+          {!props.attachmentsOnly ? <MenuSeparator /> : null}
+          {!props.attachmentsOnly ? (
+            <MenuSub>
+              <MenuSubTrigger>{t("chat:mode_label")}</MenuSubTrigger>
+              <ComposerPickerMenuSubPopup>
+                <MenuRadioGroup
+                  value={props.interactionMode}
+                  onValueChange={(value) => {
+                    if (value === "default" || value === "plan" || value === "debug") {
+                      props.onInteractionModeChange(value);
+                    }
+                  }}
+                >
+                  <MenuRadioItem value="default">
+                    <span className="inline-flex items-center gap-2">
+                      <MessageCircleIcon className="size-4 shrink-0" />
+                      {t("settings:reasoningModes_default")}
+                    </span>
+                  </MenuRadioItem>
+                  <MenuRadioItem value="plan">
+                    <span className="inline-flex items-center gap-2">
+                      <ListTodoIcon className="size-4 shrink-0" />
+                      {t("workspace:plan_badge")}
+                    </span>
+                  </MenuRadioItem>
+                  <MenuRadioItem value="debug">
+                    <span className="inline-flex items-center gap-2">
+                      <BugIcon className="size-4 shrink-0" />
+                      {t("chat:debug")}
+                    </span>
+                  </MenuRadioItem>
+                </MenuRadioGroup>
+              </ComposerPickerMenuSubPopup>
+            </MenuSub>
+          ) : null}
 
-          {props.supportsFastMode ? (
+          {!props.attachmentsOnly && props.supportsFastMode ? (
             <>
               <MenuSeparator />
               <MenuSub>
-                <MenuSubTrigger>Fast</MenuSubTrigger>
+                <MenuSubTrigger>{t("chat:traitsPicker_fast")}</MenuSubTrigger>
                 <ComposerPickerMenuSubPopup>
                   <MenuRadioGroup
                     value={props.fastModeEnabled ? "fast" : "normal"}
@@ -104,8 +128,10 @@ export const ComposerExtrasMenu = function ComposerExtrasMenu(props: {
                       props.onToggleFastMode();
                     }}
                   >
-                    <MenuRadioItem value="normal">Default</MenuRadioItem>
-                    <MenuRadioItem value="fast">Fast</MenuRadioItem>
+                    <MenuRadioItem value="normal">
+                      {t("settings:reasoningModes_default")}
+                    </MenuRadioItem>
+                    <MenuRadioItem value="fast">{t("chat:traitsPicker_fast")}</MenuRadioItem>
                   </MenuRadioGroup>
                 </ComposerPickerMenuSubPopup>
               </MenuSub>

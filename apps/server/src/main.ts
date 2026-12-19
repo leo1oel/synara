@@ -1,15 +1,45 @@
-/**
- * CliConfig - CLI/runtime bootstrap service definitions.
- *
- * Defines startup-only service contracts used while resolving process config
- * and constructing server runtime layers.
- *
- * @module CliConfig
- */
+import {
+  requestLocalRemoteAccess,
+  requestLocalThreadHandoff,
+  runRemotePairingCode,
+  saveRemoteInvitation,
+} from "./remotePairing/cli";
+import { shellQuote } from "@synara/shared/shell";
+import { accountApiIssuer, accountStateDirectory, readAccountFile } from "./accountAuth";
+import { startRemoteBillingPolicy } from "./remoteBillingPolicy";
+import { DEFAULT_ACCOUNT_URL, resolveConfiguredAccountUrl } from "@synara/shared/account";
+import { HostConnectionRegistryService } from "./hostConnections/registry";
+import { observeControllerAccount } from "./hostConnections/accountObserver";
+import { RemoteDeviceTrustRepository } from "./persistence/Services/RemoteDeviceTrust";
+import { AuthControlPlane } from "./auth/Services/AuthControlPlane";
+import {
+  accountLiveActivityEnabled,
+  accountProfileSyncUnavailableReason,
+  remoteConnectionsUnavailableReason,
+  synaraAccountUnavailableInHost,
+} from "./remoteFeaturePolicy";
 import OS from "node:os";
-import { Config, Data, Effect, FileSystem, Layer, Option, Path, Schema, ServiceMap } from "effect";
+import { randomUUID } from "node:crypto";
+import {
+  Config,
+  Data,
+  Effect,
+  FileSystem,
+  Layer,
+  Option,
+  Path,
+  Schema,
+  ServiceMap,
+  Stream,
+} from "effect";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { Command, Flag } from "effect/unstable/cli";
+import { RemoteThreadHandoffInput } from "@synara/contracts";
 import { NetService } from "@synara/shared/Net";
+import {
+  MIGRATION_DIVERGENCE_CONSENT_ENV,
+  MIGRATION_RUNTIME_SOURCE_DIGEST_ENV,
+} from "@synara/shared/migrationRecovery";
 import {
   optionalBooleanEnvironmentConfig,
   optionalBooleanFlag,
@@ -28,31 +58,74 @@ import {
   type RuntimeMode,
   type ServerConfigShape,
 } from "./config";
+import {
+  SYNARA_REMOTE_BUNDLE_ID,
+  SYNARA_DESKTOP_BUNDLE_ID_ENV,
+} from "@synara/shared/desktopIdentity";
+import { SYNARA_IMPORT_THREADS_FROM_HOME_ENV } from "./threadHomeImport";
+import { startBetaUsageSnapshotJob } from "./betaUsageSnapshot";
+import { startHostUsageSnapshotJob } from "./hostUsageSnapshot";
 import { fixPath, resolveBaseDir } from "./os-jank";
 import { Open } from "./open";
 import { ServerAuth } from "./auth/Services/ServerAuth";
+import { SessionCredentialService } from "./auth/Services/SessionCredentialService";
 import * as SqlitePersistence from "./persistence/Layers/Sqlite";
-import { ProviderRuntimeEventRepositoryLive } from "./persistence/Layers/ProviderRuntimeEvents";
 import { makeServerApplicationLayers } from "./serverLayers";
+import { threadHasInFlightTurn } from "./orchestration/commandInvariants";
+import { startIdleHeapCompaction } from "./idleHeapCompaction";
 import { startServerMemoryDiagnostics } from "./memoryDiagnostics";
-import { startClaudeCredentialKeepalive } from "./provider/claudeCredentialKeepalive";
+import { resumeProviderUsageScans, stopProviderUsageScans } from "./providerUsageSnapshot";
+import { resumeProviderUsageReads, stopProviderUsageReads } from "./providerUsage/http";
 import { ProjectionSnapshotQuery } from "./orchestration/Services/ProjectionSnapshotQuery";
 import { ProviderSessionReaperLive } from "./provider/Layers/ProviderSessionReaper";
 import { ProviderRuntimeReconcilerLive } from "./provider/Layers/ProviderRuntimeReconciler";
 import { Server } from "./effectServer";
 import { ServerLoggerLive } from "./serverLogger";
-import { ServerSettingsService } from "./serverSettings";
 import { formatHostForUrl, isLoopbackHost, isWildcardHost } from "./startupAccess";
-import { AnalyticsServiceLayerLive } from "./telemetry/Layers/AnalyticsService";
-import { AnalyticsService } from "./telemetry/Services/AnalyticsService";
+import { startHostConnectivity } from "./hostConnectivity";
+import { startSshTrustedIngress } from "./hostConnections/sshTrustedIngress";
+import { ServerEnvironment } from "./environment/Services/ServerEnvironment";
+import { remoteTlsIdentityPath } from "./remoteTransport/certificates";
+import { registerRemoteAccessGrantedWake } from "./hostConnectivitySignals";
+import { superviseHostConnectivity } from "./hostConnectivitySupervisor";
+import { RemoteSessionRegistryService } from "./remoteSessions/sessionRegistry";
 import { OrchestrationEngineService } from "./orchestration/Services/OrchestrationEngine";
 import { startThreadRetentionJob } from "./threadRetention";
 import {
+  discoverServerRuntime,
   pairExternalMcpClient,
   resolveExternalMcpBaseDir,
   serveExternalMcpStdio,
+  verifyServerRuntime,
 } from "./externalMcp/bridge";
 import { externalMcpLauncher, externalMcpShellCommand } from "./externalMcp/launcher";
+import {
+  ACCOUNT_URL_ENV_NAME,
+  resolveAccountUrl,
+  resolveAuthLoginAccountUrl,
+  runAuthLogin,
+  runDeviceCodeHostLink,
+  runAuthLogout,
+  runStatus,
+} from "./accountAuth";
+import {
+  createAccountUsageReporter,
+  isAccountUsageRelevantEventType,
+} from "./accountUsageReporter";
+import { registerAccountUsageReporterNudge } from "./accountUsageReporterRegistry";
+import { createAccountLiveActivityReporter } from "./accountLiveActivityReporter";
+import { createAccountInboxReporter } from "./accountInboxReporter";
+import { RecapStatsQuery } from "./recapStats";
+import { canvasTurnEndedThread, endCanvasAgentTurn } from "./agentGateway/canvasLibraryTools";
+import { isServerBetaFeatureEnabled } from "./betaFeatureGate";
+import { ACCOUNT_INBOX_BETA_FEATURE } from "@synara/shared/betaFeatures";
+import { accountProBillingSource, createProEntitlementMonitor } from "./proEntitlement";
+import { registerProEntitlement } from "./proEntitlementRegistry";
+import { fetchSynaraServerStatus, formatSynaraServerStatus } from "./serverStatusCli";
+import {
+  embeddedMigrationRuntimeSourceDigest,
+  verifyMigrationRuntimeIdentity,
+} from "./migrationBundleIdentity";
 
 export class StartupError extends Data.TaggedError("StartupError")<{
   readonly message: string;
@@ -61,30 +134,30 @@ export class StartupError extends Data.TaggedError("StartupError")<{
 
 const DESKTOP_SHUTDOWN_TOKEN_ENV_KEY = "SYNARA_DESKTOP_SHUTDOWN_TOKEN";
 
-function consumeDesktopShutdownTokenFromProcessEnvironment(): string | undefined {
+function consumeProcessEnvironmentValue(environmentKey: string): string | undefined {
   const matchingKeys =
     process.platform === "win32"
-      ? Object.keys(process.env).filter(
-          (key) => key.toUpperCase() === DESKTOP_SHUTDOWN_TOKEN_ENV_KEY,
-        )
-      : [DESKTOP_SHUTDOWN_TOKEN_ENV_KEY];
-  let token: string | undefined;
+      ? Object.keys(process.env).filter((key) => key.toUpperCase() === environmentKey)
+      : [environmentKey];
+  let value: string | undefined;
 
   for (const key of matchingKeys) {
-    token ??= process.env[key];
+    value ??= process.env[key];
     delete process.env[key];
   }
 
-  return token;
+  return value;
 }
 
 interface CliInput {
   readonly mode: Option.Option<RuntimeMode>;
+  readonly dynamicPort: BooleanFlagInput;
   readonly port: Option.Option<number>;
   readonly host: Option.Option<string>;
   readonly synaraHome: Option.Option<string>;
   readonly devUrl: Option.Option<URL>;
   readonly publicUrl: Option.Option<URL>;
+  readonly sshForwardPort: Option.Option<number>;
   readonly allowInsecureRemote: BooleanFlagInput;
   readonly noBrowser: BooleanFlagInput;
   readonly authToken: Option.Option<string>;
@@ -93,29 +166,14 @@ interface CliInput {
   readonly logWebSocketEvents: BooleanFlagInput;
 }
 
-/**
- * CliConfigShape - Startup helpers required while building server layers.
- */
 export interface CliConfigShape {
-  /**
-   * Current process working directory.
-   */
   readonly cwd: string;
 
-  /**
-   * Apply OS-specific PATH normalization.
-   */
   readonly fixPath: Effect.Effect<void>;
 
-  /**
-   * Resolve static web asset directory for server mode.
-   */
   readonly resolveStaticDir: Effect.Effect<string | undefined>;
 }
 
-/**
- * CliConfig - Service tag for startup CLI/runtime helpers.
- */
 export class CliConfig extends ServiceMap.Service<CliConfig, CliConfigShape>()(
   "synara/main/CliConfig",
 ) {
@@ -146,13 +204,21 @@ const CliEnvConfig = Config.all({
       }),
     ),
   ),
+  dynamicPort: optionalBooleanEnvironmentConfig("SYNARA_DYNAMIC_PORT"),
   port: Config.port("SYNARA_PORT").pipe(Config.option, Config.map(Option.getOrUndefined)),
   host: Config.string("SYNARA_HOST").pipe(Config.option, Config.map(Option.getOrUndefined)),
   synaraHome: Config.string("SYNARA_HOME").pipe(Config.option, Config.map(Option.getOrUndefined)),
   devUrl: Config.url("VITE_DEV_SERVER_URL").pipe(Config.option, Config.map(Option.getOrUndefined)),
   publicUrl: Config.url("SYNARA_PUBLIC_URL").pipe(Config.option, Config.map(Option.getOrUndefined)),
+  sshForwardPort: Config.port("SYNARA_SSH_FORWARD_PORT").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
   allowInsecureRemote: optionalBooleanEnvironmentConfig("SYNARA_ALLOW_INSECURE_REMOTE"),
   noBrowser: optionalBooleanEnvironmentConfig("SYNARA_NO_BROWSER"),
+  remoteBillingPolicyRequired: optionalBooleanEnvironmentConfig(
+    "SYNARA_REMOTE_BILLING_POLICY_REQUIRED",
+  ),
   authToken: Config.string("SYNARA_AUTH_TOKEN").pipe(
     Config.option,
     Config.map(Option.getOrUndefined),
@@ -161,8 +227,25 @@ const CliEnvConfig = Config.all({
     Config.option,
     Config.map(Option.getOrUndefined),
   ),
+  migrationDivergenceConsent: Config.string(MIGRATION_DIVERGENCE_CONSENT_ENV).pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  migrationRuntimeSourceDigest: Config.string(MIGRATION_RUNTIME_SOURCE_DIGEST_ENV).pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
   autoBootstrapProjectFromCwd: optionalBooleanEnvironmentConfig(
     "SYNARA_AUTO_BOOTSTRAP_PROJECT_FROM_CWD",
+  ),
+  trashDir: Config.string("SYNARA_TRASH_DIR").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  importThreadsFromHome: Config.string(SYNARA_IMPORT_THREADS_FROM_HOME_ENV).pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+    Config.map((value) => value?.trim() || undefined),
   ),
   logProviderEvents: optionalBooleanEnvironmentConfig("SYNARA_LOG_PROVIDER_EVENTS"),
   logWebSocketEvents: optionalBooleanEnvironmentConfig("SYNARA_LOG_WS_EVENTS"),
@@ -173,18 +256,44 @@ const ServerConfigLive = (input: CliInput) =>
     ServerConfig,
     Effect.gen(function* () {
       const cliConfig = yield* CliConfig;
-      const { findAvailablePort } = yield* NetService;
+      const { findAvailablePort, reserveLoopbackPort } = yield* NetService;
       const env = yield* CliEnvConfig.asEffect().pipe(
         Effect.mapError(
           (cause) =>
             new StartupError({ message: "Failed to read environment configuration", cause }),
         ),
       );
-      const liveProcessDesktopShutdownToken = yield* Effect.sync(
-        consumeDesktopShutdownTokenFromProcessEnvironment,
+      const liveProcessDesktopShutdownToken = yield* Effect.sync(() =>
+        consumeProcessEnvironmentValue(DESKTOP_SHUTDOWN_TOKEN_ENV_KEY),
+      );
+      const liveProcessMigrationConsent = yield* Effect.sync(() =>
+        consumeProcessEnvironmentValue(MIGRATION_DIVERGENCE_CONSENT_ENV),
+      );
+      const liveProcessMigrationSourceDigest = yield* Effect.sync(() =>
+        consumeProcessEnvironmentValue(MIGRATION_RUNTIME_SOURCE_DIGEST_ENV),
       );
 
+      const launcherMigrationSourceDigest =
+        env.migrationRuntimeSourceDigest ?? liveProcessMigrationSourceDigest;
+      yield* Effect.try({
+        try: () =>
+          verifyMigrationRuntimeIdentity({
+            cwd: cliConfig.cwd,
+            embeddedDigest: embeddedMigrationRuntimeSourceDigest(),
+            launcherDigest: launcherMigrationSourceDigest,
+          }),
+        catch: (cause) =>
+          new StartupError({
+            message:
+              cause instanceof Error
+                ? `${cause.name}: ${cause.message}`
+                : "Migration bundle check failed",
+            cause,
+          }),
+      });
+
       const mode = Option.getOrElse(input.mode, () => env.mode);
+      const dynamicPort = resolveBooleanConfig(input.dynamicPort, env.dynamicPort, false);
 
       const port = yield* Option.match(input.port, {
         onSome: (value) => Effect.succeed(value),
@@ -193,7 +302,7 @@ const ServerConfigLive = (input: CliInput) =>
             return Effect.succeed(env.port);
           }
           if (mode === "desktop") {
-            return Effect.succeed(DEFAULT_PORT);
+            return dynamicPort ? reserveLoopbackPort("127.0.0.1") : Effect.succeed(DEFAULT_PORT);
           }
           return findAvailablePort(DEFAULT_PORT);
         },
@@ -226,30 +335,29 @@ const ServerConfigLive = (input: CliInput) =>
       });
       const noBrowser = resolveBooleanConfig(input.noBrowser, env.noBrowser, mode === "desktop");
       const authToken = Option.getOrUndefined(input.authToken) ?? env.authToken;
+      const sshForwardPort = Option.getOrUndefined(input.sshForwardPort) ?? env.sshForwardPort;
       const desktopShutdownToken = env.desktopShutdownToken ?? liveProcessDesktopShutdownToken;
+      const migrationDivergenceConsent =
+        env.migrationDivergenceConsent ?? liveProcessMigrationConsent;
       const autoBootstrapProjectFromCwd = resolveBooleanConfig(
         input.autoBootstrapProjectFromCwd,
         env.autoBootstrapProjectFromCwd,
         mode === "web",
       );
-      // Provider event NDJSON logging is helpful for debugging, but it is too
-      // expensive to keep enabled on the streaming hot path by default.
+      // Provider event logging is too expensive for the streaming hot path to enable by default
       const logProviderEvents = resolveBooleanConfig(
         input.logProviderEvents,
         env.logProviderEvents,
         false,
       );
-      // Keep websocket payload logging opt-in in dev. Terminal/TUI traffic is
-      // high-volume enough that automatic logging adds noticeable CPU and I/O.
+      // WebSocket payload logging stays opt-in: terminal and TUI traffic is high-volume enough to cost CPU and I/O
       const logWebSocketEvents = resolveBooleanConfig(
         input.logWebSocketEvents,
         env.logWebSocketEvents,
         false,
       );
       const staticDir = devUrl ? undefined : yield* cliConfig.resolveStaticDir;
-      // Omitting Node's host listens on an unspecified address, which exposes
-      // the server beyond the local machine on common platforms. Keep every
-      // mode loopback-only unless remote access is explicit and authenticated.
+      // Omitting Node's host listens on an unspecified address, exposing the server; stay loopback-only unless auth is explicit.
       const host = Option.getOrUndefined(input.host) ?? env.host ?? "127.0.0.1";
       const remotePolicyError = remoteAccessPolicyError({
         host,
@@ -264,7 +372,7 @@ const ServerConfigLive = (input: CliInput) =>
         });
       }
 
-      const { homeDir, chatWorkspaceRoot, studioWorkspaceRoot } =
+      const { homeDir, chatWorkspaceRoot, studioWorkspaceRoot, groupsWorkspaceRoot } =
         yield* resolveCanonicalWorkspaceRoots({ homeDir: userHomeDir });
 
       const config: ServerConfigShape = {
@@ -274,17 +382,23 @@ const ServerConfigLive = (input: CliInput) =>
         homeDir,
         chatWorkspaceRoot,
         studioWorkspaceRoot,
+        groupsWorkspaceRoot,
         host,
         baseDir,
         ...derivedPaths,
         staticDir,
         devUrl,
         publicUrl,
+        sshForwardPort,
         allowInsecureRemote,
         noBrowser,
+        remoteBillingPolicyRequired: env.remoteBillingPolicyRequired ?? false,
         authToken,
         desktopShutdownToken,
+        migrationDivergenceConsent,
         autoBootstrapProjectFromCwd,
+        trashDir: env.trashDir,
+        importThreadsFromHome: env.importThreadsFromHome,
         logProviderEvents,
         logWebSocketEvents,
       } satisfies ServerConfigShape;
@@ -295,55 +409,21 @@ const ServerConfigLive = (input: CliInput) =>
 
 const LayerLive = (input: CliInput) => {
   const { runtimeServicesLayer, providerLayer } = makeServerApplicationLayers();
-  const providerSessionReaperLayer = ProviderSessionReaperLive.pipe(
-    // The reaper coordinates orchestration state with live provider sessions,
-    // so it belongs at the top level where both layers are available.
-    Layer.provideMerge(runtimeServicesLayer),
-    Layer.provideMerge(providerLayer),
-  );
-  const providerRuntimeReconcilerLayer = ProviderRuntimeReconcilerLive.pipe(
-    Layer.provide(ProviderRuntimeEventRepositoryLive),
-    Layer.provideMerge(runtimeServicesLayer),
-    Layer.provideMerge(providerLayer),
-  );
-
-  return Layer.empty.pipe(
-    Layer.provideMerge(runtimeServicesLayer),
-    Layer.provideMerge(providerLayer),
-    Layer.provideMerge(providerSessionReaperLayer),
-    Layer.provideMerge(providerRuntimeReconcilerLayer),
-    Layer.provideMerge(SqlitePersistence.layerConfig),
-    Layer.provideMerge(ServerLoggerLive),
-    Layer.provideMerge(AnalyticsServiceLayerLive),
+  const infraLayer = Layer.mergeAll(SqlitePersistence.layerConfig, ServerLoggerLive).pipe(
     Layer.provideMerge(ServerConfigLive(input)),
   );
-};
-
-export const recordStartupHeartbeat = Effect.gen(function* () {
-  const analytics = yield* AnalyticsService;
-  const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
-
-  const { threadCount, projectCount } = yield* projectionSnapshotQuery.getCounts().pipe(
-    Effect.catch((cause) =>
-      Effect.logWarning("failed to gather startup projection counts for telemetry", { cause }).pipe(
-        Effect.as({
-          threadCount: 0,
-          projectCount: 0,
-        }),
-      ),
-    ),
+  const applicationLayer = runtimeServicesLayer.pipe(Layer.provideMerge(providerLayer));
+  return Layer.mergeAll(ProviderSessionReaperLive, ProviderRuntimeReconcilerLive).pipe(
+    Layer.provideMerge(applicationLayer),
+    Layer.provideMerge(infraLayer),
   );
-
-  yield* analytics.record("server.boot.heartbeat", {
-    threadCount,
-    projectCount,
-  });
-});
+};
 
 export function makeServerStartupLogData(config: ServerConfigShape): Record<string, unknown> {
   const safeConfig: Record<string, unknown> = { ...config };
   delete safeConfig.authToken;
   delete safeConfig.desktopShutdownToken;
+  delete safeConfig.migrationDivergenceConsent;
   delete safeConfig.devUrl;
 
   return {
@@ -359,11 +439,74 @@ const makeServerProgram = (input: CliInput) =>
     const { start, stopSignal } = yield* Server;
     const openDeps = yield* Open;
     const serverAuth = yield* ServerAuth;
-    const serverSettings = yield* ServerSettingsService;
+    const localSessions = yield* SessionCredentialService;
+    const remoteSessions = yield* RemoteSessionRegistryService;
+    const remoteTrust = yield* RemoteDeviceTrustRepository;
+    const authControlPlane = yield* AuthControlPlane;
     yield* cliConfig.fixPath;
 
     const config = yield* ServerConfig;
+    const accountStateDir = accountStateDirectory(config.baseDir, config.devUrl);
+    const billingAuthority =
+      resolveConfiguredAccountUrl({ env: process.env }) ?? DEFAULT_ACCOUNT_URL;
+    const sshCapabilityFile = process.env.SYNARA_SSH_CAPABILITY_FILE?.trim();
+    const trustedSshIngress =
+      process.env.SYNARA_SSH_TRUSTED_HOST === "1" &&
+      sshCapabilityFile &&
+      config.sshForwardPort !== undefined
+        ? { port: config.sshForwardPort, capabilityFile: sshCapabilityFile }
+        : undefined;
+    const shouldStartRemoteBillingPolicy =
+      config.remoteBillingPolicyRequired === true ||
+      (!trustedSshIngress && !remoteConnectionsUnavailableReason(config.stateDir));
+    const proEntitlement = createProEntitlementMonitor({
+      stateDir: accountStateDir,
+      ...accountProBillingSource({ baseDir: config.baseDir, devUrl: config.devUrl }),
+    });
+    // Restore billing policy and Pro entitlement concurrently before opening HTTP; apply the account hint before polling starts.
+    const [policy] = yield* Effect.promise(() =>
+      Promise.all([
+        (async () => {
+          const storedAccount = await readAccountFile(accountStateDir);
+          remoteSessions.setRemoteBillingEnforced(
+            storedAccount?.remoteBillingPolicy?.apiIssuer === accountApiIssuer(billingAuthority) &&
+              storedAccount.remoteBillingPolicy.enforced === true,
+          );
+          if (!shouldStartRemoteBillingPolicy) return null;
+          return startRemoteBillingPolicy({
+            stateDir: accountStateDir,
+            accountUrl: billingAuthority,
+            required: config.remoteBillingPolicyRequired === true,
+            remoteSessions,
+            pollWhileIdle: !config.authToken && isLoopbackHost(config.host) && !config.publicUrl,
+          });
+        })(),
+        proEntitlement.start(),
+      ]),
+    );
+    if (policy) {
+      yield* Effect.addFinalizer(() => Effect.promise(() => policy.stop()));
+    }
+    registerProEntitlement(proEntitlement);
+    yield* Effect.addFinalizer(() =>
+      Effect.promise(async () => {
+        registerProEntitlement(undefined);
+        await proEntitlement.stop();
+      }),
+    );
     yield* Effect.sync(() => startServerMemoryDiagnostics({ mode: config.mode }));
+    // Usage reads run in promises no request owns; stop them on shutdown and refuse new ones so they do not hold the process open.
+    const stopUsage = Effect.sync(() => {
+      stopProviderUsageScans();
+      stopProviderUsageReads();
+    });
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        resumeProviderUsageScans();
+        resumeProviderUsageReads();
+      }),
+      () => stopUsage,
+    );
 
     if (!config.devUrl && !config.staticDir) {
       yield* Effect.logWarning(
@@ -375,6 +518,61 @@ const makeServerProgram = (input: CliInput) =>
     }
 
     yield* start;
+    if (trustedSshIngress) {
+      const { environmentId } = yield* (yield* ServerEnvironment).getDescriptor;
+      const stopSshIngress = yield* Effect.tryPromise(() =>
+        startSshTrustedIngress({
+          ...trustedSshIngress,
+          environmentId,
+          listeningPort: config.port,
+          localSessions,
+          remoteSessions,
+        }),
+      );
+      yield* Effect.addFinalizer(() => Effect.promise(stopSshIngress));
+    } else if (!remoteConnectionsUnavailableReason(config.stateDir)) {
+      const outboundConnections = yield* HostConnectionRegistryService;
+      const stopAccountObserver = observeControllerAccount(
+        outboundConnections,
+        accountStateDirectory(config.baseDir, config.devUrl),
+      );
+      yield* Effect.addFinalizer(() => Effect.sync(stopAccountObserver));
+      const hostConnectivity = yield* Effect.tryPromise(() =>
+        superviseHostConnectivity({
+          baseDir: accountStateDirectory(config.baseDir, config.devUrl),
+          tlsIdentityPath: remoteTlsIdentityPath(config.secretsDir),
+          start: () =>
+            startHostConnectivity({
+              config,
+              listeningPort: config.port,
+              localSessions,
+              remoteSessions,
+              remoteTrust,
+              authControlPlane,
+            }),
+          log: (message, detail) => console.warn(`[synara] ${message}`, detail ?? ""),
+        }),
+      ).pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("Host connectivity supervisor did not start.", {
+            cause: String(cause),
+          }).pipe(
+            Effect.as({
+              reconcile: () => Promise.resolve(),
+              wakeAfterRefusal: () => {},
+              stop: async () => {},
+            }),
+          ),
+        ),
+      );
+      registerRemoteAccessGrantedWake(hostConnectivity.wakeAfterRefusal);
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(() => {
+          registerRemoteAccessGrantedWake(undefined);
+          return hostConnectivity.stop();
+        }),
+      );
+    }
 
     const localUrl = `http://localhost:${config.port}`;
     const bindUrl =
@@ -396,30 +594,87 @@ const makeServerProgram = (input: CliInput) =>
         : undefined;
 
     const orchestrationEngine = yield* OrchestrationEngineService;
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        startIdleHeapCompaction({
+          mode: config.mode,
+          hasActiveWork: () => {
+            const { threads } = Effect.runSync(orchestrationEngine.getReadModel());
+            return (
+              threads.some(threadHasInFlightTurn) ||
+              threads.some((thread) => thread.messages.some((message) => message.streaming))
+            );
+          },
+        }),
+      ),
+      (stop) => Effect.sync(() => stop?.()),
+    );
     const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
-    // Start the retention loop after the server is live so startup can serve
-    // existing history first, then hide inactive threads from the app in the background.
     yield* startThreadRetentionJob(orchestrationEngine, projectionSnapshotQuery);
-    yield* Effect.forkChild(recordStartupHeartbeat);
-    // Optional Claude OAuth keepalive. Disabled by default because it touches
-    // Claude Code auth data in the background; users can opt in with
-    // SYNARA_CLAUDE_KEEPALIVE=1.
     yield* Effect.forkChild(
-      Effect.gen(function* () {
-        const settings = yield* serverSettings.getSettings;
-        if (settings.providers.claudeAgent.enabled === false) {
-          return;
-        }
-        yield* Effect.sync(() =>
-          startClaudeCredentialKeepalive({
-            binaryPath: settings.providers.claudeAgent.binaryPath,
-            homeDir: config.homeDir,
-            log: (message) => Effect.runFork(Effect.logInfo(message)),
-          }),
-        );
+      Stream.runForEach(orchestrationEngine.streamDomainEvents, (event) => {
+        const threadId = canvasTurnEndedThread(event);
+        return threadId
+          ? Effect.sync(() => endCanvasAgentTurn(config.stateDir, threadId))
+          : Effect.void;
       }),
     );
-
+    if (
+      isServerBetaFeatureEnabled(ACCOUNT_INBOX_BETA_FEATURE) &&
+      !synaraAccountUnavailableInHost()
+    ) {
+      const inboxReporter = createAccountInboxReporter({
+        sql: yield* SqlClient.SqlClient,
+        recapQuery: yield* RecapStatsQuery,
+        baseDir: config.baseDir,
+        ...(config.devUrl ? { devUrl: config.devUrl } : {}),
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(() => inboxReporter.stop()));
+    }
+    if (accountLiveActivityEnabled(config.stateDir)) {
+      const activityReporter = createAccountLiveActivityReporter({
+        sql: yield* SqlClient.SqlClient,
+        baseDir: config.baseDir,
+        stateDir: config.stateDir,
+        hostIdentityPath: config.hostIdentityPath,
+        completionPreviewTrust: {
+          remoteTrust,
+          tlsIdentityPath: remoteTlsIdentityPath(config.secretsDir),
+        },
+        remoteSessions: {
+          open: () => remoteSessions.size > 0,
+          onOpened: (listener) => remoteSessions.onRemoteConnectionOpened(listener),
+        },
+        ...(config.devUrl ? { devUrl: config.devUrl } : {}),
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(() => activityReporter.stop()));
+    }
+    if (!accountProfileSyncUnavailableReason()) {
+      const usageReporterSql = yield* SqlClient.SqlClient;
+      const accountUsageReporter = createAccountUsageReporter({
+        sql: usageReporterSql,
+        baseDir: config.baseDir,
+        ...(config.devUrl ? { devUrl: config.devUrl } : {}),
+      });
+      registerAccountUsageReporterNudge(() => void accountUsageReporter.flushNow());
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          registerAccountUsageReporterNudge(undefined);
+          accountUsageReporter.stop();
+        }),
+      );
+      yield* Effect.forkChild(
+        Stream.runForEach(orchestrationEngine.streamDomainEvents, (event) =>
+          isAccountUsageRelevantEventType(event.type)
+            ? Effect.sync(() => accountUsageReporter.notifyActivity())
+            : Effect.void,
+        ),
+      );
+    }
+    yield* startHostUsageSnapshotJob(config.baseDir);
+    if (process.env[SYNARA_DESKTOP_BUNDLE_ID_ENV] === SYNARA_REMOTE_BUNDLE_ID) {
+      yield* startBetaUsageSnapshotJob(config.baseDir);
+    }
     yield* Effect.logInfo("Synara running", makeServerStartupLogData(config));
     if (startupPairingUrl) {
       if (config.allowInsecureRemote && !config.publicUrl) {
@@ -456,17 +711,16 @@ const makeServerProgram = (input: CliInput) =>
       );
     }
 
-    return yield* stopSignal;
+    return yield* stopSignal.pipe(Effect.ensuring(stopUsage));
   }).pipe(Effect.scoped, Effect.provide(LayerLive(input)));
-
-/**
- * These flags mirrors the environment variables and the config shape.
- */
 
 const modeFlag = Flag.choice("mode", ["web", "desktop"]).pipe(
   Flag.withDescription("Runtime mode. `desktop` keeps loopback defaults unless overridden."),
   Flag.optional,
 );
+const dynamicPortFlag = optionalBooleanFlag("dynamic-port", {
+  description: "Select an available localhost port at startup (equivalent to SYNARA_DYNAMIC_PORT).",
+});
 const portFlag = Flag.integer("port").pipe(
   Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 }))),
   Flag.withDescription("Port for the HTTP/WebSocket server."),
@@ -489,6 +743,13 @@ const publicUrlFlag = Flag.string("public-url").pipe(
   Flag.withSchema(Schema.URLFromString),
   Flag.withDescription(
     "HTTPS public root origin provided by a TLS-terminating reverse proxy (equivalent to SYNARA_PUBLIC_URL).",
+  ),
+  Flag.optional,
+);
+const sshForwardPortFlag = Flag.integer("ssh-forward-port").pipe(
+  Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 }))),
+  Flag.withDescription(
+    "Loopback-only credential-gated WebSocket port for SSH forwarding (equivalent to SYNARA_SSH_FORWARD_PORT).",
   ),
   Flag.optional,
 );
@@ -526,18 +787,16 @@ const mcpIntegrationFlag = Flag.string("integration").pipe(
   Flag.optional,
 );
 
-// Base `synara` command defined before the MCP subcommands so they can yield
-// its parsed input (notably `--home-dir` / `synaraHome`) via Effect's command
-// context. This avoids a duplicate `--home-dir` flag between the root command
-// and its MCP subcommands, which the Effect CLI assigns to the parent and
-// leaves the subcommand flag unset.
+// Define the base command first: Effect CLI assigns a flag declared on both parent and subcommand to the parent.
 const baseServerCommand = Command.make("synara", {
   mode: modeFlag,
+  dynamicPort: dynamicPortFlag,
   port: portFlag,
   host: hostFlag,
   synaraHome: synaraHomeFlag,
   devUrl: devUrlFlag,
   publicUrl: publicUrlFlag,
+  sshForwardPort: sshForwardPortFlag,
   allowInsecureRemote: allowInsecureRemoteFlag,
   noBrowser: noBrowserFlag,
   authToken: authTokenFlag,
@@ -599,14 +858,384 @@ const mcpPairCommand = Command.make(
     }),
 ).pipe(Command.withDescription("Pair this CLI with a user-approved Synara MCP integration."));
 
+const serverStatusCommand = Command.make(
+  "status",
+  {
+    url: Flag.string("url").pipe(
+      Flag.withDescription("Synara server base URL to probe."),
+      Flag.optional,
+    ),
+    json: Flag.boolean("json").pipe(
+      Flag.withDescription("Print machine-readable JSON."),
+      Flag.withDefault(false),
+    ),
+  },
+  ({ url, json }) =>
+    Effect.gen(function* () {
+      const parent = yield* baseServerCommand;
+      const discovered = Option.isSome(url)
+        ? { url: url.value }
+        : (() => {
+            const baseDir = resolveExternalMcpBaseDir(Option.getOrUndefined(parent.synaraHome));
+            try {
+              const runtime = discoverServerRuntime(baseDir);
+              return { url: runtime.state.origin, runtime };
+            } catch (cause) {
+              return {
+                error:
+                  cause instanceof Error
+                    ? cause.message
+                    : "Failed to discover a running Synara server.",
+              };
+            }
+          })();
+      const result =
+        "error" in discovered
+          ? {
+              reachable: false as const,
+              ready: false as const,
+              url: "[undiscovered]",
+              error: discovered.error,
+            }
+          : yield* Effect.promise(async () => {
+              try {
+                if ("runtime" in discovered) {
+                  await verifyServerRuntime(discovered.runtime, globalThis.fetch);
+                }
+                return await fetchSynaraServerStatus({ url: discovered.url });
+              } catch (cause) {
+                return {
+                  reachable: false as const,
+                  ready: false as const,
+                  url: discovered.url,
+                  error:
+                    cause instanceof Error
+                      ? cause.message
+                      : "Failed to verify the discovered Synara server.",
+                };
+              }
+            });
+      process.stdout.write(
+        json ? `${JSON.stringify(result, null, 2)}\n` : `${formatSynaraServerStatus(result)}\n`,
+      );
+      if (!result.ready) {
+        process.exitCode = 1;
+      }
+    }),
+).pipe(Command.withDescription("Check whether a Synara server is reachable and ready."));
+
+const serverToolsCommand = Command.make("server").pipe(
+  Command.withDescription("Inspect and manage a running Synara server."),
+  Command.withSubcommands([serverStatusCommand]),
+);
+
 const mcpCommand = Command.make("mcp").pipe(
   Command.withDescription("Manage Synara's loopback external MCP bridge."),
   Command.withSubcommands([mcpServeCommand, mcpPairCommand]),
 );
 
+const accountUrlFlag = Flag.string("account-url").pipe(
+  Flag.withDescription(`Synara account server to talk to (overrides ${ACCOUNT_URL_ENV_NAME}).`),
+  Flag.optional,
+);
+
+const requireAccountUrl = (flag: Option.Option<string>) =>
+  Effect.gen(function* () {
+    const accountUrl = resolveAccountUrl({ flag: Option.getOrUndefined(flag) });
+    if (!accountUrl) {
+      return yield* new StartupError({
+        message: `Account features are not configured — set ${ACCOUNT_URL_ENV_NAME} or pass --account-url.`,
+      });
+    }
+    return accountUrl;
+  });
+
+// --account-url lives only on the base auth command: the Effect CLI rejects a flag declared on both parent and subcommand.
+const baseAuthCommand = Command.make("auth", {
+  accountUrl: accountUrlFlag,
+  deviceCode: Flag.boolean("device-code").pipe(
+    Flag.withDescription("Link a headless host using a browser approval code."),
+  ),
+}).pipe(Command.withDescription("Link this machine as an account host."));
+
+const authLogoutCommand = Command.make("logout", {}, () =>
+  Effect.gen(function* () {
+    const root = yield* baseServerCommand;
+    const baseDir = resolveExternalMcpBaseDir(Option.getOrUndefined(root.synaraHome));
+    yield* Effect.tryPromise({
+      try: () => runAuthLogout({ baseDir }),
+      catch: (cause) => new StartupError({ message: "Sign-out failed.", cause }),
+    });
+  }),
+).pipe(
+  Command.withDescription(
+    "Sign this machine out, deregistering the host and deleting credentials.",
+  ),
+);
+
+const authCommand = baseAuthCommand.pipe(
+  Command.withHandler(({ accountUrl, deviceCode }) =>
+    Effect.gen(function* () {
+      const root = yield* baseServerCommand;
+      const baseDir = resolveExternalMcpBaseDir(Option.getOrUndefined(root.synaraHome));
+      if (deviceCode) {
+        const resolved = yield* requireAccountUrl(accountUrl);
+        yield* Effect.tryPromise({
+          try: () =>
+            runDeviceCodeHostLink({
+              accountUrl: resolved,
+              baseDir,
+              ...(Option.isSome(root.devUrl) ? { devUrl: root.devUrl.value } : {}),
+            }),
+          catch: (cause) => new StartupError({ message: "Device-code host link failed.", cause }),
+        });
+        return;
+      }
+      // A stored session's URL wins so its tokens never go to a different service; a conflicting URL is refused
+      const sessionUrl = yield* Effect.tryPromise({
+        try: () =>
+          resolveAuthLoginAccountUrl({
+            baseDir,
+            explicitUrl: resolveAccountUrl({ flag: Option.getOrUndefined(accountUrl) }),
+          }),
+        catch: (cause) =>
+          new StartupError({
+            message: cause instanceof Error ? cause.message : "Host registration failed.",
+            cause,
+          }),
+      });
+      const resolved = sessionUrl !== undefined ? sessionUrl : yield* requireAccountUrl(accountUrl);
+      yield* Effect.tryPromise({
+        try: () =>
+          runAuthLogin({
+            accountUrl: resolved,
+            baseDir,
+            ...(Option.isSome(root.devUrl) ? { devUrl: root.devUrl.value } : {}),
+          }),
+        catch: (cause) => new StartupError({ message: "Host registration failed.", cause }),
+      });
+    }),
+  ),
+  Command.withSubcommands([authLogoutCommand]),
+);
+
+const statusCommand = Command.make("status", { accountUrl: accountUrlFlag }, ({ accountUrl }) =>
+  Effect.gen(function* () {
+    const parent = yield* baseServerCommand;
+    const baseDir = resolveExternalMcpBaseDir(Option.getOrUndefined(parent.synaraHome));
+    yield* Effect.tryPromise({
+      try: () =>
+        runStatus({
+          accountUrl: resolveAccountUrl({ flag: Option.getOrUndefined(accountUrl) }),
+          baseDir,
+          ...(Option.isSome(parent.devUrl) ? { devUrl: parent.devUrl.value } : {}),
+        }),
+      catch: (cause) => new StartupError({ message: "Failed to read account status.", cause }),
+    });
+  }),
+).pipe(
+  Command.withDescription("Show the signed-in account, this host, and every registered host."),
+);
+
+const remoteListCommand = Command.make("list", {}, () =>
+  Effect.gen(function* () {
+    const parent = yield* baseServerCommand;
+    const result = yield* Effect.tryPromise({
+      try: () =>
+        requestLocalRemoteAccess(
+          resolveExternalMcpBaseDir(Option.getOrUndefined(parent.synaraHome)),
+          { operation: "list" },
+        ),
+      catch: (cause) =>
+        new StartupError({ message: "Could not read remote trust on this host.", cause }),
+    });
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  }),
+);
+const remoteInviteCommand = Command.make(
+  "invite",
+  {
+    output: Flag.string("output").pipe(
+      Flag.withDescription("New private invitation file; transfer it through a trusted channel."),
+    ),
+  },
+  ({ output }) =>
+    Effect.gen(function* () {
+      const parent = yield* baseServerCommand;
+      yield* Effect.tryPromise({
+        try: async () => {
+          const result = await requestLocalRemoteAccess(
+            resolveExternalMcpBaseDir(Option.getOrUndefined(parent.synaraHome)),
+            { operation: "create-invitation" },
+          );
+          await saveRemoteInvitation(output, result);
+        },
+        catch: (cause) =>
+          new StartupError({ message: "Could not save the remote invitation.", cause }),
+      });
+      process.stdout.write(
+        "Invitation saved privately. It expires in ten minutes. Confirm the requesting device's exact JKT on this host.\n",
+      );
+    }),
+);
+const remoteCodeCommand = Command.make(
+  "code",
+  {
+    noQr: Flag.boolean("no-qr").pipe(
+      Flag.withDescription("Print the code and link without drawing a QR code."),
+    ),
+    noWait: Flag.boolean("no-wait").pipe(
+      Flag.withDescription("Exit after printing instead of waiting for a device to use the code."),
+    ),
+  },
+  ({ noQr, noWait }) =>
+    Effect.gen(function* () {
+      const parent = yield* baseServerCommand;
+      const home = Option.getOrUndefined(parent.synaraHome);
+      const baseDir = resolveExternalMcpBaseDir(home);
+      yield* Effect.tryPromise({
+        try: () =>
+          runRemotePairingCode({
+            request: (request) => requestLocalRemoteAccess(baseDir, request),
+            write: (text) => process.stdout.write(text),
+            commandPrefix: home ? `synara --home-dir ${shellQuote(home)}` : "synara",
+            qr: !noQr && process.stdout.isTTY === true,
+            wait: !noWait,
+          }),
+        catch: (cause) =>
+          new StartupError({
+            message: cause instanceof Error ? cause.message : "Could not create a pairing code.",
+            cause,
+          }),
+      });
+    }),
+).pipe(
+  Command.withDescription(
+    "Show a single-use code and QR code that pairs a phone, tablet or computer with this host.",
+  ),
+);
+const remoteApproveCommand = Command.make(
+  "approve",
+  { inviteId: Flag.string("invite-id"), deviceJkt: Flag.string("device-jkt") },
+  ({ inviteId, deviceJkt }) =>
+    Effect.gen(function* () {
+      const parent = yield* baseServerCommand;
+      yield* Effect.tryPromise({
+        try: () =>
+          requestLocalRemoteAccess(
+            resolveExternalMcpBaseDir(Option.getOrUndefined(parent.synaraHome)),
+            { operation: "approve", inviteId, deviceJkt },
+          ),
+        catch: (cause) =>
+          new StartupError({ message: "Could not approve that invitation and device JKT.", cause }),
+      });
+      process.stdout.write("Device approved on this host.\n");
+    }),
+);
+const remoteRejectCommand = Command.make(
+  "reject",
+  { inviteId: Flag.string("invite-id") },
+  ({ inviteId }) =>
+    Effect.gen(function* () {
+      const parent = yield* baseServerCommand;
+      yield* Effect.tryPromise({
+        try: () =>
+          requestLocalRemoteAccess(
+            resolveExternalMcpBaseDir(Option.getOrUndefined(parent.synaraHome)),
+            { operation: "cancel-invitation", inviteId },
+          ),
+        catch: (cause) =>
+          new StartupError({ message: "Could not cancel the remote invitation.", cause }),
+      });
+      process.stdout.write("Invitation cancelled.\n");
+    }),
+);
+const remoteHandoffCommand = Command.make(
+  "handoff",
+  {
+    sourceEnvironment: Flag.string("source-environment"),
+    sourceThread: Flag.string("source-thread"),
+    destinationEnvironment: Flag.string("destination-environment"),
+    destinationProject: Flag.string("destination-project"),
+    operationId: Flag.string("operation-id").pipe(Flag.optional),
+    conversationOnly: Flag.boolean("conversation-only").pipe(Flag.withDefault(false)),
+    provider: Flag.string("provider").pipe(Flag.optional),
+    model: Flag.string("model").pipe(Flag.optional),
+    instance: Flag.string("instance").pipe(Flag.optional),
+  },
+  (flags) =>
+    Effect.gen(function* () {
+      const parent = yield* baseServerCommand;
+      const provider = Option.getOrUndefined(flags.provider);
+      const model = Option.getOrUndefined(flags.model);
+      const instanceId = Option.getOrUndefined(flags.instance);
+      if (Boolean(provider) !== Boolean(model) || (instanceId && !provider)) {
+        return yield* new StartupError({
+          message: "Pass --provider and --model together. --instance requires both.",
+        });
+      }
+      const operationId = Option.getOrElse(flags.operationId, randomUUID);
+      const request = yield* Schema.decodeUnknownEffect(RemoteThreadHandoffInput)({
+        operationId,
+        mode: flags.conversationOnly ? "conversation" : "workspace",
+        source: { environmentId: flags.sourceEnvironment, threadId: flags.sourceThread },
+        destination: {
+          environmentId: flags.destinationEnvironment,
+          projectId: flags.destinationProject,
+          ...(provider && model
+            ? { model: { provider, model, ...(instanceId ? { instanceId } : {}) } }
+            : {}),
+        },
+      }).pipe(
+        Effect.mapError(
+          (cause) => new StartupError({ message: "Invalid handoff arguments.", cause }),
+        ),
+      );
+      process.stderr.write(
+        `Handoff operation ID: ${operationId}\nReuse --operation-id with the same arguments if no confirmation arrives.\n`,
+      );
+      const result = yield* Effect.tryPromise({
+        try: () =>
+          requestLocalThreadHandoff(
+            resolveExternalMcpBaseDir(Option.getOrUndefined(parent.synaraHome)),
+            request,
+          ),
+        catch: (cause) =>
+          new StartupError({
+            message: cause instanceof Error ? cause.message : "Conversation handoff failed.",
+          }),
+      });
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    }),
+).pipe(
+  Command.withDescription(
+    "Continue a settled conversation and its Git workspace on another connected computer.",
+  ),
+);
+
+const remoteCommand = Command.make("remote").pipe(
+  Command.withDescription(
+    "Manage owner-approved remote access on this computer (qualified Node 24 builds only).",
+  ),
+  Command.withSubcommands([
+    remoteListCommand,
+    remoteCodeCommand,
+    remoteInviteCommand,
+    remoteApproveCommand,
+    remoteRejectCommand,
+    remoteHandoffCommand,
+  ]),
+);
+
 const serverCommand = baseServerCommand.pipe(
   Command.withHandler((input) => makeServerProgram(input)),
-  Command.withSubcommands([mcpCommand]),
+  Command.withSubcommands([
+    serverToolsCommand,
+    mcpCommand,
+    authCommand,
+    statusCommand,
+    remoteCommand,
+  ]),
 );
 
 export const synaraCli = serverCommand;

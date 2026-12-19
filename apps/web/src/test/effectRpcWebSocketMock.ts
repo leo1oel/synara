@@ -1,9 +1,5 @@
-// FILE: effectRpcWebSocketMock.ts
-// Purpose: Tiny browser-test adapter for Effect RPC's JSON WebSocket frames.
-// Layer: Web test utility
-// Exports: helpers for request parsing plus Exit/Chunk/Pong responses.
-
 import {
+  ORCHESTRATION_WS_METHODS,
   WS_BOOTSTRAP_METHOD,
   WS_PROTOCOL_EPOCH,
   WS_PROTOCOL_MAX_REVISION,
@@ -50,6 +46,11 @@ export function readEffectRpcClientMessage(
   }
 
   if (frame._tag === "Request" && typeof frame.id === "string" && typeof frame.tag === "string") {
+    // Schema.Void is null on the JSON wire; generic {} replies fail decoding and would keep every initial connection in recovery.
+    if (frame.tag === ORCHESTRATION_WS_METHODS.unsubscribeShell) {
+      sendEffectRpcExit(client, frame.id, null);
+      return { kind: "handled" };
+    }
     if (frame.tag === WS_BOOTSTRAP_METHOD) {
       sendEffectRpcExit(client, frame.id, {
         protocolEpoch: WS_PROTOCOL_EPOCH,
@@ -161,11 +162,15 @@ export function createShellSnapshotFromReadModel(
         associatedWorktreeBranch: thread.associatedWorktreeBranch ?? null,
         associatedWorktreeRef: thread.associatedWorktreeRef ?? null,
         parentThreadId: thread.parentThreadId ?? null,
+        sourceThreadId: thread.sourceThreadId ?? null,
         subagentAgentId: thread.subagentAgentId ?? null,
         subagentNickname: thread.subagentNickname ?? null,
         subagentRole: thread.subagentRole ?? null,
         forkSourceThreadId: thread.forkSourceThreadId ?? null,
         sidechatSourceThreadId: thread.sidechatSourceThreadId ?? null,
+        sidechatContext: thread.sidechatContext ?? null,
+        sidechatLastActivityAt: thread.sidechatLastActivityAt ?? null,
+        sidechatExpiredAt: thread.sidechatExpiredAt ?? null,
         latestTurn: thread.latestTurn,
         latestUserMessageAt: thread.latestUserMessageAt ?? null,
         hasPendingApprovals: thread.hasPendingApprovals ?? false,
@@ -174,7 +179,11 @@ export function createShellSnapshotFromReadModel(
         createdAt: thread.createdAt,
         updatedAt: thread.updatedAt,
         archivedAt: thread.archivedAt ?? null,
+        snoozedUntil: thread.snoozedUntil ?? null,
+        snoozeReminderAt: thread.snoozeReminderAt ?? null,
         handoff: thread.handoff ?? null,
+        ...(thread.isProjectImport ? { isProjectImport: true } : {}),
+        lastKnownPr: thread.lastKnownPr ?? null,
         session: thread.session,
       })),
     updatedAt: snapshot.updatedAt,

@@ -1,36 +1,88 @@
-// FILE: releases.ts
-// Purpose: Defines the GitHub release source used by the marketing site download flows.
-// Layer: Marketing util
-// Exports: repo/release URLs plus the latest-release fetch helper.
+// Hit the canonical synara slug directly so we do not depend on following GitHub's 301 redirect.
 
-const REPO = "Emanuele-web04/Synara";
-export const REPO_URL = `https://github.com/${REPO}`;
+import "server-only";
+
+import {
+  mapReleaseAssets,
+  mergeMirrorReleaseDownloads,
+  parseReleaseDownloadsSnapshot,
+  RELEASE_DOWNLOADS_MANIFEST_URL,
+  type GitHubReleaseAssets,
+  type ReleaseDownloads,
+} from "@synara/shared/releaseDownloads";
+import storedLatestReleaseDownloads from "@/data/latest-release-downloads.json";
+
+const REPO = "Emanuele-web04/synara";
+const LATEST_RELEASE_API_URL = `https://api.github.com/repos/${REPO}/releases/latest`;
+const MIRROR_MANIFEST_URL =
+  process.env.SYNARA_RELEASE_DOWNLOADS_MANIFEST_URL?.trim() || RELEASE_DOWNLOADS_MANIFEST_URL;
+const REVALIDATE_SECONDS = 300;
+const MIRROR_FETCH_TIMEOUT_MS = 4_000;
 
 export const RELEASES_URL = `https://github.com/${REPO}/releases`;
 
-const API_URL = `https://api.github.com/repos/${REPO}/releases/latest`;
-const CACHE_KEY = "synara-latest-release";
+export type { ReleaseDownloads };
 
-export interface ReleaseAsset {
-  name: string;
-  browser_download_url: string;
+const STORED_FALLBACK: unknown = storedLatestReleaseDownloads;
+
+const FALLBACK: ReleaseDownloads = {
+  version: null,
+  releasesUrl: RELEASES_URL,
+  mac: { arm64: RELEASES_URL, x64: RELEASES_URL },
+  windows: RELEASES_URL,
+  linux: { x64: RELEASES_URL, arm64: RELEASES_URL },
+};
+
+function getFallbackDownloads(): ReleaseDownloads {
+  return parseReleaseDownloadsSnapshot(STORED_FALLBACK) ?? FALLBACK;
 }
 
-export interface Release {
-  tag_name: string;
-  html_url: string;
-  assets: ReleaseAsset[];
-}
+async function fetchGitHubReleaseDownloads(): Promise<ReleaseDownloads | null> {
+  try {
+    const headers: HeadersInit = {
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+    };
+    if (process.env.GITHUB_TOKEN) {
+      headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+    }
 
-export async function fetchLatestRelease(): Promise<Release> {
-  const cached = sessionStorage.getItem(CACHE_KEY);
-  if (cached) return JSON.parse(cached);
+    const response = await fetch(LATEST_RELEASE_API_URL, {
+      headers,
+      next: { revalidate: REVALIDATE_SECONDS },
+    });
 
-  const data = await fetch(API_URL).then((r) => r.json());
+    if (!response.ok) return null;
 
-  if (data?.assets) {
-    sessionStorage.setItem(CACHE_KEY, JSON.stringify(data));
+    return mapReleaseAssets((await response.json()) as GitHubReleaseAssets, RELEASES_URL);
+  } catch {
+    return null;
   }
+}
 
-  return data;
+async function fetchMirrorReleaseDownloads(): Promise<ReleaseDownloads | null> {
+  try {
+    const response = await fetch(MIRROR_MANIFEST_URL, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(MIRROR_FETCH_TIMEOUT_MS),
+      next: { revalidate: REVALIDATE_SECONDS },
+    });
+
+    if (!response.ok) return null;
+
+    return parseReleaseDownloadsSnapshot(await response.json());
+  } catch {
+    return null;
+  }
+}
+
+export async function getReleaseDownloads(): Promise<ReleaseDownloads> {
+  if (process.env.VISUAL_TEST === "1") return getFallbackDownloads();
+
+  const [github, mirror] = await Promise.all([
+    fetchGitHubReleaseDownloads(),
+    fetchMirrorReleaseDownloads(),
+  ]);
+
+  return mergeMirrorReleaseDownloads(github, mirror, getFallbackDownloads());
 }

@@ -2,20 +2,29 @@ import type {
   ChatAttachment,
   OrchestrationEvent,
   OrchestrationReadModel,
+  OrchestrationThreadActivity,
   ProjectId,
   SpaceId,
-  ThreadId,
+  TurnId,
 } from "@synara/contracts";
-import { OrchestrationCommand, ORCHESTRATION_WS_METHODS } from "@synara/contracts";
+import { OrchestrationCommand, ORCHESTRATION_WS_METHODS, ThreadId } from "@synara/contracts";
+import { collectTailTurnIds } from "@synara/shared/conversationEdit";
+import { canSessionFinishBackgroundTasks } from "@synara/shared/backgroundTasks";
+import {
+  collectArchivedWithThread,
+  isAgentCreatedChildThread,
+} from "@synara/shared/threadHierarchy";
+import { makeKeyedDrainableWorker } from "@synara/shared/KeyedDrainableWorker";
+import { estimateJsonChars } from "@synara/shared/schemaJson";
+import { SIDECHAT_INACTIVITY_EXPIRY_MS, sidechatExpiryMs } from "@synara/shared/sidechatExpiry";
 import {
   Cause,
   Deferred,
   Effect,
-  Fiber,
+  Exit,
   Layer,
   Option,
   PubSub,
-  Queue,
   Ref,
   Schema,
   Semaphore,
@@ -25,7 +34,12 @@ import {
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { ServerConfig } from "../../config.ts";
-import { toPersistenceSqlError, type PersistenceSqlError } from "../../persistence/Errors.ts";
+import { ServerSettingsService } from "../../serverSettings.ts";
+import {
+  toPersistenceSqlError,
+  type OrchestrationEventStoreError,
+  type PersistenceSqlError,
+} from "../../persistence/Errors.ts";
 import { OrchestrationEventStore } from "../../persistence/Services/OrchestrationEventStore.ts";
 import {
   OrchestrationCommandReceiptRepository,
@@ -33,17 +47,23 @@ import {
 } from "../../persistence/Services/OrchestrationCommandReceipts.ts";
 import { ManagedAttachmentRepository } from "../../persistence/Services/ManagedAttachments.ts";
 import { ManagedAttachmentRepositoryLive } from "../../persistence/Layers/ManagedAttachments.ts";
+import { ProjectionThreadMessageRepository } from "../../persistence/Services/ProjectionThreadMessages.ts";
+import { ProjectionThreadMessageRepositoryLive } from "../../persistence/Layers/ProjectionThreadMessages.ts";
+import { selectTurnRemoval, selectRevertedTurnIds } from "../../persistence/turnRemoval.ts";
+import { orchestrationMessageFromStoredMessage } from "../../persistence/projectionThreadMessageRow.ts";
 import {
   LOCAL_LOOPBACK_ATTACHMENT_PRINCIPAL,
   type ManagedAttachmentPrincipal,
 } from "../../managedAttachmentPrincipal.ts";
 import {
+  COMMAND_PRODUCED_NO_EVENTS,
   OrchestrationCommandAdmissionError,
   OrchestrationCommandIdentityCollisionError,
   OrchestrationCommandInvariantError,
   OrchestrationCommandInternalError,
   OrchestrationCommandPreviouslyRejectedError,
   OrchestrationCommandTimeoutError,
+  OrchestrationTurnRemovedError,
   type OrchestrationDispatchError,
 } from "../Errors.ts";
 import {
@@ -55,12 +75,19 @@ import {
   ORCHESTRATION_COMMAND_QUEUE_CAPACITY,
   ORCHESTRATION_EVENT_PUBSUB_CAPACITY,
   type OrchestrationCommandAdmissionDecision,
-  type OrchestrationCommandQueues,
-  takeNextOrchestrationCommand,
-  tryAdmitOrchestrationCommand,
-  usesReservedCommandAdmission,
+  orchestrationCommandLane,
+  isQuiescingCommandAdmissible,
 } from "../orchestrationAdmission.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
+import {
+  discardMaterializedThreadGoalFile,
+  isOversizedThreadGoal,
+  materializeThreadGoalFile,
+  pruneThreadGoalFiles,
+  readMaterializedThreadGoalText,
+  threadGoalFileNameFromReference,
+  threadGoalFileReference,
+} from "../threadGoalMaterialization.ts";
 import { PROJECT_METADATA_SNAPSHOT_PROJECTORS } from "../projectMetadataProjection.ts";
 import { createEmptyReadModel, projectEvent } from "../projector.ts";
 import {
@@ -69,22 +96,118 @@ import {
 } from "../Services/ProjectionPipeline.ts";
 import { ORCHESTRATION_PROJECTOR_NAMES } from "./ProjectionPipeline.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
+import { REQUIRED_SNAPSHOT_PROJECTORS } from "./ProjectionSnapshotQuery.ts";
 import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
+  type OrchestrationDispatchContext,
 } from "../Services/OrchestrationEngine.ts";
 
 const ORCHESTRATION_DISPATCH_TIMEOUT_MS = 45_000;
-const DEFERRED_PROJECTION_RETRY_DELAYS_MS = [100, 500, 2_000, 10_000, 30_000] as const;
+const ORCHESTRATION_COMMAND_CONCURRENCY = 4;
+const PROJECTION_RECOVERY_RETRY_DELAYS_MS = [100, 500, 2_000, 10_000, 30_000] as const;
+const PROJECTION_REPAIR_COOLDOWN_MS = 120_000;
 const REQUIRED_REPAIR_PROJECTORS = Object.values(ORCHESTRATION_PROJECTOR_NAMES);
+const CHECKPOINT_REVERT_LIFECYCLE_ACTIVITY_KINDS: ReadonlySet<string> = new Set([
+  "checkpoint.revert.started",
+  "checkpoint.revert.succeeded",
+  "checkpoint.revert.failed",
+]);
+export const DEFAULT_MAX_RETAINED_COMMAND_READ_MODEL_DETAIL_THREADS = 4;
+export const DEFAULT_MAX_RETAINED_COMMAND_READ_MODEL_DETAIL_CHARS = 2 * 1024 * 1024;
+
+function isCommandReadModelThreadActive(
+  thread: OrchestrationReadModel["threads"][number],
+): boolean {
+  return (
+    thread.session?.status === "starting" ||
+    thread.session?.status === "running" ||
+    thread.latestTurn?.state === "running" ||
+    thread.messages.some((message) => message.streaming)
+  );
+}
+
+function hasCompactableThreadDetail(thread: OrchestrationReadModel["threads"][number]): boolean {
+  return (
+    thread.messages.length > 0 ||
+    thread.checkpoints.length > 0 ||
+    thread.activities.some(
+      (activity) => !CHECKPOINT_REVERT_LIFECYCLE_ACTIVITY_KINDS.has(activity.kind),
+    )
+  );
+}
+
+const idleActivityChars = new WeakMap<OrchestrationThreadActivity, number>();
+
+function estimateThreadDetailChars(thread: OrchestrationReadModel["threads"][number]): number {
+  const limit = DEFAULT_MAX_RETAINED_COMMAND_READ_MODEL_DETAIL_CHARS;
+  let chars = thread.checkpoints.length * 256;
+  for (const message of thread.messages) {
+    chars += message.text.length + 128;
+    if (chars > limit) return chars;
+  }
+  for (const activity of thread.activities) {
+    if (CHECKPOINT_REVERT_LIFECYCLE_ACTIVITY_KINDS.has(activity.kind)) continue;
+    let size = idleActivityChars.get(activity);
+    if (size === undefined) {
+      size = activity.summary.length + 256 + estimateJsonChars(activity.payload, limit);
+      idleActivityChars.set(activity, size);
+    }
+    chars += size;
+    if (chars > limit) break;
+  }
+  return chars;
+}
+
+function compactThreadDetail(
+  thread: OrchestrationReadModel["threads"][number],
+): OrchestrationReadModel["threads"][number] {
+  const retainedActivities = thread.activities.filter((activity) =>
+    CHECKPOINT_REVERT_LIFECYCLE_ACTIVITY_KINDS.has(activity.kind),
+  );
+  return {
+    ...thread,
+    messages: [],
+    checkpoints: [],
+    activities: retainedActivities,
+  };
+}
 
 type CommandExecutionState = "queued" | "in-flight" | "abandoned";
 type DispatchTimeoutDecision = { kind: "abandon" } | { kind: "wait" };
 type OrchestrationEnginePhase = "running" | "quiescing" | "draining" | "stopped";
 
+function commandAttachmentClaim(command: OrchestrationCommand): {
+  attachments: ReadonlyArray<ChatAttachment>;
+  threadId: ThreadId;
+  messageId: string;
+} | null {
+  if (command.type === "thread.turn.start") {
+    return {
+      attachments: command.message.attachments,
+      threadId: command.threadId,
+      messageId: command.message.messageId,
+    };
+  }
+  if (
+    (command.type === "thread.message.assistant.complete" ||
+      command.type === "thread.message.assistant.delta") &&
+    command.attachments !== undefined
+  ) {
+    return {
+      attachments: command.attachments,
+      threadId: command.threadId,
+      messageId: command.messageId,
+    };
+  }
+  return null;
+}
+
 interface CommandEnvelope {
   command: OrchestrationCommand;
+  settleOnly: boolean;
   attachmentPrincipal: ManagedAttachmentPrincipal;
+  readLiveSteerTurn: OrchestrationDispatchContext["readLiveSteerTurn"];
   result: Deferred.Deferred<{ sequence: number }, OrchestrationDispatchError>;
   executionState: Ref.Ref<CommandExecutionState>;
   deadlineAtMs: number;
@@ -131,8 +254,6 @@ function commandToAggregateRef(command: OrchestrationCommand): {
   }
 }
 
-// Space and project metadata events share the synchronous "shell" projection path: they
-// are cheap, sidebar-visible rows that must be queryable the moment the command commits.
 function isShellMetadataEvent(event: OrchestrationEvent): event is ShellMetadataOrchestrationEvent {
   return (
     event.type === "space.created" ||
@@ -150,25 +271,101 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   const eventStore = yield* OrchestrationEventStore;
   const commandReceiptRepository = yield* OrchestrationCommandReceiptRepository;
   const managedAttachments = yield* ManagedAttachmentRepository;
+  const messageRepository = yield* ProjectionThreadMessageRepository;
   const projectionPipeline = yield* OrchestrationProjectionPipeline;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
   const serverConfig = yield* ServerConfig;
+  const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
   const deciderWorkspacePaths = {
     homeDir: serverConfig.homeDir,
     chatWorkspaceRoot: serverConfig.chatWorkspaceRoot,
   } as const;
 
   let commandReadModel = createEmptyReadModel(new Date().toISOString());
+  const detailThreadOrder = new Map<ThreadId, number>();
 
-  const commandQueues = {
-    control: yield* Queue.bounded<CommandEnvelope>(ORCHESTRATION_COMMAND_QUEUE_CAPACITY),
-    user: yield* Queue.bounded<CommandEnvelope>(ORCHESTRATION_COMMAND_QUEUE_CAPACITY),
-    normal: yield* Queue.bounded<CommandEnvelope>(ORCHESTRATION_COMMAND_QUEUE_CAPACITY),
-    wake: yield* Queue.unbounded<void>(),
-  } satisfies OrchestrationCommandQueues<CommandEnvelope>;
-  const eventPubSub = yield* PubSub.bounded<OrchestrationEvent>(
+  const compactIdleCommandReadModelDetail = (
+    model: OrchestrationReadModel,
+    events: ReadonlyArray<OrchestrationEvent>,
+  ): OrchestrationReadModel => {
+    const touchedThreadIds = new Set<ThreadId>();
+    for (const event of events) {
+      if (event.aggregateKind === "thread") {
+        touchedThreadIds.add(ThreadId.makeUnsafe(event.aggregateId));
+      } else if ("threadId" in event.payload && typeof event.payload.threadId === "string") {
+        touchedThreadIds.add(ThreadId.makeUnsafe(event.payload.threadId));
+      }
+    }
+    if (touchedThreadIds.size === 0) return model;
+    let threadsToCompact: Set<ThreadId> | undefined;
+    for (const id of touchedThreadIds) detailThreadOrder.delete(id);
+    for (const thread of model.threads) {
+      if (!touchedThreadIds.has(thread.id)) continue;
+      if (!isCommandReadModelThreadActive(thread) && hasCompactableThreadDetail(thread)) {
+        const chars = estimateThreadDetailChars(thread);
+        if (chars > DEFAULT_MAX_RETAINED_COMMAND_READ_MODEL_DETAIL_CHARS) {
+          (threadsToCompact ??= new Set()).add(thread.id);
+        } else {
+          detailThreadOrder.set(thread.id, chars);
+        }
+      }
+      touchedThreadIds.delete(thread.id);
+      if (touchedThreadIds.size === 0) break;
+    }
+
+    let idleChars = 0;
+    for (const chars of detailThreadOrder.values()) idleChars += chars;
+    let remainingIdleCount = detailThreadOrder.size;
+    for (const [threadId, chars] of detailThreadOrder) {
+      if (
+        remainingIdleCount <= DEFAULT_MAX_RETAINED_COMMAND_READ_MODEL_DETAIL_THREADS &&
+        idleChars <= DEFAULT_MAX_RETAINED_COMMAND_READ_MODEL_DETAIL_CHARS
+      ) {
+        break;
+      }
+      (threadsToCompact ??= new Set()).add(threadId);
+      detailThreadOrder.delete(threadId);
+      remainingIdleCount -= 1;
+      idleChars -= chars;
+    }
+
+    if (!threadsToCompact) {
+      return model;
+    }
+
+    return {
+      ...model,
+      threads: model.threads.map((thread) =>
+        threadsToCompact.has(thread.id) ? compactThreadDetail(thread) : thread,
+      ),
+    };
+  };
+
+  const refreshLatestTurnsAfterRewind = Effect.fnUntraced(function* (
+    model: OrchestrationReadModel,
+    threadIds: ReadonlyArray<ThreadId>,
+  ) {
+    const latestTurns = new Map(
+      yield* Effect.forEach(threadIds, (threadId) =>
+        projectionSnapshotQuery
+          .getLatestTurnByThreadId(threadId)
+          .pipe(Effect.map((latestTurn) => [threadId, latestTurn] as const)),
+      ),
+    );
+    return {
+      ...model,
+      threads: model.threads.map((thread) => {
+        const latestTurn = latestTurns.get(thread.id);
+        return latestTurn === undefined ? thread : { ...thread, latestTurn };
+      }),
+    };
+  });
+
+  const eventPubSub = yield* PubSub.sliding<OrchestrationEvent>(
     ORCHESTRATION_EVENT_PUBSUB_CAPACITY,
   );
+  const eventPublicationLock = yield* Semaphore.make(1);
+  let lastPublishedSequence = 0;
   const initiallyIdle = yield* Deferred.make<void>();
   yield* Deferred.succeed(initiallyIdle, undefined).pipe(Effect.orDie);
   const engineAdmissionState = yield* Ref.make<EngineAdmissionState>({
@@ -176,19 +373,88 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     outstanding: 0,
     idle: initiallyIdle,
   });
-  const maintenanceLock = yield* Semaphore.make(1);
-  const deferredProjectionDirty = yield* Ref.make(false);
-  const deferredProjectionCatchUpInFlight = yield* Ref.make(false);
-  const deferredProjectionRetryAttempts = yield* Ref.make(0);
-  const deferredProjectionLastFailure = yield* Ref.make<string | null>(null);
-  const deferredProjectionScope = yield* Scope.make("sequential");
+  type MaintenanceTicket = { readonly priority: number; readonly ready: Deferred.Deferred<void> };
+  const maintenanceWaiters: MaintenanceTicket[] = [];
+  let activeMaintenanceTicket: MaintenanceTicket | undefined;
+  const withMaintenancePriority =
+    (priority: number) =>
+    <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+      Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const ticket: MaintenanceTicket = { priority, ready: yield* Deferred.make<void>() };
+          yield* Effect.sync(() => {
+            if (activeMaintenanceTicket === undefined) {
+              activeMaintenanceTicket = ticket;
+              Deferred.doneUnsafe(ticket.ready, Effect.void);
+            } else {
+              maintenanceWaiters.push(ticket);
+            }
+          });
+          return yield* restore(Deferred.await(ticket.ready)).pipe(
+            Effect.andThen(restore(effect)),
+            Effect.ensuring(
+              Effect.sync(() => {
+                if (activeMaintenanceTicket !== ticket) {
+                  const index = maintenanceWaiters.indexOf(ticket);
+                  if (index >= 0) maintenanceWaiters.splice(index, 1);
+                  return;
+                }
+                activeMaintenanceTicket = undefined;
+                if (maintenanceWaiters.length === 0) return;
+                let nextIndex = 0;
+                for (let index = 1; index < maintenanceWaiters.length; index++) {
+                  if (
+                    maintenanceWaiters[index]!.priority < maintenanceWaiters[nextIndex]!.priority
+                  ) {
+                    nextIndex = index;
+                  }
+                }
+                const next = maintenanceWaiters.splice(nextIndex, 1)[0]!;
+                activeMaintenanceTicket = next;
+                Deferred.doneUnsafe(next.ready, Effect.void);
+              }),
+            ),
+          );
+        }),
+      );
+  const maintenanceLock = {
+    withPriority: withMaintenancePriority,
+    withPermits: (_permits: 1) => withMaintenancePriority(2),
+  };
+  const commandPriority = (envelope: CommandEnvelope) =>
+    envelope.settleOnly
+      ? 0
+      : { control: 0, user: 1, normal: 2 }[orchestrationCommandLane(envelope.command.type)];
+  const projectionDirty = yield* Ref.make(false);
+  const projectionCatchUpInFlight = yield* Ref.make(false);
+  const projectionRetryAttempts = yield* Ref.make(0);
+  const projectionLastFailure = yield* Ref.make<string | null>(null);
+  const projectionRecoveryScope = yield* Scope.make("sequential");
+  yield* Effect.addFinalizer(() => Scope.close(projectionRecoveryScope, Exit.void));
+  type ProjectionRepairError = OrchestrationDispatchError | OrchestrationEventStoreError;
+  const projectionRepairInFlight = yield* Ref.make<Deferred.Deferred<
+    OrchestrationReadModel,
+    ProjectionRepairError
+  > | null>(null);
+  const lastSuccessfulProjectionRepairAtMs = yield* Ref.make(0);
 
-  // Committed events are durable before they reach this boundary. Once
-  // publication starts, a dispatch deadline must not interrupt it and leave
-  // live consumers behind the durable log. Bounded PubSub backpressure is
-  // therefore lossless; engine scope close shuts the bus to release it.
+  // Reactors dispatch while consuming events; waiting on a slow subscriber would block command workers, so keep a bounded live window.
   const publishCommittedEvent = (event: OrchestrationEvent) =>
-    Effect.uninterruptible(PubSub.publish(eventPubSub, event)).pipe(Effect.asVoid);
+    eventPublicationLock
+      .withPermits(1)(
+        Effect.suspend(() =>
+          event.sequence <= lastPublishedSequence
+            ? Effect.void
+            : PubSub.publish(eventPubSub, event).pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    lastPublishedSequence = Math.max(lastPublishedSequence, event.sequence);
+                  }),
+                ),
+              ),
+        ),
+      )
+      .pipe(Effect.uninterruptible);
 
   const makeCommandTimeoutError = (command: OrchestrationCommand) =>
     new OrchestrationCommandTimeoutError({
@@ -234,8 +500,9 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     principal: ManagedAttachmentPrincipal,
   ): Effect.Effect<void, OrchestrationCommandPreviouslyRejectedError | PersistenceSqlError> =>
     Effect.gen(function* () {
-      if (command.type !== "thread.turn.start") return;
-      const requestedIds = command.message.attachments
+      const claim = commandAttachmentClaim(command);
+      if (!claim) return;
+      const requestedIds = claim.attachments
         .filter((attachment) => attachment.type === "image" || attachment.type === "file")
         .map((attachment) => attachment.id)
         .sort();
@@ -251,10 +518,10 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         requestedIds.length === claimedAttachments.length &&
         claimedAttachments.every(
           (attachment) =>
-            attachment.ownerThreadId === command.threadId &&
+            attachment.ownerThreadId === claim.threadId &&
             attachment.ownerKind === principal.ownerKind &&
             attachment.ownerId === principal.ownerId &&
-            attachment.claimMessageId === command.message.messageId,
+            attachment.claimMessageId === claim.messageId,
         );
       if (!exactIdentity) {
         return yield* new OrchestrationCommandPreviouslyRejectedError({
@@ -268,6 +535,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   const resolveStoredCommandOutcome = (
     command: OrchestrationCommand,
     principal: ManagedAttachmentPrincipal,
+    settleOnly: boolean,
   ): Effect.Effect<{ sequence: number }, OrchestrationDispatchError, never> =>
     Effect.gen(function* () {
       const receiptExit = yield* Effect.exit(
@@ -282,7 +550,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       const fingerprint = fingerprintOrchestrationCommand(command);
       yield* validateCommandReceiptIdentity(existingReceipt.value, fingerprint);
       if (existingReceipt.value.status === "accepted") {
-        yield* validateAcceptedAttachmentRetry(command, principal);
+        if (!settleOnly) yield* validateAcceptedAttachmentRetry(command, principal);
         return {
           sequence: existingReceipt.value.resultSequence,
         };
@@ -293,36 +561,37 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       });
     });
 
-  // When deferred projection slips, supervise bootstrap retries while idle instead of waiting
-  // for unrelated future traffic to rediscover the dirty cursor.
-  const scheduleDeferredProjectionCatchUp = Effect.fn(function* (input: {
+  const scheduleProjectionCatchUp: (input: {
     readonly eventType: OrchestrationEvent["type"];
     readonly sequence: number;
-  }) {
+  }) => Effect.Effect<void> = Effect.fn(function* (input) {
     const shouldStart = yield* Ref.modify(
-      deferredProjectionCatchUpInFlight,
+      projectionCatchUpInFlight,
       (inFlight): readonly [boolean, boolean] => [!inFlight, true],
     );
     if (!shouldStart) {
       return;
     }
 
-    yield* Effect.logWarning("scheduling deferred orchestration projection catch-up").pipe(
+    yield* Effect.logWarning("scheduling orchestration projection catch-up").pipe(
       Effect.annotateLogs({
         eventType: input.eventType,
         sequence: input.sequence,
       }),
     );
     const recoverUntilHealthy = Effect.gen(function* () {
-      while (yield* Ref.get(deferredProjectionDirty)) {
+      while (yield* Ref.get(projectionDirty)) {
         const outcome = yield* Effect.exit(
-          maintenanceLock.withPermits(1)(projectionPipeline.bootstrap),
+          maintenanceLock.withPermits(1)(
+            projectionPipeline.bootstrap.pipe(
+              Effect.andThen(Ref.set(projectionDirty, false)),
+              Effect.andThen(Ref.set(projectionRetryAttempts, 0)),
+              Effect.andThen(Ref.set(projectionLastFailure, null)),
+            ),
+          ),
         );
         if (outcome._tag === "Success") {
-          yield* Ref.set(deferredProjectionDirty, false);
-          yield* Ref.set(deferredProjectionRetryAttempts, 0);
-          yield* Ref.set(deferredProjectionLastFailure, null);
-          yield* Effect.log("deferred orchestration projection catch-up completed").pipe(
+          yield* Effect.log("orchestration projection catch-up completed").pipe(
             Effect.annotateLogs({
               eventType: input.eventType,
               sequence: input.sequence,
@@ -332,18 +601,16 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         }
 
         const retryAttempts = yield* Ref.updateAndGet(
-          deferredProjectionRetryAttempts,
+          projectionRetryAttempts,
           (attempts) => attempts + 1,
         );
         const failure = Cause.pretty(outcome.cause);
-        yield* Ref.set(deferredProjectionLastFailure, failure);
+        yield* Ref.set(projectionLastFailure, failure);
         const retryDelayMs =
-          DEFERRED_PROJECTION_RETRY_DELAYS_MS[
-            Math.min(retryAttempts - 1, DEFERRED_PROJECTION_RETRY_DELAYS_MS.length - 1)
+          PROJECTION_RECOVERY_RETRY_DELAYS_MS[
+            Math.min(retryAttempts - 1, PROJECTION_RECOVERY_RETRY_DELAYS_MS.length - 1)
           ] ?? 30_000;
-        yield* Effect.logWarning(
-          "deferred orchestration projection catch-up failed; retrying",
-        ).pipe(
+        yield* Effect.logWarning("orchestration projection catch-up failed; retrying").pipe(
           Effect.annotateLogs({
             eventType: input.eventType,
             sequence: input.sequence,
@@ -354,31 +621,96 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         );
         yield* Effect.sleep(`${retryDelayMs} millis`);
       }
-    }).pipe(Effect.ensuring(Ref.set(deferredProjectionCatchUpInFlight, false)));
+    }).pipe(
+      Effect.ensuring(Ref.set(projectionCatchUpInFlight, false)),
+      Effect.andThen(Ref.get(projectionDirty)),
+      Effect.flatMap((dirty) => (dirty ? scheduleProjectionCatchUp(input) : Effect.void)),
+    );
 
-    yield* recoverUntilHealthy.pipe(Effect.forkIn(deferredProjectionScope), Effect.asVoid);
+    yield* recoverUntilHealthy.pipe(Effect.forkIn(projectionRecoveryScope), Effect.asVoid);
   });
 
   const getProjectionCatchUpStatus: OrchestrationEngineShape["getProjectionCatchUpStatus"] =
     Effect.gen(function* () {
       const [dirty, inFlight, retryAttempts, lastFailure] = yield* Effect.all([
-        Ref.get(deferredProjectionDirty),
-        Ref.get(deferredProjectionCatchUpInFlight),
-        Ref.get(deferredProjectionRetryAttempts),
-        Ref.get(deferredProjectionLastFailure),
+        Ref.get(projectionDirty),
+        Ref.get(projectionCatchUpInFlight),
+        Ref.get(projectionRetryAttempts),
+        Ref.get(projectionLastFailure),
       ]);
+      // Only snapshot-fence cursors are lag-scored since per-projector cursors legitimately trail; a failed read reports "unknown", not healthy.
+      const lag = yield* Effect.gen(function* () {
+        const highWaterSequence = yield* eventStore.getHighWaterSequence();
+        const stateRows = yield* sql<{
+          readonly projector: string;
+          readonly lastAppliedSequence: number;
+        }>`
+          SELECT projector, last_applied_sequence AS "lastAppliedSequence"
+          FROM projection_state
+        `;
+        const sequenceByProjector = new Map(
+          stateRows.map((row) => [row.projector, row.lastAppliedSequence] as const),
+        );
+        const lagByProjector: Record<string, number> = {};
+        const missingProjectors: string[] = [];
+        for (const projector of REQUIRED_SNAPSHOT_PROJECTORS) {
+          const sequence = sequenceByProjector.get(projector);
+          if (sequence === undefined) {
+            continue;
+          }
+          const projectorLag = highWaterSequence - sequence;
+          if (projectorLag > 0) {
+            lagByProjector[projector] = projectorLag;
+          }
+        }
+        if (stateRows.length > 0) {
+          for (const projector of REQUIRED_SNAPSHOT_PROJECTORS) {
+            if (!sequenceByProjector.has(projector)) {
+              missingProjectors.push(projector);
+            }
+          }
+        }
+        return { probeFailed: false, highWaterSequence, lagByProjector, missingProjectors };
+      }).pipe(
+        Effect.catch(() =>
+          Effect.succeed({
+            probeFailed: true,
+            highWaterSequence: 0,
+            lagByProjector: {} as Record<string, number>,
+            missingProjectors: [] as string[],
+          }),
+        ),
+      );
+      const degraded =
+        dirty || lag.missingProjectors.length > 0 || Object.keys(lag.lagByProjector).length > 0;
       return {
-        state: dirty ? "degraded" : "healthy",
+        state: degraded ? "degraded" : lag.probeFailed ? "unknown" : "healthy",
         inFlight,
         retryAttempts,
         lastFailure,
+        highWaterSequence: lag.highWaterSequence,
+        lagByProjector: lag.lagByProjector,
+        missingProjectors: lag.missingProjectors,
       };
     });
 
   const refreshCommandReadModelFromProjectionState = Effect.gen(function* () {
     const nextCommandReadModel = yield* projectionSnapshotQuery.getCommandReadModel();
-    commandReadModel = nextCommandReadModel;
-    return nextCommandReadModel;
+    const hotRows = yield* sql<{ readonly sequence: number }>`
+      SELECT last_applied_sequence AS sequence FROM projection_state
+      WHERE projector = 'projection.hot'
+    `;
+    // Command rows belong to the hot phase: a lagging shell cursor must not discard newer command state.
+    const commandSequence = Math.max(
+      nextCommandReadModel.snapshotSequence,
+      hotRows[0]?.sequence ?? 0,
+    );
+    if (commandSequence < commandReadModel.snapshotSequence) {
+      return commandReadModel;
+    }
+    commandReadModel = { ...nextCommandReadModel, snapshotSequence: commandSequence };
+    detailThreadOrder.clear();
+    return commandReadModel;
   }).pipe(
     Effect.catchCause((cause) =>
       Effect.logError("failed to refresh orchestration command read model").pipe(
@@ -404,19 +736,15 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     thread: OrchestrationReadModel["threads"][number],
   ): OrchestrationReadModel => {
     const existingThread = model.threads.find((entry) => entry.id === thread.id);
-    const mergedThread =
-      existingThread && existingThread.messages.length > 0
-        ? {
-            ...thread,
-            messages: existingThread.messages,
-          }
-        : thread;
+    // The command cache may contain only deltas received since a restart.
+    // Durable detail includes the complete text, now including pending chunks.
+    // Overlaying that detail with a partial cache would truncate completion.
     const hasThread = existingThread !== undefined;
     return {
       ...model,
       threads: hasThread
-        ? model.threads.map((entry) => (entry.id === thread.id ? mergedThread : entry))
-        : [...model.threads, mergedThread],
+        ? model.threads.map((entry) => (entry.id === thread.id ? thread : entry))
+        : [...model.threads, thread],
     };
   };
 
@@ -425,7 +753,10 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     model: OrchestrationReadModel,
     threadId: ThreadId,
   ): Effect.Effect<OrchestrationReadModel, OrchestrationDispatchError> =>
-    projectionSnapshotQuery.getThreadDetailById(threadId).pipe(
+    (command.type === "thread.fork.create" && command.importedMessages === "source-thread"
+      ? projectionSnapshotQuery.getThreadDetailForExportById(threadId)
+      : projectionSnapshotQuery.getThreadDetailById(threadId)
+    ).pipe(
       Effect.map((threadOption) =>
         Option.match(threadOption, {
           onNone: () => model,
@@ -442,6 +773,22 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       ),
     );
 
+  const lastAssistantTurn = new Map<ThreadId, { turnId: TurnId; removed: boolean }>();
+  const isAssistantTurnRemovedUnderLock = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    turnId: TurnId,
+  ) {
+    const cached = lastAssistantTurn.get(threadId);
+    if (cached?.turnId === turnId) return cached.removed;
+    const rows = yield* selectTurnRemoval(sql, threadId, turnId).pipe(
+      Effect.mapError(toPersistenceSqlError("OrchestrationEngine.isAssistantTurnRemovedUnderLock")),
+    );
+    const removed = rows.length > 0;
+    if (lastAssistantTurn.size >= 256) lastAssistantTurn.clear();
+    lastAssistantTurn.set(threadId, { turnId, removed });
+    return removed;
+  });
+
   const buildDeciderReadModel = (
     command: OrchestrationCommand,
   ): Effect.Effect<OrchestrationReadModel, OrchestrationDispatchError> => {
@@ -449,26 +796,154 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       case "thread.handoff.create":
       case "thread.fork.create":
         return loadThreadDetailForDecider(command, commandReadModel, command.sourceThreadId);
-      case "thread.turn.start":
-        return command.sourceProposedPlan
+      case "thread.claude-cache.set":
+        return command.hold
+          ? loadThreadDetailForDecider(command, commandReadModel, command.threadId)
+          : Effect.succeed(commandReadModel);
+      case "thread.turn.start": {
+        const modelWithSourcePlan = command.sourceProposedPlan
           ? loadThreadDetailForDecider(
               command,
               commandReadModel,
               command.sourceProposedPlan.threadId,
             )
           : Effect.succeed(commandReadModel);
+        if (!command.asyncUserInputResponse) return modelWithSourcePlan;
+
+        const messageIds = new Set([
+          command.asyncUserInputResponse.messageId,
+          command.message.messageId,
+        ]);
+        return Effect.all([
+          modelWithSourcePlan,
+          Effect.forEach(messageIds, (messageId) =>
+            messageRepository.getByThreadAndMessageId({ threadId: command.threadId, messageId }),
+          ).pipe(
+            Effect.mapError(
+              (error) =>
+                new OrchestrationCommandInternalError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  detail: `Failed to load asynchronous question and response identities: ${error.message}`,
+                }),
+            ),
+          ),
+        ]).pipe(
+          Effect.map(([model, stored]) => {
+            const thread = model.threads.find((entry) => entry.id === command.threadId);
+            if (!thread) return model;
+            const messages = stored
+              .filter(Option.isSome)
+              .map(({ value }) => orchestrationMessageFromStoredMessage(value));
+            return overlayThread(model, {
+              ...thread,
+              messages: [
+                ...thread.messages.filter(
+                  (entry) => !messages.some((message) => message.id === entry.id),
+                ),
+                ...messages,
+              ],
+            });
+          }),
+        );
+      }
       case "thread.conversation.rollback":
       case "thread.message.edit-and-resend":
-      case "thread.message.assistant.complete":
+      case "thread.approval.respond":
+      case "thread.user-input.respond":
+      case "thread.sidechat.expire":
         return loadThreadDetailForDecider(command, commandReadModel, command.threadId);
+      case "thread.message.user.bind-turn":
+      case "thread.message.user.set-turn-boundary": {
+        const thread = commandReadModel.threads.find((entry) => entry.id === command.threadId);
+        if (!thread || thread.messages.some((entry) => entry.id === command.messageId)) {
+          return Effect.succeed(commandReadModel);
+        }
+        return messageRepository
+          .getByThreadAndMessageId({ threadId: command.threadId, messageId: command.messageId })
+          .pipe(
+            Effect.mapError(
+              (error) =>
+                new OrchestrationCommandInternalError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  detail: `Failed to load the user message for turn binding: ${error.message}`,
+                }),
+            ),
+            Effect.map((message) =>
+              Option.isNone(message)
+                ? commandReadModel
+                : overlayThread(commandReadModel, {
+                    ...thread,
+                    messages: [
+                      ...thread.messages,
+                      orchestrationMessageFromStoredMessage(message.value),
+                    ],
+                  }),
+            ),
+          );
+      }
+      case "thread.message.assistant.delta": {
+        // The command model holds only messages touched since startup; the first delta reads the row so a late delta cannot reopen it.
+        const thread = commandReadModel.threads.find((entry) => entry.id === command.threadId);
+        if (!thread || thread.messages.some((entry) => entry.id === command.messageId)) {
+          return Effect.succeed(commandReadModel);
+        }
+        return messageRepository
+          .getByThreadAndMessageId({ threadId: command.threadId, messageId: command.messageId })
+          .pipe(
+            Effect.mapError(
+              (error) =>
+                new OrchestrationCommandInternalError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  detail: `Failed to load the streamed assistant message: ${error.message}`,
+                }),
+            ),
+            Effect.map((message) =>
+              Option.isNone(message)
+                ? commandReadModel
+                : overlayThread(commandReadModel, {
+                    ...thread,
+                    messages: [orchestrationMessageFromStoredMessage(message.value)],
+                  }),
+            ),
+          );
+      }
+      case "thread.message.assistant.complete":
+        return messageRepository
+          .getByThreadAndMessageId({ threadId: command.threadId, messageId: command.messageId })
+          .pipe(
+            Effect.mapError(
+              (error) =>
+                new OrchestrationCommandInternalError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  detail: `Failed to load the complete assistant message: ${error.message}`,
+                }),
+            ),
+            Effect.flatMap((message) => {
+              const model = commandReadModel.threads.some((entry) => entry.id === command.threadId)
+                ? Effect.succeed(commandReadModel)
+                : loadThreadDetailForDecider(command, commandReadModel, command.threadId);
+              return model.pipe(
+                Effect.map((readModel) => {
+                  const thread = readModel.threads.find((entry) => entry.id === command.threadId);
+                  if (!thread || Option.isNone(message)) return readModel;
+                  return overlayThread(readModel, {
+                    ...thread,
+                    messages: [orchestrationMessageFromStoredMessage(message.value)],
+                  });
+                }),
+              );
+            }),
+          );
       default:
         return Effect.succeed(commandReadModel);
     }
   };
 
-  // Rebuild only the project/space projection rows and snapshot cursors.
-  // Existing thread/chat projection rows stay in place so older installs do not
-  // lose history that is no longer fully represented in orchestration_events.
+  // Existing thread/chat rows stay so older installs do not lose history no longer in orchestration_events.
   const resetDerivedProjectionState = sql.withTransaction(
     Effect.gen(function* () {
       yield* sql`DELETE FROM projection_spaces`;
@@ -552,31 +1027,96 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       ),
     );
 
-  // Callers must build this effect inside a fiber (see `runEnvelope`): the body
-  // runs synchronously, so anything it throws is only contained when it is raised
-  // while an effect is being evaluated.
+  // Build this effect inside a fiber: the body runs synchronously, so a throw is contained only while an effect is evaluated.
   const processEnvelope = (envelope: CommandEnvelope): Effect.Effect<void, never> => {
-    const dispatchStartSequence = commandReadModel.snapshotSequence;
     const remainingBudgetMs = Math.max(0, envelope.deadlineAtMs - Date.now());
     const commandFingerprint = fingerprintOrchestrationCommand(envelope.command);
-    const reconcileCommandReadModelAfterDispatchFailure = Effect.gen(function* () {
-      const persistedEvents = yield* Stream.runCollect(
-        eventStore.readFromSequence(dispatchStartSequence),
-      ).pipe(Effect.map((chunk): OrchestrationEvent[] => Array.from(chunk)));
-      if (persistedEvents.length === 0) {
+    // A goal file is a candidate until its command commits; a timed-out command that did commit keeps its file.
+    let materializedGoalFilePath: string | undefined;
+    let materializedGoalFileWrite: Promise<string> | undefined;
+    let goalFileCommitted = false;
+    let commitAttempted = false;
+    let reconciliationAttempted = false;
+    const discardUncommittedGoalFile = Effect.gen(function* () {
+      if (goalFileCommitted) {
         return;
       }
-
-      let nextCommandReadModel = commandReadModel;
-      for (const persistedEvent of persistedEvents) {
-        nextCommandReadModel = yield* projectEvent(nextCommandReadModel, persistedEvent);
+      // An interrupt can land mid-write; await the write so cleanup sees the settled path before unlinking.
+      const pendingWrite = materializedGoalFileWrite;
+      if (pendingWrite !== undefined) {
+        const settledPath = yield* Effect.promise(() =>
+          pendingWrite.then(
+            (path) => path,
+            () => undefined,
+          ),
+        );
+        materializedGoalFilePath ??= settledPath;
+        materializedGoalFileWrite = undefined;
       }
-      commandReadModel = nextCommandReadModel;
-
-      for (const persistedEvent of persistedEvents) {
-        yield* publishCommittedEvent(persistedEvent);
+      const filePath = materializedGoalFilePath;
+      materializedGoalFilePath = undefined;
+      if (filePath === undefined) {
+        return;
       }
+      // The flag cannot prove non-commit, since an interrupt in the commit transaction can land the write; the accepted receipt decides.
+      const receiptExit = yield* Effect.exit(
+        commandReceiptRepository.getByCommandId({ commandId: envelope.command.commandId }),
+      );
+      if (receiptExit._tag === "Failure") return;
+      const receipt = receiptExit.value;
+      if (Option.isSome(receipt) && receipt.value.status === "accepted") {
+        return;
+      }
+      yield* Effect.promise(() => discardMaterializedThreadGoalFile(filePath));
     });
+    const reconcileCommandReadModelUnderLock = Effect.suspend(() => {
+      if (!commitAttempted || reconciliationAttempted) return Effect.void;
+      reconciliationAttempted = true;
+      return Effect.gen(function* () {
+        const persistedEvents = yield* Stream.runCollect(
+          eventStore.readFromSequence(commandReadModel.snapshotSequence),
+        ).pipe(Effect.map((chunk): OrchestrationEvent[] => Array.from(chunk)));
+        if (persistedEvents.length === 0) {
+          return;
+        }
+
+        let nextCommandReadModel = commandReadModel;
+        let rewoundThreadIds: Set<ThreadId> | undefined;
+        for (const persistedEvent of persistedEvents) {
+          nextCommandReadModel = yield* projectEvent(nextCommandReadModel, persistedEvent);
+          if (
+            persistedEvent.type === "thread.reverted" ||
+            (persistedEvent.type === "thread.conversation-rolled-back" &&
+              persistedEvent.payload.numTurns > 0)
+          ) {
+            (rewoundThreadIds ??= new Set()).add(persistedEvent.payload.threadId);
+          }
+        }
+        if (rewoundThreadIds) {
+          nextCommandReadModel = yield* refreshLatestTurnsAfterRewind(nextCommandReadModel, [
+            ...rewoundThreadIds,
+          ]);
+        }
+        commandReadModel = compactIdleCommandReadModelDetail(nextCommandReadModel, persistedEvents);
+
+        for (const persistedEvent of persistedEvents) {
+          yield* publishCommittedEvent(persistedEvent);
+        }
+        yield* Ref.set(projectionDirty, true);
+        const lastEvent = persistedEvents.at(-1)!;
+        yield* scheduleProjectionCatchUp({
+          eventType: lastEvent.type,
+          sequence: lastEvent.sequence,
+        });
+      });
+    });
+    const reconcileCommandReadModelAfterDispatchFailure = Effect.suspend(() =>
+      !commitAttempted || reconciliationAttempted
+        ? Effect.void
+        : maintenanceLock.withPriority(commandPriority(envelope))(
+            reconcileCommandReadModelUnderLock,
+          ),
+    );
 
     const runCommand = Effect.gen(function* () {
       const shouldSkip = yield* Ref.modify(envelope.executionState, (state) => {
@@ -605,7 +1145,9 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           return;
         }
         if (existingReceipt.value.status === "accepted") {
-          yield* validateAcceptedAttachmentRetry(envelope.command, envelope.attachmentPrincipal);
+          if (!envelope.settleOnly) {
+            yield* validateAcceptedAttachmentRetry(envelope.command, envelope.attachmentPrincipal);
+          }
           yield* Deferred.succeed(envelope.result, {
             sequence: existingReceipt.value.resultSequence,
           });
@@ -621,11 +1163,59 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         return;
       }
 
+      if (envelope.settleOnly) {
+        const detail =
+          "The connection was interrupted before this message was accepted. Please send it again.";
+        const aggregateRef = commandToAggregateRef(envelope.command);
+        const inserted = yield* maintenanceLock.withPriority(commandPriority(envelope))(
+          commandReceiptRepository.insert({
+            commandId: envelope.command.commandId,
+            aggregateKind: aggregateRef.aggregateKind,
+            aggregateId: aggregateRef.aggregateId,
+            acceptedAt: new Date().toISOString(),
+            resultSequence: commandReadModel.snapshotSequence,
+            status: "rejected",
+            error: detail,
+            fingerprintVersion: commandFingerprint.version,
+            commandFingerprint: commandFingerprint.value,
+          }),
+        );
+        if (!inserted) {
+          return yield* makeCommandInternalError(
+            envelope.command,
+            "Failed to settle the original message.",
+          );
+        }
+        yield* Deferred.fail(
+          envelope.result,
+          new OrchestrationCommandPreviouslyRejectedError({
+            commandId: envelope.command.commandId,
+            detail,
+          }),
+        );
+        return;
+      }
+
       let command: OrchestrationCommand = envelope.command;
       if (command.type === "thread.turn.start") {
-        const startCommand = command;
+        const pendingImport = yield* sql<{ readonly thread_id: string }>`
+          SELECT thread_id FROM project_import_origins
+          WHERE thread_id = ${command.threadId} AND status = 'pending'
+          LIMIT 1
+        `.pipe(Effect.mapError(toPersistenceSqlError("OrchestrationEngine.pendingProjectImport")));
+        if (pendingImport.length > 0) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail:
+              "This conversation is still being imported. Finish or retry its import before sending a message.",
+          });
+        }
+      }
+      const claimInput = commandAttachmentClaim(command);
+      if (claimInput) {
+        const attachmentCommand = command;
         const attachments = yield* Effect.forEach(
-          startCommand.message.attachments,
+          claimInput.attachments,
           (attachment) => {
             if (attachment.type === "assistant-selection") {
               return Effect.succeed<ChatAttachment>(attachment);
@@ -633,7 +1223,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             return managedAttachments
               .findServerOwned({
                 attachmentId: attachment.id,
-                ownerThreadId: startCommand.threadId,
+                ownerThreadId: claimInput.threadId,
                 ownerKind: envelope.attachmentPrincipal.ownerKind,
                 ownerId: envelope.attachmentPrincipal.ownerId,
                 now: new Date().toISOString(),
@@ -644,15 +1234,18 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     onNone: () =>
                       Effect.fail(
                         new OrchestrationCommandInvariantError({
-                          commandType: startCommand.type,
+                          commandType: attachmentCommand.type,
                           detail: `Managed attachment ${attachment.id} is unavailable, expired, or owned by another session/thread.`,
                         }),
                       ),
                     onSome: (blob) => {
-                      if (blob.kind !== "image" && blob.kind !== "file") {
+                      if (
+                        (blob.kind !== "image" && blob.kind !== "file") ||
+                        (attachmentCommand.type !== "thread.turn.start" && blob.kind !== "image")
+                      ) {
                         return Effect.fail(
                           new OrchestrationCommandInvariantError({
-                            commandType: startCommand.type,
+                            commandType: attachmentCommand.type,
                             detail: `Managed attachment ${attachment.id} has unsupported kind '${blob.kind}'.`,
                           }),
                         );
@@ -663,6 +1256,11 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                         name: blob.originalName,
                         mimeType: blob.mimeType,
                         sizeBytes: blob.sizeBytes!,
+                        ...(attachmentCommand.type !== "thread.turn.start" &&
+                        attachment.type === "image" &&
+                        attachment.sourcePath !== undefined
+                          ? { sourcePath: attachment.sourcePath }
+                          : {}),
                       });
                     },
                   }),
@@ -671,178 +1269,446 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           },
           { concurrency: 1 },
         );
-        command = {
-          ...startCommand,
-          message: { ...startCommand.message, attachments },
-        };
+        command =
+          attachmentCommand.type === "thread.turn.start"
+            ? { ...attachmentCommand, message: { ...attachmentCommand.message, attachments } }
+            : attachmentCommand.type === "thread.message.assistant.complete" ||
+                attachmentCommand.type === "thread.message.assistant.delta"
+              ? {
+                  ...attachmentCommand,
+                  attachments: attachments.filter((item) => item.type === "image"),
+                }
+              : attachmentCommand;
       }
 
-      const deciderReadModel = yield* buildDeciderReadModel(command);
-      const eventBase = yield* decideOrchestrationCommand({
-        command,
-        readModel: deciderReadModel,
-        workspacePaths: deciderWorkspacePaths,
-      });
-      const eventBases = Array.isArray(eventBase) ? eventBase : [eventBase];
-      const transactionalCommitEffect: Effect.Effect<
-        CommittedCommandResult,
-        OrchestrationDispatchError,
-        never
-      > = Effect.gen(function* () {
-        const committedEvents: OrchestrationEvent[] = [];
-        let nextCommandReadModel = commandReadModel;
-
-        if (command.type === "thread.turn.start") {
-          const attachmentIds = command.message.attachments
-            .filter((attachment) => attachment.type === "image" || attachment.type === "file")
-            .map((attachment) => attachment.id);
-          const claim = yield* managedAttachments.claimForAcceptedTurn({
-            attachmentIds,
-            ownerThreadId: command.threadId,
-            ownerKind: envelope.attachmentPrincipal.ownerKind,
-            ownerId: envelope.attachmentPrincipal.ownerId,
-            commandId: command.commandId,
-            messageId: command.message.messageId,
-            now: new Date().toISOString(),
-          });
-          if (claim.status !== "claimed") {
-            return yield* new OrchestrationCommandInvariantError({
-              commandType: command.type,
-              detail: `Managed attachment claim was rejected: ${claim.reason}.`,
-            });
-          }
-        }
-
-        for (const nextEvent of eventBases) {
-          const savedEvent = yield* eventStore.append(nextEvent);
-          nextCommandReadModel = yield* projectEvent(nextCommandReadModel, savedEvent);
-          if (isShellMetadataEvent(savedEvent)) {
-            yield* projectionPipeline.projectMetadataEvent(savedEvent);
-          } else {
-            yield* projectionPipeline.projectHotEventInCurrentTransaction(savedEvent);
-          }
-          committedEvents.push(savedEvent);
-        }
-
-        const lastSavedEvent = committedEvents.at(-1) ?? null;
-        if (lastSavedEvent === null) {
-          return yield* new OrchestrationCommandInvariantError({
-            commandType: envelope.command.type,
-            detail: "Command produced no events.",
-          });
-        }
-
-        const receiptInserted = yield* commandReceiptRepository.insert({
-          commandId: envelope.command.commandId,
-          aggregateKind: lastSavedEvent.aggregateKind,
-          aggregateId: lastSavedEvent.aggregateId,
-          acceptedAt: lastSavedEvent.occurredAt,
-          resultSequence: lastSavedEvent.sequence,
-          status: "accepted",
-          error: null,
-          fingerprintVersion: commandFingerprint.version,
-          commandFingerprint: commandFingerprint.value,
+      if (command.type === "thread.meta.update" && isOversizedThreadGoal(command.goal)) {
+        // A huge inline goal would bloat every provider turn, so persist a read-this-file reference to a per-command file.
+        const goalCommand = command;
+        const oversizedGoal = command.goal;
+        const goalFileWrite = materializeThreadGoalFile({
+          stateDir: serverConfig.stateDir,
+          threadId: goalCommand.threadId,
+          commandId: goalCommand.commandId,
+          goal: oversizedGoal,
         });
-        if (!receiptInserted) {
-          return yield* new OrchestrationCommandIdentityCollisionError({
-            commandId: envelope.command.commandId,
-            detail: "A receipt with this command ID appeared while the command was committing.",
-          });
-        }
+        materializedGoalFileWrite = goalFileWrite;
+        const goalFilePath = yield* Effect.tryPromise({
+          try: () => goalFileWrite,
+          catch: () =>
+            makeCommandInternalError(
+              goalCommand,
+              "Could not materialize the oversized thread goal to a file.",
+            ),
+        });
+        materializedGoalFilePath = goalFilePath;
+        command = { ...goalCommand, goal: threadGoalFileReference(goalFilePath) };
+      }
 
-        return {
-          committedEvents,
-          lastSequence: lastSavedEvent.sequence,
-          nextCommandReadModel,
-        } as const;
-      }).pipe(
-        Effect.catchCause((cause): Effect.Effect<never, OrchestrationDispatchError, never> => {
-          if (Cause.hasInterruptsOnly(cause)) {
-            return Effect.interrupt;
-          }
-          const typedFailure = Cause.findErrorOption(cause);
+      let resolvedGoal: string | null = null;
+      if (command.type === "thread.meta.update" && command.goalAchieved === true) {
+        const persistedGoal =
+          commandReadModel.threads.find((entry) => entry.id === command.threadId)?.goal ?? "";
+        const goalCommand = command;
+        resolvedGoal = yield* Effect.promise(() =>
+          readMaterializedThreadGoalText({
+            stateDir: serverConfig.stateDir,
+            threadId: goalCommand.threadId,
+            goal: persistedGoal,
+          }),
+        );
+      }
+
+      const committedCommand = yield* maintenanceLock.withPriority(commandPriority(envelope))(
+        Effect.gen(function* () {
           if (
-            Option.isSome(typedFailure) &&
-            (typedFailure.value instanceof OrchestrationCommandInvariantError ||
-              typedFailure.value instanceof OrchestrationCommandIdentityCollisionError)
+            command.type === "thread.meta.update" &&
+            command.expectedTitleSequence !== undefined
           ) {
-            return Effect.fail(typedFailure.value);
+            const currentTitleSequence = yield* eventStore
+              .getThreadTitleHighWaterSequence(command.threadId)
+              .pipe(
+                Effect.mapError(() =>
+                  makeCommandInternalError(
+                    command,
+                    "Could not verify the thread title revision before the conditional update.",
+                  ),
+                ),
+              );
+            if (currentTitleSequence !== command.expectedTitleSequence) {
+              return yield* new OrchestrationCommandInvariantError({
+                commandType: command.type,
+                detail: `Thread '${command.threadId}' title changed before the conditional update.`,
+              });
+            }
           }
-          return Effect.logError(
-            "orchestration command crashed inside persistence transaction",
-          ).pipe(
-            Effect.annotateLogs({
-              commandId: envelope.command.commandId,
-              commandType: envelope.command.type,
-              cause: Cause.pretty(cause),
-            }),
-            Effect.flatMap(() =>
-              Effect.fail(
+
+          if (command.type === "thread.claude-cache.set" && command.hold) {
+            const cancellation = yield* Stream.runHead(
+              eventStore.readThreadEventsFromSequence(
+                command.threadId,
+                command.hold.sourceEventSequence,
+                1,
+                commandReadModel.snapshotSequence,
+                [
+                  "thread.session-stop-requested",
+                  "thread.archived",
+                  "thread.deleted",
+                  "thread.sidechat-expired",
+                  "thread.conversation-rolled-back",
+                ],
+              ),
+            ).pipe(
+              Effect.mapError(() =>
                 makeCommandInternalError(
-                  envelope.command,
-                  "The command hit an unexpected internal error before it could be saved.",
+                  command,
+                  "Could not verify Claude cache hold authorization.",
                 ),
               ),
-            ),
+            );
+            if (Option.isSome(cancellation)) {
+              return yield* new OrchestrationCommandInvariantError({
+                commandType: command.type,
+                detail: COMMAND_PRODUCED_NO_EVENTS,
+              });
+            }
+          }
+
+          if (
+            command.type === "thread.revert.complete" ||
+            command.type === "thread.conversation.rollback.complete"
+          ) {
+            lastAssistantTurn.delete(command.threadId);
+          } else if (
+            (command.type === "thread.message.assistant.delta" ||
+              command.type === "thread.message.assistant.complete") &&
+            command.turnId !== undefined &&
+            (yield* isAssistantTurnRemovedUnderLock(command.threadId, command.turnId))
+          ) {
+            return yield* new OrchestrationTurnRemovedError({
+              threadId: command.threadId,
+              turnId: command.turnId,
+            });
+          }
+
+          let deciderReadModel = yield* buildDeciderReadModel(command);
+          if (command.type === "thread.turn.start" && command.gatewayCompletionPrecondition) {
+            const thread = deciderReadModel.threads.find((entry) => entry.id === command.threadId);
+            if (thread) {
+              const latestUserMessageAt = yield* messageRepository
+                .getLatestUserMessageAt({ threadId: command.threadId })
+                .pipe(
+                  Effect.mapError((error) =>
+                    makeCommandInternalError(
+                      command,
+                      `Failed to verify the last user message for gateway continuation: ${error.message}`,
+                    ),
+                  ),
+                );
+              deciderReadModel = overlayThread(deciderReadModel, {
+                ...thread,
+                latestUserMessageAt,
+              });
+            }
+          }
+          if (resolvedGoal !== null && command.type === "thread.meta.update") {
+            const currentThread = deciderReadModel.threads.find(
+              (entry) => entry.id === command.threadId,
+            );
+            if (currentThread !== undefined)
+              deciderReadModel = overlayThread(deciderReadModel, {
+                ...currentThread,
+                goal: resolvedGoal,
+              });
+          }
+          let backgroundTaskThreadIds: ReadonlySet<ThreadId> | undefined;
+          if (command.type === "thread.archive" && command.includeAgentCreatedChildren) {
+            const candidates = collectArchivedWithThread(
+              deciderReadModel.threads,
+              command.threadId,
+              true,
+            )
+              .filter(
+                (thread) =>
+                  isAgentCreatedChildThread(thread) &&
+                  canSessionFinishBackgroundTasks(thread.session?.status),
+              )
+              .map((thread) => thread.id);
+            if (candidates.length > 0) {
+              const shells = yield* projectionSnapshotQuery
+                .getThreadShellsByIds(candidates)
+                .pipe(
+                  Effect.mapError((error) =>
+                    makeCommandInternalError(
+                      command,
+                      `Failed to verify background tasks before archiving: ${error.message}`,
+                    ),
+                  ),
+                );
+              backgroundTaskThreadIds = new Set(
+                shells
+                  .filter((thread) => (thread.pendingBackgroundTaskCount ?? 0) > 0)
+                  .map((thread) => thread.id),
+              );
+            }
+          }
+          const eventBase = yield* decideOrchestrationCommand({
+            command,
+            readModel: deciderReadModel,
+            workspacePaths: deciderWorkspacePaths,
+            backgroundTaskThreadIds,
+            readLiveSteerTurn: envelope.readLiveSteerTurn,
+          });
+          const eventBases = Array.isArray(eventBase) ? eventBase : [eventBase];
+          const transactionalCommitEffect: Effect.Effect<
+            CommittedCommandResult,
+            OrchestrationDispatchError,
+            never
+          > = Effect.gen(function* () {
+            if (command.type === "thread.sidechat.expire") {
+              // Validate at the persistence owner: the timer may fire before a live settings update; interrupting the caller cannot withdraw it.
+              const expiryMs = Option.isSome(serverSettings)
+                ? sidechatExpiryMs(
+                    (yield* serverSettings.value.getSettings.pipe(
+                      Effect.mapError(() =>
+                        makeCommandInternalError(
+                          command,
+                          "Could not verify the side chat expiry setting.",
+                        ),
+                      ),
+                    )).sidechatExpiry,
+                  )
+                : SIDECHAT_INACTIVITY_EXPIRY_MS;
+              if (
+                expiryMs === null ||
+                Date.now() < Date.parse(command.expectedLastActivityAt) + expiryMs
+              ) {
+                return yield* new OrchestrationCommandInvariantError({
+                  commandType: command.type,
+                  detail: "Side chat is not due under the current expiry setting.",
+                });
+              }
+            }
+            const committedEvents: OrchestrationEvent[] = [];
+            let nextCommandReadModel = commandReadModel;
+
+            const attachmentClaim = commandAttachmentClaim(command);
+            if (attachmentClaim) {
+              const attachmentIds = attachmentClaim.attachments
+                .filter((attachment) => attachment.type === "image" || attachment.type === "file")
+                .map((attachment) => attachment.id);
+              const claim = yield* managedAttachments.claimForAcceptedTurn({
+                attachmentIds,
+                ownerThreadId: attachmentClaim.threadId,
+                ownerKind: envelope.attachmentPrincipal.ownerKind,
+                ownerId: envelope.attachmentPrincipal.ownerId,
+                commandId: command.commandId,
+                messageId: attachmentClaim.messageId,
+                now: new Date().toISOString(),
+              });
+              if (claim.status !== "claimed") {
+                return yield* new OrchestrationCommandInvariantError({
+                  commandType: command.type,
+                  detail: `Managed attachment claim was rejected: ${claim.reason}.`,
+                });
+              }
+            }
+
+            const needsCheckpointFence = eventBases.some(
+              (event) =>
+                event.type === "thread.turn-start-requested" ||
+                event.type === "thread.checkpoint-revert-requested" ||
+                event.type === "thread.turn-diff-completed",
+            );
+            const checkpointRuntimeSequence = needsCheckpointFence
+              ? ((yield* sql<{ readonly sequence: number }>`
+                  SELECT COALESCE(MAX(sequence), 0) AS sequence FROM provider_runtime_events
+                `)[0]?.sequence ?? 0)
+              : undefined;
+            for (let nextEvent of eventBases) {
+              if (nextEvent.type === "thread.reverted") {
+                const removed = yield* selectRevertedTurnIds(sql, nextEvent.payload);
+                nextEvent = {
+                  ...nextEvent,
+                  payload: {
+                    ...nextEvent.payload,
+                    removedTurnIds: removed.map((row) => row.turnId),
+                  },
+                };
+              } else if (
+                nextEvent.type === "thread.conversation-rolled-back" &&
+                nextEvent.payload.numTurns > 0 &&
+                nextEvent.payload.removedTurnIds === undefined
+              ) {
+                const { threadId, messageId } = nextEvent.payload;
+                const rows = yield* messageRepository.listByThreadId({ threadId });
+                const removedTurnIds = collectTailTurnIds({
+                  messages: rows.map((row) => ({ id: row.messageId, turnId: row.turnId })),
+                  messageId,
+                });
+                nextEvent = { ...nextEvent, payload: { ...nextEvent.payload, removedTurnIds } };
+              }
+              const savedEvent = yield* eventStore.append(
+                checkpointRuntimeSequence === undefined
+                  ? nextEvent
+                  : {
+                      ...nextEvent,
+                      metadata: { ...nextEvent.metadata, checkpointRuntimeSequence },
+                    },
+              );
+              nextCommandReadModel = yield* projectEvent(nextCommandReadModel, savedEvent);
+              if (isShellMetadataEvent(savedEvent)) {
+                yield* projectionPipeline.projectMetadataEvent(savedEvent);
+              } else {
+                yield* projectionPipeline.projectHotEventInCurrentTransaction(savedEvent);
+              }
+              committedEvents.push(savedEvent);
+            }
+
+            const lastSavedEvent = committedEvents.at(-1) ?? null;
+            if (lastSavedEvent === null) {
+              return yield* new OrchestrationCommandInvariantError({
+                commandType: envelope.command.type,
+                detail: COMMAND_PRODUCED_NO_EVENTS,
+              });
+            }
+
+            const receiptInserted = yield* commandReceiptRepository.insert({
+              commandId: envelope.command.commandId,
+              aggregateKind: lastSavedEvent.aggregateKind,
+              aggregateId: lastSavedEvent.aggregateId,
+              acceptedAt: lastSavedEvent.occurredAt,
+              resultSequence: lastSavedEvent.sequence,
+              status: "accepted",
+              error: null,
+              fingerprintVersion: commandFingerprint.version,
+              commandFingerprint: commandFingerprint.value,
+            });
+            if (!receiptInserted) {
+              return yield* new OrchestrationCommandIdentityCollisionError({
+                commandId: envelope.command.commandId,
+                detail: "A receipt with this command ID appeared while the command was committing.",
+              });
+            }
+
+            if (
+              command.type === "thread.revert.complete" ||
+              (command.type === "thread.conversation.rollback.complete" && command.numTurns > 0)
+            ) {
+              nextCommandReadModel = yield* refreshLatestTurnsAfterRewind(nextCommandReadModel, [
+                command.threadId,
+              ]);
+            }
+            return {
+              committedEvents,
+              lastSequence: lastSavedEvent.sequence,
+              nextCommandReadModel,
+            } as const;
+          }).pipe(
+            Effect.catchCause((cause): Effect.Effect<never, OrchestrationDispatchError, never> => {
+              if (Cause.hasInterruptsOnly(cause)) {
+                return Effect.interrupt;
+              }
+              const typedFailure = Cause.findErrorOption(cause);
+              if (
+                Option.isSome(typedFailure) &&
+                (typedFailure.value instanceof OrchestrationCommandInvariantError ||
+                  typedFailure.value instanceof OrchestrationCommandIdentityCollisionError)
+              ) {
+                return Effect.fail(typedFailure.value);
+              }
+              return Effect.logError(
+                "orchestration command crashed inside persistence transaction",
+              ).pipe(
+                Effect.annotateLogs({
+                  commandId: envelope.command.commandId,
+                  commandType: envelope.command.type,
+                  cause: Cause.pretty(cause),
+                }),
+                Effect.flatMap(() =>
+                  Effect.fail(
+                    makeCommandInternalError(
+                      envelope.command,
+                      "The command hit an unexpected internal error before it could be saved.",
+                    ),
+                  ),
+                ),
+              );
+            }),
           );
-        }),
+
+          // The transaction and bounded publication are one cancellation boundary, so a committed model never loses its publication.
+          return yield* Effect.gen(function* () {
+            commitAttempted = true;
+            const committed = yield* sql
+              .withTransaction(transactionalCommitEffect)
+              .pipe(
+                Effect.catchTag("SqlError", (sqlError) =>
+                  Effect.fail(
+                    toPersistenceSqlError("OrchestrationEngine.processEnvelope:transaction")(
+                      sqlError,
+                    ),
+                  ),
+                ),
+              );
+            commandReadModel = compactIdleCommandReadModelDetail(
+              committed.nextCommandReadModel,
+              committed.committedEvents,
+            );
+            for (const event of committed.committedEvents) {
+              yield* publishCommittedEvent(event);
+            }
+            return committed;
+          }).pipe(Effect.uninterruptible);
+        }).pipe(
+          Effect.onExit((exit) =>
+            exit._tag === "Failure"
+              ? reconcileCommandReadModelUnderLock.pipe(Effect.catchCause(() => Effect.void))
+              : Effect.void,
+          ),
+        ),
       );
 
-      const committedCommand = yield* sql
-        .withTransaction(transactionalCommitEffect)
-        .pipe(
-          Effect.catchTag("SqlError", (sqlError) =>
-            Effect.fail(
-              toPersistenceSqlError("OrchestrationEngine.processEnvelope:transaction")(sqlError),
-            ),
+      goalFileCommitted = true;
+
+      // Goal-file pruning runs only after commit: the accepted update decides which files still matter; rejected commands never reach it.
+      const goalFilesDropThreadId =
+        command.type === "thread.delete"
+          ? command.threadId
+          : command.type === "thread.meta.update" &&
+              (command.goal !== undefined || command.goalAchieved === true)
+            ? command.threadId
+            : null;
+      if (goalFilesDropThreadId !== null) {
+        yield* Effect.tryPromise({
+          try: () =>
+            pruneThreadGoalFiles({
+              stateDir: serverConfig.stateDir,
+              threadId: goalFilesDropThreadId,
+              keepFileName:
+                threadGoalFileNameFromReference({
+                  stateDir: serverConfig.stateDir,
+                  threadId: goalFilesDropThreadId,
+                  goal:
+                    committedCommand.nextCommandReadModel.threads.find(
+                      (thread) => thread.id === goalFilesDropThreadId,
+                    )?.goal ?? "",
+                }) ?? undefined,
+            }),
+          catch: (error) => error,
+        }).pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("Thread goal file cleanup failed.", {
+              threadId: goalFilesDropThreadId,
+              error: error instanceof Error ? error.message : String(error),
+            }),
           ),
         );
-
-      commandReadModel = committedCommand.nextCommandReadModel;
-      yield* Effect.forEach(
-        committedCommand.committedEvents,
-        (event) =>
-          Effect.gen(function* () {
-            const isDeferredProjectionDirty = yield* Ref.get(deferredProjectionDirty);
-            if (isDeferredProjectionDirty) {
-              yield* scheduleDeferredProjectionCatchUp({
-                eventType: event.type,
-                sequence: event.sequence,
-              });
-              return;
-            }
-
-            const deferredProjectionOutcome = yield* projectionPipeline
-              .projectDeferredEvent(event)
-              .pipe(
-                Effect.matchCause({
-                  onFailure: (cause) => ({ _tag: "failure" as const, cause }),
-                  onSuccess: () => ({ _tag: "success" as const }),
-                }),
-              );
-
-            if (deferredProjectionOutcome._tag === "success") {
-              return;
-            }
-
-            yield* Ref.set(deferredProjectionDirty, true);
-            yield* Effect.logWarning("deferred orchestration projector failed", {
-              sequence: event.sequence,
-              eventType: event.type,
-              cause: Cause.pretty(deferredProjectionOutcome.cause),
-            });
-            yield* scheduleDeferredProjectionCatchUp({
-              eventType: event.type,
-              sequence: event.sequence,
-            });
-          }),
-        { concurrency: 1 },
-      );
-      for (const event of committedCommand.committedEvents) {
-        yield* publishCommittedEvent(event);
       }
+
       yield* Deferred.succeed(envelope.result, { sequence: committedCommand.lastSequence });
     }).pipe(
+      // Interrupts are not typed failures, so this finalizer cleans up; it runs after transaction finalizers, so an accepted receipt is definitive.
+      Effect.onInterrupt(() => discardUncommittedGoalFile),
       Effect.timeoutOption(remainingBudgetMs),
       Effect.flatMap((outcome) =>
         Option.match(outcome, {
@@ -869,6 +1735,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             const resolvedTimeoutOutcome = yield* resolveStoredCommandOutcome(
               envelope.command,
               envelope.attachmentPrincipal,
+              envelope.settleOnly,
             ).pipe(
               Effect.match({
                 onFailure: (resolvedError) => ({ _tag: "Left" as const, left: resolvedError }),
@@ -884,20 +1751,23 @@ const makeOrchestrationEngine = Effect.gen(function* () {
 
           if (Schema.is(OrchestrationCommandInvariantError)(error)) {
             const aggregateRef = commandToAggregateRef(envelope.command);
-            yield* commandReceiptRepository
-              .insert({
-                commandId: envelope.command.commandId,
-                aggregateKind: aggregateRef.aggregateKind,
-                aggregateId: aggregateRef.aggregateId,
-                acceptedAt: new Date().toISOString(),
-                resultSequence: commandReadModel.snapshotSequence,
-                status: "rejected",
-                error: error.message,
-                fingerprintVersion: commandFingerprint.version,
-                commandFingerprint: commandFingerprint.value,
-              })
-              .pipe(Effect.catch(() => Effect.void));
+            yield* maintenanceLock.withPriority(commandPriority(envelope))(
+              commandReceiptRepository
+                .insert({
+                  commandId: envelope.command.commandId,
+                  aggregateKind: aggregateRef.aggregateKind,
+                  aggregateId: aggregateRef.aggregateId,
+                  acceptedAt: new Date().toISOString(),
+                  resultSequence: commandReadModel.snapshotSequence,
+                  status: "rejected",
+                  error: error.message,
+                  fingerprintVersion: commandFingerprint.version,
+                  commandFingerprint: commandFingerprint.value,
+                })
+                .pipe(Effect.catch(() => Effect.void)),
+            );
           }
+          yield* discardUncommittedGoalFile;
           yield* Deferred.fail(envelope.result, error);
         }),
       ),
@@ -930,6 +1800,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           const resolvedCrashOutcome = yield* resolveStoredCommandOutcome(
             envelope.command,
             envelope.attachmentPrincipal,
+            envelope.settleOnly,
           ).pipe(
             Effect.match({
               onFailure: (resolvedError) => ({ _tag: "Left" as const, left: resolvedError }),
@@ -943,6 +1814,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           }
 
           const resolvedError = resolvedCrashOutcome.left;
+          yield* discardUncommittedGoalFile;
           yield* Deferred.fail(
             envelope.result,
             Schema.is(OrchestrationCommandTimeoutError)(resolvedError)
@@ -953,12 +1825,13 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       }),
     );
 
-    return maintenanceLock.withPermits(1)(runCommand);
+    return runCommand;
   };
 
   yield* projectionPipeline.bootstrap;
 
   commandReadModel = yield* projectionSnapshotQuery.getCommandReadModel();
+  lastPublishedSequence = yield* eventStore.getHighWaterSequence();
 
   const finishEnvelope = Ref.modify(engineAdmissionState, (current) => {
     const outstanding = Math.max(0, current.outstanding - 1);
@@ -975,18 +1848,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     ),
   );
 
-  /**
-   * Runs one envelope with the worker's structural safety net.
-   *
-   * `processEnvelope` builds its effect synchronously, so a throw raised while
-   * building it (schema/normalization helpers, read-model access, anything added
-   * to that body later) would otherwise propagate into the worker's `flatMap`
-   * before `Effect.ensuring` is attached: the envelope would never be finished
-   * (`outstanding` leaks, `drain` hangs, the caller waits out the dispatch
-   * timeout) and the defect would kill the worker fiber, wedging every later
-   * command. Building it inside `Effect.suspend` turns that into a defect of this
-   * effect, which is contained per envelope so one poisoned command fails alone.
-   */
+  /** Building the effect inside Effect.suspend contains a synchronous throw per envelope, so one poisoned command cannot wedge the worker. */
   const runEnvelope = (envelope: CommandEnvelope): Effect.Effect<void> =>
     Effect.suspend(() => processEnvelope(envelope)).pipe(
       Effect.catchCause((cause): Effect.Effect<void> => {
@@ -1005,8 +1867,6 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           Effect.asVoid,
         );
       }),
-      // Last resort: even a defect raised by the handler above (a throwing getter
-      // on the command, say) must not escape into the worker loop.
       Effect.catchCause(
         (cause): Effect.Effect<void> =>
           Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.void,
@@ -1014,10 +1874,15 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       Effect.ensuring(finishEnvelope),
     );
 
-  const worker = Effect.forever(
-    takeNextOrchestrationCommand(commandQueues).pipe(Effect.flatMap(runEnvelope)),
-  );
-  const workerFiber = yield* Effect.forkScoped(worker);
+  const worker = yield* makeKeyedDrainableWorker(runEnvelope, {
+    key: (envelope) => {
+      const aggregate = commandToAggregateRef(envelope.command);
+      return `${aggregate.aggregateKind}:${aggregate.aggregateId}`;
+    },
+    concurrency: ORCHESTRATION_COMMAND_CONCURRENCY,
+    capacity: ORCHESTRATION_COMMAND_QUEUE_CAPACITY + ORCHESTRATION_COMMAND_CONCURRENCY,
+    priority: commandPriority,
+  });
 
   const drain: OrchestrationEngineShape["drain"] = Effect.suspend(
     function awaitIdle(): Effect.Effect<void> {
@@ -1053,18 +1918,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               phase: "draining",
             },
     ).pipe(
-      Effect.andThen(
-        Effect.all(
-          [
-            Queue.interrupt(commandQueues.control),
-            Queue.interrupt(commandQueues.user),
-            Queue.interrupt(commandQueues.normal),
-            Queue.interrupt(commandQueues.wake),
-          ],
-          { discard: true },
-        ),
-      ),
-      Effect.andThen(Fiber.await(workerFiber).pipe(Effect.asVoid)),
+      Effect.andThen(worker.stop),
       Effect.andThen(drain),
       Effect.andThen(
         Ref.update(
@@ -1078,9 +1932,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     ),
   );
 
-  // Registered after the worker so LIFO finalization gracefully drains queued
-  // commands before forkScoped can interrupt the consumer. The event bus closes
-  // only after the worker has finished every durable publication.
+  // Registered after the workers so LIFO finalization drains accepted commands first; the event bus closes after durable publication.
   yield* Effect.addFinalizer(() => stop.pipe(Effect.andThen(PubSub.shutdown(eventPubSub))));
   yield* Effect.log("orchestration engine started").pipe(
     Effect.annotateLogs({ sequence: commandReadModel.snapshotSequence }),
@@ -1091,20 +1943,67 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   const readEventsThrough: OrchestrationEngineShape["readEventsThrough"] = (
     fromSequenceExclusive,
     throughSequenceInclusive,
+    limit = Number.MAX_SAFE_INTEGER,
+  ) => eventStore.readFromSequence(fromSequenceExclusive, limit, throughSequenceInclusive);
+  const readThreadEvents: OrchestrationEngineShape["readThreadEvents"] = (
+    threadId,
+    fromSequenceExclusive,
+    eventTypes,
   ) =>
-    eventStore.readFromSequence(
+    eventStore.readThreadEventsFromSequence(
+      threadId,
       fromSequenceExclusive,
-      Number.MAX_SAFE_INTEGER,
-      throughSequenceInclusive,
+      undefined,
+      undefined,
+      eventTypes,
     );
+  const readThreadEventsThrough: OrchestrationEngineShape["readThreadEventsThrough"] = (
+    threadId,
+    fromSequenceExclusive,
+    throughSequenceInclusive,
+    eventTypes,
+    limit = Number.MAX_SAFE_INTEGER,
+  ) =>
+    fromSequenceExclusive >= throughSequenceInclusive
+      ? Stream.empty
+      : eventStore.readThreadEventsFromSequence(
+          threadId,
+          fromSequenceExclusive,
+          limit,
+          throughSequenceInclusive,
+          eventTypes,
+        );
   const getEventHighWaterSequence = eventStore.getHighWaterSequence();
-  const subscribeDomainEvents: OrchestrationEngineShape["subscribeDomainEvents"] = PubSub.subscribe(
-    eventPubSub,
-  ).pipe(Effect.map((subscription) => Stream.fromEffectRepeat(PubSub.take(subscription))));
+  const getThreadTitleHighWaterSequence = (threadId: string) =>
+    eventStore.getThreadTitleHighWaterSequence(threadId);
+  const subscribeDomainEvents: OrchestrationEngineShape["subscribeDomainEvents"] =
+    eventPublicationLock.withPermits(1)(
+      Effect.gen(function* () {
+        // Capture the cursor atomically with attachment, so a publication cannot
+        // fall between the live subscription and its initial replay boundary.
+        const subscription = yield* PubSub.subscribe(eventPubSub);
+        let cursor = lastPublishedSequence;
+        return Stream.fromEffectRepeat(PubSub.take(subscription)).pipe(
+          Stream.flatMap((event) => {
+            if (event.sequence <= cursor) return Stream.empty;
+            const gap =
+              event.sequence > cursor + 1
+                ? eventStore
+                    .readFromSequence(cursor, Number.MAX_SAFE_INTEGER, event.sequence - 1)
+                    .pipe(Stream.orDie)
+                : Stream.empty;
+            return Stream.concat(gap, Stream.succeed(event)).pipe(
+              Stream.tap((delivered) =>
+                Effect.sync(() => {
+                  cursor = delivered.sequence;
+                }),
+              ),
+            );
+          }),
+        );
+      }),
+    );
 
-  // Compatibility bridge for older tests and out-of-tree callers. Production
-  // code should use ProjectionSnapshotQuery directly instead of depending on
-  // the command engine to own a hydrated read model.
   const getReadModel = () => Effect.sync(() => commandReadModel);
   const refreshCommandReadModel: OrchestrationEngineShape["refreshCommandReadModel"] = () =>
     maintenanceLock.withPermits(1)(refreshCommandReadModelFromProjectionState);
@@ -1115,39 +2014,62 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       const executionState = yield* Ref.make<CommandExecutionState>("queued");
       const envelope: CommandEnvelope = {
         command,
+        settleOnly: context?.settleOnly === true,
+        readLiveSteerTurn: context?.readLiveSteerTurn,
         attachmentPrincipal: context?.attachmentPrincipal ?? LOCAL_LOOPBACK_ATTACHMENT_PRINCIPAL,
         result,
         executionState,
         deadlineAtMs: Date.now() + ORCHESTRATION_DISPATCH_TIMEOUT_MS,
       };
       const nextIdle = yield* Deferred.make<void>();
-      const admission = yield* Ref.modify(
-        engineAdmissionState,
-        (current): readonly [OrchestrationCommandAdmissionDecision, EngineAdmissionState] => {
-          if (
-            current.phase === "draining" ||
-            current.phase === "stopped" ||
-            (current.phase === "quiescing" && !usesReservedCommandAdmission(command.type))
-          ) {
-            return [{ accepted: false, reason: "stopped" as const }, current] as const;
-          }
-          const decision = tryAdmitOrchestrationCommand({
-            queues: commandQueues,
-            envelope,
-            commandType: command.type,
-          });
-          if (!decision.accepted) {
-            return [decision, current] as const;
-          }
-          return [
-            decision,
-            {
-              ...current,
-              outstanding: current.outstanding + 1,
-              idle: current.outstanding === 0 ? nextIdle : current.idle,
-            },
-          ] as const;
-        },
+      const admission = yield* Effect.uninterruptible(
+        Ref.modify(
+          engineAdmissionState,
+          (current): readonly [OrchestrationCommandAdmissionDecision, EngineAdmissionState] => {
+            if (
+              current.phase === "draining" ||
+              current.phase === "stopped" ||
+              (current.phase === "quiescing" &&
+                !envelope.settleOnly &&
+                !isQuiescingCommandAdmissible(command.type))
+            ) {
+              return [{ accepted: false, reason: "stopped" as const }, current] as const;
+            }
+            const lane = envelope.settleOnly ? "control" : orchestrationCommandLane(command.type);
+            const limit =
+              lane === "control"
+                ? ORCHESTRATION_COMMAND_QUEUE_CAPACITY
+                : ORCHESTRATION_COMMAND_QUEUE_CAPACITY - ORCHESTRATION_COMMAND_CONTROL_RESERVE;
+            if (current.outstanding >= limit) {
+              return [{ accepted: false, reason: "overloaded" }, current] as const;
+            }
+            const decision = { accepted: true } as const;
+            return [
+              decision,
+              {
+                ...current,
+                outstanding: current.outstanding + 1,
+                idle: current.outstanding === 0 ? nextIdle : current.idle,
+              },
+            ] as const;
+          },
+        ).pipe(
+          Effect.flatMap((decision) =>
+            decision.accepted
+              ? worker.tryEnqueue(envelope).pipe(
+                  Effect.as(decision),
+                  Effect.catchTag("DrainableWorkerAdmissionError", (error) =>
+                    finishEnvelope.pipe(
+                      Effect.as({
+                        accepted: false,
+                        reason: error.reason === "overloaded" ? "overloaded" : "stopped",
+                      } as const),
+                    ),
+                  ),
+                )
+              : Effect.succeed(decision),
+          ),
+        ),
       );
       if (!admission.accepted) {
         return yield* new OrchestrationCommandAdmissionError({
@@ -1200,8 +2122,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       );
     });
 
-  // Used by the settings screen to rebuild local indexes without deleting chats.
-  const repairState: OrchestrationEngineShape["repairState"] = () =>
+  const runProjectionRepair: OrchestrationEngineShape["repairState"] = () =>
     maintenanceLock.withPermits(1)(
       Effect.gen(function* () {
         yield* Effect.log("repairing orchestration projection state");
@@ -1236,98 +2157,122 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           ),
         );
 
-        yield* resetDerivedProjectionState.pipe(
-          Effect.catchTag("SqlError", (sqlError) =>
+        const rebuild = resetDerivedProjectionState.pipe(
+          Effect.tapError((error) =>
             Effect.logError("failed to reset derived orchestration projection state").pipe(
-              Effect.annotateLogs({
-                cause: Cause.pretty(Cause.fail(sqlError)),
-              }),
-              Effect.tap(() =>
-                restoreDerivedProjectionState.pipe(
-                  Effect.catchCause(() =>
-                    Effect.logWarning(
-                      "failed to restore orchestration projection backup after reset failure",
-                    ),
-                  ),
-                ),
-              ),
-              Effect.flatMap(() =>
-                Effect.fail(
-                  new OrchestrationCommandInternalError({
-                    commandId: "repair-local-state",
-                    commandType: ORCHESTRATION_WS_METHODS.repairState,
-                    detail: "Failed to clear the local projection cache before rebuilding it.",
-                  }),
-                ),
-              ),
+              Effect.annotateLogs({ cause: Cause.pretty(Cause.fail(error)) }),
             ),
           ),
-        );
-
-        const rebuildResult = yield* Effect.exit(
-          projectionPipeline.bootstrap.pipe(
-            Effect.flatMap(() => verifyProjectionRepairFence(repairFence)),
-          ),
-        );
-        if (rebuildResult._tag === "Failure") {
-          const restoreResult = yield* Effect.exit(restoreDerivedProjectionState);
-          if (restoreResult._tag === "Failure") {
-            commandReadModel = previousCommandReadModel;
-            return yield* Effect.logError(
-              "failed to restore orchestration projection backup after rebuild failure",
-            ).pipe(
-              Effect.annotateLogs({
-                rebuildCause: Cause.pretty(rebuildResult.cause),
-                restoreCause: Cause.pretty(restoreResult.cause),
+          Effect.mapError(
+            () =>
+              new OrchestrationCommandInternalError({
+                commandId: "repair-local-state",
+                commandType: ORCHESTRATION_WS_METHODS.repairState,
+                detail: "Failed to clear the local projection cache before rebuilding it.",
               }),
-              Effect.flatMap(() =>
-                Effect.fail(
+          ),
+          Effect.andThen(projectionPipeline.bootstrap),
+          Effect.andThen(verifyProjectionRepairFence(repairFence)),
+          Effect.andThen(refreshCommandReadModelFromProjectionState),
+        );
+        // Cancellation may stop the rebuild, but the backup must be restored
+        // before the maintenance lock admits a reader or another repair.
+        return yield* Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            const rebuilt = yield* Effect.exit(restore(rebuild));
+            if (Exit.isFailure(rebuilt)) {
+              commandReadModel = previousCommandReadModel;
+              const restored = yield* Effect.exit(restoreDerivedProjectionState);
+              if (Exit.isFailure(restored)) {
+                yield* Effect.logError(
+                  "failed to restore orchestration projection backup after rebuild failure",
+                ).pipe(
+                  Effect.annotateLogs({
+                    rebuildCause: Cause.pretty(rebuilt.cause),
+                    restoreCause: Cause.pretty(restored.cause),
+                  }),
+                );
+                return yield* new OrchestrationCommandInternalError({
+                  commandId: "repair-local-state",
+                  commandType: ORCHESTRATION_WS_METHODS.repairState,
+                  detail:
+                    "Projection repair failed and its staged backup could not be restored. Restart Synara before retrying repair.",
+                });
+              }
+            }
+            yield* dropProjectionRepairBackup.pipe(Effect.catchCause(() => Effect.void));
+            if (Exit.isSuccess(rebuilt)) return rebuilt.value;
+            if (Cause.hasInterruptsOnly(rebuilt.cause)) return yield* Effect.interrupt;
+            yield* Effect.logError(
+              "failed to rebuild orchestration projections from event log",
+            ).pipe(Effect.annotateLogs({ cause: Cause.pretty(rebuilt.cause) }));
+            const error = Cause.findErrorOption(rebuilt.cause);
+            if (Option.isSome(error) && Schema.is(OrchestrationCommandInternalError)(error.value))
+              return yield* error.value;
+            return yield* new OrchestrationCommandInternalError({
+              commandId: "repair-local-state",
+              commandType: ORCHESTRATION_WS_METHODS.repairState,
+              detail: "Failed to rebuild local projections from the saved event history.",
+            });
+          }),
+        );
+      }).pipe(
+        // Replay can rewrite rows while cursors return to where they were, so no shell snapshot memoized during repair may be served.
+        (repair) => projectionSnapshotQuery.withShellSnapshotMemoSuspended?.(repair) ?? repair,
+      ),
+    );
+
+  const repairState: OrchestrationEngineShape["repairState"] = () =>
+    Effect.gen(function* () {
+      const nowMs = Date.now();
+      const lastSuccessMs = yield* Ref.get(lastSuccessfulProjectionRepairAtMs);
+      if (lastSuccessMs > 0 && nowMs - lastSuccessMs < PROJECTION_REPAIR_COOLDOWN_MS) {
+        yield* Effect.log(
+          "skipping orchestration projection repair (recent successful rebuild)",
+        ).pipe(
+          Effect.annotateLogs({
+            cooldownMs: PROJECTION_REPAIR_COOLDOWN_MS,
+            ageMs: nowMs - lastSuccessMs,
+          }),
+        );
+        return yield* maintenanceLock.withPermits(1)(refreshCommandReadModelFromProjectionState);
+      }
+
+      return yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const joinDeferred = yield* Deferred.make<
+            OrchestrationReadModel,
+            ProjectionRepairError
+          >();
+          const existing = yield* Ref.modify(
+            projectionRepairInFlight,
+            (current) => [current, current ?? joinDeferred] as const,
+          );
+          if (existing) {
+            yield* Effect.log("joining in-flight orchestration projection repair");
+            return yield* restore(Deferred.await(existing));
+          }
+
+          const exit = yield* Effect.exit(restore(runProjectionRepair()));
+          if (Exit.isSuccess(exit)) yield* Ref.set(lastSuccessfulProjectionRepairAtMs, Date.now());
+          const waiterExit =
+            Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
+              ? Exit.fail(
                   new OrchestrationCommandInternalError({
                     commandId: "repair-local-state",
                     commandType: ORCHESTRATION_WS_METHODS.repairState,
                     detail:
-                      "Projection repair failed and its staged backup could not be restored. Restart Synara before retrying repair.",
+                      "Projection repair was interrupted before it finished. Retry the repair.",
                   }),
-                ),
-              ),
-            );
-          }
-
-          commandReadModel = previousCommandReadModel;
-          yield* dropProjectionRepairBackup.pipe(Effect.catchCause(() => Effect.void));
-          const typedFailure = Cause.findErrorOption(rebuildResult.cause);
-          const repairError = Option.filter(
-            typedFailure,
-            (error): error is OrchestrationCommandInternalError =>
-              Schema.is(OrchestrationCommandInternalError)(error),
-          );
-          return yield* Effect.logError(
-            "failed to rebuild orchestration projections from event log",
-          ).pipe(
-            Effect.annotateLogs({
-              cause: Cause.pretty(rebuildResult.cause),
-            }),
-            Effect.flatMap(() =>
-              Effect.fail(
-                Option.getOrElse(
-                  repairError,
-                  () =>
-                    new OrchestrationCommandInternalError({
-                      commandId: "repair-local-state",
-                      commandType: ORCHESTRATION_WS_METHODS.repairState,
-                      detail: "Failed to rebuild local projections from the saved event history.",
-                    }),
-                ),
-              ),
-            ),
-          );
-        }
-
-        const snapshot = yield* refreshCommandReadModelFromProjectionState;
-        yield* dropProjectionRepairBackup.pipe(Effect.catchCause(() => Effect.void));
-        return snapshot;
-      }),
-    );
+                )
+              : exit;
+          yield* Deferred.done(joinDeferred, waiterExit);
+          yield* Ref.set(projectionRepairInFlight, null);
+          if (Exit.isFailure(exit)) return yield* Effect.failCause(exit.cause);
+          return exit.value;
+        }),
+      );
+    });
 
   return {
     quiesce,
@@ -1338,13 +2283,24 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     refreshCommandReadModel,
     readEvents,
     readEventsThrough,
+    readThreadEvents,
+    readThreadEventsThrough,
     getEventHighWaterSequence,
+    isAssistantTurnRemoved: (threadId, turnId) =>
+      Effect.suspend(() => {
+        // Only populate the shared memo under the writer lock. A lookup started
+        // before a rewind must never repopulate it after invalidation.
+        const cached = lastAssistantTurn.get(threadId);
+        return cached?.turnId === turnId
+          ? Effect.succeed(cached.removed)
+          : maintenanceLock.withPermits(1)(isAssistantTurnRemovedUnderLock(threadId, turnId));
+      }),
+    hasThreadStopAfter: (threadId, sequenceExclusive, turnId) =>
+      eventStore.hasThreadStopAfter(threadId, sequenceExclusive, turnId),
+    getThreadTitleHighWaterSequence,
     subscribeDomainEvents,
     dispatch,
     repairState,
-    // Each access creates a fresh PubSub subscription so that multiple
-    // consumers (Effect RPC, ProviderRuntimeIngestion, CheckpointReactor, etc.)
-    // each independently receive all domain events.
     get streamDomainEvents(): OrchestrationEngineShape["streamDomainEvents"] {
       return Stream.unwrap(subscribeDomainEvents);
     },
@@ -1354,4 +2310,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
 export const OrchestrationEngineLive = Layer.effect(
   OrchestrationEngineService,
   makeOrchestrationEngine,
-).pipe(Layer.provideMerge(ManagedAttachmentRepositoryLive));
+).pipe(
+  Layer.provide(ProjectionThreadMessageRepositoryLive),
+  Layer.provideMerge(ManagedAttachmentRepositoryLive),
+);

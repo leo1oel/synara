@@ -1,5 +1,19 @@
 import type { ThreadId } from "@synara/contracts";
 
+type TerminalRuntimeCleanup = (activeThreadIds: ReadonlySet<string>) => void;
+let cleanupRuntimes: TerminalRuntimeCleanup | undefined;
+
+export function registerTerminalRuntimeCleanup(cleanup: TerminalRuntimeCleanup): () => void {
+  cleanupRuntimes = cleanup;
+  return () => {
+    if (cleanupRuntimes === cleanup) cleanupRuntimes = undefined;
+  };
+}
+
+export function removeOrphanedTerminalRuntimes(activeThreadIds: ReadonlySet<string>): void {
+  cleanupRuntimes?.(activeThreadIds);
+}
+
 interface TerminalRetentionThread {
   id: ThreadId;
   deletedAt: string | null;

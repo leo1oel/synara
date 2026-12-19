@@ -1,9 +1,6 @@
-// FILE: deletedThreadClientReconciliation.ts
-// Purpose: Keeps thread-delete UI state responsive after the server accepts deletion.
-// Layer: Web orchestration helper
-// Exports: reconcileDeletedThreadFromClient, reconcileDeletedThreadsFromClient
-
 import type { ThreadId } from "@synara/contracts";
+import { useDiffRenderModeStore } from "../diffRenderModeStore";
+import { clearDeletedThreadComposerTurnSettlement } from "./composerTurnSettlement";
 
 interface DeletedThreadClientReconciliationInput {
   threadIds: ReadonlyArray<ThreadId>;
@@ -26,8 +23,7 @@ export function reconcileDeletedThreadFromClient(
   });
 }
 
-// Delete reconciliation is intentionally local-only; shell snapshots/events still own
-// authoritative refresh and can arrive stale while a delete is propagating.
+// Reconciliation is local-only; shell snapshots and events own authoritative refresh and can arrive stale while a delete propagates.
 export async function reconcileDeletedThreadsFromClient(
   input: DeletedThreadClientReconciliationInput,
 ): Promise<void> {
@@ -37,6 +33,8 @@ export async function reconcileDeletedThreadsFromClient(
   }
 
   for (const threadId of threadIds) {
+    useDiffRenderModeStore.getState().removeThread(threadId);
     input.removeDeletedThreadFromClientState(threadId);
+    await clearDeletedThreadComposerTurnSettlement(threadId);
   }
 }

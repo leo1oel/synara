@@ -1,8 +1,5 @@
-// FILE: agentActivity.logic.ts
-// Purpose: Derive compact transcript rows and full-detail models for agent activity.
-// Layer: Chat presentation helpers
-// Exports: agent activity detection, formatting, and timeline compaction
-
+import type { ProviderKind } from "@synara/contracts";
+import { t } from "~/i18n";
 import { normalizeCompactToolLabel } from "../../lib/toolCallLabel";
 import type { WorkLogEntry } from "../../session-logic";
 
@@ -20,6 +17,17 @@ export interface AgentActivityTimelineState {
 }
 
 const REASONING_GROUP_PREFIX = "agent-reasoning";
+const SUBAGENT_PROGRESS_GROUP_PREFIX = "subagent-progress";
+
+export function isSubagentProgressWorkEntry(
+  entry: Pick<WorkLogEntry, "subagentProgress">,
+): boolean {
+  return entry.subagentProgress !== undefined;
+}
+
+function subagentProgressTitle(entry: Pick<WorkLogEntry, "subagentProgress">): string {
+  return entry.subagentProgress?.title ?? t("chat:subagent");
+}
 
 export function isReasoningUpdateWorkEntry(
   entry: Pick<WorkLogEntry, "label" | "toolTitle">,
@@ -34,7 +42,7 @@ export function isReasoningUpdateWorkEntry(
 }
 
 export function isCodexActivityStatusWorkEntry(entry: WorkLogEntry): boolean {
-  if (isReasoningUpdateWorkEntry(entry)) {
+  if (isReasoningUpdateWorkEntry(entry) || entry.activityKind === "tool.summary") {
     return true;
   }
   const isStatusOnlyCommand =
@@ -44,24 +52,56 @@ export function isCodexActivityStatusWorkEntry(entry: WorkLogEntry): boolean {
   );
 }
 
+export function isPlainRuntimeNoticeWorkEntry(
+  entry: Pick<WorkLogEntry, "activityKind" | "nativeEventType" | "providerContextLifecycle">,
+): boolean {
+  return (
+    entry.activityKind === "auth.status" ||
+    (entry.activityKind === "runtime.warning" &&
+      entry.nativeEventType !== "background_tasks_changed" &&
+      entry.nativeEventType !== "monitor_event" &&
+      !entry.providerContextLifecycle)
+  );
+}
+
 export function isAgentActivityWorkEntry(entry: WorkLogEntry): boolean {
-  return entry.itemType === "collab_agent_tool_call" || isReasoningUpdateWorkEntry(entry);
+  return (
+    entry.itemType === "collab_agent_tool_call" ||
+    entry.activityKind === "tool.summary" ||
+    isReasoningUpdateWorkEntry(entry) ||
+    isSubagentProgressWorkEntry(entry)
+  );
+}
+
+export function isUnmappedProviderEventWorkEntry(
+  entry: Pick<WorkLogEntry, "activityKind">,
+): boolean {
+  return entry.activityKind === "provider.event.unmapped";
 }
 
 export function formatAgentActivityEntryTitle(entry: WorkLogEntry): string {
+  if (isSubagentProgressWorkEntry(entry)) {
+    return subagentProgressTitle(entry);
+  }
   if (isReasoningUpdateWorkEntry(entry)) {
     return "Reasoning";
   }
   const heading = normalizeCompactToolLabel(entry.toolTitle ?? entry.label).trim();
-  if (!heading) {
-    return entry.itemType === "collab_agent_tool_call" ? "Agent task" : "Activity";
+  if (heading) {
+    return capitalizePhrase(heading);
   }
-  return capitalizePhrase(heading);
+  if (isUnmappedProviderEventWorkEntry(entry) && entry.nativeEventType) {
+    return capitalizePhrase(entry.nativeEventType);
+  }
+  return entry.itemType === "collab_agent_tool_call" ? "Agent task" : "Activity";
 }
 
 export function formatAgentActivityEntryPreview(entry: WorkLogEntry): string | null {
   if (isReasoningUpdateWorkEntry(entry)) {
     return cleanReasoningProgressText(entry.preview ?? entry.detail ?? entry.label);
+  }
+  if (isSubagentProgressWorkEntry(entry)) {
+    return cleanReasoningProgressText(entry.preview ?? entry.detail);
   }
 
   if (entry.itemType === "collab_agent_tool_call") {
@@ -77,7 +117,7 @@ export function formatAgentActivityEntryPreview(entry: WorkLogEntry): string | n
 }
 
 export function formatAgentActivityEntrySummary(entry: WorkLogEntry): string | null {
-  if (isReasoningUpdateWorkEntry(entry)) {
+  if (isReasoningUpdateWorkEntry(entry) || isSubagentProgressWorkEntry(entry)) {
     return formatAgentActivityEntryPreview(entry);
   }
 
@@ -92,9 +132,20 @@ export function formatAgentActivityEntrySummary(entry: WorkLogEntry): string | n
   return normalizeOptionalText(entry.preview);
 }
 
+const activityTimelineByEntries = new WeakMap<
+  ReadonlyArray<WorkLogEntry>,
+  {
+    provider: ProviderKind | undefined;
+    state: AgentActivityTimelineState;
+  }
+>();
+
 export function deriveAgentActivityTimelineState(
   entries: ReadonlyArray<WorkLogEntry>,
+  provider?: ProviderKind,
 ): AgentActivityTimelineState {
+  const cached = activityTimelineByEntries.get(entries);
+  if (cached && cached.provider === provider) return cached.state;
   const timelineWorkEntries: WorkLogEntry[] = [];
   const detailById = new Map<string, AgentActivityDetail>();
   let pendingReasoningEntries: WorkLogEntry[] = [];
@@ -114,12 +165,15 @@ export function deriveAgentActivityTimelineState(
     const displayPreview =
       updateCount > 1
         ? latestPreview
-          ? `${updateCount} updates - ${latestPreview}`
-          : `${updateCount} updates`
+          ? `${t("lattice:updates", { count: updateCount })} - ${latestPreview}`
+          : t("lattice:updates", { count: updateCount })
         : latestPreview;
+    const { sequence: _latestSequence, ...latestContent } = latest;
     const displayEntry: WorkLogEntry = {
-      ...latest,
+      ...latestContent,
+      ...(first.sequence !== undefined ? { sequence: first.sequence } : {}),
       id: groupId,
+      createdAt: first.createdAt,
       label: "Reasoning trace",
       toolTitle: "Reasoning trace",
       tone: "tool",
@@ -130,11 +184,61 @@ export function deriveAgentActivityTimelineState(
     detailById.set(groupId, buildAgentActivityDetail(groupId, displayEntry, groupEntries));
   };
 
+  const subagentProgressGroups = new Map<string, { index: number; entries: WorkLogEntry[] }>();
+  const upsertSubagentProgressGroup = (entry: WorkLogEntry) => {
+    const key = `${entry.turnId ?? "no-turn"}\u001f${entry.subagentProgress!.toolUseId}\u001f${entry.subagentProgress!.invocationId ?? "legacy"}`;
+    const group = subagentProgressGroups.get(key);
+    const groupEntries = group ? [...group.entries, entry] : [entry];
+    const first = groupEntries[0]!;
+    const groupId = `${SUBAGENT_PROGRESS_GROUP_PREFIX}:${first.id}`;
+    const latestStep = findLatestPreview(groupEntries);
+    const outcome = entry.subagentProgress?.outcome;
+    const outcomeLabel =
+      outcome === "stopped" ? "Stopped" : outcome === "failed" ? "Failed" : undefined;
+    const latestPreview =
+      outcomeLabel !== undefined
+        ? latestStep
+          ? `${outcomeLabel} - ${latestStep}`
+          : outcomeLabel
+        : latestStep;
+    const displayPreview =
+      groupEntries.length > 1
+        ? latestPreview
+          ? `${t("lattice:updates", { count: groupEntries.length })} - ${latestPreview}`
+          : t("lattice:updates", { count: groupEntries.length })
+        : latestPreview;
+    const title = subagentProgressTitle(entry);
+    const displayEntry: WorkLogEntry = {
+      ...entry,
+      id: groupId,
+      createdAt: first.createdAt,
+      ...(first.sequence !== undefined ? { sequence: first.sequence } : {}),
+      label: title,
+      toolTitle: title,
+      tone: outcome === "failed" ? "error" : "info",
+      ...(displayPreview ? { preview: displayPreview, detail: displayPreview } : {}),
+    };
+    if (group) {
+      timelineWorkEntries[group.index] = displayEntry;
+      group.entries = groupEntries;
+    } else {
+      subagentProgressGroups.set(key, { index: timelineWorkEntries.length, entries: groupEntries });
+      timelineWorkEntries.push(displayEntry);
+    }
+    detailById.set(groupId, buildAgentActivityDetail(groupId, displayEntry, groupEntries));
+  };
+
   for (const entry of entries) {
-    // Legacy providers emit free-standing reasoning updates with no item id;
-    // keep compacting those. Canonical Codex reasoning carries toolCallId, so
-    // each completed provider item remains its own visible row.
+    if (isSubagentProgressWorkEntry(entry)) {
+      flushReasoningEntries();
+      upsertSubagentProgressGroup(entry);
+      continue;
+    }
     if (isReasoningUpdateWorkEntry(entry) && !entry.toolCallId) {
+      const previous = pendingReasoningEntries.at(-1);
+      if (previous && (previous.turnId ?? null) !== (entry.turnId ?? null)) {
+        flushReasoningEntries();
+      }
       pendingReasoningEntries.push(entry);
       continue;
     }
@@ -155,6 +259,7 @@ export function deriveAgentActivityTimelineState(
           toolTitle: "Reasoning trace",
           preview: reasoningPreview,
           tone: "tool" as const,
+          ...(provider === "codex" ? { codexReasoning: true as const } : {}),
         }
       : entry;
     timelineWorkEntries.push(displayEntry);
@@ -164,7 +269,9 @@ export function deriveAgentActivityTimelineState(
   }
 
   flushReasoningEntries();
-  return { timelineWorkEntries, detailById };
+  const state = { timelineWorkEntries, detailById };
+  activityTimelineByEntries.set(entries, { provider, state });
+  return state;
 }
 
 function buildAgentActivityDetail(
@@ -207,9 +314,7 @@ function cleanReasoningProgressText(value: string | undefined): string | null {
     return null;
   }
 
-  // Codex summaries are Markdown blocks such as
-  // `**Planning the implementation**\n\n<!-- -->`. Its compact UI label is the
-  // last readable line, with comments and lightweight Markdown removed.
+  // Codex summaries are Markdown blocks ending in an HTML comment; the compact label is the last readable line.
   const readableLines = value
     .replace(/<!--[\s\S]*?-->/gu, "")
     .split(/\r?\n/u)

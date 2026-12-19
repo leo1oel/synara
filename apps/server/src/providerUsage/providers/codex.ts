@@ -1,15 +1,15 @@
-// FILE: providerUsage/providers/codex.ts
-// Purpose: Live Codex (ChatGPT/OpenAI) usage fetcher. Reads the OAuth access token from the
-// Codex CLI auth.json (or the macOS keychain) read-only and calls the ChatGPT backend usage
-// endpoint, mapping rate-limit windows + credit balance into the shared snapshot shape.
-// Reference: openusage plugins/codex/plugin.js.
-
 import nodePath from "node:path";
 
 import type { ServerProviderUsageLimit, ServerProviderUsageLine } from "@synara/contracts";
 
-import { decodeKeychainJson, readJsonFile, readKeychainPassword } from "../credentials";
-import { fetchJson, isAuthFailureStatus } from "../http";
+import { createLogger } from "../../logger";
+import { codexResetCreditsForAccount, readCodexAccountUsage } from "../codexResetCredits";
+import {
+  credentialFingerprint,
+  decodeKeychainJson,
+  readJsonFile,
+  readKeychainPassword,
+} from "../credentials";
 import {
   asFiniteNumber,
   asRecord,
@@ -25,18 +25,45 @@ import {
 } from "../parse";
 import type { ProviderUsageContext, ProviderUsageFetcher } from "../types";
 
-const SOURCE = "codex-wham-usage";
-const USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
+const log = createLogger("provider-usage:codex");
 
-type CodexAuth = { kind: "oauth"; accessToken: string; accountId?: string } | { kind: "api-key" };
+const SOURCE = "codex-app-server";
+const KEYCHAIN_SERVICE = "Codex Auth";
+
+// The balance counts Codex credits, not dollars; OpenAI sells packs of 1,000 for $40, so dollars are an estimate at list price.
+const CREDIT_LIST_PRICE_USD = 0.04;
+
+const WINDOW_LABELS_BY_MINS: ReadonlyMap<number, string> = new Map([
+  [300, "5h"],
+  [10_080, "Weekly"],
+]);
+
+interface CodexOAuthState {
+  kind: "oauth";
+  accessToken: string;
+  refreshToken: string | undefined;
+  accountId: string | undefined;
+}
+
+type CodexAuth = CodexOAuthState | { kind: "api-key" };
 
 function authFilePaths(ctx: ProviderUsageContext): string[] {
   const paths: string[] = [];
+  const push = (value: string) => {
+    if (!paths.includes(value)) paths.push(value);
+  };
   if (ctx.env.CODEX_HOME) {
-    paths.push(nodePath.join(ctx.env.CODEX_HOME, "auth.json"));
+    push(nodePath.join(ctx.env.CODEX_HOME, "auth.json"));
   }
-  paths.push(nodePath.join(ctx.homeDir, ".config", "codex", "auth.json"));
-  paths.push(nodePath.join(ctx.homeDir, ".codex", "auth.json"));
+  if (ctx.isolateCredentials) {
+    return paths;
+  }
+  const configHome = ctx.env.XDG_CONFIG_HOME?.trim();
+  if (configHome) {
+    push(nodePath.join(configHome, "codex", "auth.json"));
+  }
+  push(nodePath.join(ctx.homeDir, ".config", "codex", "auth.json"));
+  push(nodePath.join(ctx.homeDir, ".codex", "auth.json"));
   return paths;
 }
 
@@ -49,8 +76,12 @@ function readCodexAuthRecord(
   const tokens = asRecord(record.tokens);
   const accessToken = asString(tokens?.access_token);
   if (accessToken) {
-    const accountId = asString(tokens?.account_id);
-    return { kind: "oauth", accessToken, ...(accountId ? { accountId } : {}) };
+    return {
+      kind: "oauth",
+      accessToken,
+      refreshToken: asString(tokens?.refresh_token),
+      accountId: asString(tokens?.account_id),
+    };
   }
   return asString(record.OPENAI_API_KEY) ? "api-key-only" : null;
 }
@@ -68,7 +99,13 @@ async function resolveCodexAuth(ctx: ProviderUsageContext): Promise<CodexAuth | 
     }
   }
 
-  const keychain = await readKeychainPassword({ service: "Codex Auth", platform: ctx.platform });
+  const keychain = ctx.isolateCredentials
+    ? null
+    : await readKeychainPassword({
+        service: KEYCHAIN_SERVICE,
+        platform: ctx.platform,
+        refresh: ctx,
+      });
   if (keychain) {
     const parsed = readCodexAuthRecord(asRecord(decodeKeychainJson(keychain)));
     if (parsed && parsed !== "api-key-only") {
@@ -82,71 +119,64 @@ async function resolveCodexAuth(ctx: ProviderUsageContext): Promise<CodexAuth | 
   return sawApiKeyOnly ? { kind: "api-key" } : null;
 }
 
-function resetFromWindow(
-  window: Record<string, unknown> | null,
-  nowMs: number,
-): string | undefined {
-  const explicit = isoFromUnixSeconds(window?.reset_at);
-  if (explicit) {
-    return explicit;
+function codexAuthCacheKey(ctx: ProviderUsageContext, auth: CodexAuth | null): string {
+  if (!auth) {
+    return `${ctx.homeDir}:none`;
   }
-  const after = asFiniteNumber(window?.reset_after_seconds);
-  if (after !== undefined && after > 0) {
-    return new Date(nowMs + after * 1000).toISOString();
+  if (auth.kind === "api-key") {
+    return `${ctx.homeDir}:api-key`;
   }
-  return undefined;
+  const stableIdentity = auth.accountId ?? auth.refreshToken ?? auth.accessToken;
+  return `${ctx.homeDir}:${credentialFingerprint(stableIdentity)}`;
 }
 
-export function parseCodexUsage(input: {
-  json: unknown;
-  headers?: Record<string, string>;
-  nowMs: number;
-}) {
+export function parseCodexUsage(input: { json: unknown; nowMs: number }) {
   const root = asRecord(input.json);
-  const headers = input.headers ?? {};
-  const rateLimit = asRecord(root?.rate_limit);
+  const rateLimit =
+    asRecord(asRecord(root?.rateLimitsByLimitId)?.codex) ?? asRecord(root?.rateLimits);
   const limits: ServerProviderUsageLimit[] = [];
   const usageLines: ServerProviderUsageLine[] = [];
 
   const pushWindow = (
-    label: string,
+    fallbackLabel: string,
     windowValue: unknown,
-    headerName: string,
     fallbackDurationMins: number,
   ): void => {
     const window = asRecord(windowValue);
     if (!window) {
       return;
     }
-    const usedPercent =
-      clampPercent(asFiniteNumber(headers[headerName])) ??
-      clampPercent(asFiniteNumber(window.used_percent));
-    const resetsAt = resetFromWindow(window, input.nowMs);
-    const windowSeconds = asFiniteNumber(window.limit_window_seconds);
-    const windowDurationMins =
-      windowSeconds !== undefined ? Math.round(windowSeconds / 60) : fallbackDurationMins;
+    const usedPercent = clampPercent(asFiniteNumber(window.usedPercent));
+    const resetsAt = isoFromUnixSeconds(window.resetsAt);
+    const windowDurationMins = asFiniteNumber(window.windowDurationMins) ?? fallbackDurationMins;
     if (usedPercent === undefined && !resetsAt) {
       return;
     }
+    // Some plans report only a weekly window in the primary slot, so label by reported duration.
     limits.push({
-      window: label,
+      window: WINDOW_LABELS_BY_MINS.get(windowDurationMins) ?? fallbackLabel,
       ...(usedPercent !== undefined ? { usedPercent } : {}),
       ...(resetsAt ? { resetsAt } : {}),
       windowDurationMins,
     });
   };
 
-  pushWindow("5h", rateLimit?.primary_window, "x-codex-primary-used-percent", 300);
-  pushWindow("Weekly", rateLimit?.secondary_window, "x-codex-secondary-used-percent", 10_080);
+  pushWindow("5h", rateLimit?.primary, 300);
+  pushWindow("Weekly", rateLimit?.secondary, 10_080);
 
-  const credits = asRecord(root?.credits);
-  const balance =
-    asFiniteNumber(headers["x-codex-credits-balance"]) ?? asFiniteNumber(credits?.balance);
-  if (balance !== undefined && (credits?.has_credits !== false || balance > 0)) {
-    usageLines.push({ label: "Credits", value: `${formatUsd(balance)} remaining` });
+  const credits = asRecord(rateLimit?.credits);
+  const balance = asFiniteNumber(credits?.balance);
+  if (
+    balance !== undefined &&
+    credits?.unlimited !== true &&
+    (credits?.hasCredits !== false || balance > 0)
+  ) {
+    const count = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(balance);
+    const estimate = formatUsd(balance * CREDIT_LIST_PRICE_USD);
+    usageLines.push({ label: "Credits", value: `${count} remaining (≈ ${estimate})` });
   }
 
-  const planType = asString(root?.plan_type);
+  const planType = asString(rateLimit?.planType);
   return buildSnapshot({
     provider: "codex",
     nowMs: input.nowMs,
@@ -154,56 +184,75 @@ export function parseCodexUsage(input: {
     source: SOURCE,
     limits,
     usageLines,
-    ...(planType ? { planName: titleCase(planType) } : {}),
+    ...(planType && planType !== "unknown" ? { planName: titleCase(planType) } : {}),
   });
 }
 
 export const codexUsageFetcher: ProviderUsageFetcher = {
   provider: "codex",
+  async cacheKey(ctx) {
+    return codexAuthCacheKey(ctx, await resolveCodexAuth(ctx));
+  },
+  async recoveryIdentity(ctx) {
+    if (ctx.env.OPENAI_API_KEY?.trim() || ctx.env.CODEX_API_KEY?.trim()) return null;
+    const auth = await resolveCodexAuth(ctx);
+    const accountId = auth?.kind === "oauth" ? auth.accountId?.trim() : undefined;
+    return accountId ? `codex-account:${accountId}` : null;
+  },
   async fetch(ctx) {
     const auth = await resolveCodexAuth(ctx);
     if (!auth) {
       return needsAuthSnapshot("codex", ctx.nowMs, SOURCE);
     }
     if (auth.kind === "api-key") {
-      return unsupportedSnapshot(
+      return apiKeySnapshot(ctx.nowMs);
+    }
+
+    let usage: Awaited<ReturnType<typeof readCodexAccountUsage>>;
+    try {
+      usage = await readCodexAccountUsage({
+        binaryPath: ctx.codexBinaryPath,
+        env: ctx.env,
+        cwd: ctx.homeDir,
+      });
+    } catch (cause) {
+      log.warn("codex app-server usage read unavailable", {
+        message: cause instanceof Error ? cause.message : String(cause),
+      });
+      return errorSnapshot("codex", ctx.nowMs, SOURCE, "Could not read usage from the Codex CLI.");
+    }
+
+    const account = asRecord(asRecord(usage.account)?.account);
+    if (!account) {
+      return needsAuthSnapshot("codex", ctx.nowMs, SOURCE);
+    }
+    if (account.type !== "chatgpt") {
+      return apiKeySnapshot(ctx.nowMs);
+    }
+
+    const reportedAccountId = asString(asRecord(usage.rateLimits)?.accountId);
+    if (auth.accountId && reportedAccountId && reportedAccountId !== auth.accountId) {
+      // The login changed between reading auth.json and the CLI's read; never cache another account's usage under this key.
+      log.warn("codex usage reported a different account than the stored login");
+      return errorSnapshot(
         "codex",
         ctx.nowMs,
         SOURCE,
-        "Codex API-key auth has no usage endpoint. Sign in with ChatGPT to see usage.",
+        "The Codex account changed during the usage check; retrying shortly.",
       );
     }
 
-    try {
-      const result = await fetchJson({
-        service: "provider-usage-codex",
-        url: USAGE_URL,
-        allowedOrigins: [new URL(USAGE_URL).origin],
-        headers: {
-          Authorization: `Bearer ${auth.accessToken}`,
-          Accept: "application/json",
-          "User-Agent": "Synara",
-          ...(auth.accountId ? { "ChatGPT-Account-Id": auth.accountId } : {}),
-        },
-      });
-      if (isAuthFailureStatus(result.status)) {
-        return needsAuthSnapshot("codex", ctx.nowMs, SOURCE);
-      }
-      if (!result.ok) {
-        return errorSnapshot(
-          "codex",
-          ctx.nowMs,
-          SOURCE,
-          `Codex usage request failed (${result.status}).`,
-        );
-      }
-      return parseCodexUsage({
-        json: result.json,
-        headers: Object.fromEntries(result.headers),
-        nowMs: ctx.nowMs,
-      });
-    } catch {
-      return errorSnapshot("codex", ctx.nowMs, SOURCE, "Could not reach the Codex usage endpoint.");
-    }
+    const snapshot = parseCodexUsage({ json: usage.rateLimits, nowMs: ctx.nowMs });
+    const resetCredits = codexResetCreditsForAccount(usage.rateLimits, auth.accountId);
+    return resetCredits ? { ...snapshot, resetCredits } : snapshot;
   },
 };
+
+function apiKeySnapshot(nowMs: number) {
+  return unsupportedSnapshot(
+    "codex",
+    nowMs,
+    SOURCE,
+    "Codex API-key auth has no usage endpoint. Sign in with ChatGPT to see usage.",
+  );
+}

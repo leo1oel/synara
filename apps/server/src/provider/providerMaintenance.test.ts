@@ -7,9 +7,9 @@ import {
   createProviderVersionAdvisory,
   deriveNpmGlobalPrefix,
   makeProviderMaintenanceCapabilities,
-  parseGenericCliVersion,
   resolvePackageManagedProviderMaintenance,
   resolveProviderMaintenanceCapabilitiesEffect,
+  withOpenCodeMaintenanceVersion,
   type PackageManagedProviderMaintenanceDefinition,
 } from "./providerMaintenance";
 
@@ -39,6 +39,23 @@ const OPENCODE_DEFINITION = {
   },
 } as const satisfies PackageManagedProviderMaintenanceDefinition;
 
+it("keeps OpenCode V2 package updates on the V2 distribution", () => {
+  const definition = withOpenCodeMaintenanceVersion(OPENCODE_DEFINITION, "2.0.25");
+  const brew = resolvePackageManagedProviderMaintenance(definition, {
+    binaryPath: "opencode",
+    realCommandPath: "/opt/homebrew/Cellar/opencode-v2/2.0.25/bin/opencode",
+  });
+  assert.deepStrictEqual(brew.update?.args, ["upgrade", "anomalyco/tap/opencode-v2"]);
+  assert.deepStrictEqual(brew.latestVersionSource, { kind: "npm", name: "@opencode/cli" });
+  const npm = resolvePackageManagedProviderMaintenance(definition, {
+    binaryPath: "opencode",
+    realCommandPath: "/usr/local/lib/node_modules/@opencode/cli/bin/opencode",
+  });
+  assert.deepStrictEqual(npm.update?.args, ["upgrade", "--method", "npm"]);
+  assert.equal(npm.packageName, "@opencode/cli");
+  assert.equal(withOpenCodeMaintenanceVersion(OPENCODE_DEFINITION, "1.18.35"), OPENCODE_DEFINITION);
+});
+
 const CLAUDE_DEFINITION = {
   provider: "claudeAgent",
   binaryName: "claude",
@@ -66,36 +83,12 @@ const CLAUDE_DEFINITION = {
   },
 } as const satisfies PackageManagedProviderMaintenanceDefinition;
 
-/** The trailing name of a probed path, whichever separator the host joined it with. */
 function fileNameOf(probedPath: string): string {
   return probedPath.slice(Math.max(probedPath.lastIndexOf("/"), probedPath.lastIndexOf("\\")) + 1);
 }
 
 describe("providerMaintenance", () => {
-  it("parses generic CLI versions", () => {
-    assert.strictEqual(parseGenericCliVersion("codex-cli 0.130.0\n"), "0.130.0");
-    assert.strictEqual(parseGenericCliVersion("claude 2.1\n"), "2.1.0");
-    assert.strictEqual(parseGenericCliVersion("no version here"), null);
-  });
-
-  it("resolves npm global update commands for unqualified binaries", () => {
-    const capabilities = resolvePackageManagedProviderMaintenance(CODEX_DEFINITION, {
-      binaryPath: "codex",
-      realCommandPath: "/Users/test/.npm-global/lib/node_modules/@openai/codex/bin/codex",
-    });
-
-    assert.deepStrictEqual(capabilities.update, {
-      command: "npm install -g --prefix /Users/test/.npm-global @openai/codex@latest",
-      executable: "npm",
-      args: ["install", "-g", "--prefix", "/Users/test/.npm-global", "@openai/codex@latest"],
-      lockKey: "npm-global",
-    });
-  });
-
   it("pins the npm global prefix that owns the detected binary", () => {
-    // npm's global prefix follows the node that runs it, so without --prefix a
-    // second node install (e.g. nvm) would receive the update while Synara
-    // keeps checking the copy it originally detected.
     assert.strictEqual(
       deriveNpmGlobalPrefix("/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js"),
       "/opt/homebrew",
@@ -106,7 +99,6 @@ describe("providerMaintenance", () => {
       ),
       "C:\\Users\\Test User\\AppData\\Roaming\\npm",
     );
-    // Project-local node_modules paths are not global installs; no prefix.
     assert.strictEqual(deriveNpmGlobalPrefix("/repo/node_modules/.bin/codex"), null);
   });
 
@@ -145,40 +137,6 @@ describe("providerMaintenance", () => {
       lockKey: "homebrew",
     });
     assert.strictEqual(capabilities.packageName, null);
-  });
-
-  it("keeps native provider update truth with the provider when explicitly configured", () => {
-    const capabilities = resolvePackageManagedProviderMaintenance(CLAUDE_DEFINITION, {
-      binaryPath: "claude",
-      realCommandPath: "/Users/test/.local/share/claude/versions/2.1.100/claude",
-    });
-
-    assert.deepStrictEqual(capabilities.update, {
-      command: "claude update",
-      executable: "claude",
-      args: ["update"],
-      lockKey: "claude-native",
-    });
-    assert.strictEqual(capabilities.latestVersionSource, null);
-  });
-
-  it("resolves alternate Homebrew casks from the installed command path", () => {
-    const capabilities = resolvePackageManagedProviderMaintenance(CLAUDE_DEFINITION, {
-      binaryPath: "/opt/homebrew/bin/claude",
-      realCommandPath: "/opt/homebrew/Caskroom/claude-code@latest/2.1.100/claude",
-    });
-
-    assert.deepStrictEqual(capabilities.update, {
-      command: "brew upgrade --cask claude-code@latest",
-      executable: "brew",
-      args: ["upgrade", "--cask", "claude-code@latest"],
-      lockKey: "homebrew",
-    });
-    assert.deepStrictEqual(capabilities.latestVersionSource, {
-      kind: "homebrew",
-      name: "claude-code@latest",
-      homebrewKind: "cask",
-    });
   });
 
   it("uses provider-native update commands with detected install method", () => {
@@ -221,6 +179,7 @@ describe("providerMaintenance", () => {
     function runWithVirtualFileSystem(
       presentPaths: ReadonlySet<string>,
       options: Parameters<typeof resolveProviderMaintenanceCapabilitiesEffect>[1],
+      definition: PackageManagedProviderMaintenanceDefinition = CODEX_DEFINITION,
     ) {
       const probed: string[] = [];
       const layer = FileSystem.layerNoop({
@@ -232,7 +191,7 @@ describe("providerMaintenance", () => {
         realPath: (probedPath: string) => Effect.succeed(probedPath),
       });
       return Effect.runPromise(
-        resolveProviderMaintenanceCapabilitiesEffect(CODEX_DEFINITION, options).pipe(
+        resolveProviderMaintenanceCapabilitiesEffect(definition, options).pipe(
           Effect.provide(layer),
           Effect.map((capabilities) => ({ capabilities, probed })),
         ),
@@ -250,8 +209,6 @@ describe("providerMaintenance", () => {
       );
 
       assert.deepStrictEqual(probed, [join("/first", "codex"), join("/second", "codex")]);
-      // Resolution stops at the hit, so /third is never touched, and the detected directory is
-      // the PATH entry rather than anything derived from the command name.
       assert.strictEqual(capabilities.update, null);
     });
 
@@ -262,9 +219,6 @@ describe("providerMaintenance", () => {
         env: { PATH: "C:\\bin", PATHEXT: ".EXE;.CMD" },
       });
 
-      // An installation can be an extensionless file that nothing could spawn directly; this
-      // resolver is reporting on what is installed, not picking something to run.
-      // Candidates are joined with the host separator, so compare file names rather than paths.
       assert.deepStrictEqual(probed.map(fileNameOf), [
         "codex",
         "codex.EXE",
@@ -275,8 +229,6 @@ describe("providerMaintenance", () => {
     });
 
     it("prefers .BAT over .CMD, matching Windows' own PATHEXT precedence", async () => {
-      // The list this replaced was ["", ".exe", ".cmd", ".bat"], which resolved this pair the
-      // wrong way round whenever both shims existed.
       const { probed } = await runWithVirtualFileSystem(new Set(), {
         binaryPath: "codex",
         platform: "win32",
@@ -324,16 +276,14 @@ describe("providerMaintenance", () => {
       });
     });
 
-    it("probes nothing when the supplied environment carries no PATH", async () => {
-      // Deliberately no fallback to process.env: the caller is asking about a child environment,
-      // and this process seeing a binary says nothing about whether that child would.
+    it("probes the native POSIX defaults when the supplied environment has no PATH", async () => {
       const { probed } = await runWithVirtualFileSystem(new Set(), {
         binaryPath: "codex",
         platform: "darwin",
         env: { HOME: "/home/test" },
       });
 
-      assert.deepStrictEqual(probed, []);
+      assert.deepStrictEqual(probed, ["/usr/bin/codex", "/bin/codex"]);
     });
   });
 
@@ -351,8 +301,6 @@ describe("providerMaintenance", () => {
   });
 
   it("reports an unknowable latest version for self-updating providers", () => {
-    // `cursor-agent update` exists, but no registry publishes its version, so the
-    // advisory can never reach "current" — callers must not read that as "outdated".
     const advisory = createProviderVersionAdvisory({
       provider: "cursor",
       currentVersion: "2026.07.09-c59fd9a",

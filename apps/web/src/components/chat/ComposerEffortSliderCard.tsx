@@ -1,0 +1,209 @@
+import type {
+  ProviderInstanceId,
+  ProviderKind,
+  ProviderModelDescriptor,
+  ThreadId,
+} from "@synara/contracts";
+import { type ReactNode, useState } from "react";
+
+import { ChevronRightIcon, ResetIcon } from "~/lib/icons";
+import { cn } from "~/lib/utils";
+import type { ProviderOptions } from "../../providerModelOptions";
+import { MenuSub, MenuSubTriggerBase } from "../ui/menu";
+import { Slider } from "../ui/slider";
+import type { FastModeNotice } from "~/lib/fastModeState";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import {
+  getComposerTraitSelection,
+  planComposerEffortChange,
+  resolveComposerEffortLadderIndex,
+  resolveComposerTraitStatusLabel,
+  supportsComposerFastModeControl,
+} from "./composerTraits";
+import { localizeModelPickerLabel } from "./modelPickerLabels";
+import { FastModeToggle } from "./TraitsPicker";
+import { ComposerUltrafastMenu } from "./ComposerUltrafastMenu";
+import { stepEffortLadderIndex } from "./ComposerEffortBars.logic";
+import { useComposerTraitCommit } from "./useComposerTraitCommit";
+import { useEffortWheelStep } from "./useEffortWheelStep";
+import { t, useTranslation } from "~/i18n";
+
+type ComposerEffortSliderCardProps = {
+  provider: ProviderKind;
+  providerInstanceId?: ProviderInstanceId | null | undefined;
+  threadId: ThreadId;
+  model: string | null | undefined;
+  modelLabel?: string;
+  runtimeModel?: ProviderModelDescriptor | undefined;
+  modelOptions: ProviderOptions | null | undefined;
+  prompt: string;
+  onPromptChange: (prompt: string) => void;
+  renderModelSubmenuPopup?: (onAfterSelection: () => void) => ReactNode;
+  fastModeNotice?: FastModeNotice | null | undefined;
+};
+
+const CARD_ICON_BUTTON_CLASS_NAME =
+  "flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-[color-mix(in_srgb,var(--foreground)_6%,transparent)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--color-border-focus)]/60 disabled:pointer-events-none disabled:opacity-35";
+
+export function ComposerEffortSliderCard(props: ComposerEffortSliderCardProps) {
+  const { t } = useTranslation();
+
+  const { provider, threadId, model, modelOptions, prompt, onPromptChange } = props;
+  const [modelListOpen, setModelListOpen] = useState(false);
+  const selection = getComposerTraitSelection(
+    provider,
+    model,
+    prompt,
+    modelOptions,
+    props.runtimeModel,
+    t,
+  );
+  const { effortLevels, defaultEffort, effort, fastModeEnabled, ultrathinkPromptControlled } =
+    selection;
+  const supportsFastMode = supportsComposerFastModeControl(selection);
+  const commitTrait = useComposerTraitCommit({
+    threadId,
+    provider,
+    providerInstanceId: props.providerInstanceId,
+    model,
+    modelOptions,
+  });
+
+  const ladderIndex = resolveComposerEffortLadderIndex(selection);
+  const activeLevel = effortLevels[ladderIndex];
+  const statusLabel = localizeModelPickerLabel(
+    t,
+    resolveComposerTraitStatusLabel(selection) ??
+      activeLevel?.label ??
+      t("chat:traitsPicker_effort"),
+  );
+  const effortIsDefault = ultrathinkPromptControlled || effort === defaultEffort;
+  const speedIsDefault = !fastModeEnabled && !selection.ultrafastModeEnabled;
+  const canReset = !speedIsDefault || !effortIsDefault;
+
+  const lastIndex = Math.max(effortLevels.length - 1, 0);
+
+  const handleSliderChange = (nextIndex: number) => {
+    if (nextIndex === ladderIndex) return;
+    const nextLevel = effortLevels[nextIndex];
+    if (!nextLevel) return;
+    const plan = planComposerEffortChange({ provider, selection, prompt, value: nextLevel.value });
+    if (!plan) return;
+    if (plan.kind === "prompt") {
+      onPromptChange(plan.prompt);
+      return;
+    }
+    commitTrait(plan.patch);
+  };
+
+  const sliderWheelRef = useEffortWheelStep<HTMLDivElement>({
+    disabled: ultrathinkPromptControlled,
+    onStep: (direction) => {
+      const nextIndex = stepEffortLadderIndex(ladderIndex, direction, effortLevels.length);
+      if (nextIndex !== null) handleSliderChange(nextIndex);
+    },
+  });
+
+  const handleReset = () => {
+    const effortPlan =
+      defaultEffort && !effortIsDefault
+        ? planComposerEffortChange({ provider, selection, prompt, value: defaultEffort })
+        : null;
+    commitTrait({
+      ...(effortPlan?.kind === "options" ? effortPlan.patch : {}),
+      ...(!speedIsDefault ? { fastMode: false } : {}),
+    });
+  };
+
+  return (
+    <div className="px-1 pt-0.5 pb-1" data-slot="effort-slider-card">
+      <div className="grid grid-cols-[1.5rem_minmax(0,1fr)_1.5rem] items-center gap-1">
+        {selection.supportsUltrafastMode ? (
+          <ComposerUltrafastMenu
+            compact
+            selection={selection}
+            runtimeModel={props.runtimeModel}
+            onChange={commitTrait}
+          />
+        ) : supportsFastMode ? (
+          <FastModeToggle
+            tone="accent"
+            enabled={fastModeEnabled}
+            notice={props.fastModeNotice}
+            onToggle={() => commitTrait({ fastMode: !fastModeEnabled })}
+          />
+        ) : (
+          <span aria-hidden="true" className="size-6" />
+        )}
+        {props.modelLabel && props.renderModelSubmenuPopup ? (
+          <MenuSub open={modelListOpen} onOpenChange={setModelListOpen}>
+            <MenuSubTriggerBase
+              openOnHover={false}
+              className="flex min-w-0 cursor-default select-none flex-col items-center justify-center rounded-lg px-2 py-0.5 text-center leading-snug outline-none transition-colors data-highlighted:bg-[var(--color-background-button-secondary-hover)] data-popup-open:bg-[var(--color-background-button-secondary-hover)]"
+            >
+              <span className="relative inline-block whitespace-nowrap font-medium text-ui text-[var(--color-text-accent)]">
+                {statusLabel}
+                <ChevronRightIcon
+                  aria-hidden="true"
+                  className="absolute top-1/2 left-full ml-0.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+                />
+              </span>
+              <span className="max-w-full truncate text-ui-sm text-muted-foreground">
+                {props.modelLabel}
+              </span>
+            </MenuSubTriggerBase>
+            {props.renderModelSubmenuPopup(() => setModelListOpen(false))}
+          </MenuSub>
+        ) : (
+          <span className="truncate text-center font-medium text-ui text-[var(--color-text-accent)]">
+            {statusLabel}
+          </span>
+        )}
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <button
+                type="button"
+                aria-label={t("chat:resetEffortAndSpeed")}
+                disabled={!canReset}
+                className={cn(
+                  CARD_ICON_BUTTON_CLASS_NAME,
+                  "text-[var(--color-text-foreground-tertiary)] hover:text-[var(--color-text-foreground)]",
+                )}
+                onClick={handleReset}
+              />
+            }
+          >
+            <ResetIcon aria-hidden="true" className="size-3.5" />
+          </TooltipTrigger>
+          <TooltipPopup side="top" variant="picker">
+            {t("chat:resetToDefaults")}
+          </TooltipPopup>
+        </Tooltip>
+      </div>
+      <div ref={sliderWheelRef} className="mt-1 px-0.5">
+        <Slider
+          value={ladderIndex}
+          min={0}
+          max={lastIndex}
+          step={1}
+          size="large"
+          showStepMarks
+          magnetic
+          disabled={ultrathinkPromptControlled}
+          aria-label={t("chat:reasoningEffort")}
+          getAriaValueText={(index) => {
+            const label = effortLevels[index]?.label;
+            return label === undefined ? String(index) : localizeModelPickerLabel(t, label);
+          }}
+          onValueChange={handleSliderChange}
+        />
+      </div>
+      {ultrathinkPromptControlled ? (
+        <div className="px-1 pt-1 text-[var(--color-text-foreground-tertiary)] text-ui leading-snug">
+          {t("chat:traitsPicker_removeUltrathink")}
+        </div>
+      ) : null}
+    </div>
+  );
+}

@@ -1,9 +1,6 @@
-// FILE: localFolderMentions.ts
-// Purpose: Centralize the composer rules for entering local-folder mention browsing.
-// Layer: Web composer helper
-// Exports: local mention constants plus query/root helpers used by ChatView and command menus.
-
 export const LOCAL_FOLDER_MENTION_NAME = "local";
+
+const UNC_SHARE_ROOT_PATTERN = /^(\\\\[^\\/]+[\\/][^\\/]+)(?:[\\/]|$)/;
 
 export function matchesLocalFolderMentionShortcut(query: string): boolean {
   const normalizedQuery = query.trim().toLowerCase();
@@ -17,6 +14,7 @@ export function isLocalFolderMentionQuery(query: string): boolean {
   const normalizedQuery = query.trim();
   if (normalizedQuery.startsWith("/")) return true;
   if (/^[A-Za-z]:[\\/]/.test(normalizedQuery)) return true;
+  if (UNC_SHARE_ROOT_PATTERN.test(normalizedQuery)) return true;
   if (normalizedQuery.startsWith("~/") || normalizedQuery.startsWith("~\\")) return true;
   return false;
 }
@@ -39,6 +37,11 @@ export function getLocalFolderBrowseRootPath(
     return windowsRootMatch[0].replace(/\//g, "\\");
   }
 
+  const uncShareRootMatch = UNC_SHARE_ROOT_PATTERN.exec(normalizedHomeDir);
+  if (uncShareRootMatch?.[1]) {
+    return `${uncShareRootMatch[1].replace(/\//g, "\\")}\\`;
+  }
+
   if (normalizedHomeDir.startsWith("/")) {
     return "/";
   }
@@ -46,11 +49,6 @@ export function getLocalFolderBrowseRootPath(
   return normalizedHomeDir;
 }
 
-/**
- * Expand a leading `~` / `~/` / `~\` into the configured home directory.
- * Returns the input unchanged when the path does not start with `~` or when
- * homeDir is missing (so the caller can surface "unavailable" states).
- */
 export function expandLocalFolderPath(value: string, homeDir: string | null | undefined): string {
   if (!value) return value;
   const normalizedHomeDir = homeDir?.trim() ?? "";

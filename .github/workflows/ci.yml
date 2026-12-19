@@ -1,191 +1,639 @@
+# Independent feedback lanes; the quality job only aggregates results.
+# No lane waits on another: each detects docs-only changes itself.
+# Each execution lane checks its budget when its work succeeds (.github/CI.md).
+# Install scope/cache decisions and measured tradeoffs: .github/CI.md.
+# Stable browser coverage blocks PRs; geometry quarantine stays nightly.
 name: CI
 
 on:
   pull_request:
+  merge_group:
   push:
     branches:
       - main
 
+permissions:
+  contents: read
+
+# Stale runs cancelled by a newer push show the gate red, not grey. Main never cancels.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+# Single heap ceiling for every Node lane (typecheck OOM fix): set once here
+# instead of per job so a future bump cannot miss a lane.
+env:
+  NODE_OPTIONS: --max-old-space-size=4096
+  # Runner images can ship different Node patches. Use one compiler cache namespace.
+  SYNARA_CI_NODE_VERSION: "24.22.3"
+
 jobs:
-  quality:
-    name: Format, Lint, Typecheck, Test, Browser Test, Build
+  # Root + scripts dependencies suffice for every static check and release smoke.
+  # Never wait for the changes job to report formatting or lint failures.
+  # Steps every lane repeats are anchored on first use (&name) and reused
+  # as aliases (*name). The budget each lane's last step enforces is job env.
+  static-fast:
+    name: Static Checks (fast)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 4
+    env:
+      CI_JOB_BUDGET_SECONDS: "75"
     steps:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: package.json
+      # The budget clock starts after checkout: a clone that stalls on GitHub's
+      # side is not the lane being slow. The job timeout still bounds it.
+      - &job-clock
+        name: Start job clock
+        shell: bash
+        run: echo "CI_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
 
-      - name: Setup Node
-        uses: actions/setup-node@v6
+      - name: Setup workspace
+        uses: ./.github/actions/setup-workspace
         with:
-          node-version-file: package.json
+          scope: "static"
 
-      - name: Cache Bun and Turbo
-        uses: actions/cache@v5
+      - name: Verify CI contracts
+        run: node --test .github/scripts/ci-contracts.test.mjs .github/scripts/ci-audit.test.mjs .github/scripts/pr-labels.test.mjs
+
+      # Independent checks share the installed workspace; parallel waits for all
+      # of them and fails the lane if any check fails, with separate step logs.
+      - parallel:
+          - name: Verify Synara identity
+            run: bun run brand:check
+
+          - name: Verify Windows runtime boundary
+            run: bun run windows-runtime:check
+
+          - name: Verify localization catalogs and report UI coverage
+            run: bun run i18n:coverage
+
+          - name: Format
+            run: bun run fmt:check
+
+          - name: Lint
+            run: bun run lint
+
+          - name: Exercise release-only workflow steps
+            run: node scripts/release-smoke.ts
+
+      - &job-budget
+        name: Enforce job budget
+        run: node .github/scripts/job-budget.mjs
+
+  static-typecheck:
+    name: Static Checks (typecheck)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      CI_JOB_BUDGET_SECONDS: "135"
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        # The lineage check needs release tags and their migration manifests.
         with:
-          path: |
-            ~/.bun/install/cache
-            .turbo
-          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}-${{ hashFiles('turbo.json') }}
-          restore-keys: |
-            ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}-
+          fetch-depth: 0
+          filter: blob:none
 
-      - name: Cache Playwright browsers
-        uses: actions/cache@v5
+      - *job-clock
+
+      # Docs-only changes skip the rest of this lane. The lane decides for itself,
+      # so it starts with the run instead of after a separate filter job.
+      - &detect-changes
+        name: Detect code changes
+        id: changes
+        run: node .github/scripts/detect-code-changes.mjs
+
+      # The single saver for the shared full Linux node_modules key: every other
+      # full lane restores only, so a miss is archived once instead of per lane.
+      - name: Setup workspace
+        if: steps.changes.outputs.code == 'true'
+        uses: ./.github/actions/setup-workspace
         with:
-          path: ~/.cache/ms-playwright
-          key: ${{ runner.os }}-playwright-${{ hashFiles('bun.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-playwright-
+          save-modules: "true"
 
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+      - parallel:
+          # The two compilers compete for cores, so run their checks in order.
+          - name: Typecheck and Effect diagnostics
+            if: steps.changes.outputs.code == 'true'
+            shell: bash
+            run: |
+              node scripts/typecheck.ts --only=types
+              node scripts/typecheck.ts --only=effect
+
+          - name: Verify released migration lineage
+            if: steps.changes.outputs.code == 'true'
+            run: |
+              test -n "$(git tag --list 'v[0-9]*')" || { echo "::error::Release tags are missing; lineage cannot be verified."; exit 1; }
+              node scripts/check-migration-lineage.ts
+
+      - *job-budget
+
+  # Use three independent server runners, each with one Vitest worker per CPU.
+  # The measured native 3-way split lowers the slowest shard without changing
+  # collected tests. Server and web unit jobs pre-bundle the contracts from
+  # source in each Vitest invocation, without a separate package build.
+  unit:
+    name: Unit Tests (${{ matrix.pkg }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    env:
+      CI_JOB_BUDGET_SECONDS: ${{ matrix.budget }}
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+    strategy:
+      # Deliberate non-default: one shard's failure must not cancel the other
+      # shards, so every lane reports complete signal for the gate.
+      fail-fast: false
+      matrix:
+        include:
+          - pkg: core
+            filters: "--filter=@synara/contracts --filter=@synara/shared --filter=@synara/scripts --filter=@synara/desktop --filter=@synara/analytics"
+            test-args: ""
+            # Replays the hot-path compiler guard's events for unchanged modules
+            # (apps/web/src/test/compilerEventCache.ts); edited ones compile.
+            web-transform-cache: "unit-core-compiler"
+            budget: 240
+          - pkg: web
+            filters: "--filter=@synara/web"
+            test-args: "--config=vitest.unit.ci.config.ts --project=web --project=web-local-time"
+            scope: "web"
+            save-modules: "true"
+            budget: 240
+          # Server lane tests the CLI package (package name @synara/cli).
+          - pkg: server 1/3
+            filters: "--filter=@synara/cli"
+            test-args: "--config=vitest.unit.ci.config.ts --shard=1/3"
+            scope: "server"
+            save-modules: "true"
+            budget: 210
+          - pkg: server 2/3
+            filters: "--filter=@synara/cli"
+            test-args: "--config=vitest.unit.ci.config.ts --shard=2/3"
+            scope: "server"
+            budget: 210
+          - pkg: server 3/3
+            filters: "--filter=@synara/cli"
+            test-args: "--config=vitest.unit.ci.config.ts --shard=3/3"
+            scope: "server"
+            budget: 210
+    steps:
+      # Compare the checked-out merge with its actual first parent locally.
+      - &checkout
+        name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+      - *job-clock
+      - *detect-changes
+
+      - name: Setup workspace
+        if: steps.changes.outputs.code == 'true'
+        uses: ./.github/actions/setup-workspace
+        with:
+          scope: ${{ matrix.scope || 'full' }}
+          save-modules: ${{ matrix.save-modules || 'false' }}
+          web-transform-cache: ${{ matrix.web-transform-cache || '' }}
 
       - name: Verify Linux terminal PTY native dependency
-        if: runner.os == 'Linux'
+        if: steps.changes.outputs.code == 'true' && matrix.filters == '--filter=@synara/cli' && matrix.pkg == 'server 1/3'
         run: node scripts/node-pty-smoke.mjs
 
-      - name: Verify Synara identity
-        run: bun run brand:check
+      # Core already installs the Web dependencies and can run the long
+      # compiler check alongside its own tests on the same runner. ChatView
+      # and the other hot-path modules are two files, one worker each.
+      - parallel:
+          - name: Test (${{ matrix.pkg }})
+            if: steps.changes.outputs.code == 'true'
+            run: bunx turbo run test ${{ matrix.filters }} -- ${{ matrix.test-args }}
 
-      - name: Format
-        run: bun run fmt:check
+          - name: Verify chat hot-path compiler
+            if: steps.changes.outputs.code == 'true' && matrix.pkg == 'core'
+            run: >-
+              bun run --cwd apps/web test --
+              --config=vitest.unit.ci.config.ts --project=web-compiler
+              --no-passWithNoTests --maxWorkers=2
 
-      - name: Lint
-        run: bun run lint
+      - name: Save web transform cache
+        if: steps.changes.outputs.code == 'true' && matrix.web-transform-cache != ''
+        uses: ./.github/actions/save-web-transform-cache
 
-      - name: Typecheck
-        run: bun run typecheck
+      - *job-budget
 
-      - name: Test
-        run: bun run test
+  # ChatView is one large file. Its three projects split it by complementary
+  # test-name groups, and each project runs as two or three processes that take
+  # the cases by name length (apps/web/vitest.browser.ci.config.ts). The other
+  # browser files run as ten Vitest file shards (no slice). Every job runs two
+  # processes, A and B; each browser process still executes its files serially.
+  browser:
+    name: Browser Tests (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    env:
+      CI_JOB_BUDGET_SECONDS: ${{ matrix.budget }}
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+    strategy:
+      # Deliberate non-default: one shard's failure must not cancel the other
+      # shards, so every lane reports complete signal for the gate.
+      fail-fast: false
+      matrix:
+        include:
+          - name: chat-follow
+            cache: chat-follow
+            projectA: chat-follow
+            sliceA: "1/2"
+            shardA: 1/1
+            projectB: chat-follow
+            sliceB: "2/2"
+            shardB: 1/1
+            budget: 285
+          - name: chat-projects
+            cache: chat-projects
+            projectA: chat-projects
+            sliceA: "1/3"
+            shardA: 1/1
+            projectB: chat-projects
+            sliceB: "2/3"
+            shardB: 1/1
+            budget: 315
+          - name: chat-workflows
+            cache: chat-workflows
+            projectA: chat-workflows
+            sliceA: "1/3"
+            shardA: 1/1
+            projectB: chat-workflows
+            sliceB: "2/3"
+            shardB: 1/1
+            budget: 405
+          - name: chat-mixed
+            cache: chat-mixed
+            projectA: chat-projects
+            sliceA: "3/3"
+            shardA: 1/1
+            projectB: chat-workflows
+            sliceB: "3/3"
+            shardB: 1/1
+            budget: 405
+          - name: components 1/5
+            cache: components
+            projectA: components
+            shardA: 1/10
+            projectB: components
+            shardB: 2/10
+            budget: 330
+          - name: components 2/5
+            cache: components
+            projectA: components
+            shardA: 3/10
+            projectB: components
+            shardB: 4/10
+            budget: 330
+          - name: components 3/5
+            cache: components
+            projectA: components
+            shardA: 5/10
+            projectB: components
+            shardB: 6/10
+            budget: 330
+          - name: components 4/5
+            cache: components
+            projectA: components
+            shardA: 7/10
+            projectB: components
+            shardB: 8/10
+            budget: 330
+          - name: components 5/5
+            cache: components
+            projectA: components
+            shardA: 9/10
+            projectB: components
+            shardB: 10/10
+            budget: 330
+    steps:
+      - *checkout
+      - *job-clock
+      - *detect-changes
 
-      # Run the workspace-local playwright binary directly: bunx stalled after
-      # the chromium download on hosted runners. The step timeout stops any
-      # remaining apt/download stalls from eating the whole job budget.
+      # Chromium restores to its own directory while the workspace installs.
+      - name: Restore Chromium headless shell
+        if: steps.changes.outputs.code == 'true'
+        id: chromium-cache
+        uses: actions/cache/restore@v5
+        background: true
+        with:
+          path: ${{ runner.temp }}/playwright-headless
+          key: ${{ runner.os }}-${{ runner.arch }}-playwright-chromium-shell-${{ hashFiles('bun.lock') }}
+
+      # React Compiler only compiles the browser (client) environment, so the
+      # node unit lanes have nothing to reuse. Each browser lane loads a
+      # different module set, so each owns its own archive.
+      - name: Setup workspace
+        if: steps.changes.outputs.code == 'true'
+        uses: ./.github/actions/setup-workspace
+        with:
+          scope: "web"
+          web-transform-cache: browser-${{ matrix.cache }}-${{ strategy.job-index }}
+
+      # Bun compiles ChatView and Sidebar into this cache while Chromium installs
+      # and Vite starts; the tests wait for those entries and reuse them.
+      - name: Pre-compile the slowest React Compiler modules
+        id: compiler-prewarm
+        if: steps.changes.outputs.code == 'true'
+        background: true
+        run: node apps/web/scripts/prewarm-transform-cache.ts
+
+      - name: Wait for Chromium cache
+        wait: chromium-cache
+
+      # GitHub's pinned Ubuntu image already provides the Chromium shared-library
+      # dependencies used by this stable suite. Avoid a redundant apt/font pass on
+      # every shard; nightly geometry still uses --with-deps for rendering coverage.
       - name: Install browser test runtime
+        if: steps.changes.outputs.code == 'true'
         timeout-minutes: 15
-        env:
-          DEBIAN_FRONTEND: noninteractive
         run: |
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/playwright-headless"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
           cd apps/web
-          ./node_modules/.bin/playwright install --with-deps chromium
+          ./node_modules/.bin/playwright install chromium --only-shell
 
-      - name: Browser test (stable)
-        timeout-minutes: 20
-        run: bun run --cwd apps/web test:browser:stable
+      # One lane saves the shared key after Playwright has installed the shell,
+      # on a push to main only: a pull request that changes bun.lock downloads
+      # the shell from Playwright's CDN (2-3 s) instead of archiving 108 MB.
+      - name: Save Chromium headless shell
+        if: >-
+          steps.changes.outputs.code == 'true' &&
+          matrix.name == 'chat-follow' &&
+          steps.chromium-cache.outputs.cache-hit != 'true' &&
+          steps.chromium-cache.outputs.cache-primary-key != '' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/playwright-headless
+          key: ${{ steps.chromium-cache.outputs.cache-primary-key }}
 
-      # Pixel/font/layout comparisons are tracked explicitly in
-      # apps/web/BROWSER_TEST_QUARANTINE.md while their Linux rendering is fixed.
-      # All untagged browser tests run in the blocking stable step above.
-      - name: Browser test (Linux geometry quarantine)
-        continue-on-error: true
-        timeout-minutes: 10
-        run: bun run --cwd apps/web test:browser:geometry
+      # Share cold compiler work by cache key. Vite's optimizer cache and the
+      # browser API listener still need a separate directory and port.
+      - parallel:
+          - name: Browser test (${{ matrix.projectA }} ${{ matrix.sliceA || matrix.shardA }})
+            if: steps.changes.outputs.code == 'true'
+            timeout-minutes: 20
+            env:
+              SYNARA_WEB_TRANSFORM_CACHE_SHARED: "true"
+              VITEST_BROWSER_API_PORT: "51101"
+              VITEST_BROWSER_CACHE_DIR: node_modules/.vite-ci-a
+              VITEST_BROWSER_CHAT_SLICE: ${{ matrix.sliceA }}
+            run: bun run --cwd apps/web test:browser:ci -- --project=${{ matrix.projectA }} --shard=${{ matrix.shardA }}
+
+          - name: Browser test (${{ matrix.projectB }} ${{ matrix.sliceB || matrix.shardB }})
+            if: steps.changes.outputs.code == 'true'
+            timeout-minutes: 20
+            env:
+              SYNARA_WEB_TRANSFORM_CACHE_SHARED: "true"
+              VITEST_BROWSER_API_PORT: "51102"
+              VITEST_BROWSER_CACHE_DIR: node_modules/.vite-ci-b
+              VITEST_BROWSER_CHAT_SLICE: ${{ matrix.sliceB }}
+            run: bun run --cwd apps/web test:browser:ci -- --project=${{ matrix.projectB }} --shard=${{ matrix.shardB }}
+
+      - name: Wait for the React Compiler pre-compile
+        wait: compiler-prewarm
+
+      # Keeps this lane's compiled modules for main or this pull request's next run.
+      - name: Save web transform cache
+        if: steps.changes.outputs.code == 'true'
+        uses: ./.github/actions/save-web-transform-cache
+
+      - *job-budget
+
+  build:
+    name: Desktop Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    env:
+      CI_JOB_BUDGET_SECONDS: "285"
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+    steps:
+      - *checkout
+      - *job-clock
+      - *detect-changes
+
+      - name: Setup workspace
+        if: steps.changes.outputs.code == 'true'
+        uses: ./.github/actions/setup-workspace
+        with:
+          scope: "server"
+          electron: "true"
+          turbo: "true"
+          web-transform-cache: desktop-production
+
+      - name: Configure Electron sandbox helper
+        if: steps.changes.outputs.code == 'true'
+        run: |
+          sandbox_helper="$(node -p "require('node:path').join(require('node:path').dirname(require('./apps/desktop/node_modules/electron')), 'chrome-sandbox')")"
+          sudo chown root:root "$sandbox_helper"
+          sudo chmod 4755 "$sandbox_helper"
 
       - name: Build desktop pipeline
+        if: steps.changes.outputs.code == 'true'
+        id: desktop-build
+        env:
+          SYNARA_WEB_BUILD_TRANSFORM_CACHE_DIR: ${{ runner.temp }}/web-transform-cache
+          # Main lists this run's tasks so its Turbo archive keeps only them.
+          TURBO_RUN_SUMMARY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         run: bun run build:desktop
+        background: true
+
+      # The lifecycle smoke bundles its own fixture and can run during the build.
+      # These checks build their own fixtures from source and never read the
+      # desktop build's output, so they run while it builds. The two Electron
+      # checks still run one after the other, each on its own Xvfb display.
+      - name: Verify live Electron browser lifecycle
+        if: steps.changes.outputs.code == 'true'
+        run: xvfb-run -a bun run --cwd apps/desktop smoke:browser-lifecycle
+
+      - name: Verify browser navigation preserves composer focus
+        if: steps.changes.outputs.code == 'true'
+        run: xvfb-run -a bun run --cwd apps/web test:electron:e2e visibleBrowserMcp.e2e.ts --grep 'preserves composer keyboard ownership'
+
+      # Analytics imports workspace packages through their source exports, not
+      # the contracts dist the build rewrites.
+      - name: Build analytics dashboard and bundle Worker
+        if: steps.changes.outputs.code == 'true'
+        run: |
+          bun run --cwd apps/analytics build
+          cd apps/analytics
+          bunx wrangler deploy --dry-run
+
+      - name: Wait for the desktop build
+        wait: desktop-build
+
+      # Main restores its previous Turbo archive and saves a new one at the end
+      # of the job; drop every entry this build did not produce or replay.
+      - name: Prune Turbo cache to this build (main)
+        if: steps.changes.outputs.code == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: node .github/scripts/prune-turbo-cache.mjs
+
+      - name: Check portable bundle size budgets
+        if: steps.changes.outputs.code == 'true'
+        run: bun run bundle-size:check
 
       - name: Verify preload bundle output
+        if: steps.changes.outputs.code == 'true'
         run: |
           test -f apps/desktop/dist-electron/preload.js
           grep -nE "desktopBridge|getWsUrl|PICK_FOLDER_CHANNEL|wsUrl" apps/desktop/dist-electron/preload.js
 
+      # Its startup timings run with nothing else on the runner.
+      - name: Verify server performance budgets
+        if: steps.changes.outputs.code == 'true'
+        run: node scripts/check-server-perf-budgets.ts
+
+      - name: Save web transform cache
+        if: steps.changes.outputs.code == 'true'
+        uses: ./.github/actions/save-web-transform-cache
+
+      - *job-budget
+
+  # Aggregate only: no checkout, install, build or test execution.
+  # Preserve the branch-protection display name and always() failure handling.
+  # Needs every required lane. Matrix jobs report one result covering
+  # all shards, so ANY failed shard fails the gate. Every lane runs on every
+  # change and must succeed; on a docs-only change its steps after detection
+  # are skipped, and the lanes must agree on that decision.
+  quality:
+    name: Format, Lint, Typecheck, Test, Browser Test, Build
+    permissions: {}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs:
+      - static-fast
+      - static-typecheck
+      - unit
+      - browser
+      - build
+      - windows_process
+    if: always()
+    steps:
+      - name: Aggregate lane results
+        env:
+          STATIC_FAST: ${{ needs.static-fast.result }}
+          TYPECHECK: ${{ needs.static-typecheck.result }}
+          UNIT: ${{ needs.unit.result }}
+          BROWSER: ${{ needs.browser.result }}
+          BUILD: ${{ needs.build.result }}
+          WINDOWS_PROCESS: ${{ needs.windows_process.result }}
+          CODE_TYPECHECK: ${{ needs.static-typecheck.outputs.code }}
+          CODE_UNIT: ${{ needs.unit.outputs.code }}
+          CODE_BROWSER: ${{ needs.browser.outputs.code }}
+          CODE_BUILD: ${{ needs.build.outputs.code }}
+          CODE_WINDOWS_PROCESS: ${{ needs.windows_process.outputs.code }}
+        run: |
+          fail=0
+          for lane in "static-fast=$STATIC_FAST" "typecheck-and-lineage=$TYPECHECK" "unit=$UNIT" "browser=$BROWSER" "build=$BUILD" "windows-process=$WINDOWS_PROCESS"; do
+            name="${lane%%=*}"
+            result="${lane#*=}"
+            if [ "$result" != "success" ]; then
+              echo "$name=$result"
+              fail=1
+            fi
+          done
+          # A lane that skipped its work must have decided so itself, and every
+          # lane must have reached the same decision from the same change.
+          for lane in "typecheck-and-lineage=$CODE_TYPECHECK" "unit=$CODE_UNIT" "browser=$CODE_BROWSER" "build=$CODE_BUILD" "windows-process=$CODE_WINDOWS_PROCESS"; do
+            name="${lane%%=*}"
+            code="${lane#*=}"
+            if [ "$code" != "true" ] && [ "$code" != "false" ]; then
+              echo "$name: code=$code (detection must return true or false)"
+              fail=1
+            elif [ "$code" != "$CODE_TYPECHECK" ]; then
+              echo "$name: code=$code disagrees with typecheck-and-lineage=$CODE_TYPECHECK"
+              fail=1
+            fi
+          done
+          if [ "$fail" -ne 0 ]; then
+            echo "Open the red lane above, not this gate."
+            exit 1
+          fi
+
   windows_process:
     name: Windows Process Regression
     runs-on: windows-2022
-    timeout-minutes: 15
+    timeout-minutes: 6
+    env:
+      CI_JOB_BUDGET_SECONDS: "195"
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
+      - *checkout
+      - *job-clock
+      - *detect-changes
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+      - name: Setup workspace
+        if: steps.changes.outputs.code == 'true'
+        uses: ./.github/actions/setup-workspace
         with:
-          bun-version-file: package.json
+          scope: "runtime"
 
-      - name: Setup Node
-        uses: actions/setup-node@v6
-        with:
-          node-version-file: package.json
+      - name: Test Defender qualification guard contracts
+        if: steps.changes.outputs.code == 'true'
+        shell: pwsh
+        run: pwsh -NoProfile -NonInteractive -File scripts/verify-windows-defender.test.ps1
 
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+      - name: Verify Windows terminal PTY native dependency under Bun
+        if: steps.changes.outputs.code == 'true'
+        run: bun scripts/node-pty-smoke.mjs
 
-      - name: Test Windows process planning
-        run: bun run --cwd packages/shared test src/windowsProcess.test.ts
+      - name: Test Windows shared runtime and migration recovery
+        if: steps.changes.outputs.code == 'true'
+        run: >-
+          bun run --cwd packages/shared test
+          src/windowsProcess.test.ts
+          src/platformProcess.test.ts
+          src/processRuntime.test.ts
+          src/filesystemPlatform.test.ts
+          src/platformEnvironment.test.ts
+          src/migrationRecovery.test.ts
 
-      - name: Test Effect Windows process spawn
+      # Exercise the real observer's startup deadline without concurrent Vitest workers.
+      - name: Test native Windows ACP process retirement
+        if: steps.changes.outputs.code == 'true'
         run: bun run --cwd apps/server test src/windowsProcessEffect.test.ts
 
-      - name: Test Windows desktop backend shutdown
-        run: bun run --cwd apps/desktop test src/backendShutdown.windows.integration.test.ts
+      - name: Test Windows server lifecycle and migration recovery
+        if: steps.changes.outputs.code == 'true'
+        run: >-
+          bun run --cwd apps/server test
+          src/platform/processTreeController.test.ts
+          src/platform/effectProcessSignals.test.ts
+          src/provider/supervisedProcessTeardown.test.ts
+          src/provider/providerStartupLifecycle.test.ts
+          src/processRunner.test.ts
+          src/orchestration/projectImportPaths.test.ts
+          src/orchestration/projectImportCatalog.test.ts
+          src/persistence/MigrationBackup.test.ts
+          src/persistence/Migrations/MigrationReplay.test.ts
+
+      - name: Verify Windows credential reader compilation without credentials
+        if: steps.changes.outputs.code == 'true'
+        run: >-
+          bun run --cwd apps/server test
+          src/providerUsage/providers/droidSecureStorage.test.ts
+          -t "compiles the Windows bridge"
 
       # The 0.6.0 wedge hit Windows hardest, and the repair path is built out of
       # exactly what Windows treats differently: unlinking a marker, reclaiming
       # stranded partials, and renaming a database file that may still be held
       # open. Linux-only coverage cannot speak for any of that.
-      - name: Test migration recovery marker
-        run: bun run --cwd packages/shared test src/migrationRecovery.test.ts
+      - name: Test Windows desktop shutdown and migration recovery
+        if: steps.changes.outputs.code == 'true'
+        run: >-
+          bun run --cwd apps/desktop test
+          src/backendShutdown.windows.integration.test.ts
+          src/desktopMigrationRecovery.test.ts
 
-      - name: Test desktop migration recovery
-        run: bun run --cwd apps/desktop test src/desktopMigrationRecovery.test.ts
-
-      - name: Test migration backup and restore
-        run: bun run --cwd apps/server test src/persistence/MigrationBackup.test.ts
-
-      - name: Test migration replay
-        run: bun run --cwd apps/server test src/persistence/Migrations/MigrationReplay.test.ts
-
-  # Released (id, name) migration pairs are recorded in every user's
-  # effect_sql_migrations table, so renumbering or renaming one corrupts existing
-  # installs. This job needs the release tags, hence the unshallow checkout; the
-  # guard itself is dependency-free and skips with a warning if tags are missing.
-  migration_lineage:
-    name: Migration Lineage
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - name: Setup Node
-        uses: actions/setup-node@v6
-        with:
-          node-version-file: package.json
-
-      - name: Verify released migration lineage
-        run: node scripts/check-migration-lineage.ts
-
-  release_smoke:
-    name: Release Smoke
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: package.json
-
-      - name: Setup Node
-        uses: actions/setup-node@v6
-        with:
-          node-version-file: package.json
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile --ignore-scripts
-
-      - name: Verify Synara identity
-        run: bun run brand:check
-
-      - name: Exercise release-only workflow steps
-        run: node scripts/release-smoke.ts
+      - *job-budget

@@ -1,8 +1,3 @@
-// FILE: OpenCodeDiscovery.ts
-// Purpose: Pure normalization for OpenCode-compatible model, agent, and command discovery.
-// Layer: Server provider domain
-// Exports: Discovery inventory inputs and canonical provider discovery projections.
-
 import type {
   ProviderListAgentsResult,
   ProviderListCommandsResult,
@@ -11,6 +6,10 @@ import type {
 import type { Agent, OpencodeClient } from "@opencode-ai/sdk/v2";
 
 import { type OpenCodeCliModelDescriptor, type OpenCodeRuntimeError } from "./opencodeRuntime.ts";
+import {
+  parseOpenCodeReasoningOptions,
+  type OpenCodeReasoningDescriptor,
+} from "./openCodeReasoningOptions.ts";
 import { positiveInteger } from "./tokenUsage.ts";
 
 export interface OpenCodeModelInventory {
@@ -36,7 +35,8 @@ export interface OpenCodeModelInventory {
             readonly output?: number;
           };
           readonly variants?: Record<string, Record<string, unknown>>;
-          readonly isFree?: boolean;
+          readonly reasoning_options?: unknown;
+          readonly reasoningOptions?: unknown;
         }
       >;
     }>;
@@ -80,6 +80,13 @@ function isOpenCodeManagedProvider(provider: OpenCodeInventoryProvider) {
   );
 }
 
+function hasInlineConfiguredApiKey(provider: OpenCodeInventoryProvider): boolean {
+  return (
+    trimNonEmptyString(provider.options?.apiKey) !== undefined ||
+    trimNonEmptyString(provider.options?.api_key) !== undefined
+  );
+}
+
 export function resolvePreferredOpenCodeModelProviders(input: {
   readonly inventory: OpenCodeModelInventory;
   readonly credentialProviderIDs?: ReadonlyArray<string>;
@@ -94,8 +101,8 @@ export function resolvePreferredOpenCodeModelProviders(input: {
   }
 
   const credentialProviders = new Set(input.credentialProviderIDs ?? []);
-  const authenticatedConnectedProviders = connectedProviders.filter((provider) =>
-    credentialProviders.has(provider.id),
+  const authenticatedConnectedProviders = connectedProviders.filter(
+    (provider) => credentialProviders.has(provider.id) || hasInlineConfiguredApiKey(provider),
   );
 
   const consoleManagedProviders = new Set(inventory.consoleState?.consoleManagedProviders ?? []);
@@ -268,33 +275,44 @@ function inferOpenCodeDefaultReasoningEffort(
 function resolveOpenCodeModelReasoningSupport(
   model: OpenCodeInventoryProvider["models"][string] | undefined,
 ) {
+  const empty = {
+    descriptors: [] as Array<OpenCodeReasoningDescriptor>,
+    defaultReasoningEffort: undefined as string | undefined,
+  };
   if (!model) {
-    return {
-      descriptors: [] as Array<{
-        readonly value: string;
-        readonly label?: string;
-        readonly description?: string;
-      }>,
-      defaultReasoningEffort: undefined as string | undefined,
-    };
+    return empty;
   }
 
-  const descriptors = Object.entries(model.variants ?? {}).flatMap(([variantKey, variant]) => {
-    const value = readOpenCodeInventoryVariantValue(variantKey, variant);
-    if (!value) {
-      return [];
-    }
+  const rawReasoningOptions =
+    model.reasoning_options !== undefined
+      ? model.reasoning_options
+      : model.reasoningOptions !== undefined
+        ? model.reasoningOptions
+        : model.options?.reasoning_options !== undefined
+          ? model.options.reasoning_options
+          : model.options?.reasoningOptions;
+  const variantDescriptors = Object.entries(model.variants ?? {}).flatMap(
+    ([variantKey, variant]) => {
+      const value = readOpenCodeInventoryVariantValue(variantKey, variant);
+      if (!value) {
+        return [];
+      }
 
-    const label = trimNonEmptyString(variant.label);
-    const description = trimNonEmptyString(variant.description);
-    return [
-      {
-        value,
-        ...(label ? { label } : {}),
-        ...(description ? { description } : {}),
-      },
-    ];
-  });
+      const label = trimNonEmptyString(variant.label);
+      const description = trimNonEmptyString(variant.description);
+      return [
+        {
+          value,
+          ...(label ? { label } : {}),
+          ...(description ? { description } : {}),
+        },
+      ];
+    },
+  );
+  const descriptors =
+    model.variants !== undefined
+      ? variantDescriptors
+      : parseOpenCodeReasoningOptions(rawReasoningOptions);
   if (descriptors.length > 0) {
     return normalizeOpenCodeReasoningDescriptors({
       descriptors,
@@ -305,14 +323,7 @@ function resolveOpenCodeModelReasoningSupport(
     });
   }
 
-  return {
-    descriptors: [] as Array<{
-      readonly value: string;
-      readonly label?: string;
-      readonly description?: string;
-    }>,
-    defaultReasoningEffort: undefined as string | undefined,
-  };
+  return empty;
 }
 
 function numberToContextWindowValue(value: unknown): string | null {
@@ -493,18 +504,10 @@ export function flattenOpenCodeCliModels(input: {
 export function flattenOpenCodeModels(input: {
   readonly inventory: OpenCodeModelInventory;
   readonly credentialProviderIDs?: ReadonlyArray<string>;
-  readonly freeOnlyProviderID?: string;
 }): ProviderListModelsResult["models"] {
   return resolvePreferredOpenCodeModelProviders(input)
     .flatMap((provider) =>
       Object.values(provider.models).flatMap((model) => {
-        if (
-          input.freeOnlyProviderID &&
-          provider.id === input.freeOnlyProviderID &&
-          model.isFree !== true
-        ) {
-          return [];
-        }
         const descriptor = toOpenCodeModelDescriptor({
           slug: `${provider.id}/${model.id}`,
           name: model.name,
@@ -521,7 +524,6 @@ export function mergeOpenCodeCliModelDescriptors(input: {
   readonly inventory: OpenCodeModelInventory;
   readonly models: ReadonlyArray<OpenCodeModelDescriptor>;
   readonly cliModels: ReadonlyArray<OpenCodeCliModelDescriptor>;
-  readonly freeOnlyProviderID?: string;
 }): ProviderListModelsResult["models"] {
   const providerById = new Map(
     input.inventory.providerList.all.map((provider) => [provider.id, provider] as const),
@@ -529,13 +531,6 @@ export function mergeOpenCodeCliModelDescriptors(input: {
   const mergedBySlug = new Map(input.models.map((model) => [model.slug, model] as const));
 
   for (const cliModel of input.cliModels) {
-    if (
-      input.freeOnlyProviderID &&
-      cliModel.providerID === input.freeOnlyProviderID &&
-      cliModel.isFree !== true
-    ) {
-      continue;
-    }
     if (mergedBySlug.has(cliModel.slug)) {
       continue;
     }

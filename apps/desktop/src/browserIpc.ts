@@ -1,8 +1,3 @@
-// FILE: browserIpc.ts
-// Purpose: Centralizes the desktop browser IPC contract and handler wiring.
-// Layer: Desktop IPC adapter
-// Depends on: Electron ipcMain/webContents and DesktopBrowserManager
-
 import type { IpcMain, WebContents } from "electron";
 
 import type {
@@ -26,7 +21,6 @@ import type {
 import type { DesktopBrowserManager } from "./browserManager";
 import { BROWSER_IPC_CHANNELS } from "./ipcChannels";
 
-// Pushes the latest browser state snapshot to the renderer shell.
 export function sendBrowserState(
   webContents: WebContents | null | undefined,
   state: ThreadBrowserState,
@@ -34,8 +28,6 @@ export function sendBrowserState(
   webContents?.send(BROWSER_IPC_CHANNELS.state, state);
 }
 
-// Notifies the renderer that the native browser page handled the copy-link chord so the
-// shell can surface the confirmation toast (the URL is already on the clipboard).
 export function sendBrowserCopyLink(
   webContents: WebContents | null | undefined,
   event: BrowserCopyLinkEvent,
@@ -50,20 +42,28 @@ export function sendBrowserAnnotationEvent(
   webContents?.send(BROWSER_IPC_CHANNELS.annotations.event, event);
 }
 
-// Registers the desktop browser bridge in one place so main.ts stays focused on app boot.
+export interface RegisterBrowserIpcOptions {
+  readonly waitForBrowserSessionReady?: () => Promise<void>;
+}
+
 export function registerBrowserIpcHandlers(
   ipcMain: IpcMain,
   browserManager: DesktopBrowserManager,
+  options?: RegisterBrowserIpcOptions,
 ): void {
+  const waitForBrowserSessionReady = async (): Promise<void> => {
+    await options?.waitForBrowserSessionReady?.();
+  };
   const requireTrustedRenderer = (senderId: number): void => {
     if (!browserManager.isTrustedRenderer(senderId)) {
       throw new Error("Browser annotation IPC rejected an untrusted renderer.");
     }
   };
   ipcMain.removeHandler(BROWSER_IPC_CHANNELS.open);
-  ipcMain.handle(BROWSER_IPC_CHANNELS.open, async (_event, input: BrowserOpenInput) =>
-    browserManager.open(input),
-  );
+  ipcMain.handle(BROWSER_IPC_CHANNELS.open, async (_event, input: BrowserOpenInput) => {
+    await waitForBrowserSessionReady();
+    return browserManager.open(input);
+  });
 
   ipcMain.removeHandler(BROWSER_IPC_CHANNELS.close);
   ipcMain.handle(BROWSER_IPC_CHANNELS.close, async (_event, input: BrowserThreadInput) =>
@@ -89,8 +89,10 @@ export function registerBrowserIpcHandlers(
   ipcMain.removeHandler(BROWSER_IPC_CHANNELS.attachWebview);
   ipcMain.handle(
     BROWSER_IPC_CHANNELS.attachWebview,
-    async (event, input: BrowserAttachWebviewInput) =>
-      browserManager.attachWebview(input, event.sender.id),
+    async (event, input: BrowserAttachWebviewInput) => {
+      await waitForBrowserSessionReady();
+      return browserManager.attachWebview(input, event.sender.id);
+    },
   );
 
   ipcMain.removeHandler(BROWSER_IPC_CHANNELS.detachWebview);
@@ -102,6 +104,12 @@ export function registerBrowserIpcHandlers(
   );
 
   ipcMain.removeHandler(BROWSER_IPC_CHANNELS.captureScreenshot);
+  ipcMain.removeHandler(BROWSER_IPC_CHANNELS.capturePreview);
+  ipcMain.handle(
+    BROWSER_IPC_CHANNELS.capturePreview,
+    async (_event, input: BrowserTabInput & { readonly lastHash?: string }) =>
+      browserManager.capturePreviewWire(input),
+  );
   ipcMain.handle(
     BROWSER_IPC_CHANNELS.captureScreenshot,
     async (_event, input: BrowserTabInput): Promise<BrowserCaptureScreenshotResult> =>
@@ -122,29 +130,34 @@ export function registerBrowserIpcHandlers(
   });
 
   ipcMain.removeHandler(BROWSER_IPC_CHANNELS.navigate);
-  ipcMain.handle(BROWSER_IPC_CHANNELS.navigate, async (_event, input: BrowserNavigateInput) =>
-    browserManager.navigate(input),
-  );
+  ipcMain.handle(BROWSER_IPC_CHANNELS.navigate, async (_event, input: BrowserNavigateInput) => {
+    await waitForBrowserSessionReady();
+    return browserManager.navigate(input);
+  });
 
   ipcMain.removeHandler(BROWSER_IPC_CHANNELS.reload);
-  ipcMain.handle(BROWSER_IPC_CHANNELS.reload, async (_event, input: BrowserTabInput) =>
-    browserManager.reload(input),
-  );
+  ipcMain.handle(BROWSER_IPC_CHANNELS.reload, async (_event, input: BrowserTabInput) => {
+    await waitForBrowserSessionReady();
+    return browserManager.reload(input);
+  });
 
   ipcMain.removeHandler(BROWSER_IPC_CHANNELS.goBack);
-  ipcMain.handle(BROWSER_IPC_CHANNELS.goBack, async (_event, input: BrowserTabInput) =>
-    browserManager.goBack(input),
-  );
+  ipcMain.handle(BROWSER_IPC_CHANNELS.goBack, async (_event, input: BrowserTabInput) => {
+    await waitForBrowserSessionReady();
+    return browserManager.goBack(input);
+  });
 
   ipcMain.removeHandler(BROWSER_IPC_CHANNELS.goForward);
-  ipcMain.handle(BROWSER_IPC_CHANNELS.goForward, async (_event, input: BrowserTabInput) =>
-    browserManager.goForward(input),
-  );
+  ipcMain.handle(BROWSER_IPC_CHANNELS.goForward, async (_event, input: BrowserTabInput) => {
+    await waitForBrowserSessionReady();
+    return browserManager.goForward(input);
+  });
 
   ipcMain.removeHandler(BROWSER_IPC_CHANNELS.newTab);
-  ipcMain.handle(BROWSER_IPC_CHANNELS.newTab, async (_event, input: BrowserNewTabInput) =>
-    browserManager.newTab(input),
-  );
+  ipcMain.handle(BROWSER_IPC_CHANNELS.newTab, async (_event, input: BrowserNewTabInput) => {
+    await waitForBrowserSessionReady();
+    return browserManager.newTab(input);
+  });
 
   ipcMain.removeHandler(BROWSER_IPC_CHANNELS.closeTab);
   ipcMain.handle(BROWSER_IPC_CHANNELS.closeTab, async (_event, input: BrowserTabInput) =>

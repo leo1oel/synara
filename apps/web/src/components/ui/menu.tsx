@@ -5,18 +5,40 @@ import { ChevronRightIcon } from "~/lib/icons";
 import * as React from "react";
 
 import { cn } from "~/lib/utils";
+import { observeNativeSurfaceOverlay } from "~/lib/nativeSurfaceOcclusion";
+import { FluidHoverSurface } from "./fluid-hover-surface";
 import {
   APP_TRANSLUCENT_POPUP_SURFACE_CLASS_NAME,
   COMPOSER_PICKER_MENU_OPTION_CLASS_NAME,
   COMPOSER_PICKER_MENU_POPUP_BODY_CLASS_NAME,
   COMPOSER_PICKER_MENU_SURFACE_CLASS_NAME,
 } from "../chat/composerPickerStyles";
+import {
+  CHECKBOX_BOX_CLASS_NAME,
+  CHECKBOX_INDICATOR_CLASS_NAME,
+  CheckboxCheckGlyph,
+} from "./checkbox";
+import { ShortcutKbd } from "./kbd";
 import { SWITCH_THUMB_CLASS_NAME, SWITCH_TRACK_CLASS_NAME } from "./switch";
+import { observeHostDismissiblePopup } from "~/latticePopupDismissal";
+import { inPortalContainer } from "./portalContainer";
+
+/** Opens in the trigger's own window (see portalContainer.tsx). */
+const MenuContainedPortal = inPortalContainer(MenuPrimitive.Portal);
 
 const MenuCreateHandle = MenuPrimitive.createHandle;
 
+/** Stable, so React does not detach and reattach both observers on every render. */
+function observeMenuPositioner(element: HTMLElement | null): (() => void) | undefined {
+  const stopOcclusion = observeNativeSurfaceOverlay(element);
+  const stopDismissal = observeHostDismissiblePopup(element);
+  return () => {
+    stopOcclusion?.();
+    stopDismissal?.();
+  };
+}
+
 type MenuProps = MenuPrimitive.Root.Props & {
-  /** Keep a controlled menu open while one of its portalled submenus is being entered. */
   keepOpenOnSubmenuInteraction?: boolean;
 };
 
@@ -56,7 +78,6 @@ function MenuTrigger({ className, children, ...props }: MenuPrimitive.Trigger.Pr
   );
 }
 
-/** Low-level popup foundation. App surfaces should use ComposerPickerMenuPopup instead. */
 function MenuPopupBase({
   children,
   className,
@@ -67,6 +88,7 @@ function MenuPopupBase({
   alignOffset,
   side: sideProp,
   anchor,
+  collisionAvoidance,
   ...props
 }: MenuPrimitive.Popup.Props & {
   align?: MenuPrimitive.Positioner.Props["align"];
@@ -74,7 +96,8 @@ function MenuPopupBase({
   alignOffset?: MenuPrimitive.Positioner.Props["alignOffset"];
   side?: MenuPrimitive.Positioner.Props["side"];
   anchor?: MenuPrimitive.Positioner.Props["anchor"];
-  surface?: "default" | "composer";
+  collisionAvoidance?: MenuPrimitive.Positioner.Props["collisionAvoidance"];
+  surface?: "default" | "composer" | "bare";
   pickerSize?: "small" | "normal" | undefined;
 }) {
   const surface = surfaceProp ?? "default";
@@ -84,17 +107,22 @@ function MenuPopupBase({
   const popupSurfaceClassName =
     surface === "composer"
       ? COMPOSER_PICKER_MENU_SURFACE_CLASS_NAME
-      : APP_TRANSLUCENT_POPUP_SURFACE_CLASS_NAME;
+      : surface === "default"
+        ? APP_TRANSLUCENT_POPUP_SURFACE_CLASS_NAME
+        : null;
 
   const isComposerSurface = surface === "composer";
+  const popupOwnsClassName = surface !== "default";
 
   return (
-    <MenuPrimitive.Portal>
+    <MenuContainedPortal>
       <MenuPrimitive.Positioner
+        ref={observeMenuPositioner}
         align={align}
         alignOffset={alignOffset}
         anchor={anchor}
-        className={cn("z-50 min-w-32", isComposerSurface ? undefined : className)}
+        collisionAvoidance={collisionAvoidance}
+        className={cn("z-50 min-w-32", popupOwnsClassName ? undefined : className)}
         data-slot="menu-positioner"
         side={side}
         sideOffset={sideOffset}
@@ -103,8 +131,9 @@ function MenuPopupBase({
           className={cn(
             "relative flex origin-(--transform-origin) text-[var(--color-text-foreground)] outline-none focus:outline-none",
             isComposerSurface ? "min-w-0 max-w-[92vw]" : "w-full min-w-full",
-            isComposerSurface ? className : null,
             popupSurfaceClassName,
+            // Last so a caller's className can override surface tokens (e.g. a rounder radius).
+            popupOwnsClassName ? className : null,
           )}
           data-slot="menu-popup"
           {...props}
@@ -118,14 +147,20 @@ function MenuPopupBase({
               data-picker-size={pickerSize}
               data-slot="menu-popup-body"
             >
+              <FluidHoverSurface selector='[role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"]' />
               {children}
             </div>
+          ) : surface === "bare" ? (
+            children
           ) : (
-            <div className="max-h-(--available-height) w-full overflow-y-auto p-1">{children}</div>
+            <div className="max-h-(--available-height) w-full overflow-y-auto p-1">
+              <FluidHoverSurface selector='[role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"]' />
+              {children}
+            </div>
           )}
         </MenuPrimitive.Popup>
       </MenuPrimitive.Positioner>
-    </MenuPrimitive.Portal>
+    </MenuContainedPortal>
   );
 }
 
@@ -147,8 +182,7 @@ function MenuItem({
     <MenuPrimitive.Item
       className={cn(
         COMPOSER_PICKER_MENU_OPTION_CLASS_NAME,
-        // text-destructive (not -foreground): these items sit on the popup surface, so they
-        // need the red accent itself — the foreground token is for text on a destructive fill.
+        // text-destructive, not -foreground: items sit on the popup surface, and the foreground token is for text on a destructive fill.
         "data-inset:ps-8 data-[variant=destructive]:text-destructive",
         className,
       )}
@@ -167,7 +201,7 @@ function MenuCheckboxItem({
   variant: variantProp,
   ...props
 }: MenuPrimitive.CheckboxItem.Props & {
-  variant?: "default" | "switch";
+  variant?: "default" | "switch" | "checkbox";
 }) {
   const variant = variantProp ?? "default";
   return (
@@ -180,13 +214,24 @@ function MenuCheckboxItem({
         ),
         variant === "switch"
           ? "grid-cols-[1fr_auto] gap-4 pe-1.5"
-          : "grid-cols-[1fr_auto] gap-3 px-2.5",
+          : variant === "checkbox"
+            ? "flex gap-2 pe-2"
+            : "grid-cols-[1fr_auto] gap-3 px-2.5",
         className,
       )}
       {...props}
       data-slot="menu-checkbox-item"
     >
-      {variant === "switch" ? (
+      {variant === "checkbox" ? (
+        <>
+          <span aria-hidden className={cn(CHECKBOX_BOX_CLASS_NAME, "-mx-0.5 size-3.5 sm:size-3.5")}>
+            <MenuPrimitive.CheckboxItemIndicator className={CHECKBOX_INDICATOR_CLASS_NAME}>
+              <CheckboxCheckGlyph className="size-2.5 sm:size-2.5" />
+            </MenuPrimitive.CheckboxItemIndicator>
+          </span>
+          <span className="flex min-w-0 flex-1 items-center gap-2">{children}</span>
+        </>
+      ) : variant === "switch" ? (
         <>
           <span className="col-start-1">{children}</span>
           <MenuPrimitive.CheckboxItemIndicator
@@ -194,6 +239,7 @@ function MenuCheckboxItem({
               SWITCH_TRACK_CLASS_NAME,
               "inset-shadow-[0_1px_--theme(--color-black/4%)] [--thumb-size:--spacing(4)] focus-visible:ring-1 sm:[--thumb-size:--spacing(3)]",
             )}
+            data-slot="menu-checkbox-switch"
             keepMounted
           >
             <span
@@ -201,6 +247,7 @@ function MenuCheckboxItem({
                 SWITCH_THUMB_CLASS_NAME,
                 "in-[[data-slot=menu-checkbox-item][data-checked]]:origin-[var(--thumb-size)_50%] in-[[data-slot=menu-checkbox-item][data-checked]]:translate-x-[calc(var(--thumb-size)-4px)] in-[[data-slot=menu-checkbox-item]:active]:not-data-disabled:scale-x-110 in-[[data-slot=menu-checkbox-item]:active]:rounded-[var(--thumb-size)/calc(var(--thumb-size)*1.10)]",
               )}
+              data-slot="menu-checkbox-switch-thumb"
             />
           </MenuPrimitive.CheckboxItemIndicator>
         </>
@@ -315,11 +362,8 @@ function MenuGroupLabel({
 }) {
   return (
     <MenuPrimitive.GroupLabel
-      // Shared section/group label style: matches the composer picker section
-      // headers (e.g. "Effort"). Picker menus may still override padding-block
-      // via the `--picker-section-py` token on `[data-slot="menu-label"]`.
       className={cn(
-        "px-2 py-1.5 font-normal text-xs text-muted-foreground/45 data-inset:ps-9 sm:data-inset:ps-8",
+        "px-2 py-1.5 font-normal text-ui leading-snug text-muted-foreground data-inset:ps-9 sm:data-inset:ps-8",
         className,
       )}
       data-inset={inset}
@@ -339,21 +383,32 @@ function MenuSeparator({ className, ...props }: MenuPrimitive.Separator.Props) {
   );
 }
 
-function MenuShortcut({ className, ...props }: React.ComponentProps<"kbd">) {
+function MenuShortcut({ className, children, ...props }: React.ComponentProps<"kbd">) {
+  if (typeof children === "string") {
+    return (
+      <ShortcutKbd
+        shortcutLabel={children}
+        data-slot="menu-shortcut"
+        groupClassName={cn("ms-auto", className)}
+        {...props}
+      />
+    );
+  }
   return (
     <kbd
       className={cn(
-        "ms-auto font-medium font-sans text-muted-foreground/72 text-[length:var(--app-font-size-ui-xs,10px)] tracking-widest",
+        "ms-auto font-medium font-sans text-[var(--color-text-foreground-tertiary)] text-ui-xs tracking-widest",
         className,
       )}
       data-slot="menu-shortcut"
       {...props}
-    />
+    >
+      {children}
+    </kbd>
   );
 }
 
 type MenuSubProps = MenuPrimitive.SubmenuRoot.Props & {
-  /** Keep a hover-open submenu mounted when focus moves into its portalled popup. */
   keepOpenOnFocusOut?: boolean;
 };
 
@@ -369,8 +424,7 @@ function FocusStableMenuSub({
     nextOpen,
     eventDetails,
   ) => {
-    // Base UI can report focus-out while the pointer is already inside the submenu's
-    // portalled popup. Let the parent menu's outside/sibling handling own real dismissal.
+    // Base UI can report focus-out while the pointer is inside the portalled submenu; leave real dismissal to the parent menu.
     if (!nextOpen && eventDetails.reason === "focus-out") return;
     if (controlledOpen === undefined) setUncontrolledOpen(nextOpen);
     onOpenChange?.(nextOpen, eventDetails);
@@ -393,6 +447,10 @@ function MenuSub({ keepOpenOnFocusOut: keepOpenOnFocusOutProp, ...props }: MenuS
   ) : (
     <MenuPrimitive.SubmenuRoot data-slot="menu-sub" {...props} />
   );
+}
+
+function MenuSubTriggerBase(props: MenuPrimitive.SubmenuTrigger.Props) {
+  return <MenuPrimitive.SubmenuTrigger data-slot="menu-sub-trigger-base" {...props} />;
 }
 
 function MenuSubTrigger({
@@ -429,17 +487,20 @@ function MenuSubPopup({
   sideOffset: sideOffsetProp,
   alignOffset,
   align: alignProp,
+  side: sideProp,
   ...props
 }: MenuPrimitive.Popup.Props & {
   align?: MenuPrimitive.Positioner.Props["align"];
   sideOffset?: MenuPrimitive.Positioner.Props["sideOffset"];
   alignOffset?: MenuPrimitive.Positioner.Props["alignOffset"];
+  side?: "inline-end" | "inline-start";
   surface?: "default" | "composer";
   pickerSize?: "small" | "normal";
 }) {
   const surface = surfaceProp ?? "default";
   const sideOffset = sideOffsetProp ?? 0;
   const align = alignProp ?? "start";
+  const side = sideProp ?? "inline-end";
   const defaultAlignOffset = align !== "center" ? -5 : undefined;
 
   return (
@@ -449,7 +510,7 @@ function MenuSubPopup({
       className={className}
       data-slot="menu-sub-content"
       pickerSize={pickerSize}
-      side="inline-end"
+      side={side}
       sideOffset={sideOffset}
       surface={surface}
       {...props}
@@ -473,5 +534,6 @@ export {
   MenuShortcut,
   MenuSub,
   MenuSubTrigger,
+  MenuSubTriggerBase,
   MenuSubPopup,
 };

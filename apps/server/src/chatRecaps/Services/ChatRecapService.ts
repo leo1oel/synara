@@ -1,0 +1,50 @@
+import type {
+  ChatRecapStreamEvent,
+  ChatRecapsListInput,
+  ChatRecapsListResult,
+  ChatRecapsMarkReadInput,
+  ChatRecapsMarkReadResult,
+  ThreadId,
+  TurnId,
+} from "@synara/contracts";
+import { Effect, Schema, ServiceMap, Stream } from "effect";
+
+export class ChatRecapServiceError extends Schema.TaggedErrorClass<ChatRecapServiceError>()(
+  "ChatRecapServiceError",
+  {
+    message: Schema.String,
+    code: Schema.Literals([
+      "unavailable",
+      "subscription-required",
+      "sign-in-required",
+      "billing-pending",
+      "billing-unavailable",
+      "storage",
+    ]),
+    cause: Schema.optional(Schema.Defect),
+  },
+) {}
+
+export const CHAT_RECAPS_UNAVAILABLE_MESSAGE = "Chat recaps are not available on this host.";
+export const CHAT_RECAPS_SUBSCRIPTION_REQUIRED_MESSAGE =
+  "Chat recaps require an active Synara Alto (Pro) subscription.";
+
+export interface ChatRecapServiceShape {
+  readonly list: (
+    input: ChatRecapsListInput,
+  ) => Effect.Effect<ChatRecapsListResult, ChatRecapServiceError>;
+  readonly markRead: (
+    input: ChatRecapsMarkReadInput,
+  ) => Effect.Effect<ChatRecapsMarkReadResult, ChatRecapServiceError>;
+  readonly markAllRead: () => Effect.Effect<ChatRecapsMarkReadResult, ChatRecapServiceError>;
+  readonly streamEvents: () => Stream.Stream<ChatRecapStreamEvent, ChatRecapServiceError>;
+  readonly noteTurnEnded: (input: {
+    readonly threadId: ThreadId;
+    readonly changedFiles?: { readonly turnId: TurnId; readonly paths: ReadonlyArray<string> };
+  }) => Effect.Effect<void>;
+  readonly removeThread: (threadId: ThreadId) => Effect.Effect<void>;
+}
+
+export class ChatRecapService extends ServiceMap.Service<ChatRecapService, ChatRecapServiceShape>()(
+  "synara/chatRecaps/Services/ChatRecapService",
+) {}

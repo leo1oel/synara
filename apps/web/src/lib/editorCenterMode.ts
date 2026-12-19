@@ -1,0 +1,32 @@
+export type EditorCenterMode = "file" | "diff" | "fileEdit" | "diffEdit";
+
+export type EditorCenterModeFamily = "file" | "diff";
+
+export type EditorActivityBarItem = "file" | "diff" | "search";
+
+export function editorCenterModeFamily(mode: EditorCenterMode): EditorCenterModeFamily {
+  return mode === "diff" || mode === "diffEdit" ? "diff" : "file";
+}
+
+export interface EditorActivityBarSelection {
+  item: EditorActivityBarItem;
+  sidebarVisible: boolean;
+  searchPaneActive: boolean;
+  centerFamily: EditorCenterModeFamily;
+}
+
+export function isEditorActivityBarItemActive(selection: EditorActivityBarSelection): boolean {
+  return (
+    selection.sidebarVisible &&
+    (selection.item === "search"
+      ? selection.searchPaneActive
+      : !selection.searchPaneActive && selection.centerFamily === selection.item)
+  );
+}
+
+/** Hiding the sidebar or opening search keeps the editor mounted, so only a center-pane switch may run the discard flow. */
+export function editorActivityBarSelectionLeavesEditor(
+  selection: EditorActivityBarSelection,
+): boolean {
+  return !isEditorActivityBarItemActive(selection) && selection.item !== "search";
+}

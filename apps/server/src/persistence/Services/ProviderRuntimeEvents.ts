@@ -4,6 +4,8 @@ import type { Effect } from "effect";
 
 import type { PersistenceDecodeError, PersistenceSqlError } from "../Errors.ts";
 
+export const CHECKPOINT_RUNTIME_CONSUMER = "checkpoint-reactor.runtime.v1";
+
 export const PROVIDER_RUNTIME_INGESTION_CONSUMER = "provider-runtime-ingestion.v1";
 export const PROVIDER_RUNTIME_EVENT_MAX_BYTES = 2 * 1024 * 1024;
 export const PROVIDER_RUNTIME_EVENT_RETAIN_ACCEPTED = 512;
@@ -24,6 +26,7 @@ export interface ProviderRuntimeEventRepositoryShape {
     readonly sequenceExclusive: number;
     readonly throughSequenceInclusive: number;
     readonly limit: number;
+    readonly checkpointRelevantOnly?: boolean;
   }) => Effect.Effect<
     ReadonlyArray<PersistedProviderRuntimeEvent>,
     ProviderRuntimeEventRepositoryError
@@ -40,9 +43,11 @@ export interface ProviderRuntimeEventRepositoryShape {
     readonly threadId: string;
     readonly throughSequenceInclusive: number;
     readonly beforeSequenceExclusive?: number;
+    readonly afterSequenceExclusive?: number;
     readonly limit: number;
     readonly turnId?: string;
     readonly eventTypes?: ReadonlyArray<string>;
+    readonly eventId?: string;
   }) => Effect.Effect<
     ReadonlyArray<PersistedProviderRuntimeEvent>,
     ProviderRuntimeEventRepositoryError
@@ -66,6 +71,11 @@ export interface ProviderRuntimeEventRepositoryShape {
   readonly advanceConsumerCursor: (input: {
     readonly consumerName: string;
     readonly eventSequence: number;
+    readonly updatedAt: string;
+  }) => Effect.Effect<boolean, PersistenceSqlError>;
+  readonly advanceConsumerCursorThrough: (input: {
+    readonly consumerName: string;
+    readonly throughSequence: number;
     readonly updatedAt: string;
   }) => Effect.Effect<boolean, PersistenceSqlError>;
 }

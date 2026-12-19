@@ -1,10 +1,5 @@
-// FILE: backendReadiness.ts
-// Purpose: Waits for the desktop backend HTTP server to start accepting connections.
-// Layer: Desktop startup utility
-// Exports: waitForHttpReady, isBackendReadinessAborted, BackendReadinessAbortedError
-
 export interface WaitForHttpReadyOptions {
-  readonly timeoutMs?: number;
+  readonly timeoutMs?: number | null;
   readonly intervalMs?: number;
   readonly requestTimeoutMs?: number;
   readonly fetchImpl?: typeof fetch;
@@ -55,19 +50,18 @@ export function isBackendReadinessAborted(error: unknown): error is BackendReadi
   return error instanceof BackendReadinessAbortedError;
 }
 
-// Poll the desktop backend until it accepts an HTTP request or the overall deadline expires.
 export async function waitForHttpReady(
   baseUrl: string,
   options?: WaitForHttpReadyOptions,
 ): Promise<void> {
   const fetchImpl = options?.fetchImpl ?? fetch;
   const signal = options?.signal;
-  const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs = options?.timeoutMs === undefined ? DEFAULT_TIMEOUT_MS : options.timeoutMs;
   const intervalMs = options?.intervalMs ?? DEFAULT_INTERVAL_MS;
   const requestTimeoutMs = options?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const readinessPath = options?.path ?? "/";
   const isReady = options?.isReady ?? ((response: Response) => response.ok);
-  const deadline = Date.now() + timeoutMs;
+  const deadline = timeoutMs === null ? null : Date.now() + timeoutMs;
 
   for (;;) {
     if (signal?.aborted) {
@@ -98,13 +92,12 @@ export async function waitForHttpReady(
       if (signal?.aborted) {
         throw new BackendReadinessAbortedError();
       }
-      // Retry until the backend becomes reachable or the deadline expires.
     } finally {
       clearTimeout(requestTimeout);
       signal?.removeEventListener("abort", abortRequest);
     }
 
-    if (Date.now() >= deadline) {
+    if (deadline !== null && Date.now() >= deadline) {
       throw new Error(`Timed out waiting for backend readiness at ${baseUrl}.`);
     }
 

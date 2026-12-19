@@ -1,4 +1,4 @@
-import type { OrchestrationThread, ThreadId } from "@synara/contracts";
+import type { OrchestrationThreadShell, ThreadId } from "@synara/contracts";
 import { Deferred, Effect, Fiber, Option } from "effect";
 import { describe, expect, it, vi } from "vitest";
 
@@ -11,17 +11,17 @@ describe("resolveProviderSessionThread", () => {
   it("propagates lookup failure, then recovers onto the parent lease key", async () => {
     const parentId = "thread-parent" as ThreadId;
     const childId = "subagent:thread-parent:child" as ThreadId;
-    const parent = { id: parentId, parentThreadId: null } as OrchestrationThread;
-    const child = { id: childId, parentThreadId: parentId } as OrchestrationThread;
+    const parent = { id: parentId, parentThreadId: null } as OrchestrationThreadShell;
+    const child = { id: childId, parentThreadId: parentId } as OrchestrationThreadShell;
     let childLookups = 0;
-    const getThreadDetailById = vi.fn((threadId: ThreadId) => {
+    const getThreadShellById = vi.fn((threadId: ThreadId) => {
       if (threadId === childId && childLookups++ === 0) {
         return Effect.fail(new Error("transient projection failure"));
       }
       return Effect.succeed(Option.some(threadId === childId ? child : parent));
     });
     const projectionSnapshotQuery = {
-      getThreadDetailById,
+      getThreadShellById,
       findSyntheticSubagentParentThread: () => Effect.succeed(Option.none()),
     } as unknown as ProjectionSnapshotQueryShape;
 
@@ -71,6 +71,34 @@ describe("resolveProviderSessionThread", () => {
     );
 
     expect(childMutationStarted).toBe(true);
-    expect(getThreadDetailById).toHaveBeenCalledWith(parentId);
+    expect(getThreadShellById).toHaveBeenCalledWith(parentId);
   });
+});
+
+it("routes nested synthetic children through all sessionless ancestors", async () => {
+  const root = {
+    id: "root",
+    parentThreadId: null,
+    session: { providerName: "devin" },
+  } as unknown as OrchestrationThreadShell;
+  const outer = {
+    id: "subagent:root:outer",
+    parentThreadId: root.id,
+    session: null,
+  } as OrchestrationThreadShell;
+  const inner = {
+    id: "subagent:root:outer:inner",
+    parentThreadId: outer.id,
+    session: null,
+  } as OrchestrationThreadShell;
+  const rows = new Map([
+    [root.id, root],
+    [outer.id, outer],
+    [inner.id, inner],
+  ]);
+  const query = {
+    getThreadShellById: (id: ThreadId) => Effect.succeed(Option.fromNullishOr(rows.get(id))),
+    findSyntheticSubagentParentThread: () => Effect.succeed(Option.none()),
+  } as unknown as ProjectionSnapshotQueryShape;
+  expect(await Effect.runPromise(resolveProviderSessionThread(query, inner.id))).toBe(root);
 });

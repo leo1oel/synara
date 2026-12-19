@@ -1,17 +1,13 @@
-// FILE: projectCreation.ts
-// Purpose: Shared project-create flow for UI entrypoints that need duplicate recovery.
-// Layer: Web orchestration helper
-// Exports: createOrRecoverProjectFromPath
-
 import {
   type NativeApi,
   type OrchestrationShellSnapshot,
   type ProjectId,
   type SpaceId,
 } from "@synara/contracts";
-import { getDefaultModel } from "@synara/shared/model";
 
+import type { NewChatDefault } from "../appSettings";
 import { readActiveSpaceId } from "../spacesUiStore";
+import { resolveDraftFallbackModelSelection } from "./draftFallbackModelSelection";
 import {
   extractDuplicateProjectCreateProjectId,
   isDuplicateProjectCreateError,
@@ -24,6 +20,8 @@ const DEFAULT_PROJECT_CREATE_RECOVERY_MAX_ATTEMPTS = 6;
 const DEFAULT_PROJECT_CREATE_RECOVERY_DELAY_MS = 50;
 export const PROJECT_CREATE_EXISTING_SYNC_ERROR =
   "This folder is already linked, but the existing project has not synced into the sidebar yet. Try again in a moment.";
+export const PROJECT_CREATE_MULTI_FOLDER_DUPLICATE_ERROR =
+  "The primary folder already belongs to a project. Make another folder primary, or remove that project first.";
 export const PROJECT_CREATE_SYNC_ERROR =
   "The project was created, but it has not synced into Synara yet. Try again in a moment.";
 
@@ -31,14 +29,20 @@ function buildProjectTitleFromWorkspaceRoot(workspaceRoot: string): string {
   return workspaceRoot.split(/[/\\]/).findLast((segment) => segment.length > 0) ?? workspaceRoot;
 }
 
-// Creates a project row for a folder, recovering the existing server project when
-// the create command races an already-linked workspace root.
 export async function createOrRecoverProjectFromPath(input: {
   api: NativeApi;
   workspaceRoot: string;
+  name?: string;
+  additionalFolders?: ReadonlyArray<string>;
   createIfMissing?: boolean;
+  reuseExistingWorkspaceRoot?: boolean;
   /** Overrides the active-space default; `null` files the project in Void. */
   spaceId?: SpaceId | null;
+  /** New-chat default (see resolveNewChatDefault) that seeds the new project's
+   * default model selection. pi and omp fall back to codex because they have no
+   * default model slug; the default account is kept only with its own agent.
+   * Lattice's embedded workspace omits it so the project starts without one. */
+  newChatDefault?: NewChatDefault;
   loadSnapshot: () => Promise<OrchestrationShellSnapshot | null>;
   maxAttempts?: number;
   delayMs?: number;
@@ -57,7 +61,10 @@ export async function createOrRecoverProjectFromPath(input: {
   const delayMs = input.delayMs ?? DEFAULT_PROJECT_CREATE_RECOVERY_DELAY_MS;
   const projectId = newProjectId();
   const createdAt = new Date().toISOString();
-  const title = buildProjectTitleFromWorkspaceRoot(workspaceRoot);
+  const title = input.name?.trim() || buildProjectTitleFromWorkspaceRoot(workspaceRoot);
+  const additionalFolders = (input.additionalFolders ?? [])
+    .map((folder) => folder.trim())
+    .filter((folder) => folder.length > 0);
 
   try {
     await input.api.orchestration.dispatchCommand({
@@ -67,11 +74,17 @@ export async function createOrRecoverProjectFromPath(input: {
       kind: "project",
       title,
       workspaceRoot,
+      ...(additionalFolders.length > 0 ? { additionalFolders } : {}),
       createWorkspaceRootIfMissing: input.createIfMissing === true,
-      defaultModelSelection: {
-        provider: "codex",
-        model: getDefaultModel("codex"),
-      },
+      reuseExistingWorkspaceRoot: input.reuseExistingWorkspaceRoot === true,
+      // Embedded project creation omits the new-chat default so runtime discovery
+      // chooses the model. Regular UI entry points pass the persisted default.
+      defaultModelSelection: input.newChatDefault
+        ? resolveDraftFallbackModelSelection({
+            projectDefault: null,
+            newChatDefault: input.newChatDefault,
+          })
+        : null,
       // A project created while a space is active belongs to that space — filing it
       // afterwards would bounce the sidebar back to Void to follow the new project.
       // Callers with an explicit destination (the Create Project dialog) override it.
@@ -96,6 +109,10 @@ export async function createOrRecoverProjectFromPath(input: {
       error instanceof Error ? error.message : "An error occurred while adding the project.";
     if (!isDuplicateProjectCreateError(description)) {
       throw error instanceof Error ? error : new Error(description);
+    }
+    // Opening the existing project would silently drop the extra folders.
+    if (additionalFolders.length > 0) {
+      throw new Error(PROJECT_CREATE_MULTI_FOLDER_DUPLICATE_ERROR, { cause: error });
     }
 
     const { project, snapshot } = await waitForRecoverableProjectForDuplicateCreate({

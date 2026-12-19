@@ -1,0 +1,54 @@
+import { execFileSync } from "node:child_process";
+import { realpathSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// Bun may run workspace prepare hooks concurrently even with --concurrent-scripts=1, so the root postinstall owns this pass.
+export const LEGACY_TYPESCRIPT_WORKSPACES = [
+  "apps/server",
+  "apps/web",
+  "packages/contracts",
+  "packages/shared",
+  "scripts",
+] as const;
+
+export function patchWorkspaceTypeScript(root: string): void {
+  const targets = new Map<string, { cli: string; cwd: string }>();
+  for (const workspace of LEGACY_TYPESCRIPT_WORKSPACES) {
+    const require = createRequire(join(root, workspace, "package.json"));
+    let compiler: string;
+    try {
+      compiler = require.resolve("typescript/package.json");
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "MODULE_NOT_FOUND") continue;
+      throw error;
+    }
+    let cli: string;
+    try {
+      cli = require.resolve("@effect/language-service/cli.js");
+    } catch (cause) {
+      throw new Error(`Missing Effect language-service patcher for installed ${workspace}`, {
+        cause,
+      });
+    }
+    const directory = realpathSync(dirname(compiler));
+    const patcher = realpathSync(cli);
+    const previous = targets.get(directory);
+    if (previous !== undefined && previous.cli !== patcher) {
+      throw new Error(`Conflicting Effect language-service patchers for ${directory}`);
+    }
+    if (!previous) targets.set(directory, { cli: patcher, cwd: join(root, workspace) });
+  }
+
+  for (const [directory, { cli, cwd }] of targets) {
+    execFileSync(process.execPath, [cli, "patch", "--dir", directory], {
+      cwd,
+      stdio: "inherit",
+    });
+  }
+}
+
+if (import.meta.main) {
+  patchWorkspaceTypeScript(resolve(dirname(fileURLToPath(import.meta.url)), ".."));
+}

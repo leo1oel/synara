@@ -63,26 +63,34 @@ export const makeExternalMcpRepository = Effect.gen(function* () {
       ORDER BY project_id ASC
     `;
 
+  const toIntegrationRecord = (
+    row: IntegrationRow,
+    projectIds: ReadonlyArray<string>,
+  ): ExternalMcpIntegrationRecord => ({
+    integrationId: row.integrationId,
+    name: row.name,
+    clientKind: row.clientKind,
+    audience: row.audience,
+    credentialHash: row.credentialHash,
+    capabilities: parseCapabilities(row.capabilitiesJson),
+    projectScope: row.projectScope,
+    projectIds: [...projectIds],
+    createdAt: row.createdAt,
+    expiresAt: row.expiresAt,
+    lastUsedAt: row.lastUsedAt,
+    pairedAt: row.pairedAt,
+    revokedAt: row.revokedAt,
+    rateLimitPerMinute: row.rateLimitPerMinute,
+    concurrencyLimit: row.concurrencyLimit,
+  });
+
   const hydrateIntegration = (row: IntegrationRow) =>
     readProjectIds(row.integrationId).pipe(
-      Effect.map(
-        (projects): ExternalMcpIntegrationRecord => ({
-          integrationId: row.integrationId,
-          name: row.name,
-          clientKind: row.clientKind,
-          audience: row.audience,
-          credentialHash: row.credentialHash,
-          capabilities: parseCapabilities(row.capabilitiesJson),
-          projectScope: row.projectScope,
-          projectIds: projects.map((project) => project.projectId),
-          createdAt: row.createdAt,
-          expiresAt: row.expiresAt,
-          lastUsedAt: row.lastUsedAt,
-          pairedAt: row.pairedAt,
-          revokedAt: row.revokedAt,
-          rateLimitPerMinute: row.rateLimitPerMinute,
-          concurrencyLimit: row.concurrencyLimit,
-        }),
+      Effect.map((projects) =>
+        toIntegrationRecord(
+          row,
+          projects.map((project) => project.projectId),
+        ),
       ),
     );
 
@@ -154,7 +162,31 @@ export const makeExternalMcpRepository = Effect.gen(function* () {
       FROM external_mcp_integrations
       ORDER BY created_at DESC, integration_id DESC
     `.pipe(
-      Effect.flatMap((rows) => Effect.forEach(rows, hydrateIntegration)),
+      Effect.flatMap((rows) =>
+        rows.length === 0
+          ? Effect.succeed([] as ExternalMcpIntegrationRecord[])
+          : sql<{ readonly integrationId: string; readonly projectId: string }>`
+              SELECT integration_id AS "integrationId", project_id AS "projectId"
+              FROM external_mcp_integration_projects
+              WHERE integration_id IN ${sql.in(rows.map((row) => row.integrationId))}
+              ORDER BY integration_id ASC, project_id ASC
+            `.pipe(
+              Effect.map((projectRows) => {
+                const projectIdsByIntegrationId = new Map<string, string[]>();
+                for (const projectRow of projectRows) {
+                  const projectIds = projectIdsByIntegrationId.get(projectRow.integrationId);
+                  if (projectIds) {
+                    projectIds.push(projectRow.projectId);
+                  } else {
+                    projectIdsByIntegrationId.set(projectRow.integrationId, [projectRow.projectId]);
+                  }
+                }
+                return rows.map((row) =>
+                  toIntegrationRecord(row, projectIdsByIntegrationId.get(row.integrationId) ?? []),
+                );
+              }),
+            ),
+      ),
       Effect.mapError(repositoryError("listIntegrations")),
     );
 
@@ -534,11 +566,6 @@ export const makeExternalMcpRepository = Effect.gen(function* () {
           `;
           if (completed.length > 0) return "completed" as const;
 
-          // Revocation or expiry must still reject the final commit. Keep the
-          // task non-terminal until the coordinator has attempted cleanup; the
-          // capacity view conservatively owns its slot throughout compensation.
-          // Returning the failure after the transaction commits lets the
-          // coordinator compensate already-created resources.
           const compensating = yield* sql<{ readonly operationId: string }>`
             UPDATE external_mcp_operations
             SET status = 'compensating', result_json = NULL,

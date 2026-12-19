@@ -1,4 +1,4 @@
-import type { ProviderKind } from "@synara/contracts";
+import type { ProviderKind, RemoteAgentCallerPolicy, RuntimeMode } from "@synara/contracts";
 import type { Effect } from "effect";
 
 import type { AgentGatewayTargetError } from "./targetResolver.ts";
@@ -41,10 +41,13 @@ export interface ExternalClientPrincipal {
 export type AgentGatewayPrincipal = ProviderSessionPrincipal | ExternalClientPrincipal;
 
 export interface ToolContext {
+  readonly remoteCaller?: RemoteAgentCallerPolicy;
   readonly principal: ProviderSessionPrincipal;
   readonly callerThreadId: string;
+  readonly callerThreadLabel: string | null;
   readonly callerSessionKey: string;
   readonly callerProvider: ProviderKind;
+  readonly callerRuntimeMode?: RuntimeMode;
   readonly callerCapabilities: ReadonlySet<AgentGatewayCapability>;
   readonly callerTurnId: string | null;
   readonly assertCallerTurnActive: () => Effect.Effect<void, GatewayToolError>;
@@ -61,6 +64,11 @@ export interface ToolEntry {
   readonly handler: ToolHandler;
   readonly requiredCapability: AgentGatewayCapability;
   readonly requiresActiveTurn?: boolean;
+  readonly discoveryOnly?: boolean;
+  readonly advertisedTo?: (
+    context: Omit<ToolContext, "jsonRpcRequestId">,
+  ) => Effect.Effect<boolean>;
+  readonly unavailable?: () => GatewayToolError | null;
 }
 
 export interface McpToolEntry<Context, Capability extends string> {
@@ -70,6 +78,13 @@ export interface McpToolEntry<Context, Capability extends string> {
     context: Context,
   ) => Effect.Effect<McpToolCallResult>;
   readonly requiredCapability: Capability;
+}
+
+export function filterToolsByCapability<
+  Capability extends string,
+  Tool extends { readonly requiredCapability: Capability },
+>(tools: ReadonlyArray<Tool>, capabilities: ReadonlySet<Capability>): ReadonlyArray<Tool> {
+  return tools.filter((tool) => capabilities.has(tool.requiredCapability));
 }
 
 export class GatewayToolError extends Error {

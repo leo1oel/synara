@@ -3,8 +3,6 @@ import { describe, expect, it, vi } from "vitest";
 import type { PDFDocumentProxy, PDFPageProxy, PageViewport } from "./pdfEngine";
 import { extractPageLinks } from "./pdfLinks";
 
-// Identity viewport: returns the rect unchanged so the test asserts the
-// min/width/height math without depending on pdf.js matrix internals.
 const viewport = {
   convertToViewportRectangle: (rect: number[]) => rect,
 } as unknown as PageViewport;
@@ -27,9 +25,9 @@ describe("extractPageLinks", () => {
     const page = makePage([
       { subtype: "Link", rect: [0, 0, 10, 20], url: "https://example.com" },
       { subtype: "Link", rect: [0, 30, 10, 50], dest: "chapter1" },
-      { subtype: "Link", rect: [0, 60, 10, 70] }, // inert: no url, no dest
-      { subtype: "Widget", rect: [0, 80, 10, 90] }, // not a link
-      { subtype: "Link", rect: [0, 90] }, // malformed rect
+      { subtype: "Link", rect: [0, 60, 10, 70] },
+      { subtype: "Widget", rect: [0, 80, 10, 90] },
+      { subtype: "Link", rect: [0, 90] },
     ]);
 
     const links = await extractPageLinks({ doc, page, viewport });
@@ -46,6 +44,27 @@ describe("extractPageLinks", () => {
     expect(links[0]).not.toHaveProperty("targetPageNumber");
     expect(links[1]).toMatchObject({ id: "1:1", targetPageNumber: 3 });
     expect(links[1]).not.toHaveProperty("url");
+  });
+
+  it("resolves numeric page-index destinations and drops out-of-range indexes", async () => {
+    const doc = {
+      numPages: 4,
+      getDestination: vi.fn(),
+      getPageIndex: vi.fn(),
+    } as unknown as PDFDocumentProxy;
+
+    const links = await extractPageLinks({
+      doc,
+      page: makePage([
+        { subtype: "Link", rect: [0, 0, 10, 10], dest: [2, { name: "Fit" }] },
+        { subtype: "Link", rect: [0, 20, 10, 30], dest: [-1, { name: "Fit" }] },
+        { subtype: "Link", rect: [0, 40, 10, 50], dest: [4, { name: "Fit" }] },
+      ]),
+      viewport,
+    });
+
+    expect(links).toEqual([expect.objectContaining({ id: "1:0", targetPageNumber: 3 })]);
+    expect(doc.getPageIndex).not.toHaveBeenCalled();
   });
 
   it("memoizes named destinations per document so repeats resolve once", async () => {
@@ -65,7 +84,6 @@ describe("extractPageLinks", () => {
 
     expect(first.every((link) => link.targetPageNumber === 5)).toBe(true);
     expect(second.every((link) => link.targetPageNumber === 5)).toBe(true);
-    // Four link occurrences across two pages, but the named dest resolves once.
     expect(doc.getDestination).toHaveBeenCalledTimes(1);
     expect(doc.getPageIndex).toHaveBeenCalledTimes(1);
   });

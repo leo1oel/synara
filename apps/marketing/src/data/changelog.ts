@@ -1,0 +1,501 @@
+import {
+  archivedFeature,
+  archivedRelease,
+  type ChangelogEntry,
+} from "@synara/shared/releaseHistory";
+
+export type { ChangelogEntry, ChangelogFeature } from "@synara/shared/releaseHistory";
+
+export const CHANGELOG_ENTRIES: readonly ChangelogEntry[] = [
+  archivedRelease("2.4.1"),
+  archivedRelease("2.4.0"),
+  archivedRelease("2.3.0"),
+  archivedRelease("2.2.0"),
+  archivedRelease("2.1.0"),
+  {
+    version: "1.1.1-beta.1",
+    date: "Nov 2",
+    features: [
+      {
+        id: "beta-languages",
+        title: "Spanish and Simplified Chinese in Beta",
+        description:
+          "Choose English, Spanish, Simplified Chinese or System for the interface and native menus.",
+        details:
+          "User messages, code and provider output remain unchanged. Stable supports English and Spanish; an already loaded editor may need the offered guarded reload.",
+      },
+      {
+        id: "recovery",
+        title: "Keep work moving after interruptions",
+        description:
+          "Ordinary running chats can continue after an unexpected server shutdown. Queued messages and subagent work recover more reliably.",
+        details:
+          "Recovery checks saved work before repeating operations. Approvals, unanswered questions, native subagents and managed tasks keep their own recovery rules. Claude Stop reports success only after verified runtime retirement.",
+      },
+      {
+        id: "usage-limits",
+        title: "Resume after usage limits",
+        description:
+          "An optional provider setting lets supported Codex and Claude tasks continue after a verified usage-limit reset.",
+        details:
+          "Off by default. The execution computer must be running, and the same account and model must remain available. Stop, manual sends and account changes cancel the wait; unknown or ambiguous limits stay manual.",
+      },
+      {
+        id: "chat-workspace",
+        title: "Clearer chats and remembered panels",
+        description:
+          "Agent narration reads as prose, tool rows stay compact, and subagent rows show their model and effort. Each chat remembers its right-panel width.",
+        details:
+          "The new-chat action remains available without open tabs. Completed background work groups correctly, resumed timers stay accurate, and editor folders can be dragged into the composer.",
+      },
+      {
+        id: "attachments",
+        title: "Safer attachment recovery",
+        description:
+          "Failed photo preparation preserves your draft, private inline images recover safely, and desktop attachment uploads reach the correct server route.",
+        details:
+          "Unsupported native-review attachments are rejected without discarding work already accepted by the provider.",
+      },
+      {
+        id: "providers-performance",
+        title: "Provider fixes and lighter runtime state",
+        description:
+          "Pi supports current OpenAI sign-in while preserving existing SDK integrations. Cursor usage reads support safe-storage tokens. Runtime work retains less state and copies fewer computer frames.",
+        details:
+          "These are targeted reductions, not a whole-app memory or battery benchmark. Provider authentication and account isolation remain in force.",
+      },
+      {
+        id: "offline-compaction",
+        title: "Reclaim legacy database space offline",
+        description:
+          "The installed synara-compact-database command can compact a closed legacy database after verifying a private copy.",
+        details:
+          "Close every client first and supply the correct absolute database path. Scratch space is required; the command preserves retained rows and migration backups and never selects another app channel automatically.",
+      },
+      {
+        id: "beta-catchup",
+        title: "Catch up on workspace and recovery improvements",
+        description:
+          "Since the previous Beta: local project logos, visible first-goal startup, isolated OpenCode sign-in and compressed migration backups.",
+        details:
+          "Mac packages and update feeds enforce macOS 13. Native editing and MCP Connectors were already available in Beta. Beta retains its own identity, data home, diagnostics policy and update feed.",
+      },
+    ],
+  },
+  archivedRelease("1.1.0"),
+  archivedRelease("1.0.9"),
+  {
+    version: "1.0.9-beta.1",
+    date: "Oct 23",
+    features: [
+      {
+        id: "native-editor",
+        title: "An intelligent native editor in Synara Beta",
+        description:
+          "The Code OSS editor engine brings TypeScript and JavaScript completion, diagnostics, navigation, references, rename, quick fixes and refactors into Synara\u2019s existing editing surfaces.",
+        details:
+          "JSON, CSS and HTML retain language-worker features. Other languages retain editing and highlighting. The shared native buffer owns autosave, conflicts and undo; large lightweight previews retain their fallback. Stable keeps the previous editor. There is no extension host or alternate IDE workbench.",
+      },
+      {
+        id: "javascript-debugger",
+        title: "Launch or attach a JavaScript debugger",
+        description:
+          "Set breakpoints, step through code, inspect variables and watches, and read debugger output inside Beta.",
+        details:
+          "Launching runs trusted workspace code and downloads the checksum-pinned Microsoft JavaScript debugger on first use. Attach is limited to a Node inspector on the server machine\u2019s loopback interface. TypeScript entry points depend on native Node support; browser debugging, TSX and launch.json recipes are not included.",
+      },
+      {
+        id: "handoff-recovery",
+        title: "More dependable provider handoffs",
+        description:
+          "Send, Continue task and Implement use the same handoff path; queued messages follow the provider and model the chat now uses.",
+        details:
+          "Auto access-mode saves preserve pending switches. Background tasks still require an explicit stop before a switch can replace their runtime. Failed switches retain the source session.",
+      },
+      {
+        id: "codex-context",
+        title: "Recover Codex context and see runtime warnings",
+        description:
+          "A fresh session after a failed native resume receives the saved conversation context, including handoffs made before a first rollout exists.",
+        details:
+          "Recovery notices disclose omitted or shortened messages. Native Codex warnings appear in chat, and plugin catalog discovery stays isolated from live sessions. Retired gateway write credentials are renewed rather than reused.",
+      },
+      {
+        id: "hubs-routing",
+        title: "Hubs keep requests and follow-ups together",
+        description:
+          "Hub routing preserves original requests and attachments, gives delegated work stable task keys and avoids duplicate workers across retries.",
+        details:
+          "Coordinator and worker context have distinct roles and source labels. Ordinary follow-ups queue without interrupting; steering is reserved for immediate corrections. Non-Git workers can settle, and settings remain saveable after pausing or resuming.",
+      },
+      {
+        id: "subagent-work",
+        title: "Follow Devin background work and running agents",
+        description:
+          "Devin background work and subagents retain their task identity, permission ownership and state across native replay and session recovery.",
+        details:
+          "Running subagents appear above the composer. Orphaned agent tasks settle instead of remaining active indefinitely, and Claude child chats show the model reported by the child runtime.",
+      },
+      {
+        id: "live-diffs",
+        title: "Review complete captured changes while a turn runs",
+        description:
+          "Turn diffs can show the latest captured file-tool snapshot and complete Codex cumulative patches before completion.",
+        details:
+          "Previews use a captured baseline and exact patch revision, survive reconnects and retain Ignore whitespace. Unavailable or incomplete evidence is reported rather than reconstructed from later edits. Untracked nested repositories no longer prevent ordinary working-tree diffs.",
+      },
+      {
+        id: "workspace-controls",
+        title: "New chats and project actions stay close to your workspace",
+        description:
+          "The + after the chat tabs creates a new thread in the same workspace. Environment gains shared controls to create and edit project actions.",
+        details:
+          "Header actions are grouped, with visibility settings for Environment actions, Hand off and header actions. Cmd/Ctrl+W closes the focused chat tab or dock terminal; closing a chat tab does not stop its agent.",
+      },
+      {
+        id: "navigation-focus",
+        title: "Keep your place and keyboard focus",
+        description:
+          "Done and Archive choose the next chat within the active Space. Activity grouping survives remounts and reloads.",
+        details:
+          "New-chat creation validates the live sidebar target and preserves workspace defaults. Window activation, composer updates and terminal activation retain the control you selected. Large process tables no longer prevent idle terminal reuse; input is preserved as shell commands start.",
+      },
+      {
+        id: "desktop-refinements",
+        title: "Better Safari setup and Hyprland translucency",
+        description:
+          "Safari setup recognizes an existing Full Disk Access grant. Hyprland can back the translucent shell with compositor blur when blur is confirmed enabled.",
+        details:
+          "Other Linux sessions keep their existing window backing. Linux app artwork is installed per flavor so Stable and Beta icons stay separate. An unanswered Computer Use foreground prompt is reported as cancelled.",
+      },
+      {
+        id: "idle-resources",
+        title: "Release idle simulator and database resources safely",
+        description:
+          "Agent-booted simulators are released after owned work settles, while renewed and overlapping use retains its lease. SQLite reclaims deleted free pages conservatively.",
+        details:
+          "Simulator cleanup respects ownership. Existing databases may attempt a bounded rebuild after clean shutdown when free-space and disk-space thresholds permit; insufficient space or time defers it. Stopped Pi and Antigravity sessions recover through the normal next-turn path.",
+      },
+      {
+        id: "since-last-beta",
+        title: "All reliability work since the previous Beta",
+        description:
+          "Includes the 1.0.6 and 1.0.7 improvements to long conversations, parallel streams, provider model controls, live workspace refreshes and session recovery.",
+        details:
+          "Message edits retain a recovery snapshot before rollback. Devin and Grok model changes take effect on reload, stopped OpenCode sessions recover, and Beta connectors reuse rotated credentials on retry. Connectors remain Beta-only; all app identities, data homes and update feeds stay separate.",
+      },
+    ],
+  },
+  archivedRelease("1.0.8"),
+  archivedRelease("1.0.6"),
+  archivedRelease("1.0.6-beta.1"),
+  archivedRelease("1.0.5"),
+  archivedRelease("1.0.4"),
+  archivedRelease("1.0.3"),
+  archivedRelease("1.0.2"),
+  archivedRelease("1.0.2-beta.1"),
+  archivedRelease("0.9.1"),
+  archivedRelease("0.9.0"),
+  archivedRelease("0.8.4"),
+  archivedRelease("0.8.3"),
+  archivedRelease("0.8.2"),
+  archivedRelease("0.8.1"),
+  archivedRelease("0.8.0"),
+  archivedRelease("0.7.3"),
+  archivedRelease("0.7.2"),
+  archivedRelease("0.7.1"),
+  {
+    version: "0.7.0",
+    date: "Aug 5",
+    features: [
+      {
+        id: "analytics-configuration-removed",
+        title:
+          "A review of the Synara codebase found an analytics configuration that came from the original T3 Code codebase when Synara was created as a clone in March.",
+        description:
+          "We did not add it, and we have no access to the PostHog project receiving the events.",
+        details:
+          "The configuration has been removed. Synara no longer sends remote product analytics. The events did not include prompts, source code, filenames, or file contents. We're sorry this wasn't caught earlier.",
+      },
+    ],
+  },
+  archivedRelease("0.6.7"),
+  archivedRelease("0.6.6"),
+  archivedRelease("0.6.5"),
+  archivedRelease("0.6.4"),
+  archivedRelease("0.6.3"),
+  archivedRelease("0.6.2"),
+  archivedRelease("0.6.1"),
+  archivedRelease("0.6.0"),
+  archivedRelease("0.5.5"),
+  archivedRelease("0.5.4"),
+  archivedRelease("0.5.3"),
+  archivedRelease("0.5.2"),
+  archivedRelease("0.5.0"),
+  archivedRelease("0.4.2"),
+  archivedRelease("0.4.1"),
+  archivedRelease("0.4.0"),
+  archivedRelease("0.3.9"),
+  archivedRelease("0.3.8"),
+  archivedRelease("0.3.7"),
+  {
+    version: "0.3.6",
+    date: "Jun 30",
+    features: [
+      {
+        id: "sonnet-5-support",
+        title: "Sonnet 5 is here",
+        description:
+          "Synara now surfaces Sonnet 5 variants in the model picker, so Claude workflows can jump to the newest Sonnet generation right from the app.",
+        details:
+          "The release adds Sonnet 5 model variant metadata and keeps the new choices aligned with the existing provider/model catalog, including sidebar status and model-picker presentation polish.",
+      },
+      archivedFeature("cursor-launch-fallbacks"),
+      archivedFeature("muxy-open-in"),
+      archivedFeature("live-message-trail"),
+      archivedFeature("clipboard-image-sharing"),
+      archivedFeature("claude-credential-keepalive"),
+      {
+        id: "model-and-sidebar-polish",
+        title: "Command rows and status icons got a polish pass",
+        description:
+          "Sidebar status icons, branded command rows, chat bubble padding, and tool labels were tightened for a more readable daily workspace.",
+        details:
+          "The release refines sidebar status presentation, brands command/tool rows more clearly, and trims chat typography spacing in dense transcript areas.",
+      },
+    ],
+  },
+  archivedRelease("0.3.5"),
+  archivedRelease("0.3.4"),
+  archivedRelease("0.3.3"),
+  archivedRelease("0.3.2"),
+  {
+    version: "0.3.1",
+    date: "Jun 26",
+    features: [
+      archivedFeature("tool-call-details"),
+      archivedFeature("transcript-flow"),
+      archivedFeature("multi-pane-navigation"),
+      archivedFeature("keybindings"),
+      {
+        id: "provider-runtime-reliability",
+        title: "Providers recover from more edge cases",
+        description:
+          "Codex, Grok, Cursor, OpenCode, and provider health paths are sturdier around runtime events, discovery, process cleanup, and idle sessions.",
+        details:
+          "Provider runtime ingestion now handles more canonical event shapes, provider service behavior has broader coverage, idle runtime cleanup was tightened, process runner handling is safer, and Codex review/compaction progress is easier to reconcile.",
+      },
+      archivedFeature("automation-approval-safety"),
+      archivedFeature("desktop-update-hardening"),
+      archivedFeature("icons-and-ui-polish"),
+    ],
+  },
+  archivedRelease("0.3.0"),
+  archivedRelease("0.2.41"),
+  archivedRelease("0.2.4"),
+  archivedRelease("0.2.3"),
+  archivedRelease("0.2.2"),
+  archivedRelease("0.2.1"),
+  archivedRelease("0.2.0"),
+  {
+    version: "0.1.9",
+    date: "Jun 12",
+    features: [
+      {
+        id: "chat-workspace-folders",
+        title: "Chats get Codex-style workspace folders",
+        description:
+          "Project chats now keep their generated files in clearer chat-specific workspace folders, making it easier to understand what belongs to each conversation.",
+        details:
+          "This release adds Codex-like workspace folder creation, associated worktree metadata handling, file-only workspace search, settings search deep links, and more defensive provider probing so workspace state stays more predictable across chat and editor surfaces.",
+      },
+      archivedFeature("transcript-turn-stability"),
+      archivedFeature("browser-and-copy-flow"),
+      archivedFeature("settings-and-density"),
+      archivedFeature("editor-and-kanban-polish"),
+      {
+        id: "soccer-physics-playground",
+        title: "A World Cup soccer ball playground landed",
+        description:
+          "There is now a playful soccer-ball physics view for experimenting with motion and interaction inside Synara.",
+        details:
+          "The new World Cup soccer ball physics playground adds a self-contained visual interaction surface, with follow-up formatting and server typecheck cleanup landed on main before the release.",
+      },
+    ],
+  },
+  archivedRelease("0.1.8"),
+  {
+    version: "0.1.7",
+    date: "Jun 10",
+    features: [
+      archivedFeature("claude-fable-5"),
+      archivedFeature("cursor-acp-discovery"),
+      {
+        id: "provider-usage-panels",
+        title: "Provider usage is visible where you work",
+        description:
+          "Usage limits and pace now show up in the chat environment, settings, and compact controls for Codex, Claude, and Cursor.",
+        details:
+          "Synara now reads provider credentials and usage data through shared server parsers, normalizes snapshots, stores cached values in SQLite, and renders reusable usage rows, progress tracks, line lists, and settings panels in the web app.",
+      },
+      archivedFeature("composer-picker-polish"),
+      archivedFeature("windows-titlebar-and-packaging"),
+      archivedFeature("stream-recovery-and-memory"),
+      archivedFeature("message-and-sidebar-fixes"),
+    ],
+  },
+  archivedRelease("0.1.6"),
+  archivedRelease("0.1.5"),
+  {
+    version: "0.1.4",
+    date: "Jun 7",
+    features: [
+      archivedFeature("workspace-pinning-depth"),
+      archivedFeature("environment-memory"),
+      {
+        id: "recent-view-switcher",
+        title: "Jump between recent views faster",
+        description:
+          "A new recent-view switcher lets you move through recent chats, terminals, and workspace surfaces with keyboard-first navigation and visible keycap hints.",
+        details:
+          "Recent views are tracked in a dedicated store, activated through shared route logic, and covered by browser and unit tests so switching does not lose terminal/workspace state or collide with existing global shortcuts.",
+      },
+      archivedFeature("composer-mentions-drafts"),
+      archivedFeature("resumable-desktop-updates"),
+      archivedFeature("git-action-guardrails"),
+      archivedFeature("claude-terminal-reliability"),
+      archivedFeature("migration-and-release-hardening"),
+    ],
+  },
+  archivedRelease("0.1.3"),
+  archivedRelease("0.1.2"),
+  {
+    version: "0.1.1",
+    date: "Jun 4",
+    features: [
+      archivedFeature("opencode-provider-depth"),
+      archivedFeature("opencode-command-discovery-settings"),
+      archivedFeature("desktop-update-recovery"),
+      archivedFeature("chat-chrome-refresh"),
+      archivedFeature("desktop-window-polish"),
+      archivedFeature("markdown-and-transcript-performance"),
+      archivedFeature("settings-back-navigation"),
+      {
+        id: "sidebar-section-toggles",
+        title: "Chats and Workspace can be hidden",
+        description:
+          "New sidebar section toggles let you hide the standalone Chats footer list or the Workspace tab while keeping Threads always available.",
+      },
+      archivedFeature("legacy-database-repairs"),
+      archivedFeature("opencode-visual-polish"),
+      archivedFeature("settings-surface-cleanup"),
+    ],
+  },
+  {
+    version: "0.1.0",
+    date: "Jun 3",
+    features: [
+      {
+        id: "synara-home-migration",
+        title: "Synara is now the default home",
+        description:
+          "The app now starts from `~/.synara`, carries the Synara environment variables through the desktop and server runtime, and safely imports existing legacy data on first launch.",
+      },
+      archivedFeature("desktop-platform-polish"),
+      archivedFeature("dock-state-recovery"),
+      archivedFeature("composer-picker-refresh"),
+      archivedFeature("provider-runtime-fixes"),
+      archivedFeature("daily-polish"),
+    ],
+  },
+  archivedRelease("0.0.50"),
+  archivedRelease("0.0.49"),
+  archivedRelease("0.0.48"),
+  archivedRelease("0.0.47"),
+  {
+    version: "0.0.46",
+    date: "May 13",
+    features: [
+      archivedFeature("attachment-previews-stay-visible"),
+      {
+        id: "kilo-code-provider",
+        title: "Kilo Code joins the provider lineup",
+        description:
+          "Synara can now launch and monitor Kilo Code sessions alongside Codex, Claude, Cursor, and OpenCode, with health checks, settings, mentions, handoff, and model compatibility wired through the app.",
+      },
+      archivedFeature("provider-ordering"),
+      archivedFeature("opencode-snapshot-cleanup"),
+      archivedFeature("diff-header-totals"),
+    ],
+  },
+  archivedRelease("0.0.45"),
+  {
+    version: "0.0.44",
+    date: "May 10",
+    features: [
+      archivedFeature("codex-generated-images"),
+      archivedFeature("secure-local-image-route"),
+      archivedFeature("provider-favorites"),
+      {
+        id: "thread-retention-cleanup",
+        title: "Old inactive threads clean up after seven days",
+        description:
+          "A safer retention job now removes stale inactive threads in batches, publishes maintenance progress, protects running work and approvals, and compacts SQLite when enough space can be reclaimed.",
+      },
+      archivedFeature("websocket-and-server-polish"),
+    ],
+  },
+  archivedRelease("0.0.43"),
+  archivedRelease("0.0.41"),
+  {
+    version: "0.0.40",
+    date: "Apr 29",
+    features: [
+      archivedFeature("visible-browser-use-webview"),
+      archivedFeature("browser-panel-polish"),
+      archivedFeature("plan-markdown-actions"),
+      archivedFeature("split-pane-maximize"),
+      archivedFeature("git-branch-pr-flow"),
+      {
+        id: "legacy-import-recovery",
+        title: "Legacy imports heal themselves",
+        description:
+          "A new migration reconciles older imported legacy databases whose migration history skipped Synara schema changes, preventing missing-column crashes after import.",
+      },
+      archivedFeature("runtime-idle-cleanup"),
+      archivedFeature("assistant-stream-stability"),
+      archivedFeature("diff-copy-and-thread-details"),
+    ],
+  },
+  archivedRelease("0.0.39"),
+  archivedRelease("0.0.38"),
+  archivedRelease("0.0.37"),
+  archivedRelease("0.0.36"),
+  archivedRelease("0.0.35"),
+  archivedRelease("0.0.34"),
+  archivedRelease("0.0.33"),
+  archivedRelease("0.0.32"),
+  {
+    version: "0.0.31",
+    date: "Apr 19",
+    features: [
+      {
+        id: "provider-support",
+        title: "Provider support is here",
+        description:
+          "Use multiple coding agents with provider-aware models and handoff support built into the app.",
+      },
+      {
+        id: "custom-provider-binaries",
+        title: "🛠️ Custom binary paths for every provider",
+        description:
+          "Point Synara at your own Codex or Claude binary when your setup lives outside the default install path.",
+      },
+      archivedFeature("assistant-selections-as-context"),
+      archivedFeature("stronger-thread-continuity"),
+      archivedFeature("stability-and-update-polish"),
+    ],
+  },
+  archivedRelease("0.0.30"),
+  archivedRelease("0.0.29"),
+];

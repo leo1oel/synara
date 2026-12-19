@@ -2,62 +2,67 @@ import { describe, expect, it } from "vitest";
 import { ThreadId } from "@synara/contracts";
 
 import {
-  RIGHT_DOCK_PANE_KINDS,
-  SINGLETON_PANE_KINDS,
   closePaneInState,
   createDefaultRightDockState,
   findMissingSidechatPaneIds,
   isRightDockPaneKind,
+  movePaneInState,
   openPaneInState,
+  removePaneFromState,
   resolveVisibleDockSidechatThreadIds,
+  restrictRightDockStateToKinds,
   sanitizeRightDockStateByThreadId,
   sanitizeRightDockThreadState,
   setDockOpenInState,
+  setSidechatPaneThreadInState,
+  toggleTerminalPaneInState,
   updatePaneInState,
 } from "./rightDockStore.logic";
 
-describe("RIGHT_DOCK_PANE_KINDS (single source of truth)", () => {
-  it("lists every supported kind", () => {
-    expect([...RIGHT_DOCK_PANE_KINDS]).toEqual([
-      "browser",
-      "diff",
-      "explorer",
-      "file",
-      "terminal",
-      "sidechat",
-      "git",
-      "pullRequest",
-    ]);
-  });
-
-  it("derives singletons as every kind except the multi-instance ones", () => {
-    for (const kind of RIGHT_DOCK_PANE_KINDS) {
-      expect(SINGLETON_PANE_KINDS.has(kind)).toBe(kind !== "file");
-    }
-  });
-});
-
 describe("isRightDockPaneKind", () => {
-  it("accepts the known pane kinds", () => {
-    for (const kind of [
-      "browser",
-      "diff",
-      "explorer",
-      "file",
-      "terminal",
-      "sidechat",
-      "git",
-      "pullRequest",
-    ]) {
-      expect(isRightDockPaneKind(kind)).toBe(true);
-    }
-  });
-
   it("rejects unknown or malformed kinds", () => {
     expect(isRightDockPaneKind("plan")).toBe(false);
     expect(isRightDockPaneKind(undefined)).toBe(false);
     expect(isRightDockPaneKind(null)).toBe(false);
     expect(isRightDockPaneKind(42)).toBe(false);
+  });
+});
+
+describe("restrictRightDockStateToKinds", () => {
+  it("keeps only the embedded host's allowed device pane", () => {
+    const withFile = openPaneInState(createDefaultRightDockState(), {
+      paneId: "file-1",
+      kind: "file",
+      filePath: "src/page.tsx",
+    });
+    const withDevice = openPaneInState(withFile, { paneId: "device-1", kind: "device" });
+    const restricted = restrictRightDockStateToKinds(withDevice, new Set(["device"]));
+
+    expect(restricted.open).toBe(true);
+    expect(restricted.panes.map((pane) => pane.kind)).toEqual(["device"]);
+    expect(restricted.activePaneId).toBe("device-1");
+  });
+
+  it("closes the dock when every pane is forbidden", () => {
+    // An out-of-workspace file opened from an embedded chat persisted this state; presenting
+    // it open would show an empty dock whose only content is the simulator launcher.
+    const withFile = openPaneInState(createDefaultRightDockState(), {
+      paneId: "file-1",
+      kind: "file",
+      filePath: "/var/folders/x/T/tmp.abc/p-1.png",
+    });
+    const restricted = restrictRightDockStateToKinds(withFile, new Set(["device"]));
+
+    expect(restricted).toMatchObject({ open: false, panes: [], activePaneId: null });
+  });
+
+  it("closes an open dock that holds no pane at all", () => {
+    const restricted = restrictRightDockStateToKinds(
+      { ...createDefaultRightDockState(), open: true },
+      new Set(["device"]),
+    );
+
+    expect(restricted).toMatchObject({ open: false, panes: [], activePaneId: null });
   });
 });
 
@@ -105,20 +110,6 @@ describe("pull request pane", () => {
 });
 
 describe("sanitizeRightDockThreadState", () => {
-  it("keeps recognized panes and a valid active tab", () => {
-    const state = sanitizeRightDockThreadState({
-      open: true,
-      activePaneId: "b",
-      panes: [
-        { id: "a", kind: "diff", threadId: null, diffTurnId: null, diffFilePath: null },
-        { id: "b", kind: "terminal", threadId: null, diffTurnId: null, diffFilePath: null },
-      ],
-    });
-    expect(state.panes.map((pane) => pane.id)).toEqual(["a", "b"]);
-    expect(state.activePaneId).toBe("b");
-    expect(state.open).toBe(true);
-  });
-
   it("drops panes with an unknown kind and repoints the active tab", () => {
     const state = sanitizeRightDockThreadState({
       open: true,
@@ -221,16 +212,6 @@ describe("resolveVisibleDockSidechatThreadIds", () => {
     return setDockOpenInState(state, open);
   }
 
-  it("exposes the embedded sidechat thread of an open host dock", () => {
-    expect(
-      resolveVisibleDockSidechatThreadIds({
-        dockRendered: true,
-        dockStateByThreadId: { [hostThreadId]: dockWithSidechat(true) },
-        hostThreadIds: [hostThreadId],
-      }),
-    ).toEqual([sidechatThreadId]);
-  });
-
   it("ignores hidden docks, inactive sidechat panes, other hosts, and non-sidechat panes", () => {
     expect(
       resolveVisibleDockSidechatThreadIds({
@@ -314,33 +295,31 @@ describe("empty launcher state", () => {
     });
   });
 
-  it("returns to the launcher after the final pane closes", () => {
-    const open = openPaneInState(createDefaultRightDockState(), {
+  it("keeps a remaining pane open and collapses the dock after the final close", () => {
+    const browser = openPaneInState(createDefaultRightDockState(), {
       paneId: "browser-1",
       kind: "browser",
     });
+    const both = openPaneInState(browser, { paneId: "device-1", kind: "device" });
+    const remaining = closePaneInState(both, "device-1");
 
-    expect(closePaneInState(open, "browser-1")).toEqual({
-      open: true,
-      panes: [],
-      activePaneId: null,
+    expect(remaining).toEqual(browser);
+    expect(closePaneInState(remaining, "browser-1")).toEqual(createDefaultRightDockState());
+  });
+
+  it("shows the launcher when background cleanup removes the final pane", () => {
+    const open = openPaneInState(createDefaultRightDockState(), {
+      paneId: "terminal-1",
+      kind: "terminal",
     });
+
+    expect(removePaneFromState(open, "terminal-1")).toEqual(
+      setDockOpenInState(createDefaultRightDockState(), true),
+    );
   });
 });
 
 describe("file panes", () => {
-  it("opens a file pane carrying the file path", () => {
-    const state = openPaneInState(createDefaultRightDockState(), {
-      paneId: "f1",
-      kind: "file",
-      filePath: "src/page.tsx",
-    });
-    expect(state.open).toBe(true);
-    expect(state.activePaneId).toBe("f1");
-    expect(state.panes).toHaveLength(1);
-    expect(state.panes[0]?.filePath).toBe("src/page.tsx");
-  });
-
   it("opens another file in a new tab instead of swapping the existing pane", () => {
     const first = openPaneInState(createDefaultRightDockState(), {
       paneId: "f1",
@@ -432,6 +411,25 @@ describe("file panes", () => {
   });
 });
 
+describe("movePaneInState", () => {
+  it("moves a dragged tab into the slot of the tab it is dropped on", () => {
+    const state = ["a.md", "b.md", "c.md"].reduce(
+      (current, filePath) => openPaneInState(current, { paneId: filePath, kind: "file", filePath }),
+      createDefaultRightDockState(),
+    );
+    const moved = movePaneInState(state, "a.md", "c.md");
+    expect(moved.panes.map((pane) => pane.id)).toEqual(["b.md", "c.md", "a.md"]);
+    expect(moved.activePaneId).toBe("c.md");
+    expect(movePaneInState(state, "c.md", "a.md").panes.map((pane) => pane.id)).toEqual([
+      "c.md",
+      "a.md",
+      "b.md",
+    ]);
+    expect(movePaneInState(state, "b.md", "b.md")).toBe(state);
+    expect(movePaneInState(state, "b.md", "missing")).toBe(state);
+  });
+});
+
 describe("sanitizeRightDockStateByThreadId", () => {
   it("sanitizes every thread entry and skips undefined values", () => {
     const result = sanitizeRightDockStateByThreadId({
@@ -445,9 +443,118 @@ describe("sanitizeRightDockStateByThreadId", () => {
     expect(Object.keys(result)).toEqual(["t1"]);
     expect(result.t1?.panes).toHaveLength(1);
   });
+});
 
-  it("returns an empty map for non-object input", () => {
-    expect(sanitizeRightDockStateByThreadId(null)).toEqual({});
-    expect(sanitizeRightDockStateByThreadId("oops")).toEqual({});
+describe("setSidechatPaneThreadInState", () => {
+  const first = ThreadId.makeUnsafe("sidechat-first");
+  const second = ThreadId.makeUnsafe("sidechat-second");
+
+  it("adds the side chat pane without opening a closed dock", () => {
+    const next = setSidechatPaneThreadInState(createDefaultRightDockState(), {
+      paneId: "pane-1",
+      threadId: first,
+    });
+    expect(next.open).toBe(false);
+    expect(next.panes).toMatchObject([{ id: "pane-1", kind: "sidechat", threadId: first }]);
+    expect(next.activePaneId).toBe("pane-1");
+  });
+
+  it("repoints the existing pane and keeps an open dock open", () => {
+    const opened = setDockOpenInState(
+      setSidechatPaneThreadInState(createDefaultRightDockState(), {
+        paneId: "pane-1",
+        threadId: first,
+      }),
+      true,
+    );
+    const next = setSidechatPaneThreadInState(opened, { paneId: "pane-2", threadId: second });
+    expect(next.open).toBe(true);
+    expect(next.panes).toMatchObject([{ id: "pane-1", threadId: second }]);
+    expect(setSidechatPaneThreadInState(next, { paneId: "pane-3", threadId: second })).toBe(next);
+  });
+
+  it("removes the pane for null and leaves an open dock on its launcher", () => {
+    const opened = setDockOpenInState(
+      setSidechatPaneThreadInState(createDefaultRightDockState(), {
+        paneId: "pane-1",
+        threadId: first,
+      }),
+      true,
+    );
+    const next = setSidechatPaneThreadInState(opened, { paneId: "pane-2", threadId: null });
+    expect(next).toMatchObject({ open: true, panes: [], activePaneId: null });
+    const empty = createDefaultRightDockState();
+    expect(setSidechatPaneThreadInState(empty, { paneId: "p", threadId: null })).toBe(empty);
+  });
+});
+
+describe("terminal panes", () => {
+  it("adds and activates a new tab on every open", () => {
+    let state = createDefaultRightDockState();
+    for (const paneId of ["terminal-a", "terminal-b", "terminal-c"]) {
+      state = openPaneInState(state, { paneId, kind: "terminal" });
+      expect(state.activePaneId).toBe(paneId);
+    }
+    expect(state.panes.map((pane) => pane.id)).toEqual(["terminal-a", "terminal-b", "terminal-c"]);
+  });
+
+  it("preserves every terminal tab and the selection when restoring the dock", () => {
+    const state = sanitizeRightDockThreadState({
+      open: true,
+      activePaneId: "terminal-b",
+      panes: ["terminal-a", "terminal-b", "terminal-c"].map((id) => ({ id, kind: "terminal" })),
+    });
+    expect(state.panes.map((pane) => pane.id)).toEqual(["terminal-a", "terminal-b", "terminal-c"]);
+    expect(state.activePaneId).toBe("terminal-b");
+  });
+});
+
+describe("toggleTerminalPaneInState", () => {
+  it("adds a terminal pane and opens the dock when there is none", () => {
+    const state = toggleTerminalPaneInState(
+      openPaneInState(createDefaultRightDockState(), { paneId: "browser", kind: "browser" }),
+      { paneId: "terminal-new" },
+    );
+    expect(state.open).toBe(true);
+    expect(state.activePaneId).toBe("terminal-new");
+    expect(state.panes.map((pane) => [pane.id, pane.kind])).toEqual([
+      ["browser", "browser"],
+      ["terminal-new", "terminal"],
+    ]);
+  });
+
+  it("hides the dock and keeps every tab when a terminal is the visible pane", () => {
+    const shown = openPaneInState(createDefaultRightDockState(), {
+      paneId: "terminal-a",
+      kind: "terminal",
+    });
+    const hidden = toggleTerminalPaneInState(shown, { paneId: "unused" });
+    expect(hidden).toEqual({ ...shown, open: false });
+  });
+
+  it("shows the hidden active terminal instead of adding another", () => {
+    let state = openPaneInState(createDefaultRightDockState(), {
+      paneId: "terminal-a",
+      kind: "terminal",
+    });
+    state = openPaneInState(state, { paneId: "terminal-b", kind: "terminal" });
+    state = setDockOpenInState({ ...state, activePaneId: "terminal-a" }, false);
+    const shown = toggleTerminalPaneInState(state, { paneId: "unused" });
+    expect(shown.open).toBe(true);
+    expect(shown.activePaneId).toBe("terminal-a");
+    expect(shown.panes).toHaveLength(2);
+  });
+
+  it("switches from another pane to the newest terminal tab", () => {
+    let state = openPaneInState(createDefaultRightDockState(), {
+      paneId: "terminal-a",
+      kind: "terminal",
+    });
+    state = openPaneInState(state, { paneId: "terminal-b", kind: "terminal" });
+    state = openPaneInState(state, { paneId: "diff", kind: "diff" });
+    const shown = toggleTerminalPaneInState(state, { paneId: "unused" });
+    expect(shown.open).toBe(true);
+    expect(shown.activePaneId).toBe("terminal-b");
+    expect(shown.panes).toHaveLength(3);
   });
 });

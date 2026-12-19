@@ -4,13 +4,22 @@ import {
   DEFAULT_MODEL_BY_PROVIDER,
   DROID_REASONING_EFFORT_OPTIONS,
   GROK_REASONING_EFFORT_OPTIONS,
+  OMP_THINKING_LEVEL_OPTIONS,
   PI_THINKING_LEVEL_OPTIONS,
   type ModelSelection,
   type ProviderKind,
   type ProviderListModelsResult,
   type ProviderModelDescriptor,
+  type RuntimeMode,
   type ServerProviderAuthStatus,
+  type SynaraProviderInstanceCatalog,
 } from "@synara/contracts";
+import { getClaudeContextWindowSuffix, stripClaudeContextWindowSuffix } from "@synara/shared/model";
+import { defaultInstanceIdForProvider } from "@synara/shared/providerInstances";
+import {
+  providerSupportsDelegatedRuntimeMode,
+  runtimeModeEscalatesPrivilege,
+} from "@synara/shared/runtimeMode";
 import { Effect } from "effect";
 
 import type { ProviderDiscoveryServiceShape } from "../provider/Services/ProviderDiscoveryService.ts";
@@ -34,10 +43,14 @@ export class AgentGatewayTargetError extends Error {
 
 export interface AgentGatewayProviderCatalog {
   readonly provider: ProviderKind;
+  readonly instanceId?: string;
   readonly defaultModel: string | null;
   readonly models: ReadonlyArray<ProviderModelDescriptor>;
+  readonly instances?: ReadonlyArray<SynaraProviderInstanceCatalog>;
   readonly enabled: boolean;
   readonly available: boolean;
+  readonly runtimeModes: ReadonlyArray<RuntimeMode>;
+  readonly compatibleRuntimeModes: ReadonlyArray<RuntimeMode>;
   readonly authStatus?: ServerProviderAuthStatus;
   readonly source?: string;
   readonly error?: string;
@@ -45,10 +58,15 @@ export interface AgentGatewayProviderCatalog {
 
 export interface AgentGatewayProviderAvailability {
   readonly enabled: boolean;
-  /** Undefined means health has not produced a trustworthy snapshot yet. */
   readonly available?: boolean;
   readonly authStatus?: ServerProviderAuthStatus;
   readonly message?: string;
+  readonly instances?: ReadonlyArray<AgentGatewayProviderInstanceAvailability>;
+}
+
+export interface AgentGatewayProviderInstanceAvailability extends SynaraProviderInstanceCatalog {
+  readonly available?: boolean;
+  readonly authStatus?: ServerProviderAuthStatus;
 }
 
 export const AGENT_GATEWAY_TARGET_OPTIONS_DESCRIPTION =
@@ -72,6 +90,7 @@ export interface AgentGatewayTargetOptionGuidance {
   readonly optionsByModel: Readonly<Record<string, ReadonlyArray<AgentGatewayTargetOptionRule>>>;
   readonly exampleTarget: {
     readonly provider: ProviderKind;
+    readonly instanceId: string;
     readonly model: string;
     readonly options: Readonly<Record<string, AgentGatewayTargetOptionValue>>;
   } | null;
@@ -94,10 +113,11 @@ type ProviderOptionValidation =
       readonly capability: "supportsFastMode" | "supportsThinkingToggle";
     }
   | { readonly kind: "context-window" }
+  | { readonly kind: "ultrafast" }
   | { readonly kind: "non-empty-string" };
 
 interface ProviderTargetOptionRuleSpec extends Omit<AgentGatewayTargetOptionRule, "key"> {
-  readonly advertised: boolean;
+  readonly advertised: boolean | "when-discovered";
   readonly validation: ProviderOptionValidation;
 }
 
@@ -130,7 +150,7 @@ function providerOptionRule(
   allowedValues: ReadonlyArray<AgentGatewayTargetOptionValue>,
   allowedValuesSource: AgentGatewayTargetOptionRule["allowedValuesSource"] = "provider-contract",
   options?: {
-    readonly advertised?: boolean;
+    readonly advertised?: boolean | "when-discovered";
     readonly validation?: ProviderOptionValidation;
     readonly allowsCustomValue?: boolean;
   },
@@ -153,6 +173,10 @@ const PROVIDER_TARGET_OPTION_RULES = {
       fastMode: providerOptionRule("boolean", [], "model-discovery", {
         advertised: false,
         validation: { kind: "boolean-capability", capability: "supportsFastMode" },
+      }),
+      serviceTier: providerOptionRule("string", ["ultrafast"], "model-discovery", {
+        advertised: false,
+        validation: { kind: "ultrafast" },
       }),
     },
   }),
@@ -199,7 +223,7 @@ const PROVIDER_TARGET_OPTION_RULES = {
         validation: { kind: "boolean-capability", capability: "supportsThinkingToggle" },
       }),
       autoCompactWindow: providerOptionRule("string", [], "model-discovery", {
-        advertised: false,
+        advertised: "when-discovered",
         validation: { kind: "context-window" },
       }),
       contextWindow: providerOptionRule("string", [], "model-discovery", {
@@ -212,19 +236,13 @@ const PROVIDER_TARGET_OPTION_RULES = {
     primaryOptionKey: "thinkingLevel",
     options: { thinkingLevel: providerOptionRule("string", PI_THINKING_LEVEL_OPTIONS) },
   }),
+  omp: defineProviderOptionConfig<"omp">({
+    primaryOptionKey: "thinkingLevel",
+    options: { thinkingLevel: providerOptionRule("string", OMP_THINKING_LEVEL_OPTIONS) },
+  }),
   antigravity: defineProviderOptionConfig<"antigravity">({
     primaryOptionKey: "reasoningEffort",
     options: { reasoningEffort: providerOptionRule("string", [], "model-discovery") },
-  }),
-  kilo: defineProviderOptionConfig<"kilo">({
-    primaryOptionKey: "variant",
-    options: {
-      variant: providerOptionRule("string", [], "model-discovery"),
-      agent: providerOptionRule("string", [], "model-discovery", {
-        validation: { kind: "non-empty-string" },
-        allowsCustomValue: true,
-      }),
-    },
   }),
   opencode: defineProviderOptionConfig<"opencode">({
     primaryOptionKey: "variant",
@@ -236,45 +254,100 @@ const PROVIDER_TARGET_OPTION_RULES = {
       }),
     },
   }),
+  devin: defineProviderOptionConfig<"devin">({
+    primaryOptionKey: "modelVariant",
+    options: {
+      fastMode: providerOptionRule("boolean", [], "model-discovery", {
+        advertised: false,
+        validation: { kind: "boolean-capability", capability: "supportsFastMode" },
+      }),
+      thinking: providerOptionRule("boolean", [], "model-discovery", {
+        advertised: false,
+        validation: { kind: "boolean-capability", capability: "supportsThinkingToggle" },
+      }),
+      contextWindow: providerOptionRule("string", [], "model-discovery", {
+        advertised: false,
+        validation: { kind: "context-window" },
+      }),
+      reasoningEffort: providerOptionRule("string", [], "model-discovery"),
+      modelVariant: providerOptionRule("string", [], "model-discovery", {
+        validation: { kind: "non-empty-string" },
+        allowsCustomValue: true,
+      }),
+    },
+  }),
 } as const satisfies Record<ProviderKind, ProviderTargetOptionConfig>;
 
+function providerTargetOptionConfig(provider: ProviderKind): ProviderTargetOptionConfig {
+  const registry: Readonly<Record<ProviderKind, ProviderTargetOptionConfig>> =
+    PROVIDER_TARGET_OPTION_RULES;
+  return registry[provider];
+}
+
 function providerDefaultModel(provider: ProviderKind): string | null {
-  return provider === "pi" ? null : DEFAULT_MODEL_BY_PROVIDER[provider];
+  return provider === "pi" || provider === "omp" ? null : DEFAULT_MODEL_BY_PROVIDER[provider];
+}
+
+function gatewayRuntimeModes(provider: ProviderKind, callerMode?: RuntimeMode) {
+  return (["approval-required", "full-access"] as const).filter(
+    (mode) =>
+      providerSupportsDelegatedRuntimeMode(provider, mode) &&
+      (callerMode === undefined || !runtimeModeEscalatesPrivilege(callerMode, mode)),
+  );
 }
 
 export function loadAgentGatewayProviderCatalog(input: {
   readonly provider: ProviderKind;
   readonly discovery: ProviderDiscoveryServiceShape;
   readonly availability?: AgentGatewayProviderAvailability;
+  readonly instanceId?: string;
   readonly cwd?: string;
+  readonly callerMode?: RuntimeMode;
 }): Effect.Effect<AgentGatewayProviderCatalog> {
   const defaultModel = providerDefaultModel(input.provider);
-  const availability = input.availability ?? { enabled: true };
+  const selectedInstance = input.instanceId
+    ? input.availability?.instances?.find((instance) => instance.instanceId === input.instanceId)
+    : undefined;
+  const discoveryInstanceId =
+    input.instanceId ??
+    input.availability?.instances?.find((instance) => instance.isDefault)?.instanceId;
+  const availability = selectedInstance ?? input.availability ?? { enabled: true };
+  const catalogBase = {
+    provider: input.provider,
+    ...(input.instanceId !== undefined ? { instanceId: input.instanceId } : {}),
+    ...(input.availability?.instances !== undefined
+      ? { instances: input.availability.instances }
+      : {}),
+    defaultModel,
+    runtimeModes: gatewayRuntimeModes(input.provider),
+    compatibleRuntimeModes: gatewayRuntimeModes(input.provider, input.callerMode),
+  };
+  const statusMessage = "message" in availability ? availability.message : undefined;
   const unavailableReason =
-    availability.enabled === false
-      ? `Provider "${input.provider}" is disabled in Synara settings.`
-      : availability.available === false
-        ? (availability.message ?? `Provider "${input.provider}" is not available.`)
-        : availability.authStatus === "unauthenticated"
-          ? (availability.message ?? `Provider "${input.provider}" is not authenticated.`)
-          : null;
+    availability.available === false
+      ? (statusMessage ?? `Provider "${input.provider}" is not available.`)
+      : availability.authStatus === "unauthenticated"
+        ? (statusMessage ?? `Provider "${input.provider}" is not authenticated.`)
+        : null;
   if (unavailableReason !== null) {
     return Effect.succeed({
-      provider: input.provider,
-      defaultModel,
+      ...catalogBase,
       models: [],
-      enabled: availability.enabled,
+      enabled: true,
       available: false,
       ...(availability.authStatus ? { authStatus: availability.authStatus } : {}),
       error: unavailableReason,
     });
   }
   return input.discovery
-    .listModels({ provider: input.provider, ...(input.cwd ? { cwd: input.cwd } : {}) })
+    .listModels({
+      provider: input.provider,
+      ...(discoveryInstanceId ? { instanceId: discoveryInstanceId } : {}),
+      ...(input.cwd ? { cwd: input.cwd } : {}),
+    })
     .pipe(
       Effect.map((result: ProviderListModelsResult) => ({
-        provider: input.provider,
-        defaultModel,
+        ...catalogBase,
         models: result.models,
         enabled: true,
         available: result.models.length > 0 || defaultModel !== null,
@@ -283,8 +356,7 @@ export function loadAgentGatewayProviderCatalog(input: {
       })),
       Effect.catch((error) =>
         Effect.succeed({
-          provider: input.provider,
-          defaultModel,
+          ...catalogBase,
           models: [],
           enabled: true,
           available: defaultModel !== null,
@@ -298,8 +370,8 @@ export function loadAgentGatewayProviderCatalog(input: {
 function providerTargetOptionRules(
   provider: ProviderKind,
 ): ReadonlyArray<AgentGatewayTargetOptionRule> {
-  return Object.entries(PROVIDER_TARGET_OPTION_RULES[provider].options)
-    .filter(([, option]) => option.advertised)
+  return Object.entries(providerTargetOptionConfig(provider).options)
+    .filter(([, option]) => option.advertised === true)
     .map(([key, { valueType, allowedValues, allowedValuesSource, allowsCustomValue }]) => ({
       key,
       valueType,
@@ -310,7 +382,7 @@ function providerTargetOptionRules(
 }
 
 function providerPrimaryOptionKey(provider: ProviderKind): string {
-  return PROVIDER_TARGET_OPTION_RULES[provider].primaryOptionKey;
+  return providerTargetOptionConfig(provider).primaryOptionKey;
 }
 
 function convertDiscoveredOptionValue(
@@ -357,9 +429,21 @@ function modelTargetOptionRules(
   };
 
   const discoveredEfforts = model.supportedReasoningEfforts?.map((entry) => entry.value) ?? [];
-  replaceAllowedValues(providerPrimaryOptionKey(provider), discoveredEfforts);
+  const primaryOptionKey = providerPrimaryOptionKey(provider);
+  if (rules.find((rule) => rule.key === primaryOptionKey)?.allowsCustomValue !== true) {
+    replaceAllowedValues(primaryOptionKey, discoveredEfforts);
+  }
 
   for (const descriptor of model.optionDescriptors ?? []) {
+    const spec = providerOptionRuleSpec(provider, descriptor.id);
+    if (spec?.advertised === "when-discovered") {
+      rules.push({
+        key: spec.key,
+        valueType: spec.valueType,
+        allowedValues: [],
+        allowedValuesSource: "model-discovery",
+      });
+    }
     const rule = rules.find((candidate) => candidate.key === descriptor.id);
     if (!rule) continue;
     if (descriptor.type === "select") {
@@ -405,9 +489,11 @@ function exampleOptionsForRules(
   return value === null ? {} : { [exampleRule.key]: value };
 }
 
-/** Compact, typed construction guidance returned before the full model catalog. */
 export function agentGatewayTargetOptionGuidance(
-  catalog: AgentGatewayProviderCatalog,
+  catalog: Pick<
+    AgentGatewayProviderCatalog,
+    "provider" | "instanceId" | "models" | "defaultModel" | "available" | "enabled"
+  >,
 ): AgentGatewayTargetOptionGuidance {
   const primaryOptionKey = providerPrimaryOptionKey(catalog.provider);
   const providerOptions = providerTargetOptionRules(catalog.provider);
@@ -431,6 +517,7 @@ export function agentGatewayTargetOptionGuidance(
       catalog.available && exampleModel
         ? {
             provider: catalog.provider,
+            instanceId: catalog.instanceId ?? defaultInstanceIdForProvider(catalog.provider),
             model: exampleModel,
             options: exampleOptionsForRules(primaryOptionKey, exampleRules),
           }
@@ -464,7 +551,7 @@ function providerOptionRuleSpec(
   provider: ProviderKind,
   optionId: string,
 ): ResolvedProviderTargetOptionRuleSpec | undefined {
-  const rule = PROVIDER_TARGET_OPTION_RULES[provider].options[optionId];
+  const rule = providerTargetOptionConfig(provider).options[optionId];
   return rule ? { key: optionId, ...rule } : undefined;
 }
 
@@ -494,6 +581,7 @@ function validateOptionsWithoutCatalog(target: ModelSelection): void {
           failUnavailableOption(target, optionId);
         }
         break;
+      case "ultrafast":
       case "context-window":
         failUnavailableOption(target, optionId);
       case "non-empty-string":
@@ -568,10 +656,21 @@ function validateKnownProviderOption(
         failUnavailableOption(target, rule.key);
       }
       return;
+    case "ultrafast":
+      if (value !== "ultrafast" || descriptor.supportsUltrafastMode !== true) {
+        failUnavailableOption(target, rule.key);
+      }
+      return;
     case "context-window": {
       const available = descriptor.contextWindowOptions?.map((entry) => entry.value) ?? [];
       if (available.includes(String(value))) return;
-      validateDiscoveredDescriptorOption(target, descriptor, rule.key, value);
+      const optionId =
+        target.provider === "claudeAgent" &&
+        rule.key === "contextWindow" &&
+        descriptor.optionDescriptors?.some((option) => option.id === "autoCompactWindow")
+          ? "autoCompactWindow"
+          : rule.key;
+      validateDiscoveredDescriptorOption(target, descriptor, optionId, value);
       return;
     }
     case "non-empty-string": {
@@ -602,7 +701,6 @@ function validateAdvertisedOption(
   }
 }
 
-/** Resolve an exact advertised target before any git/orchestration side effect. */
 export function resolveAgentGatewayTarget(input: {
   readonly target: ModelSelection;
   readonly discovery: ProviderDiscoveryServiceShape;
@@ -610,10 +708,45 @@ export function resolveAgentGatewayTarget(input: {
   readonly cwd?: string;
 }): Effect.Effect<ModelSelection, AgentGatewayTargetError> {
   return Effect.gen(function* () {
+    let targetAvailability = input.availability;
+    const requestedInstanceId = input.target.instanceId;
+    const instances = input.availability?.instances;
+    if (requestedInstanceId !== undefined && instances !== undefined) {
+      const selected = instances.find((instance) => instance.instanceId === requestedInstanceId);
+      if (selected === undefined) {
+        return yield* Effect.fail(
+          new AgentGatewayTargetError(
+            "provider_unavailable",
+            `Provider instance "${requestedInstanceId}" is not configured for provider "${input.target.provider}". Choose an instance from synara_capabilities providers[].instances[].`,
+            {
+              provider: input.target.provider,
+              instanceId: requestedInstanceId,
+              availableInstanceIds: instances.map((instance) => instance.instanceId),
+            },
+          ),
+        );
+      }
+      if (!selected.enabled) {
+        return yield* Effect.fail(
+          new AgentGatewayTargetError(
+            "provider_unavailable",
+            `Provider instance "${requestedInstanceId}" is disabled in Synara settings.`,
+            { provider: input.target.provider, instanceId: requestedInstanceId },
+          ),
+        );
+      }
+      targetAvailability = {
+        enabled: selected.enabled,
+        ...(selected.available !== undefined ? { available: selected.available } : {}),
+        ...(selected.authStatus !== undefined ? { authStatus: selected.authStatus } : {}),
+        instances,
+      } satisfies AgentGatewayProviderAvailability;
+    }
     const catalog = yield* loadAgentGatewayProviderCatalog({
       provider: input.target.provider,
       discovery: input.discovery,
-      ...(input.availability ? { availability: input.availability } : {}),
+      ...(targetAvailability ? { availability: targetAvailability } : {}),
+      ...(input.target.instanceId !== undefined ? { instanceId: input.target.instanceId } : {}),
       ...(input.cwd ? { cwd: input.cwd } : {}),
     });
     if (!catalog.available) {
@@ -629,7 +762,41 @@ export function resolveAgentGatewayTarget(input: {
         ),
       );
     }
-    const descriptor = catalog.models.find((model) => model.slug === input.target.model);
+    const exactDescriptor = catalog.models.find((model) => model.slug === input.target.model);
+    // The Claude picker can show a resolved id for a new alias while discovery advertises the alias slug; match it to one non-default descriptor.
+    const resolvedClaudeDescriptors =
+      !exactDescriptor && input.target.provider === "claudeAgent"
+        ? catalog.models.filter((model) => model.slug !== "default" && model.resolvedModel)
+        : [];
+    const exactResolved = resolvedClaudeDescriptors.filter(
+      (model) => model.resolvedModel === input.target.model,
+    );
+    const unqualifiedResolved =
+      getClaudeContextWindowSuffix(input.target.model) === null
+        ? resolvedClaudeDescriptors.filter(
+            (model) =>
+              model.resolvedModel &&
+              stripClaudeContextWindowSuffix(model.resolvedModel) === input.target.model,
+          )
+        : [];
+    const resolvedMatches = exactResolved.length > 0 ? exactResolved : unqualifiedResolved;
+    const descriptor =
+      exactDescriptor ?? (resolvedMatches.length === 1 ? resolvedMatches[0] : undefined);
+    // Capabilities come from discovery, not agent input; keep unknown distinct from false so Auto-mode validation fails closed.
+    const target: ModelSelection =
+      input.target.provider === "claudeAgent"
+        ? {
+            provider: input.target.provider,
+            ...(input.target.instanceId !== undefined
+              ? { instanceId: input.target.instanceId }
+              : {}),
+            model: input.target.model,
+            ...(input.target.options !== undefined ? { options: input.target.options } : {}),
+            ...(descriptor?.supportsAutoMode !== undefined
+              ? { supportsAutoMode: descriptor.supportsAutoMode }
+              : {}),
+          }
+        : input.target;
 
     if (catalog.models.length > 0 && descriptor === undefined) {
       return yield* Effect.fail(
@@ -670,7 +837,7 @@ export function resolveAgentGatewayTarget(input: {
         if (error instanceof AgentGatewayTargetError) return yield* Effect.fail(error);
         throw error;
       }
-      return input.target;
+      return target;
     }
 
     try {
@@ -679,6 +846,22 @@ export function resolveAgentGatewayTarget(input: {
       if (error instanceof AgentGatewayTargetError) return yield* Effect.fail(error);
       throw error;
     }
-    return input.target;
+    // A Claude alias is a moving name (Synara's static table may lag Claude Code), so store the concrete discovered id.
+    if (
+      input.target.provider === "claudeAgent" &&
+      (descriptor?.slug !== "default" ||
+        input.target.options?.autoCompactWindow !== undefined ||
+        input.target.options?.contextWindow !== undefined) &&
+      descriptor?.resolvedModel &&
+      stripClaudeContextWindowSuffix(descriptor.resolvedModel) !== input.target.model
+    ) {
+      const suffix =
+        getClaudeContextWindowSuffix(input.target.model) === "1m" &&
+        getClaudeContextWindowSuffix(descriptor.resolvedModel) === null
+          ? "[1m]"
+          : "";
+      return { ...target, model: `${descriptor.resolvedModel}${suffix}` };
+    }
+    return target;
   });
 }

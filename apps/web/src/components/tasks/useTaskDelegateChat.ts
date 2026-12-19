@@ -1,0 +1,50 @@
+import type { ThreadId, Todo } from "@synara/contracts";
+import { useMemo, useState } from "react";
+
+import { useStore } from "../../store";
+import { useTodoList } from "./useTodos";
+
+const RECENT_CHAT_LIMIT = 12;
+
+export function useTaskDelegateChat(todoId: Todo["id"]) {
+  const projects = useStore((state) => state.projects);
+  const threadSummaryById = useStore((state) => state.sidebarThreadSummaryById);
+  const { todos } = useTodoList();
+  const chatIdsOwnedElsewhere = useMemo(
+    () =>
+      new Set(
+        todos.flatMap((other) =>
+          other.id !== todoId && other.threadId !== null && other.completedAt === null
+            ? [other.threadId]
+            : [],
+        ),
+      ),
+    [todoId, todos],
+  );
+  const recentChats = useMemo(
+    () =>
+      Object.values(threadSummaryById)
+        .filter(
+          (thread) =>
+            !thread.archivedAt &&
+            !thread.parentThreadId &&
+            !thread.sidechatSourceThreadId &&
+            !chatIdsOwnedElsewhere.has(thread.id),
+        )
+        .toSorted((left, right) =>
+          (right.updatedAt ?? right.createdAt).localeCompare(left.updatedAt ?? left.createdAt),
+        )
+        .slice(0, RECENT_CHAT_LIMIT),
+    [chatIdsOwnedElsewhere, threadSummaryById],
+  );
+  const projectNameById = useMemo(
+    () => new Map(projects.map((project) => [project.id, project.name] as const)),
+    [projects],
+  );
+  const [existingChatId, setExistingChatId] = useState<ThreadId | null>(null);
+  const existingChat = existingChatId ? (threadSummaryById[existingChatId] ?? null) : null;
+
+  return { existingChat, existingChatId, setExistingChatId, recentChats, projectNameById };
+}
+
+export type TaskDelegateChatState = ReturnType<typeof useTaskDelegateChat>;

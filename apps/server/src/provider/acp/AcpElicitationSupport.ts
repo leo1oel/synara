@@ -1,8 +1,3 @@
-// FILE: AcpElicitationSupport.ts
-// Purpose: Bridges ACP form elicitation schemas to Synara's provider-neutral question UI.
-// Layer: Provider ACP protocol mapping
-// Exports: question extraction and typed ACP response construction.
-
 import type { ProviderUserInputAnswers, UserInputQuestion } from "@synara/contracts";
 import type * as Acp from "@agentclientprotocol/sdk";
 
@@ -12,6 +7,9 @@ type FormElicitationRequest = Acp.ElicitationFormMode & {
   readonly _meta?: Record<string, unknown> | null;
 };
 type ElicitationProperty = Acp.ElicitationPropertySchema;
+type ElicitationMappingOptions = {
+  readonly otherAnswerConvention?: "droid" | "antigravity";
+};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -79,18 +77,69 @@ function propertyOptions(property: ElicitationProperty): ReadonlyArray<{
   return [];
 }
 
-// Converts primitive ACP form fields into the question shape consumed by Synara's composer.
+function otherAnswerCompanions(
+  schema: FormElicitationRequest["requestedSchema"],
+  convention: ElicitationMappingOptions["otherAnswerConvention"],
+): ReadonlyMap<string, string> {
+  const companions = new Map<string, string>();
+  if (!convention) return companions;
+  const properties = schema.properties ?? {};
+  for (const [id, property] of Object.entries(properties)) {
+    const companionId = `${id}_other`;
+    const companion = properties[companionId];
+    if (companion?.type !== "string" || propertyOptions(companion).length > 0) continue;
+
+    const choices = propertyOptions(property);
+    // Agy's ask_question uses an optional companion without a sentinel choice.
+    const matches =
+      convention === "antigravity"
+        ? /^q[1-9]\d*$/u.test(id) &&
+          choices.length > 0 &&
+          companion.title === "Other" &&
+          !schema.required?.includes(companionId)
+        : choices.some((option) => option.label === "other");
+    if (matches) {
+      companions.set(id, companionId);
+    }
+  }
+  return companions;
+}
+
 export function elicitationQuestionsFromRequest(
   request: FormElicitationRequest,
+  options: ElicitationMappingOptions = {},
 ): ReadonlyArray<UserInputQuestion> {
   const properties = request.requestedSchema.properties ?? {};
-  return Object.entries(properties).map(([id, property], index) => ({
-    id,
-    header: trimmedString(property.title) ?? `Question ${index + 1}`,
-    question: trimmedString(property.description) ?? request.message,
-    options: propertyOptions(property),
-    multiSelect: property.type === "array",
-  }));
+  const convention = options.otherAnswerConvention;
+  const companions = otherAnswerCompanions(request.requestedSchema, convention);
+  const isAntigravity = convention === "antigravity";
+  const companionIds = new Set(companions.values());
+  return Object.entries(properties)
+    .filter(([id]) => !companionIds.has(id))
+    .map(([id, property], index) => {
+      const title = trimmedString(property.title);
+      const header = title ?? `Question ${index + 1}`;
+      const choices = propertyOptions(property);
+      const customAnswerId = isAntigravity ? companions.get(id) : undefined;
+      return {
+        id,
+        header,
+        question:
+          trimmedString(property.description) ??
+          (isAntigravity ? title : undefined) ??
+          trimmedString(request.message) ??
+          header,
+        options: isAntigravity
+          ? choices.map(({ label, description }) => ({
+              value: label,
+              label: description,
+              description,
+            }))
+          : choices.filter((option) => !companions.has(id) || option.label !== "other"),
+        multiSelect: property.type === "array",
+        ...(customAnswerId !== undefined ? { customAnswerId } : {}),
+      };
+    });
 }
 
 function firstAnswerValue(value: ProviderUserInputAnswers[string] | undefined): string | undefined {
@@ -127,13 +176,47 @@ function coerceElicitationAnswer(
   return value;
 }
 
-// Preserves the ACP property's primitive type instead of returning every UI answer as text.
 export function elicitationResponseFromAnswers(
   request: FormElicitationRequest,
   answers: ProviderUserInputAnswers,
+  options: ElicitationMappingOptions = {},
 ): Acp.CreateElicitationResponse {
   const content: Record<string, Acp.ElicitationContentValue> = {};
-  for (const [id, property] of Object.entries(request.requestedSchema.properties ?? {})) {
+  const properties = request.requestedSchema.properties ?? {};
+  const convention = options.otherAnswerConvention;
+  const companions = otherAnswerCompanions(request.requestedSchema, convention);
+  const companionIds = new Set(companions.values());
+  for (const [id, property] of Object.entries(properties)) {
+    if (companionIds.has(id)) continue;
+    const companionId = companions.get(id);
+    if (companionId !== undefined) {
+      const answer = coerceElicitationAnswer(property, answers[id]);
+      const values = typeof answer === "string" ? [answer] : Array.isArray(answer) ? answer : [];
+      const knownValues = new Set(propertyOptions(property).map((option) => option.label));
+      const usesOtherSentinel = convention === "droid";
+      const selected = values.filter(
+        (value) => (!usesOtherSentinel || value !== "other") && knownValues.has(value),
+      );
+      const customValues = values.filter(
+        (value) => !knownValues.has(value) && value.trim().length > 0,
+      );
+      const customText =
+        customValues.join("\n") ||
+        ((usesOtherSentinel && values.includes("other")) || values.length === 0
+          ? firstAnswerValue(answers[companionId])
+          : undefined);
+      if (customText?.trim()) {
+        if (usesOtherSentinel) selected.push("other");
+        content[companionId] = customText;
+      }
+      if (property.type === "array") {
+        if (selected.length > 0 || (usesOtherSentinel && answer !== undefined))
+          content[id] = selected;
+      } else if (selected[0] !== undefined) {
+        content[id] = selected[0];
+      }
+      continue;
+    }
     const value = coerceElicitationAnswer(property, answers[id]);
     if (value !== undefined) {
       content[id] = value;

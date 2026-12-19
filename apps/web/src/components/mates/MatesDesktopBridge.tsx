@@ -1,0 +1,58 @@
+import { useNavigate, useRouterState } from "@tanstack/react-router";
+import { useEffect } from "react";
+
+import { askToStopAllMates } from "~/mates/matesActions";
+import { rememberMatesRoute } from "~/mates/matesRouteMemory";
+import { matesNeedsYouCount } from "~/mates/matesState.logic";
+import { useMatesStore } from "~/mates/matesStore";
+
+import { useMateEditor } from "./editor/mateEditorStore";
+import { MatesConfirmDialog } from "./MatesConfirmDialog";
+
+export function MatesDesktopBridge() {
+  const navigate = useNavigate();
+  const needsYou = useMatesStore((store) => matesNeedsYouCount(store.data));
+  const pathname = useRouterState({ select: (state) => state.location.pathname });
+  const pageMate = useRouterState({
+    select: (state) =>
+      state.location.pathname === "/mates"
+        ? (state.location.search as { readonly mate?: string }).mate
+        : undefined,
+  });
+
+  useEffect(() => {
+    rememberMatesRoute(pathname, pageMate);
+  }, [pageMate, pathname]);
+
+  useEffect(() => {
+    window.desktopBridge?.setAttentionBadgeCount?.(needsYou);
+  }, [needsYou]);
+
+  useEffect(() => {
+    const onMenuAction = window.desktopBridge?.onMenuAction;
+    if (typeof onMenuAction !== "function") return;
+    const openPage = () => {
+      if (pathname === "/mates") return;
+      void navigate({ to: "/mates", search: {} });
+    };
+    const unsubscribe = onMenuAction((action) => {
+      switch (action) {
+        case "mates-open":
+          openPage();
+          return;
+        case "mates-new-mate":
+          useMateEditor.getState().openCreate();
+          openPage();
+          return;
+        case "mates-stop-all":
+          askToStopAllMates();
+          return;
+        default:
+          return;
+      }
+    });
+    return () => unsubscribe?.();
+  }, [navigate, pathname]);
+
+  return <MatesConfirmDialog />;
+}

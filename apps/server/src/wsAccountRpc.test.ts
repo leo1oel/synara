@@ -1,0 +1,265 @@
+import { WS_METHODS, type SavedInboxRecap } from "@synara/contracts";
+import { AccountApiError } from "@synara/shared/account";
+import { Effect } from "effect";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { AccountSession } from "./accountSession";
+import { provideWsConnectionSession } from "./wsConnectionSessions";
+import { makeAccountRpcHandlers } from "./wsAccountRpc";
+
+const SAMPLE_INPUTS: Record<string, unknown> = {
+  [WS_METHODS.accountStatus]: undefined,
+  [WS_METHODS.accountBillingStatus]: undefined,
+  [WS_METHODS.accountBillingCheckout]: { interval: "month" },
+  [WS_METHODS.accountBillingPortal]: undefined,
+  [WS_METHODS.accountSendOtp]: { email: "ada@example.com" },
+  [WS_METHODS.accountAuthenticateOtp]: { email: "ada@example.com", code: "654321" },
+  [WS_METHODS.accountBeginSso]: { provider: "google" },
+  [WS_METHODS.accountCompleteSso]: { ssoId: "sso_test" },
+  [WS_METHODS.accountCancelSso]: { ssoId: "sso_test" },
+  [WS_METHODS.accountUpdateProfile]: {
+    handle: "ada",
+    displayName: "Ada",
+    avatarColor: "emerald",
+  },
+  [WS_METHODS.accountUsageSummary]: { utcOffsetMinutes: 0 },
+  [WS_METHODS.accountSaveInboxRecap]: {},
+  [WS_METHODS.accountListInboxRecaps]: {},
+  [WS_METHODS.accountDeleteInboxRecap]: { id: "saved" },
+  [WS_METHODS.accountUploadAvatar]: { bytes: "aGVsbG8=", contentType: "image/webp" },
+  [WS_METHODS.accountDeleteAvatar]: undefined,
+  [WS_METHODS.accountDelete]: {
+    confirmation: "delete",
+    email: "ada@example.com",
+    userId: "user_1",
+    accountAuthority: "https://accounts.example.com/api/v1",
+  },
+  [WS_METHODS.accountSignOut]: undefined,
+  [WS_METHODS.accountOpenVerificationUrl]: { url: "https://auth.example.com/device?code=x" },
+};
+
+function spySession(): { session: AccountSession; calls: () => string[] } {
+  const calls: string[] = [];
+  const record =
+    <A>(name: string, result: A) =>
+    (..._args: unknown[]) => {
+      calls.push(name);
+      return Promise.resolve(result);
+    };
+  const session: AccountSession = {
+    status: record("status", { state: "signed-out" as const }),
+    recordOpening: record("recordOpening", undefined),
+    remoteEntitlement: record("remoteEntitlement", { leaseSeconds: 60 }),
+    billingStatus: record("billingStatus", {
+      provider: "polar",
+      environment: "sandbox",
+      available: false,
+      access: "none",
+      subscriptionStatus: null,
+      validUntil: null,
+      cancelAtPeriodEnd: false,
+      checkedAt: null,
+      plans: [],
+      canCheckout: false,
+      canManage: false,
+    }),
+    billingCheckout: record("billingCheckout", {
+      environment: "sandbox",
+      url: "https://sandbox.polar.sh/checkout/test",
+    }),
+    billingPortal: record("billingPortal", {
+      environment: "sandbox",
+      url: "https://sandbox.polar.sh/purchases/test",
+    }),
+    sendOtp: record("sendOtp", { email: "ada@example.com", expiresAt: "2026-01-01T00:00:00Z" }),
+    authenticateOtp: record("authenticateOtp", { state: "signed-out" as const }),
+    beginSso: record("beginSso", {
+      ssoId: "sso_test",
+      authorizeUrl: "https://auth.example.com/authorize?provider=GoogleOAuth",
+    }),
+    completeSso: record("completeSso", { state: "signed-out" as const }),
+    cancelSso: record("cancelSso", undefined),
+    usageSummary: record("usageSummary", {
+      lifetimeTokens: 0,
+      lifetimePrompts: 0,
+      lifetimeTurns: 0,
+      models: [],
+      days: [],
+      hours: [],
+      skills: [],
+      environments: [],
+    }),
+    artifactShare: record("artifactShare", { publication: null }),
+    saveInboxRecap: record("saveInboxRecap", {} as SavedInboxRecap),
+    listInboxRecaps: record("listInboxRecaps", { recaps: [], nextCursor: null }),
+    deleteInboxRecap: record("deleteInboxRecap", undefined),
+    updateProfile: record("updateProfile", {
+      id: "user_1",
+      name: "Ada",
+      email: "ada@example.com",
+      organization: { id: "org_1", name: "Workspace" },
+      profile: null,
+    }),
+    uploadAvatar: record("uploadAvatar", {
+      id: "user_1",
+      name: "Ada",
+      email: "ada@example.com",
+      organization: { id: "org_1", name: "Workspace" },
+      profile: null,
+    }),
+    deleteAvatar: record("deleteAvatar", {
+      id: "user_1",
+      name: "Ada",
+      email: "ada@example.com",
+      organization: { id: "org_1", name: "Workspace" },
+      profile: null,
+    }),
+    deleteAccount: record("deleteAccount", undefined),
+    signOut: record("signOut", undefined),
+    isVerificationUrlAllowed: record("isVerificationUrlAllowed", true),
+  };
+  return { session, calls: () => calls };
+}
+
+const CLIENT_SESSION = {
+  role: "client" as const,
+  attachmentPrincipal: { ownerKind: "session" as const, ownerId: "paired-client" },
+};
+
+const OWNER_SESSION = {
+  role: "owner" as const,
+  attachmentPrincipal: { ownerKind: "session" as const, ownerId: "owner" },
+};
+
+function handlersFor(session: AccountSession, openBrowser = vi.fn(() => Effect.void)) {
+  return makeAccountRpcHandlers({ accountSession: session, openBrowser });
+}
+
+describe("account RPC owner boundary", () => {
+  const methodNames = Object.keys(handlersFor(spySession().session));
+
+  it("covers every account WS method", () => {
+    const accountMethods = Object.values(WS_METHODS).filter((method) =>
+      method.startsWith("account."),
+    );
+    expect(methodNames.toSorted()).toEqual(accountMethods.toSorted());
+  });
+
+  it.each(methodNames)(
+    "refuses a client-role session on %s without touching the session",
+    async (method) => {
+      const { session, calls } = spySession();
+      const openBrowser = vi.fn(() => Effect.void);
+      const handlers = handlersFor(session, openBrowser) as unknown as Record<
+        string,
+        (input?: unknown) => Effect.Effect<unknown, { message: string }>
+      >;
+      const handler = handlers[method];
+      if (!handler) throw new Error(`no handler for ${method}`);
+
+      const result = await Effect.runPromise(
+        provideWsConnectionSession(
+          handler(SAMPLE_INPUTS[method]).pipe(Effect.flip),
+          CLIENT_SESSION,
+        ),
+      );
+
+      expect(result.message).toMatch(/owner authorization/i);
+      expect(calls()).toEqual([]);
+      expect(openBrowser).not.toHaveBeenCalled();
+    },
+  );
+
+  it("refuses a connection with no registered session", async () => {
+    const { session, calls } = spySession();
+    const handlers = handlersFor(session) as unknown as Record<
+      string,
+      (input?: unknown) => Effect.Effect<unknown, { message: string }>
+    >;
+    const statusHandler = handlers[WS_METHODS.accountStatus];
+    if (!statusHandler) throw new Error("no status handler");
+    const result = await Effect.runPromise(
+      provideWsConnectionSession(statusHandler().pipe(Effect.flip), undefined),
+    );
+    expect(result.message).toMatch(/owner authorization/i);
+    expect(calls()).toEqual([]);
+  });
+
+  it("returns a request-scoped failure when account status cannot renew yet", async () => {
+    const { session } = spySession();
+    const status = handlersFor({
+      ...session,
+      status: async () => {
+        throw new AccountApiError({
+          code: "refresh_not_attempted",
+          status: 429,
+          message: "Too many refresh attempts — wait a minute",
+        });
+      },
+    })[WS_METHODS.accountStatus];
+
+    const result = await Effect.runPromise(
+      provideWsConnectionSession(status().pipe(Effect.flip), OWNER_SESSION),
+    );
+    expect(result).toMatchObject({ code: "refresh_not_attempted" });
+  });
+
+  it.each(methodNames)("admits an owner-role session on %s", async (method) => {
+    const { session, calls } = spySession();
+    const handlers = handlersFor(session) as unknown as Record<
+      string,
+      (input?: unknown) => Effect.Effect<unknown, unknown>
+    >;
+    const handler = handlers[method];
+    if (!handler) throw new Error(`no handler for ${method}`);
+
+    await Effect.runPromise(
+      provideWsConnectionSession(handler(SAMPLE_INPUTS[method]), OWNER_SESSION),
+    );
+
+    expect(calls().length).toBeGreaterThan(0);
+  });
+});
+
+// Lattice embeds the panel without a Synara account: no account request may run
+// from it, and the status read still answers (signed out) for shared UI.
+describe("account RPCs under the Lattice host profile", () => {
+  const methodNames = Object.keys(handlersFor(spySession().session)).filter(
+    (method) => method !== WS_METHODS.accountStatus,
+  );
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each(methodNames)("refuses %s without touching the session", async (method) => {
+    vi.stubEnv("AGENT_HOST_PROFILE", "lattice");
+    const { session, calls } = spySession();
+    const openBrowser = vi.fn(() => Effect.void);
+    const handlers = handlersFor(session, openBrowser) as unknown as Record<
+      string,
+      (input?: unknown) => Effect.Effect<unknown, { message: string }>
+    >;
+    const handler = handlers[method];
+    if (!handler) throw new Error(`no handler for ${method}`);
+
+    const result = await Effect.runPromise(
+      provideWsConnectionSession(handler(SAMPLE_INPUTS[method]).pipe(Effect.flip), OWNER_SESSION),
+    );
+
+    expect(result.message).toBe("Synara accounts and Remote connections are not part of Lattice.");
+    expect(calls()).toEqual([]);
+    expect(openBrowser).not.toHaveBeenCalled();
+  });
+
+  it("still reads the signed-out status", async () => {
+    vi.stubEnv("AGENT_HOST_PROFILE", "lattice");
+    const { session, calls } = spySession();
+    const handlers = handlersFor(session) as unknown as Record<
+      string,
+      (input?: unknown) => Effect.Effect<unknown, unknown>
+    >;
+    const result = await Effect.runPromise(
+      provideWsConnectionSession(handlers[WS_METHODS.accountStatus]!(), OWNER_SESSION),
+    );
+    expect(result).toEqual({ state: "signed-out" });
+    expect(calls()).toEqual(["status"]);
+  });
+});

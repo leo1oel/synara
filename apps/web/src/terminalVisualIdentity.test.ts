@@ -1,12 +1,7 @@
-// FILE: terminalVisualIdentity.test.ts
-// Purpose: Verifies shared terminal visual identity rules used by chrome and recent views.
-// Layer: UI state logic test
-
 import { describe, expect, it } from "vitest";
 
 import {
   resolveTerminalVisualIdentityMap,
-  resolveTerminalVisualState,
   selectRepresentativeTerminalVisualIdentity,
 } from "./terminalVisualIdentity";
 
@@ -94,13 +89,16 @@ describe("terminal visual identity", () => {
     });
   });
 
-  it("keeps attention ahead of running when resolving a single terminal state", () => {
+  it("keeps attention ahead of running in the terminal identity map", () => {
     expect(
-      resolveTerminalVisualState({
+      resolveTerminalVisualIdentityMap({
+        terminalIds: ["terminal-1"],
         runningTerminalIds: ["terminal-1"],
         terminalAttentionStatesById: { "terminal-1": "attention" },
-        terminalId: "terminal-1",
-      }),
+        terminalCliKindsById: {},
+        terminalLabelsById: {},
+        terminalTitleOverridesById: {},
+      }).get("terminal-1")?.state,
     ).toBe("attention");
   });
 });

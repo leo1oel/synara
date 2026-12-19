@@ -1,125 +1,150 @@
-/**
- * startupTurnReconciliation - heal restart-orphaned turns at server boot.
- *
- * Provider runtimes (Codex app-server, ACP children, etc.) are purely
- * in-memory: every one of them dies with the server process. A turn only
- * leaves the "running" state when its runtime emits a terminal event, so any
- * turn that was still in flight when the process exited has no surviving runtime
- * to ever complete it. After a restart its persisted projection rows still say
- * `session.status = "running"` / `activeTurnId != null` / `latestTurn = running`,
- * and the UI shows "Working" forever (observed in the wild as multi-hour stuck
- * turns).
- *
- * `projectionPipeline.bootstrap` faithfully replays the event log into the
- * projection tables, so it restores that stale "running" state verbatim — it is
- * not its job to second-guess history. This module runs once, immediately after
- * bootstrap and before the server starts accepting client commands, and emits
- * stale pending-request failure activities plus a terminal
- * `thread.session.set { status: "interrupted", activeTurnId: null }` for each
- * orphaned thread. That reuses the normal event-sourced path: activity handlers
- * resolve dead approval/user-input requests, and the projection's session-set
- * handler closes the newest still-open turn (`finalizeTurnStateFromSessionStatus`
- * → "interrupted", with `completedAt`), so the UI clears blocked composers and
- * spinners instead of hanging.
- *
- * The runtime idle watchdog (AcpTurnIdleWatchdog) only protects turns started in
- * the *current* process; this is its restart-time counterpart for turns
- * orphaned by a process boundary the watchdog never saw.
- *
- * @module startupTurnReconciliation
- */
-import type {
-  OrchestrationCommand,
-  OrchestrationThreadActivity,
-  OrchestrationSession,
-  RuntimeMode,
-  ThreadId,
+/** Runtimes die with the server so replayed turns stay running forever; heal them after bootstrap, before accepting commands. */
+import {
+  CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND,
+  type OrchestrationCommand,
+  type ModelSelection,
+  type OrchestrationMessage,
+  type OrchestrationPendingInteraction,
+  type OrchestrationThreadActivity,
+  type OrchestrationSession,
+  type RuntimeMode,
+  type ThreadId,
+  type TurnId,
 } from "@synara/contracts";
 import { CommandId, EventId } from "@synara/contracts";
 import {
-  buildStalePendingRequestFailureDetail,
   derivePendingThreadRequestIds,
   type PendingThreadRequestKind,
 } from "@synara/shared/threadSummary";
-import { Effect, Option } from "effect";
-
+import { Array as Arr, Effect, Option } from "effect";
+import type { ProjectionPendingInteraction } from "../persistence/Services/ProjectionPendingInteractions.ts";
+import { ProjectionPendingInteractionRepository } from "../persistence/Services/ProjectionPendingInteractions.ts";
+import { ProviderSessionRuntimeRepository } from "../persistence/Services/ProviderSessionRuntime.ts";
+import { threadHasCheckpointRevertInProgress, threadHasInFlightTurn } from "./commandInvariants.ts";
 import {
-  CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND,
-  threadHasCheckpointRevertInProgress,
-  threadHasInFlightTurn,
-} from "./commandInvariants.ts";
+  buildStalePendingRequestSettlementCommand,
+  isUnsettledPendingInteraction,
+  pendingInteractionRequestKind,
+  type ThreadActivityAppendCommand,
+} from "./stalePendingInteractions.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
+import { ProviderCommandReactor } from "./Services/ProviderCommandReactor.ts";
+import { reportReliabilityIssue } from "../reliability";
 
-/** The `thread.session.set` variant of the internal orchestration command union. */
+const TASK_DISCOVERY_THREAD_BATCH_SIZE = 100;
+
 type ThreadSessionSetCommand = Extract<
   OrchestrationCommand,
   { readonly type: "thread.session.set" }
 >;
-type ThreadActivityAppendCommand = Extract<
+type AssistantMessageCompleteCommand = Extract<
   OrchestrationCommand,
-  { readonly type: "thread.activity.append" }
+  { readonly type: "thread.message.assistant.complete" }
 >;
-type RestartReconciliationCommand = ThreadSessionSetCommand | ThreadActivityAppendCommand;
+type RestartReconciliationCommand =
+  | ThreadSessionSetCommand
+  | ThreadActivityAppendCommand
+  | AssistantMessageCompleteCommand;
 
-/** Minimal persisted thread shape the planner inspects (a superset is fine). */
+export type ReconcilablePendingInteraction = Pick<
+  ProjectionPendingInteraction,
+  "threadId" | "interactionKind" | "requestId" | "status"
+>;
+
 export interface ReconcilableThread {
   readonly id: ThreadId;
   readonly runtimeMode: RuntimeMode;
+  readonly modelSelection?: ModelSelection;
   readonly session: OrchestrationSession | null;
   readonly latestTurn: { readonly state: "running" | "interrupted" | "completed" | "error" } | null;
   readonly activities?: ReadonlyArray<
-    Pick<OrchestrationThreadActivity, "createdAt" | "id" | "kind" | "payload" | "sequence">
+    Pick<OrchestrationThreadActivity, "createdAt" | "id" | "kind" | "payload" | "sequence"> &
+      Partial<Pick<OrchestrationThreadActivity, "turnId" | "sequenceSource">>
   >;
+  readonly messages?: ReadonlyArray<
+    Pick<OrchestrationMessage, "id" | "role" | "streaming" | "turnId">
+  >;
+  readonly pendingInteractions?:
+    | ReadonlyArray<
+        Pick<
+          OrchestrationPendingInteraction,
+          "interactionKind" | "requestId" | "lifecycleGeneration" | "status" | "createdAt"
+        >
+      >
+    | undefined;
 }
 
-/**
- * True when a thread's persisted state implies a turn that only a now-dead
- * in-process runtime could ever advance. A clean session (idle/ready/interrupted/
- * stopped/error with no active turn and no open turn) is left untouched.
- */
 function needsRestartReconciliation(thread: ReconcilableThread): boolean {
   return threadHasInFlightTurn(thread) || hasDanglingActiveTurn(thread);
 }
 
-/**
- * A session that already reports a terminal status while still naming an active
- * turn is invisible to `threadHasInFlightTurn` (its turn has been settled), but
- * the dangling `activeTurnId` keeps every "is this thread busy?" check true, so
- * the composer stays blocked and Stop stays armed with nothing to stop.
- */
+/** A terminal session still naming an active turn keeps the composer blocked and Stop armed with nothing to stop. */
 function hasDanglingActiveTurn(thread: ReconcilableThread): boolean {
   return thread.session?.activeTurnId != null && !threadHasInFlightTurn(thread);
 }
 
+/** Union timeline activities and durable rows, since a row can outlive its timeline evidence; timeline commands win on collision. */
 function planStalePendingRequestCommands(input: {
   readonly thread: ReconcilableThread;
+  readonly pendingInteractions: ReadonlyArray<ReconcilablePendingInteraction>;
   readonly now: string;
 }): ReadonlyArray<ThreadActivityAppendCommand> {
+  const commands: ThreadActivityAppendCommand[] = [];
+  if (input.thread.pendingInteractions !== undefined) {
+    for (const interaction of input.thread.pendingInteractions) {
+      // A restart loses every live callback, so pending, responding, retryable and legacy uncertain rows are all unanswerable.
+      if (!isUnsettledPendingInteraction(interaction)) {
+        continue;
+      }
+      commands.push(
+        buildStalePendingRequestCommand({
+          threadId: input.thread.id,
+          now: input.now,
+          requestKind: interaction.interactionKind === "approval" ? "approval" : "user-input",
+          requestId: interaction.requestId,
+          ...(interaction.lifecycleGeneration !== null
+            ? { lifecycleGeneration: interaction.lifecycleGeneration }
+            : {}),
+        }),
+      );
+    }
+    return commands;
+  }
+
   const pendingRequestIds = derivePendingThreadRequestIds({
     activities: input.thread.activities ?? [],
   });
-  const commands: ThreadActivityAppendCommand[] = [];
-  for (const requestId of pendingRequestIds.approvalRequestIds) {
+  const plannedRequests = new Set<string>();
+  const planRequest = (requestKind: PendingThreadRequestKind, requestId: string) => {
+    const requestKey = `${requestKind}:${requestId}`;
+    if (plannedRequests.has(requestKey)) {
+      return;
+    }
+    plannedRequests.add(requestKey);
     commands.push(
       buildStalePendingRequestCommand({
         threadId: input.thread.id,
         now: input.now,
-        requestKind: "approval",
+        requestKind,
         requestId,
       }),
     );
+  };
+
+  for (const requestId of pendingRequestIds.approvalRequestIds) {
+    planRequest("approval", requestId);
   }
 
   for (const requestId of pendingRequestIds.userInputRequestIds) {
-    commands.push(
-      buildStalePendingRequestCommand({
-        threadId: input.thread.id,
-        now: input.now,
-        requestKind: "user-input",
-        requestId,
-      }),
-    );
+    planRequest("user-input", requestId);
+  }
+
+  for (const row of input.pendingInteractions) {
+    if (row.threadId !== input.thread.id || !isUnsettledPendingInteraction(row)) {
+      continue;
+    }
+    planRequest(pendingInteractionRequestKind(row.interactionKind), row.requestId);
   }
 
   return commands;
@@ -150,11 +175,204 @@ function planStaleCheckpointRevertCommand(input: {
   };
 }
 
+/** Only live ingestion completes assistant messages, so an orphaned partial answer would stay streaming forever; persisted text is kept. */
+function planStreamingMessageFinalizeCommands(input: {
+  readonly thread: ReconcilableThread;
+  readonly now: string;
+}): ReadonlyArray<AssistantMessageCompleteCommand> {
+  return (input.thread.messages ?? [])
+    .filter((message) => message.role === "assistant" && message.streaming)
+    .map((message) => ({
+      type: "thread.message.assistant.complete",
+      commandId: CommandId.makeUnsafe(
+        `restart-reconcile-message:${input.thread.id}:${message.id}:${input.now}`,
+      ),
+      threadId: input.thread.id,
+      messageId: message.id,
+      ...(message.turnId !== null ? { turnId: message.turnId } : {}),
+      createdAt: input.now,
+    }));
+}
+
+export interface RestartOrphanedTask {
+  readonly taskId: string;
+  readonly toolUseId?: string;
+  readonly workflowTaskId?: string;
+  readonly turnId: TurnId | null;
+}
+
+interface OpenTask {
+  startedAt: string;
+  turnId: TurnId | null;
+  toolUseId?: string;
+  workflowTaskId?: string;
+}
+
+function taskPayloadRecord(payload: unknown): Record<string, unknown> | null {
+  return payload && typeof payload === "object" && !Array.isArray(payload)
+    ? (payload as Record<string, unknown>)
+    : null;
+}
+
+function taskPayloadString(record: Record<string, unknown> | null, key: string) {
+  const value = record?.[key];
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function taskActivityLifecycleRank(kind: string): number {
+  if (kind === "task.started") return 0;
+  return kind === "task.completed" ? 2 : 1;
+}
+
+function compareReconcilableActivities(
+  left: NonNullable<ReconcilableThread["activities"]>[number],
+  right: NonNullable<ReconcilableThread["activities"]>[number],
+): number {
+  if (left.sequence !== undefined && right.sequence !== undefined) {
+    if (left.sequence !== right.sequence) return left.sequence - right.sequence;
+  } else if (left.sequence !== undefined) {
+    return 1;
+  } else if (right.sequence !== undefined) {
+    return -1;
+  }
+  const createdAtComparison = left.createdAt.localeCompare(right.createdAt);
+  if (createdAtComparison !== 0) return createdAtComparison;
+  const rankComparison =
+    taskActivityLifecycleRank(left.kind) - taskActivityLifecycleRank(right.kind);
+  if (rankComparison !== 0) return rankComparison;
+  return String(left.id).localeCompare(String(right.id));
+}
+
+function mergeActivitiesWithFullTaskHistory(
+  detailActivities: NonNullable<ReconcilableThread["activities"]>,
+  fullTaskActivities: NonNullable<ReconcilableThread["activities"]>,
+): NonNullable<ReconcilableThread["activities"]> {
+  if (fullTaskActivities.length === 0) {
+    return detailActivities;
+  }
+  const seenIds = new Set(detailActivities.map((activity) => activity.id));
+  const missing = fullTaskActivities.filter((activity) => !seenIds.has(activity.id));
+  if (missing.length === 0) {
+    return detailActivities;
+  }
+  return [...detailActivities, ...missing].toSorted(compareReconcilableActivities);
+}
+
+/** Runtimes live in-process, so tasks started before this process cannot still run; mirrors the client's open and close rules. */
+export function findRestartOrphanedTasks(
+  activities: NonNullable<ReconcilableThread["activities"]>,
+  startedBefore: string,
+): ReadonlyArray<RestartOrphanedTask> {
+  const open = new Map<string, OpenTask>();
+  const openIfUnknown = (taskId: string, activity: (typeof activities)[number]) => {
+    if (!open.has(taskId)) {
+      open.set(taskId, { startedAt: activity.createdAt, turnId: activity.turnId ?? null });
+    }
+  };
+  for (const activity of activities) {
+    const payload = taskPayloadRecord(activity.payload);
+    if (activity.kind === "runtime.warning") {
+      if (payload?.nativeEventType !== "background_tasks_changed") continue;
+      const tasks = taskPayloadRecord(payload.data)?.tasks;
+      if (!Array.isArray(tasks)) continue;
+      for (const task of tasks) {
+        const taskId = taskPayloadString(taskPayloadRecord(task), "task_id");
+        if (taskId) openIfUnknown(taskId, activity);
+      }
+      continue;
+    }
+    const taskId = taskPayloadString(payload, "taskId");
+    if (!taskId) continue;
+    switch (activity.kind) {
+      case "task.started": {
+        const toolUseId = taskPayloadString(payload, "toolUseId");
+        const workflowTaskId = taskPayloadString(payload, "workflowTaskId");
+        open.set(taskId, {
+          startedAt: activity.createdAt,
+          turnId: activity.turnId ?? null,
+          ...(toolUseId ? { toolUseId } : {}),
+          ...(workflowTaskId ? { workflowTaskId } : {}),
+        });
+        break;
+      }
+      case "task.completed":
+        open.delete(taskId);
+        break;
+      case "task.updated": {
+        const status = taskPayloadString(payload, "status");
+        if (
+          status === "completed" ||
+          status === "failed" ||
+          status === "killed" ||
+          status === "paused"
+        ) {
+          open.delete(taskId);
+        } else if (payload?.isBackgrounded === true) {
+          openIfUnknown(taskId, activity);
+        }
+        break;
+      }
+    }
+  }
+  const orphaned: RestartOrphanedTask[] = [];
+  for (const [taskId, task] of open) {
+    if (task.startedAt >= startedBefore) continue;
+    const { startedAt: _startedAt, ...retired } = task;
+    orphaned.push({ taskId, ...retired });
+  }
+  return orphaned;
+}
+
+function planOrphanedTaskCommands(input: {
+  readonly thread: ReconcilableThread;
+  readonly startedBefore: string;
+  readonly now: string;
+}): ReadonlyArray<ThreadActivityAppendCommand> {
+  const activities = input.thread.activities ?? [];
+  // An orchestration counter can be lower than the start's provider sequence and reopen the task; continue the provider sequence.
+  let lastProviderSequence: number | undefined;
+  for (const activity of activities) {
+    if (activity.sequence === undefined || activity.sequenceSource === "orchestration") continue;
+    lastProviderSequence = Math.max(lastProviderSequence ?? 0, activity.sequence);
+  }
+  return findRestartOrphanedTasks(activities, input.startedBefore).map((task, index) => {
+    const commandKey = `restart-reconcile-task:${input.thread.id}:${task.taskId}:${input.now}`;
+    return {
+      type: "thread.activity.append",
+      commandId: CommandId.makeUnsafe(commandKey),
+      threadId: input.thread.id,
+      activity: {
+        id: EventId.makeUnsafe(commandKey),
+        tone: "info",
+        kind: "task.completed",
+        summary: "Task stopped",
+        payload: {
+          taskId: task.taskId,
+          status: "stopped",
+          ...((input.thread.session?.providerName ?? input.thread.modelSelection?.provider) ===
+          "devin"
+            ? { awaitingProviderConfirmation: true }
+            : {}),
+          ...(task.toolUseId ? { toolUseId: task.toolUseId } : {}),
+          ...(task.workflowTaskId ? { workflowTaskId: task.workflowTaskId } : {}),
+        },
+        turnId: task.turnId,
+        ...(lastProviderSequence !== undefined
+          ? { sequence: lastProviderSequence + 1 + index }
+          : {}),
+        createdAt: input.now,
+      },
+      createdAt: input.now,
+    };
+  });
+}
+
 function buildStalePendingRequestCommand(input: {
   readonly threadId: ThreadId;
   readonly now: string;
   readonly requestKind: PendingThreadRequestKind;
   readonly requestId: string;
+  readonly lifecycleGeneration?: string;
 }): ThreadActivityAppendCommand {
   const commandKey = [
     "restart-reconcile",
@@ -163,47 +381,41 @@ function buildStalePendingRequestCommand(input: {
     input.requestId,
     input.now,
   ].join(":");
-  const isApproval = input.requestKind === "approval";
-  return {
-    type: "thread.activity.append",
-    commandId: CommandId.makeUnsafe(commandKey),
+  return buildStalePendingRequestSettlementCommand({
     threadId: input.threadId,
-    activity: {
-      id: EventId.makeUnsafe(commandKey),
-      tone: "error",
-      kind: isApproval ? "provider.approval.respond.failed" : "provider.user-input.respond.failed",
-      summary: isApproval
-        ? "Provider approval response failed"
-        : "Provider user input response failed",
-      payload: {
-        detail: buildStalePendingRequestFailureDetail(input.requestKind, input.requestId),
-        requestId: input.requestId,
-      },
-      turnId: null,
-      createdAt: input.now,
-    },
-    createdAt: input.now,
-  };
+    commandId: CommandId.makeUnsafe(commandKey),
+    requestKind: input.requestKind,
+    requestId: input.requestId,
+    ...(input.lifecycleGeneration !== undefined
+      ? { lifecycleGeneration: input.lifecycleGeneration }
+      : {}),
+    now: input.now,
+  });
 }
 
-/**
- * Pure planner: maps persisted threads to stale-request resolution commands and
- * terminal `thread.session.set` commands. Extracted from the effectful runner so
- * the reliability-critical selection logic is unit-testable without a database,
- * clock, or engine.
- *
- * `now` is threaded in (rather than read from a clock) so the same inputs always
- * produce the same commands — including a deterministic, per-startup `commandId`
- * that lets the engine's receipt dedup treat a re-run as a no-op.
- */
 export function planRestartTurnReconciliation(input: {
   readonly threads: ReadonlyArray<ReconcilableThread>;
+  readonly pendingInteractions?: ReadonlyArray<ReconcilablePendingInteraction>;
   readonly now: string;
+  readonly retireTasksStartedBefore?: string;
 }): ReadonlyArray<RestartReconciliationCommand> {
+  const pendingInteractions = input.pendingInteractions ?? [];
+  const pendingByThread = new Map<string, ReconcilablePendingInteraction[]>();
+  for (const row of pendingInteractions) {
+    const rows = pendingByThread.get(row.threadId) ?? [];
+    rows.push(row);
+    pendingByThread.set(row.threadId, rows);
+  }
   const commands: RestartReconciliationCommand[] = [];
   for (const thread of input.threads) {
     const hasInFlightTurn = threadHasInFlightTurn(thread);
-    commands.push(...planStalePendingRequestCommands({ thread, now: input.now }));
+    commands.push(
+      ...planStalePendingRequestCommands({
+        thread,
+        pendingInteractions: pendingByThread.get(thread.id) ?? [],
+        now: input.now,
+      }),
+    );
     const staleCheckpointRevertCommand = planStaleCheckpointRevertCommand({
       thread,
       now: input.now,
@@ -211,12 +423,20 @@ export function planRestartTurnReconciliation(input: {
     if (staleCheckpointRevertCommand !== null) {
       commands.push(staleCheckpointRevertCommand);
     }
+    if (input.retireTasksStartedBefore !== undefined) {
+      commands.push(
+        ...planOrphanedTaskCommands({
+          thread,
+          startedBefore: input.retireTasksStartedBefore,
+          now: input.now,
+        }),
+      );
+    }
+    if (!hasInFlightTurn && !hasDanglingActiveTurn(thread)) {
+      continue;
+    }
+    commands.push(...planStreamingMessageFinalizeCommands({ thread, now: input.now }));
     if (!hasInFlightTurn) {
-      if (!hasDanglingActiveTurn(thread)) {
-        continue;
-      }
-      // Preserve the terminal status (and its banner) - only the stale active
-      // turn pointer is wrong here.
       commands.push({
         type: "thread.session.set",
         commandId: CommandId.makeUnsafe(`restart-reconcile-active-turn:${thread.id}:${input.now}`),
@@ -242,11 +462,8 @@ export function planRestartTurnReconciliation(input: {
         threadId: thread.id,
         status: "interrupted",
         providerName: thread.session?.providerName ?? null,
-        // Prefer the session's own mode; fall back to the thread default when the
-        // thread never had a materialized session row.
         runtimeMode: thread.session?.runtimeMode ?? thread.runtimeMode,
         activeTurnId: null,
-        // "interrupted" is a clean stop, not an error: no lastError banner.
         lastError: null,
         updatedAt: input.now,
       },
@@ -256,79 +473,188 @@ export function planRestartTurnReconciliation(input: {
   return commands;
 }
 
-/**
- * Reconcile restart-orphaned turns once at boot.
- *
- * Reads the engine's in-memory command read model (post-bootstrap projection
- * state, kept current as commands commit), hydrates only stuck thread details to
- * discover stale human requests, and dispatches the resulting cleanup commands.
- * Every failure mode is contained and logged: a failed thread-detail read or a
- * failed individual dispatch must never block the server from coming up.
- *
- * Deliberately not a second `getCommandReadModel()` load. That query costs ~150ms
- * on a large database and this runs on the blocking startup path, after several
- * reactors have already started — so re-reading it would be both slower and
- * staler than the model the engine is already maintaining.
- */
+/** Failures are contained so startup never blocks; reuse the engine's model since getCommandReadModel costs about 150ms on this path. */
 export const reconcileRestartStuckTurns: Effect.Effect<
   void,
   never,
-  OrchestrationEngineService | ProjectionSnapshotQuery
+  | OrchestrationEngineService
+  | ProjectionSnapshotQuery
+  | ProjectionPendingInteractionRepository
+  | ProviderSessionRuntimeRepository
+  | ProviderCommandReactor
 > = Effect.gen(function* () {
+  let failureReported = false;
+  const noteFailure = Effect.sync(() => {
+    if (failureReported) return;
+    failureReported = true;
+    reportReliabilityIssue("recovery.restart_reconciliation_failed");
+  });
+  const providerCommands = yield* ProviderCommandReactor;
   const engine = yield* OrchestrationEngineService;
   const snapshotQuery = yield* ProjectionSnapshotQuery;
-
   const readModel = yield* engine.getReadModel();
 
-  const now = new Date().toISOString();
-  const threadsNeedingRestartCleanup = readModel.threads.filter(
-    (thread) =>
-      needsRestartReconciliation(thread) ||
-      threadHasCheckpointRevertInProgress(thread) ||
-      thread.hasPendingApprovals ||
-      thread.hasPendingUserInput,
+  const pendingInteractions = yield* ProjectionPendingInteractionRepository;
+  const unsettled = yield* pendingInteractions.listUnsettled({}).pipe(
+    Effect.catchCause((cause) =>
+      Effect.logWarning("failed to read restart-orphaned callbacks", { cause }).pipe(
+        Effect.tap(() => noteFailure),
+        Effect.as([]),
+      ),
+    ),
   );
+  const unsettledByThread = new Map(Object.entries(Arr.groupBy(unsettled, (row) => row.threadId)));
+  const runtimeRows = yield* ProviderSessionRuntimeRepository;
+  const deadRuntimeThreadIds = new Set(
+    (yield* runtimeRows.list({ excludeStopped: true }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("failed to read restart-orphaned provider runtimes", { cause }).pipe(
+          Effect.tap(() => noteFailure),
+          Effect.as([]),
+        ),
+      ),
+    ))
+      .filter((row) => row.status !== "stopped")
+      .map((row) => row.threadId),
+  );
+  const now = new Date().toISOString();
+  const processStartedAt = new Date(Date.now() - process.uptime() * 1000).toISOString();
+  const readTaskLifecycleActivities = (threadIds: ReadonlyArray<ThreadId>, mode?: "discovery") =>
+    snapshotQuery.listTaskLifecycleActivitiesByThreads(threadIds, mode).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("failed to read restart-orphaned task activities", { cause }).pipe(
+          Effect.tap(() => noteFailure),
+          Effect.as([]),
+        ),
+      ),
+    );
+  const threadsNeedingRestartCleanup: Array<(typeof readModel.threads)[number]> = [];
+  for (const threads of Arr.chunksOf(readModel.threads, TASK_DISCOVERY_THREAD_BATCH_SIZE)) {
+    const taskActivitiesByThread = new Map(
+      Object.entries(
+        Arr.groupBy(
+          yield* readTaskLifecycleActivities(
+            threads.map((thread) => thread.id),
+            "discovery",
+          ),
+          (row) => row.threadId,
+        ),
+      ),
+    );
+    for (const thread of threads) {
+      if (
+        needsRestartReconciliation(thread) ||
+        threadHasCheckpointRevertInProgress(thread) ||
+        thread.hasPendingApprovals ||
+        thread.hasPendingUserInput ||
+        unsettledByThread.has(thread.id) ||
+        deadRuntimeThreadIds.has(thread.id) ||
+        (thread.parentThreadId != null && deadRuntimeThreadIds.has(thread.parentThreadId)) ||
+        findRestartOrphanedTasks(
+          taskActivitiesByThread.get(thread.id) ?? thread.activities ?? [],
+          processStartedAt,
+        ).length > 0
+      ) {
+        threadsNeedingRestartCleanup.push(thread);
+      }
+    }
+  }
   if (threadsNeedingRestartCleanup.length === 0) {
     return;
   }
 
-  const reconcilableThreads = yield* Effect.forEach(
+  const reconciled = yield* Effect.forEach(
     threadsNeedingRestartCleanup,
     (thread) =>
-      snapshotQuery.getThreadDetailById(thread.id).pipe(
-        Effect.map((detail) => Option.getOrElse(detail, () => thread)),
-        Effect.catchCause((cause) =>
-          Effect.logWarning("restart turn reconciliation continuing without thread activities", {
-            threadId: thread.id,
-            cause,
-          }).pipe(Effect.as(thread)),
+      providerCommands
+        .withRestartOrphanedThread(
+          thread.id,
+          Effect.gen(function* () {
+            const pendingInteractions = unsettledByThread.get(thread.id);
+            const fallback = pendingInteractions ? { ...thread, pendingInteractions } : thread;
+            // Normally one lease-held read; if it fails, fall back to independent reads so a malformed old task cannot strand a message or callback.
+            const restart = yield* snapshotQuery.getThreadRestartContextById(thread.id).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("retrying restart reconciliation with thread detail", {
+                  threadId: thread.id,
+                  cause,
+                }).pipe(Effect.as(Option.none())),
+              ),
+            );
+            let detailWithFullTasks: ReconcilableThread;
+            if (Option.isSome(restart)) {
+              detailWithFullTasks = {
+                ...restart.value,
+                activities: restart.value.activities.toSorted(compareReconcilableActivities),
+              };
+            } else {
+              const detail = yield* snapshotQuery.getThreadDetailById(thread.id).pipe(
+                Effect.map((detail) => Option.getOrElse(detail, () => fallback)),
+                Effect.catchCause((cause) =>
+                  Effect.logWarning(
+                    "restart turn reconciliation continuing without thread activities",
+                    {
+                      threadId: thread.id,
+                      cause,
+                    },
+                  ).pipe(
+                    Effect.tap(() => noteFailure),
+                    Effect.as(fallback),
+                  ),
+                ),
+              );
+              detailWithFullTasks = {
+                ...detail,
+                activities: mergeActivitiesWithFullTaskHistory(
+                  detail.activities ?? [],
+                  yield* readTaskLifecycleActivities([thread.id]),
+                ),
+              };
+            }
+            const commands = planRestartTurnReconciliation({
+              threads: [detailWithFullTasks],
+              pendingInteractions: pendingInteractions ?? [],
+              now,
+              retireTasksStartedBefore: processStartedAt,
+            });
+            yield* Effect.forEach(
+              commands,
+              (command) =>
+                engine.dispatch(command).pipe(
+                  Effect.catchCause((cause) =>
+                    Effect.logWarning("failed to reconcile restart-stuck turn", {
+                      threadId: command.threadId,
+                      cause,
+                    }).pipe(Effect.tap(() => noteFailure)),
+                  ),
+                ),
+              { discard: true },
+            );
+            return commands.length;
+          }),
+        )
+        .pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("failed to verify restart-orphaned thread ownership", {
+              threadId: thread.id,
+              cause,
+            }).pipe(
+              Effect.tap(() => noteFailure),
+              Effect.as(Option.none()),
+            ),
+          ),
+          Effect.map(Option.getOrElse(() => 0)),
         ),
-      ),
     { concurrency: 4 },
   );
-
-  const commands = planRestartTurnReconciliation({ threads: reconcilableThreads, now });
-  if (commands.length === 0) {
-    return;
-  }
-
-  yield* Effect.logInfo("reconciling restart-stuck turns", {
-    commandCount: commands.length,
-    threadCount: threadsNeedingRestartCleanup.length,
-    threadIds: threadsNeedingRestartCleanup.map((thread) => thread.id),
-  });
-
-  yield* Effect.forEach(
-    commands,
-    (command) =>
-      engine.dispatch(command).pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("failed to reconcile restart-stuck turn", {
-            threadId: command.threadId,
-            cause,
-          }),
-        ),
-      ),
-    { discard: true },
+  const threadIds = threadsNeedingRestartCleanup.flatMap((thread, index) =>
+    reconciled[index] ? [thread.id] : [],
   );
+  if (threadIds.length > 0) {
+    yield* Effect.logInfo("reconciling restart-stuck turns", {
+      commandCount: reconciled.reduce((total, count) => total + count, 0),
+      threadCount: threadIds.length,
+      threadIds,
+    });
+  }
 });

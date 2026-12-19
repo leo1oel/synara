@@ -4,30 +4,42 @@ import {
   OrchestrationReactor,
   type OrchestrationReactorShape,
 } from "../Services/OrchestrationReactor.ts";
+import { AgentQualityTrace } from "../../agentGateway/Services/AgentQualityTrace.ts";
 import { CheckpointReactor } from "../Services/CheckpointReactor.ts";
 import { ProviderCommandReactor } from "../Services/ProviderCommandReactor.ts";
 import { ProviderRuntimeIngestionService } from "../Services/ProviderRuntimeIngestion.ts";
-import { StudioOutputReactor } from "../Services/StudioOutputReactor.ts";
+import { SidechatExpiryReactor } from "../Services/SidechatExpiryReactor.ts";
+import { HubOutputReactor } from "../Services/HubOutputReactor.ts";
+import { ThreadGitMetadataReactor } from "../Services/ThreadGitMetadataReactor.ts";
 
 export const makeOrchestrationReactor = Effect.gen(function* () {
+  const agentQualityTrace = yield* AgentQualityTrace;
   const providerRuntimeIngestion = yield* ProviderRuntimeIngestionService;
   const providerCommandReactor = yield* ProviderCommandReactor;
   const checkpointReactor = yield* CheckpointReactor;
-  const studioOutputReactor = yield* StudioOutputReactor;
+  const hubOutputReactor = yield* HubOutputReactor;
+  const threadGitMetadataReactor = yield* ThreadGitMetadataReactor;
+  const sidechatExpiryReactor = yield* SidechatExpiryReactor;
 
   const start: OrchestrationReactorShape["start"] = Effect.gen(function* () {
-    yield* studioOutputReactor.start;
+    // Keep the redacted quality seam around the complete provider/runtime
+    // lifecycle. It is installed before dispatch and finalized last.
+    yield* agentQualityTrace.start;
+    yield* hubOutputReactor.start;
     yield* checkpointReactor.start;
+    yield* threadGitMetadataReactor.start;
     yield* providerRuntimeIngestion.start;
-    // Install every runtime observer before provider command dispatch can
-    // begin. Reverse-order finalization then drains provider commands first,
-    // runtime ingestion second, checkpoints third, and Studio output last.
+    yield* sidechatExpiryReactor.start;
+    // Reverse-order finalization drains provider commands first, then side-chat expiry, ingestion, Git metadata, checkpoints, Hub output.
     yield* providerCommandReactor.start;
   });
 
   return {
     start,
     reconcileSettledOpenTurns: providerRuntimeIngestion.reconcileSettledOpenTurns,
+    drainProviderCommands: providerRuntimeIngestion.drain.pipe(
+      Effect.andThen(providerCommandReactor.drain),
+    ),
   } satisfies OrchestrationReactorShape;
 });
 

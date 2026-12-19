@@ -15,6 +15,33 @@ export const OrchestrationEventDeliveryState = Schema.Literals([
 ]);
 export type OrchestrationEventDeliveryState = typeof OrchestrationEventDeliveryState.Type;
 
+export const BLOCKED_ORCHESTRATION_EVENT_DELIVERY_STATES = [
+  "dead",
+  "uncertain",
+] as const satisfies ReadonlyArray<OrchestrationEventDeliveryState>;
+export type BlockedOrchestrationEventDeliveryState =
+  (typeof BLOCKED_ORCHESTRATION_EVENT_DELIVERY_STATES)[number];
+
+export const ORCHESTRATION_EVENT_DELIVERY_TRANSITIONS = {
+  inflight: ["retry", "succeeded", "dead", "uncertain"],
+  retry: ["inflight", "succeeded"],
+  dead: ["retry", "succeeded"],
+  uncertain: ["retry", "succeeded"],
+  succeeded: [],
+} as const satisfies Record<
+  OrchestrationEventDeliveryState,
+  ReadonlyArray<OrchestrationEventDeliveryState>
+>;
+
+export function canTransitionOrchestrationEventDelivery(
+  from: OrchestrationEventDeliveryState,
+  to: OrchestrationEventDeliveryState,
+): boolean {
+  return (
+    ORCHESTRATION_EVENT_DELIVERY_TRANSITIONS[from] as ReadonlyArray<OrchestrationEventDeliveryState>
+  ).includes(to);
+}
+
 export const OrchestrationConsumerState = Schema.Struct({
   consumerName: Schema.String,
   lastAckedSequence: NonNegativeInt,
@@ -53,7 +80,7 @@ export const ProviderBlockingDeliveryEvidence = Schema.Struct({
   eventType: Schema.String,
   occurredAt: IsoDateTime,
   threadId: ThreadId,
-  state: Schema.Literals(["dead", "uncertain"]),
+  state: Schema.Literals(BLOCKED_ORCHESTRATION_EVENT_DELIVERY_STATES),
   attemptCount: NonNegativeInt,
   lastError: Schema.NullOr(Schema.String),
   updatedAt: IsoDateTime,
@@ -64,10 +91,23 @@ export const ProviderBlockingDeliveryEvidence = Schema.Struct({
 });
 export type ProviderBlockingDeliveryEvidence = typeof ProviderBlockingDeliveryEvidence.Type;
 
+export const providerThreadProcessedConsumerName = (threadId: string) =>
+  `provider-command-reactor.thread-processed.v1:${JSON.stringify(threadId)}`;
+
 export interface OrchestrationEventDeliveryRepositoryShape {
   readonly getConsumerState: (
     consumerName: string,
   ) => Effect.Effect<Option.Option<OrchestrationConsumerState>, PersistenceSqlError>;
+  readonly readEventSequencePage: (input: {
+    readonly sequenceExclusive: number;
+    readonly throughSequenceInclusive: number;
+    readonly limit: number;
+  }) => Effect.Effect<ReadonlyArray<{ readonly sequence: number }>, PersistenceSqlError>;
+  readonly recordThreadProcessedSequence: (input: {
+    readonly threadId: string;
+    readonly eventSequence: number;
+    readonly updatedAt: string;
+  }) => Effect.Effect<boolean, PersistenceSqlError>;
   readonly getDelivery: (input: {
     readonly consumerName: string;
     readonly eventSequence: number;
@@ -98,7 +138,7 @@ export interface OrchestrationEventDeliveryRepositoryShape {
     readonly consumerName: string;
     readonly eventSequence: number;
     readonly expectedClaimOwner: string;
-    readonly state: "dead" | "uncertain";
+    readonly state: BlockedOrchestrationEventDeliveryState;
     readonly error: string;
     readonly updatedAt: string;
   }) => Effect.Effect<boolean, PersistenceSqlError>;
@@ -134,7 +174,7 @@ export interface OrchestrationEventDeliveryRepositoryShape {
     readonly consumerName: string;
     readonly eventSequence: number;
     readonly threadId: string;
-    readonly expectedState: "dead" | "uncertain";
+    readonly expectedState: BlockedOrchestrationEventDeliveryState;
     readonly outcome: ProviderDeliveryReconciliationOutcome;
     readonly reconciledBy: string;
     readonly note?: string | undefined;

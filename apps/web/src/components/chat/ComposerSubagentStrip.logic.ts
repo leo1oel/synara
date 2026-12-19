@@ -1,11 +1,5 @@
-// FILE: ComposerSubagentStrip.logic.ts
-// Purpose: Derives the subagent rows shown in the composer strip from enriched work
-// log entries, mirroring the active-task-list scoping (live turn wins; a prior set
-// stays visible only while some subagent is still working).
-// Layer: Chat composer logic
-// Exports: deriveComposerSubagentStripItems and the strip row types
-
 import { ThreadId, type TurnId } from "@synara/contracts";
+import { t } from "~/i18n";
 
 import type { WorkLogEntry, WorkLogSubagent } from "../../session-logic";
 import {
@@ -20,7 +14,6 @@ export interface ComposerSubagentStripItem {
   kind: "subagent";
   key: string;
   threadId: ThreadId;
-  // Task tool_use_id: the handle for per-run task control (background/stop).
   providerThreadId: string;
   primaryLabel: string;
   fullLabel: string;
@@ -29,14 +22,11 @@ export interface ComposerSubagentStripItem {
   statusLabel: string | undefined;
   statusKind: SubagentStatusKind | null;
   isActive: boolean;
-  // True when this row is the thread currently open in the chat pane (viewing a
-  // sibling from inside a subagent thread).
   isViewed: boolean;
   isBackground: boolean;
   accentColor: string;
 }
 
-// Leading "back to the main thread" row shown while a subagent thread is open.
 export interface ComposerSubagentStripParentItem {
   kind: "parent";
   key: string;
@@ -46,15 +36,16 @@ export interface ComposerSubagentStripParentItem {
 
 export type ComposerSubagentStripRow = ComposerSubagentStripItem | ComposerSubagentStripParentItem;
 
-// The provider thread id is present on every snapshot of a subagent, unlike
-// resolvedThreadId/agentId which can appear only once resolution catches up.
+// The provider thread id is on every snapshot, unlike resolvedThreadId/agentId, which appear only once resolution catches up.
 function subagentKey(subagent: WorkLogSubagent): string {
   return subagent.threadId;
 }
 
-// Later snapshots carry the freshest status, but may omit identity fields the spawn
-// snapshot had; keep identity via fallback while taking the status fields verbatim.
-function mergeSubagentSnapshots(previous: WorkLogSubagent, next: WorkLogSubagent): WorkLogSubagent {
+// Later snapshots carry the freshest status but may omit identity fields; keep identity via fallback, take status verbatim.
+export function mergeSubagentSnapshots(
+  previous: WorkLogSubagent,
+  next: WorkLogSubagent,
+): WorkLogSubagent {
   return {
     threadId: next.threadId ?? previous.threadId,
     providerThreadId: next.providerThreadId ?? previous.providerThreadId,
@@ -74,24 +65,58 @@ function mergeSubagentSnapshots(previous: WorkLogSubagent, next: WorkLogSubagent
   };
 }
 
-function toStripItem(
+function anonymousSubagentLabel(
+  statusKind: SubagentStatusKind | null,
+  translate: typeof t,
+): string {
+  switch (statusKind) {
+    case "completed":
+    case "failed":
+    case "stopped":
+    case "idle":
+      return translate("chat:subagent");
+    default:
+      return translate("chat:startingSubagent");
+  }
+}
+
+export function toSubagentStripItem(
   key: string,
   subagent: WorkLogSubagent,
   backgroundedThreadIds: ReadonlySet<string>,
   viewedThreadId: ThreadId | null,
+  translate: typeof t = t,
 ): ComposerSubagentStripItem {
+  // Enrichment stores the source label because it also drives state; translate only the final row, after classification.
+  const sourceStatusLabel =
+    subagent.statusLabel ?? humanizeSubagentStatus(subagent.rawStatus, subagent.isActive);
+  const statusKind = normalizeSubagentStatusKind(
+    sourceStatusLabel ?? subagent.rawStatus,
+    subagent.isActive,
+  );
+  const statusKeys: Record<SubagentStatusKind, string> = {
+    running: "chat:runStatus_running",
+    completed: "workspace:triageOutcome_completed",
+    failed: "chat:runStatus_failed",
+    stopped: "chat:stopped",
+    queued: "workspace:runStatus_queued",
+    idle: "chat:idle",
+  };
+  const sourceStatusKind = normalizeSubagentStatusKind(sourceStatusLabel);
+  const statusLabel = sourceStatusKind
+    ? translate(statusKeys[sourceStatusKind])
+    : sourceStatusLabel === "Connecting"
+      ? translate("chat:composer_connecting")
+      : sourceStatusLabel === "Closed"
+        ? translate("chat:closed")
+        : sourceStatusLabel;
   const presentation = resolveSubagentPresentation({
     nickname: subagent.nickname,
     role: subagent.role,
     title: subagent.title,
     fallbackId: subagent.threadId,
+    placeholderLabel: anonymousSubagentLabel(statusKind, translate),
   });
-  const statusLabel =
-    subagent.statusLabel ?? humanizeSubagentStatus(subagent.rawStatus, subagent.isActive);
-  const statusKind = normalizeSubagentStatusKind(
-    statusLabel ?? subagent.rawStatus,
-    subagent.isActive,
-  );
   const modelLabel = formatSubagentModelLabel(subagent.model);
   const threadId = ThreadId.makeUnsafe(subagent.resolvedThreadId ?? subagent.threadId);
 
@@ -111,16 +136,14 @@ function toStripItem(
     statusKind,
     isActive: statusKind === "running",
     isViewed: viewedThreadId !== null && threadId === viewedThreadId,
-    // Confirmed patches key by the Task tool_use_id — the same handle the
-    // background command dispatches with — which can differ from the row key.
+    accentColor: presentation.accentColor,
     isBackground:
       subagent.background === true ||
       backgroundedThreadIds.has(subagent.providerThreadId ?? subagent.threadId),
-    accentColor: presentation.accentColor,
   };
 }
 
-function collectStripItems(
+export function collectSubagentStripItems(
   entries: ReadonlyArray<WorkLogEntry>,
   backgroundedThreadIds: ReadonlySet<string>,
   viewedThreadId: ThreadId | null,
@@ -134,11 +157,10 @@ function collectStripItems(
     }
   }
   return [...subagentByKey.entries()].map(([key, subagent]) =>
-    toStripItem(key, subagent, backgroundedThreadIds, viewedThreadId),
+    toSubagentStripItem(key, subagent, backgroundedThreadIds, viewedThreadId),
   );
 }
 
-// Rows the header stop-all control targets: running subagent rows only.
 export function collectRunningSubagentStripItems(
   rows: ReadonlyArray<ComposerSubagentStripRow>,
 ): ComposerSubagentStripItem[] {
@@ -147,8 +169,6 @@ export function collectRunningSubagentStripItems(
   );
 }
 
-// Rows the per-row background action and Ctrl+B target: running rows not yet
-// backgrounded by either the spawn hint or a confirmed task_updated patch.
 export function collectForegroundRunningSubagentStripItems(
   rows: ReadonlyArray<ComposerSubagentStripRow>,
 ): ComposerSubagentStripItem[] {
@@ -156,12 +176,17 @@ export function collectForegroundRunningSubagentStripItems(
 }
 
 const NO_BACKGROUNDED_THREAD_IDS: ReadonlySet<string> = new Set();
+// One shared empty result keeps memoized consumers (and the Ctrl+B handler) stable on the no-subagent path.
+const NO_STRIP_ROWS: ReadonlyArray<ComposerSubagentStripRow> = Object.freeze([]);
 
 function withParentRow(
   items: ComposerSubagentStripItem[],
   parentRow: { threadId: ThreadId; label: string | null } | null | undefined,
-): ComposerSubagentStripRow[] {
-  if (items.length === 0 || !parentRow) {
+): ReadonlyArray<ComposerSubagentStripRow> {
+  if (items.length === 0) {
+    return NO_STRIP_ROWS;
+  }
+  if (!parentRow) {
     return items;
   }
   return [
@@ -169,7 +194,7 @@ function withParentRow(
       kind: "parent",
       key: `parent:${parentRow.threadId}`,
       threadId: parentRow.threadId,
-      label: parentRow.label ?? "Main thread",
+      label: parentRow.label ?? t("chat:mainThread"),
     },
     ...items,
   ];
@@ -178,18 +203,15 @@ function withParentRow(
 export function deriveComposerSubagentStripItems(input: {
   workEntries: ReadonlyArray<WorkLogEntry>;
   liveTurnId: TurnId | null;
-  // Task tool_use_ids the provider confirmed as backgrounded (task_updated patches).
   backgroundedProviderThreadIds?: ReadonlySet<string>;
-  // The open thread when it is one of the subagents (marks its row as viewed).
   viewedThreadId?: ThreadId | null;
-  // Present while a subagent thread is open: prepends a row back to the parent.
   parentRow?: { threadId: ThreadId; label: string | null } | null;
-}): ComposerSubagentStripRow[] {
+}): ReadonlyArray<ComposerSubagentStripRow> {
   const entriesWithSubagents = input.workEntries.filter(
     (entry) => (entry.subagents?.length ?? 0) > 0,
   );
   if (entriesWithSubagents.length === 0) {
-    return [];
+    return NO_STRIP_ROWS;
   }
 
   const backgroundedThreadIds = input.backgroundedProviderThreadIds ?? NO_BACKGROUNDED_THREAD_IDS;
@@ -199,11 +221,11 @@ export function deriveComposerSubagentStripItems(input: {
     : [];
   if (liveTurnEntries.length > 0) {
     const liveTurnProviderThreadIds = new Set(
-      collectStripItems(liveTurnEntries, backgroundedThreadIds, viewedThreadId).map(
+      collectSubagentStripItems(liveTurnEntries, backgroundedThreadIds, viewedThreadId).map(
         (item) => item.providerThreadId,
       ),
     );
-    const visibleItems = collectStripItems(
+    const visibleItems = collectSubagentStripItems(
       entriesWithSubagents,
       backgroundedThreadIds,
       viewedThreadId,
@@ -216,10 +238,12 @@ export function deriveComposerSubagentStripItems(input: {
     return withParentRow(visibleItems, input.parentRow);
   }
 
-  // No subagents spawned by the live turn: keep the latest known set visible only
-  // while some subagent is still running or queued, then let the strip retire.
-  const items = collectStripItems(entriesWithSubagents, backgroundedThreadIds, viewedThreadId);
+  const items = collectSubagentStripItems(
+    entriesWithSubagents,
+    backgroundedThreadIds,
+    viewedThreadId,
+  );
   return items.some((item) => item.statusKind === "running" || item.statusKind === "queued")
     ? withParentRow(items, input.parentRow)
-    : [];
+    : NO_STRIP_ROWS;
 }

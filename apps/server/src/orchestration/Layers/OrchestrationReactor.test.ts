@@ -1,10 +1,13 @@
 import { Effect, Exit, Layer, ManagedRuntime, Scope } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { AgentQualityTrace } from "../../agentGateway/Services/AgentQualityTrace.ts";
 import { CheckpointReactor } from "../Services/CheckpointReactor.ts";
 import { ProviderCommandReactor } from "../Services/ProviderCommandReactor.ts";
 import { ProviderRuntimeIngestionService } from "../Services/ProviderRuntimeIngestion.ts";
-import { StudioOutputReactor } from "../Services/StudioOutputReactor.ts";
+import { SidechatExpiryReactor } from "../Services/SidechatExpiryReactor.ts";
+import { HubOutputReactor } from "../Services/HubOutputReactor.ts";
+import { ThreadGitMetadataReactor } from "../Services/ThreadGitMetadataReactor.ts";
 import { OrchestrationReactor } from "../Services/OrchestrationReactor.ts";
 import { makeOrchestrationReactor } from "./OrchestrationReactor.ts";
 
@@ -25,6 +28,32 @@ describe("OrchestrationReactor", () => {
 
     runtime = ManagedRuntime.make(
       Layer.effect(OrchestrationReactor, makeOrchestrationReactor).pipe(
+        Layer.provideMerge(
+          Layer.succeed(AgentQualityTrace, {
+            start: Effect.acquireRelease(
+              Effect.sync(() => {
+                started.push("agent-quality-trace");
+              }),
+              () => Effect.sync(() => stopped.push("agent-quality-trace")),
+            ),
+            prepareTurnContext: () => Effect.void,
+            bindTurnContext: () => Effect.void,
+            failTurnContext: () => Effect.void,
+            recordCompile: () => Effect.void,
+          }),
+        ),
+        Layer.provideMerge(
+          Layer.succeed(SidechatExpiryReactor, {
+            start: Effect.acquireRelease(
+              Effect.sync(() => {
+                started.push("sidechat-expiry-reactor");
+              }),
+              () => Effect.sync(() => stopped.push("sidechat-expiry-reactor")),
+            ),
+            viewStarted: () => Effect.void,
+            viewEnded: () => Effect.void,
+          }),
+        ),
         Layer.provideMerge(
           Layer.succeed(ProviderRuntimeIngestionService, {
             start: Effect.acquireRelease(
@@ -48,8 +77,11 @@ describe("OrchestrationReactor", () => {
               () => Effect.sync(() => stopped.push("provider-command-reactor")),
             ),
             drain: Effect.void,
+            withRestartOrphanedThread: () => Effect.die("startup cleanup is not used in this test"),
             listBlockingDeliveries: () => Effect.succeed([]),
             reconcileDelivery: () => Effect.succeed(null),
+            regenerateThreadTitle: () => Effect.succeed({ status: "no-context", title: null }),
+            showPanelThread: () => Effect.succeed({ prewarm: "not-requested" as const }),
           }),
         ),
         Layer.provideMerge(
@@ -64,14 +96,25 @@ describe("OrchestrationReactor", () => {
           }),
         ),
         Layer.provideMerge(
-          Layer.succeed(StudioOutputReactor, {
-            captureBaselineBeforeTurn: () => Effect.void,
+          Layer.succeed(HubOutputReactor, {
+            captureBaselineBeforeTurn: () => Effect.succeed({ status: "not-applicable" as const }),
             cancelPendingTurnBaseline: () => Effect.void,
             start: Effect.acquireRelease(
               Effect.sync(() => {
                 started.push("studio-output-reactor");
               }),
               () => Effect.sync(() => stopped.push("studio-output-reactor")),
+            ),
+            drain: Effect.void,
+          }),
+        ),
+        Layer.provideMerge(
+          Layer.succeed(ThreadGitMetadataReactor, {
+            start: Effect.acquireRelease(
+              Effect.sync(() => {
+                started.push("thread-git-metadata-reactor");
+              }),
+              () => Effect.sync(() => stopped.push("thread-git-metadata-reactor")),
             ),
             drain: Effect.void,
           }),
@@ -85,9 +128,12 @@ describe("OrchestrationReactor", () => {
     await Effect.runPromise(reactor.reconcileSettledOpenTurns);
 
     expect(started).toEqual([
+      "agent-quality-trace",
       "studio-output-reactor",
       "checkpoint-reactor",
+      "thread-git-metadata-reactor",
       "provider-runtime-ingestion",
+      "sidechat-expiry-reactor",
       "provider-command-reactor",
     ]);
     expect(reconciledOpenTurns).toBe(1);
@@ -95,9 +141,12 @@ describe("OrchestrationReactor", () => {
     await Effect.runPromise(Scope.close(scope, Exit.void));
     expect(stopped).toEqual([
       "provider-command-reactor",
+      "sidechat-expiry-reactor",
       "provider-runtime-ingestion",
+      "thread-git-metadata-reactor",
       "checkpoint-reactor",
       "studio-output-reactor",
+      "agent-quality-trace",
     ]);
   });
 });

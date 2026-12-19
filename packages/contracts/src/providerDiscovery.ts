@@ -1,11 +1,7 @@
-// FILE: providerDiscovery.ts
-// Purpose: Defines provider discovery request/response contracts shared across web and server.
-// Layer: Shared contracts
-// Exports: provider discovery schemas and inferred types used by the WS/native API.
-
 import { Schema } from "effect";
-import { TrimmedNonEmptyString } from "./baseSchemas";
+import { ProcessEnvRecord, TrimmedNonEmptyString } from "./baseSchemas";
 import { ProviderOptionDescriptor } from "./model";
+import { ProviderInstanceId } from "./providerInstance";
 
 const ProviderDiscoveryKind = Schema.Literals([
   "codex",
@@ -14,9 +10,10 @@ const ProviderDiscoveryKind = Schema.Literals([
   "antigravity",
   "grok",
   "droid",
-  "kilo",
   "opencode",
   "pi",
+  "devin",
+  "omp",
 ]);
 
 export const ProviderSkillInterface = Schema.Struct({
@@ -24,6 +21,16 @@ export const ProviderSkillInterface = Schema.Struct({
   shortDescription: Schema.optional(TrimmedNonEmptyString),
 });
 export type ProviderSkillInterface = typeof ProviderSkillInterface.Type;
+
+export const ProviderManagedSkillKind = Schema.Literals(["bundled", "installed"]);
+export type ProviderManagedSkillKind = typeof ProviderManagedSkillKind.Type;
+
+export const ProviderSkillManagement = Schema.Struct({
+  kind: ProviderManagedSkillKind,
+  id: TrimmedNonEmptyString,
+  canDelete: Schema.Boolean,
+});
+export type ProviderSkillManagement = typeof ProviderSkillManagement.Type;
 
 export const ProviderSkillDescriptor = Schema.Struct({
   name: TrimmedNonEmptyString,
@@ -33,6 +40,7 @@ export const ProviderSkillDescriptor = Schema.Struct({
   scope: Schema.optional(TrimmedNonEmptyString),
   interface: Schema.optional(ProviderSkillInterface),
   dependencies: Schema.optional(Schema.Unknown),
+  management: Schema.optional(ProviderSkillManagement),
 });
 export type ProviderSkillDescriptor = typeof ProviderSkillDescriptor.Type;
 
@@ -63,14 +71,21 @@ export type ProviderComposerCapabilities = typeof ProviderComposerCapabilities.T
 
 export const ProviderGetComposerCapabilitiesInput = Schema.Struct({
   provider: ProviderDiscoveryKind,
+  instanceId: Schema.optional(ProviderInstanceId),
 });
 export type ProviderGetComposerCapabilitiesInput = typeof ProviderGetComposerCapabilitiesInput.Type;
 
 export const ProviderListSkillsInput = Schema.Struct({
   provider: ProviderDiscoveryKind,
+  instanceId: Schema.optional(ProviderInstanceId),
   cwd: TrimmedNonEmptyString,
   threadId: Schema.optional(TrimmedNonEmptyString),
   agentDir: Schema.optional(TrimmedNonEmptyString),
+  binaryPath: Schema.optional(TrimmedNonEmptyString),
+  homePath: Schema.optional(TrimmedNonEmptyString),
+  shadowHomePath: Schema.optional(TrimmedNonEmptyString),
+  accountId: Schema.optional(TrimmedNonEmptyString),
+  environment: Schema.optional(ProcessEnvRecord),
   forceReload: Schema.optional(Schema.Boolean),
 });
 export type ProviderListSkillsInput = typeof ProviderListSkillsInput.Type;
@@ -82,8 +97,6 @@ export const ProviderListSkillsResult = Schema.Struct({
 });
 export type ProviderListSkillsResult = typeof ProviderListSkillsResult.Type;
 
-// Unified cross-provider skills catalog (Synara portable skills). Descriptors use
-// `scope` to carry the origin label ("synara", "codex", "claude", "cursor", ...).
 export const ProviderSkillsCatalogInput = Schema.Struct({
   cwd: Schema.optional(TrimmedNonEmptyString),
 });
@@ -95,6 +108,88 @@ export const ProviderSkillsCatalogResult = Schema.Struct({
 });
 export type ProviderSkillsCatalogResult = typeof ProviderSkillsCatalogResult.Type;
 
+export const ProviderSkillImportFile = Schema.Struct({
+  relativePath: TrimmedNonEmptyString,
+  contentBase64: Schema.String,
+});
+export type ProviderSkillImportFile = typeof ProviderSkillImportFile.Type;
+
+export const ProviderImportSkillInput = Schema.Struct({
+  folderName: TrimmedNonEmptyString,
+  files: Schema.Array(ProviderSkillImportFile),
+  overwrite: Schema.optional(Schema.Boolean),
+});
+export type ProviderImportSkillInput = typeof ProviderImportSkillInput.Type;
+
+export const ProviderImportSkillResult = Schema.Struct({
+  status: Schema.Literals(["imported", "replaced", "conflict"]),
+  folderName: TrimmedNonEmptyString,
+  skill: Schema.optional(ProviderSkillDescriptor),
+});
+export type ProviderImportSkillResult = typeof ProviderImportSkillResult.Type;
+
+export const ProviderReadManagedSkillInput = Schema.Struct({
+  kind: ProviderManagedSkillKind,
+  id: TrimmedNonEmptyString,
+});
+export type ProviderReadManagedSkillInput = typeof ProviderReadManagedSkillInput.Type;
+
+export const ProviderManagedSkillDetail = Schema.Struct({
+  skill: ProviderSkillDescriptor,
+  markdown: Schema.String,
+  files: Schema.Array(TrimmedNonEmptyString),
+});
+export type ProviderManagedSkillDetail = typeof ProviderManagedSkillDetail.Type;
+
+export const ProviderSaveManagedSkillInput = Schema.Struct({
+  mode: Schema.Literals(["create", "update"]),
+  id: TrimmedNonEmptyString,
+  displayName: TrimmedNonEmptyString,
+  description: TrimmedNonEmptyString,
+  instructions: TrimmedNonEmptyString,
+});
+export type ProviderSaveManagedSkillInput = typeof ProviderSaveManagedSkillInput.Type;
+
+export const ProviderSaveManagedSkillResult = Schema.Struct({
+  status: Schema.Literals(["created", "updated"]),
+  detail: ProviderManagedSkillDetail,
+});
+export type ProviderSaveManagedSkillResult = typeof ProviderSaveManagedSkillResult.Type;
+
+export const ProviderDuplicateManagedSkillInput = Schema.Struct({
+  kind: ProviderManagedSkillKind,
+  id: TrimmedNonEmptyString,
+});
+export type ProviderDuplicateManagedSkillInput = typeof ProviderDuplicateManagedSkillInput.Type;
+
+export const ProviderDuplicateManagedSkillResult = Schema.Struct({
+  detail: ProviderManagedSkillDetail,
+});
+export type ProviderDuplicateManagedSkillResult = typeof ProviderDuplicateManagedSkillResult.Type;
+
+export const ProviderRemoveManagedSkillInput = Schema.Struct({
+  id: TrimmedNonEmptyString,
+});
+export type ProviderRemoveManagedSkillInput = typeof ProviderRemoveManagedSkillInput.Type;
+
+export const ProviderRemoveManagedSkillResult = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  name: TrimmedNonEmptyString,
+  trashId: TrimmedNonEmptyString,
+});
+export type ProviderRemoveManagedSkillResult = typeof ProviderRemoveManagedSkillResult.Type;
+
+export const ProviderRestoreManagedSkillInput = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  trashId: TrimmedNonEmptyString,
+});
+export type ProviderRestoreManagedSkillInput = typeof ProviderRestoreManagedSkillInput.Type;
+
+export const ProviderRestoreManagedSkillResult = Schema.Struct({
+  skill: ProviderSkillDescriptor,
+});
+export type ProviderRestoreManagedSkillResult = typeof ProviderRestoreManagedSkillResult.Type;
+
 export const ProviderNativeCommandDescriptor = Schema.Struct({
   name: TrimmedNonEmptyString,
   description: Schema.optional(TrimmedNonEmptyString),
@@ -103,22 +198,113 @@ export type ProviderNativeCommandDescriptor = typeof ProviderNativeCommandDescri
 
 export const ProviderListCommandsInput = Schema.Struct({
   provider: ProviderDiscoveryKind,
+  instanceId: Schema.optional(ProviderInstanceId),
   cwd: TrimmedNonEmptyString,
   threadId: Schema.optional(TrimmedNonEmptyString),
   binaryPath: Schema.optional(TrimmedNonEmptyString),
+  homePath: Schema.optional(TrimmedNonEmptyString),
+  shadowHomePath: Schema.optional(TrimmedNonEmptyString),
+  accountId: Schema.optional(TrimmedNonEmptyString),
   serverUrl: Schema.optional(TrimmedNonEmptyString),
+  serverPassword: Schema.optional(TrimmedNonEmptyString),
   experimentalWebSockets: Schema.optional(Schema.Boolean),
+  enableArtifacts: Schema.optional(Schema.Boolean),
   agentDir: Schema.optional(TrimmedNonEmptyString),
+  environment: Schema.optional(ProcessEnvRecord),
   forceReload: Schema.optional(Schema.Boolean),
 });
 export type ProviderListCommandsInput = typeof ProviderListCommandsInput.Type;
 
+export const ProviderArtifactsState = Schema.Literals(["available", "disabled", "unavailable"]);
+export type ProviderArtifactsState = typeof ProviderArtifactsState.Type;
+
 export const ProviderListCommandsResult = Schema.Struct({
   commands: Schema.Array(ProviderNativeCommandDescriptor),
+  artifacts: Schema.optional(ProviderArtifactsState),
   source: Schema.optional(TrimmedNonEmptyString),
   cached: Schema.optional(Schema.Boolean),
 });
 export type ProviderListCommandsResult = typeof ProviderListCommandsResult.Type;
+
+// The `/mcp` view: the provider runtime's own MCP servers for a thread or
+// workspace, as the provider reports them (not re-parsed from config files).
+export const ProviderMcpServerStatus = Schema.Literals([
+  "connected",
+  "failed",
+  "needs-auth",
+  "pending",
+  "disabled",
+]);
+export type ProviderMcpServerStatus = typeof ProviderMcpServerStatus.Type;
+
+export const ProviderMcpServerTransport = Schema.Literals(["stdio", "http", "sse", "other"]);
+export type ProviderMcpServerTransport = typeof ProviderMcpServerTransport.Type;
+
+export const ProviderMcpServerAction = Schema.Literals([
+  "reconnect",
+  "enable",
+  "disable",
+  "authenticate",
+  // Forget the server's stored OAuth sign-in (tokens and client registration),
+  // keeping its configuration, so the next sign-in can pick another account.
+  "sign-out",
+]);
+export type ProviderMcpServerAction = typeof ProviderMcpServerAction.Type;
+
+export const ProviderMcpServerDescriptor = Schema.Struct({
+  name: TrimmedNonEmptyString,
+  status: ProviderMcpServerStatus,
+  transport: ProviderMcpServerTransport,
+  // Null when the runtime has no tool list for the server (not connected).
+  toolCount: Schema.NullOr(Schema.Number),
+  error: Schema.optional(TrimmedNonEmptyString),
+  // Where the server is configured (user, project, local, plugin, ...), when known.
+  scope: Schema.optional(TrimmedNonEmptyString),
+  // The HTTP origin, or the stdio command name. Never carries credentials or arguments.
+  endpoint: Schema.optional(TrimmedNonEmptyString),
+  actions: Schema.Array(ProviderMcpServerAction),
+});
+export type ProviderMcpServerDescriptor = typeof ProviderMcpServerDescriptor.Type;
+
+const ProviderMcpTargetFields = {
+  provider: ProviderDiscoveryKind,
+  instanceId: Schema.optional(ProviderInstanceId),
+  cwd: TrimmedNonEmptyString,
+  threadId: Schema.optional(TrimmedNonEmptyString),
+};
+
+export const ProviderListMcpServersInput = Schema.Struct({
+  ...ProviderMcpTargetFields,
+  // Only this server: a sign-in watch need not reconnect every other server.
+  serverName: Schema.optional(TrimmedNonEmptyString),
+  // Re-read the provider's MCP config. Without a live session the runtime that
+  // answers keeps the config it started with, so a server added in Terminal
+  // appears only after a reload.
+  forceReload: Schema.optional(Schema.Boolean),
+});
+export type ProviderListMcpServersInput = typeof ProviderListMcpServersInput.Type;
+
+export const ProviderListMcpServersResult = Schema.Struct({
+  servers: Schema.Array(ProviderMcpServerDescriptor),
+  // "session": the thread's live runtime answered; "workspace": a runtime started
+  // for this folder answered, because the thread has none running.
+  source: Schema.Literals(["session", "workspace"]),
+});
+export type ProviderListMcpServersResult = typeof ProviderListMcpServersResult.Type;
+
+export const ProviderMcpServerActionInput = Schema.Struct({
+  ...ProviderMcpTargetFields,
+  serverName: TrimmedNonEmptyString,
+  action: ProviderMcpServerAction,
+});
+export type ProviderMcpServerActionInput = typeof ProviderMcpServerActionInput.Type;
+
+export const ProviderMcpServerActionResult = Schema.Struct({
+  // Sign-in: the provider's authorization URL, to open in the user's browser.
+  // The provider itself receives the redirect, so the app only needs to wait.
+  authUrl: Schema.optional(TrimmedNonEmptyString),
+});
+export type ProviderMcpServerActionResult = typeof ProviderMcpServerActionResult.Type;
 
 // Plugin discovery mirrors Codex app-server's marketplace + plugin summary surface.
 export const ProviderPluginMarketplaceInterface = Schema.Struct({
@@ -197,8 +383,14 @@ export type ProviderPluginAppSummary = typeof ProviderPluginAppSummary.Type;
 
 export const ProviderListPluginsInput = Schema.Struct({
   provider: ProviderDiscoveryKind,
+  instanceId: Schema.optional(ProviderInstanceId),
   cwd: Schema.optional(TrimmedNonEmptyString),
   threadId: Schema.optional(TrimmedNonEmptyString),
+  binaryPath: Schema.optional(TrimmedNonEmptyString),
+  homePath: Schema.optional(TrimmedNonEmptyString),
+  shadowHomePath: Schema.optional(TrimmedNonEmptyString),
+  accountId: Schema.optional(TrimmedNonEmptyString),
+  environment: Schema.optional(ProcessEnvRecord),
   forceRemoteSync: Schema.optional(Schema.Boolean),
   forceReload: Schema.optional(Schema.Boolean),
 });
@@ -216,10 +408,16 @@ export type ProviderListPluginsResult = typeof ProviderListPluginsResult.Type;
 
 export const ProviderReadPluginInput = Schema.Struct({
   provider: ProviderDiscoveryKind,
+  instanceId: Schema.optional(ProviderInstanceId),
   marketplacePath: TrimmedNonEmptyString,
   pluginName: TrimmedNonEmptyString,
   cwd: Schema.optional(TrimmedNonEmptyString),
   threadId: Schema.optional(TrimmedNonEmptyString),
+  binaryPath: Schema.optional(TrimmedNonEmptyString),
+  homePath: Schema.optional(TrimmedNonEmptyString),
+  shadowHomePath: Schema.optional(TrimmedNonEmptyString),
+  accountId: Schema.optional(TrimmedNonEmptyString),
+  environment: Schema.optional(ProcessEnvRecord),
 });
 export type ProviderReadPluginInput = typeof ProviderReadPluginInput.Type;
 
@@ -243,9 +441,18 @@ export type ProviderReadPluginResult = typeof ProviderReadPluginResult.Type;
 
 export const ProviderListModelsInput = Schema.Struct({
   provider: ProviderDiscoveryKind,
+  refresh: Schema.optional(Schema.Literals(["if-stale", "now"])),
+  instanceId: Schema.optional(ProviderInstanceId),
   binaryPath: Schema.optional(TrimmedNonEmptyString),
+  homePath: Schema.optional(TrimmedNonEmptyString),
+  shadowHomePath: Schema.optional(TrimmedNonEmptyString),
+  accountId: Schema.optional(TrimmedNonEmptyString),
   apiEndpoint: Schema.optional(TrimmedNonEmptyString),
   agentDir: Schema.optional(TrimmedNonEmptyString),
+  serverUrl: Schema.optional(TrimmedNonEmptyString),
+  serverPassword: Schema.optional(TrimmedNonEmptyString),
+  experimentalWebSockets: Schema.optional(Schema.Boolean),
+  environment: Schema.optional(ProcessEnvRecord),
   cwd: Schema.optional(TrimmedNonEmptyString),
 });
 export type ProviderListModelsInput = typeof ProviderListModelsInput.Type;
@@ -264,6 +471,15 @@ export const ProviderContextWindowDescriptor = Schema.Struct({
 });
 export type ProviderContextWindowDescriptor = typeof ProviderContextWindowDescriptor.Type;
 
+export const ProviderModelVariantDescriptor = Schema.Struct({
+  model: TrimmedNonEmptyString,
+  reasoningEffort: Schema.optional(TrimmedNonEmptyString),
+  contextWindow: Schema.optional(TrimmedNonEmptyString),
+  fastMode: Schema.optional(Schema.Boolean),
+  thinking: Schema.optional(Schema.Boolean),
+});
+export type ProviderModelVariantDescriptor = typeof ProviderModelVariantDescriptor.Type;
+
 export const ProviderModelDescriptor = Schema.Struct({
   slug: TrimmedNonEmptyString,
   resolvedModel: Schema.optional(TrimmedNonEmptyString),
@@ -272,15 +488,17 @@ export const ProviderModelDescriptor = Schema.Struct({
   upstreamProviderId: Schema.optional(TrimmedNonEmptyString),
   upstreamProviderName: Schema.optional(TrimmedNonEmptyString),
   optionDescriptors: Schema.optional(Schema.Array(ProviderOptionDescriptor)),
-  // Codex model/list results are normalized here so the web app can consume both
-  // the legacy string array and Remodex-style reasoning objects uniformly.
   supportedReasoningEfforts: Schema.optional(Schema.Array(ProviderReasoningEffortDescriptor)),
   defaultReasoningEffort: Schema.optional(TrimmedNonEmptyString),
   supportsFastMode: Schema.optional(Schema.Boolean),
+  fastModeDescription: Schema.optional(TrimmedNonEmptyString),
+  supportsUltrafastMode: Schema.optional(Schema.Boolean),
+  ultrafastModeDescription: Schema.optional(TrimmedNonEmptyString),
   supportsThinkingToggle: Schema.optional(Schema.Boolean),
   supportsAutoMode: Schema.optional(Schema.Boolean),
   contextWindowOptions: Schema.optional(Schema.Array(ProviderContextWindowDescriptor)),
   defaultContextWindow: Schema.optional(TrimmedNonEmptyString),
+  modelVariants: Schema.optional(Schema.Array(ProviderModelVariantDescriptor)),
 });
 export type ProviderModelDescriptor = typeof ProviderModelDescriptor.Type;
 
@@ -288,12 +506,21 @@ export const ProviderListModelsResult = Schema.Struct({
   models: Schema.Array(ProviderModelDescriptor),
   source: Schema.optional(TrimmedNonEmptyString),
   cached: Schema.optional(Schema.Boolean),
+  // A partial or fallback catalog must not replace the last complete discovery.
+  degraded: Schema.optional(Schema.Boolean),
+  error: Schema.optional(TrimmedNonEmptyString),
 });
 export type ProviderListModelsResult = typeof ProviderListModelsResult.Type;
 
 export const ProviderListAgentsInput = Schema.Struct({
   provider: ProviderDiscoveryKind,
+  instanceId: Schema.optional(ProviderInstanceId),
   binaryPath: Schema.optional(TrimmedNonEmptyString),
+  homePath: Schema.optional(TrimmedNonEmptyString),
+  serverUrl: Schema.optional(TrimmedNonEmptyString),
+  serverPassword: Schema.optional(TrimmedNonEmptyString),
+  experimentalWebSockets: Schema.optional(Schema.Boolean),
+  environment: Schema.optional(ProcessEnvRecord),
   cwd: Schema.optional(TrimmedNonEmptyString),
 });
 export type ProviderListAgentsInput = typeof ProviderListAgentsInput.Type;

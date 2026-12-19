@@ -5,12 +5,10 @@ import {
   NonNegativeInt,
   PositiveInt,
   ProjectId,
+  ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas";
 import { GitPullRequestMergeability } from "./git";
-
-export const PullRequestInvolvement = Schema.Literals(["all", "reviewing", "authored"]);
-export type PullRequestInvolvement = typeof PullRequestInvolvement.Type;
 
 export const PullRequestState = Schema.Literals(["open", "closed", "merged"]);
 export type PullRequestState = typeof PullRequestState.Type;
@@ -18,7 +16,14 @@ export type PullRequestState = typeof PullRequestState.Type;
 export const PullRequestMergeMethod = Schema.Literals(["merge", "squash", "rebase"]);
 export type PullRequestMergeMethod = typeof PullRequestMergeMethod.Type;
 
-export const PullRequestAction = Schema.Literals(["merge", "ready", "draft", "close", "reopen"]);
+export const PullRequestAction = Schema.Literals([
+  "merge",
+  "ready",
+  "draft",
+  "close",
+  "reopen",
+  "approve",
+]);
 export type PullRequestAction = typeof PullRequestAction.Type;
 
 export const PullRequestActor = Schema.Struct({
@@ -28,6 +33,14 @@ export const PullRequestActor = Schema.Struct({
   url: Schema.NullOr(Schema.String),
 });
 export type PullRequestActor = typeof PullRequestActor.Type;
+
+export const PullRequestCommitAuthor = Schema.Struct({
+  login: Schema.NullOr(TrimmedNonEmptyString),
+  name: Schema.NullOr(Schema.String),
+  avatarUrl: Schema.NullOr(Schema.String),
+  url: Schema.NullOr(Schema.String),
+});
+export type PullRequestCommitAuthor = typeof PullRequestCommitAuthor.Type;
 
 export const PullRequestLabel = Schema.Struct({
   name: TrimmedNonEmptyString,
@@ -72,6 +85,8 @@ export const PullRequestComment = Schema.Struct({
   url: Schema.NullOr(Schema.String),
   path: Schema.NullOr(Schema.String),
   reviewState: Schema.NullOr(Schema.String),
+  /** A review comment's line in the head version of `path`. */
+  line: Schema.optional(Schema.NullOr(Schema.Number)),
 });
 export type PullRequestComment = typeof PullRequestComment.Type;
 
@@ -80,7 +95,7 @@ export const PullRequestCommit = Schema.Struct({
   messageHeadline: Schema.String,
   messageBody: Schema.String,
   committedDate: IsoDateTime,
-  authors: Schema.Array(PullRequestActor),
+  authors: Schema.Array(PullRequestCommitAuthor),
 });
 export type PullRequestCommit = typeof PullRequestCommit.Type;
 
@@ -91,6 +106,44 @@ export const PullRequestMergeCapabilities = Schema.Struct({
   deleteBranchOnMerge: Schema.Boolean,
 });
 export type PullRequestMergeCapabilities = typeof PullRequestMergeCapabilities.Type;
+
+export const PullRequestStackEntry = Schema.Struct({
+  position: PositiveInt,
+  number: PositiveInt,
+  title: TrimmedNonEmptyString,
+  url: TrimmedNonEmptyString,
+  headBranch: TrimmedNonEmptyString,
+  baseBranch: TrimmedNonEmptyString,
+  state: PullRequestState,
+  isDraft: Schema.Boolean,
+  mergeability: GitPullRequestMergeability,
+  mergeStateStatus: Schema.NullOr(Schema.String),
+});
+export type PullRequestStackEntry = typeof PullRequestStackEntry.Type;
+
+export const PullRequestStack = Schema.Struct({
+  number: PositiveInt,
+  size: PositiveInt,
+  position: PositiveInt,
+  baseBranch: TrimmedNonEmptyString,
+  entries: Schema.Array(PullRequestStackEntry),
+});
+export type PullRequestStack = typeof PullRequestStack.Type;
+
+export const PullRequestStackSummary = Schema.Struct({
+  number: PositiveInt,
+  size: PositiveInt,
+  position: PositiveInt,
+  baseBranch: TrimmedNonEmptyString,
+});
+export type PullRequestStackSummary = typeof PullRequestStackSummary.Type;
+
+export const GitHubViewerInvolvement = Schema.Struct({
+  authored: Schema.Boolean,
+  assigned: Schema.Boolean,
+  involved: Schema.Boolean,
+});
+export type GitHubViewerInvolvement = typeof GitHubViewerInvolvement.Type;
 
 export const PullRequestProjectContext = Schema.Struct({
   projectId: ProjectId,
@@ -118,66 +171,35 @@ export const PullRequestListEntry = Schema.Struct({
   reviewDecision: Schema.NullOr(Schema.String),
   viewerReviewRequested: Schema.Boolean,
   isPinned: Schema.optional(Schema.Boolean).pipe(Schema.withDecodingDefault(() => false)),
-  // A repository-level row can belong to several local projects/worktrees. The fallback keeps a
-  // newer client compatible with a server that still sends one project-local row at a time.
   projectContexts: Schema.optional(Schema.Array(PullRequestProjectContext)).pipe(
     Schema.withDecodingDefault(() => []),
   ),
-  // Decoding default keeps a newer client compatible with an older server that predates
-  // the field (brief version skew during dev restarts must not reject whole payloads).
   mergeability: Schema.optional(GitPullRequestMergeability).pipe(
     Schema.withDecodingDefault(() => "unknown"),
   ),
+  stack: Schema.optional(Schema.NullOr(PullRequestStackSummary)).pipe(
+    Schema.withDecodingDefault(() => null),
+  ),
   labels: Schema.Array(PullRequestLabel),
+  commentCount: Schema.optional(NonNegativeInt).pipe(Schema.withDecodingDefault(() => 0)),
+  // The head commit's combined check state; null when the commit has no checks.
+  checksState: Schema.optional(
+    Schema.NullOr(Schema.Literals(["pending", "success", "failure"])),
+  ).pipe(Schema.withDecodingDefault(() => null)),
+  assignees: Schema.optional(Schema.Array(PullRequestActor)).pipe(
+    Schema.withDecodingDefault(() => []),
+  ),
+  viewerInvolvement: Schema.optional(GitHubViewerInvolvement).pipe(
+    Schema.withDecodingDefault(() => ({ authored: false, assigned: false, involved: false })),
+  ),
 });
 export type PullRequestListEntry = typeof PullRequestListEntry.Type;
-
-export const PullRequestsListInput = Schema.Struct({
-  involvement: Schema.optional(PullRequestInvolvement),
-  state: PullRequestState,
-  projectId: Schema.optional(Schema.NullOr(ProjectId)),
-  forceRefresh: Schema.optional(Schema.Boolean),
-});
-export type PullRequestsListInput = typeof PullRequestsListInput.Type;
-
-export const PullRequestsListError = Schema.Struct({
-  projectId: ProjectId,
-  projectTitle: TrimmedNonEmptyString,
-  message: TrimmedNonEmptyString,
-});
-
-export const PullRequestsListRepositoryBatch = Schema.Struct({
-  projectId: ProjectId,
-  projectTitle: TrimmedNonEmptyString,
-  repository: TrimmedNonEmptyString,
-  truncated: Schema.Boolean,
-});
-export type PullRequestsListRepositoryBatch = typeof PullRequestsListRepositoryBatch.Type;
-
-export const PullRequestsListResult = Schema.Struct({
-  viewer: Schema.NullOr(TrimmedNonEmptyString),
-  entries: Schema.Array(PullRequestListEntry),
-  errors: Schema.Array(PullRequestsListError),
-  repositoryBatches: Schema.Array(PullRequestsListRepositoryBatch),
-});
-export type PullRequestsListResult = typeof PullRequestsListResult.Type;
-
-export const PullRequestReviewRequestCountInput = Schema.Struct({
-  projectId: Schema.optional(Schema.NullOr(ProjectId)),
-});
-export type PullRequestReviewRequestCountInput = typeof PullRequestReviewRequestCountInput.Type;
-
-export const PullRequestReviewRequestCountResult = Schema.Struct({
-  count: NonNegativeInt,
-  /** True means at least one repository could not be counted or reached the search cap. */
-  incomplete: Schema.Boolean,
-});
-export type PullRequestReviewRequestCountResult = typeof PullRequestReviewRequestCountResult.Type;
 
 export const PullRequestDetailInput = Schema.Struct({
   projectId: ProjectId,
   repository: TrimmedNonEmptyString,
   number: PositiveInt,
+  forceRefresh: Schema.optional(Schema.Boolean),
 });
 export type PullRequestDetailInput = typeof PullRequestDetailInput.Type;
 
@@ -194,8 +216,6 @@ export const PullRequestDetail = Schema.Struct({
   state: PullRequestState,
   isDraft: Schema.Boolean,
   mergeable: Schema.NullOr(Schema.String),
-  // Decoding default keeps a newer client compatible with an older server that predates
-  // the field (brief version skew during dev restarts must not reject whole payloads).
   mergeability: Schema.optional(GitPullRequestMergeability).pipe(
     Schema.withDecodingDefault(() => "unknown"),
   ),
@@ -219,6 +239,12 @@ export const PullRequestDetail = Schema.Struct({
   commentsIncomplete: Schema.Boolean,
   commits: Schema.Array(PullRequestCommit),
   mergeCapabilities: PullRequestMergeCapabilities,
+  stack: Schema.optional(Schema.NullOr(PullRequestStack)).pipe(
+    Schema.withDecodingDefault(() => null),
+  ),
+  stackMetadataIncomplete: Schema.optional(Schema.Boolean).pipe(
+    Schema.withDecodingDefault(() => false),
+  ),
 });
 export type PullRequestDetail = typeof PullRequestDetail.Type;
 
@@ -234,6 +260,7 @@ export const PullRequestActionInput = Schema.Struct({
   number: PositiveInt,
   action: PullRequestAction,
   mergeMethod: Schema.optional(PullRequestMergeMethod),
+  threadId: Schema.optional(ThreadId),
 });
 export type PullRequestActionInput = typeof PullRequestActionInput.Type;
 
@@ -241,11 +268,20 @@ export const PullRequestCommentInput = Schema.Struct({
   projectId: ProjectId,
   repository: TrimmedNonEmptyString,
   number: PositiveInt,
-  // GitHub rejects comment bodies past 65536 characters; enforcing it here keeps oversized
-  // payloads off the wire and out of subprocess plumbing entirely.
+  // GitHub rejects comment bodies over 65536 characters; the cap keeps oversized payloads off the wire.
   body: TrimmedNonEmptyString.check(Schema.isMaxLength(65536)),
 });
 export type PullRequestCommentInput = typeof PullRequestCommentInput.Type;
+
+export const PULL_REQUEST_TITLE_MAX_LENGTH = 256;
+
+export const PullRequestEditTitleInput = Schema.Struct({
+  projectId: ProjectId,
+  repository: TrimmedNonEmptyString,
+  number: PositiveInt,
+  title: TrimmedNonEmptyString.check(Schema.isMaxLength(PULL_REQUEST_TITLE_MAX_LENGTH)),
+});
+export type PullRequestEditTitleInput = typeof PullRequestEditTitleInput.Type;
 
 export const PullRequestSetPinnedInput = Schema.Struct({
   projectId: ProjectId,
@@ -263,20 +299,22 @@ export const PullRequestSetPinnedResult = Schema.Struct({
 });
 export type PullRequestSetPinnedResult = typeof PullRequestSetPinnedResult.Type;
 
-// Actions acknowledge the mutation independently from the follow-up detail refetch. This keeps
-// a successful GitHub mutation from being reported as failed when a later read is unavailable.
 export const PullRequestActionResult = Schema.Struct({
   projectId: ProjectId,
   repository: TrimmedNonEmptyString,
   number: PositiveInt,
   workspaceRoot: TrimmedNonEmptyString,
+  mergeOutcome: Schema.optional(Schema.NullOr(Schema.Literals(["merged", "enqueued"]))).pipe(
+    Schema.withDecodingDefault(() => null),
+  ),
 });
 export type PullRequestActionResult = typeof PullRequestActionResult.Type;
 
 export class PullRequestsUnavailableError extends Schema.TaggedErrorClass<PullRequestsUnavailableError>()(
   "PullRequestsUnavailableError",
   {
-    reason: Schema.Literals(["gh-not-installed", "gh-not-authenticated"]),
+    reason: Schema.Literals(["gh-not-installed", "gh-not-authenticated", "rate-limited"]),
     message: TrimmedNonEmptyString,
+    retryAt: Schema.optional(IsoDateTime),
   },
 ) {}

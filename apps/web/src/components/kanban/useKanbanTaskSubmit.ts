@@ -1,13 +1,9 @@
-// FILE: useKanbanTaskSubmit.ts
-// Purpose: Owns the kanban new-task dialog's draft/create/send lifecycle.
-// Layer: Kanban UI hook
-// Exports: useKanbanTaskSubmit
-
 import type {
   AssistantDeliveryMode,
   ModelSlug,
   ProjectId,
   ProviderInteractionMode,
+  ProviderInstanceId,
   ProviderKind,
   ProviderStartOptions,
   RuntimeMode,
@@ -18,8 +14,9 @@ import { useNavigate } from "@tanstack/react-router";
 import { useRef, useState } from "react";
 
 import { toastManager } from "~/components/ui/toast";
+import type { NewChatDefault, ProviderInstanceOption } from "~/appSettings";
 import type { DraftThreadEnvMode } from "~/composerDraftStore";
-import { useComposerDraftStore } from "~/composerDraftStore";
+import { providerInstanceModelSelectionKey, useComposerDraftStore } from "~/composerDraftStore";
 import { useRefreshProviderStatusesNow } from "~/hooks/useProviderStatusRefresh";
 import { createAndSendKanbanTask, createKanbanDraftTask } from "~/lib/kanbanTaskCreate";
 import { resolveProviderSendAvailabilityWithRefresh } from "~/lib/providerAvailability";
@@ -30,6 +27,7 @@ interface UseKanbanTaskSubmitInput {
   readonly selectedProjectId: ProjectId | null;
   readonly hasSendableContent: boolean;
   readonly selectedProvider: ProviderKind;
+  readonly selectedProviderInstanceId: ProviderInstanceId;
   readonly selectedModel: ModelSlug | null;
   readonly selectedModelSupportsAutoMode: boolean | undefined;
   readonly taskPreview: string;
@@ -39,12 +37,16 @@ interface UseKanbanTaskSubmitInput {
   readonly interactionMode: ProviderInteractionMode;
   readonly envMode: DraftThreadEnvMode;
   readonly sendAsDraft: boolean;
-  readonly defaultProvider: ProviderKind;
+  readonly sendAsGoal?: boolean | undefined;
+  readonly newChatDefault: NewChatDefault;
   readonly assistantDeliveryMode: AssistantDeliveryMode;
   readonly providerOptionsForDispatch: ProviderStartOptions | undefined;
+  readonly providerInstances: ReadonlyArray<
+    Pick<ProviderInstanceOption, "instanceId" | "provider">
+  >;
   readonly providerStatuses: readonly ServerProviderStatus[];
   readonly isPreparingImages: boolean;
-  readonly waitForPendingImages: () => Promise<void>;
+  readonly waitForPendingImages: () => Promise<boolean>;
   readonly onOpenChange: (open: boolean) => void;
 }
 
@@ -53,6 +55,7 @@ export function useKanbanTaskSubmit(input: UseKanbanTaskSubmitInput) {
     selectedProjectId,
     hasSendableContent,
     selectedProvider,
+    selectedProviderInstanceId,
     selectedModel,
     selectedModelSupportsAutoMode,
     taskPreview,
@@ -62,9 +65,11 @@ export function useKanbanTaskSubmit(input: UseKanbanTaskSubmitInput) {
     interactionMode,
     envMode,
     sendAsDraft,
-    defaultProvider,
+    sendAsGoal = false,
+    newChatDefault,
     assistantDeliveryMode,
     providerOptionsForDispatch,
+    providerInstances,
     providerStatuses,
     isPreparingImages,
     waitForPendingImages,
@@ -73,8 +78,7 @@ export function useKanbanTaskSubmit(input: UseKanbanTaskSubmitInput) {
   const navigate = useNavigate();
   const [isCreating, setIsCreating] = useState(false);
   const refreshProviderStatuses = useRefreshProviderStatusesNow();
-  // Synchronous re-entry guard: repeated Cmd+Enter can fire before React flushes
-  // the loading state, and two passes here would create two tasks.
+  // Synchronous re-entry guard: repeated Cmd+Enter can fire before React flushes the loading state and would create two tasks.
   const isCreatingRef = useRef(false);
 
   const canCreate =
@@ -96,23 +100,28 @@ export function useKanbanTaskSubmit(input: UseKanbanTaskSubmitInput) {
     }
 
     isCreatingRef.current = true;
-    await waitForPendingImages();
+    if (!(await waitForPendingImages())) {
+      isCreatingRef.current = false;
+      return;
+    }
     const truncatedPrompt = truncateKanbanTaskPreview(taskPreview);
-    // The scratch draft carries the full selection (model + reasoning effort +
-    // speed) set through the picker; fall back to a bare selection otherwise.
     const scratchState = useComposerDraftStore.getState().draftsByThreadId[scratchThreadId];
-    const storedModelSelection = scratchState?.modelSelectionByProvider[selectedProvider];
+    const storedModelSelection =
+      scratchState?.modelSelectionByProvider[
+        providerInstanceModelSelectionKey(selectedProvider, selectedProviderInstanceId)
+      ];
     const storedModelSupportsAutoMode =
       storedModelSelection?.provider === "claudeAgent"
         ? storedModelSelection.supportsAutoMode
         : undefined;
     const modelSelection = buildModelSelection(
       selectedProvider,
-      selectedModel,
+      storedModelSelection?.model ?? selectedModel,
       storedModelSelection?.options,
       selectedProvider === "claudeAgent"
         ? (selectedModelSupportsAutoMode ?? storedModelSupportsAutoMode)
         : undefined,
+      { instanceId: selectedProviderInstanceId },
     );
     const taskInput = {
       projectId: selectedProjectId,
@@ -135,9 +144,9 @@ export function useKanbanTaskSubmit(input: UseKanbanTaskSubmitInput) {
       return;
     }
 
-    // Send now: create + promote + dispatch straight to In Progress.
     const sendAvailability = await resolveProviderSendAvailabilityWithRefresh({
       provider: modelSelection.provider,
+      instanceId: modelSelection.instanceId ?? selectedProviderInstanceId,
       statuses: providerStatuses,
       refreshStatuses: () => refreshProviderStatuses({ silent: true }),
     });
@@ -153,16 +162,27 @@ export function useKanbanTaskSubmit(input: UseKanbanTaskSubmitInput) {
     setIsCreating(true);
     void createAndSendKanbanTask({
       ...taskInput,
-      defaultProvider,
+      newChatDefault,
       assistantDeliveryMode,
       providerOptions: providerOptionsForDispatch,
+      ...(sendAsGoal ? { sendAsGoal: true as const } : {}),
+      providerInstances,
     })
       .then(({ threadId, result }) => {
         if (result.kind === "dispatched") {
+          if (result.deferred) {
+            toastManager.add({
+              type: "info",
+              title: "Chat send in progress",
+              description: "The board stood down; the running chat send owns this turn.",
+            });
+            onOpenChange(false);
+            return;
+          }
           toastManager.add({
-            type: "success",
+            type: result.warning ? "warning" : "success",
             title: "Task started",
-            description: truncatedPrompt,
+            description: result.warning ?? truncatedPrompt,
           });
           onOpenChange(false);
           return;
@@ -180,8 +200,6 @@ export function useKanbanTaskSubmit(input: UseKanbanTaskSubmitInput) {
           void navigate({ to: "/$threadId", params: { threadId } });
           return;
         }
-        // Promotion/dispatch could not complete faithfully; the draft still
-        // exists on the board, so surface the failure and keep the dialog open.
         toastManager.add({
           type: "error",
           title: "Couldn't start the task",

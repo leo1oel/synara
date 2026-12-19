@@ -6,13 +6,18 @@
 // Layer: Web UI helpers
 // Exports: WorkspaceFileOpenerContext, useWorkspaceFileOpener,
 //          resolveWorkspaceFileOpenTarget, resolveScratchPreviewFileOpenTarget,
-//          resolveDockFileOpenTarget,
-//          openWorkspaceFileReference, prefetchWorkspaceFile
+//          resolveDockFileOpenTarget, resolveEmbeddedFileOpenTarget,
+//          canOpenWorkspaceFileReference, openWorkspaceFileReference,
+//          prefetchWorkspaceFile
 
-import { isSupportedLocalPreviewFilePath } from "@synara/shared/localPreviewFiles";
+import {
+  isSupportedLocalImagePath,
+  isSupportedLocalPreviewFilePath,
+} from "@synara/shared/localPreviewFiles";
 import {
   isLocalAbsolutePath,
   isWorkspaceRelativePathSafe,
+  localPathsEqual,
   workspaceRelativePathOf,
 } from "@synara/shared/path";
 import { isScratchWorkspacePath } from "@synara/shared/threadWorkspace";
@@ -24,13 +29,23 @@ import { readNativeApi } from "../nativeApi";
 import { projectReadFileQueryOptions } from "./projectReactQuery";
 
 export interface WorkspaceFileOpener {
+  openFile: (path: string, beforeOpen?: () => void) => boolean;
   /**
-   * Opens a file referenced in the chat. Returns true when the reference was
-   * handled by an in-app viewer; false tells the caller to fall back to the
-   * external editor (path outside the workspace, no viewer on this surface).
+   * Optional gate for surfaces that cannot show every reference: false means the
+   * reference has no destination there, so it renders without a click instead of
+   * falling back to an external app. Absent means every reference is openable.
    */
-  openFile: (path: string) => boolean;
-  /** Optional hover warm-up for the file contents + syntax highlighter. */
+  canOpenFile?: (path: string) => boolean;
+  /**
+   * Async activation used by chat references. Surfaces that can stat the
+   * reference first implement this so a directory never opens a file tab just
+   * to be closed after its read fails.
+   */
+  openFileReference?: (
+    path: string,
+    beforeOpen?: () => void,
+    position?: { x: number; y: number },
+  ) => Promise<boolean>;
   prefetchFile?: (path: string) => void;
 }
 
@@ -40,9 +55,18 @@ export function useWorkspaceFileOpener(): WorkspaceFileOpener | null {
   return useContext(WorkspaceFileOpenerContext);
 }
 
+/** False when the surface's opener says a reference has nowhere to open there. */
+export function canOpenWorkspaceFileReference(
+  opener: WorkspaceFileOpener | null,
+  path: string,
+): boolean {
+  return opener?.canOpenFile?.(path) ?? true;
+}
+
 // Trailing `:line` / `:line:col` suffix carried by resolved markdown file links.
 // The in-app viewer previews whole files, so the position is dropped.
 const FILE_POSITION_SUFFIX_PATTERN = /:\d+(?::\d+)?$/;
+const TRAILING_PATH_SEPARATOR_PATTERN = /[\\/]+$/;
 const SYNARA_PUBLIC_ASSET_PATH_PREFIXES = [
   "/central-icons-reversed/",
   "/central-icons-fill/",
@@ -61,12 +85,36 @@ function resolveSynaraPublicAssetOpenTarget(path: string, workspaceRoot: string 
   return isWorkspaceRelativePathSafe(relativePath) ? relativePath : null;
 }
 
-/**
- * Maps a chat file reference (workspace-relative, or absolute as produced by
- * `resolveMarkdownFileLinkTarget`, optionally with a `:line:col` suffix) to the
- * workspace-relative path the file-read RPC expects. Returns null when the
- * reference points outside the workspace.
- */
+export function resolveWorkspaceDirectoryOpenTarget(
+  rawPath: string,
+  workspaceRoot: string | null,
+): string | null {
+  if (!workspaceRoot) {
+    return null;
+  }
+  const withoutPosition = rawPath.trim().replace(FILE_POSITION_SUFFIX_PATTERN, "");
+  if (withoutPosition.length === 0) {
+    return null;
+  }
+  // Keep ".." intact so the containment checks still reject traversal.
+  const directoryPath = withoutPosition
+    .replaceAll("\\", "/")
+    .split("/")
+    .filter((segment) => segment !== ".")
+    .join("/");
+  if (localPathsEqual(directoryPath, workspaceRoot)) {
+    return "";
+  }
+  if (!TRAILING_PATH_SEPARATOR_PATTERN.test(withoutPosition)) {
+    return null;
+  }
+  const withoutTrailingSeparators = directoryPath.replace(TRAILING_PATH_SEPARATOR_PATTERN, "");
+  if (isWorkspaceRelativePathSafe(withoutTrailingSeparators)) {
+    return withoutTrailingSeparators.replaceAll("\\", "/");
+  }
+  return workspaceRelativePathOf(withoutTrailingSeparators, workspaceRoot);
+}
+
 export function resolveWorkspaceFileOpenTarget(
   rawPath: string,
   workspaceRoot: string | null,
@@ -85,21 +133,10 @@ export function resolveWorkspaceFileOpenTarget(
   if (workspaceRelativePath) {
     return workspaceRelativePath;
   }
-  // CentralIcon assets are linked in chat as Vite root URLs
-  // (`/central-icons-...`) but the file viewer needs the repo path.
+  // CentralIcon assets are linked in chat as Vite root URLs but the file viewer needs the repo path.
   return resolveSynaraPublicAssetOpenTarget(withoutPosition, workspaceRoot);
 }
 
-/**
- * Out-of-workspace fallback for surfaces that can preview binary files: a
- * session that starts before its chat workspace exists runs in a scratch
- * directory under the OS temp dir, and the agent references those files by
- * absolute path. Images and PDFs stream through the allowlisted local-image
- * route (which also serves the scratch root), so they can still open in-app.
- * Anything else returns null — the text file-read RPC only accepts
- * workspace-relative paths, so those references fall back to the external
- * editor.
- */
 export function resolveScratchPreviewFileOpenTarget(rawPath: string): string | null {
   const withoutPosition = rawPath.trim().replace(FILE_POSITION_SUFFIX_PATTERN, "");
   if (!isScratchWorkspacePath(withoutPosition)) {
@@ -108,8 +145,6 @@ export function resolveScratchPreviewFileOpenTarget(rawPath: string): string | n
   return isSupportedLocalPreviewFilePath(withoutPosition) ? withoutPosition : null;
 }
 
-// Right-dock file panes can show workspace files plus absolute local paths.
-// Relative paths still require a workspace; absolute paths are read as-is.
 export function resolveDockFileOpenTarget(
   rawPath: string,
   workspaceRoot: string | null,
@@ -130,45 +165,72 @@ export function resolveDockFileOpenTarget(
   return resolveScratchPreviewFileOpenTarget(rawPath);
 }
 
+export type EmbeddedFileOpenTarget =
+  | { readonly kind: "host"; readonly relativePath: string }
+  | { readonly kind: "image"; readonly path: string };
+
+/**
+ * Where a file reference opens in Lattice's embedded chat, whose dock holds only
+ * the simulator: workspace files go to the host's editor, and an image outside
+ * the workspace (such as a figure render in a temp build directory) opens in the
+ * chat's image viewer. Anything else has no in-app destination there.
+ */
+export function resolveEmbeddedFileOpenTarget(
+  rawPath: string,
+  workspaceRoot: string | null,
+): EmbeddedFileOpenTarget | null {
+  const relativePath = workspaceRoot
+    ? resolveWorkspaceFileOpenTarget(rawPath, workspaceRoot)
+    : null;
+  if (relativePath) {
+    return { kind: "host", relativePath };
+  }
+  const withoutPosition = rawPath.trim().replace(FILE_POSITION_SUFFIX_PATTERN, "");
+  if (isLocalAbsolutePath(withoutPosition) && isSupportedLocalImagePath(withoutPosition)) {
+    return { kind: "image", path: withoutPosition };
+  }
+  return null;
+}
+
 /**
  * Shared activation path for clickable file references: try the surface's
  * in-app viewer first, fall back to the preferred external editor when the
  * reference isn't viewable in-app (path outside the workspace, no opener).
  * Pass a null opener to force the external editor (e.g. meta/ctrl-click).
  */
-export function openWorkspaceFileReference(opener: WorkspaceFileOpener | null, path: string): void {
-  if (opener?.openFile(path)) {
+export async function openWorkspaceFileReference(
+  opener: WorkspaceFileOpener | null,
+  path: string,
+  position?: { x: number; y: number },
+): Promise<void> {
+  if (opener?.openFileReference) {
+    if (await opener.openFileReference(path, undefined, position)) {
+      return;
+    }
+  } else if (opener?.openFile(path)) {
     return;
   }
-  const api = readNativeApi();
-  if (api) {
-    void openInPreferredEditor(api, path).catch(() => undefined);
-  } else {
-    console.warn("Native API not found. Unable to open file in editor.");
-  }
+  void openWorkspacePathExternally(path).catch(() => undefined);
 }
 
-/**
- * Hover warm-up so the file pane opens instantly: file contents go through the
- * shared React Query cache, and the matching Shiki highlighter loads in the
- * background. The highlighter module is imported dynamically so chat-adjacent
- * chunks don't pull Shiki eagerly.
- */
+export function openWorkspacePathExternally(path: string): Promise<void> {
+  const api = readNativeApi();
+  if (!api) {
+    console.warn("Native API not found. Unable to open file in editor.");
+    return Promise.resolve();
+  }
+  return openInPreferredEditor(api, path).then(() => undefined);
+}
+
 export function prefetchWorkspaceFile(
   queryClient: QueryClient,
   workspaceRoot: string,
   relativePath: string,
 ): void {
-  // Images and PDFs stream through the local-image HTTP route, so there is no
-  // text read to warm and no syntax highlighter to load.
   if (isSupportedLocalPreviewFilePath(relativePath)) {
     return;
   }
-  // Bare filenames (no directory) usually do not exist at the workspace root and
-  // make the read RPC fall back to a tracked-index lookup, which can build the
-  // workspace index. Skip warming those on hover so a pointer sweep over many
-  // such references never triggers repeated index builds; the click-to-open
-  // path still resolves them on demand.
+  // Bare filenames make the read RPC fall back to a tracked-index lookup that can build the workspace index, so skip hover warm-up.
   if (!relativePath.includes("/")) {
     return;
   }

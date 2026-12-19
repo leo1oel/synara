@@ -1,7 +1,3 @@
-// FILE: composerImageSource.ts
-// Purpose: Describes provenance shown on composer image attachments.
-// Layer: Web composer domain
-
 export interface ComposerAppSnapSource {
   kind: "appsnap";
   captureId: string;
@@ -53,9 +49,7 @@ export function normalizeComposerImageSource(value: unknown): ComposerImageSourc
   };
 }
 
-// App icons are cached in IndexedDB by bundle identifier. Keeping the inline
-// PNG out of the persisted composer state prevents repeated captures of the
-// same app from consuming the much smaller localStorage quota.
+// App icons are cached in IndexedDB by bundle id; keeping the inline PNG out of persisted composer state saves the small localStorage quota.
 export function toPersistedComposerImageSource(
   value: unknown,
 ): PersistedComposerAppSnapSource | undefined {
@@ -63,4 +57,21 @@ export function toPersistedComposerImageSource(
   if (!source) return undefined;
   const { appIconDataUrl: _appIconDataUrl, ...persistedSource } = source;
   return persistedSource;
+}
+
+function compactCaptureLabel(value: string | null | undefined, limit: number): string {
+  return (value ?? "")
+    .replace(/[\p{Cc}/\\]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, limit);
+}
+
+export function appSnapUploadName(source: ComposerAppSnapSource, fileName: string): string {
+  const timestamp = Date.parse(source.capturedAt);
+  const capturedAt = Number.isFinite(timestamp)
+    ? new Date(timestamp).toISOString()
+    : "unknown time";
+  const extension = fileName.endsWith(".webp") ? "webp" : fileName.endsWith(".jpg") ? "jpg" : "png";
+  return `AppSnap - ${compactCaptureLabel(source.appName, 40) || "app"} - ${compactCaptureLabel(source.windowTitle, 80) || "window"} - ${capturedAt}.${extension}`;
 }

@@ -1,0 +1,46 @@
+import type { Editor } from "@pierre/diffs/edit";
+
+import type { CodeEditHistoryControls, CodeEditHistoryState } from "./codeEditHistory";
+
+export type PierreEditor = Editor<undefined>;
+
+let editModule: Promise<typeof import("@pierre/diffs/edit")> | null = null;
+
+export function loadPierreEdit(): Promise<typeof import("@pierre/diffs/edit")> {
+  editModule ??= import("@pierre/diffs/edit");
+  return editModule;
+}
+
+// A rejected import is cached forever by the dynamic-import registry, so retry clears the memoized promise.
+export function resetPierreEditLoad(): void {
+  editModule = null;
+}
+
+export function createCodeEditHistoryControls(editor: PierreEditor): CodeEditHistoryControls {
+  return {
+    undo: () => {
+      editor.undo();
+    },
+    redo: () => {
+      editor.redo();
+    },
+    revertTo: (value) => {
+      if (editor.getText() === value) {
+        return;
+      }
+      editor.applyEdits([
+        {
+          range: {
+            start: { line: 0, character: 0 },
+            end: { line: Number.MAX_SAFE_INTEGER, character: Number.MAX_SAFE_INTEGER },
+          },
+          newText: value,
+        },
+      ]);
+    },
+  };
+}
+
+export function readCodeEditHistoryState(editor: PierreEditor): CodeEditHistoryState {
+  return { canUndo: editor.canUndo, canRedo: editor.canRedo };
+}

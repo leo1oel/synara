@@ -1,9 +1,7 @@
-// FILE: storeNormalization.ts
-// Purpose: Normalizes orchestration projects, threads, messages, and activities with stable identity.
-// Exports: Pure normalization and equality helpers consumed by projection and event reduction.
-
 import {
+  ApprovalRequestId,
   MessageId,
+  type OrchestrationPendingInteraction,
   type OrchestrationReadModel,
   type OrchestrationSpaceShell,
   type OrchestrationSessionStatus,
@@ -14,15 +12,29 @@ import {
   type TurnId,
 } from "@synara/contracts";
 import { resolveThreadBranchRegressionGuard } from "@synara/shared/git";
-import { normalizeModelSlug } from "@synara/shared/model";
-import { deriveThreadSummaryMetadata } from "@synara/shared/threadSummary";
+import { mergeAsyncUserInput } from "@synara/shared/asyncUserInput";
+import { normalizeStoredModelSlug } from "@synara/shared/model";
+import { createStalePendingInteractionMatcher } from "@synara/shared/pendingInteractions";
+import {
+  deriveThreadSummaryMetadata,
+  isStalePendingRequestFailureDetail,
+  pendingRequestInstanceKey,
+} from "@synara/shared/threadSummary";
 
-import { isStalePendingRequestFailureDetail } from "./lib/pendingInteraction";
-import { toAttachmentPreviewUrl } from "./lib/wsHttpUrl";
-import { hasLiveTurnTailWork } from "./session-logic";
+import { orderedActivities } from "./workLog";
+import { toAttachmentPreviewUrl, toAttachmentThumbnailUrl } from "./lib/wsHttpUrl";
+import { textSegmentsCoverText } from "./messageTextSegments";
+import {
+  countOutstandingBackgroundWork,
+  derivePendingBackgroundWork,
+  hasLiveTurnTailWork,
+  isSessionOrLatestTurnRunning,
+} from "./session-logic";
 import { getRememberedProjectUiState, projectCwdKey } from "./storePersistence";
+import { resolveInitialLastVisitedAt } from "./threadVisitedPersistence";
 import type {
   ChatAttachment,
+  ChatImageAttachment,
   ChatMessage,
   Project,
   Space,
@@ -50,14 +62,24 @@ export type ProjectNormalizationInput = Pick<
   | "spaceId"
   | "createdAt"
   | "updatedAt"
->;
+> & { readonly additionalFolders?: ReadonlyArray<string> | undefined };
 
 export const MAX_THREAD_MESSAGES = 2_000;
-// Matches the server-side activity retention budget: a smaller client cap would
-// silently drop work the server still serves in its snapshots.
+// Matches the server's activity retention budget: a smaller client cap would drop work the server still serves.
 const MAX_THREAD_ACTIVITIES = 2_000;
 const LOCAL_USER_MESSAGE_RETENTION_MS = 10_000;
 const PENDING_INTERACTION_REQUEST_KINDS = new Set(["approval.requested", "user-input.requested"]);
+const PENDING_INTERACTION_ACTIVITY_KINDS = new Set([
+  ...PENDING_INTERACTION_REQUEST_KINDS,
+  "approval.resolved",
+  "user-input.resolved",
+  "provider.approval.respond.failed",
+  "provider.user-input.respond.failed",
+]);
+type PendingInteractionIdentity = Pick<
+  OrchestrationPendingInteraction,
+  "interactionKind" | "requestId" | "lifecycleGeneration" | "createdAt"
+> & { readonly key: string };
 
 function basenameOfPath(value: string): string | null {
   const segments = value.split(/[/\\]/).filter((segment) => segment.length > 0);
@@ -83,6 +105,7 @@ function latestTurnsEqual(left: Thread["latestTurn"], right: Thread["latestTurn"
     left.startedAt === right.startedAt &&
     left.completedAt === right.completedAt &&
     left.assistantMessageId === right.assistantMessageId &&
+    (left.pendingMessageId ?? null) === (right.pendingMessageId ?? null) &&
     sourceProposedPlansEqual(left.sourceProposedPlan, right.sourceProposedPlan)
   );
 }
@@ -95,8 +118,10 @@ export function threadSessionsEqual(
   if (left == null || right == null) return false;
   return (
     left.provider === right.provider &&
+    left.supportsNativeTurnSteering === right.supportsNativeTurnSteering &&
     left.status === right.status &&
     left.orchestrationStatus === right.orchestrationStatus &&
+    left.runtimeMode === right.runtimeMode &&
     left.activeTurnId === right.activeTurnId &&
     left.createdAt === right.createdAt &&
     left.updatedAt === right.updatedAt &&
@@ -155,6 +180,8 @@ export function threadShellsEqual(left: ThreadShell | undefined, right: ThreadSh
     left.createdAt === right.createdAt &&
     (left.archivedAt ?? null) === (right.archivedAt ?? null) &&
     (left.settledAt ?? null) === (right.settledAt ?? null) &&
+    (left.snoozedUntil ?? null) === (right.snoozedUntil ?? null) &&
+    (left.snoozeReminderAt ?? null) === (right.snoozeReminderAt ?? null) &&
     left.updatedAt === right.updatedAt &&
     (left.isPinned ?? false) === (right.isPinned ?? false) &&
     left.envMode === right.envMode &&
@@ -173,15 +200,31 @@ export function threadShellsEqual(left: ThreadShell | undefined, right: ThreadSh
     (left.subagentRole ?? null) === (right.subagentRole ?? null) &&
     (left.forkSourceThreadId ?? null) === (right.forkSourceThreadId ?? null) &&
     (left.sidechatSourceThreadId ?? null) === (right.sidechatSourceThreadId ?? null) &&
+    (left.sidechatContext?.url ?? null) === (right.sidechatContext?.url ?? null) &&
+    (left.sidechatLastActivityAt ?? null) === (right.sidechatLastActivityAt ?? null) &&
+    (left.sidechatExpiredAt ?? null) === (right.sidechatExpiredAt ?? null) &&
     deepEqualJson(left.lastKnownPr ?? null, right.lastKnownPr ?? null) &&
+    deepEqualJson(left.pullRequests ?? [], right.pullRequests ?? []) &&
     (left.handoff ?? null) === (right.handoff ?? null) &&
+    (left.isProjectImport ?? false) === (right.isProjectImport ?? false) &&
+    deepEqualJson(left.claudeCacheReview ?? null, right.claudeCacheReview ?? null) &&
+    left.claudeCacheReviewSequence === right.claudeCacheReviewSequence &&
+    deepEqualJson(left.usageLimitRecovery ?? null, right.usageLimitRecovery ?? null) &&
+    left.usageLimitRecoverySequence === right.usageLimitRecoverySequence &&
+    left.snoozeSequence === right.snoozeSequence &&
     deepEqualJson(left.pinnedMessages ?? null, right.pinnedMessages ?? null) &&
-    deepEqualJson(left.threadMarkers ?? null, right.threadMarkers ?? null) &&
     (left.notes ?? "") === (right.notes ?? "") &&
+    (left.goal ?? "") === (right.goal ?? "") &&
+    (left.goalStartedAt ?? null) === (right.goalStartedAt ?? null) &&
+    (left.goalPausedAt ?? null) === (right.goalPausedAt ?? null) &&
+    deepEqualJson(left.goalAchievements ?? null, right.goalAchievements ?? null) &&
     left.latestUserMessageAt === right.latestUserMessageAt &&
+    left.latestHumanMessageAt === right.latestHumanMessageAt &&
     left.hasPendingApprovals === right.hasPendingApprovals &&
     left.hasPendingUserInput === right.hasPendingUserInput &&
     left.hasActionableProposedPlan === right.hasActionableProposedPlan &&
+    left.pendingBackgroundTaskCount === right.pendingBackgroundTaskCount &&
+    left.latestReplyPreview === right.latestReplyPreview &&
     left.pendingInteractions === right.pendingInteractions &&
     left.lastVisitedAt === right.lastVisitedAt
   );
@@ -194,7 +237,8 @@ export function threadTurnStatesEqual(
   return (
     left !== undefined &&
     latestTurnsEqual(left.latestTurn, right.latestTurn) &&
-    sourceProposedPlansEqual(left.pendingSourceProposedPlan, right.pendingSourceProposedPlan)
+    sourceProposedPlansEqual(left.pendingSourceProposedPlan, right.pendingSourceProposedPlan) &&
+    left.pendingTurnStartMessageId === right.pendingTurnStartMessageId
   );
 }
 
@@ -207,6 +251,45 @@ export function arraysShallowEqual<T>(
   }
   for (let index = 0; index < left.length; index += 1) {
     if (left[index] !== right[index]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function textSegmentArraysEqual(
+  left:
+    | ReadonlyArray<{
+        readonly sequence: number;
+        readonly startedAt: string;
+        readonly endedAt: string;
+        readonly text: string;
+      }>
+    | undefined,
+  right:
+    | ReadonlyArray<{
+        readonly sequence: number;
+        readonly startedAt: string;
+        readonly endedAt: string;
+        readonly text: string;
+      }>
+    | undefined,
+): boolean {
+  if (left === right) {
+    return true;
+  }
+  if (!left || !right || left.length !== right.length) {
+    return false;
+  }
+  for (let index = 0; index < left.length; index += 1) {
+    const leftSegment = left[index]!;
+    const rightSegment = right[index]!;
+    if (
+      leftSegment.sequence !== rightSegment.sequence ||
+      leftSegment.startedAt !== rightSegment.startedAt ||
+      leftSegment.endedAt !== rightSegment.endedAt ||
+      leftSegment.text !== rightSegment.text
+    ) {
       return false;
     }
   }
@@ -295,7 +378,7 @@ export function normalizeModelSelection<T extends { provider: ProviderKind; mode
   value: T,
   previous: T | null | undefined,
 ): T {
-  const normalizedModel = normalizeModelSlug(value.model, value.provider) ?? value.model;
+  const normalizedModel = normalizeStoredModelSlug(value.model, value.provider) ?? value.model;
   const next = normalizedModel === value.model ? value : { ...value, model: normalizedModel };
   return previous && deepEqualJson(previous, next) ? previous : next;
 }
@@ -320,14 +403,28 @@ export function normalizeProject(
   const folderName = basenameOfPath(incoming.workspaceRoot) ?? incoming.title;
   const localName =
     previous?.localName ?? rememberedUiState.projectNameForCwd(workspaceRootKey) ?? null;
+  const appearance =
+    previous?.appearance ?? rememberedUiState.projectAppearanceForCwd(workspaceRootKey) ?? null;
   const defaultModelSelection =
     incoming.defaultModelSelection === null
       ? null
       : normalizeModelSelection(incoming.defaultModelSelection, previous?.defaultModelSelection);
   const scripts = normalizeProjectScripts(incoming.scripts, previous?.scripts);
+  const incomingAdditionalFolders = incoming.additionalFolders ?? [];
+  const additionalFolders =
+    previous?.additionalFolders &&
+    deepEqualJson(previous.additionalFolders, incomingAdditionalFolders)
+      ? previous.additionalFolders
+      : incomingAdditionalFolders;
+  const persistedProjectOrderIndex = rememberedUiState.projectOrderIndexForCwd(workspaceRootKey);
+  const hasKnownLegacyExpansion =
+    rememberedUiState.projectOrderCount === 0 &&
+    (rememberedUiState.expandedProjectCount > 0 || rememberedUiState.isLegacyExpansionPayload);
   const expanded =
-    previous?.expanded ??
-    (rememberedUiState.expandedProjectCount > 0
+    (previous && projectCwdKey(previous.cwd) === workspaceRootKey
+      ? previous.expanded
+      : undefined) ??
+    (persistedProjectOrderIndex !== undefined || hasKnownLegacyExpansion
       ? rememberedUiState.isProjectExpanded(workspaceRootKey)
       : true);
 
@@ -339,6 +436,7 @@ export function normalizeProject(
     previous.remoteName === incoming.title &&
     previous.folderName === folderName &&
     previous.localName === localName &&
+    (previous.appearance ?? null) === appearance &&
     previous.cwd === incoming.workspaceRoot &&
     previous.defaultModelSelection === defaultModelSelection &&
     previous.expanded === expanded &&
@@ -346,7 +444,8 @@ export function normalizeProject(
     (previous.spaceId ?? null) === (incoming.spaceId ?? null) &&
     previous.createdAt === incoming.createdAt &&
     previous.updatedAt === incoming.updatedAt &&
-    previous.scripts === scripts
+    previous.scripts === scripts &&
+    previous.additionalFolders === additionalFolders
   ) {
     return previous;
   }
@@ -358,6 +457,7 @@ export function normalizeProject(
     remoteName: incoming.title,
     folderName,
     localName,
+    appearance,
     cwd: incoming.workspaceRoot,
     defaultModelSelection,
     expanded,
@@ -366,7 +466,8 @@ export function normalizeProject(
     createdAt: incoming.createdAt,
     updatedAt: incoming.updatedAt,
     scripts,
-  } satisfies Project;
+    additionalFolders,
+  };
 }
 
 export function normalizeSpace(
@@ -431,14 +532,7 @@ function normalizeChatAttachments(
               mimeType: attachment.mimeType,
               sizeBytes: attachment.sizeBytes,
             }
-          : {
-              type: "image",
-              id: attachment.id,
-              name: attachment.name,
-              mimeType: attachment.mimeType,
-              sizeBytes: attachment.sizeBytes,
-              previewUrl: toAttachmentPreviewUrl(attachmentPreviewRoutePath(attachment.id)),
-            };
+          : imageAttachmentView(attachment);
     const existing = previousById.get(attachment.id);
     if (
       existing &&
@@ -451,7 +545,9 @@ function normalizeChatAttachments(
           existing.name === nextAttachment.name &&
           existing.mimeType === nextAttachment.mimeType &&
           existing.sizeBytes === nextAttachment.sizeBytes &&
-          existing.previewUrl === nextAttachment.previewUrl) ||
+          existing.sourcePath === nextAttachment.sourcePath &&
+          existing.previewUrl === nextAttachment.previewUrl &&
+          existing.thumbnailUrl === nextAttachment.thumbnailUrl) ||
         (existing.type === "file" &&
           nextAttachment.type === "file" &&
           existing.name === nextAttachment.name &&
@@ -471,9 +567,7 @@ export function normalizeChatMessage(
   previous: ChatMessage | undefined,
 ): ChatMessage {
   const attachments = normalizeChatAttachments(incoming.attachments, previous?.attachments);
-  // Partial live updates omit skills/mentions; keep the previous arrays so optimistic
-  // rows don't lose plugin metadata before thread.message-sent arrives. If message edit
-  // can remove @mentions, treat explicit incoming.skills/mentions === [] as a clear.
+  // Partial live updates omit skills/mentions; keep the previous arrays so optimistic rows keep plugin metadata; explicit [] clears.
   const skills =
     incoming.skills && incoming.skills.length > 0 ? incoming.skills : (previous?.skills ?? []);
   const mentions =
@@ -483,18 +577,23 @@ export function normalizeChatMessage(
   const previousSkills = previous?.skills ?? [];
   const previousMentions = previous?.mentions ?? [];
   const completedAt = incoming.streaming ? undefined : incoming.updatedAt;
+  const asyncUserInput = mergeAsyncUserInput(previous?.asyncUserInput, incoming.asyncUserInput);
   if (
     previous &&
     previous.role === incoming.role &&
     previous.text === incoming.text &&
+    previous.asyncUserInput === asyncUserInput &&
     previous.dispatchMode === incoming.dispatchMode &&
     previous.dispatchOrigin === incoming.dispatchOrigin &&
+    previous.startsNewTurn === incoming.startsNewTurn &&
     previous.turnId === incoming.turnId &&
     previous.createdAt === incoming.createdAt &&
+    previous.updatedAt === incoming.updatedAt &&
     previous.streaming === incoming.streaming &&
     previous.source === incoming.source &&
     previous.completedAt === completedAt &&
     previous.attachments === attachments &&
+    textSegmentArraysEqual(previous.textSegments, incoming.textSegments) &&
     providerReferenceArraysEqual(previousSkills, skills) &&
     providerReferenceArraysEqual(previousMentions, mentions)
   ) {
@@ -505,10 +604,16 @@ export function normalizeChatMessage(
     id: incoming.id,
     role: incoming.role,
     text: incoming.text,
+    ...(asyncUserInput ? { asyncUserInput } : {}),
+    ...(incoming.textSegments !== undefined && incoming.textSegments.length > 0
+      ? { textSegments: [...incoming.textSegments] }
+      : {}),
     ...(incoming.dispatchMode ? { dispatchMode: incoming.dispatchMode } : {}),
     ...(incoming.dispatchOrigin ? { dispatchOrigin: incoming.dispatchOrigin } : {}),
+    ...(incoming.startsNewTurn !== undefined ? { startsNewTurn: incoming.startsNewTurn } : {}),
     turnId: incoming.turnId,
     createdAt: incoming.createdAt,
+    updatedAt: incoming.updatedAt,
     streaming: incoming.streaming,
     source: incoming.source,
     ...(completedAt ? { completedAt } : {}),
@@ -517,14 +622,23 @@ export function normalizeChatMessage(
     ...(mentions.length > 0 ? { mentions: [...mentions] } : {}),
   };
 }
+
+function indexChatMessages(messages: readonly ChatMessage[]) {
+  const index = new Map<MessageId, ChatMessage>();
+  for (const message of messages) index.set(message.id, message);
+  return index;
+}
+
 function normalizeChatMessages(
   incoming: ReadModelThread["messages"],
   previous: ChatMessage[] | undefined,
 ): ChatMessage[] {
-  const previousById = new Map(previous?.map((message) => [message.id, message] as const));
-  const nextMessages = incoming
-    .slice(-MAX_THREAD_MESSAGES)
-    .map((message) => normalizeChatMessage(message, previousById.get(message.id)));
+  const previousById = previous?.length ? indexChatMessages(previous) : undefined;
+  const nextMessages: ChatMessage[] = [];
+  for (let i = Math.max(0, incoming.length - MAX_THREAD_MESSAGES); i < incoming.length; i++) {
+    const message = incoming[i]!;
+    nextMessages.push(normalizeChatMessage(message, previousById?.get(message.id)));
+  }
   return arraysShallowEqual(previous, nextMessages) ? previous : nextMessages;
 }
 
@@ -552,6 +666,7 @@ function readModelAttachmentsFromChatMessage(
               id: attachment.id,
               name: attachment.name,
               type: "image" as const,
+              ...(attachment.sourcePath !== undefined ? { sourcePath: attachment.sourcePath } : {}),
               mimeType: attachment.mimeType,
               sizeBytes: attachment.sizeBytes,
             },
@@ -566,13 +681,15 @@ function readModelMessageFromChatMessage(
     id: message.id,
     role: message.role,
     text: message.text,
+    ...(message.asyncUserInput ? { asyncUserInput: message.asyncUserInput } : {}),
     ...(message.dispatchMode ? { dispatchMode: message.dispatchMode } : {}),
     ...(message.dispatchOrigin ? { dispatchOrigin: message.dispatchOrigin } : {}),
+    ...(message.startsNewTurn !== undefined ? { startsNewTurn: message.startsNewTurn } : {}),
     turnId: message.turnId ?? null,
     streaming: message.streaming,
     source: message.source ?? "native",
     createdAt: message.createdAt,
-    updatedAt: message.completedAt ?? message.createdAt,
+    updatedAt: message.updatedAt ?? message.completedAt ?? message.createdAt,
     attachments: readModelAttachmentsFromChatMessage(message.attachments),
     ...(message.skills && message.skills.length > 0 ? { skills: message.skills } : {}),
     ...(message.mentions && message.mentions.length > 0 ? { mentions: message.mentions } : {}),
@@ -600,21 +717,16 @@ function shouldRetainLiveAssistantMessageForHotPath(
   );
 }
 
-/**
- * A locally dispatched user message has no server twin until the dispatch is
- * projected, so a snapshot generated before that projection legitimately lacks
- * it. Retaining it for a short window keeps what the user just sent on screen,
- * while still letting a deliberate server-side removal (checkpoint rewind) win
- * once the window closes.
- */
+/** A local user message has no server twin until projected; retain it briefly so an older snapshot does not drop it, while rewinds still win. */
 function shouldRetainLiveUserMessageForHotPath(
   previousThread: Thread,
   message: ChatMessage,
 ): boolean {
   const latestTurn = previousThread.latestTurn;
   if (latestTurn && message.turnId != null && message.turnId === latestTurn.turnId) {
-    return (
-      latestTurn.state === "running" || previousThread.session?.orchestrationStatus === "running"
+    return isSessionOrLatestTurnRunning(
+      previousThread.session?.orchestrationStatus,
+      latestTurn.state,
     );
   }
   const createdAtMs = Date.parse(message.createdAt);
@@ -638,8 +750,7 @@ function mergeReadModelMessagesWithLiveHotPath(
   incomingMessages: ReadModelThread["messages"],
   previousThread: Thread | undefined,
   options?: {
-    // Turn the snapshot has just settled: its message contents are final, so the
-    // "local row looks richer" heuristics must not resurrect mid-stream text.
+    // A turn the snapshot just settled has final contents; the "local row looks richer" heuristics must not resurrect mid-stream text.
     readonly authoritativeTurnId?: TurnId | null;
   },
 ): ReadModelThread["messages"] {
@@ -648,9 +759,7 @@ function mergeReadModelMessagesWithLiveHotPath(
   }
   const authoritativeTurnId = options?.authoritativeTurnId ?? null;
 
-  const previousMessageById = new Map(
-    previousThread.messages.map((message) => [message.id, message] as const),
-  );
+  const previousMessageById = indexChatMessages(previousThread.messages);
   const mergedById = new Map<MessageId, ReadModelThread["messages"][number]>();
   let changed = false;
 
@@ -662,41 +771,71 @@ function mergeReadModelMessagesWithLiveHotPath(
     }
 
     const incomingCompletedAt = incomingMessage.streaming ? undefined : incomingMessage.updatedAt;
+    const localStreamingTextIsAhead =
+      previousMessage.streaming && previousMessage.text.length > incomingMessage.text.length;
     const shouldPreferLiveMessage =
       (authoritativeTurnId === null || incomingMessage.turnId !== authoritativeTurnId) &&
-      (previousMessage.text.length > incomingMessage.text.length ||
+      (localStreamingTextIsAhead ||
         (!previousMessage.streaming && incomingMessage.streaming) ||
         (previousMessage.completedAt !== undefined &&
           (incomingCompletedAt === undefined ||
             previousMessage.completedAt > incomingCompletedAt)));
 
     if (!shouldPreferLiveMessage) {
-      mergedById.set(incomingMessage.id, {
-        ...incomingMessage,
-        ...(!incomingMessage.mentions || incomingMessage.mentions.length === 0
-          ? previousMessage.mentions && previousMessage.mentions.length > 0
-            ? { mentions: previousMessage.mentions }
-            : {}
-          : {}),
-        ...(!incomingMessage.skills || incomingMessage.skills.length === 0
-          ? previousMessage.skills && previousMessage.skills.length > 0
-            ? { skills: previousMessage.skills }
-            : {}
-          : {}),
-      });
+      if (
+        import.meta.env.DEV &&
+        !previousMessage.streaming &&
+        previousMessage.text.length > incomingMessage.text.length
+      ) {
+        console.warn("[transcript] replacing longer completed local message with snapshot text", {
+          messageId: incomingMessage.id,
+          localLength: previousMessage.text.length,
+          snapshotLength: incomingMessage.text.length,
+        });
+      }
+      const mentions =
+        !incomingMessage.mentions?.length && previousMessage.mentions?.length
+          ? previousMessage.mentions
+          : undefined;
+      const skills =
+        !incomingMessage.skills?.length && previousMessage.skills?.length
+          ? previousMessage.skills
+          : undefined;
+      mergedById.set(
+        incomingMessage.id,
+        mentions || skills
+          ? { ...incomingMessage, ...(mentions ? { mentions } : {}), ...(skills ? { skills } : {}) }
+          : incomingMessage,
+      );
       continue;
     }
 
     changed = true;
+    // Segments must spell the text they ship with; the snapshot's describe its shorter text, so keep the side that covers the retained text.
+    const { textSegments: _incomingTextSegments, ...incomingMessageWithoutSegments } =
+      incomingMessage;
+    const retainedTextSegments = [incomingMessage.textSegments, previousMessage.textSegments].find(
+      (segments) =>
+        segments !== undefined &&
+        segments.length > 0 &&
+        textSegmentsCoverText(segments, previousMessage.text),
+    );
     mergedById.set(incomingMessage.id, {
-      ...incomingMessage,
+      ...incomingMessageWithoutSegments,
+      ...(retainedTextSegments !== undefined ? { textSegments: retainedTextSegments } : {}),
       text: previousMessage.text,
       dispatchMode: previousMessage.dispatchMode ?? incomingMessage.dispatchMode,
       dispatchOrigin: incomingMessage.dispatchOrigin ?? previousMessage.dispatchOrigin,
+      startsNewTurn: incomingMessage.startsNewTurn ?? previousMessage.startsNewTurn,
+      asyncUserInput: mergeAsyncUserInput(
+        previousMessage.asyncUserInput,
+        incomingMessage.asyncUserInput,
+      ),
       turnId: previousMessage.turnId ?? incomingMessage.turnId ?? null,
       source: previousMessage.source ?? incomingMessage.source ?? "native",
       streaming: previousMessage.streaming,
-      updatedAt: previousMessage.completedAt ?? incomingMessage.updatedAt,
+      updatedAt:
+        previousMessage.updatedAt ?? previousMessage.completedAt ?? incomingMessage.updatedAt,
       attachments: readModelAttachmentsFromChatMessage(previousMessage.attachments),
       ...(previousMessage.skills && previousMessage.skills.length > 0
         ? { skills: previousMessage.skills }
@@ -722,9 +861,7 @@ function mergeReadModelMessagesWithLiveHotPath(
     return incomingMessages;
   }
 
-  // `toSorted` is stable, so equal `createdAt` values keep insertion order
-  // (incoming order first, then retained local rows). Tie-breaking on the random
-  // message id instead would reshuffle same-millisecond rows on every merge.
+  // toSorted is stable so equal createdAt keeps insertion order; tie-breaking on the random message id would reshuffle rows.
   return [...mergedById.values()].toSorted((left, right) =>
     left.createdAt.localeCompare(right.createdAt),
   );
@@ -778,7 +915,17 @@ function readModelSessionFromThreadSession(
     threadId: previousThread?.id ?? incomingSession?.threadId ?? ThreadId.makeUnsafe("unknown"),
     status: previousSession.orchestrationStatus,
     providerName: previousSession.provider,
-    runtimeMode: previousThread?.runtimeMode ?? incomingSession?.runtimeMode ?? "full-access",
+    ...(previousSession.providerInstanceId !== undefined
+      ? { providerInstanceId: previousSession.providerInstanceId }
+      : {}),
+    runtimeMode:
+      previousSession.runtimeMode ??
+      previousThread?.runtimeMode ??
+      incomingSession?.runtimeMode ??
+      "full-access",
+    ...(previousSession.supportsNativeTurnSteering !== undefined
+      ? { supportsNativeTurnSteering: previousSession.supportsNativeTurnSteering }
+      : {}),
     activeTurnId: previousSession.activeTurnId ?? null,
     lastError: previousSession.lastError ?? null,
     updatedAt: previousSession.updatedAt,
@@ -811,18 +958,17 @@ function mergeReadModelSessionWithLiveHotPath(
     return {
       ...nextSession,
       providerName: incomingSession.providerName,
+      ...(incomingSession.providerInstanceId !== undefined
+        ? { providerInstanceId: incomingSession.providerInstanceId }
+        : previousSession.providerInstanceId !== undefined
+          ? { providerInstanceId: previousSession.providerInstanceId }
+          : {}),
       runtimeMode: incomingSession.runtimeMode,
       activeTurnId: previousSession.activeTurnId ?? incomingSession.activeTurnId,
       lastError: previousSession.lastError ?? incomingSession.lastError,
     };
   }
-  // When the snapshot is strictly newer than the local session AND carries a
-  // terminal latestTurn for a different turn than the one preserved locally, the
-  // server has provably moved past the local turn — resurrecting "running" with
-  // the stale activeTurnId would desync the session from the (adopted) settled
-  // turn forever. Equal timestamps are ambiguous (a queued follow-up can start in
-  // the same millisecond the prior turn settles), so they preserve the local
-  // running session and let the next live event or snapshot resolve the race.
+  // Equal timestamps are ambiguous (a queued follow-up can start in the same millisecond), so preserve the local running session.
   const supersededByTerminalTurn =
     incomingSession.updatedAt > previousSession.updatedAt &&
     options.incomingLatestTurn != null &&
@@ -911,20 +1057,40 @@ function clearSettledTurnStreamingFlags(
   return changed ? nextMessages : messages;
 }
 
+function normalizeUsageLimitRecovery(
+  incoming: Pick<ReadModelThread, "usageLimitRecovery" | "updatedAt">,
+  previous: Thread | undefined,
+  snapshotSequence?: number,
+) {
+  const candidate =
+    previous !== undefined &&
+    (snapshotSequence === undefined
+      ? incoming.updatedAt < (previous.updatedAt ?? previous.createdAt)
+      : snapshotSequence < (previous.usageLimitRecoverySequence ?? 0))
+      ? previous.usageLimitRecovery
+      : incoming.usageLimitRecovery;
+  return {
+    usageLimitRecovery:
+      previous?.usageLimitRecovery && deepEqualJson(previous.usageLimitRecovery, candidate ?? null)
+        ? previous.usageLimitRecovery
+        : (candidate ?? null),
+    usageLimitRecoverySequence:
+      snapshotSequence === undefined
+        ? previous?.usageLimitRecoverySequence
+        : Math.max(snapshotSequence, previous?.usageLimitRecoverySequence ?? 0),
+  };
+}
+
 export function mergeReadModelThreadDetailWithLiveHotPath(
   incoming: ReadModelThread,
   previousThread: Thread | undefined,
+  snapshotSequence?: number,
 ): ReadModelThread {
   if (!previousThread) {
     return incoming;
   }
 
-  // A scoped projection refresh is authoritative for a *terminal transition*: the
-  // turn it settles must not keep local streaming flags or a resurrected running
-  // session alive. It is not authoritative for message contents, so the normal
-  // merge still runs — skipping it drops locally streamed assistant text and
-  // locally preserved mentions/skills/attachments the snapshot has not caught up
-  // with yet.
+  // A scoped refresh is authoritative for a terminal transition, not message contents; skipping the merge would drop locally streamed text.
   const settledLocalTurnId =
     previousThread.latestTurn?.state === "running" &&
     incoming.latestTurn !== null &&
@@ -950,10 +1116,36 @@ export function mergeReadModelThreadDetailWithLiveHotPath(
   const latestTurn = mergeReadModelLatestTurnWithLiveHotPath(incoming.latestTurn, previousThread, {
     preserveRunningTurn,
   });
+  const claudeCacheReview =
+    previousThread.claudeCacheReview !== undefined &&
+    (snapshotSequence === undefined
+      ? incoming.updatedAt < (previousThread.updatedAt ?? previousThread.createdAt)
+      : snapshotSequence < (previousThread.claudeCacheReviewSequence ?? 0))
+      ? previousThread.claudeCacheReview
+      : incoming.claudeCacheReview;
+  const usageLimitRecovery = (
+    snapshotSequence === undefined
+      ? incoming.updatedAt < (previousThread.updatedAt ?? previousThread.createdAt)
+      : snapshotSequence < (previousThread.usageLimitRecoverySequence ?? 0)
+  )
+    ? previousThread.usageLimitRecovery
+    : incoming.usageLimitRecovery;
+  const preserveSnooze =
+    snapshotSequence === undefined
+      ? incoming.updatedAt < (previousThread.updatedAt ?? previousThread.createdAt)
+      : snapshotSequence < (previousThread.snoozeSequence ?? 0);
+  const snoozedUntil = preserveSnooze ? previousThread.snoozedUntil : incoming.snoozedUntil;
+  const snoozeReminderAt = preserveSnooze
+    ? previousThread.snoozeReminderAt
+    : incoming.snoozeReminderAt;
   if (
     messages === incoming.messages &&
     session === incoming.session &&
-    latestTurn === incoming.latestTurn
+    latestTurn === incoming.latestTurn &&
+    claudeCacheReview === incoming.claudeCacheReview &&
+    usageLimitRecovery === incoming.usageLimitRecovery &&
+    snoozedUntil === incoming.snoozedUntil &&
+    snoozeReminderAt === incoming.snoozeReminderAt
   ) {
     return incoming;
   }
@@ -962,6 +1154,10 @@ export function mergeReadModelThreadDetailWithLiveHotPath(
     messages,
     session,
     latestTurn,
+    ...(claudeCacheReview !== undefined ? { claudeCacheReview } : {}),
+    ...(usageLimitRecovery !== undefined ? { usageLimitRecovery } : {}),
+    ...(snoozedUntil !== undefined ? { snoozedUntil } : {}),
+    ...(snoozeReminderAt !== undefined ? { snoozeReminderAt } : {}),
   };
 }
 
@@ -1047,6 +1243,7 @@ function normalizeTurnDiffSummaries(
     const files = normalizeTurnDiffFiles(checkpoint.files, existing?.files);
     if (
       existing &&
+      existing.startedAt === (checkpoint.startedAt ?? existing.startedAt) &&
       existing.completedAt === checkpoint.completedAt &&
       existing.status === checkpoint.status &&
       existing.assistantMessageId === (checkpoint.assistantMessageId ?? undefined) &&
@@ -1056,8 +1253,10 @@ function normalizeTurnDiffSummaries(
     ) {
       return existing;
     }
+    const startedAt = checkpoint.startedAt ?? existing?.startedAt;
     return {
       turnId: checkpoint.turnId,
+      ...(startedAt ? { startedAt } : {}),
       completedAt: checkpoint.completedAt,
       status: checkpoint.status,
       assistantMessageId: checkpoint.assistantMessageId ?? undefined,
@@ -1095,24 +1294,8 @@ export function normalizeActivities(
 
 type ThreadActivity = Thread["activities"][number];
 
-/**
- * Incremental equivalent of repeatedly calling
- * `normalizeActivities([...previous, activity], previous)` while folding a batch of
- * `thread.activity-appended` events into one thread write.
- *
- * `normalizeActivities` re-dedupes, re-maps and re-caps the whole list for every activity, which
- * is O(events x activities) inside a batch. The accumulator keeps an id index instead, so each
- * append is O(1) amortised while staying observationally identical:
- * - unseen ids append at the end, known ids merge in place via `preferRicherActivity`,
- * - the cap is applied after every append (not just once at the end), so retention of pending
- *   approval/user-input requests is decided at exactly the same points,
- * - `result()` returns `previous` by reference when the batch changed nothing, and `append()`
- *   reports per-activity change so callers can reproduce the old `updatedAt` bumping rule.
- */
 export interface ThreadActivityAccumulator {
-  /** Appends one already-sequenced activity. Returns true when the accumulated list changed. */
   readonly append: (activity: ThreadActivity) => boolean;
-  /** Accumulated activities, reference-identical to `previous` when nothing changed. */
   readonly result: () => Thread["activities"];
 }
 
@@ -1120,9 +1303,7 @@ export function createThreadActivityAccumulator(
   previous: Thread["activities"],
 ): ThreadActivityAccumulator {
   const deduped = dedupeActivitiesById(previous);
-  // `dedupeActivitiesById` only returns a new array when it actually removed a duplicate, so a
-  // different reference here means the first `append()` must report a change even if that append
-  // is itself a no-op (matching `normalizeActivities`, which dedupes `previous` on every call).
+  // dedupeActivitiesById returns a new array only when it removed a duplicate, so the first append must report that change even if a no-op.
   let pendingDedupeChange = deduped !== previous;
   let working: ThreadActivity[] = deduped;
   let owned = pendingDedupeChange;
@@ -1167,7 +1348,6 @@ export function createThreadActivityAccumulator(
       }
       if (working.length > MAX_THREAD_ACTIVITIES) {
         const capped = capThreadActivities(working);
-        // `capThreadActivities` only filters, so an unchanged length means unchanged contents.
         if (capped.length !== working.length) {
           working = capped;
           owned = true;
@@ -1189,16 +1369,12 @@ export function withOrchestrationEventSequence(
   activity: OrchestrationThreadActivity,
   sequence: number,
 ): OrchestrationThreadActivity {
-  return { ...activity, sequence };
+  return activity.sequence !== undefined
+    ? activity
+    : { ...activity, sequence, sequenceSource: "orchestration" };
 }
 
-/**
- * How many of the oldest activities to drop so the tail stays under the cap
- * *without* cutting a turn in half — a half-dropped turn renders as an incomplete
- * work group. Extends the minimum drop forward to the next turn boundary, unless
- * that would consume the whole array (a single turn larger than the cap), where
- * showing a partial turn beats showing nothing.
- */
+/** Dropping must not cut a turn in half (it renders an incomplete work group); a single turn larger than the cap shows partially. */
 function resolveTurnAlignedDropCount(
   activities: readonly Thread["activities"][number][],
   minimumDropCount: number,
@@ -1214,6 +1390,47 @@ function resolveTurnAlignedDropCount(
   return dropCount >= activities.length ? minimumDropCount : dropCount;
 }
 
+// Task state outlives the transcript window; keep the latest patches so progress updates do not erase ownership or completion.
+function retainTaskActivityIds(
+  activities: readonly Thread["activities"][number][],
+  retainedIds: Set<string>,
+): void {
+  const latest = new Map<string, Thread["activities"][number]>();
+  for (const activity of orderedActivities(activities)) {
+    if (activity.kind === "turn.tasks.updated") {
+      latest.set("task-list", activity);
+      continue;
+    }
+    const payload = asActivityRecord(activity.payload);
+    if (
+      activity.kind === "runtime.warning" &&
+      payload?.nativeEventType === "background_tasks_changed"
+    ) {
+      latest.set("background-notice", activity);
+      continue;
+    }
+    if (typeof payload?.taskId !== "string") continue;
+    if (activity.kind === "task.started") {
+      retainedIds.add(activity.id);
+      continue;
+    }
+    if (
+      activity.kind !== "task.updated" &&
+      activity.kind !== "task.progress" &&
+      activity.kind !== "task.completed"
+    )
+      continue;
+    if (activity.kind !== "task.progress") {
+      latest.set(JSON.stringify([payload.taskId, "lifecycle"]), activity);
+    }
+    for (const field of Object.keys(payload)) {
+      if (field !== "taskId")
+        latest.set(JSON.stringify([payload.taskId, "field", field]), activity);
+    }
+  }
+  for (const activity of latest.values()) retainedIds.add(activity.id);
+}
+
 export function capThreadActivities<TActivity extends Thread["activities"][number]>(
   activities: readonly TActivity[],
 ): TActivity[] {
@@ -1224,53 +1441,153 @@ export function capThreadActivities<TActivity extends Thread["activities"][numbe
     activities,
     activities.length - MAX_THREAD_ACTIVITIES,
   );
-  const retainedIds = new Set(activities.slice(dropCount).map((activity) => activity.id));
-  const pendingRequestIds = pendingInteractionRequestIds(activities);
-  for (const activity of activities) {
-    const requestId = activityRequestId(activity);
-    if (
-      requestId !== null &&
-      pendingRequestIds.has(requestId) &&
-      PENDING_INTERACTION_REQUEST_KINDS.has(activity.kind)
-    ) {
-      retainedIds.add(activity.id);
+  const tail = activities.slice(dropCount);
+  const retainedIds = new Set(tail.map((activity) => activity.id));
+  retainTaskActivityIds(activities, retainedIds);
+  const retainedRequests = new Map(
+    pendingInteractionsFromActivities(activities).map((request) => [request.key, request]),
+  );
+  // A tail request may be closed by an older entry (independent sequence counters); keep settlement evidence so trimming cannot reopen the card.
+  for (const activity of tail) {
+    if (!PENDING_INTERACTION_REQUEST_KINDS.has(activity.kind)) continue;
+    const identity = pendingInteractionActivityIdentity(activity);
+    if (identity !== null) {
+      retainedRequests.set(identity.key, identity);
     }
+  }
+  if (retainedRequests.size === 0)
+    return activities.filter((activity) => retainedIds.has(activity.id));
+  const oldestRetainedRequestAt = new Map<string, string>();
+  for (const request of retainedRequests.values()) {
+    const key = `${request.interactionKind}:${request.requestId}`;
+    const previous = oldestRetainedRequestAt.get(key);
+    if (previous === undefined || request.createdAt < previous) {
+      oldestRetainedRequestAt.set(key, request.createdAt);
+    }
+  }
+  const latestEvidence = new Map<string, TActivity>();
+  for (const activity of activities) {
+    const identity = pendingInteractionActivityIdentity(activity);
+    if (identity === null) continue;
+    const isRequest = PENDING_INTERACTION_REQUEST_KINDS.has(activity.kind);
+    const oldestRequestAt = oldestRetainedRequestAt.get(
+      `${identity.interactionKind}:${identity.requestId}`,
+    );
+    const keep =
+      identity.lifecycleGeneration !== null
+        ? retainedRequests.has(identity.key)
+        : isRequest
+          ? retainedRequests.get(identity.key)?.createdAt === identity.createdAt
+          : oldestRequestAt !== undefined && oldestRequestAt <= identity.createdAt;
+    if (!keep) continue;
+    if (isRequest) {
+      retainedIds.add(activity.id);
+      continue;
+    }
+    const detail = asActivityRecord(activity.payload)?.detail;
+    const stale =
+      (activity.kind === "provider.approval.respond.failed" ||
+        activity.kind === "provider.user-input.respond.failed") &&
+      isStalePendingRequestFailureDetail(typeof detail === "string" ? detail : undefined);
+    const key = `${identity.key}:${activity.kind}${stale ? ":stale" : ""}`;
+    const previous = latestEvidence.get(key);
+    if (previous === undefined || activity.createdAt >= previous.createdAt) {
+      latestEvidence.set(key, activity);
+    }
+  }
+  for (const activity of latestEvidence.values()) {
+    retainedIds.add(activity.id);
   }
   return activities.filter((activity) => retainedIds.has(activity.id));
 }
 
-function activityRequestId(activity: Thread["activities"][number]): string | null {
+function pendingInteractionActivityIdentity(
+  activity: Thread["activities"][number],
+): PendingInteractionIdentity | null {
+  if (!PENDING_INTERACTION_ACTIVITY_KINDS.has(activity.kind)) return null;
   const payload = asActivityRecord(activity.payload);
   const requestId = payload?.requestId;
-  return typeof requestId === "string" && requestId.trim().length > 0 ? requestId : null;
+  if (typeof requestId !== "string" || requestId.trim().length === 0) return null;
+  const interactionKind =
+    activity.kind.startsWith("approval.") || activity.kind.startsWith("provider.approval.")
+      ? "approval"
+      : "userInput";
+  const generation = payload?.lifecycleGeneration;
+  const lifecycleGeneration =
+    typeof generation === "string" && generation.length > 0 ? generation : null;
+  return {
+    interactionKind,
+    requestId: ApprovalRequestId.makeUnsafe(requestId),
+    lifecycleGeneration,
+    createdAt: activity.createdAt,
+    key: `${interactionKind}:${pendingRequestInstanceKey(requestId, lifecycleGeneration ?? undefined)}`,
+  };
 }
 
-function pendingInteractionRequestIds(
+function pendingInteractionsFromActivities(
   activities: readonly Thread["activities"][number][],
-): Set<string> {
-  const pendingRequestIds = new Set<string>();
+): PendingInteractionIdentity[] {
+  const openRequests = new Map<string, PendingInteractionIdentity>();
   for (const activity of activities) {
-    const requestId = activityRequestId(activity);
-    if (requestId === null) {
+    if (
+      !PENDING_INTERACTION_REQUEST_KINDS.has(activity.kind) &&
+      activity.kind !== "approval.resolved" &&
+      activity.kind !== "user-input.resolved"
+    )
+      continue;
+    const identity = pendingInteractionActivityIdentity(activity);
+    if (identity === null) {
       continue;
     }
+    const key = `${identity.interactionKind}:${identity.requestId}`;
     if (activity.kind === "approval.requested" || activity.kind === "user-input.requested") {
-      pendingRequestIds.add(requestId);
+      openRequests.set(key, identity);
       continue;
     }
     if (activity.kind === "approval.resolved" || activity.kind === "user-input.resolved") {
-      pendingRequestIds.delete(requestId);
+      if (
+        identity.lifecycleGeneration === null ||
+        openRequests.get(key)?.lifecycleGeneration === identity.lifecycleGeneration
+      ) {
+        openRequests.delete(key);
+      }
       continue;
     }
-    if (
-      (activity.kind === "provider.approval.respond.failed" ||
-        activity.kind === "provider.user-input.respond.failed") &&
-      isStalePendingRequestFailureDetail(asActivityRecord(activity.payload)?.detail)
-    ) {
-      pendingRequestIds.delete(requestId);
+  }
+  // Apply invalidations after replay: a later failure can sort before its request when sequence counters are mixed.
+  if (openRequests.size === 0) return [];
+  const isStale = createStalePendingInteractionMatcher(activities);
+  return [...openRequests.values()].filter((request) => !isStale(request));
+}
+
+/** Only the appended tail can introduce duplicates when activities extends the previous array; otherwise fall back to the full dedupe. */
+export function dedupeActivitiesByIdAfterAppend<TActivity extends Thread["activities"][number]>(
+  activities: ReadonlyArray<TActivity>,
+  previousActivities: ReadonlyArray<TActivity> | undefined,
+  previousActivityById: Record<string, Thread["activities"][number]> | undefined,
+): TActivity[] {
+  if (
+    previousActivities === undefined ||
+    previousActivityById === undefined ||
+    previousActivities.length === 0 ||
+    previousActivities.length > activities.length
+  ) {
+    return dedupeActivitiesById(activities);
+  }
+  for (let index = 0; index < previousActivities.length; index += 1) {
+    if (activities[index] !== previousActivities[index]) {
+      return dedupeActivitiesById(activities);
     }
   }
-  return pendingRequestIds;
+  const appendedIds = new Set<string>();
+  for (let index = previousActivities.length; index < activities.length; index += 1) {
+    const id = activities[index]!.id;
+    if (previousActivityById[id] !== undefined || appendedIds.has(id)) {
+      return dedupeActivitiesById(activities);
+    }
+    appendedIds.add(id);
+  }
+  return activities as TActivity[];
 }
 
 export function dedupeActivitiesById<TActivity extends Thread["activities"][number]>(
@@ -1313,6 +1630,7 @@ function activitiesEqual(
     deepEqualJson(left.payload, right.payload) &&
     left.turnId === right.turnId &&
     left.sequence === right.sequence &&
+    left.sequenceSource === right.sequenceSource &&
     left.createdAt === right.createdAt
   );
 }
@@ -1376,8 +1694,15 @@ export function normalizeThreadSession(
       : undefined;
   const nextSession = {
     provider: toLegacyProvider(incoming.providerName),
+    ...(incoming.providerInstanceId !== undefined
+      ? { providerInstanceId: incoming.providerInstanceId }
+      : {}),
     status: toLegacySessionStatus(incoming.status),
     orchestrationStatus: incoming.status,
+    runtimeMode: incoming.runtimeMode,
+    ...(incoming.supportsNativeTurnSteering !== undefined
+      ? { supportsNativeTurnSteering: incoming.supportsNativeTurnSteering }
+      : {}),
     activeTurnId: incoming.activeTurnId ?? undefined,
     createdAt: incoming.updatedAt,
     updatedAt: incoming.updatedAt,
@@ -1386,8 +1711,11 @@ export function normalizeThreadSession(
   if (
     previous &&
     previous.provider === nextSession.provider &&
+    previous.providerInstanceId === nextSession.providerInstanceId &&
     previous.status === nextSession.status &&
     previous.orchestrationStatus === nextSession.orchestrationStatus &&
+    previous.runtimeMode === nextSession.runtimeMode &&
+    previous.supportsNativeTurnSteering === nextSession.supportsNativeTurnSteering &&
     previous.activeTurnId === nextSession.activeTurnId &&
     previous.createdAt === nextSession.createdAt &&
     previous.updatedAt === nextSession.updatedAt &&
@@ -1421,6 +1749,7 @@ function normalizeLatestTurn(
     previous.startedAt === incoming.startedAt &&
     previous.completedAt === incoming.completedAt &&
     previous.assistantMessageId === incoming.assistantMessageId &&
+    (previous.pendingMessageId ?? null) === (incoming.pendingMessageId ?? null) &&
     previous.sourceProposedPlan === nextSourceProposedPlan
   ) {
     return previous;
@@ -1432,6 +1761,8 @@ function normalizeLatestTurn(
     requestedAt: incoming.requestedAt,
     startedAt: incoming.startedAt,
     completedAt: incoming.completedAt,
+    // The only link from a prompt to a turn that failed before any output; edit-and-resend reads it through failedTailTurnHintFor.
+    ...(incoming.pendingMessageId != null ? { pendingMessageId: incoming.pendingMessageId } : {}),
     assistantMessageId: incoming.assistantMessageId,
     ...(nextSourceProposedPlan ? { sourceProposedPlan: nextSourceProposedPlan } : {}),
   };
@@ -1440,6 +1771,8 @@ function normalizeLatestTurn(
 export function normalizeThreadFromReadModel(
   incoming: ReadModelThread,
   previous: Thread | undefined,
+  snapshotSequence?: number,
+  options: { readonly restoringSession?: boolean } = {},
 ): Thread {
   const modelSelection = normalizeModelSelection(incoming.modelSelection, previous?.modelSelection);
   const session = normalizeThreadSession(incoming.session, previous?.session);
@@ -1450,22 +1783,60 @@ export function normalizeThreadFromReadModel(
     previous?.handoff && incoming.handoff && deepEqualJson(previous.handoff, incoming.handoff)
       ? previous.handoff
       : (incoming.handoff ?? null);
+  const preserveSnooze =
+    previous !== undefined &&
+    (snapshotSequence === undefined
+      ? incoming.updatedAt < (previous.updatedAt ?? previous.createdAt)
+      : snapshotSequence < (previous.snoozeSequence ?? 0));
+  const snoozedUntil = (preserveSnooze ? previous?.snoozedUntil : incoming.snoozedUntil) ?? null;
+  const snoozeReminderAt =
+    (preserveSnooze ? previous?.snoozeReminderAt : incoming.snoozeReminderAt) ?? null;
+  const snoozeSequence =
+    snapshotSequence === undefined
+      ? previous?.snoozeSequence
+      : Math.max(snapshotSequence, previous?.snoozeSequence ?? 0);
+  const { usageLimitRecovery, usageLimitRecoverySequence } = normalizeUsageLimitRecovery(
+    incoming,
+    previous,
+    snapshotSequence,
+  );
+  const incomingClaudeCacheReview =
+    snapshotSequence !== undefined && snapshotSequence < (previous?.claudeCacheReviewSequence ?? 0)
+      ? previous?.claudeCacheReview
+      : incoming.claudeCacheReview;
+  const claudeCacheReviewSequence =
+    snapshotSequence === undefined
+      ? previous?.claudeCacheReviewSequence
+      : Math.max(snapshotSequence, previous?.claudeCacheReviewSequence ?? 0);
+  const claudeCacheReview =
+    previous?.claudeCacheReview &&
+    deepEqualJson(previous.claudeCacheReview, incomingClaudeCacheReview ?? null)
+      ? previous.claudeCacheReview
+      : (incomingClaudeCacheReview ?? null);
   const lastKnownPr =
     previous?.lastKnownPr &&
     incoming.lastKnownPr &&
     deepEqualJson(previous.lastKnownPr, incoming.lastKnownPr)
       ? previous.lastKnownPr
       : (incoming.lastKnownPr ?? null);
+  const pullRequests =
+    previous?.pullRequests && deepEqualJson(previous.pullRequests, incoming.pullRequests ?? [])
+      ? previous.pullRequests
+      : (incoming.pullRequests ?? []);
   const pinnedMessages =
     previous?.pinnedMessages &&
     deepEqualJson(previous.pinnedMessages, incoming.pinnedMessages ?? null)
       ? previous.pinnedMessages
       : (incoming.pinnedMessages as Thread["pinnedMessages"]);
-  const threadMarkers =
-    previous?.threadMarkers && deepEqualJson(previous.threadMarkers, incoming.threadMarkers ?? null)
-      ? previous.threadMarkers
-      : (incoming.threadMarkers as Thread["threadMarkers"]);
   const notes = incoming.notes;
+  const goal = incoming.goal;
+  const goalStartedAt = incoming.goalStartedAt;
+  const goalPausedAt = incoming.goalPausedAt;
+  const goalAchievements =
+    previous?.goalAchievements &&
+    deepEqualJson(previous.goalAchievements, incoming.goalAchievements ?? null)
+      ? previous.goalAchievements
+      : (incoming.goalAchievements as Thread["goalAchievements"]);
   const turnDiffSummaries = normalizeTurnDiffSummaries(
     incoming.checkpoints,
     previous?.turnDiffSummaries,
@@ -1482,7 +1853,8 @@ export function normalizeThreadFromReadModel(
         ? undefined
         : [...incomingPendingInteractions];
   const error = normalizeThreadErrorMessage(incoming.session?.lastError);
-  const lastVisitedAt = previous?.lastVisitedAt ?? incoming.updatedAt;
+  const lastVisitedAt = previous?.lastVisitedAt ?? resolveInitialLastVisitedAt(incoming, options);
+  const resolvedLatestHumanMessageAt = incoming.latestHumanMessageAt;
   const resolvedLatestUserMessageAt =
     Object.hasOwn(incoming, "latestUserMessageAt") && incoming.latestUserMessageAt !== undefined
       ? (incoming.latestUserMessageAt ?? null)
@@ -1521,6 +1893,9 @@ export function normalizeThreadFromReadModel(
   const pendingSourceProposedPlan =
     latestTurn?.sourceProposedPlan ??
     (incoming.session?.status === "running" ? previous?.pendingSourceProposedPlan : undefined);
+  // Snapshots carry no pending request; preserve known clears too (native compaction clears the server's pending request).
+  const pendingTurnStartMessageId =
+    claudeCacheReview?.status === "compacting" ? null : previous?.pendingTurnStartMessageId;
 
   if (
     previous &&
@@ -1536,10 +1911,14 @@ export function normalizeThreadFromReadModel(
     previous.createdAt === incoming.createdAt &&
     (previous.archivedAt ?? null) === (incoming.archivedAt ?? null) &&
     (previous.settledAt ?? null) === (incoming.settledAt ?? null) &&
+    (previous.snoozedUntil ?? null) === snoozedUntil &&
+    (previous.snoozeReminderAt ?? null) === snoozeReminderAt &&
+    previous.snoozeSequence === snoozeSequence &&
     previous.updatedAt === incoming.updatedAt &&
     (previous.isPinned ?? false) === (incoming.isPinned ?? false) &&
     previous.latestTurn === latestTurn &&
     previous.pendingSourceProposedPlan === pendingSourceProposedPlan &&
+    previous.pendingTurnStartMessageId === pendingTurnStartMessageId &&
     previous.lastVisitedAt === lastVisitedAt &&
     (previous.parentThreadId ?? null) === (incoming.parentThreadId ?? null) &&
     (previous.creationSource ?? null) === (incoming.creationSource ?? null) &&
@@ -1556,16 +1935,28 @@ export function normalizeThreadFromReadModel(
     (previous.associatedWorktreeRef ?? null) === nextAssociatedWorktreeRef &&
     (previous.createBranchFlowCompleted ?? false) === resolvedCreateBranchFlowCompleted &&
     previous.latestUserMessageAt === resolvedLatestUserMessageAt &&
+    previous.latestHumanMessageAt === resolvedLatestHumanMessageAt &&
     previous.hasPendingApprovals === resolvedHasPendingApprovals &&
     previous.hasPendingUserInput === resolvedHasPendingUserInput &&
     previous.hasActionableProposedPlan === resolvedHasActionableProposedPlan &&
     (previous.forkSourceThreadId ?? null) === (incoming.forkSourceThreadId ?? null) &&
     (previous.sidechatSourceThreadId ?? null) === (incoming.sidechatSourceThreadId ?? null) &&
+    (previous.sidechatContext?.url ?? null) === (incoming.sidechatContext?.url ?? null) &&
+    (previous.sidechatLastActivityAt ?? null) === (incoming.sidechatLastActivityAt ?? null) &&
+    (previous.sidechatExpiredAt ?? null) === (incoming.sidechatExpiredAt ?? null) &&
     deepEqualJson(previous.lastKnownPr ?? null, lastKnownPr) &&
     (previous.handoff ?? null) === handoff &&
+    (previous.isProjectImport ?? false) === (incoming.isProjectImport ?? false) &&
+    (previous.claudeCacheReview ?? null) === claudeCacheReview &&
+    previous.claudeCacheReviewSequence === claudeCacheReviewSequence &&
+    (previous.usageLimitRecovery ?? null) === usageLimitRecovery &&
+    previous.usageLimitRecoverySequence === usageLimitRecoverySequence &&
     previous.pinnedMessages === pinnedMessages &&
-    previous.threadMarkers === threadMarkers &&
     previous.notes === notes &&
+    previous.goal === goal &&
+    (previous.goalStartedAt ?? null) === (goalStartedAt ?? null) &&
+    (previous.goalPausedAt ?? null) === (goalPausedAt ?? null) &&
+    previous.goalAchievements === goalAchievements &&
     previous.turnDiffSummaries === turnDiffSummaries &&
     previous.activities === activities &&
     previous.pendingInteractions === pendingInteractions
@@ -1588,10 +1979,14 @@ export function normalizeThreadFromReadModel(
     createdAt: incoming.createdAt,
     archivedAt: incoming.archivedAt ?? null,
     settledAt: incoming.settledAt ?? null,
+    snoozedUntil,
+    snoozeReminderAt,
+    ...(snoozeSequence !== undefined ? { snoozeSequence } : {}),
     updatedAt: incoming.updatedAt,
     isPinned: incoming.isPinned ?? false,
     latestTurn,
     ...(pendingSourceProposedPlan ? { pendingSourceProposedPlan } : {}),
+    ...(pendingTurnStartMessageId !== undefined ? { pendingTurnStartMessageId } : {}),
     lastVisitedAt,
     parentThreadId: incoming.parentThreadId ?? null,
     creationSource: incoming.creationSource ?? null,
@@ -1609,11 +2004,26 @@ export function normalizeThreadFromReadModel(
     createBranchFlowCompleted: resolvedCreateBranchFlowCompleted,
     forkSourceThreadId: incoming.forkSourceThreadId ?? null,
     sidechatSourceThreadId: incoming.sidechatSourceThreadId ?? null,
+    sidechatContext: incoming.sidechatContext ?? null,
+    sidechatLastActivityAt: incoming.sidechatLastActivityAt ?? null,
+    sidechatExpiredAt: incoming.sidechatExpiredAt ?? null,
     lastKnownPr,
+    pullRequests,
     handoff,
+    ...(incoming.isProjectImport ? { isProjectImport: true } : {}),
+    usageLimitRecovery,
+    ...(usageLimitRecoverySequence !== undefined ? { usageLimitRecoverySequence } : {}),
+    claudeCacheReview,
+    ...(claudeCacheReviewSequence !== undefined ? { claudeCacheReviewSequence } : {}),
     ...(pinnedMessages !== undefined ? { pinnedMessages } : {}),
-    ...(threadMarkers !== undefined ? { threadMarkers } : {}),
     ...(notes !== undefined ? { notes } : {}),
+    ...(goal !== undefined ? { goal } : {}),
+    ...(goalStartedAt !== undefined ? { goalStartedAt } : {}),
+    ...(goalPausedAt !== undefined ? { goalPausedAt } : {}),
+    ...(goalAchievements !== undefined ? { goalAchievements } : {}),
+    ...(resolvedLatestHumanMessageAt !== undefined
+      ? { latestHumanMessageAt: resolvedLatestHumanMessageAt }
+      : {}),
     ...(resolvedLatestUserMessageAt !== undefined
       ? { latestUserMessageAt: resolvedLatestUserMessageAt }
       : {}),
@@ -1626,6 +2036,12 @@ export function normalizeThreadFromReadModel(
     ...(resolvedHasActionableProposedPlan !== undefined
       ? { hasActionableProposedPlan: resolvedHasActionableProposedPlan }
       : {}),
+    ...(previous?.pendingBackgroundTaskCount !== undefined
+      ? { pendingBackgroundTaskCount: previous.pendingBackgroundTaskCount }
+      : {}),
+    ...(previous?.latestReplyPreview !== undefined
+      ? { latestReplyPreview: previous.latestReplyPreview }
+      : {}),
     turnDiffSummaries,
     activities,
     ...(pendingInteractions !== undefined ? { pendingInteractions } : {}),
@@ -1635,6 +2051,8 @@ export function normalizeThreadFromReadModel(
 export function normalizeThreadShellSnapshot(
   incoming: ShellSnapshotThread,
   previous: Thread | undefined,
+  snapshotSequence?: number,
+  options: { readonly restoringSession?: boolean } = {},
 ): {
   shell: ThreadShell;
   session: ThreadSession | null;
@@ -1647,19 +2065,58 @@ export function normalizeThreadShellSnapshot(
     previous?.handoff && incoming.handoff && deepEqualJson(previous.handoff, incoming.handoff)
       ? previous.handoff
       : (incoming.handoff ?? null);
+  const preserveSnooze =
+    previous !== undefined &&
+    (snapshotSequence === undefined
+      ? incoming.updatedAt < (previous.updatedAt ?? previous.createdAt)
+      : snapshotSequence < (previous.snoozeSequence ?? 0));
+  const snoozedUntil = (preserveSnooze ? previous?.snoozedUntil : incoming.snoozedUntil) ?? null;
+  const snoozeReminderAt =
+    (preserveSnooze ? previous?.snoozeReminderAt : incoming.snoozeReminderAt) ?? null;
+  const snoozeSequence =
+    snapshotSequence === undefined
+      ? previous?.snoozeSequence
+      : Math.max(snapshotSequence, previous?.snoozeSequence ?? 0);
+  const { usageLimitRecovery, usageLimitRecoverySequence } = normalizeUsageLimitRecovery(
+    incoming,
+    previous,
+    snapshotSequence,
+  );
+  const incomingClaudeCacheReview =
+    snapshotSequence !== undefined && snapshotSequence < (previous?.claudeCacheReviewSequence ?? 0)
+      ? previous?.claudeCacheReview
+      : incoming.claudeCacheReview;
+  const claudeCacheReviewSequence =
+    snapshotSequence === undefined
+      ? previous?.claudeCacheReviewSequence
+      : Math.max(snapshotSequence, previous?.claudeCacheReviewSequence ?? 0);
+  const claudeCacheReview =
+    previous?.claudeCacheReview &&
+    deepEqualJson(previous.claudeCacheReview, incomingClaudeCacheReview ?? null)
+      ? previous.claudeCacheReview
+      : (incomingClaudeCacheReview ?? null);
   const lastKnownPr =
     previous?.lastKnownPr &&
     incoming.lastKnownPr &&
     deepEqualJson(previous.lastKnownPr, incoming.lastKnownPr)
       ? previous.lastKnownPr
       : (incoming.lastKnownPr ?? null);
+  const pullRequests =
+    previous?.pullRequests && deepEqualJson(previous.pullRequests, incoming.pullRequests ?? [])
+      ? previous.pullRequests
+      : (incoming.pullRequests ?? []);
   const error = normalizeThreadErrorMessage(incoming.session?.lastError);
-  const lastVisitedAt = previous?.lastVisitedAt ?? incoming.updatedAt;
+  const lastVisitedAt = previous?.lastVisitedAt ?? resolveInitialLastVisitedAt(incoming, options);
   const nextWorktreePath = incoming.worktreePath;
   const nextWorkingDirectory = incoming.workingDirectory ?? null;
   const nextAssociatedWorktreePath = incoming.associatedWorktreePath ?? null;
   const nextAssociatedWorktreeBranch = incoming.associatedWorktreeBranch ?? null;
   const nextAssociatedWorktreeRef = incoming.associatedWorktreeRef ?? null;
+  const goal = incoming.goal !== undefined ? incoming.goal : previous?.goal;
+  const goalStartedAt =
+    incoming.goalStartedAt !== undefined ? incoming.goalStartedAt : previous?.goalStartedAt;
+  const goalPausedAt =
+    incoming.goalPausedAt !== undefined ? incoming.goalPausedAt : previous?.goalPausedAt;
   const resolvedBranch = resolveThreadBranchRegressionGuard({
     currentBranch: previous?.branch ?? null,
     nextBranch: incoming.branch,
@@ -1690,6 +2147,9 @@ export function normalizeThreadShellSnapshot(
     createdAt: incoming.createdAt,
     archivedAt: incoming.archivedAt ?? null,
     settledAt: incoming.settledAt ?? null,
+    snoozedUntil,
+    snoozeReminderAt,
+    ...(snoozeSequence !== undefined ? { snoozeSequence } : {}),
     updatedAt: incoming.updatedAt,
     isPinned: incoming.isPinned ?? false,
     envMode: incoming.envMode ?? "local",
@@ -1708,13 +2168,29 @@ export function normalizeThreadShellSnapshot(
     subagentRole: incoming.subagentRole ?? null,
     forkSourceThreadId: incoming.forkSourceThreadId ?? null,
     sidechatSourceThreadId: incoming.sidechatSourceThreadId ?? null,
+    sidechatContext: incoming.sidechatContext ?? null,
+    sidechatLastActivityAt: incoming.sidechatLastActivityAt ?? null,
+    sidechatExpiredAt: incoming.sidechatExpiredAt ?? null,
     lastKnownPr,
+    pullRequests,
     handoff,
-    // The sidebar shell snapshot/event does not carry thread annotations, so keep the values
-    // resolved from the thread-detail path instead of clobbering them with `undefined`.
+    ...(incoming.isProjectImport ? { isProjectImport: true } : {}),
+    usageLimitRecovery,
+    ...(usageLimitRecoverySequence !== undefined ? { usageLimitRecoverySequence } : {}),
+    claudeCacheReview,
+    ...(claudeCacheReviewSequence !== undefined ? { claudeCacheReviewSequence } : {}),
+    // The sidebar shell carries no detail-only annotations; keep them instead of clobbering with undefined (goals are shell state).
     ...(previous?.pinnedMessages !== undefined ? { pinnedMessages: previous.pinnedMessages } : {}),
-    ...(previous?.threadMarkers !== undefined ? { threadMarkers: previous.threadMarkers } : {}),
     ...(previous?.notes !== undefined ? { notes: previous.notes } : {}),
+    ...(previous?.goalAchievements !== undefined
+      ? { goalAchievements: previous.goalAchievements }
+      : {}),
+    ...(goal !== undefined ? { goal } : {}),
+    ...(goalStartedAt !== undefined ? { goalStartedAt } : {}),
+    ...(goalPausedAt !== undefined ? { goalPausedAt } : {}),
+    ...(incoming.latestHumanMessageAt !== undefined
+      ? { latestHumanMessageAt: incoming.latestHumanMessageAt }
+      : {}),
     ...(incoming.latestUserMessageAt !== undefined
       ? { latestUserMessageAt: incoming.latestUserMessageAt ?? null }
       : {}),
@@ -1726,6 +2202,12 @@ export function normalizeThreadShellSnapshot(
       : {}),
     ...(incoming.hasActionableProposedPlan !== undefined
       ? { hasActionableProposedPlan: incoming.hasActionableProposedPlan }
+      : {}),
+    ...(incoming.pendingBackgroundTaskCount !== undefined
+      ? { pendingBackgroundTaskCount: incoming.pendingBackgroundTaskCount }
+      : {}),
+    ...(incoming.latestReplyPreview !== undefined
+      ? { latestReplyPreview: incoming.latestReplyPreview }
       : {}),
     ...(previous?.pendingInteractions !== undefined
       ? { pendingInteractions: previous.pendingInteractions }
@@ -1740,6 +2222,11 @@ export function normalizeThreadShellSnapshot(
       ...(latestTurn?.sourceProposedPlan
         ? { pendingSourceProposedPlan: latestTurn.sourceProposedPlan }
         : {}),
+      ...(claudeCacheReview?.status === "compacting"
+        ? { pendingTurnStartMessageId: null }
+        : previous?.pendingTurnStartMessageId !== undefined
+          ? { pendingTurnStartMessageId: previous.pendingTurnStartMessageId }
+          : {}),
     },
   };
 }
@@ -1761,8 +2248,9 @@ export function mapProjects(
 
   const mappedProjects = incoming
     .map((project) => {
+      const previousWithSameId = previousById.get(project.id);
       const existing =
-        previousById.get(project.id) ?? previousByCwd.get(projectCwdKey(project.workspaceRoot));
+        previousWithSameId ?? previousByCwd.get(projectCwdKey(project.workspaceRoot));
       return normalizeProject(project, existing);
     })
     .map((project, incomingIndex) => {
@@ -1806,7 +2294,7 @@ function toLegacySessionStatus(
   }
 }
 
-function toLegacyProvider(providerName: string | null): ProviderKind {
+export function toLegacyProvider(providerName: string | null): ProviderKind {
   if (
     providerName === "codex" ||
     providerName === "claudeAgent" ||
@@ -1814,11 +2302,15 @@ function toLegacyProvider(providerName: string | null): ProviderKind {
     providerName === "antigravity" ||
     providerName === "grok" ||
     providerName === "droid" ||
-    providerName === "kilo" ||
     providerName === "opencode" ||
-    providerName === "pi"
+    providerName === "pi" ||
+    providerName === "devin" ||
+    providerName === "omp"
   ) {
     return providerName;
+  }
+  if (providerName === "kilo") {
+    return "opencode";
   }
   return "codex";
 }
@@ -1827,18 +2319,41 @@ function attachmentPreviewRoutePath(attachmentId: string): string {
   return `/attachments/${encodeURIComponent(attachmentId)}`;
 }
 
+function imageAttachmentView(attachment: {
+  readonly id: string;
+  readonly name: string;
+  readonly mimeType: string;
+  readonly sizeBytes: number;
+  readonly sourcePath?: string | undefined;
+}): ChatImageAttachment {
+  const thumbnailUrl = toAttachmentThumbnailUrl(attachment.id);
+  return {
+    type: "image",
+    ...(attachment.sourcePath !== undefined ? { sourcePath: attachment.sourcePath } : {}),
+    id: attachment.id,
+    name: attachment.name,
+    mimeType: attachment.mimeType,
+    sizeBytes: attachment.sizeBytes,
+    previewUrl: toAttachmentPreviewUrl(attachmentPreviewRoutePath(attachment.id)),
+    ...(thumbnailUrl ? { thumbnailUrl } : {}),
+  };
+}
+
 export function resolveThreadSidebarMetadata(
   thread: Thread,
 ): Pick<
   SidebarThreadSummary,
   | "latestUserMessageAt"
+  | "latestHumanMessageAt"
   | "hasPendingApprovals"
   | "hasPendingUserInput"
   | "hasActionableProposedPlan"
   | "hasLiveTailWork"
+  | "pendingBackgroundWorkCount"
 > {
   const needsDerivedMetadata =
     thread.latestUserMessageAt === undefined ||
+    thread.latestHumanMessageAt === undefined ||
     thread.hasPendingApprovals === undefined ||
     thread.hasPendingUserInput === undefined ||
     thread.hasActionableProposedPlan === undefined;
@@ -1853,6 +2368,10 @@ export function resolveThreadSidebarMetadata(
 
   return {
     latestUserMessageAt: thread.latestUserMessageAt ?? derivedMetadata?.latestUserMessageAt ?? null,
+    latestHumanMessageAt:
+      thread.latestHumanMessageAt !== undefined
+        ? thread.latestHumanMessageAt
+        : (derivedMetadata?.latestHumanMessageAt ?? null),
     hasPendingApprovals:
       thread.hasPendingApprovals ?? derivedMetadata?.hasPendingApprovals ?? false,
     hasPendingUserInput:
@@ -1867,5 +2386,16 @@ export function resolveThreadSidebarMetadata(
         session: thread.session,
       }),
     ),
+    // The server count covers threads whose detail is not live here and is thread-wide, so background work stays visible.
+    pendingBackgroundWorkCount:
+      thread.pendingBackgroundTaskCount ??
+      Math.max(
+        derivePendingBackgroundWork({
+          activities: thread.activities,
+          latestTurn: thread.latestTurn,
+          session: thread.session,
+        })?.count ?? 0,
+        countOutstandingBackgroundWork({ activities: thread.activities, session: thread.session }),
+      ),
   };
 }

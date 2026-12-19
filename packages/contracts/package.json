@@ -1,6 +1,6 @@
 {
   "name": "@synara/contracts",
-  "version": "0.6.7",
+  "version": "2.4.1",
   "private": true,
   "files": [
     "dist"
@@ -10,17 +10,42 @@
   "module": "./dist/index.mjs",
   "types": "./src/index.ts",
   "exports": {
+    "./hostUsage": {
+      "types": "./src/hostUsage.ts",
+      "import": "./src/hostUsage.ts"
+    },
     ".": {
       "types": "./src/index.ts",
       "import": "./src/index.ts",
       "require": "./dist/index.cjs"
+    },
+    "./artifactLimits": {
+      "types": "./src/artifactLimits.ts",
+      "import": "./src/artifactLimits.ts"
+    },
+    "./uiLocale": {
+      "types": "./src/uiLocale.ts",
+      "import": "./src/uiLocale.ts"
+    },
+    "./productAnalytics": {
+      "types": "./src/productAnalytics.ts",
+      "import": "./src/productAnalytics.ts"
+    },
+    "./reliability": {
+      "types": "./src/reliability.ts",
+      "import": "./src/reliability.ts"
+    },
+    "./composerSlashCommands": {
+      "types": "./src/composerSlashCommands.ts",
+      "import": "./src/composerSlashCommands.ts"
     }
   },
   "scripts": {
     "dev": "tsdown src/index.ts --format cjs --watch --clean",
     "build": "tsdown src/index.ts --format esm,cjs --dts --clean",
-    "prepare": "effect-language-service patch",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "node ../../node_modules/@typescript/native/bin/tsc --noEmit",
+    "typecheck:native": "bun run typecheck",
+    "typecheck:legacy": "tsc --noEmit",
     "test": "vitest run"
   },
   "dependencies": {

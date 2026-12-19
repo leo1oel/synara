@@ -1,0 +1,80 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { PROVIDER_DESCRIPTORS } from "@synara/shared/providerMetadata";
+import { isBetaFeatureEnabled } from "@synara/shared/betaFeatures";
+
+import { codeEditorEngine, visibleProviderDescriptors } from "./betaFeatures";
+
+afterEach(() => {
+  vi.doUnmock("./embedMode");
+  vi.doUnmock("@synara/shared/betaFeatures");
+  vi.resetModules();
+});
+
+// Lattice embeds read Stable feature gates (4525aedab). Upstream 1.5 has no Beta-only
+// feature left to show the gate, so the test checks the flavor each gate is asked with.
+it.each([true, false])("keeps Lattice embeds on Stable feature gates: %s", async (embedded) => {
+  vi.resetModules();
+  vi.doMock("./embedMode", () => ({ isSynaraEmbedMode: () => embedded }));
+  const flavors: string[] = [];
+  vi.doMock("@synara/shared/betaFeatures", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("@synara/shared/betaFeatures")>()),
+    isBetaFeatureEnabled: (_feature: string, flavor: string) => {
+      flavors.push(flavor);
+      return true;
+    },
+  }));
+  const { isBetaFeatureOn } = await import("./betaFeatures");
+  flavors.length = 0;
+  expect(isBetaFeatureOn("codex")).toBe(true);
+  expect(flavors.length).toBe(1);
+  expect(flavors[0] === "production").toBe(embedded);
+});
+
+describe("visibleProviderDescriptors", () => {
+  it("respects a disabled provider feature", () => {
+    const visible = visibleProviderDescriptors((feature) => feature !== "omp");
+    expect(visible.some((d) => d.kind === "omp")).toBe(false);
+    expect(visible.map((d) => d.kind)).toEqual(
+      PROVIDER_DESCRIPTORS.filter((d) => d.kind !== "omp").map((d) => d.kind),
+    );
+  });
+
+  it("offers Oh My Pi and the other providers in Stable", () => {
+    const visible = visibleProviderDescriptors((feature) =>
+      isBetaFeatureEnabled(feature, "production"),
+    );
+    expect(visible).toEqual(PROVIDER_DESCRIPTORS);
+  });
+});
+
+describe("codeEditorEngine", () => {
+  it("uses the native engine in Stable and all other flavors", () => {
+    for (const flavor of [
+      "production",
+      "remote",
+      "canary",
+      "cua",
+      "development",
+      "unknown",
+    ] as const) {
+      expect(codeEditorEngine((feature) => isBetaFeatureEnabled(feature, flavor))).toBe("native");
+    }
+  });
+});
+
+// The Lattice embed ships neither Mates nor Inbox chat recaps; the Synara app keeps both.
+it.each([
+  [true, false],
+  [false, true],
+] as const)("embed %s: Mates and chat recaps on is %s", async (embedded, expected) => {
+  vi.resetModules();
+  vi.doMock("./embedMode", () => ({ isSynaraEmbedMode: () => embedded }));
+  vi.doMock("@synara/shared/betaFeatures", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("@synara/shared/betaFeatures")>()),
+    isBetaFeatureEnabled: () => true,
+  }));
+  const { MATES_ON, CHAT_RECAPS_ON } = await import("./betaFeatures");
+  expect(MATES_ON).toBe(expected);
+  expect(CHAT_RECAPS_ON).toBe(expected);
+});

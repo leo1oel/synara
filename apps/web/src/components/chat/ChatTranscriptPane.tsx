@@ -3,11 +3,17 @@
 // Layer: Chat transcript shell
 // Depends on: MessagesTimeline and ChatView's list-owned scroll contract.
 
-import { type MessageId, type ThreadId, type ThreadMarker, type TurnId } from "@synara/contracts";
+import { i18n, t } from "~/i18n";
+import { type MessageId, type ThreadId, type TurnId } from "@synara/contracts";
 import { type LegendListRef } from "@legendapp/list/react";
 import {
+  memo,
+  useCallback,
   useEffect,
+  useMemo,
+  useRef,
   useState,
+  useSyncExternalStore,
   type ComponentProps,
   type CSSProperties,
   type MouseEventHandler,
@@ -17,27 +23,52 @@ import {
   type TouchEventHandler,
   type WheelEventHandler,
 } from "react";
-import { type TimestampFormat } from "../../appSettings";
+import { type MessageTrailAudioSource, type TimestampFormat } from "../../appSettings";
 import { type TurnDiffSummary, type WorktreeSetupSnapshot } from "../../types";
-import { ArrowDownIcon } from "~/lib/icons";
 import { cn } from "~/lib/utils";
-import { ELEVATED_HOVER_SURFACE_CLASS_NAME } from "~/surfaceStyles";
+import { getAudioLevelSubscriber, isAudioLevelAvailable } from "~/lib/audioLevel";
 import { DISCLOSURE_CONTENT_MOTION_CLASS } from "~/lib/disclosureMotion";
 import { type ExpandedImagePreview } from "./ExpandedImagePreview";
 import { ChatEmptyStateHero } from "./ChatEmptyStateHero";
+import { ExternalScrollbar } from "../ui/external-scrollbar";
+import { ScrollToBottomButton } from "./ScrollToBottomButton";
 import { MessagesTimeline, type MessagesTimelineController } from "./MessagesTimeline";
 import { MessageTrail } from "./MessageTrail";
 import { createActiveTrailStore, deriveMessageTrailItems } from "./messageTrail.logic";
+import { createThreadFindHighlightStore, type ThreadFindHighlightStore } from "./threadFind.logic";
 import { AgentActivityDetailView } from "./AgentActivityDetailView";
 import type { AgentActivityDetail } from "./agentActivity.logic";
+import { ThreadErrorBanner } from "./ThreadErrorBanner";
+import { SubagentRunningChip } from "./SubagentRunningChip";
+import { SubagentThreadIntro } from "./SubagentThreadIntro";
+import {
+  createSubagentRunVisibilityStore,
+  SubagentRunContext,
+  type SubagentRunContextValue,
+} from "./subagentRunContext";
+import {
+  CHAT_COLUMN_FRAME_CLASS_NAME,
+  CHAT_COLUMN_GUTTER_CLASS_NAME,
+} from "./composerPickerStyles";
+import { ImportedHistoryButton, useImportedHistory } from "~/projectImport/ImportedHistoryButton";
+import { COMPOSER_OVERLAY_TUCK_PX, composerOverlayAffordanceBottomPx } from "./composerOverlay";
 
 interface ChatTranscriptPaneProps {
   activeThreadId: string;
   activeTurnId?: TurnId | null;
   activeTurnInProgress: boolean;
+  liveSubagentRunEntryIds?: ReadonlySet<string>;
+  subagentRun?: Omit<SubagentRunContextValue, "visibility"> | null;
+  runningSubagentRun?: { entryId: string; runningCount: number } | null;
+  subagentThread?: ComponentProps<typeof MessagesTimeline>["subagentThread"];
+  collapseFinishedTurns?: boolean;
   activeTurnStartedAt: string | null;
   agentActivityDetail?: AgentActivityDetail | null;
   contentInsetRightPx?: ComponentProps<typeof MessagesTimeline>["contentInsetRightPx"];
+  contentInsetBottomPx?: ComponentProps<typeof MessagesTimeline>["contentInsetBottomPx"];
+  contentInsetBottomClearancePx?: ComponentProps<
+    typeof MessagesTimeline
+  >["contentInsetBottomClearancePx"];
   chatFontSizePx: number;
   emptyStateContent?: ReactNode;
   emptyStateProjectName: string | undefined;
@@ -45,20 +76,27 @@ interface ChatTranscriptPaneProps {
   hasMessages: boolean;
   isRevertingCheckpoint: boolean;
   isTemporaryThread?: boolean;
+  /** A new chat the server has not created yet. The server refuses history requests for it. */
+  isLocalDraft?: boolean;
+  isProjectImport?: boolean;
   isWorking: boolean;
+  workingLabel?: ComponentProps<typeof MessagesTimeline>["workingLabel"];
   followLiveOutput: boolean;
+  animateTailAnchorSlide?: ComponentProps<typeof MessagesTimeline>["animateTailAnchorSlide"];
   listRef: RefObject<LegendListRef | null>;
   timelineControllerRef?: RefObject<MessagesTimelineController | null>;
   pinnedMessageIds?: ReadonlySet<MessageId>;
   canPinMessage?: (messageId: MessageId) => boolean;
   onTogglePinMessage?: (messageId: MessageId) => void;
-  threadMarkers?: readonly ThreadMarker[];
+  onForkFromMessage?: (messageId: MessageId) => void;
+  goalAchievements?: ComponentProps<typeof MessagesTimeline>["goalAchievements"];
   enteringUserMessageIds?: ComponentProps<typeof MessagesTimeline>["enteringUserMessageIds"];
   tailAnchorMessageId?: ComponentProps<typeof MessagesTimeline>["tailAnchorMessageId"];
   tailAnchorScrollInFlightRef?: ComponentProps<
     typeof MessagesTimeline
   >["tailAnchorScrollInFlightRef"];
   crossTaskOrigin?: ComponentProps<typeof MessagesTimeline>["crossTaskOrigin"];
+  forkSource?: ComponentProps<typeof MessagesTimeline>["forkSource"];
   markdownCwd: string | undefined;
   onExpandTimelineImage: (preview: ExpandedImagePreview) => void;
   onMessagesClickCapture: MouseEventHandler<HTMLDivElement>;
@@ -71,14 +109,21 @@ interface ChatTranscriptPaneProps {
   onMessagesTouchMove: TouchEventHandler<HTMLDivElement>;
   onMessagesTouchStart: TouchEventHandler<HTMLDivElement>;
   onMessagesWheel: WheelEventHandler<HTMLDivElement>;
+  onEmbeddedScrollIntent?: ((upward: boolean) => void) | undefined;
+  onSendVisualChoice?: ComponentProps<typeof MessagesTimeline>["onSendVisualChoice"];
   onIsAtEndChange: (isAtEnd: boolean) => void;
+  onNavigate?: () => void;
   onCloseAgentActivityDetail?: () => void;
   onOpenAgentActivity?: ComponentProps<typeof MessagesTimeline>["onOpenAgentActivity"];
   onOpenTurnDiff: (turnId: TurnId, filePath?: string) => void;
   onOpenThread: (threadId: ThreadId) => void;
   onOpenAutomation?: ComponentProps<typeof MessagesTimeline>["onOpenAutomation"];
+  computerControlEnabled?: ComponentProps<typeof MessagesTimeline>["computerControlEnabled"];
+  onEnableComputerControl?: ComponentProps<typeof MessagesTimeline>["onEnableComputerControl"];
+  onSelectFollowUp?: ComponentProps<typeof MessagesTimeline>["onSelectFollowUp"];
   onRevertUserMessage: (messageId: MessageId) => void;
   onUndoTurnFiles?: ComponentProps<typeof MessagesTimeline>["onUndoTurnFiles"];
+  onRespondToAsyncUserInput?: ComponentProps<typeof MessagesTimeline>["onRespondToAsyncUserInput"];
   onEditUserMessage?: (messageId: MessageId, text: string) => boolean | Promise<boolean>;
   editableUserMessageId?: MessageId | null;
   onScrollToBottom: () => void;
@@ -88,19 +133,48 @@ interface ChatTranscriptPaneProps {
   scrollButtonVisible: boolean;
   terminalWorkspaceTerminalTabActive: boolean;
   timelineEntries: ComponentProps<typeof MessagesTimeline>["timelineEntries"];
+  messageChangeSignal?: ComponentProps<typeof MessagesTimeline>["messageChangeSignal"];
+  hubWorkItemsByMessageId?: ComponentProps<typeof MessagesTimeline>["hubWorkItemsByMessageId"];
   timestampFormat: TimestampFormat;
+  messageTrailAudioSource?: MessageTrailAudioSource;
+  /** Core Audio UID of the microphone the trail listens to; "" follows the Mac default. */
+  messageTrailMicrophoneId?: string;
   turnDiffSummaryByAssistantMessageId: Map<MessageId, TurnDiffSummary>;
+  turnTimingByTurnId?: ComponentProps<typeof MessagesTimeline>["turnTimingByTurnId"];
+  conversationOnly?: boolean;
+  threadError?: string | null;
+  recoverableTurnId?: ComponentProps<typeof MessagesTimeline>["recoverableTurnId"];
+  turnRecoveryDisabled?: boolean;
+  onContinueFailedTurn?: ComponentProps<typeof MessagesTimeline>["onContinueFailedTurn"];
+  onChangeRecoveryModel?: () => void;
+  unblockingThread?: boolean;
+  onDismissThreadError?: () => void;
+  onUnblockThread?: () => void;
   workspaceRoot: string | undefined;
+  keybindings?: ComponentProps<typeof MessagesTimeline>["keybindings"];
+  availableEditors?: ComponentProps<typeof MessagesTimeline>["availableEditors"];
   worktreeSetup: WorktreeSetupSnapshot | null;
+  worktreeSetupPendingAction?: ComponentProps<
+    typeof MessagesTimeline
+  >["worktreeSetupPendingAction"];
+  onResolveWorktreeSetup?: ComponentProps<typeof MessagesTimeline>["onResolveWorktreeSetup"];
+  findHighlightStore?: ThreadFindHighlightStore | null;
 }
 
-export function ChatTranscriptPane({
+export const ChatTranscriptPane = memo(function ChatTranscriptPane({
   activeThreadId,
   activeTurnId,
   activeTurnInProgress,
+  liveSubagentRunEntryIds,
+  subagentRun,
+  runningSubagentRun,
+  subagentThread,
+  collapseFinishedTurns,
   activeTurnStartedAt,
   agentActivityDetail,
   contentInsetRightPx,
+  contentInsetBottomPx,
+  contentInsetBottomClearancePx,
   chatFontSizePx,
   emptyStateContent,
   emptyStateProjectName,
@@ -108,18 +182,24 @@ export function ChatTranscriptPane({
   hasMessages,
   isRevertingCheckpoint,
   isTemporaryThread,
+  isLocalDraft,
+  isProjectImport,
   isWorking,
+  workingLabel,
   followLiveOutput,
+  animateTailAnchorSlide,
   listRef,
   timelineControllerRef,
   pinnedMessageIds,
   canPinMessage,
   onTogglePinMessage,
-  threadMarkers,
+  onForkFromMessage,
+  goalAchievements,
   enteringUserMessageIds,
   tailAnchorMessageId,
   tailAnchorScrollInFlightRef,
   crossTaskOrigin,
+  forkSource,
   markdownCwd,
   onExpandTimelineImage,
   onMessagesClickCapture,
@@ -132,15 +212,22 @@ export function ChatTranscriptPane({
   onMessagesTouchMove,
   onMessagesTouchStart,
   onMessagesWheel,
+  onEmbeddedScrollIntent,
+  onSendVisualChoice,
   onIsAtEndChange,
+  onNavigate,
   onCloseAgentActivityDetail,
   onOpenAgentActivity,
   onOpenTurnDiff,
   onOpenThread,
   onOpenAutomation,
+  computerControlEnabled,
+  onEnableComputerControl,
+  onSelectFollowUp,
   onRevertUserMessage,
   onUndoTurnFiles,
   onEditUserMessage,
+  onRespondToAsyncUserInput,
   editableUserMessageId,
   onScrollToBottom,
   onToggleWorkGroup,
@@ -149,154 +236,337 @@ export function ChatTranscriptPane({
   scrollButtonVisible,
   terminalWorkspaceTerminalTabActive,
   timelineEntries,
+  messageChangeSignal,
+  hubWorkItemsByMessageId,
   timestampFormat,
+  messageTrailAudioSource,
+  messageTrailMicrophoneId,
   turnDiffSummaryByAssistantMessageId,
+  turnTimingByTurnId,
+  conversationOnly,
+  threadError,
+  recoverableTurnId,
+  turnRecoveryDisabled,
+  onContinueFailedTurn,
+  onChangeRecoveryModel,
+  unblockingThread,
+  onDismissThreadError,
+  onUnblockThread,
   workspaceRoot,
+  keybindings,
+  availableEditors,
   worktreeSetup,
+  worktreeSetupPendingAction,
+  onResolveWorktreeSetup,
+  findHighlightStore: findHighlightStoreProp,
 }: ChatTranscriptPaneProps) {
-  const scrollButtonFrameStyle: CSSProperties | undefined = contentInsetRightPx
-    ? { paddingRight: contentInsetRightPx }
-    : undefined;
+  const composerHeightPx = contentInsetBottomPx
+    ? contentInsetBottomPx + COMPOSER_OVERLAY_TUCK_PX
+    : 0;
+  const scrollButtonFrameStyle: CSSProperties = {
+    ...(contentInsetRightPx ? { paddingRight: contentInsetRightPx } : {}),
+    ...(composerHeightPx
+      ? { bottom: composerOverlayAffordanceBottomPx(contentInsetBottomPx ?? 0) }
+      : {}),
+  };
 
-  // Left-edge navigation trail: one tick per sent message. Current + visible
-  // highlights are pushed up from MessagesTimeline as the viewport scrolls. They
-  // flow through a stable store (not pane state) so scroll updates re-render only
-  // the trail, not the memoized timeline; reset on thread switch so stale
-  // highlights can't linger.
-  const trailItems = deriveMessageTrailItems(timelineEntries);
   const [activeTrailStore] = useState(() => createActiveTrailStore());
+  const [fallbackFindHighlightStore] = useState(() => createThreadFindHighlightStore());
+  const findHighlightStore = findHighlightStoreProp ?? fallbackFindHighlightStore;
+  const findHighlight = useSyncExternalStore(
+    findHighlightStore.subscribe,
+    findHighlightStore.get,
+    findHighlightStore.get,
+  );
   useEffect(() => {
     activeTrailStore.set(null);
   }, [activeThreadId, activeTrailStore]);
+  const importedHistory = useImportedHistory(
+    activeThreadId,
+    isProjectImport === true && !isTemporaryThread && !isLocalDraft,
+  );
+  const olderTimelineEntries = useMemo(
+    () =>
+      importedHistory.messages.map((message) => ({
+        id: message.messageId,
+        kind: "message" as const,
+        createdAt: message.createdAt,
+        message: {
+          id: message.messageId,
+          role: message.role,
+          text: message.text,
+          createdAt: message.createdAt,
+          updatedAt: message.updatedAt,
+          turnId: null,
+          streaming: false,
+          source: "native" as const,
+        },
+      })),
+    [importedHistory.messages],
+  );
+  const visibleTimelineEntries = useMemo(
+    () =>
+      olderTimelineEntries.length ? [...olderTimelineEntries, ...timelineEntries] : timelineEntries,
+    [olderTimelineEntries, timelineEntries],
+  );
+  const olderMessageIds = useMemo(
+    () => new Set(importedHistory.messages.map((message) => message.messageId)),
+    [importedHistory.messages],
+  );
+  const canActOnMessage = useCallback(
+    (messageId: MessageId) =>
+      !olderMessageIds.has(messageId) && (canPinMessage?.(messageId) ?? true),
+    [olderMessageIds, canPinMessage],
+  );
+  const trailItems = deriveMessageTrailItems(visibleTimelineEntries);
   const handleTrailSelect = (messageId: MessageId) => {
     timelineControllerRef?.current?.scrollToMessage(messageId);
   };
 
+  const agentDetailOpen = Boolean(agentActivityDetail && onCloseAgentActivityDetail);
+  // The timeline hides its native scrollbar and this pane draws the product
+  // overlay next to it instead (LegendList must stay the scroll owner).
+  const surfaceRef = useRef<HTMLDivElement>(null);
+  const getTimelineViewport = useCallback(
+    () =>
+      surfaceRef.current?.querySelector<HTMLElement>('[data-chat-scroll-container="true"]') ?? null,
+    [],
+  );
+
+  const [subagentRunVisibility] = useState(() => createSubagentRunVisibilityStore());
+  const subagentRunContextValue = useMemo<SubagentRunContextValue | null>(
+    () => (subagentRun ? { ...subagentRun, visibility: subagentRunVisibility } : null),
+    [subagentRun, subagentRunVisibility],
+  );
+  const subagentCardPlacements = useSyncExternalStore(
+    subagentRunVisibility.subscribe,
+    subagentRunVisibility.get,
+    subagentRunVisibility.get,
+  );
+  const runningCardPlacement = runningSubagentRun
+    ? (subagentCardPlacements.get(runningSubagentRun.entryId) ?? null)
+    : null;
+  const subagentChipVisible =
+    runningSubagentRun !== null &&
+    runningSubagentRun !== undefined &&
+    runningCardPlacement !== "visible" &&
+    !agentActivityDetail;
+  const subagentChipEntryId = runningSubagentRun?.entryId ?? null;
+  const handleSubagentChipClick = useCallback(() => {
+    if (subagentChipEntryId) {
+      timelineControllerRef?.current?.scrollToWorkEntry(subagentChipEntryId);
+    }
+  }, [subagentChipEntryId, timelineControllerRef]);
+
   return (
     <div
       data-chat-transcript-pane="true"
-      aria-hidden={terminalWorkspaceTerminalTabActive}
+      inert={terminalWorkspaceTerminalTabActive}
       className={cn(
         "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden",
         terminalWorkspaceTerminalTabActive ? "pointer-events-none invisible" : "",
       )}
     >
-      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+      {!agentActivityDetail &&
+      threadError &&
+      !visibleTimelineEntries.some(
+        (entry) => entry.kind === "work" && entry.entry.turnFailure?.cause === threadError,
+      ) ? (
+        <div className="flex shrink-0 justify-center px-3 pt-2">
+          <ThreadErrorBanner
+            error={threadError}
+            unblocking={unblockingThread === true}
+            {...(onDismissThreadError ? { onDismiss: onDismissThreadError } : {})}
+            {...(onUnblockThread ? { onUnblock: onUnblockThread } : {})}
+          />
+        </div>
+      ) : null}
+
+      <div ref={surfaceRef} className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        {/* The timeline stays mounted under the agent detail: unmounting it would rebuild
+            every row and lose the scroll position on Back. The wrapper has no box of its own
+            (`contents`), so the timeline's layout and measurement are the same either way. */}
+        <div
+          className={cn("contents", agentDetailOpen && "pointer-events-none invisible")}
+          aria-hidden={agentDetailOpen || undefined}
+          inert={agentDetailOpen}
+        >
+          <SubagentRunContext.Provider value={subagentRunContextValue}>
+            <MessagesTimeline
+              key={activeThreadId}
+              heightCacheScope={activeThreadId}
+              subagentThread={subagentThread ?? null}
+              historyHeader={
+                importedHistory.nextCursor || importedHistory.error || importedHistory.loading ? (
+                  <ImportedHistoryButton history={importedHistory} />
+                ) : subagentThread ? (
+                  <SubagentThreadIntro subagent={subagentThread} onOpenThread={onOpenThread} />
+                ) : undefined
+              }
+              hasMessages={hasMessages}
+              isWorking={isWorking}
+              {...(workingLabel ? { workingLabel } : {})}
+              worktreeSetup={worktreeSetup}
+              worktreeSetupPendingAction={worktreeSetupPendingAction ?? null}
+              {...(onResolveWorktreeSetup ? { onResolveWorktreeSetup } : {})}
+              activeTurnId={activeTurnId ?? null}
+              activeTurnInProgress={activeTurnInProgress}
+              {...(liveSubagentRunEntryIds ? { liveSubagentRunEntryIds } : {})}
+              collapseFinishedTurns={collapseFinishedTurns !== false}
+              activeTurnStartedAt={activeTurnStartedAt}
+              listRef={listRef}
+              {...(timelineControllerRef ? { controllerRef: timelineControllerRef } : {})}
+              {...(pinnedMessageIds ? { pinnedMessageIds } : {})}
+              canPinMessage={canActOnMessage}
+              {...(onTogglePinMessage ? { onTogglePinMessage } : {})}
+              {...(onForkFromMessage ? { onForkFromMessage } : {})}
+              {...(goalAchievements ? { goalAchievements } : {})}
+              {...(enteringUserMessageIds ? { enteringUserMessageIds } : {})}
+              tailAnchorMessageId={tailAnchorMessageId ?? null}
+              {...(tailAnchorScrollInFlightRef ? { tailAnchorScrollInFlightRef } : {})}
+              {...(crossTaskOrigin ? { crossTaskOrigin } : {})}
+              {...(forkSource ? { forkSource } : {})}
+              isTemporaryThread={isTemporaryThread ?? false}
+              timelineEntries={visibleTimelineEntries}
+              {...(recoverableTurnId !== undefined ? { recoverableTurnId } : {})}
+              {...(turnRecoveryDisabled !== undefined ? { turnRecoveryDisabled } : {})}
+              {...(onContinueFailedTurn ? { onContinueFailedTurn } : {})}
+              {...(onChangeRecoveryModel ? { onChangeRecoveryModel } : {})}
+              hubWorkItemsByMessageId={hubWorkItemsByMessageId}
+              messageChangeSignal={messageChangeSignal ?? timelineEntries}
+              turnDiffSummaryByAssistantMessageId={turnDiffSummaryByAssistantMessageId}
+              turnTimingByTurnId={turnTimingByTurnId}
+              conversationOnly={conversationOnly === true}
+              onOpenTurnDiff={onOpenTurnDiff}
+              onOpenThread={onOpenThread}
+              {...(onOpenAutomation ? { onOpenAutomation } : {})}
+              {...(computerControlEnabled !== undefined ? { computerControlEnabled } : {})}
+              {...(onEnableComputerControl ? { onEnableComputerControl } : {})}
+              {...(onSelectFollowUp ? { onSelectFollowUp } : {})}
+              revertTurnCountByUserMessageId={revertTurnCountByUserMessageId}
+              onRevertUserMessage={onRevertUserMessage}
+              {...(onUndoTurnFiles ? { onUndoTurnFiles } : {})}
+              {...(onEditUserMessage ? { onEditUserMessage } : {})}
+              {...(onRespondToAsyncUserInput ? { onRespondToAsyncUserInput } : {})}
+              editableUserMessageId={editableUserMessageId ?? null}
+              isRevertingCheckpoint={isRevertingCheckpoint}
+              onImageExpand={onExpandTimelineImage}
+              followLiveOutput={followLiveOutput}
+              {...(animateTailAnchorSlide !== undefined ? { animateTailAnchorSlide } : {})}
+              onIsAtEndChange={onIsAtEndChange}
+              {...(onNavigate ? { onNavigate } : {})}
+              onTrailHighlightsChange={activeTrailStore.set}
+              onMessagesScroll={onMessagesScroll}
+              onMessagesClickCapture={onMessagesClickCapture}
+              onMessagesMouseUp={onMessagesMouseUp}
+              onMessagesWheel={onMessagesWheel}
+              onEmbeddedScrollIntent={onEmbeddedScrollIntent}
+              onSendVisualChoice={onSendVisualChoice}
+              threadId={activeThreadId}
+              onMessagesPointerDown={onMessagesPointerDown}
+              onMessagesPointerUp={onMessagesPointerUp}
+              onMessagesPointerCancel={onMessagesPointerCancel}
+              onMessagesTouchStart={onMessagesTouchStart}
+              onMessagesTouchMove={onMessagesTouchMove}
+              onMessagesTouchEnd={onMessagesTouchEnd}
+              markdownCwd={markdownCwd}
+              resolvedTheme={resolvedTheme}
+              chatFontSizePx={chatFontSizePx}
+              timestampFormat={timestampFormat}
+              workspaceRoot={workspaceRoot}
+              {...(keybindings ? { keybindings } : {})}
+              {...(availableEditors ? { availableEditors } : {})}
+              contentInsetRightPx={contentInsetRightPx}
+              contentInsetBottomPx={contentInsetBottomPx}
+              contentInsetBottomClearancePx={contentInsetBottomClearancePx}
+              {...(onOpenAgentActivity ? { onOpenAgentActivity } : {})}
+              findHighlight={findHighlight}
+              emptyStateContent={
+                emptyStateContent === undefined ? (
+                  <ChatEmptyStateHero projectName={emptyStateProjectName} />
+                ) : (
+                  emptyStateContent
+                )
+              }
+              {...(expandedWorkGroups ? { expandedWorkGroups } : {})}
+              {...(onToggleWorkGroup ? { onToggleWorkGroup } : {})}
+            />
+          </SubagentRunContext.Provider>
+        </div>
         {agentActivityDetail && onCloseAgentActivityDetail ? (
-          <AgentActivityDetailView
-            detail={agentActivityDetail}
-            chatFontSizePx={chatFontSizePx}
-            contentInsetRightPx={contentInsetRightPx}
-            markdownCwd={markdownCwd}
-            onBack={onCloseAgentActivityDetail}
-            onImageExpand={onExpandTimelineImage}
-            timestampFormat={timestampFormat}
-          />
-        ) : (
-          <MessagesTimeline
-            key={activeThreadId}
-            hasMessages={hasMessages}
-            isWorking={isWorking}
-            worktreeSetup={worktreeSetup}
-            activeTurnId={activeTurnId ?? null}
-            activeTurnInProgress={activeTurnInProgress}
-            activeTurnStartedAt={activeTurnStartedAt}
-            listRef={listRef}
-            {...(timelineControllerRef ? { controllerRef: timelineControllerRef } : {})}
-            {...(pinnedMessageIds ? { pinnedMessageIds } : {})}
-            {...(canPinMessage ? { canPinMessage } : {})}
-            {...(onTogglePinMessage ? { onTogglePinMessage } : {})}
-            {...(threadMarkers ? { threadMarkers } : {})}
-            {...(enteringUserMessageIds ? { enteringUserMessageIds } : {})}
-            tailAnchorMessageId={tailAnchorMessageId ?? null}
-            {...(tailAnchorScrollInFlightRef ? { tailAnchorScrollInFlightRef } : {})}
-            {...(crossTaskOrigin ? { crossTaskOrigin } : {})}
-            isTemporaryThread={isTemporaryThread ?? false}
-            timelineEntries={timelineEntries}
-            turnDiffSummaryByAssistantMessageId={turnDiffSummaryByAssistantMessageId}
-            onOpenTurnDiff={onOpenTurnDiff}
-            onOpenThread={onOpenThread}
-            {...(onOpenAutomation ? { onOpenAutomation } : {})}
-            revertTurnCountByUserMessageId={revertTurnCountByUserMessageId}
-            onRevertUserMessage={onRevertUserMessage}
-            {...(onUndoTurnFiles ? { onUndoTurnFiles } : {})}
-            {...(onEditUserMessage ? { onEditUserMessage } : {})}
-            editableUserMessageId={editableUserMessageId ?? null}
-            isRevertingCheckpoint={isRevertingCheckpoint}
-            onImageExpand={onExpandTimelineImage}
-            followLiveOutput={followLiveOutput}
-            onIsAtEndChange={onIsAtEndChange}
-            onTrailHighlightsChange={activeTrailStore.set}
-            onMessagesScroll={onMessagesScroll}
-            onMessagesClickCapture={onMessagesClickCapture}
-            onMessagesMouseUp={onMessagesMouseUp}
-            onMessagesWheel={onMessagesWheel}
-            onMessagesPointerDown={onMessagesPointerDown}
-            onMessagesPointerUp={onMessagesPointerUp}
-            onMessagesPointerCancel={onMessagesPointerCancel}
-            onMessagesTouchStart={onMessagesTouchStart}
-            onMessagesTouchMove={onMessagesTouchMove}
-            onMessagesTouchEnd={onMessagesTouchEnd}
-            markdownCwd={markdownCwd}
-            resolvedTheme={resolvedTheme}
-            chatFontSizePx={chatFontSizePx}
-            timestampFormat={timestampFormat}
-            workspaceRoot={workspaceRoot}
-            contentInsetRightPx={contentInsetRightPx}
-            {...(onOpenAgentActivity ? { onOpenAgentActivity } : {})}
-            emptyStateContent={
-              emptyStateContent === undefined ? (
-                <ChatEmptyStateHero projectName={emptyStateProjectName} />
-              ) : (
-                emptyStateContent
-              )
-            }
-            {...(expandedWorkGroups ? { expandedWorkGroups } : {})}
-            {...(onToggleWorkGroup ? { onToggleWorkGroup } : {})}
-          />
-        )}
+          <div className="absolute inset-0">
+            <AgentActivityDetailView
+              detail={agentActivityDetail}
+              chatFontSizePx={chatFontSizePx}
+              contentInsetRightPx={contentInsetRightPx}
+              markdownCwd={markdownCwd}
+              onBack={onCloseAgentActivityDetail}
+              onImageExpand={onExpandTimelineImage}
+              timestampFormat={timestampFormat}
+            />
+          </div>
+        ) : null}
 
         {!agentActivityDetail ? (
+          // Keyed per thread: a switch recreates the scroller element and the
+          // overlay must re-attach to the new one. The prefix keeps this key
+          // distinct from the sibling MessagesTimeline's bare activeThreadId —
+          // duplicate keys in one children list corrupt reconciliation and
+          // left the previous thread's empty-state DOM mounted beside the
+          // list, squeezing the transcript into the bottom half of the pane.
+          <ExternalScrollbar
+            key={`external-scrollbar:${activeThreadId}`}
+            getViewport={getTimelineViewport}
+            bottomInsetPx={composerHeightPx}
+          />
+        ) : null}
+
+        {!agentActivityDetail ? (
+          <ScrollToBottomButton
+            visible={scrollButtonVisible}
+            onClick={onScrollToBottom}
+            frameStyle={scrollButtonFrameStyle}
+          />
+        ) : null}
+
+        {runningSubagentRun ? (
           <div
             className={cn(
-              "pointer-events-none absolute inset-x-0 bottom-6 z-30 flex justify-center py-1",
-              // Reuse the shared disclosure motion so the arrow fades + drifts in/out with
-              // the same 220ms ease-out curve (and motion-reduce fallback) as every other
-              // show/hide in the app. The wrapper stays pointer-events-none; only the
-              // button re-enables pointer events while visible.
+              "pointer-events-none absolute inset-x-0 bottom-6 z-30 py-1",
               DISCLOSURE_CONTENT_MOTION_CLASS,
-              scrollButtonVisible ? "translate-y-0 opacity-100" : "-translate-y-1 opacity-0",
+              subagentChipVisible ? "translate-y-0 opacity-100" : "translate-y-1 opacity-0",
             )}
-            // Follow the same right inset as transcript rows so the button centers in the
-            // visible chat column while the side panel overlays the viewport edge.
             style={scrollButtonFrameStyle}
           >
-            <button
-              type="button"
-              onClick={onScrollToBottom}
-              data-scroll-anchor-ignore
-              aria-label="Scroll to bottom"
-              aria-hidden={!scrollButtonVisible}
-              tabIndex={scrollButtonVisible ? 0 : -1}
-              className={cn(
-                "flex size-8 items-center justify-center rounded-full border border-[color:var(--color-border)] bg-[var(--color-background-elevated-primary-opaque)] text-[var(--color-text-foreground)] backdrop-blur-md hover:cursor-pointer",
-                ELEVATED_HOVER_SURFACE_CLASS_NAME,
-                scrollButtonVisible ? "pointer-events-auto" : "pointer-events-none",
-              )}
+            <div
+              className={cn(CHAT_COLUMN_FRAME_CLASS_NAME, CHAT_COLUMN_GUTTER_CLASS_NAME, "flex")}
             >
-              <ArrowDownIcon className="size-3.5" />
-            </button>
+              <SubagentRunningChip
+                runningCount={runningSubagentRun.runningCount}
+                direction={runningCardPlacement === "below" ? "below" : "above"}
+                visible={subagentChipVisible}
+                onClick={handleSubagentChipClick}
+              />
+            </div>
           </div>
         ) : null}
 
         {!agentActivityDetail ? (
           <MessageTrail
             items={trailItems}
+            contentInsetRightPx={contentInsetRightPx}
             activeStore={activeTrailStore}
             onSelect={handleTrailSelect}
+            subscribeAudioLevel={
+              messageTrailAudioSource &&
+              messageTrailAudioSource !== "off" &&
+              isAudioLevelAvailable()
+                ? getAudioLevelSubscriber(messageTrailAudioSource, messageTrailMicrophoneId)
+                : undefined
+            }
           />
         ) : null}
       </div>
     </div>
   );
-}
+});

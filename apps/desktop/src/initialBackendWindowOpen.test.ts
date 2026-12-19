@@ -1,6 +1,3 @@
-// FILE: initialBackendWindowOpen.test.ts
-// Purpose: Locks desktop startup behavior so packaged windows appear before backend readiness.
-
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -34,13 +31,14 @@ function createOptions(
 }
 
 describe("openInitialBackendWindow", () => {
-  it("creates the packaged window before backend readiness resolves", async () => {
+  it.each([true, false])("opens early (dev=%s)", async (isDevelopment) => {
     const order: string[] = [];
     let resolveBackendReady!: () => void;
     const backendReady = new Promise<"listening">((resolve) => {
       resolveBackendReady = () => resolve("listening");
     });
     const options = createOptions({
+      isDevelopment,
       createWindow: vi.fn<InitialBackendWindowOpenOptions["createWindow"]>(() => {
         order.push("create-window");
       }),
@@ -59,7 +57,9 @@ describe("openInitialBackendWindow", () => {
 
     expect(order).toEqual(["create-window", "wait-backend"]);
     expect(watchedPromise).toBeInstanceOf(Promise);
-    expect(options.writeLog).toHaveBeenCalledWith("bootstrap main window created");
+    expect(options.writeLog).toHaveBeenCalledWith(
+      isDevelopment ? "bootstrap dev window created" : "bootstrap main window created",
+    );
     if (!watchedPromise) {
       throw new Error("Expected startup readiness watcher to be registered.");
     }
@@ -81,7 +81,7 @@ describe("openInitialBackendWindow", () => {
     expect(options.setReadinessInFlight).not.toHaveBeenCalled();
   });
 
-  it("skips startup work when a window already exists", () => {
+  it("keeps observing readiness when a packaged window already exists", () => {
     const options = createOptions({
       hasExistingWindow: vi.fn(() => true),
     });
@@ -89,6 +89,7 @@ describe("openInitialBackendWindow", () => {
     openInitialBackendWindow(options);
 
     expect(options.createWindow).not.toHaveBeenCalled();
-    expect(options.waitForBackendWindowReady).not.toHaveBeenCalled();
+    expect(options.waitForBackendWindowReady).toHaveBeenCalledTimes(1);
+    expect(options.setReadinessInFlight).toHaveBeenCalledWith(expect.any(Promise));
   });
 });

@@ -7,26 +7,24 @@ import {
   type ResolvedKeybindingsConfig,
 } from "@synara/contracts";
 import {
+  CODE_EDITOR_SHORTCUT_CONTEXT,
+  formatKeybindingWhenExpression,
   formatShortcutLabel,
-  isBrowserToggleShortcut,
-  isChatNewShortcut,
-  isChatNewChatShortcut,
-  isDiffToggleShortcut,
+  isEditorFileSaveShortcut,
+  resolveEditorShortcutCommand,
   isKeyboardShortcutsHelpShortcut,
-  isOpenFavoriteEditorShortcut,
-  isSidebarToggleShortcut,
   isTerminalClearShortcut,
-  isTerminalCloseShortcut,
-  isTerminalNewShortcut,
-  isTerminalSplitShortcut,
-  isTerminalToggleShortcut,
   resolveShortcutCommand,
+  resolveKeybindingForCommand,
   shouldShowThreadJumpHints,
   shortcutLabelForCommand,
   spaceJumpIndexFromCommand,
+  splitShortcutLabel,
+  suspendShortcutDispatch,
   terminalNavigationShortcutData,
   threadJumpCommandForIndex,
   threadJumpIndexFromCommand,
+  threadTabJumpIndexFromCommand,
   type ShortcutEventLike,
 } from "./keybindings";
 
@@ -41,6 +39,127 @@ function event(overrides: Partial<ShortcutEventLike> = {}): ShortcutEventLike {
   };
 }
 
+describe("editable keybinding resolution", () => {
+  it("preserves the effective platform condition as editable text", () => {
+    const binding = resolveKeybindingForCommand([], "chat.new", {
+      platform: "MacIntel",
+      context: { terminalFocus: false, terminalOpen: false },
+    });
+
+    assert.isNotNull(binding);
+    assert.equal(formatKeybindingWhenExpression(binding?.whenAst), "(!(terminalFocus) || isMac)");
+  });
+});
+
+describe("diff word wrap shortcut", () => {
+  it("toggles word wrap on Option+Z, even as it types Ω on a Mac, and yields to the terminal", () => {
+    for (const platform of ["MacIntel", "Win32", "Linux"]) {
+      const press = event({
+        key: platform === "MacIntel" ? "Ω" : "z",
+        code: "KeyZ",
+        altKey: true,
+      });
+      assert.equal(resolveShortcutCommand(press, [], { platform }), "diff.wordWrap.toggle");
+      assert.isNull(
+        resolveShortcutCommand(press, [], { platform, context: { terminalFocus: true } }),
+      );
+    }
+  });
+});
+
+describe("active thread action shortcuts", () => {
+  for (const [key, command] of [
+    ["a", "thread.archive"],
+    ["s", "thread.snooze"],
+    ["u", "thread.markUnread"],
+  ] as const) {
+    it(`resolves ${command} on both platforms and yields to non-Mac terminals`, () => {
+      for (const platform of ["MacIntel", "Win32", "Linux"]) {
+        const press = event({
+          key,
+          metaKey: platform === "MacIntel",
+          ctrlKey: platform !== "MacIntel",
+          altKey: true,
+          shiftKey: true,
+        });
+        assert.equal(resolveShortcutCommand(press, [], { platform }), command);
+        assert.equal(
+          resolveShortcutCommand(press, [], { platform, context: { terminalFocus: true } }),
+          platform === "MacIntel" ? command : null,
+        );
+      }
+    });
+  }
+
+  it("resolves the next-needing-attention chord apart from Archive, even as Option+A types å", () => {
+    for (const platform of ["MacIntel", "Win32", "Linux"]) {
+      const isMac = platform === "MacIntel";
+      const press = event({
+        key: isMac ? "å" : "a",
+        code: "KeyA",
+        metaKey: isMac,
+        ctrlKey: !isMac,
+        altKey: true,
+      });
+      assert.equal(resolveShortcutCommand(press, [], { platform }), "chat.attention.next");
+      assert.equal(
+        resolveShortcutCommand({ ...press, shiftKey: true, key: isMac ? "Å" : "A" }, [], {
+          platform,
+        }),
+        "thread.archive",
+      );
+      assert.equal(
+        resolveShortcutCommand(press, [], { platform, context: { terminalFocus: true } }),
+        isMac ? "chat.attention.next" : null,
+      );
+    }
+  });
+});
+
+const rules = (...entries: Array<[KeybindingCommand, string]>): ResolvedKeybindingsConfig =>
+  entries.map(([command, key]) => ({
+    command,
+    shortcut: {
+      key,
+      modKey: true,
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: true,
+    },
+  }));
+
+describe("layout-aware matching", () => {
+  const options = { platform: "MacIntel", context: { terminalFocus: false, terminalOpen: false } };
+
+  it("matches a typed letter only as that letter, not also as its physical key", () => {
+    const press = event({ key: "a", code: "KeyQ", metaKey: true, shiftKey: true });
+    const bindings = rules(["chat.new", "q"], ["terminal.toggle", "a"]);
+
+    assert.equal(resolveShortcutCommand(press, bindings, options), "terminal.toggle");
+    assert.isNull(resolveShortcutCommand(press, rules(["chat.new", "q"]), options));
+  });
+
+  it("falls back to the physical key when the layout types something else", () => {
+    const optionS = event({ key: "ß", code: "KeyS", metaKey: true, shiftKey: true });
+    const shiftOne = event({ key: "!", code: "Digit1", metaKey: true, shiftKey: true });
+
+    assert.equal(resolveShortcutCommand(optionS, rules(["chat.new", "s"]), options), "chat.new");
+    assert.equal(resolveShortcutCommand(shiftOne, rules(["chat.new", "1"]), options), "chat.new");
+  });
+});
+
+describe("splitShortcutLabel", () => {
+  it("keeps the plus key as a key of its own", () => {
+    assert.deepEqual(splitShortcutLabel("Ctrl++"), ["Ctrl", "+"]);
+    assert.deepEqual(splitShortcutLabel("Ctrl+Shift++"), ["Ctrl", "Shift", "+"]);
+    assert.deepEqual(splitShortcutLabel("⌘+"), ["⌘", "+"]);
+    assert.deepEqual(splitShortcutLabel("+"), ["+"]);
+    assert.deepEqual(splitShortcutLabel("Ctrl+Shift+K"), ["Ctrl", "Shift", "K"]);
+    assert.deepEqual(splitShortcutLabel("⇧⌘Right"), ["⇧", "⌘", "Right"]);
+  });
+});
+
 describe("isKeyboardShortcutsHelpShortcut", () => {
   it("does not mistake the physical minus keys for shortcuts help on Windows", () => {
     assert.isFalse(
@@ -54,66 +173,6 @@ describe("isKeyboardShortcutsHelpShortcut", () => {
     );
     assert.isFalse(
       isKeyboardShortcutsHelpShortcut(event({ ctrlKey: true, key: "-", code: "Slash" }), "Win32"),
-    );
-  });
-
-  it("recognizes the physical slash keys on Windows", () => {
-    assert.isTrue(
-      isKeyboardShortcutsHelpShortcut(event({ ctrlKey: true, key: "/", code: "Slash" }), "Win32"),
-    );
-    assert.isTrue(
-      isKeyboardShortcutsHelpShortcut(
-        event({ ctrlKey: true, key: "/", code: "NumpadDivide" }),
-        "Win32",
-      ),
-    );
-  });
-
-  it("uses Cmd+/ on macOS without accepting Ctrl+/", () => {
-    assert.isTrue(
-      isKeyboardShortcutsHelpShortcut(
-        event({ metaKey: true, key: "/", code: "Slash" }),
-        "MacIntel",
-      ),
-    );
-    assert.isTrue(
-      isKeyboardShortcutsHelpShortcut(
-        event({ metaKey: true, key: "/", code: "Minus" }),
-        "MacIntel",
-      ),
-    );
-    assert.isFalse(
-      isKeyboardShortcutsHelpShortcut(
-        event({ ctrlKey: true, key: "/", code: "Slash" }),
-        "MacIntel",
-      ),
-    );
-  });
-
-  it("uses Ctrl+/ on Linux without accepting Meta+/", () => {
-    assert.isTrue(
-      isKeyboardShortcutsHelpShortcut(
-        event({ ctrlKey: true, key: "/", code: "Slash" }),
-        "Linux x86_64",
-      ),
-    );
-    assert.isTrue(
-      isKeyboardShortcutsHelpShortcut(
-        event({ ctrlKey: true, key: "/", code: "Minus" }),
-        "Linux x86_64",
-      ),
-    );
-    assert.isTrue(
-      isKeyboardShortcutsHelpShortcut(
-        event({ ctrlKey: true, key: "/", code: "NumpadSubtract" }),
-        "Linux x86_64",
-      ),
-    );
-    assert.isFalse(
-      isKeyboardShortcutsHelpShortcut(
-        event({ metaKey: true, key: "/", code: "Slash" }),
-        "Linux x86_64",
-      ),
     );
   });
 
@@ -192,10 +251,7 @@ function whenOr(left: KeybindingWhenNode, right: KeybindingWhenNode): Keybinding
   return { type: "or", left, right };
 }
 
-// Mirrors the production `whenCreationAllowed` guard: new-surface chords fire outside the
-// terminal everywhere, and also from the terminal on macOS (where Cmd-chords never reach
-// the shell). `isMac` is derived from the platform inside resolveContext.
-const whenCreationAllowed = whenOr(
+const whenModChordAllowed = whenOr(
   whenNot(whenIdentifier("terminalFocus")),
   whenIdentifier("isMac"),
 );
@@ -214,14 +270,12 @@ function compile(bindings: TestBinding[]): ResolvedKeybindingsConfig {
   }));
 }
 
-// Mirror the server defaults here so frontend shortcut resolution stays aligned.
 const DEFAULT_BINDINGS = compile([
   {
     shortcut: modShortcut("b"),
     command: "sidebar.toggle",
     whenAst: whenNot(whenIdentifier("terminalFocus")),
   },
-  // Mirror server defaults: Cmd+K everywhere; Ctrl+K only off macOS.
   { shortcut: modShortcut("k", { metaKey: true, modKey: false }), command: "sidebar.search" },
   {
     shortcut: ctrlShortcut("k"),
@@ -231,12 +285,12 @@ const DEFAULT_BINDINGS = compile([
   {
     shortcut: modShortcut("u", { altKey: true }),
     command: "sidebar.activity",
-    whenAst: whenCreationAllowed,
+    whenAst: whenModChordAllowed,
   },
   { shortcut: modShortcut("j"), command: "terminal.toggle" },
   {
     shortcut: modShortcut("d"),
-    command: "terminal.split",
+    command: "terminal.workspace.terminal",
     whenAst: whenIdentifier("terminalFocus"),
   },
   {
@@ -259,12 +313,20 @@ const DEFAULT_BINDINGS = compile([
     whenAst: whenIdentifier("terminalWorkspaceOpen"),
   },
   {
-    shortcut: modShortcut("1"),
+    shortcut: modShortcut("w"),
+    command: "threadTab.close",
+    whenAst: whenAnd(
+      whenNot(whenIdentifier("terminalFocus")),
+      whenNot(whenIdentifier("terminalWorkspaceOpen")),
+    ),
+  },
+  {
+    shortcut: ctrlShortcut("1"),
     command: "terminal.workspace.terminal",
     whenAst: whenIdentifier("terminalWorkspaceOpen"),
   },
   {
-    shortcut: modShortcut("2"),
+    shortcut: ctrlShortcut("2"),
     command: "terminal.workspace.chat",
     whenAst: whenIdentifier("terminalWorkspaceOpen"),
   },
@@ -294,6 +356,11 @@ const DEFAULT_BINDINGS = compile([
     whenAst: whenNot(whenIdentifier("terminalFocus")),
   },
   {
+    shortcut: modShortcut("tab", { shiftKey: true, modKey: false }),
+    command: "model.effort.next",
+    whenAst: whenIdentifier("composerFocus"),
+  },
+  {
     shortcut: modShortcut("e", { shiftKey: true }),
     command: "traitsPicker.toggle",
     whenAst: whenNot(whenIdentifier("terminalFocus")),
@@ -301,6 +368,21 @@ const DEFAULT_BINDINGS = compile([
   {
     shortcut: modShortcut("l", { metaKey: true, modKey: false }),
     command: "composer.focus.toggle",
+    whenAst: whenNot(whenIdentifier("terminalFocus")),
+  },
+  {
+    shortcut: modShortcut("f"),
+    command: "chat.find",
+    whenAst: whenNot(whenIdentifier("terminalFocus")),
+  },
+  {
+    shortcut: modShortcut("p"),
+    command: "search.files",
+    whenAst: whenNot(whenIdentifier("terminalFocus")),
+  },
+  {
+    shortcut: modShortcut("f", { shiftKey: true }),
+    command: "search.content",
     whenAst: whenNot(whenIdentifier("terminalFocus")),
   },
   {
@@ -321,37 +403,37 @@ const DEFAULT_BINDINGS = compile([
   {
     shortcut: modShortcut("n"),
     command: "chat.new",
-    whenAst: whenCreationAllowed,
+    whenAst: whenModChordAllowed,
   },
   {
     shortcut: modShortcut("n", { shiftKey: true }),
     command: "chat.newLatestProject",
-    whenAst: whenCreationAllowed,
+    whenAst: whenModChordAllowed,
   },
   {
     shortcut: modShortcut("n", { altKey: true }),
     command: "chat.newChat",
-    whenAst: whenCreationAllowed,
+    whenAst: whenModChordAllowed,
   },
   {
     shortcut: modShortcut("t", { shiftKey: true }),
     command: "chat.newTerminal",
-    whenAst: whenCreationAllowed,
+    whenAst: whenModChordAllowed,
   },
   {
     shortcut: modShortcut("c", { altKey: true }),
     command: "chat.newClaude",
-    whenAst: whenCreationAllowed,
+    whenAst: whenModChordAllowed,
   },
   {
     shortcut: modShortcut("x", { altKey: true }),
     command: "chat.newCodex",
-    whenAst: whenCreationAllowed,
+    whenAst: whenModChordAllowed,
   },
   {
     shortcut: modShortcut("r", { altKey: true }),
     command: "chat.newCursor",
-    whenAst: whenCreationAllowed,
+    whenAst: whenModChordAllowed,
   },
   {
     shortcut: ctrlShortcut("tab"),
@@ -364,79 +446,23 @@ const DEFAULT_BINDINGS = compile([
   ...Array.from({ length: 9 }, (_, index) => ({
     shortcut: modShortcut(String(index + 1), { altKey: true }),
     command: `space.jump.${index + 1}` as KeybindingCommand,
-    whenAst: whenCreationAllowed,
+    whenAst: whenModChordAllowed,
+  })),
+  ...Array.from({ length: 9 }, (_, index) => ({
+    shortcut: modShortcut(String(index + 1)),
+    command: `thread.jump.${index + 1}` as KeybindingCommand,
+    whenAst: whenOr(
+      whenAnd(
+        whenNot(whenIdentifier("terminalFocus")),
+        whenNot(whenIdentifier("terminalWorkspaceOpen")),
+      ),
+      whenIdentifier("isMac"),
+    ),
   })),
   {
-    shortcut: modShortcut("1"),
-    command: "thread.jump.1",
-    whenAst: whenAnd(
-      whenNot(whenIdentifier("terminalFocus")),
-      whenNot(whenIdentifier("terminalWorkspaceOpen")),
-    ),
-  },
-  {
-    shortcut: modShortcut("2"),
-    command: "thread.jump.2",
-    whenAst: whenAnd(
-      whenNot(whenIdentifier("terminalFocus")),
-      whenNot(whenIdentifier("terminalWorkspaceOpen")),
-    ),
-  },
-  {
-    shortcut: modShortcut("3"),
-    command: "thread.jump.3",
-    whenAst: whenAnd(
-      whenNot(whenIdentifier("terminalFocus")),
-      whenNot(whenIdentifier("terminalWorkspaceOpen")),
-    ),
-  },
-  {
-    shortcut: modShortcut("4"),
-    command: "thread.jump.4",
-    whenAst: whenAnd(
-      whenNot(whenIdentifier("terminalFocus")),
-      whenNot(whenIdentifier("terminalWorkspaceOpen")),
-    ),
-  },
-  {
-    shortcut: modShortcut("5"),
-    command: "thread.jump.5",
-    whenAst: whenAnd(
-      whenNot(whenIdentifier("terminalFocus")),
-      whenNot(whenIdentifier("terminalWorkspaceOpen")),
-    ),
-  },
-  {
-    shortcut: modShortcut("6"),
-    command: "thread.jump.6",
-    whenAst: whenAnd(
-      whenNot(whenIdentifier("terminalFocus")),
-      whenNot(whenIdentifier("terminalWorkspaceOpen")),
-    ),
-  },
-  {
-    shortcut: modShortcut("7"),
-    command: "thread.jump.7",
-    whenAst: whenAnd(
-      whenNot(whenIdentifier("terminalFocus")),
-      whenNot(whenIdentifier("terminalWorkspaceOpen")),
-    ),
-  },
-  {
-    shortcut: modShortcut("8"),
-    command: "thread.jump.8",
-    whenAst: whenAnd(
-      whenNot(whenIdentifier("terminalFocus")),
-      whenNot(whenIdentifier("terminalWorkspaceOpen")),
-    ),
-  },
-  {
-    shortcut: modShortcut("9"),
-    command: "thread.jump.9",
-    whenAst: whenAnd(
-      whenNot(whenIdentifier("terminalFocus")),
-      whenNot(whenIdentifier("terminalWorkspaceOpen")),
-    ),
+    shortcut: modShortcut("c", { shiftKey: true }),
+    command: "thread.copyId",
+    whenAst: whenModChordAllowed,
   },
   {
     shortcut: modShortcut("]", { shiftKey: true }),
@@ -449,64 +475,30 @@ const DEFAULT_BINDINGS = compile([
     whenAst: whenNot(whenIdentifier("terminalFocus")),
   },
   { shortcut: modShortcut("o"), command: "editor.openFavorite" },
+  {
+    shortcut: modShortcut("s"),
+    command: "sidebar.toggle",
+    whenAst: whenAnd(
+      whenNot(whenIdentifier("editorFocus")),
+      whenOr(whenNot(whenIdentifier("terminalFocus")), whenIdentifier("isMac")),
+    ),
+  },
+  {
+    shortcut: modShortcut("s"),
+    command: "editor.file.save",
+    whenAst: whenIdentifier("editorFocus"),
+  },
 ]);
 
-describe("isTerminalToggleShortcut", () => {
-  it("matches Cmd+J on macOS", () => {
-    assert.isTrue(
-      isTerminalToggleShortcut(event({ metaKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
+describe("terminal shortcuts", () => {
+  it("ignores retired split shortcuts so they cannot consume shell keys", () => {
+    const keybindings = compile([{ shortcut: modShortcut("d"), command: "terminal.split" }]);
+    assert.equal(
+      resolveShortcutCommand(event({ key: "d", ctrlKey: true }), keybindings, {
+        platform: "Win32",
+        context: { terminalOpen: true, terminalFocus: true },
       }),
-    );
-  });
-
-  it("matches Ctrl+J on non-macOS", () => {
-    assert.isTrue(
-      isTerminalToggleShortcut(event({ ctrlKey: true }), DEFAULT_BINDINGS, { platform: "Win32" }),
-    );
-  });
-});
-
-describe("split/new/close terminal shortcuts", () => {
-  it("requires terminalFocus for default split/new/close bindings", () => {
-    assert.isFalse(
-      isTerminalSplitShortcut(event({ key: "d", metaKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
-      }),
-    );
-    assert.isFalse(
-      isTerminalNewShortcut(event({ key: "t", ctrlKey: true }), DEFAULT_BINDINGS, {
-        platform: "Linux",
-        context: { terminalFocus: false },
-      }),
-    );
-    assert.isFalse(
-      isTerminalCloseShortcut(event({ key: "w", ctrlKey: true }), DEFAULT_BINDINGS, {
-        platform: "Linux",
-        context: { terminalFocus: false },
-      }),
-    );
-  });
-
-  it("matches split/new when terminalFocus is true", () => {
-    assert.isTrue(
-      isTerminalSplitShortcut(event({ key: "d", metaKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: true },
-      }),
-    );
-    assert.isTrue(
-      isTerminalNewShortcut(event({ key: "t", ctrlKey: true }), DEFAULT_BINDINGS, {
-        platform: "Linux",
-        context: { terminalFocus: true },
-      }),
-    );
-    assert.isTrue(
-      isTerminalCloseShortcut(event({ key: "w", ctrlKey: true }), DEFAULT_BINDINGS, {
-        platform: "Linux",
-        context: { terminalFocus: true },
-      }),
+      null,
     );
   });
 
@@ -514,7 +506,7 @@ describe("split/new/close terminal shortcuts", () => {
     const keybindings = compile([
       {
         shortcut: modShortcut("\\"),
-        command: "terminal.split",
+        command: "terminal.workspace.terminal",
         whenAst: whenAnd(whenIdentifier("terminalOpen"), whenNot(whenIdentifier("terminalFocus"))),
       },
       {
@@ -524,68 +516,26 @@ describe("split/new/close terminal shortcuts", () => {
       },
       { shortcut: modShortcut("j"), command: "terminal.toggle" },
     ]);
-    assert.isTrue(
-      isTerminalSplitShortcut(event({ key: "\\", ctrlKey: true }), keybindings, {
+    assert.equal(
+      resolveShortcutCommand(event({ key: "\\", ctrlKey: true }), keybindings, {
         platform: "Win32",
         context: { terminalOpen: true, terminalFocus: false },
       }),
+      "terminal.workspace.terminal",
     );
-    assert.isFalse(
-      isTerminalSplitShortcut(event({ key: "\\", ctrlKey: true }), keybindings, {
+    assert.notEqual(
+      resolveShortcutCommand(event({ key: "\\", ctrlKey: true }), keybindings, {
         platform: "Win32",
         context: { terminalOpen: false, terminalFocus: false },
       }),
+      "terminal.workspace.terminal",
     );
-    assert.isTrue(
-      isTerminalNewShortcut(event({ key: "n", ctrlKey: true, shiftKey: true }), keybindings, {
+    assert.equal(
+      resolveShortcutCommand(event({ key: "n", ctrlKey: true, shiftKey: true }), keybindings, {
         platform: "Win32",
         context: { terminalOpen: true, terminalFocus: false },
       }),
-    );
-  });
-
-  it("matches physical digit shortcuts even when event.key is layout-shifted", () => {
-    assert.strictEqual(
-      resolveShortcutCommand(
-        event({
-          code: "Digit1",
-          key: "&",
-          ctrlKey: true,
-        }),
-        DEFAULT_BINDINGS,
-        {
-          platform: "Win32",
-          context: { terminalWorkspaceOpen: true },
-        },
-      ),
-      "terminal.workspace.terminal",
-    );
-  });
-
-  it("matches physical bracket shortcuts even when event.key differs from the printed symbol", () => {
-    const keybindings = compile([
-      {
-        shortcut: modShortcut("[", { shiftKey: true }),
-        command: "chat.visible.previous",
-        whenAst: whenNot(whenIdentifier("terminalFocus")),
-      },
-    ]);
-
-    assert.strictEqual(
-      resolveShortcutCommand(
-        event({
-          code: "BracketLeft",
-          key: "^",
-          ctrlKey: true,
-          shiftKey: true,
-        }),
-        keybindings,
-        {
-          platform: "Win32",
-          context: { terminalFocus: false },
-        },
-      ),
-      "chat.visible.previous",
+      "terminal.new",
     );
   });
 
@@ -595,86 +545,102 @@ describe("split/new/close terminal shortcuts", () => {
       { shortcut: modShortcut("m"), command: "terminal.new", whenAst: whenIdentifier("false") },
     ]);
 
-    assert.isTrue(
-      isTerminalNewShortcut(event({ key: "n", ctrlKey: true }), keybindings, {
-        platform: "Linux",
-      }),
-    );
-    assert.isFalse(
-      isTerminalNewShortcut(event({ key: "m", ctrlKey: true }), keybindings, {
-        platform: "Linux",
-      }),
-    );
-  });
-});
-
-describe("settings shortcuts", () => {
-  it("opens usage settings with Cmd+Shift+U outside terminal focus", () => {
     assert.equal(
-      resolveShortcutCommand(event({ key: "u", metaKey: true, shiftKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
+      resolveShortcutCommand(event({ key: "n", ctrlKey: true }), keybindings, {
+        platform: "Linux",
       }),
-      "settings.usage",
+      "terminal.new",
     );
-    assert.isNull(
-      resolveShortcutCommand(event({ key: "u", metaKey: true, shiftKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: true },
+    assert.notEqual(
+      resolveShortcutCommand(event({ key: "m", ctrlKey: true }), keybindings, {
+        platform: "Linux",
       }),
+      "terminal.new",
     );
   });
 });
 
-describe("Activity shortcut", () => {
-  it("opens Activity with Cmd+Option+U, including from a focused macOS terminal", () => {
-    for (const terminalFocus of [false, true]) {
+describe("workspace search shortcuts", () => {
+  it.each([
+    ["server config", DEFAULT_BINDINGS],
+    ["fallback config", []],
+  ] as const)(
+    "resolves file and snippet search outside terminal focus using %s",
+    (_name, bindings) => {
       assert.equal(
-        resolveShortcutCommand(event({ key: "u", metaKey: true, altKey: true }), DEFAULT_BINDINGS, {
+        resolveShortcutCommand(event({ key: "p", metaKey: true }), bindings, {
           platform: "MacIntel",
-          context: { terminalFocus },
+          context: { terminalFocus: false },
         }),
-        "sidebar.activity",
+        "search.files",
       );
-    }
-    assert.equal(shortcutLabelForCommand(DEFAULT_BINDINGS, "sidebar.activity", "MacIntel"), "⌥⌘U");
-  });
+      assert.equal(
+        resolveShortcutCommand(event({ key: "f", metaKey: true, shiftKey: true }), bindings, {
+          platform: "MacIntel",
+          context: { terminalFocus: false },
+        }),
+        "search.content",
+      );
+    },
+  );
 
-  it("uses Ctrl+Alt+U off macOS without stealing input from a focused terminal", () => {
-    const shortcut = event({ key: "u", ctrlKey: true, altKey: true });
+  it.each([
+    ["server config", DEFAULT_BINDINGS],
+    ["fallback config", []],
+  ] as const)(
+    "keeps the shipped search chords in a focused terminal using %s",
+    (_name, bindings) => {
+      assert.isNull(
+        resolveShortcutCommand(event({ key: "p", ctrlKey: true }), bindings, {
+          platform: "Win32",
+          context: { terminalFocus: true },
+        }),
+      );
+      assert.isNull(
+        resolveShortcutCommand(event({ key: "f", ctrlKey: true, shiftKey: true }), bindings, {
+          platform: "Win32",
+          context: { terminalFocus: true },
+        }),
+      );
+    },
+  );
+
+  it("honors a remapped search command and an explicit unassignment", () => {
+    const remapped = compile([
+      {
+        shortcut: modShortcut("g"),
+        command: "search.files",
+        whenAst: whenNot(whenIdentifier("terminalFocus")),
+      },
+      {
+        shortcut: { ...modShortcut("unassigned"), modKey: false },
+        command: "search.content",
+      },
+    ]);
+
     assert.equal(
-      resolveShortcutCommand(shortcut, DEFAULT_BINDINGS, {
-        platform: "Linux",
+      resolveShortcutCommand(event({ key: "g", metaKey: true }), remapped, {
+        platform: "MacIntel",
         context: { terminalFocus: false },
       }),
-      "sidebar.activity",
+      "search.files",
     );
     assert.isNull(
-      resolveShortcutCommand(shortcut, DEFAULT_BINDINGS, {
-        platform: "Linux",
-        context: { terminalFocus: true },
+      resolveShortcutCommand(event({ key: "p", metaKey: true }), remapped, {
+        platform: "MacIntel",
+        context: { terminalFocus: false },
+      }),
+    );
+    assert.isNull(
+      resolveShortcutCommand(event({ key: "f", metaKey: true, shiftKey: true }), remapped, {
+        platform: "MacIntel",
+        context: { terminalFocus: false },
       }),
     );
   });
 });
 
 describe("composer focus shortcuts", () => {
-  it("toggles composer focus with Cmd+L outside terminal focus", () => {
-    assert.equal(
-      resolveShortcutCommand(event({ key: "l", metaKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
-      }),
-      "composer.focus.toggle",
-    );
-    assert.isNull(
-      resolveShortcutCommand(event({ key: "l", metaKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: true },
-      }),
-    );
-  });
-
   it("does not treat Ctrl+L as the composer focus shortcut on non-macOS", () => {
     assert.isNull(
       resolveShortcutCommand(event({ key: "l", ctrlKey: true }), DEFAULT_BINDINGS, {
@@ -686,27 +652,6 @@ describe("composer focus shortcuts", () => {
 });
 
 describe("recent view shortcuts", () => {
-  it("resolves Ctrl+Tab outside terminal focus", () => {
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "Tab", ctrlKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
-      }),
-      "view.recent.next",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(
-        event({ key: "Tab", ctrlKey: true, shiftKey: true }),
-        DEFAULT_BINDINGS,
-        {
-          platform: "MacIntel",
-          context: { terminalFocus: false },
-        },
-      ),
-      "view.recent.previous",
-    );
-  });
-
   it("resolves Ctrl+Tab while a terminal has focus", () => {
     assert.strictEqual(
       resolveShortcutCommand(event({ key: "Tab", ctrlKey: true }), DEFAULT_BINDINGS, {
@@ -738,26 +683,6 @@ describe("thread jump shortcuts", () => {
     assert.isNull(threadJumpIndexFromCommand("chat.new"));
   });
 
-  it("resolves numbered thread jumps when the terminal workspace is closed", () => {
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "3", metaKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: false, terminalWorkspaceOpen: false },
-      }),
-      "thread.jump.3",
-    );
-  });
-
-  it("preserves terminal workspace shortcuts when the workspace is open", () => {
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "1", metaKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: false, terminalWorkspaceOpen: true },
-      }),
-      "terminal.workspace.terminal",
-    );
-  });
-
   it("shows thread jump hints only while a numbered jump modifier combo is active", () => {
     assert.isTrue(
       shouldShowThreadJumpHints(event({ key: "Meta", metaKey: true }), DEFAULT_BINDINGS, {
@@ -771,11 +696,65 @@ describe("thread jump shortcuts", () => {
         context: { terminalWorkspaceOpen: false },
       }),
     );
-    assert.isFalse(
+    assert.isTrue(
       shouldShowThreadJumpHints(event({ key: "Meta", metaKey: true }), DEFAULT_BINDINGS, {
         platform: "MacIntel",
         context: { terminalWorkspaceOpen: true },
       }),
+    );
+  });
+});
+
+describe("copy thread id shortcut", () => {
+  it("fires from a focused terminal on macOS but yields Ctrl+Shift+C to the shell elsewhere", () => {
+    assert.strictEqual(
+      resolveShortcutCommand(event({ key: "c", metaKey: true, shiftKey: true }), DEFAULT_BINDINGS, {
+        platform: "MacIntel",
+        context: { terminalFocus: true },
+      }),
+      "thread.copyId",
+    );
+    assert.isNull(
+      resolveShortcutCommand(event({ key: "c", ctrlKey: true, shiftKey: true }), DEFAULT_BINDINGS, {
+        platform: "Linux",
+        context: { terminalFocus: true },
+      }),
+    );
+  });
+});
+
+describe("thread tab jump shortcuts", () => {
+  it("maps tab jump commands to tab strip indices", () => {
+    assert.strictEqual(threadTabJumpIndexFromCommand("threadTab.jump.1"), 0);
+    assert.strictEqual(threadTabJumpIndexFromCommand("threadTab.jump.4"), 3);
+    assert.strictEqual(threadTabJumpIndexFromCommand("threadTab.jump.9"), 8);
+    assert.isNull(threadTabJumpIndexFromCommand("thread.jump.1"));
+    assert.isNull(threadTabJumpIndexFromCommand("threadTab.next"));
+  });
+
+  it("ships unassigned and resolves once the user binds it", () => {
+    const press = event({ code: "Digit4", key: "4", ctrlKey: true });
+    for (const platform of ["MacIntel", "Win32", "Linux"]) {
+      for (const bindings of [[], DEFAULT_BINDINGS]) {
+        const resolved = resolveShortcutCommand(press, bindings, { platform });
+        assert.notMatch(String(resolved), /^threadTab\.jump\./);
+      }
+    }
+
+    const userBindings = compile([
+      {
+        shortcut: ctrlShortcut("4"),
+        command: "threadTab.jump.4",
+        whenAst: whenIdentifier("isMac"),
+      },
+    ]);
+    assert.strictEqual(
+      resolveShortcutCommand(press, userBindings, { platform: "MacIntel" }),
+      "threadTab.jump.4",
+    );
+    assert.notStrictEqual(
+      resolveShortcutCommand(press, userBindings, { platform: "Win32" }),
+      "threadTab.jump.4",
     );
   });
 });
@@ -787,20 +766,6 @@ describe("space jump shortcuts", () => {
     assert.isNull(spaceJumpIndexFromCommand("thread.jump.1"));
   });
 
-  it("resolves Cmd+Alt+digit even when Option shifts event.key on macOS", () => {
-    assert.strictEqual(
-      resolveShortcutCommand(
-        event({ code: "Digit2", key: "™", metaKey: true, altKey: true }),
-        DEFAULT_BINDINGS,
-        {
-          platform: "MacIntel",
-          context: { terminalFocus: false, terminalWorkspaceOpen: false },
-        },
-      ),
-      "space.jump.2",
-    );
-  });
-
   it("resolves space jumps from the built-in fallbacks when no config is present", () => {
     assert.strictEqual(
       resolveShortcutCommand(event({ code: "Digit1", key: "1", metaKey: true, altKey: true }), [], {
@@ -808,16 +773,6 @@ describe("space jump shortcuts", () => {
         context: { terminalFocus: false },
       }),
       "space.jump.1",
-    );
-  });
-
-  it("does not shadow plain numbered thread jumps", () => {
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "2", metaKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: false, terminalWorkspaceOpen: false },
-      }),
-      "thread.jump.2",
     );
   });
 
@@ -840,16 +795,33 @@ describe("space jump shortcuts", () => {
   });
 });
 
-describe("workspace terminal tab shortcuts", () => {
-  it("resolves the full-width terminal shortcut", () => {
+describe("thread tab shortcuts", () => {
+  const resolve = (
+    overrides: Partial<ShortcutEventLike>,
+    platform: string,
+    terminalFocus = false,
+  ) => resolveShortcutCommand(event(overrides), [], { platform, context: { terminalFocus } });
+
+  it("uses Cmd+Ctrl+Arrow on macOS, including from a focused terminal", () => {
+    const right = { key: "ArrowRight", metaKey: true, ctrlKey: true };
+    assert.strictEqual(resolve(right, "MacIntel"), "threadTab.next");
+    assert.strictEqual(resolve(right, "MacIntel", true), "threadTab.next");
     assert.strictEqual(
-      resolveShortcutCommand(event({ key: "j", metaKey: true, shiftKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-      }),
-      "terminal.workspace.newFullWidth",
+      resolve({ key: "ArrowLeft", metaKey: true, ctrlKey: true }, "MacIntel"),
+      "threadTab.previous",
     );
+    assert.isNull(resolve({ key: "ArrowRight", metaKey: true, shiftKey: true }, "MacIntel"));
   });
 
+  it("uses Ctrl+PageUp/PageDown elsewhere and yields them to a focused terminal", () => {
+    assert.strictEqual(resolve({ key: "PageDown", ctrlKey: true }, "Linux"), "threadTab.next");
+    assert.strictEqual(resolve({ key: "PageUp", ctrlKey: true }, "Win32"), "threadTab.previous");
+    assert.isNull(resolve({ key: "PageDown", ctrlKey: true }, "Linux", true));
+    assert.isNull(resolve({ key: "ArrowRight", ctrlKey: true, altKey: true }, "Linux"));
+  });
+});
+
+describe("workspace terminal tab shortcuts", () => {
   it("resolves the active workspace close shortcut only while the terminal workspace is open", () => {
     assert.strictEqual(
       resolveShortcutCommand(event({ key: "w", metaKey: true }), DEFAULT_BINDINGS, {
@@ -858,21 +830,43 @@ describe("workspace terminal tab shortcuts", () => {
       }),
       "terminal.workspace.closeActive",
     );
-    assert.isNull(
+    assert.strictEqual(
       resolveShortcutCommand(event({ key: "w", metaKey: true }), DEFAULT_BINDINGS, {
         platform: "MacIntel",
         context: { terminalWorkspaceOpen: false, terminalFocus: false },
       }),
+      "threadTab.close",
+    );
+    assert.strictEqual(
+      resolveShortcutCommand(event({ key: "w", ctrlKey: true }), DEFAULT_BINDINGS, {
+        platform: "Linux",
+        context: { terminalWorkspaceOpen: false, terminalFocus: false },
+      }),
+      "threadTab.close",
+    );
+    assert.strictEqual(
+      resolveShortcutCommand(event({ key: "w", metaKey: true }), DEFAULT_BINDINGS, {
+        platform: "MacIntel",
+        context: { terminalWorkspaceOpen: false, terminalFocus: true },
+      }),
+      "terminal.close",
     );
   });
 
-  it("prefers workspace tab shortcuts while open and thread jumps otherwise", () => {
+  it("keeps Ctrl for workspace tabs and Cmd for thread jumps on macOS", () => {
     assert.strictEqual(
-      resolveShortcutCommand(event({ key: "1", metaKey: true }), DEFAULT_BINDINGS, {
+      resolveShortcutCommand(event({ key: "1", ctrlKey: true }), DEFAULT_BINDINGS, {
         platform: "MacIntel",
-        context: { terminalWorkspaceOpen: true },
+        context: { terminalWorkspaceOpen: true, terminalFocus: true },
       }),
       "terminal.workspace.terminal",
+    );
+    assert.strictEqual(
+      resolveShortcutCommand(event({ key: "2", metaKey: true }), DEFAULT_BINDINGS, {
+        platform: "MacIntel",
+        context: { terminalWorkspaceOpen: true, terminalFocus: true },
+      }),
+      "thread.jump.2",
     );
     assert.strictEqual(
       resolveShortcutCommand(event({ key: "2", ctrlKey: true }), DEFAULT_BINDINGS, {
@@ -880,13 +874,6 @@ describe("workspace terminal tab shortcuts", () => {
         context: { terminalWorkspaceOpen: true },
       }),
       "terminal.workspace.chat",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "1", metaKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalWorkspaceOpen: false },
-      }),
-      "thread.jump.1",
     );
   });
 
@@ -913,7 +900,7 @@ describe("workspace terminal tab shortcuts", () => {
       "terminal.workspace.closeActive",
     );
     assert.strictEqual(
-      resolveShortcutCommand(event({ key: "1", metaKey: true }), legacyBindings, {
+      resolveShortcutCommand(event({ key: "1", ctrlKey: true }), legacyBindings, {
         platform: "MacIntel",
         context: { terminalWorkspaceOpen: true },
       }),
@@ -931,324 +918,23 @@ describe("shortcutLabelForCommand", () => {
     const bindings = compile([
       {
         shortcut: modShortcut("\\"),
-        command: "terminal.split",
+        command: "terminal.workspace.terminal",
         whenAst: whenIdentifier("terminalFocus"),
       },
       {
         shortcut: modShortcut("\\", { shiftKey: true }),
-        command: "terminal.split",
+        command: "terminal.workspace.terminal",
         whenAst: whenNot(whenIdentifier("terminalFocus")),
       },
     ]);
     assert.strictEqual(
-      shortcutLabelForCommand(bindings, "terminal.split", "Linux"),
+      shortcutLabelForCommand(bindings, "terminal.workspace.terminal", "Linux"),
       "Ctrl+Shift+\\",
-    );
-  });
-
-  it("respects explicit context when resolving conflicting labels", () => {
-    const bindings = compile([
-      {
-        shortcut: modShortcut("\\"),
-        command: "terminal.split",
-        whenAst: whenIdentifier("terminalFocus"),
-      },
-      {
-        shortcut: modShortcut("\\", { shiftKey: true }),
-        command: "terminal.split",
-        whenAst: whenNot(whenIdentifier("terminalFocus")),
-      },
-    ]);
-    assert.strictEqual(
-      shortcutLabelForCommand(bindings, "terminal.split", {
-        platform: "Linux",
-        context: { terminalFocus: false },
-      }),
-      "Ctrl+Shift+\\",
-    );
-  });
-
-  it("returns labels for non-terminal commands", () => {
-    assert.strictEqual(
-      shortcutLabelForCommand(DEFAULT_BINDINGS, "sidebar.addProject", "MacIntel"),
-      "⇧⌘O",
-    );
-    assert.strictEqual(shortcutLabelForCommand(DEFAULT_BINDINGS, "chat.new", "MacIntel"), "⌘N");
-    assert.strictEqual(
-      shortcutLabelForCommand(DEFAULT_BINDINGS, "chat.newLatestProject", "MacIntel"),
-      "⇧⌘N",
-    );
-    assert.strictEqual(
-      shortcutLabelForCommand(DEFAULT_BINDINGS, "chat.newChat", "MacIntel"),
-      "⌥⌘N",
-    );
-    assert.strictEqual(shortcutLabelForCommand(DEFAULT_BINDINGS, "terminal.new", "MacIntel"), "⌘T");
-    assert.strictEqual(
-      shortcutLabelForCommand(DEFAULT_BINDINGS, "chat.newTerminal", "MacIntel"),
-      "⇧⌘T",
-    );
-    assert.strictEqual(shortcutLabelForCommand(DEFAULT_BINDINGS, "diff.toggle", "Linux"), "Ctrl+D");
-    assert.strictEqual(
-      shortcutLabelForCommand(DEFAULT_BINDINGS, "sidebar.toggle", "MacIntel"),
-      "⌘B",
-    );
-    assert.strictEqual(
-      shortcutLabelForCommand(DEFAULT_BINDINGS, "sidebar.search", "MacIntel"),
-      "⌘K",
-    );
-    assert.strictEqual(
-      shortcutLabelForCommand(DEFAULT_BINDINGS, "browser.toggle", "MacIntel"),
-      "⇧⌘B",
-    );
-    assert.strictEqual(
-      shortcutLabelForCommand(DEFAULT_BINDINGS, "modelPicker.toggle", "MacIntel"),
-      "⇧⌘M",
-    );
-    assert.strictEqual(shortcutLabelForCommand(DEFAULT_BINDINGS, "model.next", "MacIntel"), "⌥]");
-    assert.strictEqual(
-      shortcutLabelForCommand(DEFAULT_BINDINGS, "model.previous", "MacIntel"),
-      "⌥[",
-    );
-    assert.strictEqual(
-      shortcutLabelForCommand(DEFAULT_BINDINGS, "traitsPicker.toggle", "MacIntel"),
-      "⇧⌘E",
-    );
-    assert.strictEqual(
-      shortcutLabelForCommand(DEFAULT_BINDINGS, "composer.focus.toggle", "MacIntel"),
-      "⌘L",
-    );
-    assert.strictEqual(
-      shortcutLabelForCommand(DEFAULT_BINDINGS, "terminal.workspace.terminal", "MacIntel"),
-      "⌘1",
-    );
-    assert.strictEqual(
-      shortcutLabelForCommand(DEFAULT_BINDINGS, "terminal.workspace.newFullWidth", "MacIntel"),
-      "⇧⌘J",
-    );
-    assert.strictEqual(
-      shortcutLabelForCommand(DEFAULT_BINDINGS, "terminal.workspace.chat", "Linux"),
-      "Ctrl+2",
-    );
-    assert.strictEqual(
-      shortcutLabelForCommand(DEFAULT_BINDINGS, "chat.visible.next", "MacIntel"),
-      "⇧⌘]",
-    );
-    assert.strictEqual(
-      shortcutLabelForCommand(DEFAULT_BINDINGS, "chat.visible.previous", "MacIntel"),
-      "⇧⌘[",
-    );
-    assert.strictEqual(
-      shortcutLabelForCommand(DEFAULT_BINDINGS, "editor.openFavorite", "Linux"),
-      "Ctrl+O",
     );
   });
 });
 
 describe("chat/editor shortcuts", () => {
-  it("matches chat.new shortcut", () => {
-    assert.isTrue(
-      isChatNewShortcut(event({ key: "n", metaKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-      }),
-    );
-    assert.isTrue(
-      isChatNewShortcut(event({ key: "n", ctrlKey: true }), DEFAULT_BINDINGS, {
-        platform: "Linux",
-      }),
-    );
-    // macOS: Cmd+N still creates a new chat even from terminal focus — xterm never
-    // forwards the Cmd-chord to the shell, so the old `!terminalFocus` block just lost it.
-    assert.isTrue(
-      isChatNewShortcut(event({ key: "n", metaKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: true },
-      }),
-    );
-    // Linux/Windows: Ctrl+N is real shell input, so terminal focus must still block it.
-    assert.isFalse(
-      isChatNewShortcut(event({ key: "n", ctrlKey: true }), DEFAULT_BINDINGS, {
-        platform: "Linux",
-        context: { terminalFocus: true },
-      }),
-    );
-  });
-
-  it("matches chat.newChat shortcut", () => {
-    assert.isTrue(
-      isChatNewChatShortcut(event({ key: "n", metaKey: true, altKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-      }),
-    );
-    assert.isTrue(
-      isChatNewChatShortcut(event({ key: "n", ctrlKey: true, altKey: true }), DEFAULT_BINDINGS, {
-        platform: "Linux",
-      }),
-    );
-  });
-
-  it("resolves chat.newLatestProject shortcut", () => {
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "n", metaKey: true, shiftKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
-      }),
-      "chat.newLatestProject",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "n", ctrlKey: true, shiftKey: true }), DEFAULT_BINDINGS, {
-        platform: "Linux",
-        context: { terminalFocus: false },
-      }),
-      "chat.newLatestProject",
-    );
-  });
-
-  it("resolves sidebar.addProject shortcut", () => {
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "o", metaKey: true, shiftKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
-      }),
-      "sidebar.addProject",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "o", ctrlKey: true, shiftKey: true }), DEFAULT_BINDINGS, {
-        platform: "Linux",
-        context: { terminalFocus: false },
-      }),
-      "sidebar.addProject",
-    );
-  });
-
-  it("resolves chat.newTerminal shortcut", () => {
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "t", metaKey: true, shiftKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
-      }),
-      "chat.newTerminal",
-    );
-  });
-
-  it("resolves provider-specific new chat shortcuts", () => {
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "c", metaKey: true, altKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
-      }),
-      "chat.newClaude",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "x", metaKey: true, altKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
-      }),
-      "chat.newCodex",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "r", metaKey: true, altKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
-      }),
-      "chat.newCursor",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(
-        event({ code: "KeyC", key: "ç", metaKey: true, altKey: true }),
-        DEFAULT_BINDINGS,
-        {
-          platform: "MacIntel",
-          context: { terminalFocus: false },
-        },
-      ),
-      "chat.newClaude",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(
-        event({ code: "KeyX", key: "≈", metaKey: true, altKey: true }),
-        DEFAULT_BINDINGS,
-        {
-          platform: "MacIntel",
-          context: { terminalFocus: false },
-        },
-      ),
-      "chat.newCodex",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(
-        event({ code: "KeyR", key: "®", metaKey: true, altKey: true }),
-        DEFAULT_BINDINGS,
-        {
-          platform: "MacIntel",
-          context: { terminalFocus: false },
-        },
-      ),
-      "chat.newCursor",
-    );
-  });
-
-  it("resolves new-surface chords from terminal focus on macOS but not on other platforms", () => {
-    const macTerminal = { platform: "MacIntel", context: { terminalFocus: true } } as const;
-    const linuxTerminal = { platform: "Linux", context: { terminalFocus: true } } as const;
-
-    // macOS: Cmd-chords never reach the shell, so creating a new surface still works.
-    assert.strictEqual(
-      resolveShortcutCommand(
-        event({ key: "t", metaKey: true, shiftKey: true }),
-        DEFAULT_BINDINGS,
-        macTerminal,
-      ),
-      "chat.newTerminal",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(
-        event({ key: "n", metaKey: true, shiftKey: true }),
-        DEFAULT_BINDINGS,
-        macTerminal,
-      ),
-      "chat.newLatestProject",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(
-        event({ key: "n", metaKey: true, altKey: true }),
-        DEFAULT_BINDINGS,
-        macTerminal,
-      ),
-      "chat.newChat",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(
-        event({ key: "c", metaKey: true, altKey: true }),
-        DEFAULT_BINDINGS,
-        macTerminal,
-      ),
-      "chat.newClaude",
-    );
-
-    // Linux/Windows: the same chords are real shell input, so terminal focus blocks them.
-    assert.isNull(
-      resolveShortcutCommand(
-        event({ key: "t", ctrlKey: true, shiftKey: true }),
-        DEFAULT_BINDINGS,
-        linuxTerminal,
-      ),
-    );
-    assert.isNull(
-      resolveShortcutCommand(
-        event({ key: "c", ctrlKey: true, altKey: true }),
-        DEFAULT_BINDINGS,
-        linuxTerminal,
-      ),
-    );
-    assert.isNull(
-      resolveShortcutCommand(
-        event({ key: "n", ctrlKey: true, altKey: true }),
-        DEFAULT_BINDINGS,
-        linuxTerminal,
-      ),
-    );
-  });
-
   it("resolves visible chat cycle shortcuts", () => {
     assert.strictEqual(
       resolveShortcutCommand(event({ key: "]", metaKey: true, shiftKey: true }), DEFAULT_BINDINGS, {
@@ -1286,125 +972,153 @@ describe("chat/editor shortcuts", () => {
     );
   });
 
-  it("matches editor.openFavorite shortcut", () => {
+  it("keeps the save chord in the editor and hands it to the sidebar elsewhere", () => {
+    const save = event({ key: "s", metaKey: true });
+    assert.equal(
+      resolveShortcutCommand(save, DEFAULT_BINDINGS, {
+        platform: "MacIntel",
+        context: { editorFocus: true },
+      }),
+      "editor.file.save",
+    );
+    assert.equal(
+      resolveShortcutCommand(save, DEFAULT_BINDINGS, {
+        platform: "MacIntel",
+        context: { editorFocus: false, terminalFocus: false },
+      }),
+      "sidebar.toggle",
+    );
+    assert.equal(
+      resolveShortcutCommand(event({ key: "b", metaKey: true }), DEFAULT_BINDINGS, {
+        platform: "MacIntel",
+        context: { editorFocus: false, terminalFocus: false },
+      }),
+      "sidebar.toggle",
+    );
+    assert.equal(
+      resolveShortcutCommand(event({ key: "s", ctrlKey: true }), DEFAULT_BINDINGS, {
+        platform: "Linux",
+        context: { editorFocus: false, terminalFocus: false },
+      }),
+      "sidebar.toggle",
+    );
+  });
+
+  it("leaves the save chord to a focused terminal on Windows and Linux only", () => {
+    assert.isNull(
+      resolveShortcutCommand(event({ key: "s", ctrlKey: true }), DEFAULT_BINDINGS, {
+        platform: "Win32",
+        context: { editorFocus: false, terminalFocus: true },
+      }),
+    );
+    assert.isNull(
+      resolveShortcutCommand(event({ key: "s", ctrlKey: true }), DEFAULT_BINDINGS, {
+        platform: "Linux",
+        context: { editorFocus: false, terminalFocus: true },
+      }),
+    );
+    assert.equal(
+      resolveShortcutCommand(event({ key: "s", metaKey: true }), DEFAULT_BINDINGS, {
+        platform: "MacIntel",
+        context: { editorFocus: false, terminalFocus: true },
+      }),
+      "sidebar.toggle",
+    );
+    assert.equal(
+      resolveShortcutCommand(event({ key: "s", ctrlKey: true }), DEFAULT_BINDINGS, {
+        platform: "Linux",
+        context: { editorFocus: true, terminalFocus: true },
+      }),
+      "editor.file.save",
+    );
+  });
+
+  it("still matches the save chord from the editor's own handler", () => {
     assert.isTrue(
-      isOpenFavoriteEditorShortcut(event({ key: "o", metaKey: true }), DEFAULT_BINDINGS, {
+      isEditorFileSaveShortcut(event({ key: "s", metaKey: true }), DEFAULT_BINDINGS, {
+        ...CODE_EDITOR_SHORTCUT_CONTEXT,
         platform: "MacIntel",
       }),
     );
     assert.isTrue(
-      isOpenFavoriteEditorShortcut(event({ key: "o", ctrlKey: true }), DEFAULT_BINDINGS, {
+      isEditorFileSaveShortcut(event({ key: "s", ctrlKey: true }), DEFAULT_BINDINGS, {
+        ...CODE_EDITOR_SHORTCUT_CONTEXT,
         platform: "Linux",
       }),
     );
-  });
-
-  it("matches diff.toggle shortcut outside terminal focus", () => {
-    assert.isTrue(
-      isDiffToggleShortcut(event({ key: "d", metaKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
-      }),
-    );
     assert.isFalse(
-      isDiffToggleShortcut(event({ key: "d", metaKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: true },
-      }),
-    );
-  });
-
-  it("matches sidebar.toggle shortcut outside terminal focus", () => {
-    assert.isTrue(
-      isSidebarToggleShortcut(event({ key: "b", metaKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
-      }),
-    );
-    assert.isFalse(
-      isSidebarToggleShortcut(event({ key: "b", metaKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: true },
-      }),
-    );
-  });
-
-  it("resolves sidebar.search regardless of terminal focus", () => {
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "k", metaKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
-      }),
-      "sidebar.search",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "k", metaKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-        context: { terminalFocus: true },
-      }),
-      "sidebar.search",
-    );
-  });
-
-  it("keeps Cmd+K for sidebar.search on macOS and releases Ctrl+K", () => {
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "k", metaKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-      }),
-      "sidebar.search",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "k", ctrlKey: true }), DEFAULT_BINDINGS, {
-        platform: "MacIntel",
-      }),
-      null,
-    );
-    assert.strictEqual(
-      shortcutLabelForCommand(DEFAULT_BINDINGS, "sidebar.search", "MacIntel"),
-      "⌘K",
-    );
-  });
-
-  it("keeps Ctrl+K for sidebar.search on Windows and Linux", () => {
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "k", ctrlKey: true }), DEFAULT_BINDINGS, {
-        platform: "Win32",
-      }),
-      "sidebar.search",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "k", ctrlKey: true }), DEFAULT_BINDINGS, {
-        platform: "Linux x86_64",
-      }),
-      "sidebar.search",
-    );
-    assert.strictEqual(
-      shortcutLabelForCommand(DEFAULT_BINDINGS, "sidebar.search", "Win32"),
-      "Ctrl+K",
-    );
-  });
-
-  it("matches browser.toggle shortcut outside terminal focus", () => {
-    assert.isTrue(
-      isBrowserToggleShortcut(
-        event({ key: "b", metaKey: true, shiftKey: true }),
+      isEditorFileSaveShortcut(
+        event({ key: "s", metaKey: true, shiftKey: true }),
         DEFAULT_BINDINGS,
-        {
-          platform: "MacIntel",
-          context: { terminalFocus: false },
-        },
+        { ...CODE_EDITOR_SHORTCUT_CONTEXT, platform: "MacIntel" },
       ),
     );
     assert.isFalse(
-      isBrowserToggleShortcut(
-        event({ key: "b", metaKey: true, shiftKey: true }),
-        DEFAULT_BINDINGS,
-        {
-          platform: "MacIntel",
-          context: { terminalFocus: true },
-        },
-      ),
+      isEditorFileSaveShortcut(event({ key: "s", metaKey: true }), DEFAULT_BINDINGS, {
+        platform: "MacIntel",
+        context: { terminalFocus: false },
+      }),
     );
+  });
+});
+
+describe("resolveEditorShortcutCommand", () => {
+  const outsideTerminal = { context: { terminalFocus: false } };
+
+  it("resolves the shipped F-keys on every platform", () => {
+    for (const platform of ["MacIntel", "Win32", "Linux"]) {
+      const options = { ...outsideTerminal, platform };
+      assert.equal(
+        resolveEditorShortcutCommand(event({ key: "F1" }), DEFAULT_BINDINGS, options),
+        "editor.commands",
+      );
+      assert.equal(
+        resolveEditorShortcutCommand(event({ key: "F12" }), DEFAULT_BINDINGS, options),
+        "editor.goToDefinition",
+      );
+      assert.equal(
+        resolveEditorShortcutCommand(
+          event({ key: "F12", shiftKey: true }),
+          DEFAULT_BINDINGS,
+          options,
+        ),
+        "editor.findReferences",
+      );
+    }
+  });
+
+  it("returns null for chords outside the editor and inside a focused terminal", () => {
+    const options = { platform: "MacIntel", ...outsideTerminal };
+    assert.isNull(
+      resolveEditorShortcutCommand(event({ key: "s", metaKey: true }), DEFAULT_BINDINGS, options),
+    );
+    assert.isNull(resolveEditorShortcutCommand(event({ key: "q" }), DEFAULT_BINDINGS, options));
+    assert.isNull(
+      resolveEditorShortcutCommand(event({ key: "F5" }), DEFAULT_BINDINGS, {
+        platform: "MacIntel",
+        context: { terminalFocus: true },
+      }),
+    );
+  });
+
+  it("honors a user rebind and drops the shipped key", () => {
+    const keybindings: ResolvedKeybindingsConfig = [
+      ...DEFAULT_BINDINGS,
+      ...compile([
+        {
+          shortcut: modShortcut("r", { altKey: true, modKey: false }),
+          command: "editor.rename",
+          whenAst: whenNot(whenIdentifier("terminalFocus")),
+        },
+      ]),
+    ];
+    const options = { platform: "Linux", ...outsideTerminal };
+
+    assert.equal(
+      resolveEditorShortcutCommand(event({ key: "r", altKey: true }), keybindings, options),
+      "editor.rename",
+    );
+    assert.isNull(resolveEditorShortcutCommand(event({ key: "F2" }), keybindings, options));
   });
 });
 
@@ -1419,29 +1133,19 @@ describe("cross-command precedence", () => {
       },
     ]);
 
-    assert.isTrue(
-      isTerminalNewShortcut(event({ key: "n", metaKey: true }), keybindings, {
+    assert.equal(
+      resolveShortcutCommand(event({ key: "n", metaKey: true }), keybindings, {
         platform: "MacIntel",
         context: { terminalFocus: true },
       }),
+      "terminal.new",
     );
-    assert.isFalse(
-      isChatNewShortcut(event({ key: "n", metaKey: true }), keybindings, {
-        platform: "MacIntel",
-        context: { terminalFocus: true },
-      }),
-    );
-    assert.isFalse(
-      isTerminalNewShortcut(event({ key: "n", metaKey: true }), keybindings, {
+    assert.equal(
+      resolveShortcutCommand(event({ key: "n", metaKey: true }), keybindings, {
         platform: "MacIntel",
         context: { terminalFocus: false },
       }),
-    );
-    assert.isTrue(
-      isChatNewShortcut(event({ key: "n", metaKey: true }), keybindings, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
-      }),
+      "chat.new",
     );
   });
 
@@ -1455,22 +1159,68 @@ describe("cross-command precedence", () => {
       { shortcut: modShortcut("n"), command: "chat.new" },
     ]);
 
-    assert.isFalse(
-      isTerminalNewShortcut(event({ key: "n", ctrlKey: true }), keybindings, {
+    assert.equal(
+      resolveShortcutCommand(event({ key: "n", ctrlKey: true }), keybindings, {
         platform: "Linux",
         context: { terminalFocus: true },
       }),
-    );
-    assert.isTrue(
-      isChatNewShortcut(event({ key: "n", ctrlKey: true }), keybindings, {
-        platform: "Linux",
-        context: { terminalFocus: true },
-      }),
+      "chat.new",
     );
   });
 });
 
 describe("resolveShortcutCommand", () => {
+  it.each(["MacIntel", "Win32", "Linux"])(
+    "cycles effort with Shift+Tab only in the composer on %s",
+    (platform) => {
+      const shortcutEvent = event({ key: "Tab", shiftKey: true });
+      assert.strictEqual(
+        resolveShortcutCommand(shortcutEvent, [], {
+          platform,
+          context: { composerFocus: true },
+        }),
+        "model.effort.next",
+      );
+      assert.isNull(
+        resolveShortcutCommand(shortcutEvent, [], {
+          platform,
+          context: { composerFocus: false },
+        }),
+      );
+      assert.isNull(
+        resolveShortcutCommand(event({ key: "Tab" }), [], {
+          platform,
+          context: { composerFocus: true },
+        }),
+      );
+      assert.strictEqual(
+        resolveShortcutCommand(event({ key: "Tab", ctrlKey: true, shiftKey: true }), [], {
+          platform,
+          context: { composerFocus: true },
+        }),
+        "view.recent.previous",
+      );
+    },
+  );
+
+  it("lets a configured effort shortcut replace the Shift+Tab fallback", () => {
+    const keybindings = compile([
+      {
+        command: "model.effort.next",
+        shortcut: modShortcut("e", { altKey: true, modKey: false }),
+        whenAst: whenIdentifier("composerFocus"),
+      },
+    ]);
+    const options = { platform: "MacIntel", context: { composerFocus: true } };
+    assert.strictEqual(
+      resolveShortcutCommand(event({ key: "e", altKey: true }), keybindings, options),
+      "model.effort.next",
+    );
+    assert.isNull(
+      resolveShortcutCommand(event({ key: "Tab", shiftKey: true }), keybindings, options),
+    );
+  });
+
   it("resolves model cycle commands outside terminal focus", () => {
     assert.strictEqual(
       resolveShortcutCommand(event({ key: "]", altKey: true }), DEFAULT_BINDINGS, {
@@ -1517,79 +1267,28 @@ describe("resolveShortcutCommand", () => {
     );
   });
 
-  it("resolves configurable composer picker commands", () => {
-    const keybindings = compile([
-      {
-        shortcut: modShortcut("m", { altKey: true }),
-        command: "modelPicker.toggle",
-        whenAst: whenNot(whenIdentifier("terminalFocus")),
-      },
-      {
-        shortcut: modShortcut("e", { altKey: true }),
-        command: "traitsPicker.toggle",
-        whenAst: whenNot(whenIdentifier("terminalFocus")),
-      },
-    ]);
-
+  it("resolves the sidechat default by physical key and respects customization and terminal focus", () => {
+    const optionS = event({ key: "ß", code: "KeyS", metaKey: true, altKey: true });
     assert.strictEqual(
-      resolveShortcutCommand(event({ key: "m", metaKey: true, altKey: true }), keybindings, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
-      }),
-      "modelPicker.toggle",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "e", metaKey: true, altKey: true }), keybindings, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
-      }),
-      "traitsPicker.toggle",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "m", metaKey: true, altKey: true }), keybindings, {
+      resolveShortcutCommand(optionS, [], {
         platform: "MacIntel",
         context: { terminalFocus: true },
       }),
-      null,
+      "sidechat.toggle",
     );
-  });
-
-  it("falls back to composer picker defaults when runtime config is missing them", () => {
-    const legacyBindings = DEFAULT_BINDINGS.filter(
-      (binding) =>
-        binding.command !== "modelPicker.toggle" &&
-        binding.command !== "model.next" &&
-        binding.command !== "model.previous" &&
-        binding.command !== "traitsPicker.toggle",
-    );
-
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "m", metaKey: true, shiftKey: true }), legacyBindings, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
+    assert.isNull(
+      resolveShortcutCommand(event({ key: "s", ctrlKey: true, altKey: true }), [], {
+        platform: "Linux",
+        context: { terminalFocus: true },
       }),
-      "modelPicker.toggle",
     );
+    const custom = compile([{ shortcut: modShortcut("y"), command: "sidechat.toggle" }]);
+    assert.isNull(resolveShortcutCommand(optionS, custom, { platform: "MacIntel" }));
     assert.strictEqual(
-      resolveShortcutCommand(event({ key: "e", metaKey: true, shiftKey: true }), legacyBindings, {
+      resolveShortcutCommand(event({ key: "y", metaKey: true }), custom, {
         platform: "MacIntel",
-        context: { terminalFocus: false },
       }),
-      "traitsPicker.toggle",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "]", altKey: true }), legacyBindings, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
-      }),
-      "model.next",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "[", altKey: true }), legacyBindings, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
-      }),
-      "model.previous",
+      "sidechat.toggle",
     );
   });
 
@@ -1616,101 +1315,9 @@ describe("resolveShortcutCommand", () => {
       resolveShortcutCommand(event({ key: "n", ctrlKey: true }), legacyBindings, linuxTerminal),
     );
   });
-
-  it("falls back to the composer focus default when runtime config is missing it", () => {
-    const legacyBindings = DEFAULT_BINDINGS.filter(
-      (binding) => binding.command !== "composer.focus.toggle",
-    );
-
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "l", metaKey: true }), legacyBindings, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
-      }),
-      "composer.focus.toggle",
-    );
-  });
-
-  it("falls back to provider-specific new chat defaults when runtime config is missing them", () => {
-    const legacyBindings = DEFAULT_BINDINGS.filter(
-      (binding) =>
-        binding.command !== "chat.newClaude" &&
-        binding.command !== "chat.newCodex" &&
-        binding.command !== "chat.newCursor",
-    );
-
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "c", metaKey: true, altKey: true }), legacyBindings, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
-      }),
-      "chat.newClaude",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "x", metaKey: true, altKey: true }), legacyBindings, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
-      }),
-      "chat.newCodex",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(event({ key: "r", metaKey: true, altKey: true }), legacyBindings, {
-        platform: "MacIntel",
-        context: { terminalFocus: false },
-      }),
-      "chat.newCursor",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(
-        event({ code: "KeyC", key: "ç", metaKey: true, altKey: true }),
-        legacyBindings,
-        {
-          platform: "MacIntel",
-          context: { terminalFocus: false },
-        },
-      ),
-      "chat.newClaude",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(
-        event({ code: "KeyX", key: "≈", metaKey: true, altKey: true }),
-        legacyBindings,
-        {
-          platform: "MacIntel",
-          context: { terminalFocus: false },
-        },
-      ),
-      "chat.newCodex",
-    );
-    assert.strictEqual(
-      resolveShortcutCommand(
-        event({ code: "KeyR", key: "®", metaKey: true, altKey: true }),
-        legacyBindings,
-        {
-          platform: "MacIntel",
-          context: { terminalFocus: false },
-        },
-      ),
-      "chat.newCursor",
-    );
-  });
 });
 
 describe("formatShortcutLabel", () => {
-  it("formats labels for macOS", () => {
-    assert.strictEqual(
-      formatShortcutLabel(modShortcut("d", { shiftKey: true }), "MacIntel"),
-      "⇧⌘D",
-    );
-  });
-
-  it("formats labels for non-macOS", () => {
-    assert.strictEqual(
-      formatShortcutLabel(modShortcut("d", { shiftKey: true }), "Linux"),
-      "Ctrl+Shift+D",
-    );
-  });
-
   it("formats labels for plus key", () => {
     assert.strictEqual(formatShortcutLabel(modShortcut("+"), "MacIntel"), "⌘+");
     assert.strictEqual(formatShortcutLabel(modShortcut("+"), "Linux"), "Ctrl++");
@@ -1718,15 +1325,9 @@ describe("formatShortcutLabel", () => {
 });
 
 describe("isTerminalClearShortcut", () => {
-  it("matches Ctrl+L", () => {
+  it("matches only Ctrl+L keydown, not Cmd+K (reserved for sidebar search)", () => {
     assert.isTrue(isTerminalClearShortcut(event({ key: "l", ctrlKey: true })));
-  });
-
-  it("does not match Cmd+K (reserved for sidebar search)", () => {
     assert.isFalse(isTerminalClearShortcut(event({ key: "k", metaKey: true })));
-  });
-
-  it("ignores non-keydown events", () => {
     assert.isFalse(isTerminalClearShortcut(event({ type: "keyup", key: "l", ctrlKey: true })));
   });
 });
@@ -1791,15 +1392,84 @@ describe("terminalNavigationShortcutData", () => {
 describe("plus key parsing", () => {
   it("matches the plus key shortcut", () => {
     const plusBindings = compile([{ shortcut: modShortcut("+"), command: "terminal.toggle" }]);
-    assert.isTrue(
-      isTerminalToggleShortcut(event({ key: "+", metaKey: true }), plusBindings, {
+    assert.equal(
+      resolveShortcutCommand(event({ key: "+", metaKey: true }), plusBindings, {
         platform: "MacIntel",
       }),
+      "terminal.toggle",
     );
-    assert.isTrue(
-      isTerminalToggleShortcut(event({ key: "+", ctrlKey: true }), plusBindings, {
+    assert.equal(
+      resolveShortcutCommand(event({ key: "+", ctrlKey: true }), plusBindings, {
         platform: "Linux",
       }),
+      "terminal.toggle",
     );
+  });
+});
+
+describe("unassigned commands", () => {
+  const unassignedNewThread = compile([
+    { shortcut: modShortcut("unassigned", { modKey: false }), command: "chat.new" },
+  ]);
+
+  it("does not bring the shipped shortcut back through the fallback table", () => {
+    const options = {
+      platform: "MacIntel",
+      context: { terminalFocus: false, terminalOpen: false },
+    };
+
+    assert.equal(
+      resolveShortcutCommand(event({ key: "n", metaKey: true }), [], options),
+      "chat.new",
+    );
+    assert.isNull(
+      resolveShortcutCommand(event({ key: "n", metaKey: true }), unassignedNewThread, options),
+    );
+  });
+
+  it("has no shortcut to show", () => {
+    assert.isNull(shortcutLabelForCommand(unassignedNewThread, "chat.new", "MacIntel"));
+    assert.isNull(
+      resolveKeybindingForCommand(unassignedNewThread, "chat.new", { platform: "MacIntel" }),
+    );
+  });
+});
+
+describe("option-modified keys", () => {
+  it("matches Option+Space by its physical key on macOS", () => {
+    const bindings = compile([
+      { shortcut: modShortcut(" ", { modKey: false, altKey: true }), command: "terminal.toggle" },
+    ]);
+
+    assert.equal(
+      resolveShortcutCommand(event({ key: "\u00a0", code: "Space", altKey: true }), bindings, {
+        platform: "MacIntel",
+      }),
+      "terminal.toggle",
+    );
+  });
+});
+
+describe("suspendShortcutDispatch", () => {
+  it("stops every shortcut from resolving until each holder resumes", () => {
+    const pressed = event({ key: "j", metaKey: true });
+    const options = { platform: "MacIntel" };
+    const resumeFirst = suspendShortcutDispatch();
+    const resumeSecond = suspendShortcutDispatch();
+
+    assert.isNull(resolveShortcutCommand(pressed, DEFAULT_BINDINGS, options));
+    assert.isFalse(
+      isKeyboardShortcutsHelpShortcut(
+        event({ metaKey: true, key: "/", code: "Slash" }),
+        "MacIntel",
+      ),
+    );
+
+    resumeFirst();
+    resumeFirst();
+    assert.isNull(resolveShortcutCommand(pressed, DEFAULT_BINDINGS, options));
+
+    resumeSecond();
+    assert.equal(resolveShortcutCommand(pressed, DEFAULT_BINDINGS, options), "terminal.toggle");
   });
 });

@@ -1,6 +1,5 @@
-// FILE: composerDraftDomain.ts
-// Purpose: Defines composer draft state, stable defaults, and content/project normalization.
-// Exports: Internal domain primitives plus public facade types.
+import type { PendingUserInputRecoveryDraft } from "./pendingUserInputRecovery";
+import type { ComposerComputerControlMode } from "./computerControlMode";
 
 import {
   type ModelSelection,
@@ -8,6 +7,7 @@ import {
   type OrchestrationThreadPullRequest,
   type ProjectId,
   type ProviderInteractionMode,
+  type ProviderInstanceId,
   type ProviderKind,
   type ProviderMentionReference,
   type ProviderModelOptions,
@@ -18,6 +18,7 @@ import {
 } from "@synara/contracts";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
+import { shallow } from "zustand/vanilla/shallow";
 
 import { normalizeAssistantSelectionAttachment } from "./lib/assistantSelections";
 import { type BrowserAnnotationDraft, normalizeBrowserAnnotations } from "./lib/browserAnnotations";
@@ -33,7 +34,15 @@ import {
   type FileCommentSelection,
   normalizeFileCommentSelection,
 } from "./lib/fileComments";
-import { type TerminalContextDraft, normalizeTerminalContextText } from "./lib/terminalContext";
+import {
+  type PullRequestContextDraft,
+  normalizePullRequestContexts,
+} from "./lib/pullRequestContext";
+import {
+  INLINE_TERMINAL_CONTEXT_PLACEHOLDER,
+  type TerminalContextDraft,
+  normalizeTerminalContextText,
+} from "./lib/terminalContext";
 import {
   type ChatAssistantSelectionAttachment,
   type ChatFileAttachment,
@@ -88,49 +97,57 @@ export interface ComposerImageAttachment extends Omit<ChatImageAttachment, "prev
   previewUrl: string;
   file: File;
   source?: ComposerImageSource | undefined;
+  blobKey?: string | undefined;
 }
 
 export interface ComposerFileAttachment extends ChatFileAttachment {
   file: File;
 }
 
-export interface ComposerPromptHistorySavedDraft {
+export interface ComposerDraftContent {
   prompt: string;
   images: ComposerImageAttachment[];
   files: ComposerFileAttachment[];
-  nonPersistedImageIds: string[];
-  persistedAttachments: PersistedComposerImageAttachment[];
   assistantSelections: ComposerAssistantSelectionAttachment[];
   browserAnnotations: BrowserAnnotationDraft[];
   terminalContexts: TerminalContextDraft[];
   fileComments: FileCommentDraft[];
   pastedTexts: PastedTextDraft[];
+  pullRequestContexts: PullRequestContextDraft[];
   skills: ProviderSkillReference[];
   mentions: ProviderMentionReference[];
 }
 
+export interface ComposerPromptHistorySavedDraft extends ComposerDraftContent {
+  nonPersistedImageIds: string[];
+  persistedAttachments: PersistedComposerImageAttachment[];
+}
+
 export type ComposerAssistantSelectionAttachment = ChatAssistantSelectionAttachment;
 
-export interface QueuedComposerChatTurn {
+export type ModelSelectionByProviderInstance = Partial<Record<ProviderInstanceId, ModelSelection>>;
+
+export interface SharedNewThreadDefaults {
+  modelSelectionByProvider: ModelSelectionByProviderInstance;
+  activeProvider: ProviderInstanceId | null;
+  runtimeMode: RuntimeMode | null;
+}
+
+export interface QueuedComposerChatTurn extends ComposerDraftContent {
   id: string;
   kind: "chat";
   createdAt: string;
   previewText: string;
-  prompt: string;
-  images: ComposerImageAttachment[];
-  files: ComposerFileAttachment[];
-  assistantSelections: ComposerAssistantSelectionAttachment[];
-  browserAnnotations: BrowserAnnotationDraft[];
-  terminalContexts: TerminalContextDraft[];
-  fileComments: FileCommentDraft[];
-  pastedTexts: PastedTextDraft[];
-  skills: ProviderSkillReference[];
-  mentions: ProviderMentionReference[];
+  pendingBlobImages?: PersistedComposerImageAttachment[] | undefined;
+  missingBlobImageKeys?: string[] | undefined;
   selectedProvider: ProviderKind;
   selectedModel: string | null;
   selectedPromptEffort: string | null;
   modelSelection: ModelSelection;
   providerOptionsForDispatch?: ProviderStartOptions | undefined;
+  enableComputerControl?: boolean | undefined;
+  computerControlMode?: ComposerComputerControlMode | undefined;
+  computerControlGeneration?: number | undefined;
   sourceProposedPlan?: NonNullable<OrchestrationLatestTurn["sourceProposedPlan"]> | undefined;
   runtimeMode: RuntimeMode;
   interactionMode: ProviderInteractionMode;
@@ -155,35 +172,35 @@ export interface QueuedComposerPlanFollowUp {
   selectedPromptEffort: string | null;
   modelSelection: ModelSelection;
   providerOptionsForDispatch?: ProviderStartOptions | undefined;
+  enableComputerControl?: boolean | undefined;
+  computerControlMode?: ComposerComputerControlMode | undefined;
+  computerControlGeneration?: number | undefined;
   runtimeMode: RuntimeMode;
 }
 
 export type QueuedComposerTurn = QueuedComposerChatTurn | QueuedComposerPlanFollowUp;
 
-export interface ComposerThreadDraftState {
-  prompt: string;
-  // Non-null only while composer prompt-history browsing is active: the user's
-  // real draft, kept safe while `prompt` temporarily holds a recalled history
-  // entry. Restored (and cleared) when a browse is interrupted by a thread
-  // switch or reload.
+export function queuedComposerTurnHasPendingImages(turn: QueuedComposerTurn): boolean {
+  return turn.kind === "chat" && (turn.pendingBlobImages?.length ?? 0) > 0;
+}
+
+export interface ComposerThreadDraftState extends ComposerDraftContent {
+  pendingUserInputDrafts?: Record<string, PendingUserInputRecoveryDraft>;
   promptHistorySavedDraft: ComposerPromptHistorySavedDraft | null;
-  images: ComposerImageAttachment[];
-  files: ComposerFileAttachment[];
   nonPersistedImageIds: string[];
   persistedAttachments: PersistedComposerImageAttachment[];
-  assistantSelections: ComposerAssistantSelectionAttachment[];
-  browserAnnotations: BrowserAnnotationDraft[];
-  terminalContexts: TerminalContextDraft[];
-  fileComments: FileCommentDraft[];
-  pastedTexts: PastedTextDraft[];
-  skills: ProviderSkillReference[];
-  mentions: ProviderMentionReference[];
   queuedTurns: QueuedComposerTurn[];
+  queueStoppedTurnId?: string | null;
+  queueResumedTurnId?: string | null;
   restoredSourceProposedPlan?: RestoredComposerSourceProposedPlan | null;
-  modelSelectionByProvider: Partial<Record<ProviderKind, ModelSelection>>;
-  activeProvider: ProviderKind | null;
+  modelSelectionByProvider: ModelSelectionByProviderInstance;
+  activeProvider: ProviderInstanceId | null;
+  providerOptionsForDispatch?: ProviderStartOptions | undefined;
   runtimeMode: RuntimeMode | null;
   interactionMode: ProviderInteractionMode | null;
+  enableComputerControl?: boolean | undefined;
+  computerControlMode?: ComposerComputerControlMode | undefined;
+  computerControlGeneration?: number | undefined;
 }
 
 export interface DraftThreadState {
@@ -197,38 +214,43 @@ export interface DraftThreadState {
   workingDirectory?: string | null;
   lastKnownPr?: OrchestrationThreadPullRequest | null;
   envMode: DraftThreadEnvMode;
+  goal?: string;
   isTemporary?: boolean;
   promotedTo?: ThreadId;
 }
 
-interface DraftThreadMutationOptions {
+export interface DraftThreadMutationOptions {
   branch?: string | null;
   worktreePath?: string | null;
   workingDirectory?: string | null;
   lastKnownPr?: OrchestrationThreadPullRequest | null;
   createdAt?: string;
-  // Explicitly `| undefined`: callers forward a `ThreadWorkspacePatch`, whose `envMode` is
-  // optional in the same way, and under `exactOptionalPropertyTypes` a bare `?:` would reject
-  // that spread even though the value sets are identical ("local" | "worktree").
+  // Explicit | undefined: under exactOptionalPropertyTypes a bare ?: would reject callers spreading a ThreadWorkspacePatch.
   envMode?: DraftThreadEnvMode | undefined;
   runtimeMode?: RuntimeMode;
   interactionMode?: ProviderInteractionMode;
   entryPoint?: ThreadPrimarySurface;
   isTemporary?: boolean;
+  goal?: string;
 }
 
 type DraftThreadCreatedAtMode = "accept-empty" | "preserve-existing-on-empty";
 
-interface ProjectDraftThread extends DraftThreadState {
+export interface ProjectDraftThread extends DraftThreadState {
   threadId: ThreadId;
 }
 
 export interface ComposerDraftStoreState {
+  setPendingUserInputDrafts: (
+    threadId: ThreadId,
+    drafts: Record<string, PendingUserInputRecoveryDraft>,
+  ) => void;
   draftsByThreadId: Record<ThreadId, ComposerThreadDraftState>;
   draftThreadsByThreadId: Record<ThreadId, DraftThreadState>;
   projectDraftThreadIdByProjectId: Record<string, ThreadId>;
-  stickyModelSelectionByProvider: Partial<Record<ProviderKind, ModelSelection>>;
-  stickyActiveProvider: ProviderKind | null;
+  stickyModelSelectionByProvider: ModelSelectionByProviderInstance;
+  stickyActiveProvider: ProviderInstanceId | null;
+  stickyRuntimeMode: RuntimeMode | null;
   getDraftThreadByProjectId: (
     projectId: ProjectId,
     entryPoint?: ThreadPrimarySurface,
@@ -239,13 +261,6 @@ export interface ComposerDraftStoreState {
     threadId: ThreadId,
     options?: DraftThreadMutationOptions,
   ) => void;
-  /**
-   * Registers a standalone draft thread without claiming the project's
-   * composer-draft mapping. Unlike setProjectDraftThreadId this never replaces
-   * (and therefore never deletes) the mapped draft, so any number of standalone
-   * drafts — e.g. kanban tasks — can coexist per project. Create-only: an
-   * existing draft thread is left untouched.
-   */
   registerDraftThread: (
     threadId: ThreadId,
     options: {
@@ -265,10 +280,6 @@ export interface ComposerDraftStoreState {
     threadId: ThreadId,
     options: DraftThreadMutationOptions & { projectId?: ProjectId },
   ) => void;
-  /**
-   * Moves an existing draft into a project's primary draft slot while deleting
-   * the draft that used to occupy that slot, if no other project still maps it.
-   */
   moveDraftThreadToProject: (
     threadId: ThreadId,
     projectId: ProjectId,
@@ -281,6 +292,9 @@ export interface ComposerDraftStoreState {
   finalizePromotedDraftThread: (threadId: ThreadId) => void;
   clearDraftThread: (threadId: ThreadId) => void;
   setStickyModelSelection: (modelSelection: ModelSelection | null | undefined) => void;
+  setStickyRuntimeMode: (runtimeMode: RuntimeMode) => void;
+  applySharedNewThreadDefaults: (defaults: SharedNewThreadDefaults) => void;
+  syncDraftWithThreadModelSelection: (threadId: ThreadId, modelSelection: ModelSelection) => void;
   setPrompt: (threadId: ThreadId, prompt: string) => void;
   setPromptHistorySavedDraft: (
     threadId: ThreadId,
@@ -299,7 +313,15 @@ export interface ComposerDraftStoreState {
     threadId: ThreadId,
     modelSelection: ModelSelection | null | undefined,
   ) => void;
+  seedModelSelection: (
+    threadId: ThreadId,
+    modelSelection: ModelSelection | null | undefined,
+  ) => void;
   setModelSelectionAndSticky: (threadId: ThreadId, modelSelection: ModelSelection) => void;
+  setProviderOptionsForDispatch: (
+    threadId: ThreadId,
+    providerOptions: ProviderStartOptions | null | undefined,
+  ) => void;
   setModelOptions: (
     threadId: ThreadId,
     modelOptions: ProviderModelOptions | null | undefined,
@@ -310,6 +332,7 @@ export interface ComposerDraftStoreState {
     provider: ProviderKind,
     nextProviderOptions: ProviderModelOptions[ProviderKind] | null | undefined,
     options?: {
+      instanceId?: ProviderInstanceId | null;
       model?: string | null;
       persistSticky?: boolean;
     },
@@ -319,9 +342,23 @@ export interface ComposerDraftStoreState {
     threadId: ThreadId,
     interactionMode: ProviderInteractionMode | null | undefined,
   ) => void;
+  leavePlanInteractionMode: (threadId: ThreadId) => void;
+  setComputerControlMode: (
+    threadId: ThreadId,
+    mode: ComposerComputerControlMode,
+    options?: { revokeQueued?: boolean; generation?: number },
+  ) => void;
+  setEnableComputerControl: (threadId: ThreadId, enabled: boolean) => void;
   enqueueQueuedTurn: (threadId: ThreadId, queuedTurn: QueuedComposerTurn) => void;
   insertQueuedTurn: (threadId: ThreadId, queuedTurn: QueuedComposerTurn, index: number) => void;
   removeQueuedTurn: (threadId: ThreadId, queuedTurnId: string) => void;
+  resolveQueuedTurnPendingImages: (
+    threadId: ThreadId,
+    queuedTurnId: string,
+    resolution: { images: ComposerImageAttachment[]; missingBlobKeys?: string[] },
+  ) => void;
+  pauseQueuedTurnsAfterStop: (threadId: ThreadId, stoppedTurnId: string | null) => void;
+  resumeQueuedTurns: (threadId: ThreadId, pausedTurnId: string | null) => void;
   addImage: (threadId: ThreadId, image: ComposerImageAttachment) => boolean;
   addImages: (threadId: ThreadId, images: ComposerImageAttachment[]) => number;
   removeImage: (threadId: ThreadId, imageId: string) => void;
@@ -341,6 +378,7 @@ export interface ComposerDraftStoreState {
   addBrowserAnnotations: (
     threadId: ThreadId,
     annotations: ReadonlyArray<Omit<BrowserAnnotationDraft, "ordinal"> & { ordinal?: number }>,
+    options?: { atomic: boolean },
   ) => number;
   removeBrowserAnnotation: (threadId: ThreadId, annotationId: string) => void;
   clearBrowserAnnotations: (threadId: ThreadId) => void;
@@ -350,6 +388,9 @@ export interface ComposerDraftStoreState {
   addPastedTexts: (threadId: ThreadId, pastedTexts: PastedTextDraft[]) => void;
   removePastedText: (threadId: ThreadId, pastedTextId: string) => void;
   clearPastedTexts: (threadId: ThreadId) => void;
+  addPullRequestContext: (threadId: ThreadId, context: PullRequestContextDraft) => boolean;
+  removePullRequestContext: (threadId: ThreadId, contextId: string) => void;
+  clearPullRequestContexts: (threadId: ThreadId) => void;
   insertTerminalContext: (
     threadId: ThreadId,
     prompt: string,
@@ -433,6 +474,8 @@ export function buildDraftThreadState(input: {
         ? false
         : existingThread?.isTemporary === true;
   const nextPromotedTo = existingThread?.promotedTo;
+  const nextGoal =
+    options?.goal === undefined ? existingThread?.goal : options.goal.trim() || undefined;
 
   return {
     projectId: input.projectId,
@@ -458,6 +501,7 @@ export function buildDraftThreadState(input: {
         : (options.lastKnownPr ?? null),
     envMode:
       options?.envMode ?? (nextWorktreePath ? "worktree" : (existingThread?.envMode ?? "local")),
+    ...(nextGoal ? { goal: nextGoal } : {}),
     ...(nextIsTemporary ? { isTemporary: true } : {}),
     ...(nextPromotedTo ? { promotedTo: nextPromotedTo } : {}),
   };
@@ -482,6 +526,7 @@ export function draftThreadStatesEqual(
     (left.workingDirectory ?? null) === (right.workingDirectory ?? null) &&
     Equal.equals(left.lastKnownPr ?? null, right.lastKnownPr ?? null) &&
     left.envMode === right.envMode &&
+    (left.goal ?? "") === (right.goal ?? "") &&
     (left.isTemporary === true) === (right.isTemporary === true) &&
     left.promotedTo === right.promotedTo
   );
@@ -517,6 +562,7 @@ export function createEmptyThreadDraft(): ComposerThreadDraftState {
     terminalContexts: [],
     fileComments: [],
     pastedTexts: [],
+    pullRequestContexts: [],
     skills: [],
     mentions: [],
     queuedTurns: [],
@@ -525,6 +571,7 @@ export function createEmptyThreadDraft(): ComposerThreadDraftState {
     activeProvider: null,
     runtimeMode: null,
     interactionMode: null,
+    enableComputerControl: undefined,
   };
 }
 
@@ -714,7 +761,6 @@ export function captureComposerPromptHistorySavedDraft(input: {
   const { threadId, draft, prompt } = input;
   return {
     prompt,
-    // Keep the same image objects here: ownership moves from visible composer to saved snapshot.
     images: [...draft.images],
     files: [...draft.files],
     nonPersistedImageIds: [...draft.nonPersistedImageIds],
@@ -724,6 +770,7 @@ export function captureComposerPromptHistorySavedDraft(input: {
     terminalContexts: normalizeTerminalContextsForThread(threadId, draft.terminalContexts),
     fileComments: normalizeFileComments(draft.fileComments),
     pastedTexts: normalizePastedTexts(draft.pastedTexts),
+    pullRequestContexts: normalizePullRequestContexts(draft.pullRequestContexts),
     skills: [...draft.skills],
     mentions: [...draft.mentions],
   };
@@ -755,8 +802,12 @@ export function buildTransferredComposerDraft(input: {
     ),
     fileComments: normalizeFileComments(sourceDraft.fileComments),
     pastedTexts: normalizePastedTexts(sourceDraft.pastedTexts),
+    pullRequestContexts: normalizePullRequestContexts(sourceDraft.pullRequestContexts),
     skills: [...sourceDraft.skills],
     mentions: [...sourceDraft.mentions],
+    enableComputerControl: sourceDraft.enableComputerControl,
+    computerControlMode: sourceDraft.computerControlMode,
+    computerControlGeneration: base.computerControlGeneration ?? 0,
     restoredSourceProposedPlan: null,
   };
 }
@@ -798,13 +849,26 @@ function clonePromptHistorySavedDraft(
     ),
     fileComments: normalizeFileComments(savedDraft.fileComments),
     pastedTexts: normalizePastedTexts(savedDraft.pastedTexts),
+    pullRequestContexts: normalizePullRequestContexts(savedDraft.pullRequestContexts),
     skills: [...savedDraft.skills],
     mentions: [...savedDraft.mentions],
   };
 }
 
+export function withThreadDraft(
+  state: Pick<ComposerDraftStoreState, "draftsByThreadId">,
+  threadId: ThreadId,
+  draft: ComposerThreadDraftState,
+) {
+  const draftsByThreadId = { ...state.draftsByThreadId };
+  if (shouldRemoveDraft(draft)) delete draftsByThreadId[threadId];
+  else draftsByThreadId[threadId] = draft;
+  return { draftsByThreadId };
+}
+
 export function shouldRemoveDraft(draft: ComposerThreadDraftState): boolean {
   return (
+    Object.keys(draft.pendingUserInputDrafts ?? {}).length === 0 &&
     draft.prompt.length === 0 &&
     draft.promptHistorySavedDraft === null &&
     draft.images.length === 0 &&
@@ -815,15 +879,108 @@ export function shouldRemoveDraft(draft: ComposerThreadDraftState): boolean {
     draft.terminalContexts.length === 0 &&
     draft.fileComments.length === 0 &&
     draft.pastedTexts.length === 0 &&
+    draft.pullRequestContexts.length === 0 &&
     draft.skills.length === 0 &&
     draft.mentions.length === 0 &&
     draft.queuedTurns.length === 0 &&
     draft.restoredSourceProposedPlan == null &&
     Object.keys(draft.modelSelectionByProvider).length === 0 &&
     draft.activeProvider === null &&
+    draft.providerOptionsForDispatch == null &&
     draft.runtimeMode === null &&
-    draft.interactionMode === null
+    draft.interactionMode === null &&
+    draft.enableComputerControl === undefined &&
+    draft.computerControlMode === undefined
   );
+}
+
+export function composerDraftsMatchForCleanup(
+  current: ComposerThreadDraftState | null | undefined,
+  captured: ComposerThreadDraftState | null | undefined,
+): boolean {
+  if (current === captured) return true;
+  if (!current || !captured) return false;
+  const {
+    persistedAttachments: currentPersisted,
+    nonPersistedImageIds: _currentIds,
+    ...currentState
+  } = current;
+  const {
+    persistedAttachments: capturedPersisted,
+    nonPersistedImageIds: _capturedIds,
+    ...capturedState
+  } = captured;
+  if (!shallow(currentState, capturedState)) return false;
+  const liveImageIds = new Set(captured.images.map((image) => image.id));
+  return shallow(
+    currentPersisted.filter((attachment) => !liveImageIds.has(attachment.id)),
+    capturedPersisted.filter((attachment) => !liveImageIds.has(attachment.id)),
+  );
+}
+
+export function composerDraftHasAttachments(
+  draft: Pick<
+    ComposerThreadDraftState,
+    | "files"
+    | "images"
+    | "persistedAttachments"
+    | "terminalContexts"
+    | "assistantSelections"
+    | "fileComments"
+  > &
+    Partial<Pick<ComposerThreadDraftState, "browserAnnotations">>,
+): boolean {
+  return (
+    draft.images.length > 0 ||
+    draft.files.length > 0 ||
+    draft.persistedAttachments.length > 0 ||
+    draft.terminalContexts.some((context) => context.text.trim().length > 0) ||
+    draft.assistantSelections.length > 0 ||
+    (draft.browserAnnotations?.length ?? 0) > 0 ||
+    draft.fileComments.length > 0
+  );
+}
+
+export function composerDraftHasUnsentContent(
+  draft: Parameters<typeof composerDraftHasAttachments>[0] &
+    Pick<ComposerThreadDraftState, "prompt" | "pastedTexts" | "pullRequestContexts">,
+): boolean {
+  return (
+    draft.prompt.trim().length > 0 ||
+    composerDraftHasAttachments(draft) ||
+    draft.pastedTexts.length > 0 ||
+    draft.pullRequestContexts.length > 0
+  );
+}
+
+export function composerThreadDraftIsPending(draft: ComposerThreadDraftState): boolean {
+  return composerDraftHasUnsentContent(draft.promptHistorySavedDraft ?? draft);
+}
+
+export const COMPOSER_DRAFT_PREVIEW_MAX_CHARS = 280;
+
+export function composerThreadDraftPreviewText(
+  draft: ComposerThreadDraftState | undefined,
+): string | null {
+  if (!draft) return null;
+  const text = (draft.promptHistorySavedDraft ?? draft).prompt
+    .replaceAll(INLINE_TERMINAL_CONTEXT_PLACEHOLDER, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (text.length === 0) return null;
+  return text.length > COMPOSER_DRAFT_PREVIEW_MAX_CHARS
+    ? `${text.slice(0, COMPOSER_DRAFT_PREVIEW_MAX_CHARS).trimEnd()}…`
+    : text;
+}
+
+export function selectThreadIdsWithPendingDraft(
+  state: Pick<ComposerDraftStoreState, "draftsByThreadId">,
+): ThreadId[] {
+  const threadIds: ThreadId[] = [];
+  for (const [threadId, draft] of Object.entries(state.draftsByThreadId)) {
+    if (composerThreadDraftIsPending(draft)) threadIds.push(threadId as ThreadId);
+  }
+  return threadIds.toSorted();
 }
 
 export function normalizeDraftThreadEntryPoint(
@@ -840,6 +997,7 @@ const EMPTY_PERSISTED_ATTACHMENTS: PersistedComposerImageAttachment[] = [];
 const EMPTY_TERMINAL_CONTEXTS: TerminalContextDraft[] = [];
 const EMPTY_BROWSER_ANNOTATIONS: BrowserAnnotationDraft[] = [];
 const EMPTY_PASTED_TEXTS: PastedTextDraft[] = [];
+const EMPTY_PULL_REQUEST_CONTEXTS: PullRequestContextDraft[] = [];
 const EMPTY_SKILLS: ProviderSkillReference[] = [];
 const EMPTY_MENTIONS: ProviderMentionReference[] = [];
 const EMPTY_QUEUED_TURNS: QueuedComposerTurn[] = [];
@@ -850,11 +1008,11 @@ Object.freeze(EMPTY_PERSISTED_ATTACHMENTS);
 Object.freeze(EMPTY_TERMINAL_CONTEXTS);
 Object.freeze(EMPTY_BROWSER_ANNOTATIONS);
 Object.freeze(EMPTY_PASTED_TEXTS);
+Object.freeze(EMPTY_PULL_REQUEST_CONTEXTS);
 Object.freeze(EMPTY_SKILLS);
 Object.freeze(EMPTY_MENTIONS);
 Object.freeze(EMPTY_QUEUED_TURNS);
-const EMPTY_MODEL_SELECTION_BY_PROVIDER: Partial<Record<ProviderKind, ModelSelection>> =
-  Object.freeze({});
+const EMPTY_MODEL_SELECTION_BY_PROVIDER: ModelSelectionByProviderInstance = Object.freeze({});
 
 const EMPTY_THREAD_DRAFT = Object.freeze<ComposerThreadDraftState>({
   prompt: "",
@@ -868,6 +1026,7 @@ const EMPTY_THREAD_DRAFT = Object.freeze<ComposerThreadDraftState>({
   terminalContexts: EMPTY_TERMINAL_CONTEXTS,
   fileComments: [],
   pastedTexts: EMPTY_PASTED_TEXTS,
+  pullRequestContexts: EMPTY_PULL_REQUEST_CONTEXTS,
   skills: EMPTY_SKILLS,
   mentions: EMPTY_MENTIONS,
   queuedTurns: EMPTY_QUEUED_TURNS,
@@ -876,6 +1035,7 @@ const EMPTY_THREAD_DRAFT = Object.freeze<ComposerThreadDraftState>({
   activeProvider: null,
   runtimeMode: null,
   interactionMode: null,
+  enableComputerControl: undefined,
 });
 
 export function selectComposerThreadDraft(

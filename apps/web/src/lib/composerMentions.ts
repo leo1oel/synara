@@ -1,18 +1,16 @@
-// FILE: composerMentions.ts
-// Purpose: Share parsing/formatting helpers for `@...` composer mentions, including quoted paths.
-// Layer: Web composer helper
-// Exports: mention token formatters plus regex helpers used by composer parsing and prompt sync.
-
 import type { ProviderMentionReference, ProviderSkillReference } from "@synara/contracts";
-import { isThreadMentionPath, threadIdFromThreadMentionPath } from "@synara/shared/threadMentions";
+import { isMcpConnectorMentionPath } from "@synara/shared/mcpConnectors";
+import {
+  isMateMentionPath,
+  isThreadMentionPath,
+  threadIdFromThreadMentionPath,
+} from "@synara/shared/threadMentions";
 
 export function skillMentionPrefix(provider: string): string {
   return provider === "pi" ? "/skill:" : "/";
 }
 
-// The alternation must be unambiguous — a backslash may only match the escape
-// branch — or unclosed `@"` + a backslash run backtracks exponentially on the
-// per-keystroke composer parse (ReDoS).
+// The alternation must be unambiguous (a backslash only matches the escape branch) or an unclosed @" backtracks exponentially.
 const QUOTED_MENTION_PATH_SOURCE = String.raw`((?:\\.|[^"\\])*)`;
 
 export function createComposerMentionTokenRegex(options: {
@@ -34,30 +32,30 @@ export function extractComposerMentionPath(match: RegExpExecArray | RegExpMatchA
   return match[2] === undefined ? (match[3] ?? "") : decodeComposerMentionQuotedPath(match[2]);
 }
 
-export function composerMentionQuotedPathHasClosingQuote(path: string): boolean {
+export function composerMentionQuotedPathClosingQuoteIndex(path: string): number {
   let precedingBackslashes = 0;
-  for (const character of path) {
+  for (let index = 0; index < path.length; index += 1) {
+    const character = path[index] ?? "";
     if (character === "\\") {
       precedingBackslashes += 1;
       continue;
     }
     if (character === '"' && precedingBackslashes % 2 === 0) {
-      return true;
+      return index;
     }
     precedingBackslashes = 0;
   }
-  return false;
+  return -1;
+}
+
+export function composerMentionQuotedPathHasClosingQuote(path: string): boolean {
+  return composerMentionQuotedPathClosingQuoteIndex(path) !== -1;
 }
 
 function encodeComposerMentionQuotedPath(path: string): string {
   return path.replace(/["\\]/g, "\\$&");
 }
 
-/**
- * Paths that need quoting so spaces, parentheses, and shell-ish characters
- * stay a single mention token (#351). Prefer quoting over relying on the
- * unquoted `[^()\s@]+` trigger form.
- */
 export function composerMentionPathNeedsQuoting(path: string): boolean {
   return /[\s()@"'`$\\]/.test(path);
 }
@@ -147,7 +145,7 @@ export function providerMentionMatchesToken(
   );
 }
 
-export type MentionChipKind = "path" | "plugin" | "thread";
+export type MentionChipKind = "path" | "paper" | "plugin" | "thread" | "connector" | "mate";
 
 export function isPluginProviderMentionReference(mention: ProviderMentionReference): boolean {
   return mention.path.startsWith("plugin://");
@@ -155,6 +153,27 @@ export function isPluginProviderMentionReference(mention: ProviderMentionReferen
 
 export function isThreadProviderMentionReference(mention: ProviderMentionReference): boolean {
   return isThreadMentionPath(mention.path);
+}
+
+export function isPaperProviderMentionReference(mention: ProviderMentionReference): boolean {
+  return (
+    mention.path.startsWith(".research/papers/") &&
+    (mention.path.endsWith("/paper.md") || mention.path.endsWith("/blog.md"))
+  );
+}
+
+export function isConnectorProviderMentionReference(mention: ProviderMentionReference): boolean {
+  return isMcpConnectorMentionPath(mention.path);
+}
+
+export function findConnectorProviderMentionReferenceForToken(
+  token: string,
+  mentions: ReadonlyArray<ProviderMentionReference> | undefined,
+): ProviderMentionReference | undefined {
+  return mentions?.find(
+    (mention) =>
+      isConnectorProviderMentionReference(mention) && providerMentionMatchesToken(mention, token),
+  );
 }
 
 export function threadIdFromProviderMentionReference(
@@ -173,6 +192,15 @@ export function findThreadProviderMentionReferenceForToken(
   );
 }
 
+export function findMateMentionReferenceForToken(
+  token: string,
+  mentions: ReadonlyArray<ProviderMentionReference> | undefined,
+): ProviderMentionReference | undefined {
+  return mentions?.find(
+    (mention) => isMateMentionPath(mention.path) && providerMentionMatchesToken(mention, token),
+  );
+}
+
 export function resolveMentionChipKind(
   path: string,
   options?: {
@@ -180,14 +208,34 @@ export function resolveMentionChipKind(
     mentionReferences?: ReadonlyArray<ProviderMentionReference>;
   },
 ): MentionChipKind {
+  if (
+    options?.kind === "mate" ||
+    isMateMentionPath(path) ||
+    findMateMentionReferenceForToken(path, options?.mentionReferences)
+  ) {
+    return "mate";
+  }
   if (options?.kind === "thread" || isThreadMentionPath(path)) {
     return "thread";
+  }
+  if (options?.kind === "connector" || isMcpConnectorMentionPath(path)) {
+    return "connector";
   }
   if (options?.kind === "plugin" || path.startsWith("plugin://")) {
     return "plugin";
   }
+  if (
+    options?.kind === "paper" ||
+    (path.startsWith(".research/papers/") &&
+      (path.endsWith("/paper.md") || path.endsWith("/blog.md")))
+  ) {
+    return "paper";
+  }
   if (findThreadProviderMentionReferenceForToken(path, options?.mentionReferences)) {
     return "thread";
+  }
+  if (findConnectorProviderMentionReferenceForToken(path, options?.mentionReferences)) {
+    return "connector";
   }
   if (
     options?.mentionReferences?.some(
@@ -196,6 +244,14 @@ export function resolveMentionChipKind(
     )
   ) {
     return "plugin";
+  }
+  if (
+    options?.mentionReferences?.some(
+      (mention) =>
+        isPaperProviderMentionReference(mention) && providerMentionMatchesToken(mention, path),
+    )
+  ) {
+    return "paper";
   }
   return "path";
 }

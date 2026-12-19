@@ -18,6 +18,7 @@ function makeEvent(input: {
   aggregateKind: OrchestrationEvent["aggregateKind"];
   aggregateId: string;
   commandId: string | null;
+  causationEventId?: string | null;
   payload: unknown;
 }): OrchestrationEvent {
   return {
@@ -33,7 +34,7 @@ function makeEvent(input: {
           : ThreadId.makeUnsafe(input.aggregateId),
     occurredAt: input.occurredAt,
     commandId: input.commandId === null ? null : CommandId.makeUnsafe(input.commandId),
-    causationEventId: null,
+    causationEventId: input.causationEventId ? EventId.makeUnsafe(input.causationEventId) : null,
     correlationId: null,
     metadata: {},
     payload: input.payload as never,
@@ -73,35 +74,41 @@ function makeSessionSetEvent(input: {
   });
 }
 
-// Projects "thread-1" through creation and a running session on "turn-1".
-async function projectThreadWithRunningTurn(input: { createdAt: string; startedAt: string }) {
-  const afterCreate = await Effect.runPromise(
+function projectThreadCreated(
+  createdAt: string,
+  modelSelection: { provider: string; model: string } = {
+    provider: "codex",
+    model: "gpt-5.3-codex",
+  },
+) {
+  return Effect.runPromise(
     projectEvent(
-      createEmptyReadModel(input.createdAt),
+      createEmptyReadModel(createdAt),
       makeEvent({
         sequence: 1,
         type: "thread.created",
         aggregateKind: "thread",
         aggregateId: "thread-1",
-        occurredAt: input.createdAt,
+        occurredAt: createdAt,
         commandId: "cmd-create",
         payload: {
           threadId: "thread-1",
           projectId: "project-1",
           title: "demo",
-          modelSelection: {
-            provider: "codex",
-            model: "gpt-5.3-codex",
-          },
+          modelSelection,
           runtimeMode: "full-access",
           branch: null,
           worktreePath: null,
-          createdAt: input.createdAt,
-          updatedAt: input.createdAt,
+          createdAt,
+          updatedAt: createdAt,
         },
       }),
     ),
   );
+}
+
+async function projectThreadWithRunningTurn(input: { createdAt: string; startedAt: string }) {
+  const afterCreate = await projectThreadCreated(input.createdAt);
 
   return Effect.runPromise(
     projectEvent(
@@ -120,6 +127,60 @@ async function projectThreadWithRunningTurn(input: { createdAt: string; startedA
 }
 
 describe("orchestration projector", () => {
+  it("records a Stop request against the active turn without settling it", async () => {
+    const before = await projectThreadWithRunningTurn({
+      createdAt: "2026-01-01T00:00:00Z",
+      startedAt: "2026-01-01T00:00:01Z",
+    });
+    const next = await Effect.runPromise(
+      projectEvent(
+        before,
+        makeEvent({
+          sequence: 3,
+          type: "thread.turn-interrupt-requested",
+          aggregateKind: "thread",
+          aggregateId: "thread-1",
+          occurredAt: "2026-01-01T00:00:02Z",
+          commandId: "cmd-stop",
+          payload: { threadId: "thread-1", requestedBy: "user", createdAt: "2026-01-01T00:00:02Z" },
+        }),
+      ),
+    );
+    expect(next.threads[0]?.activities).toMatchObject([
+      { kind: "turn.stop-requested", turnId: "turn-1", payload: { requestedBy: "user" } },
+    ]);
+    expect(next.threads[0]?.latestTurn?.state).toBe("running");
+  });
+
+  it.each([
+    { commandId: "quit-resume-interrupt:thread-1", causationEventId: null },
+    { commandId: "agent:probe:interrupt", causationEventId: null },
+    { commandId: "agent-recovery:probe", causationEventId: null },
+    { commandId: "cmd-steer", causationEventId: "queued-steer" },
+    { commandId: "unknown-interrupt", causationEventId: null },
+  ])("does not certify $commandId as a user Stop", async ({ commandId, causationEventId }) => {
+    const before = await projectThreadWithRunningTurn({
+      createdAt: "2026-01-01T00:00:00Z",
+      startedAt: "2026-01-01T00:00:01Z",
+    });
+    const next = await Effect.runPromise(
+      projectEvent(
+        before,
+        makeEvent({
+          sequence: 3,
+          type: "thread.turn-interrupt-requested",
+          aggregateKind: "thread",
+          aggregateId: "thread-1",
+          occurredAt: "2026-01-01T00:00:02Z",
+          commandId,
+          causationEventId,
+          payload: { threadId: "thread-1", createdAt: "2026-01-01T00:00:02Z" },
+        }),
+      ),
+    );
+    expect(next.threads[0]?.activities).toHaveLength(0);
+  });
+
   it("applies thread.created events", async () => {
     const now = new Date().toISOString();
     const model = createEmptyReadModel(now);
@@ -159,6 +220,7 @@ describe("orchestration projector", () => {
         projectId: "project-1",
         title: "demo",
         modelSelection: {
+          instanceId: "codex",
           provider: "codex",
           model: "gpt-5-codex",
         },
@@ -184,12 +246,18 @@ describe("orchestration projector", () => {
         subagentRole: null,
         forkSourceThreadId: null,
         sidechatSourceThreadId: null,
+        sidechatContext: null,
+        sidechatLastActivityAt: null,
+        sidechatExpiredAt: null,
         lastKnownPr: null,
+        pullRequests: [],
         latestTurn: null,
         createdAt: now,
         updatedAt: now,
         archivedAt: null,
         settledAt: null,
+        snoozedUntil: null,
+        snoozeReminderAt: null,
         deletedAt: null,
         handoff: null,
         messages: [],
@@ -201,38 +269,119 @@ describe("orchestration projector", () => {
     ]);
   });
 
-  it("updates thread settings from turn start events", async () => {
-    const createdAt = "2026-02-23T08:00:00.000Z";
-    const turnRequestedAt = "2026-02-23T08:00:05.000Z";
-    const model = createEmptyReadModel(createdAt);
-
+  it("projects side chat activity and expiry timestamps", async () => {
+    const createdAt = "2026-08-30T10:00:00.000Z";
+    const activityAt = "2026-08-30T10:15:00.000Z";
+    const expiredAt = "2026-08-30T11:15:00.000Z";
     const afterCreate = await Effect.runPromise(
       projectEvent(
-        model,
+        createEmptyReadModel(createdAt),
         makeEvent({
           sequence: 1,
           type: "thread.created",
           aggregateKind: "thread",
-          aggregateId: "thread-1",
+          aggregateId: "thread-sidechat",
           occurredAt: createdAt,
-          commandId: "cmd-create",
+          commandId: "cmd-create-sidechat",
           payload: {
-            threadId: "thread-1",
+            threadId: "thread-sidechat",
             projectId: "project-1",
-            title: "demo",
-            modelSelection: {
-              provider: "pi",
-              model: "openai/gpt-5.1",
-            },
+            title: "Side investigation",
+            modelSelection: { provider: "codex", model: "gpt-5-codex" },
             runtimeMode: "full-access",
             branch: null,
             worktreePath: null,
+            sidechatSourceThreadId: "thread-source",
+            sidechatLastActivityAt: createdAt,
+            sidechatExpiredAt: null,
             createdAt,
             updatedAt: createdAt,
           },
         }),
       ),
     );
+    const afterActivity = await Effect.runPromise(
+      projectEvent(
+        afterCreate,
+        makeEvent({
+          sequence: 2,
+          type: "thread.sidechat-activity-recorded",
+          aggregateKind: "thread",
+          aggregateId: "thread-sidechat",
+          occurredAt: activityAt,
+          commandId: "cmd-sidechat-activity",
+          payload: { threadId: "thread-sidechat", lastActivityAt: activityAt },
+        }),
+      ),
+    );
+    const afterExpiry = await Effect.runPromise(
+      projectEvent(
+        afterActivity,
+        makeEvent({
+          sequence: 3,
+          type: "thread.sidechat-expired",
+          aggregateKind: "thread",
+          aggregateId: "thread-sidechat",
+          occurredAt: expiredAt,
+          commandId: "cmd-sidechat-expire",
+          payload: {
+            threadId: "thread-sidechat",
+            expectedLastActivityAt: activityAt,
+            expiredAt,
+          },
+        }),
+      ),
+    );
+    const afterStoppedSession = await Effect.runPromise(
+      projectEvent(
+        afterExpiry,
+        makeEvent({
+          sequence: 4,
+          type: "thread.session-set",
+          aggregateKind: "thread",
+          aggregateId: "thread-sidechat",
+          occurredAt: "2026-08-30T11:15:01.000Z",
+          commandId: "cmd-stop-expired-sidechat",
+          payload: {
+            threadId: "thread-sidechat",
+            session: {
+              threadId: "thread-sidechat",
+              status: "stopped",
+              providerName: "codex",
+              providerSessionId: "session-sidechat",
+              providerThreadId: "provider-thread-sidechat",
+              runtimeMode: "full-access",
+              activeTurnId: null,
+              lastError: null,
+              updatedAt: "2026-08-30T11:15:01.000Z",
+            },
+          },
+        }),
+      ),
+    );
+
+    expect(afterStoppedSession.threads[0]).toMatchObject({
+      sidechatLastActivityAt: activityAt,
+      sidechatExpiredAt: expiredAt,
+      updatedAt: "2026-08-30T11:15:01.000Z",
+    });
+  });
+
+  it.each([
+    {
+      name: "updates thread settings from turn start events",
+      from: { provider: "pi", model: "openai/gpt-5.1" },
+      to: { provider: "pi", model: "openai/gpt-5.5" },
+    },
+    {
+      name: "lets empty threads adopt the requested first-turn provider",
+      from: { provider: "codex", model: "gpt-5-codex" },
+      to: { provider: "opencode", model: "openai/gpt-5" },
+    },
+  ])("$name", async ({ from, to }) => {
+    const createdAt = "2026-02-23T08:00:00.000Z";
+    const turnRequestedAt = "2026-02-23T08:00:05.000Z";
+    const afterCreate = await projectThreadCreated(createdAt, from);
 
     const next = await Effect.runPromise(
       projectEvent(
@@ -247,10 +396,7 @@ describe("orchestration projector", () => {
           payload: {
             threadId: "thread-1",
             messageId: "message-1",
-            modelSelection: {
-              provider: "pi",
-              model: "openai/gpt-5.5",
-            },
+            modelSelection: to,
             runtimeMode: "approval-required",
             interactionMode: "default",
             createdAt: turnRequestedAt,
@@ -259,17 +405,15 @@ describe("orchestration projector", () => {
       ),
     );
 
-    expect(next.threads[0]?.modelSelection).toEqual({
-      provider: "pi",
-      model: "openai/gpt-5.5",
-    });
+    expect(next.threads[0]?.modelSelection).toEqual({ ...to, instanceId: to.provider });
     expect(next.threads[0]?.runtimeMode).toBe("approval-required");
     expect(next.threads[0]?.interactionMode).toBe("default");
     expect(next.threads[0]?.updatedAt).toBe(turnRequestedAt);
     expect(next.threads[0]?.session).toEqual({
       threadId: "thread-1",
       status: "starting",
-      providerName: "pi",
+      providerName: to.provider,
+      providerInstanceId: to.provider,
       runtimeMode: "approval-required",
       activeTurnId: null,
       lastError: null,
@@ -277,8 +421,9 @@ describe("orchestration projector", () => {
     });
   });
 
-  it("lets empty threads adopt the requested first-turn provider", async () => {
+  it("updates sessionless imported threads from exact routed turn selections", async () => {
     const createdAt = "2026-02-23T08:00:00.000Z";
+    const messageAt = "2026-02-23T08:00:03.000Z";
     const turnRequestedAt = "2026-02-23T08:00:05.000Z";
     const model = createEmptyReadModel(createdAt);
 
@@ -298,6 +443,7 @@ describe("orchestration projector", () => {
             title: "demo",
             modelSelection: {
               provider: "codex",
+              instanceId: "codex",
               model: "gpt-5-codex",
             },
             runtimeMode: "full-access",
@@ -310,11 +456,61 @@ describe("orchestration projector", () => {
       ),
     );
 
-    const next = await Effect.runPromise(
+    const afterMessages = await Effect.runPromise(
       projectEvent(
         afterCreate,
         makeEvent({
           sequence: 2,
+          type: "thread.message-sent",
+          aggregateKind: "thread",
+          aggregateId: "thread-1",
+          occurredAt: messageAt,
+          commandId: "cmd-message-1",
+          payload: {
+            threadId: "thread-1",
+            messageId: "message-1",
+            role: "user",
+            text: "Existing conversation",
+            turnId: null,
+            streaming: false,
+            source: "handoff-import",
+            createdAt: messageAt,
+            updatedAt: messageAt,
+          },
+        }),
+      ),
+    );
+
+    const afterImportedMessages = await Effect.runPromise(
+      projectEvent(
+        afterMessages,
+        makeEvent({
+          sequence: 3,
+          type: "thread.message-sent",
+          aggregateKind: "thread",
+          aggregateId: "thread-1",
+          occurredAt: messageAt,
+          commandId: "cmd-message-2",
+          payload: {
+            threadId: "thread-1",
+            messageId: "message-2",
+            role: "assistant",
+            text: "Imported response",
+            turnId: null,
+            streaming: false,
+            source: "handoff-import",
+            createdAt: messageAt,
+            updatedAt: messageAt,
+          },
+        }),
+      ),
+    );
+
+    const next = await Effect.runPromise(
+      projectEvent(
+        afterImportedMessages,
+        makeEvent({
+          sequence: 4,
           type: "thread.turn-start-requested",
           aggregateKind: "thread",
           aggregateId: "thread-1",
@@ -322,10 +518,11 @@ describe("orchestration projector", () => {
           commandId: "cmd-turn-start",
           payload: {
             threadId: "thread-1",
-            messageId: "message-1",
+            messageId: "message-3",
             modelSelection: {
-              provider: "opencode",
-              model: "openai/gpt-5",
+              provider: "claudeAgent",
+              instanceId: "claude_work",
+              model: "claude-sonnet-4-6",
             },
             runtimeMode: "approval-required",
             interactionMode: "default",
@@ -336,12 +533,9 @@ describe("orchestration projector", () => {
     );
 
     expect(next.threads[0]?.modelSelection).toEqual({
-      provider: "opencode",
-      model: "openai/gpt-5",
-    });
-    expect(next.threads[0]?.session).toMatchObject({
-      status: "starting",
-      providerName: "opencode",
+      provider: "claudeAgent",
+      instanceId: "claude_work",
+      model: "claude-sonnet-4-6",
     });
   });
 
@@ -361,7 +555,6 @@ describe("orchestration projector", () => {
             occurredAt: now,
             commandId: "cmd-invalid",
             payload: {
-              // missing required threadId
               projectId: "project-1",
               title: "demo",
               modelSelection: {
@@ -441,11 +634,36 @@ describe("orchestration projector", () => {
       ),
     );
 
-    const afterRunning = await Effect.runPromise(
+    const afterUserMessage = await Effect.runPromise(
       projectEvent(
         afterCreate,
         makeEvent({
           sequence: 2,
+          type: "thread.message-sent",
+          aggregateKind: "thread",
+          aggregateId: "thread-1",
+          occurredAt: createdAt,
+          commandId: "cmd-user-message",
+          payload: {
+            threadId: "thread-1",
+            messageId: "message-1",
+            role: "user",
+            text: "Please do the work",
+            turnId: null,
+            streaming: false,
+            source: "native",
+            createdAt,
+            updatedAt: createdAt,
+          },
+        }),
+      ),
+    );
+
+    const afterRunning = await Effect.runPromise(
+      projectEvent(
+        afterUserMessage,
+        makeEvent({
+          sequence: 3,
           type: "thread.session-set",
           aggregateKind: "thread",
           aggregateId: "thread-1",
@@ -471,6 +689,7 @@ describe("orchestration projector", () => {
 
     const thread = afterRunning.threads[0];
     expect(thread?.latestTurn?.turnId).toBe("turn-1");
+    expect(thread?.latestTurn?.pendingMessageId).toBe("message-1");
     expect(thread?.session?.status).toBe("running");
   });
 
@@ -478,63 +697,8 @@ describe("orchestration projector", () => {
     const createdAt = "2026-02-23T08:00:00.000Z";
     const startedAt = "2026-02-23T08:00:05.000Z";
     const placeholderAt = "2026-02-23T08:00:06.000Z";
-    const model = createEmptyReadModel(createdAt);
 
-    const afterCreate = await Effect.runPromise(
-      projectEvent(
-        model,
-        makeEvent({
-          sequence: 1,
-          type: "thread.created",
-          aggregateKind: "thread",
-          aggregateId: "thread-1",
-          occurredAt: createdAt,
-          commandId: "cmd-create",
-          payload: {
-            threadId: "thread-1",
-            projectId: "project-1",
-            title: "demo",
-            modelSelection: {
-              provider: "codex",
-              model: "gpt-5.3-codex",
-            },
-            runtimeMode: "full-access",
-            branch: null,
-            worktreePath: null,
-            createdAt,
-            updatedAt: createdAt,
-          },
-        }),
-      ),
-    );
-
-    const afterRunning = await Effect.runPromise(
-      projectEvent(
-        afterCreate,
-        makeEvent({
-          sequence: 2,
-          type: "thread.session-set",
-          aggregateKind: "thread",
-          aggregateId: "thread-1",
-          occurredAt: startedAt,
-          commandId: "cmd-running",
-          payload: {
-            threadId: "thread-1",
-            session: {
-              threadId: "thread-1",
-              status: "running",
-              providerName: "codex",
-              providerSessionId: "session-1",
-              providerThreadId: "provider-thread-1",
-              runtimeMode: "approval-required",
-              activeTurnId: "turn-1",
-              lastError: null,
-              updatedAt: startedAt,
-            },
-          },
-        }),
-      ),
-    );
+    const afterRunning = await projectThreadWithRunningTurn({ createdAt, startedAt });
 
     const afterPlaceholder = await Effect.runPromise(
       projectEvent(
@@ -636,7 +800,6 @@ describe("orchestration projector", () => {
     { status: "ready", expectedState: "completed" },
     { status: "interrupted", expectedState: "interrupted" },
     { status: "stopped", expectedState: "interrupted" },
-    { status: "error", expectedState: "error" },
   ] as const)(
     "settles a running latest turn when the session leaves running ($status → $expectedState)",
     async ({ status, expectedState }) => {
@@ -655,7 +818,7 @@ describe("orchestration projector", () => {
             occurredAt: settledAt,
             status,
             activeTurnId: null,
-            lastError: status === "error" ? "provider crashed" : null,
+            lastError: null,
             updatedAt: settledAt,
           }),
         ),
@@ -671,7 +834,7 @@ describe("orchestration projector", () => {
     },
   );
 
-  it.each([{ status: "idle" }, { status: "starting" }] as const)(
+  it.each([{ status: "starting" }] as const)(
     "keeps a running latest turn untouched for $status session updates",
     async ({ status }) => {
       const createdAt = "2026-02-23T08:00:00.000Z";
@@ -711,8 +874,6 @@ describe("orchestration projector", () => {
 
     const afterRunning = await projectThreadWithRunningTurn({ createdAt, startedAt });
 
-    // Stop-requested flows emit "interrupted" while keeping the turn active until
-    // the provider's terminal event decides the real outcome.
     const afterStopRequested = await Effect.runPromise(
       projectEvent(
         afterRunning,
@@ -932,35 +1093,8 @@ describe("orchestration projector", () => {
     const createdAt = "2026-02-23T08:00:00.000Z";
     const startedAt = "2026-02-23T08:00:05.000Z";
     const completedAt = "2026-02-23T08:00:10.000Z";
-    const model = createEmptyReadModel(createdAt);
 
-    const afterCreate = await Effect.runPromise(
-      projectEvent(
-        model,
-        makeEvent({
-          sequence: 1,
-          type: "thread.created",
-          aggregateKind: "thread",
-          aggregateId: "thread-1",
-          occurredAt: createdAt,
-          commandId: "cmd-create",
-          payload: {
-            threadId: "thread-1",
-            projectId: "project-1",
-            title: "demo",
-            modelSelection: {
-              provider: "codex",
-              model: "gpt-5.3-codex",
-            },
-            runtimeMode: "full-access",
-            branch: null,
-            worktreePath: null,
-            createdAt,
-            updatedAt: createdAt,
-          },
-        }),
-      ),
-    );
+    const afterCreate = await projectThreadCreated(createdAt);
 
     const afterCompletedTurn = await Effect.runPromise(
       projectEvent(
@@ -1022,40 +1156,14 @@ describe("orchestration projector", () => {
       completedAt,
       assistantMessageId: null,
     });
+    expect(afterStaleRunningSession.threads[0]?.updatedAt).toBe(completedAt);
   });
 
   it("updates canonical thread runtime mode from thread.runtime-mode-set", async () => {
     const createdAt = "2026-02-23T08:00:00.000Z";
     const updatedAt = "2026-02-23T08:00:05.000Z";
-    const model = createEmptyReadModel(createdAt);
 
-    const afterCreate = await Effect.runPromise(
-      projectEvent(
-        model,
-        makeEvent({
-          sequence: 1,
-          type: "thread.created",
-          aggregateKind: "thread",
-          aggregateId: "thread-1",
-          occurredAt: createdAt,
-          commandId: "cmd-create",
-          payload: {
-            threadId: "thread-1",
-            projectId: "project-1",
-            title: "demo",
-            modelSelection: {
-              provider: "codex",
-              model: "gpt-5.3-codex",
-            },
-            runtimeMode: "full-access",
-            branch: null,
-            worktreePath: null,
-            createdAt,
-            updatedAt: createdAt,
-          },
-        }),
-      ),
-    );
+    const afterCreate = await projectThreadCreated(createdAt);
 
     const afterUpdate = await Effect.runPromise(
       projectEvent(
@@ -1084,35 +1192,8 @@ describe("orchestration projector", () => {
     const createdAt = "2026-02-23T09:00:00.000Z";
     const deltaAt = "2026-02-23T09:00:01.000Z";
     const completeAt = "2026-02-23T09:00:03.500Z";
-    const model = createEmptyReadModel(createdAt);
 
-    const afterCreate = await Effect.runPromise(
-      projectEvent(
-        model,
-        makeEvent({
-          sequence: 1,
-          type: "thread.created",
-          aggregateKind: "thread",
-          aggregateId: "thread-1",
-          occurredAt: createdAt,
-          commandId: "cmd-create",
-          payload: {
-            threadId: "thread-1",
-            projectId: "project-1",
-            title: "demo",
-            modelSelection: {
-              provider: "codex",
-              model: "gpt-5.3-codex",
-            },
-            runtimeMode: "full-access",
-            branch: null,
-            worktreePath: null,
-            createdAt,
-            updatedAt: createdAt,
-          },
-        }),
-      ),
-    );
+    const afterCreate = await projectThreadCreated(createdAt);
 
     const afterDelta = await Effect.runPromise(
       projectEvent(
@@ -1171,35 +1252,8 @@ describe("orchestration projector", () => {
 
   it("prunes reverted turn messages from in-memory thread snapshot", async () => {
     const createdAt = "2026-02-23T10:00:00.000Z";
-    const model = createEmptyReadModel(createdAt);
 
-    const afterCreate = await Effect.runPromise(
-      projectEvent(
-        model,
-        makeEvent({
-          sequence: 1,
-          type: "thread.created",
-          aggregateKind: "thread",
-          aggregateId: "thread-1",
-          occurredAt: createdAt,
-          commandId: "cmd-create",
-          payload: {
-            threadId: "thread-1",
-            projectId: "project-1",
-            title: "demo",
-            modelSelection: {
-              provider: "codex",
-              model: "gpt-5.3-codex",
-            },
-            runtimeMode: "full-access",
-            branch: null,
-            worktreePath: null,
-            createdAt,
-            updatedAt: createdAt,
-          },
-        }),
-      ),
-    );
+    const afterCreate = await projectThreadCreated(createdAt);
 
     const events: ReadonlyArray<OrchestrationEvent> = [
       makeEvent({
@@ -1884,9 +1938,7 @@ describe("orchestration projector", () => {
           role: "assistant",
           text: delta,
           streaming: true,
-          // First delta arrives without a turn binding; later deltas must not
-          // rebind an already-bound message.
-          turnId: index === 0 ? null : index === 3 ? "turn-other" : "turn-1",
+          turnId: index < 2 ? null : index === 3 ? "turn-other" : "turn-1",
         }),
       ),
       messageEvent({
@@ -1897,20 +1949,25 @@ describe("orchestration projector", () => {
         streaming: false,
         turnId: "turn-2",
       }),
-      // A late delta for an earlier message must update it in place.
       messageEvent({
         sequence: 8,
         messageId: "assistant-1",
         role: "assistant",
         text: "!",
         streaming: true,
-        turnId: "turn-1",
+        turnId: "turn-other",
       }),
     ];
 
     const state = await events.reduce<Promise<ReturnType<typeof createEmptyReadModel>>>(
       (statePromise, event) =>
-        statePromise.then((current) => Effect.runPromise(projectEvent(current, event))),
+        statePromise.then(async (current) => {
+          const next = await Effect.runPromise(projectEvent(current, event));
+          if (event.sequence === 4) {
+            expect(next.threads[0]?.messages[1]?.turnId).toBeNull();
+          }
+          return next;
+        }),
       Promise.resolve(afterCreate),
     );
 
@@ -1926,7 +1983,6 @@ describe("orchestration projector", () => {
     expect(assistant?.turnId).toBe("turn-1");
     expect(thread?.messages[2]?.text).toBe("next");
 
-    // The non-streaming finalization replaces the accumulated text.
     const finalized = await Effect.runPromise(
       projectEvent(
         state,

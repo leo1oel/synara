@@ -1,0 +1,164 @@
+import { createDecipheriv, pbkdf2Sync } from "node:crypto";
+import nodePath from "node:path";
+
+import { execProcessFile } from "@synara/shared/processRuntime";
+
+import { credentialFingerprint } from "../credentials";
+import {
+  classifySecurityResult,
+  isKeychainItemRefused,
+  KEYCHAIN_PROMPT_TIMEOUT_MS,
+  type KeychainReadOutcome,
+  readKeychainItemOnce,
+} from "../keychainReads";
+import type { ProviderUsageContext } from "../types";
+
+const SEALED_MARK = "cursor-safe-storage:";
+const SEALED_V1_PREFIX = "cursor-safe-storage:v1:";
+const OS_CRYPT_SALT = "saltysalt";
+const OS_CRYPT_ITERATIONS = 1003;
+const OS_CRYPT_IV = Buffer.alloc(16, 0x20);
+const MAX_TOKEN_LENGTH = 8192;
+const TOKENISH = /^[\x21-\x7e]+$/u;
+
+export function isCursorSafeStorageValue(value: string): boolean {
+  if (value.startsWith(SEALED_MARK)) {
+    return true;
+  }
+  return (value.startsWith("v10") || value.startsWith("v11")) && !TOKENISH.test(value);
+}
+
+export const CURSOR_SAFE_STORAGE_SERVICE = "Cursor Safe Storage";
+const CURSOR_SAFE_STORAGE_ACCOUNT = "Cursor";
+
+export function isCursorSafeStorageKeychainRefused(
+  ctx: Pick<ProviderUsageContext, "platform" | "homeDir">,
+): boolean {
+  if (ctx.platform !== "darwin") {
+    return false;
+  }
+  return isKeychainItemRefused({
+    service: CURSOR_SAFE_STORAGE_SERVICE,
+    account: CURSOR_SAFE_STORAGE_ACCOUNT,
+    scope: ctx.homeDir,
+  });
+}
+
+/**
+ * Read the "Cursor Safe Storage" generic-password key from the macOS login keychain.
+ * Bounded like readDroidSecureKey: fixed executable, clean environment, no shell. Remembered
+ * across launches so usage refreshes prompt at most once until the user explicitly retries.
+ */
+async function readCursorSafeStorageKey(
+  ctx: Pick<ProviderUsageContext, "platform" | "homeDir" | "env">,
+  stored: string,
+  reread: boolean,
+): Promise<string | null> {
+  if (ctx.platform !== "darwin") {
+    return null;
+  }
+  const executable = "/usr/bin/security";
+  const args = [
+    "find-generic-password",
+    "-s",
+    CURSOR_SAFE_STORAGE_SERVICE,
+    "-a",
+    CURSOR_SAFE_STORAGE_ACCOUNT,
+    "-w",
+  ];
+  const outcome = await readKeychainItemOnce(
+    {
+      service: CURSOR_SAFE_STORAGE_SERVICE,
+      account: CURSOR_SAFE_STORAGE_ACCOUNT,
+      scope: ctx.homeDir,
+    },
+    () =>
+      new Promise<KeychainReadOutcome>((resolve) => {
+        const child = execProcessFile(
+          executable,
+          args,
+          {
+            env: { HOME: ctx.homeDir, PATH: "/usr/bin:/bin" },
+            cwd: nodePath.parse(executable).root || undefined,
+            encoding: "utf8",
+            timeout: KEYCHAIN_PROMPT_TIMEOUT_MS,
+            killSignal: "SIGKILL",
+            maxBuffer: 4_096,
+            platform: ctx.platform,
+          },
+          (error, stdout) => {
+            // Never propagate child errors: they can contain stdout/stderr and therefore the key.
+            resolve(classifySecurityResult(error, stdout));
+          },
+        );
+        child.stdin?.end();
+      }),
+    { generation: credentialFingerprint(stored), reread, refresh: ctx },
+  );
+  return outcome.kind === "granted" ? outcome.value : null;
+}
+
+function cursorSafeStorageCiphertext(stored: string): Buffer | null {
+  if (!stored.startsWith(SEALED_V1_PREFIX)) {
+    return null;
+  }
+  const encoded = stored.slice(SEALED_V1_PREFIX.length);
+  if (encoded.length > Math.ceil((MAX_TOKEN_LENGTH + 16 + 3) / 3) * 4) {
+    return null;
+  }
+  let blob: Buffer;
+  try {
+    blob = Buffer.from(encoded, "base64");
+    if (blob.length === 0 || blob.toString("base64") !== encoded) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  const ciphertext = blob.subarray(3);
+  if (
+    !blob.subarray(0, 3).equals(Buffer.from("v10", "ascii")) ||
+    ciphertext.length < 16 ||
+    ciphertext.length % 16 !== 0
+  ) {
+    return null;
+  }
+  return ciphertext;
+}
+
+function decryptCursorSafeStorageToken(ciphertext: Buffer, password: string): string | null {
+  const key = pbkdf2Sync(password, OS_CRYPT_SALT, OS_CRYPT_ITERATIONS, 16, "sha1");
+  try {
+    const decipher = createDecipheriv("aes-128-cbc", key, OS_CRYPT_IV);
+    const text = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+    return text.length <= MAX_TOKEN_LENGTH && TOKENISH.test(text) ? text : null;
+  } catch {
+    return null;
+  } finally {
+    key.fill(0);
+  }
+}
+
+export async function unsealCursorSafeStorageValue(
+  ctx: Pick<ProviderUsageContext, "platform" | "homeDir" | "env" | "isolateCredentials">,
+  stored: string,
+): Promise<string | null> {
+  if (ctx.platform !== "darwin" || ctx.isolateCredentials) {
+    return null;
+  }
+  const ciphertext = cursorSafeStorageCiphertext(stored);
+  if (!ciphertext) {
+    return null;
+  }
+  const password = await readCursorSafeStorageKey(ctx, stored, false);
+  if (!password) {
+    return null;
+  }
+  const token = decryptCursorSafeStorageToken(ciphertext, password);
+  if (token) {
+    return token;
+  }
+  // A remembered key that no longer opens the cell was replaced; re-read it once.
+  const reread = await readCursorSafeStorageKey(ctx, stored, true);
+  return reread && reread !== password ? decryptCursorSafeStorageToken(ciphertext, reread) : null;
+}

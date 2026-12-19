@@ -1,81 +1,190 @@
-// FILE: ProviderUsageSettingsPanel.tsx
-// Purpose: Settings → Usage panel. One card per supported provider showing live remaining
-// quota/credits with linear progress meters, the provider brand icon, and plan/status pills.
-// Usage is fetched read-only from each CLI's stored credentials by the server.
-
-import type { ProviderKind, ServerProviderUsageSnapshot } from "@synara/contracts";
+import { localizedProviderUsageNeedsAuthDetail } from "~/lib/providerUsageDisplay";
 import {
-  PROVIDER_USAGE_PROVIDERS,
+  DEFAULT_SERVER_SETTINGS_VIEW,
+  type ProviderKind,
+  type ServerProviderUsageSnapshot,
+} from "@synara/contracts";
+import { deriveProviderInstances } from "@synara/shared/providerInstances";
+import {
   providerUsageDisplayName,
-  providerUsageNeedsAuthDetail,
+  selectVisibleProviderUsageSnapshots,
 } from "@synara/shared/providerUsage";
 import { useMemo } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { useAppSettings } from "~/appSettings";
+import { useAppSettings, type RailUsageWindow } from "~/appSettings";
+import {
+  MAX_RAIL_USAGE_ACCOUNTS,
+  getRailUsageAccounts,
+  resolveRailUsageAccounts,
+  toggleRailUsageAccount,
+} from "~/components/AppRailUsage.logic";
+import { ProviderAccountAvatar } from "~/components/ProviderAccountMark";
 import { ProviderIcon } from "~/components/ProviderIcon";
 import { ProviderUsageLimitRows } from "~/components/ProviderUsageLimitRows";
 import { ProviderUsageLineList } from "~/components/ProviderUsageLineList";
-import { SettingsCard, SettingsSectionShell } from "~/components/settings/SettingsPanelPrimitives";
+import { ProviderUsageResetCredits } from "~/components/ProviderUsageResetCredits";
+import {
+  SettingsCard,
+  SettingsListRow,
+  SettingsSection,
+  SettingsSectionShell,
+} from "~/components/settings/SettingsPanelPrimitives";
+import { SettingsSegmentedControl } from "~/components/settings/SettingControls";
 import { Button } from "~/components/ui/button";
+import { Switch } from "~/components/ui/switch";
 import { useProviderUsageSummary } from "~/hooks/useProviderUsageSummary";
+import { readWorkspaceFrame } from "~/lib/hosts/workspaceFrame";
 import { RotateCcwIcon, TriangleAlertIcon } from "~/lib/icons";
-import { deriveProviderUsageDisplayRows } from "~/lib/providerUsageDisplay";
+import {
+  deriveProviderUsageDisplayRows,
+  localizeProviderUsageNotice,
+} from "~/lib/providerUsageDisplay";
 import { deriveAccountRateLimits, type ProviderRateLimit } from "~/lib/rateLimits";
 import {
-  fetchAllProviderUsage,
+  forceRefreshProviderUsage,
+  mergeProviderUsageQueryData,
+  retryProviderUsageKeychainAccess,
   serverAllProviderUsageQueryOptions,
-  serverQueryKeys,
+  serverSettingsQueryOptions,
+  setProviderUsageQueryData,
 } from "~/lib/serverReactQuery";
 import { cn } from "~/lib/utils";
-import { useStore } from "~/store";
-import { createAllThreadsSelector } from "~/storeSelectors";
+import { isSynaraEmbedMode } from "~/embedMode";
+import { t, useTranslation } from "~/i18n";
+import { localizeProviderStatusMessage } from "~/lib/providerStatusMessages";
 
-const PILL_CLASS_NAME = "shrink-0 rounded-full px-2 py-1 text-[11px] font-medium leading-none";
+const RAIL_USAGE_WINDOW_OPTIONS = [
+  { value: "both", label: "settings:both" },
+  { value: "fiveHour", label: "common:5h" },
+  { value: "weekly", label: "common:schedule_weekly" },
+] as const satisfies ReadonlyArray<{ value: RailUsageWindow; label: string }>;
+
+const PILL_CLASS_NAME = "shrink-0 rounded-full px-2 py-1 text-ui-sm font-medium leading-none";
 
 interface StatusPill {
   label: string;
   className: string;
 }
 
-function statusPill(status: ServerProviderUsageSnapshot["status"]): StatusPill | null {
+function statusPill(
+  translate: typeof t,
+  status: ServerProviderUsageSnapshot["status"],
+): StatusPill | null {
   switch (status) {
     case "needs-auth":
       return {
-        label: "Not signed in",
+        label: t("settings:providerUsage_needsAuth"),
         className: "bg-amber-500/12 text-amber-600 dark:text-amber-400",
       };
     case "unsupported":
-      return { label: "Unsupported", className: "bg-muted text-muted-foreground" };
+      return {
+        label: t("chat:providerUsage_unsupported"),
+        className: "bg-muted text-muted-foreground",
+      };
     case "error":
-      return { label: "Unavailable", className: "bg-red-500/12 text-red-600 dark:text-red-400" };
+      return {
+        label: t("chat:providerModelPicker_unavailable"),
+        className: "bg-red-500/12 text-red-600 dark:text-red-400",
+      };
     default:
       return null;
   }
 }
 
-function ProviderUsageCard({
+function localizeUsageDetail(translate: typeof t, snapshot: ServerProviderUsageSnapshot): string {
+  if (snapshot.provider === "cursor" && snapshot.keychainAccessDenied) {
+    return translate("lattice:cursorKeychainAccessNeeded");
+  }
+  const detail = snapshot.detail?.trim() ?? "";
+  const signInMatch = /^Sign in with `(.+)` to see usage\.$/u.exec(detail);
+  if (signInMatch) {
+    return translate("lattice:signInWithToSeeUsage", { command: signInMatch[1]! });
+  }
+  if (detail === "Sign in with the provider CLI to see usage.") {
+    return translate("settings:usageSignInProviderCli");
+  }
+  if (detail === "Codex API-key auth has no usage endpoint. Sign in with ChatGPT to see usage.") {
+    return translate("lattice:codexAPIKeyAuthHasNoUsage");
+  }
+  if (
+    detail === "Usage is currently unavailable." ||
+    detail === "Usage fetch failed unexpectedly."
+  ) {
+    return translate("common:usageIsCurrentlyUnavailable");
+  }
+  const requestFailedMatch = /^(.+) usage request failed \((.+)\)\.$/u.exec(detail);
+  if (requestFailedMatch) {
+    return translate("lattice:usageRequestFailed", {
+      provider: requestFailedMatch[1]!,
+      status: requestFailedMatch[2]!,
+    });
+  }
+  const unreachableMatch = /^Could not reach the (.+)\.$/u.exec(detail);
+  if (unreachableMatch) {
+    return translate("lattice:couldNotReachThe", { destination: unreachableMatch[1]! });
+  }
+  // Claude credential notices share the provider status table (Lattice catalog).
+  return detail
+    ? localizeProviderStatusMessage(translate, detail)
+    : translate("settings:usageSignInProviderCli");
+}
+
+/**
+ * The account a usage card names under the agent: another account by its name; the
+ * default account only by a name the user gave it, else "Default account" once the
+ * snapshot names its instance. Shared by the Usage page and an account's detail view.
+ */
+export function providerUsageAccountLabel(
+  snapshot: Pick<ServerProviderUsageSnapshot, "provider" | "instanceId">,
+  account: {
+    readonly label: string | undefined;
+    readonly customName: string | undefined;
+  },
+  translate: typeof t = t,
+): string | null {
+  const instanceId = snapshot.instanceId ?? snapshot.provider;
+  if (instanceId !== snapshot.provider) return account.label ?? instanceId;
+  return (
+    account.customName?.trim() || (snapshot.instanceId ? translate("common:defaultAccount") : null)
+  );
+}
+
+export function ProviderUsageCard({
   snapshot,
-  threadRateLimits,
-  codexHomePath,
+  accountLabel,
+  hiddenProviders,
 }: {
   snapshot: ServerProviderUsageSnapshot;
-  threadRateLimits: ReadonlyArray<ProviderRateLimit>;
-  codexHomePath: string | null;
+  accountLabel: string | null;
+  hiddenProviders: ReadonlyArray<ProviderKind>;
 }) {
+  const { t } = useTranslation();
+  const queryClient = useQueryClient();
+
   const provider = snapshot.provider;
   const status = snapshot.status ?? "ok";
+  const retryKeychainMutation = useMutation({
+    mutationFn: () => retryProviderUsageKeychainAccess(provider),
+    onSuccess: (updated) => {
+      mergeProviderUsageQueryData(queryClient, provider, updated, hiddenProviders);
+    },
+  });
+  const showCursorKeychainRetry =
+    status !== "ok" && provider === "cursor" && snapshot.keychainAccessDenied === true;
   const usageSummary = useProviderUsageSummary({
     provider,
-    threadRateLimits,
-    codexHomePath,
+    hiddenProviders,
+    instanceId: snapshot.instanceId ?? provider,
     providerSnapshot: snapshot,
   });
-  const meterRows = deriveProviderUsageDisplayRows(usageSummary.rateLimits);
+  const meterRows = deriveProviderUsageDisplayRows(usageSummary.rateLimits, t);
   const usageLines = usageSummary.usageLines;
 
-  const hasUsage = meterRows.length > 0 || usageLines.length > 0;
-  const pill = status === "ok" ? null : statusPill(snapshot.status);
+  const resetCredits = provider === "codex" ? snapshot.resetCredits : undefined;
+  const hasResetCredits = Boolean(resetCredits && resetCredits.availableCount > 0);
+  const hasUsage = meterRows.length > 0 || usageLines.length > 0 || hasResetCredits;
+  const pill = status === "ok" ? null : statusPill(t, snapshot.status);
 
   return (
     <SettingsCard>
@@ -85,9 +194,16 @@ function ProviderUsageCard({
             <span className="flex size-7 shrink-0 items-center justify-center rounded-lg border border-[color:var(--color-border)] bg-muted/60">
               <ProviderIcon provider={provider} className="size-4" />
             </span>
-            <span className="truncate text-sm font-semibold text-foreground">
-              {providerUsageDisplayName(provider)}
-            </span>
+            <div className="min-w-0 space-y-0.5">
+              <span className="block truncate text-ui-lg font-semibold text-foreground">
+                {providerUsageDisplayName(provider)}
+              </span>
+              {accountLabel ? (
+                <p className="truncate text-ui-sm text-muted-foreground" title={accountLabel}>
+                  {accountLabel}
+                </p>
+              ) : null}
+            </div>
           </div>
           {status === "ok" && snapshot.planName ? (
             <span className={cn(PILL_CLASS_NAME, "bg-muted text-muted-foreground")}>
@@ -101,18 +217,22 @@ function ProviderUsageCard({
         {status === "ok" && hasUsage ? (
           <>
             {usageSummary.usageNotice ? (
-              <p className="flex items-start gap-1.5 text-xs leading-relaxed text-amber-600 dark:text-amber-300/90">
+              <p className="flex items-start gap-1.5 text-ui leading-relaxed text-amber-600 dark:text-amber-300/90">
                 <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-                <span>{usageSummary.usageNotice}</span>
+                <span>{localizeProviderUsageNotice(t, usageSummary.usageNotice)}</span>
               </p>
             ) : null}
             {meterRows.length > 0 ? (
               <ProviderUsageLimitRows rows={meterRows} surface="settings" />
             ) : null}
+            {hasResetCredits && resetCredits ? (
+              <ProviderUsageResetCredits resetCredits={resetCredits} />
+            ) : null}
             {usageLines.length > 0 ? (
               <ProviderUsageLineList
                 className={cn(
-                  meterRows.length > 0 && "border-t border-[color:var(--color-border)] pt-3",
+                  (meterRows.length > 0 || hasResetCredits) &&
+                    "border-t border-[color:var(--color-border)] pt-3",
                 )}
                 lines={usageLines}
                 surface="settings"
@@ -120,113 +240,245 @@ function ProviderUsageCard({
             ) : null}
           </>
         ) : (
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            {status === "ok"
-              ? "No usage data reported yet."
-              : (snapshot.detail ?? providerUsageNeedsAuthDetail(provider))}
-          </p>
+          <div className="space-y-3">
+            <p className="text-ui leading-relaxed text-muted-foreground">
+              {status === "ok"
+                ? t("settings:noUsageDataReportedYet")
+                : localizeUsageDetail(t, snapshot)}
+            </p>
+            {showCursorKeychainRetry ? (
+              <div>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={retryKeychainMutation.isPending}
+                  onClick={() => retryKeychainMutation.mutate()}
+                >
+                  <RotateCcwIcon
+                    className={cn("size-3.5", retryKeychainMutation.isPending && "animate-spin")}
+                  />
+                  {retryKeychainMutation.isPending
+                    ? t("lattice:retryingKeychainAccess")
+                    : t("lattice:retryKeychainAccess")}
+                </Button>
+              </div>
+            ) : null}
+          </div>
         )}
       </div>
     </SettingsCard>
   );
 }
 
-function missingSnapshot(provider: ProviderKind): ServerProviderUsageSnapshot {
-  return {
-    provider,
-    updatedAt: new Date(0).toISOString(),
-    limits: [],
-    usageLines: [],
-    source: "unavailable",
-    status: "error",
-    detail: "Usage is currently unavailable.",
-  };
-}
-
-function mergeProviderUsageRefresh(
-  previous: readonly ServerProviderUsageSnapshot[] | undefined,
-  next: readonly ServerProviderUsageSnapshot[],
-): readonly ServerProviderUsageSnapshot[] {
-  if (!previous) {
-    return next;
-  }
-  const previousByProvider = new Map(previous.map((snapshot) => [snapshot.provider, snapshot]));
-  const nextByProvider = new Map(next.map((snapshot) => [snapshot.provider, snapshot]));
-  return PROVIDER_USAGE_PROVIDERS.map(
-    (provider) => nextByProvider.get(provider) ?? previousByProvider.get(provider),
-  ).filter((snapshot): snapshot is ServerProviderUsageSnapshot => snapshot !== undefined);
-}
-
 export function ProviderUsageSettingsPanel() {
+  const { t } = useTranslation();
+
   const queryClient = useQueryClient();
-  const { settings } = useAppSettings();
-  const codexHomePath = settings.codexHomePath || null;
-  const threads = useStore(useMemo(() => createAllThreadsSelector(), []));
-  // Account/thread fallback rows are shared by every provider card; derive them once per panel.
-  const threadRateLimits = deriveAccountRateLimits(threads);
-  const usageQuery = useQuery(serverAllProviderUsageQueryOptions());
+  const { settings, updateSettings } = useAppSettings();
+  const serverSettingsQuery = useQuery(serverSettingsQueryOptions());
+  const providerInstances = useMemo(
+    () =>
+      new Map(
+        deriveProviderInstances(serverSettingsQuery.data ?? DEFAULT_SERVER_SETTINGS_VIEW).map(
+          (instance) => [instance.instanceId, instance],
+        ),
+      ),
+    [serverSettingsQuery.data],
+  );
+  const railUsageAccounts = getRailUsageAccounts(
+    [...providerInstances.values()],
+    settings.hiddenProviders,
+  );
+  const savedRailUsageInstanceIds = (
+    settings.railUsageInstanceIds ?? settings.railUsageProviders
+  ).filter((instanceId) => providerInstances.has(instanceId));
+  const railUsageInstanceIds = resolveRailUsageAccounts(
+    settings.railUsageInstanceIds ?? settings.railUsageProviders,
+    railUsageAccounts,
+  ).map((account) => account.instance.instanceId);
+  const railUsageFull = railUsageInstanceIds.length >= MAX_RAIL_USAGE_ACCOUNTS;
+  const usageQuery = useQuery(
+    serverAllProviderUsageQueryOptions({ hiddenProviders: settings.hiddenProviders }),
+  );
   const refreshMutation = useMutation({
-    mutationFn: () => fetchAllProviderUsage({ forceRefresh: true }),
+    mutationFn: () => forceRefreshProviderUsage(settings.hiddenProviders),
     onSuccess: (data) => {
-      queryClient.setQueryData<readonly ServerProviderUsageSnapshot[]>(
-        serverQueryKeys.allProviderUsage(),
-        (previous) => mergeProviderUsageRefresh(previous, data),
-      );
+      // The batch owns account membership. Keeping omitted previous snapshots
+      // would restore accounts that were removed or disabled since the last fetch.
+      setProviderUsageQueryData(queryClient, data, settings.hiddenProviders);
     },
   });
 
-  // Always render a card per supported provider, ordered consistently, even if the batch
-  // omitted one (e.g. a transient server error) — fall back to an "unavailable" placeholder.
-  const byProvider = new Map<ProviderKind, ServerProviderUsageSnapshot>();
-  for (const snapshot of usageQuery.data ?? []) {
-    byProvider.set(snapshot.provider, snapshot);
-  }
-  const cards = PROVIDER_USAGE_PROVIDERS.map(
-    (provider) => byProvider.get(provider) ?? missingSnapshot(provider),
-  );
+  // Use the live payload only: invented error placeholders for omitted providers would count as connected and hide unsigned cards.
+  const activeSnapshots = serverSettingsQuery.data
+    ? (usageQuery.data ?? []).filter((snapshot) => {
+        const instance = providerInstances.get(snapshot.instanceId ?? snapshot.provider);
+        return instance?.enabled === true && instance.driver === snapshot.provider;
+      })
+    : (usageQuery.data ?? []);
+  const cards = selectVisibleProviderUsageSnapshots(activeSnapshots);
 
   const showInitialLoading = usageQuery.isPending && !usageQuery.data;
 
   const isRefreshing = usageQuery.isFetching || refreshMutation.isPending;
 
-  return (
-    <SettingsSectionShell
-      title="Provider usage"
-      action={
-        <Button
-          size="xs"
-          variant="outline"
-          className="shrink-0"
-          disabled={isRefreshing}
-          onClick={() => refreshMutation.mutate()}
-        >
-          <RotateCcwIcon className={cn("size-3.5", isRefreshing && "animate-spin")} />
-          Refresh
-        </Button>
-      }
-    >
-      {showInitialLoading ? (
-        <SettingsCard>
-          <div className="px-4 py-3.5 text-xs text-muted-foreground">Loading provider usage…</div>
-        </SettingsCard>
-      ) : (
-        <div className="flex flex-col gap-3">
-          {cards.map((snapshot) => (
-            <ProviderUsageCard
-              key={snapshot.provider}
-              snapshot={snapshot}
-              threadRateLimits={threadRateLimits}
-              codexHomePath={codexHomePath}
-            />
-          ))}
-        </div>
-      )}
+  // Lattice embeds no Synara rail or sidebar, so these sidebar-only choices would
+  // change nothing there; the embed keeps the popover options, Refresh and the cards.
+  const showSidebarUsageSettings = !isSynaraEmbedMode();
 
-      <p className="px-2 text-[11px] leading-relaxed text-muted-foreground">
-        Usage is read locally from each provider CLI&apos;s stored credentials and fetched directly
-        from the provider. OAuth providers may refresh short-lived tokens through their official
-        token endpoint; if a provider shows “Not signed in”, re-authenticate with its CLI.
-      </p>
-    </SettingsSectionShell>
+  const appUsageSettings = (
+    <>
+      {showSidebarUsageSettings ? (
+        <SettingsSection
+          translateTitle={false}
+          title={t("settings:sidebarUsageAccountLimit", { count: MAX_RAIL_USAGE_ACCOUNTS })}
+        >
+          {railUsageAccounts.map(({ instance, label }) => {
+            const checked = railUsageInstanceIds.includes(instance.instanceId);
+            return (
+              <SettingsListRow
+                key={instance.instanceId}
+                title={
+                  <span className="flex items-center gap-2">
+                    <ProviderAccountAvatar
+                      provider={instance.driver}
+                      accentColor={instance.raw.accentColor}
+                      className="size-6"
+                    />
+                    <span className="truncate">{label}</span>
+                  </span>
+                }
+                actions={
+                  <Switch
+                    checked={checked}
+                    disabled={serverSettingsQuery.isPending || (!checked && railUsageFull)}
+                    onCheckedChange={(next) =>
+                      updateSettings({
+                        railUsageInstanceIds: toggleRailUsageAccount(
+                          savedRailUsageInstanceIds,
+                          instance.instanceId,
+                          Boolean(next),
+                          railUsageAccounts,
+                        ),
+                      })
+                    }
+                    aria-label={t("settings:showUsageAtTheBottomOfTheSidebar", {
+                      value0: label,
+                    })}
+                  />
+                }
+              />
+            );
+          })}
+          <SettingsListRow
+            title={t("settings:ring")}
+            description={t("settings:showBothLimitsAsTwoRingsOrASingle")}
+            actions={
+              <SettingsSegmentedControl
+                value={settings.railUsageWindow}
+                onValueChange={(value) => updateSettings({ railUsageWindow: value })}
+                ariaLabel={t("settings:sidebarUsageRing")}
+                options={RAIL_USAGE_WINDOW_OPTIONS.map((option) => ({
+                  value: option.value,
+                  label: t(option.label),
+                }))}
+              />
+            }
+          />
+        </SettingsSection>
+      ) : null}
+      <SettingsSection title="settings:usagePopovers">
+        <SettingsListRow
+          title={t("settings:showDetailsByDefault")}
+          description={t("settings:openTheDetailsBelowTheLimitsWhenOffThey")}
+          actions={
+            <Switch
+              checked={settings.usageDetailsDefaultOpen}
+              onCheckedChange={(next) => updateSettings({ usageDetailsDefaultOpen: Boolean(next) })}
+              aria-label={t("settings:showUsageDetailsByDefaultInUsagePopovers")}
+            />
+          }
+        />
+        <SettingsListRow
+          title={t("common:bankedResets")}
+          description={t("settings:includeCodexBankedResetsInTheDetails")}
+          actions={
+            <Switch
+              checked={settings.usagePopoverShowResetCredits}
+              onCheckedChange={(next) =>
+                updateSettings({ usagePopoverShowResetCredits: Boolean(next) })
+              }
+              aria-label={t("settings:showBankedResetsInUsagePopovers")}
+            />
+          }
+        />
+        <SettingsListRow
+          title={t("settings:creditsAndTokenTotals")}
+          description={t("settings:includeCreditBalancesAndRecentTokenTotals24h7d")}
+          actions={
+            <Switch
+              checked={settings.usagePopoverShowUsageLines}
+              onCheckedChange={(next) =>
+                updateSettings({ usagePopoverShowUsageLines: Boolean(next) })
+              }
+              aria-label={t("settings:showCreditsAndTokenTotalsInUsagePopovers")}
+            />
+          }
+        />
+      </SettingsSection>
+    </>
+  );
+
+  return (
+    <>
+      {!readWorkspaceFrame() ? appUsageSettings : null}
+      <SettingsSectionShell
+        title="settings:providerUsage"
+        action={
+          <Button
+            size="xs"
+            variant="outline"
+            className="shrink-0"
+            disabled={isRefreshing}
+            onClick={() => refreshMutation.mutate()}
+          >
+            <RotateCcwIcon className={cn("size-3.5", isRefreshing && "animate-spin")} />
+            {t("chat:list_refreshAriaLabel")}
+          </Button>
+        }
+      >
+        {showInitialLoading ? (
+          <SettingsCard>
+            <div className="px-4 py-3.5 text-ui leading-snug text-muted-foreground">
+              {t("settings:loadingProviderUsage")}
+            </div>
+          </SettingsCard>
+        ) : (
+          <div className="flex flex-col gap-3">
+            {cards.map((snapshot) => {
+              const instanceId = snapshot.instanceId ?? snapshot.provider;
+              const instance = providerInstances.get(instanceId);
+              const accountLabel = providerUsageAccountLabel(
+                snapshot,
+                { label: instance?.displayName, customName: instance?.raw.displayName },
+                t,
+              );
+              return (
+                <ProviderUsageCard
+                  key={instanceId}
+                  snapshot={snapshot}
+                  accountLabel={accountLabel}
+                  hiddenProviders={settings.hiddenProviders}
+                />
+              );
+            })}
+          </div>
+        )}
+
+        <p className="px-2 text-ui-sm leading-relaxed text-muted-foreground">
+          {t("settings:usageIsReadLocallyFromEachProviderCLIS")}
+        </p>
+      </SettingsSectionShell>
+    </>
   );
 }

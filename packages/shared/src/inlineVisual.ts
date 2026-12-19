@@ -1,0 +1,278 @@
+// FILE: inlineVisual.ts
+// Purpose: Builds the sandboxed frame documents for an inline visual and reads the
+//          messages its bootstrap posts back to the host.
+// Layer: Shared runtime (consumed by the web transcript; contracts own the payload schema)
+// Exports: INLINE_VISUAL_CONTENT_SECURITY_POLICY, buildInlineVisualDocument,
+//          buildInlineVisualHostDocument, buildHtmlFilePreviewDocument,
+//          readInlineVisualFrameMessage, inlineVisualThemeMessage, inlineVisualLinkResult,
+//          clampInlineVisualHeight, INLINE_VISUAL_SERIES_COLORS, readInlineVisualEmbedIds,
+//          isInlineVisualEmbedFence
+
+import {
+  INLINE_VISUAL_EMBED_FENCE,
+  INLINE_VISUAL_MAX_HEIGHT,
+  INLINE_VISUAL_MIN_HEIGHT,
+} from "@synara/contracts";
+
+import {
+  STOPPED_METHOD,
+  DISABLE_WEBRTC_SCRIPT,
+  MEMORY_STORAGE_SCRIPT,
+  LEADING_DOCTYPE,
+  INLINE_VISUAL_CONTENT_SECURITY_POLICY,
+} from "./htmlFilePreview";
+export {
+  buildHtmlFilePreviewDocument,
+  INLINE_VISUAL_CONTENT_SECURITY_POLICY,
+} from "./htmlFilePreview";
+
+export type InlineVisualAppearance = "light" | "dark";
+
+export interface InlineVisualTheme {
+  readonly appearance: InlineVisualAppearance;
+  readonly variables: Readonly<Record<string, string>>;
+}
+
+export const INLINE_VISUAL_SERIES_COLORS: Readonly<
+  Record<InlineVisualAppearance, readonly string[]>
+> = {
+  light: ["#64748b", "#0f766e", "#b45309", "#be123c", "#6d28d9"],
+  dark: ["#94a3b8", "#2dd4bf", "#fbbf24", "#fb7185", "#a78bfa"],
+};
+
+export function clampInlineVisualHeight(height: number): number {
+  return Math.min(
+    INLINE_VISUAL_MAX_HEIGHT,
+    Math.max(INLINE_VISUAL_MIN_HEIGHT, Math.round(Number.isFinite(height) ? height : 0)),
+  );
+}
+
+const SIZE_CHANGED_METHOD = "ui/notifications/size-changed";
+const OPEN_LINK_METHOD = "ui/open-link";
+const HOST_CONTEXT_CHANGED_METHOD = "ui/notifications/host-context-changed";
+const SCROLL_INTENT_METHOD = "synara/notifications/scroll-intent";
+const ESCAPE_METHOD = "synara/notifications/escape";
+const MAX_LINK_LENGTH = 2048;
+const THEME_STYLE_ID = "synara-visual-theme";
+const VARIABLE_NAME_PATTERN = /^--[a-z0-9-]+$/;
+// A declarative shadow root renamed to this stays an inert template.
+const INERT_SHADOW_ROOT_PATTERN = /shadowrootmode/gi;
+const INERT_SHADOW_ROOT_ATTRIBUTE = "data-inert-shadowrootmode";
+
+export type InlineVisualFrameMessage =
+  | { readonly type: "size"; readonly height: number }
+  | { readonly type: "open-link"; readonly id: string | number; readonly url: string }
+  | { readonly type: "scroll-intent"; readonly upward: boolean }
+  | { readonly type: "escape" }
+  | { readonly type: "stopped" };
+
+/** The page can post anything, so every field is validated here and anything else is ignored. */
+export function readInlineVisualFrameMessage(data: unknown): InlineVisualFrameMessage | undefined {
+  if (typeof data !== "object" || data === null) return undefined;
+  const { jsonrpc, id, method, params } = data as Record<string, unknown>;
+  if (jsonrpc !== "2.0") return undefined;
+  const fields =
+    typeof params === "object" && params !== null ? (params as Record<string, unknown>) : {};
+  switch (method) {
+    case SIZE_CHANGED_METHOD: {
+      const height = fields.height;
+      return typeof height === "number" && Number.isFinite(height) && height > 0
+        ? { type: "size", height }
+        : undefined;
+    }
+    case OPEN_LINK_METHOD: {
+      const url = fields.url;
+      if ((typeof id !== "string" && typeof id !== "number") || typeof url !== "string") {
+        return undefined;
+      }
+      if (url.length > MAX_LINK_LENGTH) return undefined;
+      try {
+        const parsed = new URL(url);
+        return parsed.protocol === "http:" || parsed.protocol === "https:"
+          ? { type: "open-link", id, url: parsed.href }
+          : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+    case STOPPED_METHOD:
+      return { type: "stopped" };
+    case ESCAPE_METHOD:
+      return { type: "escape" };
+    case SCROLL_INTENT_METHOD:
+      return typeof fields.upward === "boolean"
+        ? { type: "scroll-intent", upward: fields.upward }
+        : undefined;
+    default:
+      return undefined;
+  }
+}
+
+export function inlineVisualLinkResult(id: string | number) {
+  return { jsonrpc: "2.0", id, result: {} } as const;
+}
+
+export function inlineVisualThemeMessage(theme: InlineVisualTheme) {
+  return {
+    jsonrpc: "2.0",
+    method: HOST_CONTEXT_CHANGED_METHOD,
+    params: { theme: theme.appearance, styles: { variables: theme.variables } },
+  } as const;
+}
+
+const BASE_CSS =
+  ":root{--chart-accent:var(--info);--series-1:var(--chart-accent);--chart-muted:color-mix(in srgb,var(--foreground) 18%,var(--background));--chart-grid:color-mix(in srgb,var(--foreground) 8%,transparent);--rule:color-mix(in srgb,var(--foreground) 11%,transparent);--surface:color-mix(in srgb,var(--foreground) 3%,var(--background));--control-height:2.15em}" +
+  "html{color:var(--foreground);font-family:var(--font-sans);font-size:var(--font-size);line-height:1.5;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%;scrollbar-width:none}" +
+  "html::-webkit-scrollbar{display:none}body{margin:0}code,kbd,pre,samp{font-family:var(--font-mono)}" +
+  ":where(h1,h2,h3,h4){margin:0 0 .5em;font-weight:600;line-height:1.3}:where(h1){font-size:1.3em}:where(h2){font-size:1.15em}:where(h3){font-size:1em}:where(h4){font-size:.85em;font-weight:500;color:var(--muted-foreground)}" +
+  ":where(p){margin:0 0 .75em}:where(p:last-child){margin-bottom:0}:where(small){font-size:.85em}:where(small,.muted){color:var(--muted-foreground)}:where(hr){border:0;border-top:1px solid var(--rule);margin:1em 0}" +
+  ":where(table){border-collapse:collapse;font-variant-numeric:tabular-nums}:where(th){font-size:.85em;font-weight:500;color:var(--muted-foreground);text-align:left}:where(th,td){padding:.45em 1.25em .45em 0;border-bottom:1px solid var(--rule)}:where(th:last-child,td:last-child){padding-right:0}:where(tbody tr:last-child>td){border-bottom:0}" +
+  ":where(.num){text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}" +
+  ":where(button,input,select,textarea){font:inherit;color:inherit}" +
+  ":where(button,select,input:not([type=checkbox],[type=radio],[type=range],[type=color])){box-sizing:border-box;min-height:var(--control-height);padding:0 .75em;border:1px solid var(--rule);border-radius:calc(var(--radius) - 2px);background:transparent}" +
+  ":where(button){display:inline-flex;align-items:center;justify-content:center;gap:.4em;font-weight:500;white-space:nowrap;cursor:pointer;transition:background-color .15s,border-color .15s}:where(button:hover){background:var(--secondary)}" +
+  ":where(button[aria-pressed=true]){background:var(--secondary);border-color:color-mix(in srgb,var(--foreground) 24%,transparent)}:where(button.primary){background:var(--primary);color:var(--primary-foreground);border-color:transparent}" +
+  ":where(button,input,select,textarea):where(:disabled){opacity:.5;cursor:default}:where(input[type=checkbox],input[type=radio],input[type=range],progress){accent-color:var(--chart-accent)}:where(label){display:inline-flex;align-items:center;gap:.5em}" +
+  ":where(.segmented){display:inline-flex;gap:2px;padding:2px;border-radius:calc(var(--radius) - 1px);background:var(--secondary)}:where(.segmented>button){min-height:calc(var(--control-height) - 4px);border-color:transparent;background:transparent;color:var(--muted-foreground)}:where(.segmented>button[aria-pressed=true]){background:var(--background);color:var(--foreground);border-color:var(--rule);box-shadow:0 1px 2px rgb(0 0 0/.06)}" +
+  ":where(.tag){display:inline-flex;align-items:center;gap:.3em;padding:.05em .55em;border-radius:999px;font-size:.85em;font-weight:500;white-space:nowrap;background:var(--secondary);color:var(--muted-foreground)}:where(.tag[data-tone=accent]){background:color-mix(in srgb,var(--chart-accent) 14%,transparent);color:color-mix(in srgb,var(--chart-accent) 80%,var(--foreground))}:where(.tag[data-tone=success]){background:color-mix(in srgb,var(--success) 14%,transparent);color:color-mix(in srgb,var(--success) 70%,var(--foreground))}:where(.tag[data-tone=warning]){background:color-mix(in srgb,var(--warning) 16%,transparent);color:color-mix(in srgb,var(--warning) 60%,var(--foreground))}:where(.tag[data-tone=danger]){background:color-mix(in srgb,var(--destructive) 14%,transparent);color:color-mix(in srgb,var(--destructive) 75%,var(--foreground))}" +
+  ":where(:focus-visible){outline:2px solid var(--ring);outline-offset:1px}" +
+  "@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}";
+
+function themeCss(theme: InlineVisualTheme): string {
+  let declarations = `color-scheme:${theme.appearance === "light" ? "light" : "dark"};`;
+  for (const [name, value] of Object.entries(theme.variables)) {
+    if (!VARIABLE_NAME_PATTERN.test(name)) continue;
+    declarations += `${name}:${String(value).replace(/[;{}<>]/g, "")};`;
+  }
+  return `:root{${declarations}}${BASE_CSS}`;
+}
+
+// Runs before any agent markup. It (1) applies theme updates the host posts,
+// (2) reports the content height so the host can fit the frame, (3) turns
+// link clicks into host requests instead of frame navigations (a srcdoc
+// document resolves relative and #fragment links against the *app's* URL),
+// (4) forwards scroll gestures, which never reach the host document from inside
+// a frame, so a reader scrolling over a visual still detaches transcript
+// follow, (5) reports an Escape the page left alone, so a dialog showing the
+// visual can close while focus is inside the frame, and (6) replaces storage
+// that the opaque origin refuses with an in-memory stand-in so ordinary page
+// code keeps working. Before any of that it removes WebRTC, in this window and
+// in any frame the page would nest.
+const BOOTSTRAP_SCRIPT = `(function(){
+var style=document.getElementById(${JSON.stringify(THEME_STYLE_ID)}),base=${JSON.stringify(BASE_CSS)},parentWindow=window.parent,linkId=0;
+function post(message){if(parentWindow&&parentWindow!==window)parentWindow.postMessage(message,"*");}
+${DISABLE_WEBRTC_SCRIPT}
+// A frame the page nests is a new window, with WebRTC of its own. Remove each one when it is inserted, before it loads (a later task), shadow roots included; declarative shadow roots stay inert so none can hide a frame from the observer.
+try{var FRAME_TAGS=/^(IFRAME|FRAME|OBJECT|EMBED|FENCEDFRAME|PORTAL)$/,FRAME_SELECTOR="iframe,frame,object,embed,fencedframe,portal";function removeFrames(nodes){for(var i=0;i<nodes.length;i++){var node=nodes[i];if(node.nodeType!==1)continue;if(FRAME_TAGS.test(node.tagName)){node.remove();continue;}var found=node.querySelectorAll(FRAME_SELECTOR);for(var j=0;j<found.length;j++)found[j].remove();}}var frameObserver=new MutationObserver(function(records){for(var i=0;i<records.length;i++)removeFrames(records[i].addedNodes);});frameObserver.observe(document,{childList:true,subtree:true});function lock(target,name,wrap){var original=target&&target[name];if(typeof original==="function")Object.defineProperty(target,name,{value:wrap(original),writable:false,configurable:false});}lock(Element.prototype,"attachShadow",function(original){return function(){var root=original.apply(this,arguments);frameObserver.observe(root,{childList:true,subtree:true});return root;};});function inertHtml(original){return function(){return original.apply(this,Array.prototype.map.call(arguments,function(value){return String(value).replace(${INERT_SHADOW_ROOT_PATTERN.toString()},${JSON.stringify(INERT_SHADOW_ROOT_ATTRIBUTE)});}));};}lock(Element.prototype,"setHTMLUnsafe",inertHtml);lock(window.ShadowRoot&&ShadowRoot.prototype,"setHTMLUnsafe",inertHtml);lock(Document,"parseHTMLUnsafe",inertHtml);lock(Document.prototype,"write",inertHtml);lock(Document.prototype,"writeln",inertHtml);}catch(error){window.stop();document.documentElement.replaceChildren();post({jsonrpc:"2.0",method:${JSON.stringify(STOPPED_METHOD)}});return;}
+function applyTheme(appearance,variables){if(!style||!variables||typeof variables!=="object")return;var css=":root{color-scheme:"+(appearance==="light"?"light":"dark")+";";for(var name in variables){if(${VARIABLE_NAME_PATTERN.toString()}.test(name))css+=name+":"+String(variables[name]).replace(/[;{}<>]/g,"")+";";}style.textContent=css+"}"+base;}
+window.addEventListener("message",function(event){if(event.source!==parentWindow)return;var data=event.data,params=data&&data.params;if(data&&data.jsonrpc==="2.0"&&data.method===${JSON.stringify(HOST_CONTEXT_CHANGED_METHOD)}&&params&&params.styles)applyTheme(params.theme,params.styles.variables);});
+${MEMORY_STORAGE_SCRIPT}
+document.addEventListener("click",function(event){if(!event.isTrusted||event.defaultPrevented)return;var path=event.composedPath(),anchor=null;for(var i=0;i<path.length;i++){var node=path[i];if(node&&node.matches&&node.matches("a[href]")){anchor=node;break;}}if(!anchor)return;var href=anchor.getAttribute("href")||"";event.preventDefault();if(href.charAt(0)==="#"){var target=href.length>1?document.getElementById(decodeURIComponent(href.slice(1))):null;if(target)target.scrollIntoView();return;}var url;try{url=new URL(href);}catch(error){return;}if(url.protocol==="http:"||url.protocol==="https:")post({jsonrpc:"2.0",id:"link-"+(++linkId),method:${JSON.stringify(OPEN_LINK_METHOD)},params:{url:url.href}});},true);
+var lastHeight=-1;function reportSize(){var root=document.documentElement,height=Math.ceil(root.scrollHeight>root.clientHeight?root.scrollHeight:root.getBoundingClientRect().height);if(height===lastHeight)return;lastHeight=height;post({jsonrpc:"2.0",method:${JSON.stringify(SIZE_CHANGED_METHOD)},params:{height:height}});}
+if(window.ResizeObserver){var observer=new ResizeObserver(reportSize);observer.observe(document.documentElement);document.addEventListener("DOMContentLoaded",function(){if(document.body)observer.observe(document.body);});}
+document.addEventListener("DOMContentLoaded",reportSize);window.addEventListener("load",reportSize);
+var intentQueued=false,intentUpward=false;function scrollIntent(upward){if(upward)intentUpward=true;if(intentQueued)return;intentQueued=true;requestAnimationFrame(function(){var up=intentUpward;intentQueued=false;intentUpward=false;post({jsonrpc:"2.0",method:${JSON.stringify(SCROLL_INTENT_METHOD)},params:{upward:up}});});}
+window.addEventListener("wheel",function(event){if(event.ctrlKey||event.deltaY===0)return;scrollIntent(event.deltaY<0);},{passive:true,capture:true});
+var touchY=null;window.addEventListener("touchstart",function(event){touchY=event.touches.length===1?event.touches[0].clientY:null;},{passive:true,capture:true});
+window.addEventListener("touchmove",function(event){if(touchY===null||event.touches.length!==1)return;var y=event.touches[0].clientY;if(y!==touchY){scrollIntent(y>touchY);touchY=y;}},{passive:true,capture:true});
+window.addEventListener("keydown",function(event){if(event.key==="Escape"&&!event.defaultPrevented&&!event.isComposing)post({jsonrpc:"2.0",method:${JSON.stringify(ESCAPE_METHOD)}});});
+window.addEventListener("keydown",function(event){if(event.defaultPrevented||event.ctrlKey||event.metaKey||event.altKey)return;var target=event.target;if(target&&(target.isContentEditable||/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName||"")))return;var key=event.key;if(key==="ArrowUp"||key==="PageUp"||key==="Home"||(key===" "&&event.shiftKey))scrollIntent(true);else if(key==="ArrowDown"||key==="PageDown"||key==="End"||key===" ")scrollIntent(false);},true);
+})();`;
+
+/** Policy, theme and bootstrap precede the agent document: the parser hoists them into head, so a script-first page still obeys the CSP. */
+export function buildInlineVisualDocument(html: string, theme: InlineVisualTheme): string {
+  return [
+    "<!doctype html>",
+    `<meta http-equiv="Content-Security-Policy" content="${INLINE_VISUAL_CONTENT_SECURITY_POLICY}">`,
+    '<meta http-equiv="x-dns-prefetch-control" content="off">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    `<style id="${THEME_STYLE_ID}">${themeCss(theme)}</style>`,
+    `<script>${BOOTSTRAP_SCRIPT}</script>`,
+    html
+      .replace(LEADING_DOCTYPE, "")
+      .replace(INERT_SHADOW_ROOT_PATTERN, INERT_SHADOW_ROOT_ATTRIBUTE),
+  ].join("");
+}
+
+// The host document's only script. It relays messages between the app and the
+// visual (in both directions, and only between those two windows), follows a
+// theme change it relays with its own color scheme, and stops
+// the visual when the browser refused a navigation of its frame or a second
+// document loaded there anyway, since that page has left the one it was given.
+const RELAY_SCRIPT = `(function(){
+var frame=document.getElementById("visual"),visual=frame.contentWindow,host=window.parent,loads=0,stopped=false;
+function stop(){if(stopped)return;stopped=true;frame.remove();host.postMessage({jsonrpc:"2.0",method:${JSON.stringify(STOPPED_METHOD)}},"*");}
+frame.addEventListener("load",function(){if(++loads>1)stop();});
+document.addEventListener("securitypolicyviolation",function(event){if(event.effectiveDirective==="frame-src"||event.effectiveDirective==="child-src")stop();});
+window.addEventListener("message",function(event){if(stopped)return;if(event.source===host){var data=event.data,params=data&&data.params;if(data&&data.method===${JSON.stringify(HOST_CONTEXT_CHANGED_METHOD)}&&params&&(params.theme==="light"||params.theme==="dark"))document.documentElement.style.colorScheme=params.theme;visual.postMessage(data,"*");}else if(event.source===visual)host.postMessage(event.data,"*");});
+})();`;
+
+function escapeAttribute(value: string): string {
+  return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+}
+
+/**
+ * The `srcdoc` a transcript frame loads: a page of the app's own, under the
+ * visual policy, whose one child is the visual's `buildInlineVisualDocument`
+ * in a frame sandboxed like its own (scripts and form handlers, no
+ * same-origin, popups, or top navigation).
+ *
+ * The extra level exists for its policy. A visual that sets `location`, follows
+ * a link, submits a form, or refreshes itself navigates its own frame, and a
+ * browser checks that navigation against the parent's `frame-src` before any
+ * request leaves: `'none'` here, so the URL (and anything encoded in it) never
+ * reaches the network. Without this parent the check would fall to the app's
+ * page, which only a native host (Electron's subframe guard) could enforce.
+ * A `srcdoc` child inherits this policy as well as declaring its own.
+ */
+export function buildInlineVisualHostDocument(html: string, theme: InlineVisualTheme): string {
+  return [
+    "<!doctype html>",
+    `<meta http-equiv="Content-Security-Policy" content="${INLINE_VISUAL_CONTENT_SECURITY_POLICY}">`,
+    '<meta http-equiv="x-dns-prefetch-control" content="off">',
+    // The visual's scheme, so its frame stays transparent: a frame whose
+    // scheme differs from its document's paints an opaque backdrop.
+    `<style>:root{color-scheme:${theme.appearance === "light" ? "light" : "dark"}}html,body{margin:0;height:100%;overflow:hidden}iframe{display:block;width:100%;height:100%;border:0;background:transparent}</style>`,
+    `<iframe id="visual" sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer" srcdoc="${escapeAttribute(buildInlineVisualDocument(html, theme))}"></iframe>`,
+    `<script>${RELAY_SCRIPT}</script>`,
+  ].join("");
+}
+
+export function readInlineVisualEmbedId(body: string): string | null {
+  const id = body.trim();
+  return /^vis_[0-9a-f]{32}$/.test(id) ? id : null;
+}
+
+/**
+ * The Lattice host profile rewrites every model-visible "synara", so an agent there
+ * receives and writes this fence name instead of `INLINE_VISUAL_EMBED_FENCE`.
+ */
+const LATTICE_INLINE_VISUAL_EMBED_FENCE = "lattice-visual";
+
+/** Whether a code fence's info string places an inline visual. */
+export function isInlineVisualEmbedFence(info: string | null | undefined): boolean {
+  return info === INLINE_VISUAL_EMBED_FENCE || info === LATTICE_INLINE_VISUAL_EMBED_FENCE;
+}
+
+const EMBED_PATTERN = new RegExp(
+  "^ {0,3}(`{3,}|~{3,})[ \\t]*(?:" +
+    INLINE_VISUAL_EMBED_FENCE +
+    "|" +
+    LATTICE_INLINE_VISUAL_EMBED_FENCE +
+    ")[ \\t]*\\r?\\n([\\s\\S]*?)^ {0,3}(`{3,}|~{3,})[ \\t]*$",
+  "gm",
+);
+
+export function readInlineVisualEmbedIds(text: string): string[] {
+  if (
+    !text.includes(INLINE_VISUAL_EMBED_FENCE) &&
+    !text.includes(LATTICE_INLINE_VISUAL_EMBED_FENCE)
+  ) {
+    return [];
+  }
+  return Array.from(text.matchAll(EMBED_PATTERN)).flatMap((match) => {
+    if (!match[3]!.startsWith(match[1]!)) return [];
+    const id = readInlineVisualEmbedId(match[2]!);
+    return id === null ? [] : [id];
+  });
+}

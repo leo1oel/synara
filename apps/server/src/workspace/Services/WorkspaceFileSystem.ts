@@ -23,18 +23,57 @@ export class WorkspaceFileSystemError extends Schema.TaggedErrorClass<WorkspaceF
   }
 }
 
+export class WorkspacePathIsDirectoryError extends Schema.TaggedErrorClass<WorkspacePathIsDirectoryError>()(
+  "WorkspacePathIsDirectoryError",
+  {
+    cwd: Schema.String,
+    relativePath: Schema.String,
+  },
+) {
+  override get message(): string {
+    return "This path is a folder, not a file.";
+  }
+}
+
+export class WorkspaceFileConflictError extends Schema.TaggedErrorClass<WorkspaceFileConflictError>()(
+  "WorkspaceFileConflictError",
+  {
+    cwd: Schema.String,
+    relativePath: Schema.String,
+  },
+) {
+  override get message(): string {
+    return "This file changed on disk after it was opened. Reload it before saving to avoid overwriting those changes.";
+  }
+}
+
+export class WorkspaceFileDeletedError extends Schema.TaggedErrorClass<WorkspaceFileDeletedError>()(
+  "WorkspaceFileDeletedError",
+  {
+    cwd: Schema.String,
+    relativePath: Schema.String,
+  },
+) {
+  override get message(): string {
+    return "This file was removed from disk after it was opened. Reload the Explorer before saving.";
+  }
+}
+
 export interface WorkspaceFileSystemShape {
   readonly readFile: (
     input: ProjectReadFileInput,
   ) => Effect.Effect<
     ProjectReadFileResult,
-    WorkspaceFileSystemError | WorkspacePathOutsideRootError
+    WorkspaceFileSystemError | WorkspacePathIsDirectoryError | WorkspacePathOutsideRootError
   >;
   readonly writeFile: (
     input: ProjectWriteFileInput,
   ) => Effect.Effect<
     ProjectWriteFileResult,
-    WorkspaceFileSystemError | WorkspacePathOutsideRootError
+    | WorkspaceFileConflictError
+    | WorkspaceFileDeletedError
+    | WorkspaceFileSystemError
+    | WorkspacePathOutsideRootError
   >;
 }
 

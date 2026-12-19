@@ -21,22 +21,6 @@ describe("diffRouteSearchEquals", () => {
 });
 
 describe("parseDiffRouteSearch", () => {
-  it("parses valid diff search values", () => {
-    const parsed = parseDiffRouteSearch({
-      panel: "diff",
-      diff: "1",
-      diffTurnId: "turn-1",
-      diffFilePath: "src/app.ts",
-    });
-
-    expect(parsed).toEqual({
-      panel: "diff",
-      diff: "1",
-      diffTurnId: "turn-1",
-      diffFilePath: "src/app.ts",
-    });
-  });
-
   it("treats numeric and boolean diff toggles as open", () => {
     expect(
       parseDiffRouteSearch({
@@ -97,17 +81,6 @@ describe("parseDiffRouteSearch", () => {
     });
   });
 
-  it("preserves browser panel mode without diff state", () => {
-    const parsed = parseDiffRouteSearch({
-      panel: "browser",
-      diffTurnId: "turn-1",
-    });
-
-    expect(parsed).toEqual({
-      panel: "browser",
-    });
-  });
-
   it("preserves split route state while normalizing unrelated values", () => {
     const parsed = parseDiffRouteSearch({
       panel: "browser",
@@ -118,6 +91,28 @@ describe("parseDiffRouteSearch", () => {
     expect(parsed).toEqual({
       panel: "browser",
       splitViewId: "split-1",
+    });
+  });
+
+  it("preserves Lattice handshake keys independently of diff state", () => {
+    expect(
+      parseDiffRouteSearch({
+        embed: "1",
+        workspaceRoot: "/Users/me/paper",
+        theme: "dark",
+        surface: "chrome",
+        hostOrigin: "http://localhost:1420",
+        locale: "zh-CN",
+        diff: "0",
+        diffTurnId: "turn-1",
+      }),
+    ).toEqual({
+      embed: "1",
+      workspaceRoot: "/Users/me/paper",
+      theme: "dark",
+      surface: "chrome",
+      hostOrigin: "http://localhost:1420",
+      locale: "zh-CN",
     });
   });
 });

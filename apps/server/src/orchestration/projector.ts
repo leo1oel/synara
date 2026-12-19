@@ -4,20 +4,22 @@ import {
   OrchestrationMessage,
   OrchestrationSession,
   OrchestrationThread,
+  ThreadAsyncUserInputAnsweredPayload,
+  ThreadClaudeCacheSetPayload,
+  type OrchestrationMessageTextSegment,
 } from "@synara/contracts";
+import { clearRemovedAsyncUserInputResponses } from "@synara/shared/asyncUserInput";
+import { isGroupContainerKind } from "@synara/shared/projectContainers";
+import { isSidechatThread } from "@synara/shared/sidechatThread";
+import { pullRequestLinksFromEventPayload } from "@synara/shared/threadPullRequestLinks";
 import {
   addPinnedMessage,
   removePinnedMessage,
   setPinnedMessageDone,
   setPinnedMessageLabel,
 } from "@synara/shared/pinnedMessages";
-import {
-  addThreadMarker,
-  removeThreadMarker,
-  setThreadMarkerDone,
-  setThreadMarkerLabel,
-} from "@synara/shared/threadMarkers";
 import { Effect, Schema } from "effect";
+import { resolveModelSelectionInstanceId } from "@synara/shared/providerInstances";
 
 import { toProjectorDecodeError, type OrchestrationProjectorDecodeError } from "./Errors.ts";
 import {
@@ -39,22 +41,25 @@ import {
   ThreadPinnedMessageDoneSetPayload,
   ThreadPinnedMessageLabelSetPayload,
   ThreadPinnedMessageRemovedPayload,
-  ThreadMarkerAddedPayload,
-  ThreadMarkerDoneSetPayload,
-  ThreadMarkerLabelSetPayload,
-  ThreadMarkerRemovedPayload,
   ThreadProposedPlanUpsertedPayload,
   ThreadConversationRolledBackPayload,
   ThreadRuntimeModeSetPayload,
   ThreadUnarchivedPayload,
   ThreadRevertedPayload,
   ThreadSessionSetPayload,
+  ThreadSidechatActivityRecordedPayload,
+  ThreadSidechatExpiredPayload,
   ThreadTurnDiffCompletedPayload,
   ThreadTurnStartRequestedPayload,
 } from "./Schemas.ts";
 import { resolveStableMessageTurnId } from "./messageTurnId.ts";
-import { settleTurnStateFromSession } from "./turnLifecycle.ts";
-import { deriveTurnStartModelSelection, deriveTurnStartSession } from "./turnStartSession.ts";
+import { deriveTurnStopActivity } from "@synara/shared/turnStopActivity";
+import { maxIso, settleTurnStateFromSession } from "./turnLifecycle.ts";
+import {
+  canAdoptFirstTurnProvider,
+  deriveTurnStartModelSelection,
+  deriveTurnStartSession,
+} from "./turnStartSession.ts";
 
 type ThreadPatch = Partial<Omit<OrchestrationThread, "id" | "projectId">>;
 const MAX_THREAD_MESSAGES = 2_000;
@@ -76,14 +81,7 @@ function isTerminalLatestTurn(
   return latestTurn.state === "completed" || latestTurn.state === "error";
 }
 
-// Turn lifecycle must settle with the session: once a session leaves "running",
-// no provider event will ever mark the turn complete on its own, so a running
-// latestTurn is settled here. Checkpoint diff events (thread.turn-diff-completed)
-// only enrich the terminal state afterwards — they are not the lifecycle authority.
-// A retained activeTurnId blocks settlement (except on error): stop-requested flows
-// deliberately emit "interrupted" while keeping the turn active until the provider's
-// terminal event decides the real outcome, and a premature settle here could never
-// be corrected because settlement only applies to running turns.
+// A retained activeTurnId blocks settlement except on error; stop flows emit interrupted first and a premature settle is uncorrectable.
 function settleLatestTurnForSessionStatus(
   latestTurn: OrchestrationThread["latestTurn"],
   session: Pick<OrchestrationSession, "status" | "activeTurnId" | "updatedAt">,
@@ -102,9 +100,7 @@ function settleLatestTurnForSessionStatus(
   };
 }
 
-// Every projected event patches exactly one thread, and streaming assistant
-// deltas run this on the dispatch hot path, so patch the single affected slot
-// instead of mapping a closure over every thread.
+// Streaming deltas run this on the dispatch hot path, so patch the single affected slot instead of mapping every thread.
 function updateThread(
   threads: ReadonlyArray<OrchestrationThread>,
   threadId: ThreadId,
@@ -119,9 +115,37 @@ function updateThread(
   return nextThreads;
 }
 
-// Message ids are unique within a thread and streamed deltas land on the newest
-// message, so searching backwards finds the target in one step instead of
-// scanning the whole (capped at MAX_THREAD_MESSAGES) transcript.
+interface ProjectedProviderSessionBinding {
+  readonly status: OrchestrationSession["status"];
+  readonly providerName: string | null;
+  readonly providerInstanceId?: string | null | undefined;
+}
+
+export function canProjectTurnModelSelectionForSession(
+  session: ProjectedProviderSessionBinding | null | undefined,
+  requestedInstanceId: string,
+): boolean {
+  if (!session || session.status === "stopped" || session.status === "error") {
+    return true;
+  }
+  const boundInstanceId = session.providerInstanceId ?? session.providerName;
+  return !boundInstanceId || requestedInstanceId === boundInstanceId;
+}
+
+function canProjectTurnModelSelection(
+  thread: OrchestrationThread,
+  modelSelection: OrchestrationThread["modelSelection"] | undefined,
+): boolean {
+  if (modelSelection === undefined) {
+    return false;
+  }
+  return canProjectTurnModelSelectionForSession(
+    thread.session,
+    resolveModelSelectionInstanceId(modelSelection),
+  );
+}
+
+// Streamed deltas land on the newest message, so searching backwards avoids scanning the whole capped transcript.
 function findMessageIndexFromEnd(
   messages: ReadonlyArray<OrchestrationMessage>,
   messageId: string,
@@ -134,6 +158,17 @@ function findMessageIndexFromEnd(
   return -1;
 }
 
+const cachedSyncDecoders = new WeakMap<object, (value: unknown) => unknown>();
+
+function getSyncDecoder<A>(schema: Schema.Schema<A>): (value: unknown) => A {
+  let decoder = cachedSyncDecoders.get(schema as object);
+  if (decoder === undefined) {
+    decoder = Schema.decodeUnknownSync(schema as any);
+    cachedSyncDecoders.set(schema as object, decoder);
+  }
+  return decoder as (value: unknown) => A;
+}
+
 function decodeForEvent<A>(
   schema: Schema.Schema<A>,
   value: unknown,
@@ -141,7 +176,7 @@ function decodeForEvent<A>(
   field: string,
 ): Effect.Effect<A, OrchestrationProjectorDecodeError> {
   return Effect.try({
-    try: () => Schema.decodeUnknownSync(schema as any)(value),
+    try: () => getSyncDecoder(schema)(value),
     catch: (error) => toProjectorDecodeError(`${eventType}:${field}`)(error as Schema.SchemaError),
   });
 }
@@ -302,6 +337,66 @@ export function createEmptyReadModel(nowIso: string): OrchestrationReadModel {
   };
 }
 
+/** A row-making event between deltas starts a new segment; completion keeps boundaries only if text matches; edits and imports drop them. */
+function deriveNextMessageTextSegments(
+  previous: ReadonlyArray<OrchestrationMessageTextSegment> | undefined,
+  input: {
+    readonly text: string;
+    readonly streaming: boolean;
+    readonly segmentStartedAt: string | undefined;
+    readonly sequence: number;
+    readonly createdAt: string;
+    readonly updatedAt: string;
+  },
+): ReadonlyArray<OrchestrationMessageTextSegment> | undefined {
+  if (input.streaming) {
+    if (input.segmentStartedAt) {
+      return [
+        ...(previous ?? []),
+        {
+          sequence: input.sequence,
+          startedAt: input.segmentStartedAt,
+          endedAt: input.updatedAt,
+          text: input.text,
+        },
+      ];
+    }
+    if (previous && previous.length > 0) {
+      const tail = previous[previous.length - 1]!;
+      return [
+        ...previous.slice(0, -1),
+        { ...tail, text: `${tail.text}${input.text}`, endedAt: input.updatedAt },
+      ];
+    }
+    return [
+      {
+        sequence: input.sequence,
+        startedAt: input.createdAt,
+        endedAt: input.updatedAt,
+        text: input.text,
+      },
+    ];
+  }
+
+  if (previous && previous.length > 1) {
+    const collatedSegmentText = previous.map((segment) => segment.text).join("");
+    if (collatedSegmentText === input.text || input.text.length === 0) {
+      const tail = previous[previous.length - 1]!;
+      return [...previous.slice(0, -1), { ...tail, endedAt: input.updatedAt }];
+    }
+  }
+  return undefined;
+}
+
+function pullRequestLinksPatch(payload: {
+  readonly pullRequests?: Parameters<typeof pullRequestLinksFromEventPayload>[0]["pullRequests"];
+  readonly lastKnownPr?: Parameters<typeof pullRequestLinksFromEventPayload>[0]["lastKnownPr"];
+  readonly updatedAt: string;
+}) {
+  const pullRequests = pullRequestLinksFromEventPayload(payload, payload.updatedAt);
+  return pullRequests === undefined ? {} : { pullRequests };
+}
+
 export function projectEvent(
   model: OrchestrationReadModel,
   event: OrchestrationEvent,
@@ -362,8 +457,6 @@ export function projectEvent(
             ...nextBase,
             spaces: nextBase.spaces.map((space) => {
               const sortOrder = orderBySpaceId.get(space.id);
-              // A listed space whose position did not move is not a change; skipping it keeps
-              // this read model, the SQL projection, and the client store byte-identical.
               return sortOrder === undefined || sortOrder === space.sortOrder
                 ? space
                 : { ...space, sortOrder, updatedAt: payload.updatedAt };
@@ -407,6 +500,7 @@ export function projectEvent(
             scripts: payload.scripts,
             isPinned: payload.isPinned ?? false,
             spaceId: payload.spaceId ?? null,
+            additionalFolders: payload.additionalFolders ?? [],
             createdAt: payload.createdAt,
             updatedAt: payload.updatedAt,
             deletedAt: null,
@@ -442,6 +536,9 @@ export function projectEvent(
                   ...(payload.scripts !== undefined ? { scripts: payload.scripts } : {}),
                   ...(payload.isPinned !== undefined ? { isPinned: payload.isPinned } : {}),
                   ...(payload.spaceId !== undefined ? { spaceId: payload.spaceId } : {}),
+                  ...(payload.additionalFolders !== undefined
+                    ? { additionalFolders: payload.additionalFolders }
+                    : {}),
                   updatedAt: payload.updatedAt,
                 }
               : project,
@@ -458,6 +555,8 @@ export function projectEvent(
               ? {
                   ...project,
                   deletedAt: payload.deletedAt,
+                  usageLimitRecovery: null,
+                  usageLimitRecoverySource: null,
                   updatedAt: payload.deletedAt,
                 }
               : project,
@@ -473,8 +572,9 @@ export function projectEvent(
           event.type,
           "payload",
         );
-        const isStudio =
-          nextBase.projects.find((project) => project.id === payload.projectId)?.kind === "studio";
+        const isStudio = isGroupContainerKind(
+          nextBase.projects.find((project) => project.id === payload.projectId)?.kind,
+        );
         const thread: OrchestrationThread = yield* decodeForEvent(
           OrchestrationThread,
           {
@@ -505,13 +605,22 @@ export function projectEvent(
             subagentNickname: payload.subagentNickname,
             subagentRole: payload.subagentRole,
             forkSourceThreadId: payload.forkSourceThreadId,
+            ...(payload.forkSourceMessageId
+              ? { forkSourceMessageId: payload.forkSourceMessageId }
+              : {}),
             sidechatSourceThreadId: payload.sidechatSourceThreadId,
+            sidechatContext: payload.sidechatContext,
+            sidechatLastActivityAt: payload.sidechatLastActivityAt,
+            sidechatExpiredAt: payload.sidechatExpiredAt,
             lastKnownPr: payload.lastKnownPr ?? null,
+            pullRequests: pullRequestLinksFromEventPayload(payload, payload.createdAt) ?? [],
             latestTurn: null,
             createdAt: payload.createdAt,
             updatedAt: payload.updatedAt,
             archivedAt: null,
             settledAt: null,
+            snoozedUntil: null,
+            snoozeReminderAt: null,
             deletedAt: null,
             handoff: payload.handoff,
             messages: [],
@@ -531,12 +640,48 @@ export function projectEvent(
         };
       });
 
+    case "thread.sidechat-activity-recorded":
+      return decodeForEvent(
+        ThreadSidechatActivityRecordedPayload,
+        event.payload,
+        event.type,
+        "payload",
+      ).pipe(
+        Effect.map((payload) => ({
+          ...nextBase,
+          threads: updateThread(nextBase.threads, payload.threadId, {
+            sidechatLastActivityAt: payload.lastActivityAt,
+            updatedAt: payload.lastActivityAt,
+          }),
+        })),
+      );
+
+    case "thread.sidechat-expired":
+      return decodeForEvent(
+        ThreadSidechatExpiredPayload,
+        event.payload,
+        event.type,
+        "payload",
+      ).pipe(
+        Effect.map((payload) => ({
+          ...nextBase,
+          threads: updateThread(nextBase.threads, payload.threadId, {
+            sidechatExpiredAt: payload.expiredAt,
+            updatedAt: payload.expiredAt,
+          }),
+        })),
+      );
+
     case "thread.deleted":
       return decodeForEvent(ThreadDeletedPayload, event.payload, event.type, "payload").pipe(
         Effect.map((payload) => ({
           ...nextBase,
           threads: updateThread(nextBase.threads, payload.threadId, {
             deletedAt: payload.deletedAt,
+            usageLimitRecovery: null,
+            usageLimitRecoverySource: null,
+            snoozedUntil: null,
+            snoozeReminderAt: null,
             updatedAt: payload.deletedAt,
           }),
         })),
@@ -550,6 +695,10 @@ export function projectEvent(
             ...nextBase,
             threads: updateThread(nextBase.threads, payload.threadId, {
               archivedAt,
+              usageLimitRecovery: null,
+              usageLimitRecoverySource: null,
+              snoozedUntil: null,
+              snoozeReminderAt: null,
               updatedAt: payload.updatedAt ?? archivedAt,
             }),
           };
@@ -575,9 +724,9 @@ export function projectEvent(
         Effect.map((payload) => {
           const existingThread =
             nextBase.threads.find((thread) => thread.id === payload.threadId) ?? null;
-          const isStudio =
-            nextBase.projects.find((project) => project.id === existingThread?.projectId)?.kind ===
-            "studio";
+          const isStudio = isGroupContainerKind(
+            nextBase.projects.find((project) => project.id === existingThread?.projectId)?.kind,
+          );
           const nextCreateBranchFlowCompleted =
             payload.createBranchFlowCompleted !== undefined
               ? payload.createBranchFlowCompleted
@@ -639,6 +788,25 @@ export function projectEvent(
                 : {}),
               ...(payload.isPinned !== undefined ? { isPinned: payload.isPinned } : {}),
               ...(payload.settledAt !== undefined ? { settledAt: payload.settledAt } : {}),
+              ...(payload.usageLimitRecoverySource !== undefined
+                ? { usageLimitRecoverySource: payload.usageLimitRecoverySource }
+                : {}),
+              ...(payload.usageLimitRecovery !== undefined
+                ? { usageLimitRecovery: payload.usageLimitRecovery }
+                : {}),
+              ...(payload.usageLimitRecoveryCancelledAt !== undefined
+                ? { usageLimitRecoveryCancelledAt: payload.usageLimitRecoveryCancelledAt }
+                : {}),
+              ...(payload.usageLimitRecoveryCancelledTurnId !== undefined
+                ? { usageLimitRecoveryCancelledTurnId: payload.usageLimitRecoveryCancelledTurnId }
+                : {}),
+              ...(payload.usageLimitRecoveryLastResetAt !== undefined
+                ? { usageLimitRecoveryLastResetAt: payload.usageLimitRecoveryLastResetAt }
+                : {}),
+              ...(payload.snoozedUntil !== undefined ? { snoozedUntil: payload.snoozedUntil } : {}),
+              ...(payload.snoozeReminderAt !== undefined
+                ? { snoozeReminderAt: payload.snoozeReminderAt }
+                : {}),
               ...(payload.parentThreadId !== undefined
                 ? { parentThreadId: payload.parentThreadId }
                 : {}),
@@ -650,14 +818,21 @@ export function projectEvent(
                 : {}),
               ...(payload.subagentRole !== undefined ? { subagentRole: payload.subagentRole } : {}),
               ...(payload.lastKnownPr !== undefined ? { lastKnownPr: payload.lastKnownPr } : {}),
+              ...pullRequestLinksPatch(payload),
               ...(payload.handoff !== undefined ? { handoff: payload.handoff } : {}),
               ...(payload.pinnedMessages !== undefined
                 ? { pinnedMessages: payload.pinnedMessages }
                 : {}),
-              ...(payload.threadMarkers !== undefined
-                ? { threadMarkers: payload.threadMarkers }
-                : {}),
+
               ...(payload.notes !== undefined ? { notes: payload.notes } : {}),
+              ...(payload.goal !== undefined ? { goal: payload.goal } : {}),
+              ...(payload.goalStartedAt !== undefined
+                ? { goalStartedAt: payload.goalStartedAt }
+                : {}),
+              ...(payload.goalPausedAt !== undefined ? { goalPausedAt: payload.goalPausedAt } : {}),
+              ...(payload.goalAchievements !== undefined
+                ? { goalAchievements: payload.goalAchievements }
+                : {}),
               updatedAt: payload.updatedAt,
             }),
           };
@@ -755,76 +930,6 @@ export function projectEvent(
         }),
       );
 
-    case "thread.marker-added":
-      return decodeForEvent(ThreadMarkerAddedPayload, event.payload, event.type, "payload").pipe(
-        Effect.map((payload) => {
-          const existingThread =
-            nextBase.threads.find((thread) => thread.id === payload.threadId) ?? null;
-          return {
-            ...nextBase,
-            threads: updateThread(nextBase.threads, payload.threadId, {
-              threadMarkers: addThreadMarker(existingThread?.threadMarkers, payload.marker),
-              updatedAt: payload.updatedAt,
-            }),
-          };
-        }),
-      );
-
-    case "thread.marker-removed":
-      return decodeForEvent(ThreadMarkerRemovedPayload, event.payload, event.type, "payload").pipe(
-        Effect.map((payload) => {
-          const existingThread =
-            nextBase.threads.find((thread) => thread.id === payload.threadId) ?? null;
-          return {
-            ...nextBase,
-            threads: updateThread(nextBase.threads, payload.threadId, {
-              threadMarkers: removeThreadMarker(existingThread?.threadMarkers, payload.markerId),
-              updatedAt: payload.updatedAt,
-            }),
-          };
-        }),
-      );
-
-    case "thread.marker-done-set":
-      return decodeForEvent(ThreadMarkerDoneSetPayload, event.payload, event.type, "payload").pipe(
-        Effect.map((payload) => {
-          const existingThread =
-            nextBase.threads.find((thread) => thread.id === payload.threadId) ?? null;
-          return {
-            ...nextBase,
-            threads: updateThread(nextBase.threads, payload.threadId, {
-              threadMarkers: setThreadMarkerDone(
-                existingThread?.threadMarkers,
-                payload.markerId,
-                payload.done,
-                payload.updatedAt,
-              ),
-              updatedAt: payload.updatedAt,
-            }),
-          };
-        }),
-      );
-
-    case "thread.marker-label-set":
-      return decodeForEvent(ThreadMarkerLabelSetPayload, event.payload, event.type, "payload").pipe(
-        Effect.map((payload) => {
-          const existingThread =
-            nextBase.threads.find((thread) => thread.id === payload.threadId) ?? null;
-          return {
-            ...nextBase,
-            threads: updateThread(nextBase.threads, payload.threadId, {
-              threadMarkers: setThreadMarkerLabel(
-                existingThread?.threadMarkers,
-                payload.markerId,
-                payload.label,
-                payload.updatedAt,
-              ),
-              updatedAt: payload.updatedAt,
-            }),
-          };
-        }),
-      );
-
     case "thread.runtime-mode-set":
       return decodeForEvent(ThreadRuntimeModeSetPayload, event.payload, event.type, "payload").pipe(
         Effect.map((payload) => ({
@@ -852,6 +957,17 @@ export function projectEvent(
         })),
       );
 
+    case "thread.claude-cache-set":
+      return decodeForEvent(ThreadClaudeCacheSetPayload, event.payload, event.type, "payload").pipe(
+        Effect.map((payload) => ({
+          ...nextBase,
+          threads: updateThread(nextBase.threads, payload.threadId, {
+            claudeCacheReview: payload.review,
+            updatedAt: payload.updatedAt,
+          }),
+        })),
+      );
+
     case "thread.turn-start-requested":
       return decodeForEvent(
         ThreadTurnStartRequestedPayload,
@@ -864,12 +980,16 @@ export function projectEvent(
           if (!thread) {
             return nextBase;
           }
-          const canAdoptFirstTurnProvider =
-            thread.latestTurn === null && thread.session === null && thread.messages.length <= 1;
           const projectedModelSelection = deriveTurnStartModelSelection({
             currentModelSelection: thread.modelSelection,
-            requestedModelSelection: payload.modelSelection,
-            canAdoptRequestedProvider: canAdoptFirstTurnProvider,
+            requestedModelSelection: canProjectTurnModelSelection(thread, payload.modelSelection)
+              ? payload.modelSelection
+              : undefined,
+            canAdoptRequestedProvider: canAdoptFirstTurnProvider({
+              hasLatestTurn: thread.latestTurn !== null,
+              hasSession: thread.session !== null,
+              messages: thread.messages,
+            }),
           });
           const modelSelectionPatch =
             projectedModelSelection !== thread.modelSelection
@@ -879,6 +999,10 @@ export function projectEvent(
             threadId: thread.id,
             currentSession: thread.session,
             providerName: projectedModelSelection.provider,
+            providerInstanceId:
+              projectedModelSelection.instanceId ??
+              thread.session?.providerInstanceId ??
+              projectedModelSelection.provider,
             requestedRuntimeMode: payload.runtimeMode,
             requestedAt: payload.createdAt,
           });
@@ -889,7 +1013,38 @@ export function projectEvent(
               ...(turnStartSession !== null ? { session: turnStartSession } : {}),
               runtimeMode: payload.runtimeMode,
               interactionMode: payload.interactionMode,
+              ...(isSidechatThread(thread) ? { sidechatLastActivityAt: payload.createdAt } : {}),
               updatedAt: payload.createdAt,
+            }),
+          };
+        }),
+      );
+
+    case "thread.async-user-input-answered":
+      return decodeForEvent(
+        ThreadAsyncUserInputAnsweredPayload,
+        event.payload,
+        event.type,
+        "payload",
+      ).pipe(
+        Effect.map((payload) => {
+          const thread = nextBase.threads.find((entry) => entry.id === payload.threadId);
+          if (!thread) return nextBase;
+          return {
+            ...nextBase,
+            threads: updateThread(nextBase.threads, payload.threadId, {
+              messages: thread.messages.map((message) =>
+                message.id === payload.messageId && message.asyncUserInput
+                  ? {
+                      ...message,
+                      asyncUserInput: {
+                        ...message.asyncUserInput,
+                        response: payload.response,
+                        responseSequence: event.sequence,
+                      },
+                    }
+                  : message,
+              ),
             }),
           };
         }),
@@ -897,51 +1052,105 @@ export function projectEvent(
 
     case "thread.message-sent":
       return Effect.gen(function* () {
-        const payload = yield* decodeForEvent(
-          MessageSentPayloadSchema,
-          event.payload,
-          event.type,
-          "payload",
-        );
+        const rawPayload = event.payload;
+        // Fast path for the token-streaming hot path; avoids two Effect Schema decodes and V8 dictionary-mode delete per token.
+        const isFastStreamingDelta =
+          rawPayload !== null &&
+          typeof rawPayload === "object" &&
+          rawPayload.streaming === true &&
+          rawPayload.role === "assistant" &&
+          typeof rawPayload.threadId === "string" &&
+          typeof rawPayload.messageId === "string" &&
+          typeof rawPayload.text === "string" &&
+          typeof rawPayload.createdAt === "string" &&
+          typeof rawPayload.updatedAt === "string" &&
+          rawPayload.attachments === undefined &&
+          rawPayload.skills === undefined &&
+          rawPayload.mentions === undefined &&
+          rawPayload.asyncUserInput === undefined &&
+          rawPayload.dispatchMode === undefined &&
+          rawPayload.dispatchOrigin === undefined &&
+          rawPayload.startsNewTurn === undefined;
+
+        const payload = isFastStreamingDelta
+          ? {
+              ...rawPayload,
+              source: rawPayload.source ?? ("native" as const),
+            }
+          : yield* decodeForEvent(MessageSentPayloadSchema, rawPayload, event.type, "payload");
         const thread = nextBase.threads.find((entry) => entry.id === payload.threadId);
         if (!thread) {
           return nextBase;
         }
 
-        const message: OrchestrationMessage = yield* decodeForEvent(
-          OrchestrationMessage,
-          {
-            id: payload.messageId,
-            role: payload.role,
-            text: payload.text,
-            ...(payload.attachments !== undefined ? { attachments: payload.attachments } : {}),
-            ...(payload.skills !== undefined ? { skills: payload.skills } : {}),
-            ...(payload.mentions !== undefined ? { mentions: payload.mentions } : {}),
-            turnId: payload.turnId,
-            streaming: payload.streaming,
-            source: payload.source,
-            createdAt: payload.createdAt,
-            updatedAt: payload.updatedAt,
-          },
-          event.type,
-          "message",
-        );
+        const message: OrchestrationMessage = isFastStreamingDelta
+          ? {
+              id: payload.messageId,
+              role: payload.role,
+              text: payload.text,
+              turnId: payload.turnId,
+              streaming: payload.streaming,
+              source: payload.source,
+              createdAt: payload.createdAt,
+              updatedAt: payload.updatedAt,
+            }
+          : yield* decodeForEvent(
+              OrchestrationMessage,
+              {
+                id: payload.messageId,
+                role: payload.role,
+                text: payload.text,
+                ...(payload.asyncUserInput ? { asyncUserInput: payload.asyncUserInput } : {}),
+                ...(payload.attachments !== undefined ? { attachments: payload.attachments } : {}),
+                ...(payload.skills !== undefined ? { skills: payload.skills } : {}),
+                ...(payload.mentions !== undefined ? { mentions: payload.mentions } : {}),
+                ...(payload.dispatchMode !== undefined
+                  ? { dispatchMode: payload.dispatchMode }
+                  : {}),
+                ...(payload.dispatchOrigin !== undefined
+                  ? { dispatchOrigin: payload.dispatchOrigin }
+                  : {}),
+                ...(payload.startsNewTurn !== undefined
+                  ? { startsNewTurn: payload.startsNewTurn }
+                  : {}),
+                turnId: payload.turnId,
+                streaming: payload.streaming,
+                source: payload.source,
+                createdAt: payload.createdAt,
+                updatedAt: payload.updatedAt,
+              },
+              event.type,
+              "message",
+            );
 
-        // Hot path: one streamed delta must not cost a full copy-and-rebuild of
-        // the transcript. Update the one affected slot in a single shallow copy
-        // and only re-cap when the transcript actually grew past the limit.
+        // Hot path: update the one affected slot in a single shallow copy and re-cap only when the transcript grew past the limit.
         const existingIndex = findMessageIndexFromEnd(thread.messages, message.id);
         let cappedMessages: ReadonlyArray<OrchestrationMessage>;
         if (existingIndex >= 0) {
           const entry = thread.messages[existingIndex]!;
+          const resolvedText = message.streaming
+            ? `${entry.text}${message.text}`
+            : message.text.length > 0
+              ? message.text
+              : entry.text;
+          const nextSegments =
+            message.role === "assistant"
+              ? deriveNextMessageTextSegments(entry.textSegments, {
+                  text: message.streaming ? message.text : resolvedText,
+                  streaming: message.streaming,
+                  segmentStartedAt: payload.segmentStartedAt,
+                  sequence: payload.segmentSequence ?? event.sequence,
+                  createdAt: payload.createdAt,
+                  updatedAt: payload.updatedAt,
+                })
+              : undefined;
           const nextMessages = thread.messages.slice();
+          const { textSegments: _discardedSegments, ...entryWithoutTextSegments } = entry;
           nextMessages[existingIndex] = {
-            ...entry,
-            text: message.streaming
-              ? `${entry.text}${message.text}`
-              : message.text.length > 0
-                ? message.text
-                : entry.text,
+            ...entryWithoutTextSegments,
+            ...(message.asyncUserInput ? { asyncUserInput: message.asyncUserInput } : {}),
+            text: resolvedText,
+            ...(nextSegments !== undefined ? { textSegments: nextSegments } : {}),
             streaming: message.streaming,
             source: message.source,
             updatedAt: message.updatedAt,
@@ -952,16 +1161,51 @@ export function projectEvent(
             ...(message.attachments !== undefined ? { attachments: message.attachments } : {}),
             ...(message.skills !== undefined ? { skills: message.skills } : {}),
             ...(message.mentions !== undefined ? { mentions: message.mentions } : {}),
+            ...(message.dispatchMode !== undefined
+              ? { dispatchMode: message.dispatchMode }
+              : entry.dispatchMode !== undefined
+                ? { dispatchMode: entry.dispatchMode }
+                : {}),
+            ...(message.dispatchOrigin !== undefined
+              ? { dispatchOrigin: message.dispatchOrigin }
+              : entry.dispatchOrigin !== undefined
+                ? { dispatchOrigin: entry.dispatchOrigin }
+                : {}),
+            ...(message.startsNewTurn !== undefined
+              ? { startsNewTurn: message.startsNewTurn }
+              : entry.startsNewTurn !== undefined
+                ? { startsNewTurn: entry.startsNewTurn }
+                : {}),
           };
           cappedMessages = nextMessages;
         } else {
+          const nextSegments =
+            message.role === "assistant"
+              ? deriveNextMessageTextSegments(undefined, {
+                  text: message.text,
+                  streaming: message.streaming,
+                  segmentStartedAt: payload.segmentStartedAt,
+                  sequence: payload.segmentSequence ?? event.sequence,
+                  createdAt: payload.createdAt,
+                  updatedAt: payload.updatedAt,
+                })
+              : undefined;
           cappedMessages =
             thread.messages.length >= MAX_THREAD_MESSAGES
               ? [
                   ...thread.messages.slice(thread.messages.length - MAX_THREAD_MESSAGES + 1),
-                  message,
+                  {
+                    ...message,
+                    ...(nextSegments !== undefined ? { textSegments: nextSegments } : {}),
+                  },
                 ]
-              : [...thread.messages, message];
+              : [
+                  ...thread.messages,
+                  {
+                    ...message,
+                    ...(nextSegments !== undefined ? { textSegments: nextSegments } : {}),
+                  },
+                ];
         }
 
         return {
@@ -997,6 +1241,9 @@ export function projectEvent(
           ...nextBase,
           threads: updateThread(nextBase.threads, payload.threadId, {
             session,
+            ...(isSidechatThread(thread) && !thread.sidechatExpiredAt
+              ? { sidechatLastActivityAt: session.updatedAt }
+              : {}),
             latestTurn:
               session.status === "running" && session.activeTurnId !== null
                 ? thread.latestTurn?.turnId === session.activeTurnId &&
@@ -1004,6 +1251,12 @@ export function projectEvent(
                   ? thread.latestTurn
                   : {
                       turnId: session.activeTurnId,
+                      pendingMessageId:
+                        thread.latestTurn?.turnId === session.activeTurnId
+                          ? (thread.latestTurn.pendingMessageId ?? null)
+                          : thread.messages.at(-1)?.role === "user"
+                            ? thread.messages.at(-1)?.id
+                            : null,
                       state: "running",
                       requestedAt:
                         thread.latestTurn?.turnId === session.activeTurnId
@@ -1020,7 +1273,7 @@ export function projectEvent(
                           : null,
                     }
                 : settleLatestTurnForSessionStatus(thread.latestTurn, session),
-            updatedAt: event.occurredAt,
+            updatedAt: maxIso(thread.updatedAt, event.occurredAt),
           }),
         };
       });
@@ -1085,11 +1338,7 @@ export function projectEvent(
           "checkpoint",
         );
 
-        // Do not let a placeholder (status "missing") overwrite a checkpoint
-        // that has already been captured with a real git ref (status "ready").
-        // ProviderRuntimeIngestion may fire multiple turn.diff.updated events
-        // per turn; without this guard later placeholders would clobber the
-        // real capture dispatched by CheckpointReactor.
+        // Ingestion fires several turn.diff.updated per turn; a placeholder must not clobber the real capture CheckpointReactor dispatched.
         const existing = thread.checkpoints.find((entry) => entry.turnId === checkpoint.turnId);
         if (existing && existing.status !== "missing" && checkpoint.status === "missing") {
           return nextBase;
@@ -1102,10 +1351,7 @@ export function projectEvent(
           .toSorted((left, right) => left.checkpointTurnCount - right.checkpointTurnCount)
           .slice(-MAX_THREAD_CHECKPOINTS);
 
-        // Preserve the previous latestTurn assistantMessageId when the
-        // incoming payload has none. Turn-diff placeholders can fire before
-        // the assistant message is finalized — they must not erase a real id
-        // that thread.message-sent has already recorded.
+        // Turn-diff placeholders can fire before the assistant message is final; keep the id thread.message-sent already recorded.
         const preservedAssistantMessageId =
           payload.assistantMessageId ??
           (thread.latestTurn?.turnId === payload.turnId
@@ -1124,18 +1370,11 @@ export function projectEvent(
           ? thread.latestTurn
           : matchingLatestTurn !== null
             ? {
-                // Checkpoints describe filesystem state; the provider session is
-                // the lifecycle authority. In particular, a successful empty git
-                // capture must not turn an interrupted, answer-less turn into a
-                // completed one merely because both checkpoint commands and
-                // runtime ingestion subscribe to the same terminal event.
+                // The provider session owns lifecycle; an empty git capture must not complete an interrupted turn sharing its terminal event.
                 ...matchingLatestTurn,
                 assistantMessageId: preservedAssistantMessageId,
               }
             : {
-                // Historical/sessionless checkpoint projections have no matching
-                // lifecycle row to enrich, so retain the legacy reconstruction
-                // behavior for those imports and rollback paths.
                 turnId: payload.turnId,
                 state: checkpointStatusToLatestTurnState(payload.status),
                 requestedAt: payload.completedAt,
@@ -1149,7 +1388,7 @@ export function projectEvent(
           threads: updateThread(nextBase.threads, payload.threadId, {
             checkpoints,
             latestTurn,
-            updatedAt: event.occurredAt,
+            updatedAt: maxIso(thread.updatedAt, event.occurredAt),
           }),
         };
       });
@@ -1167,10 +1406,15 @@ export function projectEvent(
             .toSorted((left, right) => left.checkpointTurnCount - right.checkpointTurnCount)
             .slice(-MAX_THREAD_CHECKPOINTS);
           const retainedTurnIds = new Set(checkpoints.map((checkpoint) => checkpoint.turnId));
-          const messages = retainThreadMessagesAfterRevert(
+          const retainedMessages = retainThreadMessagesAfterRevert(
             thread.messages,
             retainedTurnIds,
             payload.turnCount,
+          );
+          const messages = clearRemovedAsyncUserInputResponses(
+            retainedMessages,
+            new Set(retainedMessages.map((message) => message.id)),
+            event.sequence,
           ).slice(-MAX_THREAD_MESSAGES);
           const proposedPlans = retainThreadProposedPlansAfterRevert(
             thread.proposedPlans,
@@ -1242,7 +1486,11 @@ export function projectEvent(
             ...nextBase,
             threads: updateThread(nextBase.threads, payload.threadId, {
               checkpoints,
-              messages: rollback.messages.slice(-MAX_THREAD_MESSAGES),
+              messages: clearRemovedAsyncUserInputResponses(
+                rollback.messages,
+                new Set(rollback.messages.map((message) => message.id)),
+                event.sequence,
+              ).slice(-MAX_THREAD_MESSAGES),
               proposedPlans,
               activities,
               latestTurn:
@@ -1262,6 +1510,39 @@ export function projectEvent(
         }),
       );
 
+    case "thread.session-stop-requested":
+    case "thread.turn-interrupt-requested": {
+      const thread = nextBase.threads.find((entry) => entry.id === event.payload.threadId);
+      if (!thread) return Effect.succeed(nextBase);
+      const activity =
+        event.type === "thread.turn-interrupt-requested"
+          ? deriveTurnStopActivity(event, thread.session?.activeTurnId ?? null)
+          : null;
+      const hasFence = event.payload.usageLimitRecoveryCancelledAt !== undefined;
+      return Effect.succeed(
+        activity || hasFence
+          ? {
+              ...nextBase,
+              threads: updateThread(nextBase.threads, thread.id, {
+                ...(hasFence
+                  ? {
+                      usageLimitRecoveryCancelledAt: event.payload.usageLimitRecoveryCancelledAt,
+                      usageLimitRecoveryCancelledTurnId:
+                        event.payload.usageLimitRecoveryCancelledTurnId ?? null,
+                    }
+                  : {}),
+                ...(activity
+                  ? {
+                      activities: upsertThreadActivity(thread.activities, activity),
+                      updatedAt: event.occurredAt,
+                    }
+                  : {}),
+              }),
+            }
+          : nextBase,
+      );
+    }
+
     case "thread.activity-appended":
       return decodeForEvent(
         ThreadActivityAppendedPayload,
@@ -1275,10 +1556,12 @@ export function projectEvent(
             return nextBase;
           }
 
-          const activities = upsertThreadActivity(thread.activities, {
-            ...payload.activity,
-            sequence: event.sequence,
-          });
+          const activities = upsertThreadActivity(
+            thread.activities,
+            payload.activity.sequence !== undefined
+              ? payload.activity
+              : { ...payload.activity, sequence: event.sequence, sequenceSource: "orchestration" },
+          );
 
           return {
             ...nextBase,

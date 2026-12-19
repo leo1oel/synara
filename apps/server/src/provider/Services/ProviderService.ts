@@ -1,22 +1,14 @@
-/**
- * ProviderService - Service interface for provider sessions, turns, and checkpoints.
- *
- * Acts as the cross-provider facade used by transports (WebSocket/RPC). It
- * resolves provider adapters through `ProviderAdapterRegistry`, routes
- * session-scoped calls via `ProviderSessionDirectory`, and exposes one unified
- * provider event stream to callers.
- *
- * Uses Effect `ServiceMap.Service` for dependency injection and returns typed
- * domain errors for validation, session, codex, and checkpoint workflows.
- *
- * @module ProviderService
- */
+import type { CodexImportSource } from "../codexImportRollout";
 import type {
+  ClaudeCacheObservation,
   ProviderBackgroundTaskInput,
   ProviderForkThreadInput,
   ProviderForkThreadResult,
+  ProviderInstanceId,
   ProviderInterruptTurnInput,
   ProviderKind,
+  ModelSelection,
+  RuntimeMode,
   ProviderRespondToRequestInput,
   ProviderRespondToUserInputInput,
   ProviderRuntimeEvent,
@@ -25,17 +17,24 @@ import type {
   ProviderSteerTurnInput,
   ProviderSession,
   ProviderSessionStartInput,
+  ProviderStartOptions,
   ProviderSteerSubagentInput,
   ProviderStopSessionInput,
   ProviderStopTaskInput,
   ThreadId,
+  TurnId,
   ProviderTurnStartResult,
 } from "@synara/contracts";
 import { ServiceMap } from "effect";
-import type { Effect, Stream } from "effect";
+import type { Deferred, Effect, Stream } from "effect";
 
 import type { ProviderServiceError } from "../Errors.ts";
-import type { ProviderAdapterCapabilities } from "./ProviderAdapter.ts";
+import type { PersistedProviderRuntimeEvent } from "../../persistence/Services/ProviderRuntimeEvents.ts";
+import type {
+  ProviderAdapterCapabilities,
+  ProviderInteractiveChat,
+  ProviderTurnDispatchOptions,
+} from "./ProviderAdapter.ts";
 
 export type ProviderRuntimeEventPumpStatus = "starting" | "healthy" | "recovering" | "degraded";
 
@@ -51,152 +50,220 @@ export interface ProviderRuntimeEventPumpHealth {
   readonly lastQuarantinedAt?: string;
 }
 
-/**
- * ProviderServiceShape - Service API for provider session and turn orchestration.
- */
+export interface ProviderSessionStartOutcome {
+  readonly session: ProviderSession;
+  readonly nativeResumeAttempted: boolean;
+  readonly nativeResumeSucceeded: boolean;
+  readonly priorTranscriptBootstrapPending: boolean;
+}
+
+export interface ProviderSessionStartOutcomeOptions {
+  readonly interactiveChat?: ProviderInteractiveChat;
+  readonly registerPriorTranscriptBootstrapOnFreshStart?: boolean;
+  readonly abandonOtherProviderContinuation?: boolean;
+  readonly startFreshForAccountHandoff?: true;
+}
+
+export interface ProviderRuntimeStopControlReceipt {
+  readonly controlRequestId: string;
+  readonly observedLifecycleGeneration: string | null;
+  readonly turnId: TurnId | null;
+  readonly providerThreadId?: string;
+  readonly retiredLifecycleGeneration?: string;
+}
+
+export interface ProviderRuntimeSessionStopTarget {
+  readonly session: ProviderSession | null;
+  readonly lifecycleGeneration: string | null;
+  readonly inheritedLifecycleGeneration?: string;
+  readonly stopControlReceipt?: ProviderRuntimeStopControlReceipt;
+}
+
+export interface PersistedProviderSessionProfile {
+  readonly provider: ProviderKind;
+  readonly modelSelection?: ModelSelection;
+  readonly runtimeMode?: RuntimeMode;
+  readonly enableComputerControl: boolean;
+}
+
 export interface ProviderServiceShape {
-  /**
-   * Start a provider session.
-   */
+  readonly startClaudeCompaction?: (input: {
+    readonly threadId: ThreadId;
+    readonly turnId: TurnId;
+    readonly cancellation?: Deferred.Deferred<void>;
+  }) => Effect.Effect<ProviderTurnStartResult, ProviderServiceError>;
+  readonly cancelClaudeCompactionDiscovery?: (
+    threadId: ThreadId,
+  ) => Effect.Effect<void, ProviderServiceError>;
+  readonly getClaudeCacheObservation?: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ClaudeCacheObservation | undefined, ProviderServiceError>;
   readonly startSession: (
     threadId: ThreadId,
     input: ProviderSessionStartInput,
   ) => Effect.Effect<ProviderSession, ProviderServiceError>;
 
-  /**
-   * Send a provider turn.
-   */
+  readonly startSessionWithOutcome?: (
+    threadId: ThreadId,
+    input: ProviderSessionStartInput,
+    options?: ProviderSessionStartOutcomeOptions,
+  ) => Effect.Effect<ProviderSessionStartOutcome, ProviderServiceError>;
+
+  readonly completePriorTranscriptBootstrap?: (input: {
+    readonly threadId: ThreadId;
+    readonly expectedLifecycleGeneration?: string;
+  }) => Effect.Effect<void, ProviderServiceError>;
+
   readonly sendTurn: (
     input: ProviderSendTurnInput,
+    options?: ProviderTurnDispatchOptions,
   ) => Effect.Effect<ProviderTurnStartResult, ProviderServiceError>;
 
-  /**
-   * Redirect an active provider turn toward a new prompt when supported.
-   */
   readonly steerTurn: (
     input: ProviderSteerTurnInput,
+    options?: ProviderTurnDispatchOptions,
   ) => Effect.Effect<ProviderTurnStartResult, ProviderServiceError>;
 
-  /**
-   * Start a native provider review run when supported by the routed adapter.
-   */
   readonly startReview: (
     input: ProviderStartReviewInput,
   ) => Effect.Effect<ProviderTurnStartResult, ProviderServiceError>;
 
-  /**
-   * Fork a provider thread natively when the underlying adapter supports it.
-   *
-   * Returns a persisted provider-native fork binding when available, otherwise
-   * `null` so callers can fall back to orchestration-only history.
-   */
   readonly forkThread?: (
     input: ProviderForkThreadInput,
   ) => Effect.Effect<ProviderForkThreadResult | null, ProviderServiceError>;
 
-  /**
-   * Interrupt a running provider turn.
-   */
+  readonly importExternalThread?: (input: {
+    readonly threadId: ThreadId;
+    readonly provider: "codex" | "claudeAgent";
+    readonly externalThreadId: string;
+    readonly codexImportSource?: CodexImportSource;
+    readonly sourceCwd: string;
+    readonly cwd?: string;
+    readonly modelSelection: ModelSelection;
+    readonly providerOptions?: ProviderStartOptions;
+    readonly runtimeMode: RuntimeMode;
+    readonly sourceProviderInstanceId?: ProviderInstanceId;
+  }) => Effect.Effect<
+    ProviderForkThreadResult & { readonly codexImportGeneration?: string },
+    ProviderServiceError
+  >;
+
   readonly interruptTurn: (
-    input: ProviderInterruptTurnInput,
+    input: ProviderInterruptTurnInput & {
+      readonly expectedLifecycleGeneration?: string | null;
+      readonly controlRequestId?: string;
+      readonly exactTurnId?: boolean;
+    },
   ) => Effect.Effect<void, ProviderServiceError>;
 
-  /**
-   * Stop a provider-native background task. No-op when the routed adapter does
-   * not support task control.
-   */
   readonly stopTask: (input: ProviderStopTaskInput) => Effect.Effect<void, ProviderServiceError>;
 
-  /**
-   * Move an in-flight foreground task to the background. No-op when the routed
-   * adapter does not support task control.
-   */
   readonly backgroundTask: (
     input: ProviderBackgroundTaskInput,
   ) => Effect.Effect<void, ProviderServiceError>;
 
-  /**
-   * Deliver a mid-task user message to a running subagent of an active session.
-   */
   readonly steerSubagent: (
     input: ProviderSteerSubagentInput,
   ) => Effect.Effect<void, ProviderServiceError>;
 
-  /**
-   * Respond to a provider approval request.
-   */
   readonly respondToRequest: (
     input: ProviderRespondToRequestInput,
   ) => Effect.Effect<void, ProviderServiceError>;
 
-  /**
-   * Respond to a provider structured user-input request.
-   */
   readonly respondToUserInput: (
     input: ProviderRespondToUserInputInput,
   ) => Effect.Effect<void, ProviderServiceError>;
 
-  /**
-   * Stop a provider session.
-   */
   readonly stopSession: (
     input: ProviderStopSessionInput,
   ) => Effect.Effect<void, ProviderServiceError>;
 
-  /**
-   * Stop only the live adapter process/session while preserving the persisted
-   * provider binding and resume cursor for a subsequent restart.
-   */
   readonly stopRuntimeSession?: (input: {
     readonly threadId: ThreadId;
+    readonly onlyIfIdleSince?: string;
+    readonly onlyIfNoActiveTurn?: true;
+    readonly expectedLifecycleGeneration?: string | null;
+    readonly controlRequestId?: string;
   }) => Effect.Effect<void, ProviderServiceError>;
 
-  /**
-   * Whether provider-native background tasks are currently keeping the
-   * thread's runtime alive. Restart-oriented recovery paths must check this
-   * before stopRuntimeSession: killing the shared subprocess silently
-   * terminates those tasks.
-   */
+  readonly getRuntimeSessionStopTarget?: (input: {
+    readonly threadId: ThreadId;
+  }) => Effect.Effect<ProviderRuntimeSessionStopTarget, ProviderServiceError>;
+
+  readonly withRuntimeSessionStopTarget?: <A, E, R>(
+    input: { readonly threadId: ThreadId },
+    use: (target: ProviderRuntimeSessionStopTarget) => Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E | ProviderServiceError, R>;
+
   readonly hasLiveRuntimeTasks?: (input: { readonly threadId: ThreadId }) => Effect.Effect<boolean>;
 
   /**
-   * Forget a stale provider-native resume cursor while preserving local routing
-   * metadata such as provider options and runtime mode.
+   * Record the thread an embedded panel is showing (null when it shows none).
+   * That thread's runtime is exempt from the idle stop until the report's lease
+   * lapses, so callers renew it while the thread stays on screen. Returns the
+   * thread the panel showed before, if it changed.
    */
+  readonly setPanelVisibleThread?: (input: {
+    readonly panelId: string;
+    readonly threadId: ThreadId | null;
+  }) => Effect.Effect<{ readonly previousThreadId: ThreadId | null }>;
+
+  /**
+   * The extra folders the thread's persisted runtime was launched with, or undefined
+   * without a binding. Covers runtimes this process recovered or prewarmed itself.
+   */
+  readonly getSessionAdditionalDirectories?: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<string> | undefined, ProviderServiceError>;
+
   readonly clearSessionResumeCursor?: (input: {
     readonly threadId: ThreadId;
-    /** Clear only persisted resume state without stopping a runtime that owns live tasks. */
     readonly preserveActiveRuntime?: boolean;
+    readonly priorTranscriptBootstrapPending?: boolean;
   }) => Effect.Effect<void, ProviderServiceError>;
 
-  /**
-   * List active provider sessions.
-   *
-   * Aggregates runtime session lists from all registered adapters.
-   */
   readonly listSessions: () => Effect.Effect<ReadonlyArray<ProviderSession>>;
 
-  /**
-   * Read static capabilities for a provider adapter.
-   */
+  readonly listRetainedSessions?: () => Effect.Effect<ReadonlyArray<ProviderSession>>;
+
+  readonly getPersistedSessionProfile: (
+    threadId: ThreadId,
+  ) => Effect.Effect<PersistedProviderSessionProfile | undefined, ProviderServiceError>;
+
   readonly getCapabilities: (
     provider: ProviderKind,
   ) => Effect.Effect<ProviderAdapterCapabilities, ProviderServiceError>;
 
-  /**
-   * Roll back provider conversation state by a number of turns.
-   */
   readonly rollbackConversation: (input: {
     readonly threadId: ThreadId;
     readonly numTurns: number;
   }) => Effect.Effect<void, ProviderServiceError>;
 
-  /**
-   * Trigger provider-native context compaction for a thread.
-   */
+  readonly prewarmSession?: (input: {
+    readonly threadId: ThreadId;
+    readonly projectRoot?: string;
+  }) => Effect.Effect<boolean, ProviderServiceError>;
+
+  readonly prewarmDraftSession?: (
+    threadId: ThreadId,
+    input: ProviderSessionStartInput,
+  ) => Effect.Effect<boolean, ProviderServiceError>;
+
+  readonly releaseDraftPrewarm?: (threadId: ThreadId) => Effect.Effect<void>;
+
   readonly compactThread: (input: {
     readonly threadId: ThreadId;
   }) => Effect.Effect<void, ProviderServiceError>;
+
+  /**
+   * Give a live session's native thread the chat's title, so the provider's own
+   * clients list it by that name. Only providers that can name a thread (Codex)
+   * do anything; without a live session nothing is sent. Reports whether it was.
+   */
+  readonly setThreadName: (input: {
+    readonly threadId: ThreadId;
+    readonly name: string;
+  }) => Effect.Effect<boolean, ProviderServiceError>;
 
   /**
    * Stop provider event producers, drain the lossless fan-out while subscribers
@@ -204,25 +271,15 @@ export interface ProviderServiceShape {
    */
   readonly closeRuntimeEvents: Effect.Effect<void>;
 
-  /**
-   * Snapshot the supervised runtime-event pumps. The state is operational
-   * evidence for reconciliation and diagnostics, not provider availability.
-   */
   readonly getRuntimeEventPumpHealth?: () => Effect.Effect<
     ReadonlyArray<ProviderRuntimeEventPumpHealth>
   >;
 
-  /**
-   * Canonical provider runtime event stream.
-   *
-   * Fan-out is owned by ProviderService (not by a standalone event-bus service).
-   */
   readonly streamEvents: Stream.Stream<ProviderRuntimeEvent>;
+
+  readonly streamPersistedEvents?: Stream.Stream<PersistedProviderRuntimeEvent>;
 }
 
-/**
- * ProviderService - Service tag for provider orchestration.
- */
 export class ProviderService extends ServiceMap.Service<ProviderService, ProviderServiceShape>()(
   "synara/provider/Services/ProviderService",
 ) {}

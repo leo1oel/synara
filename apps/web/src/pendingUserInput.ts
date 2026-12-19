@@ -1,8 +1,3 @@
-// FILE: pendingUserInput.ts
-// Purpose: Normalize draft answers and progress for pending user input prompts.
-// Layer: Web chat state utility
-// Exports: Draft answer helpers and progress derivation used by ChatView/composer panels.
-
 import type { ProviderUserInputAnswers, UserInputQuestion } from "@synara/contracts";
 
 export interface PendingUserInputDraftAnswer {
@@ -33,7 +28,6 @@ function normalizeDraftAnswer(value: string | undefined): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-// Normalize option selections so UI and submit logic can share one canonical list.
 function normalizeSelectedOptionLabels(value: string[] | undefined): string[] {
   if (!Array.isArray(value)) {
     return [];
@@ -51,17 +45,33 @@ export function resolvePendingUserInputAnswer(
   question: UserInputQuestion,
   draft: PendingUserInputDraftAnswer | undefined,
 ): string | string[] | null {
-  const customAnswer = normalizeDraftAnswer(draft?.customAnswer);
+  const customAnswer =
+    question.allowCustomAnswer === false ? null : normalizeDraftAnswer(draft?.customAnswer);
   if (customAnswer) {
     return customAnswer;
   }
 
-  const selectedOptionLabels = normalizeSelectedOptionLabels(draft?.selectedOptionLabels);
+  const selectedOptionLabels = selectedQuestionOptions(question, draft);
   if (question.multiSelect) {
     return selectedOptionLabels.length > 0 ? selectedOptionLabels : null;
   }
 
   return selectedOptionLabels[0] ?? null;
+}
+
+// Persisted drafts still use the original property name. Native values are opaque.
+function selectedQuestionOptions(
+  question: UserInputQuestion,
+  draft: PendingUserInputDraftAnswer | undefined,
+): string[] {
+  if (
+    question.allowCustomAnswer === false ||
+    question.options.some((option) => option.value !== undefined)
+  ) {
+    const offered = new Set(question.options.map((option) => option.value ?? option.label));
+    return [...new Set(draft?.selectedOptionLabels)].filter((value) => offered.has(value));
+  }
+  return normalizeSelectedOptionLabels(draft?.selectedOptionLabels);
 }
 
 export function setPendingUserInputCustomAnswer(
@@ -79,14 +89,13 @@ export function setPendingUserInputCustomAnswer(
   };
 }
 
-// Toggle selections in-place so multi-select prompts can keep the same draft state shape.
 export function togglePendingUserInputOptionSelection(
   question: UserInputQuestion,
   draft: PendingUserInputDraftAnswer | undefined,
   optionLabel: string,
 ): PendingUserInputDraftAnswer {
   if (question.multiSelect) {
-    const selectedOptionLabels = normalizeSelectedOptionLabels(draft?.selectedOptionLabels);
+    const selectedOptionLabels = selectedQuestionOptions(question, draft);
     const nextSelectedOptionLabels = selectedOptionLabels.includes(optionLabel)
       ? selectedOptionLabels.filter((label) => label !== optionLabel)
       : [...selectedOptionLabels, optionLabel];
@@ -112,7 +121,15 @@ export function buildPendingUserInputAnswers(
   const answers: Record<string, string | string[]> = {};
 
   for (const question of questions) {
-    const answer = resolvePendingUserInputAnswer(question, draftAnswers[question.id]);
+    const draft = draftAnswers[question.id];
+    if (question.customAnswerId && question.allowCustomAnswer !== false) {
+      const customAnswer = normalizeDraftAnswer(draft?.customAnswer);
+      if (customAnswer) {
+        answers[question.customAnswerId] = customAnswer;
+        continue;
+      }
+    }
+    const answer = resolvePendingUserInputAnswer(question, draft);
     if (!answer) {
       return null;
     }
@@ -149,24 +166,13 @@ export function omitNullPendingUserInputAnswers(
   );
 }
 
-export function countAnsweredPendingUserInputQuestions(
+function countAnsweredPendingUserInputQuestions(
   questions: ReadonlyArray<UserInputQuestion>,
   draftAnswers: Record<string, PendingUserInputDraftAnswer>,
 ): number {
   return questions.reduce((count, question) => {
     return resolvePendingUserInputAnswer(question, draftAnswers[question.id]) ? count + 1 : count;
   }, 0);
-}
-
-export function findFirstUnansweredPendingUserInputQuestionIndex(
-  questions: ReadonlyArray<UserInputQuestion>,
-  draftAnswers: Record<string, PendingUserInputDraftAnswer>,
-): number {
-  const unansweredIndex = questions.findIndex(
-    (question) => !resolvePendingUserInputAnswer(question, draftAnswers[question.id]),
-  );
-
-  return unansweredIndex === -1 ? Math.max(questions.length - 1, 0) : unansweredIndex;
 }
 
 export function derivePendingUserInputProgress(
@@ -190,13 +196,27 @@ export function derivePendingUserInputProgress(
     questionIndex: normalizedQuestionIndex,
     activeQuestion,
     activeDraft,
-    selectedOptionLabels: normalizeSelectedOptionLabels(activeDraft?.selectedOptionLabels),
+    selectedOptionLabels: activeQuestion
+      ? selectedQuestionOptions(activeQuestion, activeDraft)
+      : [],
     customAnswer,
     resolvedAnswer,
-    usingCustomAnswer: customAnswer.trim().length > 0,
+    usingCustomAnswer:
+      activeQuestion?.allowCustomAnswer !== false && customAnswer.trim().length > 0,
     answeredQuestionCount,
     isLastQuestion,
     isComplete: buildPendingUserInputAnswers(questions, draftAnswers) !== null,
     canAdvance: Boolean(resolvedAnswer),
   };
+}
+
+const RECOMMENDED_LABEL_SUFFIX = /\s*\(recommended\)\s*$/i;
+
+export function splitRecommendedOptionLabel(label: string): {
+  label: string;
+  recommended: boolean;
+} {
+  const stripped = label.replace(RECOMMENDED_LABEL_SUFFIX, "");
+  if (stripped === label || stripped.length === 0) return { label, recommended: false };
+  return { label: stripped, recommended: true };
 }

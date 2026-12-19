@@ -1,24 +1,57 @@
+import { DEFAULT_GIT_RECENT_COMMIT_LIMIT } from "@synara/contracts";
 import type {
+  GitBranchPullRequestResult,
   GitHandoffThreadInput,
   GitReadWorkingTreeDiffInput,
+  GitRemoveWorktreeInput,
   GitStackedAction,
+  GitStatusResult,
+  GitStatusWithPullRequest,
   ModelSelection,
   NativeApi,
   ProviderStartOptions,
+  ThreadId,
 } from "@synara/contracts";
 import { mutationOptions, queryOptions, type QueryClient } from "@tanstack/react-query";
 import { ensureNativeApi } from "../nativeApi";
+import { createActivityRefreshThrottle } from "./activityRefreshThrottle";
+import {
+  EXPENSIVE_READ_RETRY_OPTIONS,
+  expensiveReadErrorRefetchInterval,
+  isRpcCapacityExceededError,
+} from "./expensiveReadRetry";
+import { preserveActivePullRequestActionGitFields } from "./pullRequestGitCache";
+import { isPullRequestsUnavailableError } from "./pullRequestErrors";
+import { capturePullRequestActionReadFence } from "./pullRequestMutationCoordinator";
 
 const GIT_STATUS_STALE_TIME_MS = 30_000;
-// Freshness is driven primarily by event-based invalidation (turn lifecycle +
-// file-change domain events in __root.tsx) plus refetchOnWindowFocus/reconnect.
-// The periodic timers are only a safety net for out-of-band edits while the tab
-// stays focused, so they run at a relaxed cadence instead of every minute.
 const GIT_STATUS_REFETCH_INTERVAL_MS = 300_000;
 const GIT_BRANCHES_STALE_TIME_MS = 15_000;
 const GIT_BRANCHES_REFETCH_INTERVAL_MS = 300_000;
 const GIT_WORKING_TREE_DIFF_STALE_TIME_MS = 5_000;
+const GIT_BLAME_LINE_STALE_TIME_MS = 30_000;
 export const GIT_WORKING_TREE_DIFF_LIVE_REFETCH_INTERVAL_MS = 4_000;
+
+export function isGitExpensiveReadCapacityError(
+  error: unknown,
+): error is { readonly code: string; readonly retryAfterMs?: unknown } {
+  return isRpcCapacityExceededError(error);
+}
+
+const GIT_EXPENSIVE_READ_RETRY_OPTIONS = EXPENSIVE_READ_RETRY_OPTIONS;
+
+/**
+ * A read refused for capacity is not retried by the query (the transport already retried it
+ * in place), so without a timer it would keep the error until focus, a reconnect, a file event
+ * or the success interval, which is minutes for status and branches. While the error stands,
+ * refetch on the capacity backoff; otherwise keep the query's own success interval.
+ */
+export function gitRefetchIntervalWithCapacityRecovery(
+  successInterval: number | false | undefined,
+) {
+  return (query: Parameters<typeof expensiveReadErrorRefetchInterval>[0]): number | false =>
+    expensiveReadErrorRefetchInterval(query) || (successInterval ?? false);
+}
 
 export const gitQueryKeys = {
   all: ["git"] as const,
@@ -27,17 +60,40 @@ export const gitQueryKeys = {
   githubRepository: (cwd: string | null) => ["git", "github-repository", cwd] as const,
   status: (cwd: string | null) => ["git", "status", cwd] as const,
   branches: (cwd: string | null) => ["git", "branches", cwd] as const,
+  recentCommits: (cwd: string | null, limit: number) =>
+    ["git", "recent-commits", cwd, limit] as const,
   pullRequest: (cwd: string | null) => ["git", "pull-request", cwd] as const,
+  // Nested under the pull-request prefix so every existing PR invalidation refreshes it.
+  branchPullRequest: (cwd: string | null) => ["git", "pull-request", cwd, "branch"] as const,
+  workingTreeDiffs: (cwd: string | null) => ["git", "working-tree-diff", cwd] as const,
   workingTreeDiff: (
     cwd: string | null,
     scope: GitReadWorkingTreeDiffInput["scope"] = "workingTree",
-  ) => ["git", "working-tree-diff", cwd, scope] as const,
-  // Deliberately nested under the patch key so every existing
-  // `["git", "working-tree-diff", ...]` invalidation refreshes the counts too.
+    compareRef: string | null = null,
+    filePath: string | null = null,
+  ) =>
+    filePath === null
+      ? (["git", "working-tree-diff", cwd, scope, compareRef] as const)
+      : (["git", "working-tree-diff", cwd, scope, compareRef, "file", filePath] as const),
+  // Nested under the patch key so every existing working-tree-diff invalidation refreshes the counts too.
   workingTreeDiffStats: (
     cwd: string | null,
     scope: GitReadWorkingTreeDiffInput["scope"] = "workingTree",
-  ) => ["git", "working-tree-diff", cwd, scope, "stats"] as const,
+    compareRef: string | null = null,
+  ) => ["git", "working-tree-diff", cwd, scope, compareRef, "stats"] as const,
+  blameLine: (
+    cwd: string | null,
+    filePath: string | null,
+    line: number | null,
+    rev: string | null,
+    base: "branch" | null,
+  ) => ["git", "blame-line", cwd, filePath, line, rev, base] as const,
+  fileAtRev: (
+    cwd: string | null,
+    filePath: string | null,
+    rev: string | null,
+    base: "branch" | "index" | null,
+  ) => ["git", "file-at-rev", cwd, filePath, rev, base] as const,
   diffSummary: (
     cacheScope: string | null,
     model: string | null,
@@ -60,6 +116,10 @@ export const gitQueryKeys = {
 
 export const gitMutationKeys = {
   init: (cwd: string | null) => ["git", "mutation", "init", cwd] as const,
+  connectGitHubRemote: (cwd: string | null) =>
+    ["git", "mutation", "connect-github-remote", cwd] as const,
+  createGitHubRepository: (cwd: string | null) =>
+    ["git", "mutation", "create-github-repository", cwd] as const,
   checkout: (cwd: string | null) => ["git", "mutation", "checkout", cwd] as const,
   runStackedAction: (cwd: string | null) => ["git", "mutation", "run-stacked-action", cwd] as const,
   pull: (cwd: string | null) => ["git", "mutation", "pull", cwd] as const,
@@ -70,28 +130,320 @@ export const gitMutationKeys = {
   unstageFiles: (cwd: string | null) => ["git", "mutation", "unstage-files", cwd] as const,
 };
 
-export function invalidateGitQueries(queryClient: QueryClient) {
-  return Promise.all([
-    queryClient.invalidateQueries({ queryKey: ["git", "github-repository"] as const }),
-    queryClient.invalidateQueries({ queryKey: gitQueryKeys.statuses }),
-    queryClient.invalidateQueries({ queryKey: ["git", "branches"] as const }),
-    queryClient.invalidateQueries({ queryKey: ["git", "working-tree-diff"] as const }),
-    queryClient.invalidateQueries({ queryKey: gitQueryKeys.pullRequests }),
+type GitRefreshDepth = "availability" | "active-details";
+type GitRefreshScope = "all" | "local";
+
+interface ActiveGitRefresh {
+  depth: GitRefreshDepth;
+  includeRemote: boolean;
+  started: boolean;
+  availability: Promise<void>;
+  promise: Promise<void>;
+}
+
+const activeGitRefreshes = new WeakMap<QueryClient, Map<string, ActiveGitRefresh>>();
+const gitRefreshQueueTails = new WeakMap<QueryClient, Promise<void>>();
+
+function enqueueGitRefresh(queryClient: QueryClient, refresh: () => Promise<void>): Promise<void> {
+  const previous = gitRefreshQueueTails.get(queryClient) ?? Promise.resolve();
+  const result = previous.catch(() => undefined).then(refresh);
+  const settled = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  gitRefreshQueueTails.set(queryClient, settled);
+  void settled.then(() => {
+    if (gitRefreshQueueTails.get(queryClient) === settled) {
+      gitRefreshQueueTails.delete(queryClient);
+    }
+  });
+  return result;
+}
+
+function trackGitRefresh(
+  queryClient: QueryClient,
+  cwd: string,
+  entry: ActiveGitRefresh,
+): Promise<void> {
+  let refreshes = activeGitRefreshes.get(queryClient);
+  if (!refreshes) {
+    refreshes = new Map();
+    activeGitRefreshes.set(queryClient, refreshes);
+  }
+  refreshes.set(cwd, entry);
+  const cleanup = () => {
+    if (refreshes.get(cwd) === entry) refreshes.delete(cwd);
+  };
+  void entry.promise.then(cleanup, cleanup);
+  return entry.promise;
+}
+
+/** A fetch in flight may predate the change; cancel it first since cancelRefetch only cancels queries that already hold data. */
+async function refetchFreshGitQueries(
+  queryClient: QueryClient,
+  queryKey: readonly unknown[],
+): Promise<void> {
+  await queryClient.cancelQueries({ queryKey, exact: true, fetchStatus: "fetching" });
+  await queryClient.refetchQueries(
+    { queryKey, exact: true, type: "active" },
+    { cancelRefetch: true },
+  );
+}
+
+async function refreshGitAvailability(
+  queryClient: QueryClient,
+  cwd: string,
+  includeRemote: boolean,
+): Promise<void> {
+  await Promise.all([
+    includeRemote
+      ? queryClient.invalidateQueries({
+          queryKey: gitQueryKeys.githubRepository(cwd),
+          exact: true,
+          refetchType: "none",
+        })
+      : undefined,
+    queryClient.invalidateQueries({
+      queryKey: gitQueryKeys.status(cwd),
+      exact: true,
+      refetchType: "none",
+    }),
+    queryClient.invalidateQueries({
+      queryKey: gitQueryKeys.branches(cwd),
+      exact: true,
+      refetchType: "none",
+    }),
+    queryClient.invalidateQueries({
+      queryKey: ["git", "recent-commits", cwd] as const,
+      refetchType: "none",
+    }),
+  ]);
+  await Promise.all([
+    includeRemote
+      ? refetchFreshGitQueries(queryClient, gitQueryKeys.githubRepository(cwd))
+      : undefined,
+    refetchFreshGitQueries(queryClient, gitQueryKeys.status(cwd)),
+    refetchFreshGitQueries(queryClient, gitQueryKeys.branches(cwd)),
+    ...queryClient
+      .getQueryCache()
+      .findAll({ queryKey: ["git", "recent-commits", cwd] as const, type: "active" })
+      .map((query) => refetchFreshGitQueries(queryClient, query.queryKey)),
   ]);
 }
 
-// Scope live file-change invalidations so unrelated project/worktree git caches stay warm.
+function activeGitDetailQueries(queryClient: QueryClient, cwd: string, includeRemote = true) {
+  const queryCache = queryClient.getQueryCache();
+  const queries = [
+    ...queryCache.findAll({
+      queryKey: gitQueryKeys.workingTreeDiffs(cwd),
+      type: "active",
+    }),
+    ...(includeRemote
+      ? queryCache.findAll({ queryKey: gitQueryKeys.pullRequest(cwd), type: "active" })
+      : []),
+    ...queryCache.findAll({ queryKey: ["git", "file-at-rev", cwd] as const, type: "active" }),
+    ...queryCache.findAll({ queryKey: ["git", "blame-line", cwd] as const, type: "active" }),
+  ];
+  const uniqueQueries = [...new Map(queries.map((query) => [query.queryHash, query])).values()];
+  return uniqueQueries.toSorted((left, right) => {
+    const leftIsStats = left.queryKey.at(-1) === "stats";
+    const rightIsStats = right.queryKey.at(-1) === "stats";
+    if (leftIsStats !== rightIsStats) return leftIsStats ? -1 : 1;
+    const leftIsPatch = left.queryKey[1] === "working-tree-diff" && !leftIsStats;
+    const rightIsPatch = right.queryKey[1] === "working-tree-diff" && !rightIsStats;
+    if (leftIsPatch !== rightIsPatch) return leftIsPatch ? 1 : -1;
+    return left.queryHash.localeCompare(right.queryHash);
+  });
+}
+
+async function refreshActiveGitDetails(
+  queryClient: QueryClient,
+  cwd: string,
+  includeRemote: boolean,
+): Promise<void> {
+  await Promise.all([
+    queryClient.invalidateQueries({
+      queryKey: gitQueryKeys.workingTreeDiffs(cwd),
+      refetchType: "none",
+    }),
+    includeRemote
+      ? queryClient.invalidateQueries({
+          queryKey: gitQueryKeys.pullRequest(cwd),
+          refetchType: "none",
+        })
+      : undefined,
+    queryClient.invalidateQueries({
+      queryKey: ["git", "blame-line", cwd] as const,
+      refetchType: "none",
+    }),
+    queryClient.invalidateQueries({
+      queryKey: ["git", "file-at-rev", cwd] as const,
+      refetchType: "none",
+    }),
+  ]);
+  for (const query of activeGitDetailQueries(queryClient, cwd, includeRemote)) {
+    await enqueueGitRefresh(queryClient, () => refetchFreshGitQueries(queryClient, query.queryKey));
+  }
+}
+
+/** Reads stay on the shared Git queue so stats and patch variants cannot consume expensive-read capacity in parallel. */
+export async function refreshGitWorkingTreeDiffsForCwd(
+  queryClient: QueryClient,
+  cwd: string,
+): Promise<void> {
+  await queryClient.invalidateQueries({
+    queryKey: gitQueryKeys.workingTreeDiffs(cwd),
+    refetchType: "none",
+  });
+  const queries = activeGitDetailQueries(queryClient, cwd).filter(
+    (query) => query.queryKey[1] === "working-tree-diff",
+  );
+  for (const query of queries) {
+    await enqueueGitRefresh(queryClient, () => refetchFreshGitQueries(queryClient, query.queryKey));
+  }
+}
+
+const activeFileWriteRefreshes = new WeakMap<
+  QueryClient,
+  Map<string, { generation: number; promise: Promise<void> }>
+>();
+
+/** Autosave must not refetch PRs, branches or blobs on each typing pause; watcher echoes join the pending refresh. */
+export function refreshGitAfterFileWrite(queryClient: QueryClient, cwd: string): Promise<void> {
+  let refreshes = activeFileWriteRefreshes.get(queryClient);
+  if (!refreshes) {
+    refreshes = new Map();
+    activeFileWriteRefreshes.set(queryClient, refreshes);
+  }
+  const existing = refreshes.get(cwd);
+  if (existing) {
+    existing.generation += 1;
+    return existing.promise;
+  }
+  const entry = { generation: 0, promise: Promise.resolve() };
+  refreshes.set(cwd, entry);
+  entry.promise = (async () => {
+    let completed: number;
+    do {
+      completed = entry.generation;
+      await refreshGitWorkingTreeDiffsForCwd(queryClient, cwd);
+      await queryClient.invalidateQueries({
+        queryKey: gitQueryKeys.status(cwd),
+        exact: true,
+        refetchType: "none",
+      });
+      await enqueueGitRefresh(queryClient, () =>
+        refetchFreshGitQueries(queryClient, gitQueryKeys.status(cwd)),
+      );
+    } while (completed !== entry.generation);
+  })().finally(() => {
+    if (refreshes.get(cwd) === entry) refreshes.delete(cwd);
+  });
+  return entry.promise;
+}
+
+/** A refresh joins only while queued; once its reads began they may predate the change, so a fresh one queues behind it. */
+export function refreshGitQueriesForCwd(
+  queryClient: QueryClient,
+  cwd: string,
+  depth: GitRefreshDepth = "active-details",
+  scope: GitRefreshScope = "all",
+): Promise<void> {
+  const existing = activeGitRefreshes.get(queryClient)?.get(cwd);
+  if (existing && !existing.started) {
+    if (depth === "active-details") existing.depth = "active-details";
+    if (scope === "all") existing.includeRemote = true;
+    return depth === "availability" ? existing.availability : existing.promise;
+  }
+
+  const entry: ActiveGitRefresh = {
+    depth,
+    includeRemote: scope === "all",
+    started: false,
+    availability: Promise.resolve(),
+    promise: Promise.resolve(),
+  };
+  entry.availability = enqueueGitRefresh(queryClient, () => {
+    entry.started = true;
+    return refreshGitAvailability(queryClient, cwd, entry.includeRemote);
+  });
+  // Read entry.depth only after availability settles so a pre-start upgrade to
+  // "active-details" is honored even when the original request was availability-only.
+  entry.promise = entry.availability.then(() =>
+    entry.depth === "active-details"
+      ? refreshActiveGitDetails(queryClient, cwd, entry.includeRemote)
+      : undefined,
+  );
+  trackGitRefresh(queryClient, cwd, entry);
+  return depth === "availability" ? entry.availability : entry.promise;
+}
+
+export function refreshGitActionAvailability(queryClient: QueryClient, cwd: string): Promise<void> {
+  return refreshGitQueriesForCwd(queryClient, cwd, "availability");
+}
+
+function cachedGitCwds(queryClient: QueryClient): string[] {
+  const cwdFamilies = new Set([
+    "github-repository",
+    "status",
+    "branches",
+    "recent-commits",
+    "working-tree-diff",
+    "pull-request",
+  ]);
+  const cwds = queryClient
+    .getQueryCache()
+    .findAll({ queryKey: gitQueryKeys.all })
+    .flatMap((query) => {
+      const family = query.queryKey[1];
+      const cwd = query.queryKey[2];
+      return typeof family === "string" && cwdFamilies.has(family) && typeof cwd === "string"
+        ? [cwd]
+        : [];
+    });
+  return [...new Set(cwds)];
+}
+
+export function invalidateGitQueries(
+  queryClient: QueryClient,
+  options?: { readonly excludeCwds?: Iterable<string> },
+) {
+  const excludedCwds = new Set(options?.excludeCwds ?? []);
+  return Promise.all(
+    cachedGitCwds(queryClient)
+      .filter((cwd) => !excludedCwds.has(cwd))
+      .map((cwd) => refreshGitQueriesForCwd(queryClient, cwd)),
+  );
+}
+
 export function invalidateGitQueriesForCwds(queryClient: QueryClient, cwds: Iterable<string>) {
   const uniqueCwds = [...new Set([...cwds].filter((cwd) => cwd.length > 0))];
-  return Promise.all(
-    uniqueCwds.flatMap((cwd) => [
-      queryClient.invalidateQueries({ queryKey: gitQueryKeys.githubRepository(cwd) }),
-      queryClient.invalidateQueries({ queryKey: gitQueryKeys.status(cwd) }),
-      queryClient.invalidateQueries({ queryKey: gitQueryKeys.branches(cwd) }),
-      queryClient.invalidateQueries({ queryKey: ["git", "working-tree-diff", cwd] as const }),
-      queryClient.invalidateQueries({ queryKey: gitQueryKeys.pullRequest(cwd) }),
-    ]),
-  );
+  return Promise.all(uniqueCwds.map((cwd) => refreshGitQueriesForCwd(queryClient, cwd)));
+}
+
+export const refreshGitQueriesForCwdsAfterActivity = createActivityRefreshThrottle(
+  (queryClient, cwd) => {
+    void refreshGitQueriesForCwd(queryClient, cwd).catch(() => undefined);
+  },
+);
+
+export const refreshLocalGitQueriesForCwdsAfterActivity = createActivityRefreshThrottle(
+  (queryClient, cwd) => {
+    void refreshGitQueriesForCwd(queryClient, cwd, "active-details", "local").catch(
+      () => undefined,
+    );
+  },
+);
+
+/** Awaited checkouts are queued first so background work cannot delay them or hold the UI busy on a slow worktree. */
+export function refreshGitQueriesScoped(
+  queryClient: QueryClient,
+  cwds: Iterable<string>,
+): Promise<void> {
+  const awaitedCwds = [...new Set([...cwds].filter((cwd) => cwd.length > 0))];
+  const scoped = invalidateGitQueriesForCwds(queryClient, awaitedCwds);
+  void invalidateGitQueries(queryClient, { excludeCwds: awaitedCwds }).catch(() => undefined);
+  return scoped.then(() => undefined);
 }
 
 export function gitStatusQueryOptions(cwd: string | null, enabled = true) {
@@ -106,8 +458,51 @@ export function gitStatusQueryOptions(cwd: string | null, enabled = true) {
     staleTime: GIT_STATUS_STALE_TIME_MS,
     refetchOnWindowFocus: true,
     refetchOnReconnect: "always",
-    refetchInterval: GIT_STATUS_REFETCH_INTERVAL_MS,
+    refetchInterval: gitRefetchIntervalWithCapacityRecovery(GIT_STATUS_REFETCH_INTERVAL_MS),
+    ...GIT_EXPENSIVE_READ_RETRY_OPTIONS,
   });
+}
+
+/**
+ * The checkout's current-branch pull request. Separate from status because resolving it takes
+ * GitHub round trips: status, diffs and file lists render first and the PR fills in after.
+ */
+export function gitBranchPullRequestQueryOptions(cwd: string | null, enabled = true) {
+  return queryOptions({
+    queryKey: gitQueryKeys.branchPullRequest(cwd),
+    retry: (count, error) => !isPullRequestsUnavailableError(error) && count < 3,
+    queryFn: async ({ client }) => {
+      const readFence = capturePullRequestActionReadFence(client);
+      const api = ensureNativeApi();
+      if (!cwd) throw new Error("Branch pull request is unavailable.");
+      return preserveActivePullRequestActionGitFields(
+        client,
+        await api.git.branchPullRequest({ cwd }),
+        readFence,
+      );
+    },
+    enabled: enabled && cwd !== null,
+    staleTime: GIT_STATUS_STALE_TIME_MS,
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: "always",
+    refetchInterval: gitRefetchIntervalWithCapacityRecovery(GIT_STATUS_REFETCH_INTERVAL_MS),
+  });
+}
+
+/** The looked-up PR when it belongs to `branch`; `null` until the lookup lands. */
+export function branchPullRequestForBranch(
+  pullRequest: GitBranchPullRequestResult | null | undefined,
+  branch: GitStatusResult["branch"] | undefined,
+): GitStatusWithPullRequest["pr"] {
+  return pullRequest && pullRequest.branch === branch ? pullRequest.pr : null;
+}
+
+/** Joins local status with the branch PR; the PR reads as `null` until its lookup lands. */
+export function withBranchPullRequest(
+  status: GitStatusResult,
+  pullRequest: GitBranchPullRequestResult | null | undefined,
+): GitStatusWithPullRequest {
+  return { ...status, pr: branchPullRequestForBranch(pullRequest, status.branch) };
 }
 
 export function gitGithubRepositoryQueryOptions(cwd: string | null, enabled = true) {
@@ -125,6 +520,37 @@ export function gitGithubRepositoryQueryOptions(cwd: string | null, enabled = tr
   });
 }
 
+function resolveGitCompareRef(
+  scope: GitReadWorkingTreeDiffInput["scope"],
+  compareRef: string | null | undefined,
+): string | null {
+  if (scope !== "ref") {
+    return null;
+  }
+  const trimmed = compareRef?.trim() ?? "";
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function gitRecentCommitsQueryOptions(input: {
+  cwd: string | null;
+  limit?: number;
+  enabled?: boolean;
+}) {
+  const limit = input.limit ?? DEFAULT_GIT_RECENT_COMMIT_LIMIT;
+  return queryOptions({
+    queryKey: gitQueryKeys.recentCommits(input.cwd, limit),
+    queryFn: async () => {
+      const api = ensureNativeApi();
+      if (!input.cwd) throw new Error("Git commits are unavailable.");
+      return api.git.listRecentCommits({ cwd: input.cwd, limit });
+    },
+    enabled: (input.enabled ?? true) && input.cwd !== null,
+    staleTime: GIT_BRANCHES_STALE_TIME_MS,
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+  });
+}
+
 export function gitBranchesQueryOptions(cwd: string | null) {
   return queryOptions({
     queryKey: gitQueryKeys.branches(cwd),
@@ -137,13 +563,14 @@ export function gitBranchesQueryOptions(cwd: string | null) {
     staleTime: GIT_BRANCHES_STALE_TIME_MS,
     refetchOnWindowFocus: true,
     refetchOnReconnect: true,
-    refetchInterval: GIT_BRANCHES_REFETCH_INTERVAL_MS,
+    refetchInterval: gitRefetchIntervalWithCapacityRecovery(GIT_BRANCHES_REFETCH_INTERVAL_MS),
   });
 }
 
 export function gitResolvePullRequestQueryOptions(input: {
   cwd: string | null;
   reference: string | null;
+  pollIntervalMs?: number;
 }) {
   return queryOptions({
     queryKey: [...gitQueryKeys.pullRequest(input.cwd), input.reference] as const,
@@ -156,13 +583,15 @@ export function gitResolvePullRequestQueryOptions(input: {
     },
     enabled: input.cwd !== null && input.reference !== null,
     staleTime: 30_000,
+    refetchInterval: (query) =>
+      input.pollIntervalMs === undefined || query.state.data?.pullRequest.state === "merged"
+        ? false
+        : input.pollIntervalMs,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
 }
 
-// Refresh cadence for the Environment panel PR section: cheap enough to poll while the
-// panel is open, and event-based git invalidation covers pushes from this client.
 const GIT_PR_SNAPSHOT_STALE_TIME_MS = 30_000;
 const GIT_PR_SNAPSHOT_REFETCH_INTERVAL_MS = 60_000;
 
@@ -172,19 +601,21 @@ export function gitPullRequestSnapshotQueryOptions(input: {
   enabled?: boolean;
 }) {
   return queryOptions({
-    // Shares the ["git", "pull-request", cwd] prefix so existing invalidations cover it.
     queryKey: [...gitQueryKeys.pullRequest(input.cwd), "snapshot", input.reference] as const,
-    queryFn: async () => {
+    queryFn: async ({ client }) => {
+      const readFence = capturePullRequestActionReadFence(client);
       const api = ensureNativeApi();
       if (!input.cwd || !input.reference) {
         throw new Error("Pull request snapshot is unavailable.");
       }
-      return api.git.pullRequestSnapshot({ cwd: input.cwd, reference: input.reference });
+      return preserveActivePullRequestActionGitFields(
+        client,
+        await api.git.pullRequestSnapshot({ cwd: input.cwd, reference: input.reference }),
+        readFence,
+      );
     },
     enabled: (input.enabled ?? true) && input.cwd !== null && input.reference !== null,
     staleTime: GIT_PR_SNAPSHOT_STALE_TIME_MS,
-    // Once the snapshot itself reports the PR merged/closed, stop polling it — the cached
-    // git status can lag behind and would otherwise keep the interval alive.
     refetchInterval: (query) =>
       query.state.data && query.state.data.pullRequest.state !== "open"
         ? false
@@ -192,75 +623,142 @@ export function gitPullRequestSnapshotQueryOptions(input: {
     refetchOnWindowFocus: (query) =>
       !query.state.data || query.state.data.pullRequest.state === "open",
     refetchOnReconnect: true,
+    ...GIT_EXPENSIVE_READ_RETRY_OPTIONS,
   });
 }
 
-/**
- * Line counts for the selected scope, resolved server-side.
- *
- * Separate from `gitWorkingTreeDiffQueryOptions` on purpose: the badge surfaces poll these
- * numbers every few seconds while a turn is live, and the patch they used to be derived from
- * grows with the working tree — on a 10k-line diff that meant refetching megabytes of text and
- * reparsing it on the renderer's main thread just to show `+N/-M`. The response here is three
- * integers regardless of diff size. Fetch the patch itself only when showing the diff.
- */
+/** Polled every few seconds during a turn: deriving this from the patch would refetch and reparse megabytes on large diffs. */
 export function gitWorkingTreeDiffStatsQueryOptions(input: {
   cwd: string | null;
   scope?: GitReadWorkingTreeDiffInput["scope"];
+  compareRef?: string | null;
   enabled?: boolean;
   refetchInterval?: number | false;
 }) {
   const scope = input.scope ?? "workingTree";
+  const compareRef = resolveGitCompareRef(scope, input.compareRef);
   const refetchInterval = input.refetchInterval;
   return queryOptions({
-    queryKey: gitQueryKeys.workingTreeDiffStats(input.cwd, scope),
+    queryKey: gitQueryKeys.workingTreeDiffStats(input.cwd, scope, compareRef),
     queryFn: async () => {
       const api = ensureNativeApi();
       if (!input.cwd) {
         throw new Error("Working tree diff stats are unavailable.");
       }
-      return api.git.workingTreeDiffStats({ cwd: input.cwd, scope });
+      return api.git.workingTreeDiffStats({
+        cwd: input.cwd,
+        scope,
+        ...(compareRef ? { compareRef } : {}),
+      });
     },
-    enabled: (input.enabled ?? true) && input.cwd !== null,
+    enabled: (input.enabled ?? true) && input.cwd !== null && (scope !== "ref" || !!compareRef),
     staleTime: GIT_WORKING_TREE_DIFF_STALE_TIME_MS,
-    ...(refetchInterval !== undefined ? { refetchInterval } : {}),
+    refetchInterval: gitRefetchIntervalWithCapacityRecovery(refetchInterval),
     refetchOnWindowFocus: true,
     refetchOnReconnect: true,
+    ...GIT_EXPENSIVE_READ_RETRY_OPTIONS,
+  });
+}
+
+export function gitReadFileAtRevQueryOptions(input: {
+  cwd: string | null;
+  filePath: string | null;
+  rev?: string | undefined;
+  base?: "branch" | "index" | undefined;
+  enabled?: boolean;
+}) {
+  const { cwd, filePath, base, rev } = input;
+  return queryOptions({
+    queryKey: gitQueryKeys.fileAtRev(cwd, filePath, rev ?? null, base ?? null),
+    queryFn: async () => {
+      const api = ensureNativeApi();
+      if (!cwd || !filePath) {
+        throw new Error("File revision read is unavailable.");
+      }
+      return api.git.readFileAtRev({
+        cwd,
+        filePath,
+        ...(rev !== undefined ? { rev } : {}),
+        ...(base !== undefined ? { base } : {}),
+      });
+    },
+    enabled: (input.enabled ?? true) && cwd !== null && filePath !== null,
+    staleTime: GIT_WORKING_TREE_DIFF_STALE_TIME_MS,
   });
 }
 
 export function gitWorkingTreeDiffQueryOptions(input: {
   cwd: string | null;
   scope?: GitReadWorkingTreeDiffInput["scope"];
+  compareRef?: string | null;
+  filePath?: string | null | undefined;
   enabled?: boolean;
   refetchInterval?: number | false;
 }) {
   const scope = input.scope ?? "workingTree";
+  const compareRef = resolveGitCompareRef(scope, input.compareRef);
   const refetchInterval = input.refetchInterval;
   return queryOptions({
-    queryKey: gitQueryKeys.workingTreeDiff(input.cwd, scope),
+    queryKey: gitQueryKeys.workingTreeDiff(input.cwd, scope, compareRef, input.filePath ?? null),
     queryFn: async () => {
       const api = ensureNativeApi();
       if (!input.cwd) {
         throw new Error("Working tree diff is unavailable.");
       }
-      return api.git.readWorkingTreeDiff({ cwd: input.cwd, scope });
+      return api.git.readWorkingTreeDiff({
+        cwd: input.cwd,
+        scope,
+        ...(compareRef ? { compareRef } : {}),
+        ...(input.filePath ? { filePath: input.filePath } : {}),
+      });
     },
-    enabled: (input.enabled ?? true) && input.cwd !== null,
+    enabled: (input.enabled ?? true) && input.cwd !== null && (scope !== "ref" || !!compareRef),
     staleTime: GIT_WORKING_TREE_DIFF_STALE_TIME_MS,
-    ...(refetchInterval !== undefined ? { refetchInterval } : {}),
+    refetchInterval: gitRefetchIntervalWithCapacityRecovery(refetchInterval),
     refetchOnWindowFocus: true,
     refetchOnReconnect: true,
+    ...GIT_EXPENSIVE_READ_RETRY_OPTIONS,
+  });
+}
+
+export function gitBlameLineQueryOptions(input: {
+  cwd: string | null;
+  filePath: string | null;
+  line: number | null;
+  rev?: string | undefined;
+  base?: "branch" | undefined;
+  enabled?: boolean;
+}) {
+  const rev = input.rev ?? null;
+  const base = input.base ?? null;
+  return queryOptions({
+    queryKey: gitQueryKeys.blameLine(input.cwd, input.filePath, input.line, rev, base),
+    queryFn: async () => {
+      const api = ensureNativeApi();
+      if (!input.cwd || !input.filePath || input.line === null) {
+        throw new Error("Git blame is unavailable.");
+      }
+      return api.git.blameLine({
+        cwd: input.cwd,
+        filePath: input.filePath,
+        line: input.line,
+        ...(rev !== null ? { rev } : {}),
+        ...(base !== null ? { base } : {}),
+      });
+    },
+    enabled:
+      (input.enabled ?? true) &&
+      input.cwd !== null &&
+      input.filePath !== null &&
+      input.line !== null,
+    staleTime: GIT_BLAME_LINE_STALE_TIME_MS,
+    retry: false,
   });
 }
 
 type GitMutationInvalidation = "all" | "cwd";
 type GitMutationInvalidateOn = "success" | "settled";
 
-// Shared scaffolding for cwd-bound git mutations: resolve the native API, guard a
-// missing cwd with a clear message, run the single call, then invalidate git
-// caches — globally or scoped to this cwd — on success or settle. Keeps each
-// mutation definition down to its key + the one API call it performs.
 function makeGitMutationOptions<TArgs, TResult>(config: {
   cwd: string | null;
   queryClient: QueryClient;
@@ -269,6 +767,7 @@ function makeGitMutationOptions<TArgs, TResult>(config: {
   run: (api: NativeApi, cwd: string, args: TArgs) => Promise<TResult>;
   invalidate?: GitMutationInvalidation;
   invalidateOn?: GitMutationInvalidateOn;
+  awaitInvalidation?: boolean;
 }) {
   const invalidate = config.invalidate ?? "all";
   const invalidateOn = config.invalidateOn ?? "settled";
@@ -281,6 +780,12 @@ function makeGitMutationOptions<TArgs, TResult>(config: {
     }
     await invalidateGitQueries(config.queryClient);
   };
+  const handleInvalidation =
+    config.awaitInvalidation === false
+      ? () => {
+          void runInvalidation().catch(() => undefined);
+        }
+      : runInvalidation;
 
   return mutationOptions({
     mutationKey: config.mutationKey,
@@ -290,8 +795,8 @@ function makeGitMutationOptions<TArgs, TResult>(config: {
       return config.run(api, config.cwd, args);
     },
     ...(invalidateOn === "success"
-      ? { onSuccess: runInvalidation }
-      : { onSettled: runInvalidation }),
+      ? { onSuccess: handleInvalidation }
+      : { onSettled: handleInvalidation }),
   });
 }
 
@@ -303,6 +808,50 @@ export function gitInitMutationOptions(input: { cwd: string | null; queryClient:
     unavailableMessage: "Git init is unavailable.",
     invalidateOn: "success",
     run: (api, cwd) => api.git.init({ cwd }),
+  });
+}
+
+export function gitConnectGitHubRemoteMutationOptions(input: {
+  cwd: string | null;
+  queryClient: QueryClient;
+}) {
+  return makeGitMutationOptions<
+    { url: string },
+    Awaited<ReturnType<NativeApi["git"]["connectGitHubRemote"]>>
+  >({
+    cwd: input.cwd,
+    queryClient: input.queryClient,
+    mutationKey: gitMutationKeys.connectGitHubRemote(input.cwd),
+    unavailableMessage: "Connecting a GitHub repository is unavailable.",
+    invalidateOn: "success",
+    run: (api, cwd, args) => api.git.connectGitHubRemote({ cwd, url: args.url }),
+  });
+}
+
+export function gitCreateGitHubRepositoryMutationOptions(input: {
+  cwd: string | null;
+  queryClient: QueryClient;
+}) {
+  return makeGitMutationOptions<
+    {
+      name: string;
+      description?: string;
+      visibility: "private" | "public";
+    },
+    Awaited<ReturnType<NativeApi["git"]["createGitHubRepository"]>>
+  >({
+    cwd: input.cwd,
+    queryClient: input.queryClient,
+    mutationKey: gitMutationKeys.createGitHubRepository(input.cwd),
+    unavailableMessage: "Creating a GitHub repository is unavailable.",
+    invalidateOn: "success",
+    run: (api, cwd, args) =>
+      api.git.createGitHubRepository({
+        cwd,
+        name: args.name,
+        visibility: args.visibility,
+        ...(args.description ? { description: args.description } : {}),
+      }),
   });
 }
 
@@ -355,6 +904,11 @@ export function gitRunStackedActionMutationOptions(input: {
       commitMessage?: string;
       featureBranch?: boolean;
       filePaths?: string[];
+      prTitle?: string;
+      prBody?: string;
+      prDraft?: boolean;
+      allowDirtyWorkingTree?: boolean;
+      threadId?: ThreadId;
     },
     Awaited<ReturnType<NativeApi["git"]["runStackedAction"]>>
   >({
@@ -362,14 +916,36 @@ export function gitRunStackedActionMutationOptions(input: {
     queryClient: input.queryClient,
     mutationKey: gitMutationKeys.runStackedAction(input.cwd),
     unavailableMessage: "Git action is unavailable.",
-    run: (api, cwd, { actionId, action, commitMessage, featureBranch, filePaths }) =>
+    invalidate: "cwd",
+    awaitInvalidation: false,
+    run: (
+      api,
+      cwd,
+      {
+        actionId,
+        action,
+        commitMessage,
+        featureBranch,
+        filePaths,
+        prTitle,
+        prBody,
+        prDraft,
+        allowDirtyWorkingTree,
+        threadId,
+      },
+    ) =>
       api.git.runStackedAction({
         actionId,
         cwd,
         action,
+        ...(threadId ? { threadId } : {}),
         ...(commitMessage ? { commitMessage } : {}),
         ...(featureBranch ? { featureBranch } : {}),
         ...(filePaths ? { filePaths } : {}),
+        ...(prTitle ? { prTitle } : {}),
+        ...(prBody ? { prBody } : {}),
+        ...(prDraft !== undefined ? { prDraft } : {}),
+        ...(allowDirtyWorkingTree ? { allowDirtyWorkingTree } : {}),
         ...(input.codexHomePath ? { codexHomePath: input.codexHomePath } : {}),
         ...(input.model ? { textGenerationModel: input.model } : {}),
         ...(input.modelSelection ? { textGenerationModelSelection: input.modelSelection } : {}),
@@ -384,31 +960,9 @@ export function gitPullMutationOptions(input: { cwd: string | null; queryClient:
     queryClient: input.queryClient,
     mutationKey: gitMutationKeys.pull(input.cwd),
     unavailableMessage: "Git pull is unavailable.",
+    invalidate: "cwd",
+    awaitInvalidation: false,
     run: (api, cwd) => api.git.pull({ cwd }),
-  });
-}
-
-export function gitCreateWorktreeMutationOptions(input: { queryClient: QueryClient }) {
-  return mutationOptions({
-    mutationFn: async ({
-      cwd,
-      branch,
-      newBranch,
-      path,
-    }: {
-      cwd: string;
-      branch: string;
-      newBranch: string;
-      path?: string | null;
-    }) => {
-      const api = ensureNativeApi();
-      if (!cwd) throw new Error("Git worktree creation is unavailable.");
-      return api.git.createWorktree({ cwd, branch, newBranch, path: path ?? null });
-    },
-    mutationKey: ["git", "mutation", "create-worktree"] as const,
-    onSettled: async () => {
-      await invalidateGitQueries(input.queryClient);
-    },
   });
 }
 
@@ -419,11 +973,19 @@ export function gitCreateDetachedWorktreeMutationOptions(input: { queryClient: Q
       ref,
       path,
       copyChangesFrom,
+      newBranch,
+      progressId,
+      seedDependencies,
+      startFromUpstream,
     }: {
       cwd: string;
       ref: string;
       path?: string | null;
       copyChangesFrom?: string;
+      newBranch?: string;
+      progressId?: string;
+      seedDependencies?: boolean;
+      startFromUpstream?: boolean;
     }) => {
       const api = ensureNativeApi();
       if (!cwd) throw new Error("Git worktree creation is unavailable.");
@@ -432,21 +994,31 @@ export function gitCreateDetachedWorktreeMutationOptions(input: { queryClient: Q
         ref,
         path: path ?? null,
         ...(copyChangesFrom ? { copyChangesFrom } : {}),
+        ...(newBranch ? { newBranch } : {}),
+        ...(progressId ? { progressId } : {}),
+        ...(seedDependencies ? { seedDependencies } : {}),
+        ...(startFromUpstream ? { startFromUpstream } : {}),
       });
     },
     mutationKey: ["git", "mutation", "create-detached-worktree"] as const,
-    onSettled: async () => {
-      await invalidateGitQueries(input.queryClient);
+    onSettled: () => {
+      void invalidateGitQueries(input.queryClient).catch(() => undefined);
     },
   });
 }
 
 export function gitRemoveWorktreeMutationOptions(input: { queryClient: QueryClient }) {
   return mutationOptions({
-    mutationFn: async ({ cwd, path, force }: { cwd: string; path: string; force?: boolean }) => {
+    mutationFn: async ({
+      cwd,
+      path,
+      force,
+      archiveCleanup,
+      reclaimTemporaryBranch = true,
+    }: GitRemoveWorktreeInput) => {
       const api = ensureNativeApi();
       if (!cwd) throw new Error("Git worktree removal is unavailable.");
-      return api.git.removeWorktree({ cwd, path, force });
+      return api.git.removeWorktree({ cwd, path, force, reclaimTemporaryBranch, archiveCleanup });
     },
     mutationKey: ["git", "mutation", "remove-worktree"] as const,
     onSettled: async () => {
@@ -460,15 +1032,16 @@ export function gitPreparePullRequestThreadMutationOptions(input: {
   queryClient: QueryClient;
 }) {
   return makeGitMutationOptions<
-    { reference: string; mode: "local" | "worktree" },
+    { reference: string; mode: "local" | "worktree"; cwd?: string | undefined },
     Awaited<ReturnType<NativeApi["git"]["preparePullRequestThread"]>>
   >({
     cwd: input.cwd,
     queryClient: input.queryClient,
     mutationKey: gitMutationKeys.preparePullRequestThread(input.cwd),
     unavailableMessage: "Pull request thread preparation is unavailable.",
-    run: (api, cwd, { reference, mode }) =>
-      api.git.preparePullRequestThread({ cwd, reference, mode }),
+    awaitInvalidation: false,
+    run: (api, cwd, { reference, mode, cwd: targetCwd }) =>
+      api.git.preparePullRequestThread({ cwd: targetCwd ?? cwd, reference, mode }),
   });
 }
 

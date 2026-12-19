@@ -1,0 +1,78 @@
+import type { DesktopWindowButton, DesktopWindowButtonLayout } from "@synara/contracts";
+import { execProcessFile } from "@synara/shared/processRuntime";
+
+const GSETTINGS_TIMEOUT_MS = 2_000;
+const GSETTINGS_MAX_BUFFER_BYTES = 4 * 1024;
+
+const KNOWN_BUTTONS: ReadonlySet<string> = new Set<DesktopWindowButton>([
+  "minimize",
+  "maximize",
+  "close",
+]);
+
+export function parseGnomeButtonLayout(raw: unknown): DesktopWindowButtonLayout | null {
+  if (typeof raw !== "string") return null;
+  let value = raw.trim();
+  if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
+    value = value.slice(1, -1).trim();
+  }
+  const sides = value.split(":");
+  if (sides.length !== 2) return null;
+
+  const seen = new Set<DesktopWindowButton>();
+  const parseSide = (side: string): DesktopWindowButton[] => {
+    const buttons: DesktopWindowButton[] = [];
+    for (const token of side.split(",")) {
+      const name = token.trim();
+      if (!KNOWN_BUTTONS.has(name)) continue;
+      const button = name as DesktopWindowButton;
+      if (seen.has(button)) continue;
+      seen.add(button);
+      buttons.push(button);
+    }
+    return buttons;
+  };
+  const left = parseSide(sides[0]!);
+  const right = parseSide(sides[1]!);
+  return { left, right };
+}
+
+export function isGnomeDesktop(env: NodeJS.ProcessEnv): boolean {
+  const desktops = env.XDG_CURRENT_DESKTOP;
+  if (!desktops) return false;
+  return desktops.split(":").some((desktop) => desktop.trim().toUpperCase() === "GNOME");
+}
+
+type ExecGsettings = (args: ReadonlyArray<string>) => Promise<string>;
+
+function execGsettings(env: NodeJS.ProcessEnv): ExecGsettings {
+  return (args) =>
+    new Promise((resolve, reject) => {
+      execProcessFile(
+        "gsettings",
+        args,
+        {
+          encoding: "utf8",
+          env,
+          timeout: GSETTINGS_TIMEOUT_MS,
+          maxBuffer: GSETTINGS_MAX_BUFFER_BYTES,
+        },
+        (error, stdout) => (error ? reject(error) : resolve(stdout)),
+      );
+    });
+}
+
+export async function readLinuxWindowButtonLayout(input: {
+  readonly platform: NodeJS.Platform;
+  readonly env: NodeJS.ProcessEnv;
+  readonly exec?: ExecGsettings;
+}): Promise<DesktopWindowButtonLayout | null> {
+  if (input.platform !== "linux" || !isGnomeDesktop(input.env)) return null;
+  try {
+    const exec = input.exec ?? execGsettings(input.env);
+    const stdout = await exec(["get", "org.gnome.desktop.wm.preferences", "button-layout"]);
+    return parseGnomeButtonLayout(stdout);
+  } catch {
+    return null;
+  }
+}

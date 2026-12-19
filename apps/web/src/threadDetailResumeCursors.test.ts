@@ -1,14 +1,9 @@
-// FILE: threadDetailResumeCursors.test.ts
-// Purpose: Verifies resume-cursor bookkeeping behind delta-capable thread resubscribes.
-// Layer: Web subscription utility test
-
 import { ThreadId } from "@synara/contracts";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   advanceThreadDetailResumeCursor,
   buildThreadSubscribeInput,
   clearThreadDetailResumeCursor,
-  clearThreadDetailResumeCursors,
   getThreadDetailResumeCursor,
   hasThreadDetailResumeCursor,
   resetThreadDetailResumeCursorsForTests,
@@ -30,7 +25,11 @@ describe("threadDetailResumeCursors", () => {
     expect(buildThreadSubscribeInput(thread)).toEqual({ threadId: thread });
 
     setThreadDetailResumeCursor(thread, 12);
-    expect(buildThreadSubscribeInput(thread)).toEqual({ threadId: thread, afterSequence: 12 });
+    expect(buildThreadSubscribeInput(thread)).toEqual({
+      threadId: thread,
+      afterSequence: 12,
+      batchReplay: true,
+    });
   });
 
   it("advances monotonically for events but lets snapshots overwrite backwards", () => {
@@ -40,8 +39,6 @@ describe("threadDetailResumeCursors", () => {
     advanceThreadDetailResumeCursor(thread, 3);
     expect(getThreadDetailResumeCursor(thread)).toBe(5);
 
-    // A fresh snapshot replaces cached detail wholesale, so a lower fence
-    // (server restored from backup) must win over the stale live cursor.
     setThreadDetailResumeCursor(thread, 2);
     expect(getThreadDetailResumeCursor(thread)).toBe(2);
   });
@@ -56,7 +53,7 @@ describe("threadDetailResumeCursors", () => {
     expect(hasThreadDetailResumeCursor(threadOne)).toBe(false);
     expect(hasThreadDetailResumeCursor(threadTwo)).toBe(true);
 
-    clearThreadDetailResumeCursors([threadTwo]);
+    clearThreadDetailResumeCursor(threadTwo);
     expect(buildThreadSubscribeInput(threadTwo)).toEqual({ threadId: threadTwo });
   });
 });

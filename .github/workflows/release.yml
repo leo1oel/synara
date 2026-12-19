@@ -15,13 +15,21 @@ on:
         required: true
         default: false
         type: boolean
+      platform:
+        description: "Platform scope (Remote: Mac ARM64; Stable publication requires all)"
+        type: choice
+        default: all
+        options: [all, mac-arm64, mac-x64, linux-x64, linux-arm64, win-x64]
 
-permissions:
-  contents: write
-  id-token: write
+permissions: {}
+
+env:
+  # The same build setting is fingerprinted on every portable-output consumer.
+  AZURE_TRUSTED_SIGNING_SUBJECT_DN: ${{ secrets.AZURE_TRUSTED_SIGNING_SUBJECT_DN }}
 
 concurrency:
-  group: synara-desktop-release
+  # Build-only diagnostics cannot hold the publishing queue.
+  group: ${{ (github.event_name == 'push' || inputs.publish_release) && 'synara-desktop-release' || 'synara-desktop-build-only' }}
   cancel-in-progress: false
 
 jobs:
@@ -29,6 +37,8 @@ jobs:
     name: Preflight
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
     outputs:
       version: ${{ steps.release_meta.outputs.version }}
       tag: ${{ steps.release_meta.outputs.tag }}
@@ -39,10 +49,16 @@ jobs:
       release_lane: ${{ steps.release_meta.outputs.release_lane }}
       bridge_tag: ${{ steps.release_meta.outputs.bridge_tag }}
       update_channel: ${{ steps.release_meta.outputs.update_channel }}
+      desktop_flavor: ${{ steps.release_meta.outputs.desktop_flavor }}
       source_commit: ${{ steps.source_provenance.outputs.source_commit }}
       source_tag: ${{ steps.source_provenance.outputs.source_tag }}
       lockfile_sha256: ${{ steps.source_provenance.outputs.lockfile_sha256 }}
       ref: ${{ steps.source_provenance.outputs.source_commit }}
+      mac_matrix: ${{ steps.scope.outputs.mac_matrix }}
+      non_mac_matrix: ${{ steps.scope.outputs.non_mac_matrix }}
+      package_mac: ${{ steps.scope.outputs.package_mac }}
+      package_non_mac: ${{ steps.scope.outputs.package_non_mac }}
+      build_server: ${{ steps.scope.outputs.build_server }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -71,6 +87,15 @@ jobs:
           RELEASE_VERSION: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.version || github.ref_name }}
         run: node scripts/resolve-release-update-policy.ts "$RELEASE_VERSION"
 
+      - id: scope
+        name: Validate build scope
+        env:
+          BUILD_PLATFORM: ${{ inputs.platform || 'all' }}
+          PUBLISH_RELEASE: ${{ steps.release_mode.outputs.publish_release }}
+          DESKTOP_FLAVOR: ${{ steps.release_meta.outputs.desktop_flavor }}
+          RELEASE_LANE: ${{ steps.release_meta.outputs.release_lane }}
+        run: node scripts/resolve-release-build-scope.ts
+
       - id: source_provenance
         name: Verify exact release source
         env:
@@ -90,6 +115,7 @@ jobs:
             "$SOURCE_REF_NAME"
 
       - name: Verify public updater repository
+        if: steps.release_mode.outputs.publish_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -133,13 +159,36 @@ jobs:
             fi
           done
 
+  # Preflight resolves policy only, so the quality gates fan out immediately.
+  # The web and server suites are the longest gates; each runs on its own runners below.
+  quality:
+    name: Quality gates
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.preflight.outputs.ref }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: package.json
+
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
 
+      # Five workspace packages patch the one shared TypeScript install in their
+      # prepare scripts; concurrent patching of that file is a race, so lifecycle
+      # scripts run one at a time here.
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        run: bun install --frozen-lockfile --concurrent-scripts=1
 
       - name: Verify Synara identity
         run: bun run brand:check
@@ -150,246 +199,319 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
-      - name: Test
-        run: bun run test
+      - name: Test every package except the server and web
+        run: bunx turbo run test --filter='!@synara/cli' --filter='!@synara/web'
 
-  build:
-    name: Build ${{ matrix.label }}
+  # The web suite alone uses every core of its runner. Beside the nine other
+  # packages on one runner it took twice as long and its cold imports passed
+  # Vitest's 5 s test timeout (.github/CI.md), so it runs on its own runner.
+  web_tests:
+    name: Web tests
     needs: preflight
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: macOS arm64
-            runner: macos-14
-            platform: mac
-            target: dmg
-            arch: arm64
-          - label: macOS x64
-            runner: macos-15-intel
-            platform: mac
-            target: dmg
-            arch: x64
-          - label: Linux x64
-            runner: ubuntu-24.04
-            platform: linux
-            target: AppImage
-            arch: x64
-          - label: Windows x64
-            runner: windows-2022
-            platform: win
-            target: nsis
-            arch: x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v6
         with:
           ref: ${{ needs.preflight.outputs.ref }}
-          fetch-depth: 0
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: package.json
 
       - name: Setup Node
         uses: actions/setup-node@v6
         with:
           node-version-file: package.json
 
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+
       - name: Install dependencies
-        # Preflight already runs the full lifecycle-script install plus lint,
-        # typecheck, and tests. Artifact jobs only need dependencies available.
-        run: bun install --frozen-lockfile --ignore-scripts
+        run: bun install --frozen-lockfile --concurrent-scripts=1
 
-      - id: build_artifact
-        name: Build desktop artifact
-        shell: bash
+      - name: Test the web package
+        run: bunx turbo run test --filter=@synara/web
+
+  # The server package runs its files serially (see apps/server/package.json).
+  # Vitest's native shards keep every file and assertion; only the distribution
+  # across runners changes, matching the measured three-way split in ci.yml.
+  server_tests:
+    name: Server tests (${{ matrix.shard }})
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      # One shard's failure must not cancel the others, so every lane reports
+      # complete signal for the release gate.
+      fail-fast: false
+      matrix:
+        shard: ["1/3", "2/3", "3/3"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.preflight.outputs.ref }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: package.json
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile --concurrent-scripts=1
+
+      - name: Test server shard ${{ matrix.shard }}
+        run: bunx turbo run test --filter=@synara/cli -- --shard=${{ matrix.shard }}
+
+  build_portable:
+    name: Build portable JavaScript
+    needs: preflight
+    env:
+      SYNARA_STABLE_ACCOUNT_URL: ${{ needs.preflight.outputs.desktop_flavor == 'production' && vars.SYNARA_STABLE_ACCOUNT_URL || '' }}
+      SYNARA_STABLE_ACCOUNT_ISSUER: ${{ needs.preflight.outputs.desktop_flavor == 'production' && vars.SYNARA_STABLE_ACCOUNT_ISSUER || '' }}
+      VITE_SYNARA_BILLING_ENABLED: ${{ needs.preflight.outputs.desktop_flavor == 'production' && vars.SYNARA_STABLE_ACCOUNT_URL != '' && vars.SYNARA_STABLE_BILLING_UI || '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.preflight.outputs.ref }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: package.json
+      - name: Report runner capacity
+        run: node scripts/report-build-runner.ts
+      - name: Install frozen dependencies
+        run: bun install --frozen-lockfile --ignore-scripts --filter '!@synara/marketing'
+      - name: Build portable outputs
+        run: bun run build:desktop
+      - name: Record portable output provenance
         env:
-          NODE_OPTIONS: --max-old-space-size=4096
-          CSC_LINK: ${{ secrets.CSC_LINK }}
-          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
-          AZURE_TRUSTED_SIGNING_ACCOUNT_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME }}
-          AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME }}
-          AZURE_TRUSTED_SIGNING_PUBLISHER_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_PUBLISHER_NAME }}
-          AZURE_TRUSTED_SIGNING_SUBJECT_DN: ${{ secrets.AZURE_TRUSTED_SIGNING_SUBJECT_DN }}
-          SYNARA_PUBLISH_RELEASE: ${{ needs.preflight.outputs.publish_release }}
-          ALLOW_UNSIGNED_WINDOWS_PUBLICATION: ${{ vars.SYNARA_ALLOW_UNSIGNED_WINDOWS_RELEASE == needs.preflight.outputs.version }}
           SOURCE_COMMIT: ${{ needs.preflight.outputs.source_commit }}
-          SOURCE_TAG: ${{ needs.preflight.outputs.source_tag }}
-          LOCKFILE_SHA256: ${{ needs.preflight.outputs.lockfile_sha256 }}
         run: |
-          signed=false
-          args=(
-            --platform "${{ matrix.platform }}"
-            --target "${{ matrix.target }}"
-            --arch "${{ matrix.arch }}"
-            --build-version "${{ needs.preflight.outputs.version }}"
-            --source-commit "$SOURCE_COMMIT"
-            --lockfile-sha256 "$LOCKFILE_SHA256"
-            --verbose
-          )
+          mkdir -p "$RUNNER_TEMP/portable-build"
+          node scripts/portable-build.ts create "$RUNNER_TEMP/portable-build/manifest.json" "$SOURCE_COMMIT"
+          tar -cf "$RUNNER_TEMP/portable-build/outputs.tar" apps/desktop/dist-electron apps/server/dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: portable-build
+          retention-days: 30
+          path: ${{ runner.temp }}/portable-build/*
+          compression-level: 1
+          if-no-files-found: error
 
-          if [[ -n "$SOURCE_TAG" ]]; then
-            args+=(--source-tag "$SOURCE_TAG")
-          fi
+  # The default-branch producer (cua-release-cache.yml) compiles this catalog
+  # for every icon source. A Linux runner restores the exact key and publishes
+  # it as this run's artifact; xcode-27 compiles only on a miss. The macOS legs
+  # do not `need` either job: they wait in-job for this run's mac-icon-catalog
+  # (release-platform.yml), and publication requires the one valid outcome.
+  restore_mac_icon:
+    name: Restore macOS icon
+    if: needs.preflight.outputs.package_mac == 'true'
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      hit: ${{ steps.verify.outputs.hit }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.preflight.outputs.ref }}
 
-          has_all() {
-            for value in "$@"; do
-              if [[ -z "$value" ]]; then
-                return 1
-              fi
-            done
-            return 0
-          }
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: package.json
 
-          if [[ "${{ matrix.platform }}" == "mac" ]]; then
-            if has_all "$CSC_LINK" "$CSC_KEY_PASSWORD" "$APPLE_API_KEY" "$APPLE_API_KEY_ID" "$APPLE_API_ISSUER" "$APPLE_TEAM_ID"; then
-              key_path="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
-              printf '%s' "$APPLE_API_KEY" > "$key_path"
-              export APPLE_API_KEY="$key_path"
-              echo "macOS signing enabled."
-              signed=true
-              args+=(--signed)
-            elif [[ "$SYNARA_PUBLISH_RELEASE" == "true" ]]; then
-              echo "Publishing macOS artifacts requires every signing and notarization secret."
-              exit 1
-            else
-              echo "Build-only macOS artifact will be unsigned because publication is disabled."
-            fi
-          elif [[ "${{ matrix.platform }}" == "win" ]]; then
-            if has_all \
-              "$AZURE_TENANT_ID" \
-              "$AZURE_CLIENT_ID" \
-              "$AZURE_CLIENT_SECRET" \
-              "$AZURE_TRUSTED_SIGNING_ENDPOINT" \
-              "$AZURE_TRUSTED_SIGNING_ACCOUNT_NAME" \
-              "$AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME" \
-              "$AZURE_TRUSTED_SIGNING_PUBLISHER_NAME" \
-              "$AZURE_TRUSTED_SIGNING_SUBJECT_DN"; then
-              echo "Windows signing enabled (Azure Trusted Signing)."
-              signed=true
-              args+=(--signed)
-            elif [[ "$SYNARA_PUBLISH_RELEASE" == "true" && "$ALLOW_UNSIGNED_WINDOWS_PUBLICATION" != "true" ]]; then
-              echo "Publishing Windows artifacts requires every Azure Trusted Signing secret."
-              exit 1
-            else
-              echo "Windows artifact will be unsigned under the explicit version-scoped release exception."
-            fi
-          else
-            echo "Signing disabled for ${{ matrix.platform }}."
-          fi
+      - id: key
+        name: Fingerprint icon catalog inputs
+        env:
+          DESKTOP_FLAVOR: ${{ needs.preflight.outputs.desktop_flavor }}
+        run: node scripts/mac-icon-catalog.ts key --flavor "$DESKTOP_FLAVOR"
 
-          if [[ "${{ matrix.platform }}" == "mac" && "${{ matrix.arch }}" == "x64" ]]; then
-            # electron-builder occasionally times out fetching x64 DMG helper bundles on GitHub-hosted macOS runners.
-            # Retry this narrow packaging path so transient upstream 504s do not block the whole release.
-            max_attempts=3
-            for attempt in $(seq 1 "$max_attempts"); do
-              if bun run dist:desktop:artifact -- "${args[@]}"; then
-                break
-              fi
+      # The macOS producer saves this workspace-relative path: an absolute
+      # runner.temp path differs between macOS and Linux and changes the
+      # cache version, so it could never be restored here.
+      - id: cache
+        name: Restore exact icon catalog
+        uses: actions/cache/restore@v4
+        with:
+          path: mac-icon-catalog
+          key: ${{ steps.key.outputs.key }}
 
-              if [[ "$attempt" -eq "$max_attempts" ]]; then
-                echo "macOS x64 desktop artifact build failed after $max_attempts attempts."
-                exit 1
-              fi
+      - name: Discard non-exact cache contents
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: rm -rf mac-icon-catalog
 
-              sleep_seconds=$((attempt * 15))
-              echo "macOS x64 desktop artifact build failed on attempt $attempt/$max_attempts. Retrying in ${sleep_seconds}s..."
-              sleep "$sleep_seconds"
-            done
-          else
-            bun run dist:desktop:artifact -- "${args[@]}"
-          fi
+      - id: persistent
+        name: Find trusted persistent icon catalog
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/github-script@v8
+        env:
+          CACHE_KEY: ${{ steps.key.outputs.key }}
+        with:
+          script: |
+            const { findCuaArtifact } = await import(`${process.env.GITHUB_WORKSPACE}/apps/desktop/scripts/find-cua-artifact.mjs`);
+            const artifact = await findCuaArtifact(github, context.repo, process.env.CACHE_KEY);
+            if (artifact) {
+              core.setOutput('artifact-id', artifact.artifactId);
+              core.setOutput('run-id', artifact.runId);
+            }
 
-          echo "signed=$signed" >> "$GITHUB_OUTPUT"
+      - name: Download trusted persistent icon catalog
+        if: steps.persistent.outputs.artifact-id != ''
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ steps.persistent.outputs.artifact-id }}
+          run-id: ${{ steps.persistent.outputs.run-id }}
+          github-token: ${{ github.token }}
+          path: mac-icon-catalog
 
-      - name: Collect release assets
-        shell: bash
+      # A corrupt or mismatched exact hit fails the job; it is never replaced.
+      - id: verify
+        name: Validate and stage the exact icon catalog
+        if: steps.cache.outputs.cache-hit == 'true' || steps.persistent.outputs.artifact-id != ''
+        env:
+          DESKTOP_FLAVOR: ${{ needs.preflight.outputs.desktop_flavor }}
         run: |
           set -euo pipefail
-          mkdir -p release-publish
+          node scripts/mac-icon-catalog.ts verify --flavor "$DESKTOP_FLAVOR" --dir mac-icon-catalog
+          mkdir -p "$RUNNER_TEMP/mac-icon"
+          cp mac-icon-catalog/Assets.car "$RUNNER_TEMP/mac-icon/Assets.car"
+          echo "hit=true" >> "$GITHUB_OUTPUT"
 
-          shopt -s nullglob
-          for pattern in \
-            "release/*.dmg" \
-            "release/*.zip" \
-            "release/*.AppImage" \
-            "release/*.exe" \
-            "release/*.blockmap" \
-            "release/latest*.yml"; do
-            for file in $pattern; do
-              cp "$file" release-publish/
-            done
-          done
-
-          if [[ "${{ matrix.platform }}" == "mac" && "${{ matrix.arch }}" != "arm64" ]]; then
-            if [[ -f release-publish/latest-mac.yml ]]; then
-              mv release-publish/latest-mac.yml "release-publish/latest-mac-${{ matrix.arch }}.yml"
-            fi
-          fi
-
-      - name: Verify and record artifact provenance
-        shell: bash
-        env:
-          EXPECTED_MAC_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          EXPECTED_WINDOWS_PUBLISHER: ${{ secrets.AZURE_TRUSTED_SIGNING_PUBLISHER_NAME }}
-          EXPECTED_WINDOWS_SUBJECT_DN: ${{ secrets.AZURE_TRUSTED_SIGNING_SUBJECT_DN }}
-          SOURCE_COMMIT: ${{ needs.preflight.outputs.source_commit }}
-          SOURCE_TAG: ${{ needs.preflight.outputs.source_tag }}
-          LOCKFILE_SHA256: ${{ needs.preflight.outputs.lockfile_sha256 }}
-          PUBLISH_RELEASE: ${{ needs.preflight.outputs.publish_release }}
-          SIGNED_ARTIFACT: ${{ steps.build_artifact.outputs.signed }}
-          ALLOW_UNSIGNED_WINDOWS_PUBLICATION: ${{ vars.SYNARA_ALLOW_UNSIGNED_WINDOWS_RELEASE == needs.preflight.outputs.version }}
-        run: |
-          node scripts/write-release-artifact-provenance.ts \
-            --assets-dir release-publish \
-            --platform "${{ matrix.platform }}" \
-            --arch "${{ matrix.arch }}" \
-            --target "${{ matrix.target }}" \
-            --version "${{ needs.preflight.outputs.version }}" \
-            --source-commit "$SOURCE_COMMIT" \
-            --source-tag "$SOURCE_TAG" \
-            --lockfile-sha256 "$LOCKFILE_SHA256" \
-            --publication "$PUBLISH_RELEASE" \
-            --signed "$SIGNED_ARTIFACT" \
-            --allow-unsigned-windows-publication "$ALLOW_UNSIGNED_WINDOWS_PUBLICATION" \
-            --expected-mac-team-id "$EXPECTED_MAC_TEAM_ID" \
-            --expected-windows-publisher "$EXPECTED_WINDOWS_PUBLISHER" \
-            --expected-windows-subject-dn "$EXPECTED_WINDOWS_SUBJECT_DN"
-
-      - name: Smoke packaged desktop startup
-        shell: bash
-        run: |
-          node scripts/verify-packaged-desktop-startup.ts \
-            --assets-dir release-publish \
-            --platform "${{ matrix.platform }}" \
-            --arch "${{ matrix.arch }}" \
-            --version "${{ needs.preflight.outputs.version }}"
-
-      - name: Upload build artifacts
+      - name: Upload icon catalog
+        if: steps.verify.outputs.hit == 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: desktop-${{ matrix.platform }}-${{ matrix.arch }}
-          path: release-publish/*
+          name: mac-icon-catalog
+          retention-days: 30
+          path: ${{ runner.temp }}/mac-icon/Assets.car
           if-no-files-found: error
+
+  build_mac_icon:
+    name: Compile macOS icon
+    if: needs.preflight.outputs.package_mac == 'true' && needs.restore_mac_icon.outputs.hit != 'true'
+    needs: [preflight, restore_mac_icon]
+    runs-on: xcode-27
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.preflight.outputs.ref }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: package.json
+
+      # scripts/mac-icon-catalog.ts owns the source selection (brand-assets.ts),
+      # actool arguments and Xcode pin shared with the cached producer.
+      - name: Compile Icon Composer catalog
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+          DESKTOP_FLAVOR: ${{ needs.preflight.outputs.desktop_flavor }}
+        run: node scripts/mac-icon-catalog.ts compile --flavor "$DESKTOP_FLAVOR" --output "$RUNNER_TEMP/mac-icon"
+
+      - name: Upload icon catalog
+        uses: actions/upload-artifact@v7
+        with:
+          name: mac-icon-catalog
+          retention-days: 30
+          path: ${{ runner.temp }}/mac-icon/Assets.car
+          if-no-files-found: error
+
+  build_mac:
+    name: Build ${{ matrix.label }}
+    # Packaging legs need only preflight: they install and provision while the
+    # icon catalog and portable JavaScript are produced, then wait in-job for
+    # this run's mac-icon-catalog and portable-build artifacts
+    # (release-platform.yml). The catalog comes from exactly one source, a
+    # verified exact restore (compile skipped) or the xcode-27 compile after a
+    # successful miss; GitHub and npm publication require that outcome and
+    # build_portable directly.
+    needs: [preflight]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.package_mac == 'true' }}
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.preflight.outputs.mac_matrix) }}
+    uses: ./.github/workflows/release-platform.yml
+    with: &release_platform_inputs
+      runner: ${{ matrix.runner }}
+      label: ${{ matrix.label }}
+      platform: ${{ matrix.platform }}
+      arch: ${{ matrix.arch }}
+      target: ${{ matrix.target }}
+      version: ${{ needs.preflight.outputs.version }}
+      desktop_flavor: ${{ needs.preflight.outputs.desktop_flavor }}
+      publish_release: ${{ needs.preflight.outputs.publish_release == 'true' }}
+      source_commit: ${{ needs.preflight.outputs.source_commit }}
+      source_tag: ${{ needs.preflight.outputs.source_tag }}
+      lockfile_sha256: ${{ needs.preflight.outputs.lockfile_sha256 }}
+      allow_unsigned_windows_publication: ${{ vars.SYNARA_ALLOW_UNSIGNED_WINDOWS_RELEASE == needs.preflight.outputs.version }}
+      build_ssh_runtime: ${{ needs.preflight.outputs.build_server == 'true' && matrix.platform == 'mac' && matrix.arch == 'arm64' }}
+    secrets: inherit
+
+  build:
+    name: Build ${{ matrix.label }}
+    # Non-macOS installers do not consume the Mac icon catalog; they wait for
+    # the portable build in-job like the macOS legs.
+    needs: [preflight]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.package_non_mac == 'true' }}
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.preflight.outputs.non_mac_matrix) }}
+    uses: ./.github/workflows/release-platform.yml
+    with: *release_platform_inputs
+    secrets: inherit
 
   publish_cli:
     name: Publish CLI to npm
-    if: ${{ needs.preflight.outputs.publish_release == 'true' && vars.SYNARA_PUBLISH_CLI == '1' }}
-    needs: [preflight, build]
+    # Prereleases never touch the npm `latest` dist-tag. A skipped icon compile
+    # is the valid hit outcome, so every result is checked explicitly.
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.publish_release == 'true' && vars.SYNARA_PUBLISH_CLI == '1' && needs.preflight.outputs.is_prerelease == 'false' && needs.quality.result == 'success' && needs.web_tests.result == 'success' && needs.server_tests.result == 'success' && needs.build_portable.result == 'success' && needs.build_mac.result == 'success' && needs.build.result == 'success' && needs.restore_mac_icon.result == 'success' && ((needs.restore_mac_icon.outputs.hit == 'true' && needs.build_mac_icon.result == 'skipped') || (needs.restore_mac_icon.outputs.hit != 'true' && needs.build_mac_icon.result == 'success')) }}
+    needs:
+      - preflight
+      - quality
+      - web_tests
+      - server_tests
+      - build_portable
+      - restore_mac_icon
+      - build_mac_icon
+      - build_mac
+      - build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -412,37 +534,219 @@ jobs:
         # needs dependencies available to build the package.
         run: bun install --frozen-lockfile --ignore-scripts
 
-      - name: Build CLI package
-        run: bun run build --filter=@synara/web --filter=@synara/cli
+      - name: Restore portable outputs
+        uses: ./.github/actions/restore-portable-build
+        env:
+          SYNARA_STABLE_ACCOUNT_URL: ${{ needs.preflight.outputs.desktop_flavor == 'production' && vars.SYNARA_STABLE_ACCOUNT_URL || '' }}
+          SYNARA_STABLE_ACCOUNT_ISSUER: ${{ needs.preflight.outputs.desktop_flavor == 'production' && vars.SYNARA_STABLE_ACCOUNT_ISSUER || '' }}
+          VITE_SYNARA_BILLING_ENABLED: ${{ needs.preflight.outputs.desktop_flavor == 'production' && vars.SYNARA_STABLE_ACCOUNT_URL != '' && vars.SYNARA_STABLE_BILLING_UI || '' }}
+        with:
+          source-commit: ${{ needs.preflight.outputs.source_commit }}
 
       - name: Publish CLI package
         run: node apps/server/scripts/cli.ts publish --tag latest --app-version "${{ needs.preflight.outputs.version }}" --verbose
 
-  release:
-    name: Publish GitHub Release
-    if: ${{ needs.preflight.outputs.publish_release == 'true' }}
-    needs: [preflight, build]
+  build_server_tarball:
+    name: Build server tarball
+    if: needs.preflight.outputs.build_server == 'true'
+    needs: [preflight, build_portable]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v6
         with:
           ref: ${{ needs.preflight.outputs.ref }}
 
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+
       - name: Setup Node
         uses: actions/setup-node@v6
         with:
           node-version-file: package.json
 
-      - name: Download all desktop artifacts
+      - name: Install dependencies
+        # Preflight already validates lifecycle scripts; this job only needs
+        # dependencies available to build the package.
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Restore portable outputs
+        uses: ./.github/actions/restore-portable-build
+        env:
+          SYNARA_STABLE_ACCOUNT_URL: ${{ needs.preflight.outputs.desktop_flavor == 'production' && vars.SYNARA_STABLE_ACCOUNT_URL || '' }}
+          SYNARA_STABLE_ACCOUNT_ISSUER: ${{ needs.preflight.outputs.desktop_flavor == 'production' && vars.SYNARA_STABLE_ACCOUNT_ISSUER || '' }}
+          VITE_SYNARA_BILLING_ENABLED: ${{ needs.preflight.outputs.desktop_flavor == 'production' && vars.SYNARA_STABLE_ACCOUNT_URL != '' && vars.SYNARA_STABLE_BILLING_UI || '' }}
+        with:
+          source-commit: ${{ needs.preflight.outputs.source_commit }}
+
+      - name: Pack server tarball
+        run: node apps/server/scripts/cli.ts pack --out release-server --app-version "${{ needs.preflight.outputs.version }}"
+
+      - name: Upload server tarball
+        uses: actions/upload-artifact@v7
+        with:
+          name: server-tarball
+          retention-days: 30
+          path: release-server/*.tar.gz
+          if-no-files-found: error
+
+  # The macOS runtimes are built inside the matching macOS packaging legs
+  # (release-platform.yml), which saves two macOS runner allocations per
+  # release; publication checks that all four runtimes arrived.
+  build_ssh_runtime:
+    name: Build SSH runtime (${{ matrix.platform }}-${{ matrix.arch }})
+    if: needs.preflight.outputs.build_server == 'true'
+    needs: [preflight, build_server_tarball]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { platform: linux, arch: x64, runner: ubuntu-24.04 }
+          - { platform: linux, arch: arm64, runner: ubuntu-24.04-arm }
+          # On the Intel packaging leg this build took 311 s and slowed packaging
+          # by about 75 s, so the leg that decides the release time stays clear.
+          - { platform: darwin, arch: x64, runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.preflight.outputs.ref }}
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: package.json
+
+      - name: Install release script dependencies
+        run: bun install --frozen-lockfile --ignore-scripts --filter @synara/scripts --production
+
+      - name: Download server tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: server-tarball
+          path: release-server
+
+      - name: Build SSH runtime
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          node scripts/build-ssh-runtime.ts \
+            --server-tarball "release-server/synara-server-${VERSION}.tar.gz" \
+            --version "$VERSION" \
+            --arch "${{ matrix.arch }}" \
+            --platform "${{ matrix.platform }}" \
+            --out release-ssh-runtime
+
+      - name: Upload SSH runtime
+        uses: actions/upload-artifact@v7
+        with:
+          name: ssh-runtime-${{ matrix.platform }}-${{ matrix.arch }}
+          retention-days: 30
+          path: release-ssh-runtime/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    # The macOS legs import the icon catalog without `needs`; only the one
+    # valid icon outcome (exact restore, or a miss and a successful compile) can
+    # publish what they packaged.
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.publish_release == 'true' && needs.quality.result == 'success' && needs.web_tests.result == 'success' && needs.server_tests.result == 'success' && needs.build_portable.result == 'success' && needs.build_mac.result == 'success' && needs.build.result == 'success' && needs.restore_mac_icon.result == 'success' && ((needs.restore_mac_icon.outputs.hit == 'true' && needs.build_mac_icon.result == 'skipped') || (needs.restore_mac_icon.outputs.hit != 'true' && needs.build_mac_icon.result == 'success')) && ((needs.build_server_tarball.result == 'success' && needs.build_ssh_runtime.result == 'success') || (needs.preflight.outputs.build_server == 'false' && needs.build_server_tarball.result == 'skipped' && needs.build_ssh_runtime.result == 'skipped')) }}
+    needs:
+      - preflight
+      - quality
+      - web_tests
+      - server_tests
+      - build_portable
+      - restore_mac_icon
+      - build_mac_icon
+      - build_mac
+      - build
+      - build_server_tarball
+      - build_ssh_runtime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.preflight.outputs.ref }}
+
+      # Each packaging leg uploads only after its own startup smoke passed.
+      - name: Download qualified desktop artifacts
+        id: desktop_assets
+        background: true
         uses: actions/download-artifact@v8
         with:
           pattern: desktop-*
           merge-multiple: true
           path: release-assets
 
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: package.json
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install release script dependencies
+        run: bun install --frozen-lockfile --ignore-scripts --filter @synara/scripts --production
+
+      - name: Download server tarball
+        if: needs.preflight.outputs.build_server == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: server-tarball
+          path: release-assets
+
+      - name: Download SSH runtimes
+        if: needs.preflight.outputs.build_server == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ssh-runtime-*
+          merge-multiple: true
+          path: release-assets
+
+      # Linux and darwin-x64 runtimes come from build_ssh_runtime, darwin-arm64
+      # from its packaging leg; a missing or altered one fails publication.
+      - name: Verify SSH runtimes
+        if: needs.preflight.outputs.build_server == 'true'
+        working-directory: release-assets
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          for platform in linux darwin; do
+            for arch in x64 arm64; do
+              runtime="synara-ssh-runtime-${VERSION}-${platform}-${arch}.tar.gz"
+              test -s "$runtime"
+              sha256sum --check --strict "$runtime.sha256"
+            done
+          done
+
+      - name: Wait for qualified desktop assets
+        wait: desktop_assets
+
       - name: Merge macOS updater manifests
+        if: needs.preflight.outputs.desktop_flavor != 'remote'
         run: |
           node scripts/merge-mac-update-manifests.ts \
             release-assets/latest-mac.yml \
@@ -450,7 +754,9 @@ jobs:
           rm -f release-assets/latest-mac-x64.yml
 
       - name: Prepare updater feed metadata
-        run: node scripts/prepare-release-update-feed.ts release-assets
+        env:
+          UPDATE_CHANNEL: ${{ needs.preflight.outputs.update_channel }}
+        run: node scripts/prepare-release-update-feed.ts release-assets --channel "$UPDATE_CHANNEL"
 
       - name: Prevent compatibility channel rollback
         if: ${{ needs.preflight.outputs.release_lane == 'bridge' }}
@@ -529,6 +835,7 @@ jobs:
           fi
 
       - name: Publish release
+        if: needs.preflight.outputs.desktop_flavor != 'remote'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.preflight.outputs.tag }}
@@ -545,6 +852,53 @@ jobs:
             release-assets/*.blockmap
             release-assets/*.yml
             release-assets/*.provenance.json
+            release-assets/*.tar.gz
+            release-assets/*.tar.gz.sha256
+          fail_on_unmatched_files: true
+
+      - name: Mirror stable installers to Cloudflare R2
+        if: needs.preflight.outputs.desktop_flavor == 'production' && needs.preflight.outputs.is_prerelease == 'false'
+        continue-on-error: true
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_R2_ACCOUNT_ID || '56e5b3e566be2fc8ade9b7d0eadf5e35' }}
+          R2_BUCKET: ${{ vars.CLOUDFLARE_R2_RELEASES_BUCKET || 'synara-releases' }}
+          R2_PUBLIC_BASE_URL: ${{ vars.CLOUDFLARE_R2_RELEASES_PUBLIC_URL || 'https://downloads.trysynara.com' }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          if [[ -z "${R2_ACCESS_KEY_ID}" || -z "${R2_SECRET_ACCESS_KEY}" ]]; then
+            echo "Skipping R2 installer mirror: R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY secrets are not configured."
+            exit 0
+          fi
+          node scripts/mirror-release-to-r2.ts \
+            --tag "$RELEASE_TAG" \
+            --assets-dir release-assets \
+            --releases-url "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}" \
+            --keep-releases 2
+
+      - name: Publish Synara Remote prerelease
+        if: needs.preflight.outputs.desktop_flavor == 'remote'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.preflight.outputs.tag }}
+          target_commitish: ${{ needs.preflight.outputs.ref }}
+          name: Synara Remote v${{ needs.preflight.outputs.version }}
+          generate_release_notes: true
+          prerelease: true
+          make_latest: false
+          files: |
+            release-assets/Synara-Remote-*.dmg
+            release-assets/Synara-Remote-*.zip
+            release-assets/Synara-Remote-*.exe
+            release-assets/Synara-Remote-*.exe.blockmap
+            release-assets/Synara-Remote-*.AppImage
+            release-assets/remote-mac.yml
+            release-assets/remote.yml
+            release-assets/remote-linux.yml
+            release-assets/artifact-mac-arm64.provenance.json
+            release-assets/artifact-win-x64.provenance.json
+            release-assets/artifact-linux-x64.provenance.json
           fail_on_unmatched_files: true
 
       - name: Mirror Synara artifacts onto the pinned updater feed
@@ -571,6 +925,14 @@ jobs:
             release-assets/*.exe
             release-assets/*.blockmap
           )
+          # The pinned compatibility release predates ARM64 Linux and stays on
+          # the x64 trio; its ARM64 feed ships only with the versioned release.
+          pinned_payloads=()
+          for payload in "${payloads[@]}"; do
+            [[ "$payload" == *-arm64.AppImage* ]] && continue
+            pinned_payloads+=("$payload")
+          done
+          payloads=("${pinned_payloads[@]}")
           manifests=(
             "release-assets/${UPDATE_CHANNEL}-mac.yml"
             "release-assets/${UPDATE_CHANNEL}.yml"
@@ -601,7 +963,8 @@ jobs:
 
   finalize:
     name: Finalize release
-    if: ${{ needs.preflight.outputs.publish_release == 'true' && vars.SYNARA_FINALIZE_RELEASE == '1' }}
+    # Prereleases never bump package versions on main.
+    if: ${{ needs.preflight.outputs.publish_release == 'true' && vars.SYNARA_FINALIZE_RELEASE == '1' && needs.preflight.outputs.is_prerelease == 'false' }}
     needs: [preflight, release]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -613,6 +976,8 @@ jobs:
           app-id: ${{ secrets.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
 
       - name: Checkout
         uses: actions/checkout@v6

@@ -1,15 +1,10 @@
-// FILE: pullRequestList.logic.ts
-// Purpose: Pure grouping helper for the pull request list's "All" tab — buckets entries by the
-//          viewer's involvement (review requested, authored, others) so the list can
-//          render muted section headers the way the reference design does, without duplicating
-//          this classification in the route component itself.
-// Layer: Web domain helpers (no React)
-// Exports: PullRequestListGroupKey, PullRequestListGroup, grouping, pinned ordering,
-//          involvement/search filters, identity, and badge helpers
-
 import type {
-  PullRequestInvolvement,
-  PullRequestListEntry,
+  GitHubInboxItem,
+  GitHubInboxItemKind,
+  GitHubViewerInvolvement,
+  ProjectId,
+  PullRequestActor,
+  PullRequestLabel,
   PullRequestSetPinnedInput,
 } from "@synara/contracts";
 import {
@@ -17,41 +12,128 @@ import {
   pullRequestListRepositoryIdentity,
 } from "@synara/shared/githubRepository";
 
-export type PullRequestListGroupKey = "pinned" | "reviewRequested" | "authored" | "others";
+import type { GitHubInboxInvolvementFilter } from "~/appSettings";
+import { t } from "~/i18n";
 
-export interface PullRequestListGroup {
+export type PullRequestListGroupKey =
+  | "pinned"
+  | "authored"
+  | "reviewRequested"
+  | "involved"
+  | "others"
+  | "all";
+
+export interface PullRequestListGroup<T = GitHubInboxItem> {
   key: PullRequestListGroupKey;
   label: string;
-  entries: PullRequestListEntry[];
+  entries: T[];
 }
 
-const GROUP_LABELS: Record<PullRequestListGroupKey, string> = {
-  pinned: "Pinned",
-  reviewRequested: "Review requested",
-  authored: "Authored",
-  others: "Others",
-};
+function groupLabel(key: PullRequestListGroupKey): string {
+  switch (key) {
+    case "pinned":
+      return t("common:app_pinned");
+    case "authored":
+      return t("git:authoredByMe");
+    case "reviewRequested":
+      return t("lattice:needsMyReview");
+    case "involved":
+      return t("git:involvingMe");
+    case "others":
+      return t("lattice:everythingElse");
+    case "all":
+      return t("workspace:all");
+  }
+}
 
-export function pullRequestListEntryKey(entry: PullRequestListEntry): string {
+const GROUP_ORDER: readonly PullRequestListGroupKey[] = [
+  "pinned",
+  "authored",
+  "reviewRequested",
+  "involved",
+  "others",
+  "all",
+];
+
+export interface InboxRelationSource {
+  readonly kind?: GitHubInboxItemKind;
+  readonly isPinned?: boolean | undefined;
+  readonly author: PullRequestActor | null;
+  readonly assignees?: ReadonlyArray<PullRequestActor> | undefined;
+  readonly viewerReviewRequested?: boolean | undefined;
+  readonly viewerInvolvement?: GitHubViewerInvolvement | undefined;
+}
+
+export interface InboxViewerRelation {
+  authored: boolean;
+  assigned: boolean;
+  reviewRequested: boolean;
+  involved: boolean;
+}
+
+function normalizeLogin(login: string | null | undefined): string | null {
+  return login?.trim().toLowerCase() || null;
+}
+
+export function inboxItemViewerRelation(
+  item: InboxRelationSource,
+  viewerLogin: string | null | undefined,
+): InboxViewerRelation {
+  const viewer = normalizeLogin(viewerLogin);
+  const isViewer = (actor: PullRequestActor | null) =>
+    viewer !== null && normalizeLogin(actor?.login) === viewer;
+  const authored = item.viewerInvolvement?.authored === true || isViewer(item.author);
+  const assigned =
+    item.viewerInvolvement?.assigned === true || (item.assignees ?? []).some(isViewer);
+  const reviewRequested = item.kind !== "issue" && item.viewerReviewRequested === true;
+  return {
+    authored,
+    assigned,
+    reviewRequested,
+    involved: authored || assigned || reviewRequested || item.viewerInvolvement?.involved === true,
+  };
+}
+
+export function scopeInboxItemsToProjects<T extends GitHubInboxItem>(
+  items: ReadonlyArray<T>,
+  projectIds: ReadonlyArray<ProjectId>,
+): T[] {
+  if (projectIds.length === 0) return [...items];
+  const selected = new Set(projectIds);
+  return items.flatMap((item) => {
+    const contexts = pullRequestListProjectContexts(item).filter((context) =>
+      selected.has(context.projectId),
+    );
+    const preferred =
+      contexts.find((context) => context.projectId === item.projectId) ?? contexts[0];
+    if (!preferred) return [];
+    return [
+      {
+        ...item,
+        projectId: preferred.projectId,
+        projectTitle: preferred.projectTitle,
+        projectContexts: contexts,
+        isPinned: contexts.some((context) => context.isPinned),
+      },
+    ];
+  });
+}
+
+/** GitHub label colors are untrusted text; only a plain six-digit hex may reach a style. */
+export function safeGitHubLabelColor(color: string | null | undefined): string | null {
+  return color && /^[0-9a-f]{6}$/i.test(color) ? `#${color}` : null;
+}
+
+export function pullRequestListEntryKey(entry: { repository: string; number: number }): string {
   return pullRequestListRepositoryIdentity(entry);
 }
 
-/** In a project-scoped view a pin owns that project. In the aggregate view the one visible toggle
- * applies consistently across every associated project. */
 export function pullRequestPinToggleInputs(
-  entry: PullRequestListEntry,
-  aggregate: boolean,
+  entry: Pick<GitHubInboxItem, "projectId" | "repository" | "number" | "isPinned"> & {
+    projectTitle?: string;
+    projectContexts?: GitHubInboxItem["projectContexts"];
+  },
 ): PullRequestSetPinnedInput[] {
-  if (!aggregate) {
-    return [
-      {
-        projectId: entry.projectId,
-        repository: entry.repository,
-        number: entry.number,
-        isPinned: !entry.isPinned,
-      },
-    ];
-  }
   return pullRequestListProjectContexts(entry)
     .filter((context) => !entry.isPinned || context.isPinned)
     .map((context) => ({
@@ -62,87 +144,93 @@ export function pullRequestPinToggleInputs(
     }));
 }
 
-// The list is fetched once per state as the "all" involvement superset; the Reviewing and
-// Authored tabs are views over it, so switching tabs never waits on the network. Reviewing
-// relies on the server-computed viewerReviewRequested flag (which includes team-routed review
-// requests); Authored matches the author login case-insensitively, like the grouping above.
-export function filterPullRequestEntriesByInvolvement(
-  entries: readonly PullRequestListEntry[],
+export function filterInboxItemsByInvolvement<T extends InboxRelationSource>(
+  items: readonly T[],
   viewerLogin: string | null | undefined,
-  involvement: PullRequestInvolvement,
-): PullRequestListEntry[] {
-  if (involvement === "reviewing") {
-    return entries.filter((entry) => entry.viewerReviewRequested);
-  }
-  if (involvement === "authored") {
-    const normalizedViewer = viewerLogin?.trim().toLowerCase() || null;
-    return entries.filter(
-      (entry) =>
-        normalizedViewer !== null && entry.author?.login.trim().toLowerCase() === normalizedViewer,
-    );
-  }
-  return [...entries];
+  involvement: GitHubInboxInvolvementFilter,
+): T[] {
+  if (involvement === "everything") return [...items];
+  return items.filter((item) => inboxItemViewerRelation(item, viewerLogin)[involvement]);
 }
 
-/** Free-text list filter: matches title, repository, head branch, "#123"/"123", and author. */
 export function matchesPullRequestSearchQuery(
-  entry: PullRequestListEntry,
+  entry: {
+    title: string;
+    repository: string;
+    number: number;
+    author: PullRequestActor | null;
+    headBranch?: string;
+    labels?: ReadonlyArray<PullRequestLabel>;
+  },
   normalizedQuery: string,
 ): boolean {
   if (normalizedQuery.length === 0) return true;
-  return `${entry.title} ${entry.repository} ${entry.headBranch} #${entry.number} ${entry.author?.login ?? ""}`
+  const labels = (entry.labels ?? []).map((label) => label.name).join(" ");
+  return `${entry.title} ${entry.repository} ${entry.headBranch ?? ""} #${entry.number} ${entry.author?.login ?? ""} ${labels}`
     .toLowerCase()
     .includes(normalizedQuery);
 }
 
-export function countUniqueViewerReviewRequests(entries: readonly PullRequestListEntry[]): number {
-  return new Set(
-    entries.filter((entry) => entry.viewerReviewRequested).map(pullRequestListRepositoryIdentity),
-  ).size;
-}
-
-/** Stable partition used by ungrouped tabs after an optimistic pin toggle. */
-export function orderPullRequestEntriesPinnedFirst(
-  entries: readonly PullRequestListEntry[],
-): PullRequestListEntry[] {
+export function orderPullRequestEntriesPinnedFirst<T extends { isPinned?: boolean | undefined }>(
+  entries: readonly T[],
+): T[] {
   return [
-    ...entries.filter((entry) => entry.isPinned),
-    ...entries.filter((entry) => !entry.isPinned),
+    ...entries.filter((entry) => entry.isPinned === true),
+    ...entries.filter((entry) => entry.isPinned !== true),
   ];
 }
 
-// We only claim relationships represented by list data. In particular, no "previously reviewed"
-// bucket is inferred from authorship because the API result has no review-history signal.
-export function groupPullRequestEntriesByInvolvement(
-  entries: readonly PullRequestListEntry[],
-  viewerLogin: string | null | undefined,
-): PullRequestListGroup[] {
-  const normalizedViewer = viewerLogin?.trim().toLowerCase() || null;
+export function groupPullRequestEntriesPinnedThenAll<T extends { isPinned?: boolean | undefined }>(
+  entries: readonly T[],
+): PullRequestListGroup<T>[] {
+  const groups: PullRequestListGroup<T>[] = [
+    {
+      key: "pinned",
+      label: groupLabel("pinned"),
+      entries: entries.filter((entry) => entry.isPinned === true),
+    },
+    {
+      key: "all",
+      label: groupLabel("all"),
+      entries: entries.filter((entry) => entry.isPinned !== true),
+    },
+  ];
+  return groups.filter((group) => group.entries.length > 0);
+}
 
-  const buckets: Record<PullRequestListGroupKey, PullRequestListEntry[]> = {
+export function groupPullRequestEntriesByInvolvement<T extends InboxRelationSource>(
+  entries: readonly T[],
+  viewerLogin: string | null | undefined,
+): PullRequestListGroup<T>[] {
+  const buckets: Record<PullRequestListGroupKey, T[]> = {
     pinned: [],
-    reviewRequested: [],
     authored: [],
+    reviewRequested: [],
+    involved: [],
     others: [],
+    all: [],
   };
 
   for (const entry of entries) {
-    if (entry.isPinned) {
+    if (entry.isPinned === true) {
       buckets.pinned.push(entry);
       continue;
     }
-    const authorLogin = entry.author?.login.trim().toLowerCase() || null;
-    if (authorLogin && normalizedViewer && authorLogin === normalizedViewer) {
+    const relation = inboxItemViewerRelation(entry, viewerLogin);
+    if (relation.authored) {
       buckets.authored.push(entry);
-    } else if (entry.viewerReviewRequested) {
+    } else if (relation.reviewRequested) {
       buckets.reviewRequested.push(entry);
+    } else if (relation.involved) {
+      buckets.involved.push(entry);
     } else {
       buckets.others.push(entry);
     }
   }
 
-  const order: PullRequestListGroupKey[] = ["pinned", "reviewRequested", "authored", "others"];
-  return order
-    .filter((key) => buckets[key].length > 0)
-    .map((key) => ({ key, label: GROUP_LABELS[key], entries: buckets[key] }));
+  return GROUP_ORDER.filter((key) => buckets[key].length > 0).map((key) => ({
+    key,
+    label: groupLabel(key),
+    entries: buckets[key],
+  }));
 }

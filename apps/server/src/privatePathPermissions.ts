@@ -1,10 +1,17 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { supportsPosixPermissions } from "@synara/shared/filesystemPlatform";
+export {
+  sameFileIdentity,
+  supportsPosixPermissions,
+  syncDirectoryEntry,
+  syncRegularFile,
+} from "@synara/shared/filesystemPlatform";
+
 export const PRIVATE_DIRECTORY_MODE = 0o700;
 export const PRIVATE_FILE_MODE = 0o600;
 export const PRIVATE_EXECUTABLE_FILE_MODE = 0o700;
-const UNSUPPORTED_DIRECTORY_SYNC_CODES = new Set(["EINVAL", "ENOTSUP", "EBADF"]);
 
 export class PrivatePathPermissionError extends Error {
   readonly path: string;
@@ -27,31 +34,6 @@ function withPathContext<T>(operation: string, targetPath: string, action: () =>
   }
 }
 
-export function supportsPosixPermissions(platform: NodeJS.Platform = process.platform): boolean {
-  return platform !== "win32";
-}
-
-/** Flushes directory-entry changes where the platform exposes durable directory fsync. */
-export async function syncDirectoryEntry(
-  directoryPath: string,
-  platform: NodeJS.Platform = process.platform,
-): Promise<void> {
-  if (!supportsPosixPermissions(platform)) return;
-
-  const handle = await fs.promises.open(
-    directoryPath,
-    fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW,
-  );
-  try {
-    await handle.sync().catch((cause) => {
-      const code = (cause as NodeJS.ErrnoException).code;
-      if (!code || !UNSUPPORTED_DIRECTORY_SYNC_CODES.has(code)) throw cause;
-    });
-  } finally {
-    await handle.close();
-  }
-}
-
 export function ensurePrivateDirectorySync(
   directoryPath: string,
   platform: NodeJS.Platform = process.platform,
@@ -61,8 +43,7 @@ export function ensurePrivateDirectorySync(
   });
   if (!supportsPosixPermissions(platform)) return;
 
-  // O_NOFOLLOW prevents an existing state/log directory symlink from turning
-  // startup permission repair into chmod of an unrelated external tree.
+  // O_NOFOLLOW stops a symlinked state/log directory turning permission repair into chmod of an unrelated tree.
   const directoryFlags = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
   const descriptor = withPathContext("open without following symlinks", directoryPath, () =>
     fs.openSync(directoryPath, directoryFlags),
@@ -165,10 +146,6 @@ export async function repairPrivateFile(
   }
 }
 
-/**
- * Repairs a private tree without following symlinks. Owner-executable files
- * keep that capability, while all group/other access is removed.
- */
 export function repairPrivateTreeSync(
   rootPath: string,
   platform: NodeJS.Platform = process.platform,

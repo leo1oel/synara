@@ -1,7 +1,3 @@
-// FILE: ChatView.selectors.ts
-// Purpose: Keep ChatView's thread-scoped selectors off the component hot path and out of the render file.
-// Exports: lineage/work-log selector factories used by ChatView.
-
 import {
   type MessageId,
   ThreadId,
@@ -9,6 +5,7 @@ import {
   type TurnId,
 } from "@synara/contracts";
 
+import { resolveSubagentThreadStatusKind } from "../lib/subagentPresentation";
 import type { AppState } from "../storeState";
 import { collectByIds, getThreadFromState } from "../threadDerivation";
 import type {
@@ -95,13 +92,33 @@ function threadSliceRefsEqual(left: ThreadSliceRefs | undefined, right: ThreadSl
   );
 }
 
+// A lineage entry copies only these shell fields, so rewrites such as updatedAt per streamed token must not rebuild the lineage.
+function threadLineageShellsEqual(
+  left: ThreadShell | undefined,
+  right: ThreadShell | undefined,
+): boolean {
+  if (left === right) {
+    return true;
+  }
+  return (
+    left !== undefined &&
+    right !== undefined &&
+    left.id === right.id &&
+    left.title === right.title &&
+    left.parentThreadId === right.parentThreadId &&
+    left.subagentAgentId === right.subagentAgentId &&
+    left.subagentNickname === right.subagentNickname &&
+    left.subagentRole === right.subagentRole
+  );
+}
+
 function threadLineageSliceRefsEqual(
   left: ThreadLineageSliceRefs | undefined,
   right: ThreadLineageSliceRefs,
 ): boolean {
   return (
     left !== undefined &&
-    left.shell === right.shell &&
+    threadLineageShellsEqual(left.shell, right.shell) &&
     left.activityIds === right.activityIds &&
     left.activities === right.activities
   );
@@ -169,6 +186,62 @@ export function localSubagentThreadId(
   providerThreadId: string,
 ): ThreadIdType {
   return ThreadId.makeUnsafe(`subagent:${parentThreadId}:${providerThreadId}`);
+}
+
+const EMPTY_THREAD_IDS: ReadonlyArray<ThreadIdType> = Object.freeze([]);
+
+export function createRunningChildThreadIdsSelector(
+  parentThreadId: ThreadIdType | null,
+  sourceThreadId: ThreadIdType | null = null,
+) {
+  let previousThreadIds: AppState["threadIds"] | undefined;
+  let previousThreadShellById: AppState["threadShellById"] | undefined;
+  let previousThreadSessionById: AppState["threadSessionById"] | undefined;
+  let previousThreadTurnStateById: AppState["threadTurnStateById"] | undefined;
+  let previousResult: ReadonlyArray<ThreadIdType> = EMPTY_THREAD_IDS;
+
+  return (state: AppState): ReadonlyArray<ThreadIdType> => {
+    if (!parentThreadId) {
+      return EMPTY_THREAD_IDS;
+    }
+    if (
+      previousThreadIds === state.threadIds &&
+      previousThreadShellById === state.threadShellById &&
+      previousThreadSessionById === state.threadSessionById &&
+      previousThreadTurnStateById === state.threadTurnStateById
+    ) {
+      return previousResult;
+    }
+    previousThreadIds = state.threadIds;
+    previousThreadShellById = state.threadShellById;
+    previousThreadSessionById = state.threadSessionById;
+    previousThreadTurnStateById = state.threadTurnStateById;
+
+    const running: ThreadIdType[] = [];
+    for (const threadId of state.threadIds ?? []) {
+      const shell = state.threadShellById?.[threadId];
+      if (
+        !shell ||
+        shell.parentThreadId !== parentThreadId ||
+        shell.archivedAt ||
+        (sourceThreadId !== null && shell.sourceThreadId !== sourceThreadId)
+      ) {
+        continue;
+      }
+      const statusKind = resolveSubagentThreadStatusKind({
+        error: shell.error,
+        session: state.threadSessionById?.[threadId] ?? null,
+        latestTurn: state.threadTurnStateById?.[threadId]?.latestTurn ?? null,
+      });
+      if (statusKind === "running") {
+        running.push(threadId);
+      }
+    }
+    if (!shallowEqualThreadIds(previousResult, running)) {
+      previousResult = running.length > 0 ? running : EMPTY_THREAD_IDS;
+    }
+    return previousResult;
+  };
 }
 
 export function createRelevantWorkLogThreadsSelector(input: {
@@ -319,8 +392,6 @@ export function createThreadLineageSelector(threadId: ThreadIdType | null) {
       currentThreadId = thread.parentThreadId ?? null;
     }
 
-    // Breadcrumb labels only need shells plus parent activity identity hints;
-    // avoid subscribing this header path to message/session/diff slices.
     const selectedIdsChanged = !shallowEqualThreadIds(previousSelectedThreadIds, selectedThreadIds);
     const nextSliceRefs = new Map<ThreadIdType, ThreadLineageSliceRefs>();
     let sliceRefsChanged = selectedIdsChanged;

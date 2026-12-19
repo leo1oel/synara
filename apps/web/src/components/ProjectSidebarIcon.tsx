@@ -1,86 +1,154 @@
-// FILE: ProjectSidebarIcon.tsx
-// Purpose: Render the standard project folder icon with an optional favicon badge overlay.
-// Layer: Sidebar UI component
-// Exports: ProjectSidebarIcon
+import { useEffect, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 
-import { useEffect, useState } from "react";
+import { CentralIcon } from "~/lib/central-icons";
+import {
+  DEFAULT_PROJECT_ICON,
+  projectColorValue,
+  type ProjectAppearance,
+  type ProjectColor,
+} from "~/lib/projectAppearance";
+import { cn } from "~/lib/utils";
+import { resolveExecutionResource } from "~/lib/wsHttpUrl";
+import { FolderIcon, FolderOpenIcon } from "~/lib/icons";
+import { DisclosureChevron } from "./ui/DisclosureChevron";
 
-import { resolveWsHttpUrl } from "~/lib/wsHttpUrl";
-import { FolderClosed, FolderOpen } from "./FolderClosed";
+const faviconLoads = new Map<string, boolean>();
+const faviconProbes = new Set<string>();
+const faviconListeners = new Set<() => void>();
 
-const projectFaviconPresence = new Map<string, boolean>();
-
-function resolveProjectFaviconUrl(cwd: string): string {
-  const params = new URLSearchParams({ cwd, fallback: "none" });
-  return resolveWsHttpUrl(`/api/project-favicon?${params.toString()}`);
+function subscribeToFaviconLoads(listener: () => void) {
+  faviconListeners.add(listener);
+  return () => {
+    faviconListeners.delete(listener);
+  };
 }
+
+function recordFaviconLoad(src: string, loads: boolean) {
+  if (faviconLoads.get(src) === loads) return;
+  faviconLoads.set(src, loads);
+  for (const listener of faviconListeners) listener();
+}
+
+function useProjectFavicon(cwd: string): string | null {
+  const src = resolveExecutionResource({ kind: "project-favicon", cwd });
+  const loads = useSyncExternalStore(subscribeToFaviconLoads, () => faviconLoads.get(src) === true);
+
+  // Probe with Image() so Electron/file-origin behaves like the visible <img>; re-probing per mount is cheap (server caches the answer an hour).
+  useEffect(() => {
+    if (faviconProbes.has(src)) return;
+    faviconProbes.add(src);
+    const image = new Image();
+    const settle = (loaded: boolean) => {
+      faviconProbes.delete(src);
+      recordFaviconLoad(src, loaded);
+    };
+    image.addEventListener("load", () => settle(true));
+    image.addEventListener("error", () => settle(false));
+    image.src = src;
+  }, [src]);
+
+  return loads ? src : null;
+}
+
+function colorStyle(color: ProjectColor | null): CSSProperties | undefined {
+  return color ? { color: projectColorValue(color) } : undefined;
+}
+
+const LOGO_FRAME_CLASS_NAME = "rounded-[3px] ring-1 ring-foreground/15";
+
+export function ProjectEmojiGlyph({ emoji, className }: { emoji: string; className?: string }) {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden className={cn("shrink-0 overflow-visible", className)}>
+      <text x="10" y="10.5" dominantBaseline="central" textAnchor="middle" fontSize="19">
+        {emoji}
+      </text>
+    </svg>
+  );
+}
+
+type ProjectGlyphProps = {
+  cwd: string;
+  expanded: boolean;
+  appearance?: ProjectAppearance | null | undefined;
+};
 
 export function ProjectSidebarIcon({
   cwd,
   expanded,
-  glyphClassName: glyphClassNameProp,
+  appearance,
+  glyphClassName = "size-4",
+}: ProjectGlyphProps & { glyphClassName?: string }) {
+  if (appearance?.kind === "emoji") {
+    return <ProjectEmojiGlyph emoji={appearance.emoji} className={glyphClassName} />;
+  }
+  if (appearance?.kind === "icon" && appearance.icon !== DEFAULT_PROJECT_ICON) {
+    return (
+      <CentralIcon
+        name={appearance.icon}
+        className={glyphClassName}
+        style={colorStyle(appearance.color)}
+      />
+    );
+  }
+  const FolderGlyph = expanded ? FolderOpenIcon : FolderIcon;
+  const folder = (
+    <FolderGlyph className={glyphClassName} style={colorStyle(appearance?.color ?? null)} />
+  );
+  return appearance?.color ? (
+    folder
+  ) : (
+    <ProjectLogo cwd={cwd} className={glyphClassName} fallback={folder} />
+  );
+}
+
+function ProjectLogo({
+  cwd,
+  className,
+  fallback,
+}: {
+  cwd: string;
+  className: string;
+  fallback: ReactNode;
+}) {
+  const favicon = useProjectFavicon(cwd);
+  if (!favicon) return fallback;
+  return (
+    <img
+      src={favicon}
+      alt=""
+      aria-hidden="true"
+      className={cn(className, "object-contain", LOGO_FRAME_CLASS_NAME)}
+      onError={() => recordFaviconLoad(favicon, false)}
+    />
+  );
+}
+
+export function ProjectDisclosureChevron({
+  cwd,
+  expanded,
+  appearance,
+  className,
+}: ProjectGlyphProps & { className?: string }) {
+  if (
+    appearance?.kind === "emoji" ||
+    (appearance?.kind === "icon" && appearance.icon !== DEFAULT_PROJECT_ICON)
+  ) {
+    return <DisclosureChevron open={expanded} className={className} />;
+  }
+  if (appearance?.color) return null;
+  return <LogoDisclosureChevron cwd={cwd} expanded={expanded} className={className} />;
+}
+
+function LogoDisclosureChevron({
+  cwd,
+  expanded,
+  className,
 }: {
   cwd: string;
   expanded: boolean;
-  glyphClassName?: string;
+  className: string | undefined;
 }) {
-  const glyphClassName = glyphClassNameProp ?? "size-4";
-  const faviconSrc = resolveProjectFaviconUrl(cwd);
-  // Keyed by src: a cwd change derives back to the cache-seeded default in the
-  // same render, so the probe effect never needs a synchronous setState.
-  const [probe, setProbe] = useState<{ src: string; present: boolean } | null>(() => {
-    const cached = projectFaviconPresence.get(faviconSrc);
-    return cached === undefined ? null : { src: faviconSrc, present: cached };
-  });
-  const hasFavicon = probe !== null && probe.src === faviconSrc && probe.present;
-  const FolderGlyph = expanded ? FolderOpen : FolderClosed;
-
-  // Probe with Image() so Electron/file-origin behaves like the actual visible
-  // <img>. Runs even on a module-cache hit (the browser cache makes the reload
-  // instant) so the load/error handlers stay the only state writers.
-  useEffect(() => {
-    let cancelled = false;
-    const image = new Image();
-    const handleLoad = () => {
-      projectFaviconPresence.set(faviconSrc, true);
-      if (!cancelled) {
-        setProbe({ src: faviconSrc, present: true });
-      }
-    };
-    const handleError = () => {
-      projectFaviconPresence.set(faviconSrc, false);
-      if (!cancelled) {
-        setProbe({ src: faviconSrc, present: false });
-      }
-    };
-
-    image.addEventListener("load", handleLoad);
-    image.addEventListener("error", handleError);
-
-    image.src = faviconSrc;
-
-    return () => {
-      cancelled = true;
-      image.removeEventListener("load", handleLoad);
-      image.removeEventListener("error", handleError);
-    };
-  }, [faviconSrc]);
-
-  return (
-    <>
-      <FolderGlyph className={glyphClassName} />
-      {hasFavicon ? (
-        <img
-          src={faviconSrc}
-          alt=""
-          aria-hidden="true"
-          className="absolute -right-1 -bottom-1 size-3 rounded-[4px] object-contain shadow-sm"
-          onError={() => {
-            projectFaviconPresence.set(faviconSrc, false);
-            setProbe({ src: faviconSrc, present: false });
-          }}
-        />
-      ) : null}
-    </>
-  );
+  return useProjectFavicon(cwd) ? (
+    <DisclosureChevron open={expanded} className={className} />
+  ) : null;
 }

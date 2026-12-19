@@ -1,24 +1,26 @@
-// FILE: RightDock.tsx
-// Purpose: Tabbed multi-pane right sidebar shell (browser, diff, terminal, sidechat, git).
-// Layer: Chat right-dock UI
-// Depends on: ui/sidebar primitive, right-dock pane metadata, and a caller-provided pane renderer.
+import { readExecutionContext } from "~/lib/hosts/executionContext";
+import { REMOTE_NATIVE_UNAVAILABLE } from "@synara/shared/remoteCapabilities";
 
 import {
   type CSSProperties,
   type ReactNode,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
+import { Schema } from "effect";
 
 import { cn } from "~/lib/utils";
+import { getLocalStorageItem } from "~/hooks/useLocalStorage";
+import { useIsMobile } from "~/hooks/useMediaQuery";
 import {
   type DockPaneRuntimeMode,
   EMPTY_PANE_ID_SET,
   reconcileKeepMountedPaneIds,
 } from "~/lib/dockPaneActivation";
-import { PanelRightCloseIcon, PlusIcon } from "~/lib/icons";
+import { LayoutRightIcon, PanelCollapseIcon, PanelExpandIcon, PlusSignIcon } from "~/lib/icons";
 import type {
   RightDockPane,
   RightDockPaneKind,
@@ -29,6 +31,7 @@ import { Button } from "../ui/button";
 import { IconButton } from "../ui/icon-button";
 import { Menu, MenuItem, MenuTrigger } from "../ui/menu";
 import {
+  probeSidebarWidth,
   Sidebar,
   SIDEBAR_OFFCANVAS_MOTION_CLASS,
   SIDEBAR_OFFCANVAS_MOTION_SUPPRESSED_CLASS,
@@ -40,45 +43,61 @@ import { ComposerPickerMenuPopup } from "./ComposerPickerMenuPopup";
 import {
   CHAT_SURFACE_HEADER_ROW_CLASS_NAME,
   DOCK_HEADER_ICON_BUTTON_CLASS,
-  SurfaceTabChip,
 } from "./chatHeaderControls";
+import { SurfaceContentTabs } from "./SurfaceContentTabs";
 import {
   getRightDockPaneMeta,
   type RightDockLauncherItem,
   resolveRightDockPaneIcon,
   resolveRightDockPaneLabel,
 } from "./rightDockPaneMeta";
-import { useDesktopTopBarWindowControlsGutterClassName } from "~/hooks/useDesktopTopBarGutter";
+import { DockedNavigationSpace } from "../SidebarHeaderNavigationControls";
+import {
+  useDesktopTopBarTrafficLightGutterClassName,
+  useDesktopTopBarWindowControlsGutterClassName,
+} from "~/hooks/useDesktopTopBarGutter";
+import { t, useTranslation } from "~/i18n";
 
-// Shared sizing defaults for dock hosts: the resize floor for a single readable pane and the
-// "half the shell, but never cramped" opening width. The thread route tunes its own values
-// around the composer; simpler hosts (e.g. the /pull-requests route) use these as-is.
-export const RIGHT_DOCK_MIN_WIDTH = 26 * 16;
-export const RIGHT_DOCK_DEFAULT_WIDTH = "max(28rem, calc(50vw - 8rem))";
+export const RIGHT_DOCK_PANE_SLOT_CLASS_NAME = "absolute inset-0 flex min-h-0 w-full";
+
+const RIGHT_DOCK_PREFERRED_WIDTH: Partial<Record<RightDockPaneKind, number>> = {
+  device: 38 * 16,
+};
+
+function remotePaneUnavailable(kind: RightDockPaneKind): boolean {
+  return (
+    Boolean(readExecutionContext()?.remote) && ["browser", "computer", "device"].includes(kind)
+  );
+}
 
 interface RightDockProps {
   state: RightDockThreadState;
   minWidth: number;
   defaultWidth: string;
+  openWidthFraction?: number;
+  widthStorageKey?: string;
   shouldAcceptWidth: (context: { nextWidth: number; wrapper: HTMLElement }) => boolean;
   paneLabelOverrides?: Record<string, string | undefined>;
-  // Per-pane tab glyph overrides (same shape as label overrides) — e.g. a pull request pane
-  // swapping the generic kind icon for its live state glyph.
   paneIconOverrides?: Record<string, ReactNode | undefined>;
   addMenuKinds: readonly RightDockPaneKind[];
   launcherItems?: readonly RightDockLauncherItem[];
-  // Single-pane hosts omit selection so their lone tab label is static; multi-pane chat hosts
-  // provide the callback and keep the normal selectable-tab behavior.
+  addAction?: { label: string; onClick: () => void };
   onSelectPane?: ((paneId: string) => void) | undefined;
   onClosePane: (paneId: string) => void;
+  onMovePane?: ((paneId: string, overPaneId: string) => void) | undefined;
   onCollapse: () => void;
   onOpenChange: (open: boolean) => void;
   onAddPane: (kind: RightDockPaneKind) => void;
   motionKey?: string;
   activePaneRuntimeMode?: DockPaneRuntimeMode;
+  browserRuntimeMode?: DockPaneRuntimeMode;
   renderPane: (
     pane: RightDockPane,
-    context: { runtimeMode: DockPaneRuntimeMode; isActive: boolean; isVisible: boolean },
+    context: {
+      runtimeMode: DockPaneRuntimeMode;
+      isActive: boolean;
+      isVisible: boolean;
+    },
   ) => ReactNode;
 }
 
@@ -86,9 +105,11 @@ function RightDockLauncher(props: {
   items: readonly RightDockLauncherItem[];
   onOpen: (kind: RightDockPaneKind) => void;
 }) {
+  const { t } = useTranslation();
+
   return (
     <nav
-      aria-label="Open a panel"
+      aria-label={t("chat:openAPanel")}
       className="flex h-full min-h-0 items-center justify-center overflow-y-auto p-6"
     >
       <div className="flex w-full max-w-sm flex-col gap-1.5">
@@ -97,8 +118,10 @@ function RightDockLauncher(props: {
             key={kind}
             variant="subtle"
             size="xl"
-            className="h-11 w-full justify-start gap-3 rounded-xl px-4 text-[length:var(--app-font-size-ui-lg,13px)] font-normal"
-            aria-label={`Open ${label}`}
+            className="h-11 w-full justify-start gap-3 rounded-xl px-4 text-ui-lg font-normal"
+            disabled={remotePaneUnavailable(kind)}
+            title={remotePaneUnavailable(kind) ? REMOTE_NATIVE_UNAVAILABLE : undefined}
+            aria-label={t("workspace:open", { value0: label })}
             onClick={() => props.onOpen(kind)}
           >
             <Icon className="size-4 shrink-0" />
@@ -110,34 +133,7 @@ function RightDockLauncher(props: {
   );
 }
 
-function RightDockTab(props: {
-  pane: RightDockPane;
-  label: string;
-  icon?: ReactNode;
-  active: boolean;
-  onSelect?: (() => void) | undefined;
-  onClose: () => void;
-}) {
-  return (
-    <SurfaceTabChip
-      active={props.active}
-      title={props.label}
-      label={props.label}
-      labelClassName="max-w-[10rem]"
-      icon={props.icon ?? resolveRightDockPaneIcon(props.pane)}
-      closeLabel={`Close ${props.label}`}
-      onSelect={props.onSelect}
-      onClose={props.onClose}
-    />
-  );
-}
-
-// Persist which keep-mounted panes (e.g. terminals) have been activated so they
-// stay in the DOM while another tab is selected, pruned to live panes so closed
-// panes drop out and the set never leaks across thread switches. The set is
-// The rendered set is derived synchronously so a kept pane never unmounts for a
-// frame. A layout effect commits that set for the next render without mutating a
-// ref during render (which is unsafe when React replays or abandons work).
+// Rendered set is derived synchronously so a kept pane never unmounts for a frame; a layout effect commits it.
 function useKeepMountedPaneIds(
   panes: readonly RightDockPane[],
   activePane: RightDockPane | null,
@@ -151,42 +147,90 @@ function useKeepMountedPaneIds(
     activePaneId,
     activePaneKind,
   });
-
-  useLayoutEffect(() => {
-    setCommittedPaneIds((current) => {
-      const next = reconcileKeepMountedPaneIds({
-        previous: current,
-        panes,
-        activePaneId,
-        activePaneKind,
-      });
-      if (next.size === current.size && [...next].every((paneId) => current.has(paneId))) {
-        return current;
-      }
-      return next;
-    });
-  }, [activePaneId, activePaneKind, panes]);
+  if (
+    renderedPaneIds.size !== committedPaneIds.size ||
+    ![...renderedPaneIds].every((paneId) => committedPaneIds.has(paneId))
+  ) {
+    setCommittedPaneIds(renderedPaneIds);
+  }
 
   return renderedPaneIds;
 }
 
 export function RightDock(props: RightDockProps) {
+  const { t } = useTranslation();
+
   const activePane = resolveActivePane(props.state);
   const onSelectPane = props.onSelectPane;
   const activePaneRuntimeMode = props.activePaneRuntimeMode ?? "live";
-  // The dock is the right-most surface when open, so its header sits under the
-  // fixed Windows caption cluster — reserve the same gutter the chat header uses.
+  const browserRuntimeMode = props.browserRuntimeMode ?? "live";
   const desktopTopBarWindowControlsGutterClassName =
     useDesktopTopBarWindowControlsGutterClassName();
+  // Outside the dock's SidebarProvider this reads the left sidebar; a maximized dock can sit under the macOS traffic lights.
+  const desktopTopBarTrafficLightGutterClassName = useDesktopTopBarTrafficLightGutterClassName();
 
   const keepMountedPaneIds = useKeepMountedPaneIds(props.state.panes, activePane);
-  // The dock must open as an exact 50/50 split of the chat shell. The CSS
-  // default can only approximate half (it cannot observe the resizable left
-  // sidebar), so on every open we measure the shell row hosting chat + dock and
-  // pin the dock width to exactly half of it. Mid-session drags still resize
-  // freely; the next open re-centers the split.
+  // CSS cannot observe the resizable left sidebar, so the shell is measured for the initial width.
   const contentRef = useRef<HTMLDivElement | null>(null);
+  const [expandedKey, setExpandedKey] = useState<string | null>(null);
+  const expansionKey = props.motionKey ?? "dock";
+  const isMobile = useIsMobile();
+  const maximized = !isMobile && props.state.open && expandedKey === expansionKey;
+  const [expandedWidth, setExpandedWidth] = useState(0);
+  const onCollapse = props.onCollapse;
+  useLayoutEffect(() => {
+    if (maximized && props.state.panes.length === 0) {
+      setExpandedKey(null);
+      onCollapse();
+    }
+  }, [maximized, props.state.panes.length, onCollapse]);
+  useLayoutEffect(() => {
+    if (!maximized) return;
+    const wrapper = contentRef.current?.closest<HTMLElement>("[data-slot='sidebar-wrapper']");
+    const shell = wrapper?.parentElement;
+    if (!shell || !wrapper) return;
+    const update = () => setExpandedWidth(shell.getBoundingClientRect().width);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(shell);
+    const siblings = Array.from(shell.children).filter(
+      (element): element is HTMLElement => element instanceof HTMLElement && element !== wrapper,
+    );
+    const previous = siblings.map((element) => ({
+      inert: element.inert,
+      visibility: element.style.visibility,
+    }));
+    siblings.forEach((element) => {
+      element.inert = true;
+      // Electron drag regions can intercept clicks through an overlapping panel, so hide the covered surface too.
+      element.style.visibility = "hidden";
+    });
+    return () => {
+      observer.disconnect();
+      siblings.forEach((element, index) => {
+        element.inert = previous[index]?.inert ?? false;
+        element.style.visibility = previous[index]?.visibility ?? "";
+      });
+    };
+  }, [maximized]);
+  const [seenOpen, setSeenOpen] = useState(props.state.open);
+  if (props.state.open !== seenOpen) {
+    setSeenOpen(props.state.open);
+    if (!props.state.open) setExpandedKey(null);
+  }
   const minWidth = props.minWidth;
+  const openWidthFraction = props.openWidthFraction ?? 0.5;
+  const activePaneKind = activePane?.kind ?? null;
+  const widthStorageKey = props.widthStorageKey;
+  const shouldAcceptWidth = props.shouldAcceptWidth;
+  const resizable = useMemo(
+    () => ({
+      minWidth,
+      shouldAcceptWidth,
+      ...(widthStorageKey ? { storageKey: widthStorageKey } : {}),
+    }),
+    [minWidth, shouldAcceptWidth, widthStorageKey],
+  );
   useEffect(() => {
     if (!props.state.open) {
       return;
@@ -196,18 +240,44 @@ export function RightDock(props: RightDockProps) {
     if (!wrapper || !shell) {
       return;
     }
-    const halfWidth = Math.round(shell.getBoundingClientRect().width / 2);
-    if (halfWidth > 0) {
-      wrapper.style.setProperty("--sidebar-width", `${Math.max(minWidth, halfWidth)}px`);
-    }
-  }, [props.state.open, minWidth]);
-  const renderedPanes = props.state.panes.filter(
-    (pane) => pane.id === activePane?.id || keepMountedPaneIds.has(pane.id),
-  );
-  // Motion allowance keyed to the current motionKey: a key change (reposition/
-  // remount) derives straight back to "suppressed" in that same render, and the
-  // rAF below re-enables motion once the suppressed frame has painted. Mounting
-  // with the dock open starts suppressed for the same reason.
+    const preferredWidth = activePaneKind ? RIGHT_DOCK_PREFERRED_WIDTH[activePaneKind] : undefined;
+    const readStoredWidth = () =>
+      widthStorageKey ? getLocalStorageItem(widthStorageKey, Schema.Finite) : null;
+    const updateWidth = (storedWidth: number | null) => {
+      const defaultWidth =
+        preferredWidth ?? Math.round(shell.getBoundingClientRect().width * openWidthFraction);
+      const savedWidth = storedWidth === null ? null : Math.max(minWidth, storedWidth);
+      let openWidth = defaultWidth;
+      if (
+        savedWidth !== null &&
+        probeSidebarWidth(wrapper, () => shouldAcceptWidth({ nextWidth: savedWidth, wrapper }))
+      ) {
+        openWidth = savedWidth;
+      }
+      if (openWidth > 0) {
+        wrapper.style.setProperty("--sidebar-width", `${Math.max(minWidth, openWidth)}px`);
+      }
+    };
+    updateWidth(readStoredWidth());
+    if (!widthStorageKey) return;
+    const observer = new ResizeObserver(() => {
+      const storedWidth = readStoredWidth();
+      if (storedWidth !== null) updateWidth(storedWidth);
+    });
+    observer.observe(shell);
+    return () => observer.disconnect();
+  }, [
+    props.state.open,
+    minWidth,
+    openWidthFraction,
+    activePaneKind,
+    widthStorageKey,
+    shouldAcceptWidth,
+  ]);
+  // Mounted in id order, not tab order: reordering must not move a pane's DOM node, which would reload an embedded frame.
+  const renderedPanes = props.state.panes
+    .filter((pane) => pane.id === activePane?.id || keepMountedPaneIds.has(pane.id))
+    .toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const [motionState, setMotionState] = useState<{
     key: RightDockProps["motionKey"];
     allow: boolean;
@@ -224,10 +294,6 @@ export function RightDock(props: RightDockProps) {
     return () => window.cancelAnimationFrame(frameId);
   }, [props.motionKey, shouldSuppressChromeMotion]);
 
-  // Smooth drawer-style easing for the open/close slide. `ease-linear` (the
-  // sidebar default) reads as stepped/janky on the wide dock; this curve front-
-  // loads motion and settles softly. Applied to both the width gap and the
-  // sliding container so they stay in lockstep.
   const chromeMotionClass = shouldSuppressChromeMotion
     ? SIDEBAR_OFFCANVAS_MOTION_SUPPRESSED_CLASS
     : SIDEBAR_OFFCANVAS_MOTION_CLASS;
@@ -247,13 +313,13 @@ export function RightDock(props: RightDockProps) {
           "border-l border-[var(--app-surface-divider)] text-foreground",
           chromeMotionClass,
         )}
+        style={maximized ? { width: expandedWidth || undefined, zIndex: 30 } : undefined}
+        data-dock-maximized={maximized ? "true" : undefined}
         innerClassName={CHAT_BACKGROUND_CLASS_NAME}
         gapClassName={chromeMotionClass}
         transparentSurface
-        resizable={{
-          minWidth: props.minWidth,
-          shouldAcceptWidth: props.shouldAcceptWidth,
-        }}
+        rail={!maximized && <SidebarRail />}
+        resizable={resizable}
       >
         <div
           ref={contentRef}
@@ -263,61 +329,101 @@ export function RightDock(props: RightDockProps) {
           <div
             className={cn(
               CHAT_SURFACE_HEADER_ROW_CLASS_NAME,
-              "gap-1 px-1.5",
+              "gap-1 px-1.5 [-webkit-app-region:no-drag]",
               desktopTopBarWindowControlsGutterClassName,
+              maximized && desktopTopBarTrafficLightGutterClassName,
             )}
           >
-            <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-              {props.state.panes.map((pane) => (
-                <RightDockTab
-                  key={pane.id}
-                  pane={pane}
-                  label={resolveRightDockPaneLabel(pane, props.paneLabelOverrides)}
-                  icon={props.paneIconOverrides?.[pane.id]}
-                  active={pane.id === props.state.activePaneId}
-                  onSelect={onSelectPane ? () => onSelectPane(pane.id) : undefined}
-                  onClose={() => props.onClosePane(pane.id)}
-                />
-              ))}
-            </div>
-            {props.state.panes.length > 0 && props.addMenuKinds.length > 0 ? (
-              <Menu modal={false}>
-                <MenuTrigger
-                  render={
-                    <Button
-                      variant="chrome"
-                      size="icon-xs"
-                      aria-label="Add panel"
-                      title="Add panel"
-                      className={DOCK_HEADER_ICON_BUTTON_CLASS}
-                    />
-                  }
-                >
-                  <PlusIcon className="size-3.5" />
-                </MenuTrigger>
-                <ComposerPickerMenuPopup align="end" side="bottom" className="w-44 min-w-44">
-                  {props.addMenuKinds.map((kind) => {
-                    const { Icon, label } = getRightDockPaneMeta(kind);
-                    return (
-                      <MenuItem key={kind} onClick={() => props.onAddPane(kind)}>
-                        <Icon className="size-3.5 shrink-0" />
-                        <span>{label}</span>
-                      </MenuItem>
-                    );
-                  })}
-                </ComposerPickerMenuPopup>
-              </Menu>
+            {maximized ? <DockedNavigationSpace /> : null}
+            <SurfaceContentTabs
+              ariaLabel={t("chat:openPanels")}
+              activeKey={props.state.activePaneId}
+              onMove={props.onMovePane}
+              tabs={props.state.panes.map((pane) => ({
+                key: pane.id,
+                title: resolveRightDockPaneLabel(pane, props.paneLabelOverrides, t),
+                icon: props.paneIconOverrides?.[pane.id] ?? resolveRightDockPaneIcon(pane),
+                onSelect: onSelectPane ? () => onSelectPane(pane.id) : undefined,
+                onClose: () => props.onClosePane(pane.id),
+              }))}
+              trailing={
+                props.state.panes.length === 0 ? null : props.addMenuKinds.length > 0 ? (
+                  <Menu modal={false}>
+                    <MenuTrigger
+                      render={
+                        <Button
+                          variant="chrome"
+                          size="icon-xs"
+                          aria-label={t("chat:rightDock_addPanel")}
+                          title={t("chat:rightDock_addPanel")}
+                          className={DOCK_HEADER_ICON_BUTTON_CLASS}
+                        />
+                      }
+                    >
+                      <PlusSignIcon className="size-4" />
+                    </MenuTrigger>
+                    <ComposerPickerMenuPopup align="end" side="bottom" className="w-44 min-w-44">
+                      {props.addMenuKinds.map((kind) => {
+                        const { Icon, label } = getRightDockPaneMeta(kind);
+                        return (
+                          <MenuItem
+                            key={kind}
+                            disabled={remotePaneUnavailable(kind)}
+                            title={
+                              remotePaneUnavailable(kind) ? REMOTE_NATIVE_UNAVAILABLE : undefined
+                            }
+                            onClick={() => props.onAddPane(kind)}
+                          >
+                            <Icon className="size-3.5 shrink-0" />
+                            <span>{label}</span>
+                          </MenuItem>
+                        );
+                      })}
+                    </ComposerPickerMenuPopup>
+                  </Menu>
+                ) : props.addAction ? (
+                  <IconButton
+                    variant="chrome"
+                    size="icon-xs"
+                    label={props.addAction.label}
+                    tooltip={props.addAction.label}
+                    tooltipSide="bottom"
+                    className={DOCK_HEADER_ICON_BUTTON_CLASS}
+                    onClick={props.addAction.onClick}
+                  >
+                    <PlusSignIcon className="size-3.5" />
+                  </IconButton>
+                ) : null
+              }
+            />
+            {!isMobile && (maximized || activePane !== null) ? (
+              <IconButton
+                variant="chrome"
+                size="icon-xs"
+                label={maximized ? t("chat:restorePanel") : t("chat:maximizePanel")}
+                tooltip={maximized ? t("chat:restorePanel") : t("chat:maximizePanel")}
+                tooltipSide="bottom"
+                aria-pressed={maximized}
+                className={DOCK_HEADER_ICON_BUTTON_CLASS}
+                onClick={() => setExpandedKey(maximized ? null : expansionKey)}
+              >
+                {maximized ? (
+                  <PanelCollapseIcon className="size-4" />
+                ) : (
+                  <PanelExpandIcon className="size-4" />
+                )}
+              </IconButton>
             ) : null}
             <IconButton
               variant="chrome"
               size="icon-xs"
-              label="Collapse panel"
-              tooltip="Collapse panel"
+              label={t("chat:rightDock_collapsePanel")}
+              tooltip={t("chat:rightDock_collapsePanel")}
               tooltipSide="bottom"
               className={DOCK_HEADER_ICON_BUTTON_CLASS}
               onClick={props.onCollapse}
             >
-              <PanelRightCloseIcon />
+              <LayoutRightIcon className="size-4" />
             </IconButton>
           </div>
           <div className="relative min-h-0 flex-1">
@@ -327,32 +433,38 @@ export function RightDock(props: RightDockProps) {
             {renderedPanes.map((pane) => {
               const isActive = pane.id === activePane?.id;
               const isVisible = isActive && props.state.open;
-              // Keep-mounted panes that are not the active tab are already
-              // hydrated, so they render live (just hidden); the active pane uses
-              // the deferred-aware runtime mode from the activation hook.
-              const runtimeMode: DockPaneRuntimeMode = isActive ? activePaneRuntimeMode : "live";
+              const runtimeMode: DockPaneRuntimeMode =
+                pane.kind === "browser"
+                  ? browserRuntimeMode
+                  : isActive
+                    ? activePaneRuntimeMode
+                    : "live";
               return (
                 <div
                   key={pane.id}
                   className={cn(
-                    "absolute inset-0 flex min-h-0 w-full",
+                    RIGHT_DOCK_PANE_SLOT_CLASS_NAME,
                     isActive ? undefined : "invisible pointer-events-none",
                   )}
                   aria-hidden={isVisible ? undefined : true}
                   inert={isVisible ? undefined : true}
+                  data-dock-pane-id={pane.id}
                   data-native-browser-surface={
                     pane.kind === "browser" && isActive && runtimeMode === "live"
                       ? "true"
                       : undefined
                   }
                 >
-                  {props.renderPane(pane, { runtimeMode, isActive, isVisible })}
+                  {remotePaneUnavailable(pane.kind) ? (
+                    <p className="p-6 text-ui text-muted-foreground">{REMOTE_NATIVE_UNAVAILABLE}</p>
+                  ) : (
+                    props.renderPane(pane, { runtimeMode, isActive, isVisible })
+                  )}
                 </div>
               );
             })}
           </div>
         </div>
-        <SidebarRail />
       </Sidebar>
     </SidebarProvider>
   );

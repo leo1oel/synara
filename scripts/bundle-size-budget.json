@@ -1,0 +1,35 @@
+{
+  "portable": {
+    "desktopMainMaxBytes": 1572864,
+    "serverDistMaxBytes": 8388608,
+    "webClientMaxBytes": 41943040,
+    "webClientFontsMaxBytes": 786432,
+    "webClientPrecompressedMaxBytes": 19922944
+  },
+  "packaged": {
+    "mac-arm64": {
+      "installerMaxBytes": 204472320,
+      "updateZipMaxBytes": 183500800,
+      "appAsarMaxBytes": 73400320,
+      "installedAppMaxBytes": 435159040
+    },
+    "mac-x64": {
+      "installerMaxBytes": 361758720,
+      "updateZipMaxBytes": 330301440,
+      "appAsarMaxBytes": 78643200,
+      "installedAppMaxBytes": 781189120
+    },
+    "win-x64": {
+      "installerMaxBytes": 351272960,
+      "appAsarMaxBytes": 78643200
+    },
+    "linux-x64": {
+      "installerMaxBytes": 382730240,
+      "appAsarMaxBytes": 78643200
+    },
+    "linux-arm64": {
+      "installerMaxBytes": 382730240,
+      "appAsarMaxBytes": 78643200
+    }
+  }
+}

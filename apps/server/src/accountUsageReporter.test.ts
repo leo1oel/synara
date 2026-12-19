@@ -1,0 +1,1384 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import type { PushUsageRequest } from "@synara/contracts";
+import { Effect, Layer } from "effect";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import type * as Statement from "effect/unstable/sql/Statement";
+import { afterEach, describe, expect, it } from "vitest";
+
+import {
+  chunkingForTesting,
+  collectUsageBuckets,
+  createAccountUsageReporter,
+  minuteStartIso,
+  rawTimestampLowerBound,
+  usageBucketQueries,
+  type AccountUsageReporterDeps,
+} from "./accountUsageReporter";
+import { SqlitePersistenceMemory } from "./persistence/Layers/Sqlite";
+
+const repairHomes: string[] = [];
+afterEach(async () => {
+  for (const home of repairHomes.splice(0)) await rm(home, { recursive: true, force: true });
+});
+
+const testLayer = SqlitePersistenceMemory.pipe(Layer.provide(NodeServices.layer));
+
+function runReporterTest<A, E>(effect: Effect.Effect<A, E, SqlClient.SqlClient>) {
+  return effect.pipe(Effect.provide(testLayer), Effect.scoped, Effect.runPromise);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+interface RecordedPush {
+  readonly request: PushUsageRequest;
+}
+
+function makeReporterHarness(
+  sql: SqlClient.SqlClient,
+  overrides: Partial<AccountUsageReporterDeps> = {},
+) {
+  const pushes: RecordedPush[] = [];
+  const reporter = createAccountUsageReporter({
+    sql,
+    baseDir: "/nonexistent-account-usage-test",
+    isSignedIn: async () => true,
+    environmentId: async () => "env-test",
+    accountIdentity: async () => "https://accounts.example.com#org_1",
+    push: async (request) => {
+      pushes.push({ request });
+    },
+    debounceMs: 60_000,
+    pushPaceMs: 1,
+    log: () => {},
+    ...overrides,
+  });
+  return { reporter, pushes };
+}
+
+const readSyncState = (sql: SqlClient.SqlClient) =>
+  sql<{
+    readonly watermarkMinute: string | null;
+    readonly lastFailureAt: string | null;
+    readonly accountIdentity: string | null;
+  }>`
+    SELECT
+      watermark_minute AS watermarkMinute,
+      last_failure_at AS lastFailureAt,
+      account_identity AS accountIdentity
+    FROM account_usage_sync
+    WHERE id = 1
+  `.pipe(Effect.map((rows) => rows[0]));
+
+const seedThread = (
+  sql: SqlClient.SqlClient,
+  threadId: string,
+  modelSelectionJson: string | null,
+) => sql`
+  INSERT INTO projection_threads (
+    thread_id, project_id, title, model_selection_json, runtime_mode,
+    interaction_mode, env_mode, created_at, updated_at, deleted_at
+  ) VALUES (
+    ${threadId}, 'project-usage', 'Usage Thread', ${modelSelectionJson},
+    'full-access', 'default', 'local',
+    '2026-08-11T09:00:00.000Z', '2026-08-11T09:00:00.000Z', NULL
+  )
+`;
+
+const seedTurnStartEvent = (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly eventId: string;
+    readonly threadId: string;
+    readonly streamVersion: number;
+    readonly occurredAt: string;
+    readonly payloadJson: string;
+  },
+) => sql`
+  INSERT INTO orchestration_events (
+    event_id, aggregate_kind, stream_id, stream_version, event_type,
+    occurred_at, actor_kind, payload_json, metadata_json
+  ) VALUES (
+    ${input.eventId}, 'thread', ${input.threadId}, ${input.streamVersion},
+    'thread.turn-start-requested', ${input.occurredAt}, 'client',
+    ${input.payloadJson}, '{}'
+  )
+`;
+
+const seedUserMessage = (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly messageId: string;
+    readonly threadId: string;
+    readonly turnId: string | null;
+    readonly createdAt: string;
+    readonly text?: string;
+    readonly skillsJson?: string | null;
+    readonly mentionsJson?: string | null;
+    readonly dispatchOrigin?: string | null;
+  },
+) => sql`
+  INSERT INTO projection_thread_messages (
+    message_id, thread_id, turn_id, role, text, skills_json, mentions_json,
+    dispatch_origin, is_streaming, source, created_at, updated_at
+  ) VALUES (
+    ${input.messageId}, ${input.threadId}, ${input.turnId}, 'user',
+    ${input.text ?? "hello"}, ${input.skillsJson ?? null}, ${input.mentionsJson ?? null},
+    ${input.dispatchOrigin ?? null}, 0, 'native', ${input.createdAt}, ${input.createdAt}
+  )
+`;
+
+const seedBulkUserMessages = (sql: SqlClient.SqlClient, baseMs: number, count: number) =>
+  sql.withTransaction(
+    Effect.gen(function* () {
+      for (let index = 0; index < count; index += 1) {
+        yield* seedUserMessage(sql, {
+          messageId: `msg-bulk-${index}`,
+          threadId: "thread-bulk",
+          turnId: null,
+          createdAt: new Date(baseMs + index * 60_000).toISOString(),
+        });
+      }
+    }),
+  );
+
+const seedTurn = (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly pendingMessageId: string;
+    readonly requestedAt: string;
+  },
+) => sql`
+  INSERT INTO projection_turns (
+    thread_id, turn_id, pending_message_id, state, requested_at, checkpoint_files_json
+  ) VALUES (
+    ${input.threadId}, ${input.turnId}, ${input.pendingMessageId}, 'completed',
+    ${input.requestedAt}, '[]'
+  )
+`;
+
+const seedTokenActivity = (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly activityId: string;
+    readonly threadId: string;
+    readonly turnId: string | null;
+    readonly sequence: number;
+    readonly createdAt: string;
+    readonly payloadJson: string;
+    readonly kind?: "context-window.updated" | "turn.completed";
+  },
+) => sql`
+  INSERT INTO projection_thread_activities (
+    activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at
+  ) VALUES (
+    ${input.activityId}, ${input.threadId}, ${input.turnId}, 'info',
+    ${input.kind ?? "context-window.updated"}, 'tokens updated', ${input.payloadJson},
+    ${input.sequence}, ${input.createdAt}
+  )
+`;
+
+const seedUsageFixture = Effect.fnUntraced(function* (sql: SqlClient.SqlClient) {
+  yield* seedThread(sql, "thread-a", '{"provider":"codex","model":"gpt-5-codex"}');
+
+  yield* seedUserMessage(sql, {
+    messageId: "msg-1",
+    threadId: "thread-a",
+    turnId: "turn-1",
+    createdAt: "2026-08-11T09:05:10.000Z",
+    text: "use $check-code please",
+    skillsJson: '[{"name":"check-code","path":"/skills/check-code/SKILL.md"}]',
+  });
+  yield* seedTurn(sql, {
+    threadId: "thread-a",
+    turnId: "turn-1",
+    pendingMessageId: "msg-1",
+    requestedAt: "2026-08-11T09:05:10.000Z",
+  });
+  yield* seedTurnStartEvent(sql, {
+    eventId: "evt-1",
+    threadId: "thread-a",
+    streamVersion: 1,
+    occurredAt: "2026-08-11T09:05:10.000Z",
+    payloadJson:
+      '{"threadId":"thread-a","messageId":"msg-1","modelSelection":{"provider":"codex","model":"gpt-5.6","options":{"effort":"max"}}}',
+  });
+  yield* seedTokenActivity(sql, {
+    activityId: "act-1",
+    threadId: "thread-a",
+    turnId: "turn-1",
+    sequence: 1,
+    createdAt: "2026-08-11T09:05:20.000Z",
+    payloadJson: '{"totalProcessedTokens":1000}',
+  });
+  yield* seedTokenActivity(sql, {
+    activityId: "act-2",
+    threadId: "thread-a",
+    turnId: "turn-1",
+    sequence: 2,
+    createdAt: "2026-08-11T09:06:05.000Z",
+    payloadJson: '{"totalProcessedTokens":1600}',
+  });
+
+  yield* seedUserMessage(sql, {
+    messageId: "msg-2",
+    threadId: "thread-a",
+    turnId: "turn-2",
+    createdAt: "2026-08-11T09:06:30.000Z",
+    text: "continue",
+  });
+  yield* seedTurn(sql, {
+    threadId: "thread-a",
+    turnId: "turn-2",
+    pendingMessageId: "msg-2",
+    requestedAt: "2026-08-11T09:06:30.000Z",
+  });
+  yield* seedTurnStartEvent(sql, {
+    eventId: "evt-2",
+    threadId: "thread-a",
+    streamVersion: 2,
+    occurredAt: "2026-08-11T09:06:30.000Z",
+    payloadJson:
+      '{"threadId":"thread-a","messageId":"msg-2","modelSelection":{"provider":"codex","model":"gpt-5-codex"}}',
+  });
+  yield* seedTokenActivity(sql, {
+    activityId: "act-3",
+    threadId: "thread-a",
+    turnId: "turn-2",
+    sequence: 3,
+    createdAt: "2026-08-11T09:06:45.000Z",
+    payloadJson: '{"totalProcessedTokens":1850}',
+  });
+
+  yield* seedUserMessage(sql, {
+    messageId: "msg-agent",
+    threadId: "thread-a",
+    turnId: "turn-agent",
+    createdAt: "2026-08-11T09:07:00.000Z",
+    dispatchOrigin: "agent",
+  });
+  yield* seedTurn(sql, {
+    threadId: "thread-a",
+    turnId: "turn-agent",
+    pendingMessageId: "msg-agent",
+    requestedAt: "2026-08-11T09:07:00.000Z",
+  });
+  yield* seedTurnStartEvent(sql, {
+    eventId: "evt-agent",
+    threadId: "thread-a",
+    streamVersion: 3,
+    occurredAt: "2026-08-11T09:07:00.000Z",
+    payloadJson:
+      '{"threadId":"thread-a","messageId":"msg-agent","modelSelection":{"provider":"codex","model":"gpt-5-codex"}}',
+  });
+});
+
+const seedArchivedFixture = Effect.fnUntraced(function* (sql: SqlClient.SqlClient) {
+  yield* sql`
+    INSERT INTO profile_stats_deleted_tokens (thread_id, created_at, provider, model, tokens)
+    VALUES
+      ('thread-purged', '2026-08-01T14:03:12.000Z', 'codex', 'gpt-5-codex', 300),
+      ('thread-purged', '2026-08-02T10:30:45.000Z', 'codex', 'gpt-5-codex', 200)
+  `;
+  yield* sql`
+    INSERT INTO profile_stats_deleted_prompts (thread_id, project_id, created_at)
+    VALUES
+      ('thread-purged', 'project-usage', '2026-08-01T14:03:00.000Z'),
+      ('thread-purged', 'project-usage', '2026-08-02T10:30:00.000Z')
+  `;
+  yield* sql`
+    INSERT INTO profile_stats_deleted_turns (thread_id, provider, model, reasoning, turn_count)
+    VALUES ('thread-purged', 'codex', 'gpt-5-codex', NULL, 3)
+  `;
+  yield* sql`
+    INSERT INTO profile_stats_deleted_skills (thread_id, name, kind, run_count)
+    VALUES ('thread-purged', 'check-code', 'skill', 2)
+  `;
+  yield* sql`
+    INSERT INTO profile_stats_deleted_turns (thread_id, provider, model, reasoning, turn_count)
+    VALUES ('thread-orphan-turns', 'grok', 'grok-4', NULL, 5)
+  `;
+});
+
+describe("minuteStartIso", () => {
+  it("floors to the UTC minute in the contract's fixed spelling", () => {
+    expect(minuteStartIso(Date.parse("2026-08-11T09:05:42.813Z"))).toBe("2026-08-11T09:05:00Z");
+    expect(minuteStartIso(Date.parse("2026-08-11T09:05:00.000Z"))).toBe("2026-08-11T09:05:00Z");
+  });
+});
+
+describe("collectUsageBuckets", () => {
+  it("keeps account counters per provider and counts verified Claude completions", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* seedThread(sql, "multi", '{"instanceId":"codex","model":"gpt-5.6"}');
+        const entries = [
+          ["codex", "gpt-5.6", 1000],
+          ["opencode", "qwen", 100],
+          ["codex", "gpt-5.6", 1100],
+          ["claudeAgent", "claude-sonnet-5", 9000],
+        ] as const;
+        for (const [index, [instanceId, model, totalProcessedTokens]] of entries.entries()) {
+          const turnId = `turn-${index}`;
+          const messageId = `message-${index}`;
+          const at = `2026-09-30T10:0${index}:00.000Z`;
+          yield* seedUserMessage(sql, { threadId: "multi", turnId, messageId, createdAt: at });
+          yield* seedTurn(sql, {
+            threadId: "multi",
+            turnId,
+            pendingMessageId: messageId,
+            requestedAt: at,
+          });
+          yield* seedTurnStartEvent(sql, {
+            threadId: "multi",
+            eventId: `event-${index}`,
+            streamVersion: index + 1,
+            occurredAt: at,
+            payloadJson: JSON.stringify({
+              threadId: "multi",
+              messageId,
+              modelSelection: { instanceId, model },
+            }),
+          });
+          yield* seedTokenActivity(sql, {
+            threadId: "multi",
+            turnId,
+            activityId: `usage-${index}`,
+            sequence: index + 1,
+            createdAt: at,
+            payloadJson: JSON.stringify({ provider: instanceId, totalProcessedTokens }),
+          });
+        }
+        yield* seedTokenActivity(sql, {
+          threadId: "multi",
+          turnId: "turn-3",
+          activityId: "completed",
+          sequence: 5,
+          createdAt: "2026-09-30T10:03:20.000Z",
+          payloadJson: '{"provider":"claudeAgent","tokenAccountingVersion":1,"mainLoopTokens":70}',
+        });
+        yield* sql`UPDATE projection_thread_activities SET kind = 'turn.completed' WHERE activity_id = 'completed'`;
+        const { models } = yield* collectUsageBuckets(sql, "2026-09-30T10:01:00Z");
+        expect(
+          models.map(({ provider, tokens, turns, prompts }) => ({
+            provider,
+            tokens,
+            turns,
+            prompts,
+          })),
+        ).toEqual([
+          { provider: "opencode", tokens: 100, turns: 1, prompts: 1 },
+          { provider: "codex", tokens: 100, turns: 1, prompts: 1 },
+          { provider: "claudeAgent", tokens: 70, turns: 1, prompts: 1 },
+        ]);
+      }),
+    );
+  });
+
+  it("derives per-minute token deltas, turns, prompts, and skills with model+reasoning attribution", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* seedUsageFixture(sql);
+
+        const { models, skills } = yield* collectUsageBuckets(sql, "2026-08-11T09:00:00Z");
+
+        expect(models).toEqual([
+          {
+            minute: "2026-08-11T09:05:00Z",
+            provider: "codex",
+            model: "gpt-5.6",
+            reasoning: "max",
+            tokens: 1000,
+            turns: 1,
+            prompts: 1,
+          },
+          {
+            minute: "2026-08-11T09:06:00Z",
+            provider: "codex",
+            model: "gpt-5-codex",
+            reasoning: null,
+            tokens: 250,
+            turns: 1,
+            prompts: 1,
+          },
+          {
+            minute: "2026-08-11T09:06:00Z",
+            provider: "codex",
+            model: "gpt-5.6",
+            reasoning: "max",
+            tokens: 600,
+            turns: 0,
+            prompts: 0,
+          },
+        ]);
+        expect(skills).toEqual([
+          { minute: "2026-08-11T09:05:00Z", name: "check-code", kind: "skill", runs: 1 },
+        ]);
+      }),
+    );
+  });
+
+  it("folds archived purged-thread aggregates into the buckets, matching the local totals", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* seedArchivedFixture(sql);
+
+        const { models, skills } = yield* collectUsageBuckets(sql, "2026-07-01T00:00:00Z");
+
+        expect(models.reduce((sum, bucket) => sum + bucket.tokens, 0)).toBe(500);
+        expect(models.reduce((sum, bucket) => sum + bucket.prompts, 0)).toBe(2);
+        expect(models.reduce((sum, bucket) => sum + bucket.turns, 0)).toBe(3);
+        expect(models.some((bucket) => bucket.provider === "grok")).toBe(false);
+
+        const firstMinute = models.find(
+          (bucket) => bucket.minute === "2026-08-01T14:03:00Z" && bucket.provider === "codex",
+        );
+        expect(firstMinute).toMatchObject({ model: "gpt-5-codex", reasoning: null, tokens: 300 });
+
+        const syntheticMinute = models.find(
+          (bucket) => bucket.minute === "2026-08-02T10:30:00Z" && bucket.provider === "codex",
+        );
+        expect(syntheticMinute).toMatchObject({ tokens: 200, turns: 3 });
+
+        expect(skills).toEqual([
+          { minute: "2026-08-02T10:30:00Z", name: "check-code", kind: "skill", runs: 2 },
+        ]);
+      }),
+    );
+  });
+
+  it("excludes archived aggregates that fall before the window", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* seedArchivedFixture(sql);
+
+        const { models, skills } = yield* collectUsageBuckets(sql, "2026-08-03T00:00:00Z");
+        expect(models).toEqual([]);
+        expect(skills).toEqual([]);
+      }),
+    );
+  });
+
+  it("counts only threads with token activity in the window, each against its full history", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const codex = '{"provider":"codex","model":"gpt-5-codex"}';
+        yield* seedThread(sql, "quiet", codex);
+        yield* seedThread(sql, "active", codex);
+        yield* seedTokenActivity(sql, {
+          activityId: "quiet-1",
+          threadId: "quiet",
+          turnId: null,
+          sequence: 1,
+          createdAt: "2026-08-11T08:00:00.000Z",
+          payloadJson: '{"totalProcessedTokens":5000}',
+        });
+        yield* seedTokenActivity(sql, {
+          activityId: "active-1",
+          threadId: "active",
+          turnId: null,
+          sequence: 1,
+          createdAt: "2026-08-11T08:30:00.000Z",
+          payloadJson: '{"totalProcessedTokens":1000}',
+        });
+        yield* seedTokenActivity(sql, {
+          activityId: "active-2",
+          threadId: "active",
+          turnId: null,
+          sequence: 2,
+          createdAt: "2026-08-11T09:06:10.000Z",
+          payloadJson: '{"totalProcessedTokens":1300}',
+        });
+
+        const { models } = yield* collectUsageBuckets(sql, "2026-08-11T09:06:00Z");
+
+        expect(models).toEqual([
+          {
+            minute: "2026-08-11T09:06:00Z",
+            provider: "codex",
+            model: "gpt-5-codex",
+            reasoning: null,
+            tokens: 300,
+            turns: 0,
+            prompts: 0,
+          },
+        ]);
+      }),
+    );
+  });
+
+  it("counts rows whose stored spelling sorts below the window start", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* seedThread(sql, "first-minute", '{"provider":"codex","model":"gpt-5-codex"}');
+        yield* seedTokenActivity(sql, {
+          activityId: "first-1",
+          threadId: "first-minute",
+          turnId: null,
+          sequence: 1,
+          createdAt: "2026-08-11T08:00:00.000Z",
+          payloadJson: '{"totalProcessedTokens":1000}',
+        });
+        yield* seedTokenActivity(sql, {
+          activityId: "first-2",
+          threadId: "first-minute",
+          turnId: null,
+          sequence: 2,
+          createdAt: "2026-08-11T09:06:00.123Z",
+          payloadJson: '{"totalProcessedTokens":1200}',
+        });
+        yield* seedUserMessage(sql, {
+          messageId: "first-msg",
+          threadId: "first-minute",
+          turnId: "first-turn",
+          createdAt: "2026-08-11T09:06:00.500Z",
+        });
+        yield* seedTurnStartEvent(sql, {
+          eventId: "first-evt",
+          threadId: "first-minute",
+          streamVersion: 1,
+          occurredAt: "2026-08-11T09:06:00.500Z",
+          payloadJson:
+            '{"threadId":"first-minute","messageId":"first-msg","modelSelection":{"provider":"codex","model":"gpt-5-codex"}}',
+        });
+        yield* seedThread(sql, "spelled", '{"provider":"codex","model":"gpt-5.6"}');
+        yield* seedUserMessage(sql, {
+          messageId: "spelled-msg",
+          threadId: "spelled",
+          turnId: null,
+          createdAt: "2026-08-11T00:06:30-09:00",
+        });
+        yield* seedTokenActivity(sql, {
+          activityId: "spelled-1",
+          threadId: "spelled",
+          turnId: null,
+          sequence: 1,
+          createdAt: "2026-08-11T08:00:00.000Z",
+          payloadJson: '{"totalProcessedTokens":100}',
+        });
+        yield* seedTokenActivity(sql, {
+          activityId: "spelled-2",
+          threadId: "spelled",
+          turnId: null,
+          sequence: 2,
+          createdAt: "2026-08-11 09:06:40",
+          payloadJson: '{"totalProcessedTokens":150}',
+        });
+
+        const { models } = yield* collectUsageBuckets(sql, "2026-08-11T09:06:00Z");
+
+        expect(models).toHaveLength(2);
+        expect(models).toEqual(
+          expect.arrayContaining([
+            {
+              minute: "2026-08-11T09:06:00Z",
+              provider: "codex",
+              model: "gpt-5-codex",
+              reasoning: null,
+              tokens: 200,
+              turns: 1,
+              prompts: 1,
+            },
+            {
+              minute: "2026-08-11T09:06:00Z",
+              provider: "codex",
+              model: "gpt-5.6",
+              reasoning: null,
+              tokens: 50,
+              turns: 0,
+              prompts: 1,
+            },
+          ]),
+        );
+      }),
+    );
+  });
+
+  it("counts a Claude turn result that is its thread's only token activity in the window", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* seedThread(sql, "claude", '{"provider":"claudeAgent","model":"claude-sonnet-5"}');
+        yield* seedTokenActivity(sql, {
+          activityId: "claude-old",
+          threadId: "claude",
+          turnId: "turn-old",
+          sequence: 1,
+          createdAt: "2026-08-11T08:01:00.000Z",
+          kind: "turn.completed",
+          payloadJson: '{"provider":"claudeAgent","tokenAccountingVersion":1,"mainLoopTokens":900}',
+        });
+        yield* seedTokenActivity(sql, {
+          activityId: "claude-new",
+          threadId: "claude",
+          turnId: "turn-new",
+          sequence: 2,
+          createdAt: "2026-08-11T09:06:20.000Z",
+          kind: "turn.completed",
+          payloadJson: '{"provider":"claudeAgent","tokenAccountingVersion":1,"mainLoopTokens":70}',
+        });
+
+        const { models } = yield* collectUsageBuckets(sql, "2026-08-11T09:06:00Z");
+
+        expect(models).toEqual([
+          {
+            minute: "2026-08-11T09:06:00Z",
+            provider: "claudeAgent",
+            model: "claude-sonnet-5",
+            reasoning: null,
+            tokens: 70,
+            turns: 0,
+            prompts: 0,
+          },
+        ]);
+      }),
+    );
+  });
+
+  it("never reads the payload of a turn-start event from before the window", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* seedUsageFixture(sql);
+        yield* seedThread(sql, "old-thread", null);
+        yield* seedTurnStartEvent(sql, {
+          eventId: "evt-old",
+          threadId: "old-thread",
+          streamVersion: 1,
+          occurredAt: "2026-07-01T00:00:00.000Z",
+          payloadJson: "{not json",
+        });
+
+        const { models } = yield* collectUsageBuckets(sql, "2026-08-11T09:00:00Z");
+        expect(models.reduce((sum, bucket) => sum + bucket.turns, 0)).toBe(2);
+      }),
+    );
+  });
+});
+
+describe("rawTimestampLowerBound", () => {
+  it("keeps every stored spelling SQLite reads as inside the window", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const fromMinute = "2026-03-04T14:59:00Z";
+        const bound = rawTimestampLowerBound(fromMinute);
+        expect(bound).toBe("2026-02-27");
+        const spellings = [
+          "2026-03-04T14:59:00.123Z",
+          "2026-03-04 14:59:30",
+          "2026-03-04T14:59Z",
+          "2026-03-04T00:59:00-14:00",
+          "2026-02-31T24:00:00-14:59",
+        ];
+        const rows = yield* sql<{ inWindow: number; kept: number; plainKept: number }>`
+          SELECT
+            STRFTIME('%Y-%m-%dT%H:%M:00Z', value) >= ${fromMinute} AS inWindow,
+            value >= ${bound} AS kept,
+            value >= ${fromMinute} AS plainKept
+          FROM json_each(${JSON.stringify(spellings)})
+        `;
+        expect(rows.map((row) => row.inWindow)).toEqual([1, 1, 1, 1, 1]);
+        expect(rows.map((row) => row.kept)).toEqual([1, 1, 1, 1, 1]);
+        expect(rows.map((row) => row.plainKept)).toEqual([0, 0, 1, 0, 0]);
+      }),
+    );
+  });
+});
+
+describe("usage bucket query plans", () => {
+  const planOf = (sql: SqlClient.SqlClient, statement: Statement.Fragment) =>
+    sql<{ readonly detail: string }>`EXPLAIN QUERY PLAN ${statement}`.pipe(
+      Effect.map((rows) => rows.map((row) => row.detail)),
+    );
+  const fromMinute = "2026-08-11T09:06:00Z";
+
+  it("derives token deltas only for the window's threads", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const plan = yield* planOf(sql, usageBucketQueries(sql, fromMinute).tokens);
+
+        expect(plan).toContain(
+          "SEARCH a EXISTS USING INDEX idx_projection_thread_activities_thread_created (thread_id=? AND created_at>?)",
+        );
+        expect(plan.filter((detail) => /^SCAN (a|e)\b/.test(detail))).toEqual([]);
+        const activityReads = plan.filter((detail) =>
+          detail.includes("idx_projection_thread_activities"),
+        );
+        expect(activityReads.length).toBeGreaterThan(0);
+        for (const detail of activityReads) expect(detail).toContain("thread_id=?");
+        const eventReads = plan.filter((detail) => detail.includes("idx_orchestration_events"));
+        expect(eventReads.length).toBeGreaterThan(0);
+        for (const detail of eventReads) expect(detail).toContain("stream_id=?");
+      }),
+    );
+  });
+
+  it("filters turn-start events by time before joining or parsing them", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const plan = yield* planOf(sql, usageBucketQueries(sql, fromMinute).turns);
+
+        const eventLoop = plan.indexOf(
+          "SEARCH e USING INDEX idx_orchestration_events_profile_turn_events (event_type=?)",
+        );
+        expect(eventLoop).toBe(0);
+        expect(plan.filter((detail) => detail.startsWith("SCAN "))).toEqual([]);
+      }),
+    );
+  });
+
+  it("seeks recent prompts and their turn-start events by index", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const queries = usageBucketQueries(sql, fromMinute);
+        const prompts = yield* planOf(sql, queries.prompts);
+        expect(prompts).toContain(
+          "SEARCH m USING INDEX idx_projection_thread_messages_profile_prompt_activity (role=? AND source=? AND created_at>?)",
+        );
+        expect(prompts).toContain(
+          "SEARCH e USING INDEX idx_orchestration_events_profile_turn_events (event_type=? AND stream_id=?) LEFT-JOIN",
+        );
+        const skills = yield* planOf(sql, queries.skillMessages);
+        expect(skills).toContain(
+          "SEARCH m USING INDEX idx_projection_thread_messages_profile_prompt_activity (role=? AND source=? AND created_at>?)",
+        );
+      }),
+    );
+  });
+});
+
+describe("chunkByMinute", () => {
+  const { chunkByMinute } = chunkingForTesting;
+
+  const bucket = (minute: string, padding = 0) => ({
+    minute,
+    provider: "codex",
+    model: `gpt-5-codex${"x".repeat(padding)}`,
+    reasoning: null,
+    tokens: 1000,
+    turns: 1,
+    prompts: 1,
+  });
+
+  it("splits on the bucket-count cap at complete minute boundaries", () => {
+    const buckets = [
+      bucket("2026-08-10T00:00:00Z"),
+      bucket("2026-08-10T00:00:00Z", 1),
+      bucket("2026-08-10T00:01:00Z"),
+      bucket("2026-08-10T00:01:00Z", 1),
+      bucket("2026-08-10T00:02:00Z"),
+    ];
+
+    const chunks = chunkByMinute(buckets, 3, Number.POSITIVE_INFINITY);
+
+    expect(chunks.map((chunk) => chunk.map((item) => item.minute))).toEqual([
+      ["2026-08-10T00:00:00Z", "2026-08-10T00:00:00Z"],
+      ["2026-08-10T00:01:00Z", "2026-08-10T00:01:00Z", "2026-08-10T00:02:00Z"],
+    ]);
+  });
+
+  it("splits on the byte budget before the count cap is reached", () => {
+    const oneBucketBytes = Buffer.byteLength(JSON.stringify(bucket("2026-08-10T00:00:00Z"))) + 1;
+    const buckets = [
+      bucket("2026-08-10T00:00:00Z"),
+      bucket("2026-08-10T00:01:00Z"),
+      bucket("2026-08-10T00:02:00Z"),
+      bucket("2026-08-10T00:03:00Z"),
+    ];
+
+    const chunks = chunkByMinute(buckets, 500, Math.floor(oneBucketBytes * 2.5));
+
+    expect(chunks).toHaveLength(2);
+    expect(chunks[0]).toHaveLength(2);
+    expect(chunks[1]).toHaveLength(2);
+  });
+
+  it("never splits one minute across chunks even when it alone busts the byte budget", () => {
+    const buckets = [
+      bucket("2026-08-10T00:00:00Z"),
+      ...Array.from({ length: 10 }, (_, index) => bucket("2026-08-10T00:01:00Z", index)),
+      bucket("2026-08-10T00:02:00Z"),
+    ];
+
+    const chunks = chunkByMinute(buckets, 500, 300);
+
+    for (const chunk of chunks) {
+      expect(new Set(chunk.map((item) => item.minute)).size).toBeGreaterThan(0);
+    }
+    const oversized = chunks.find((chunk) =>
+      chunk.some((item) => item.minute === "2026-08-10T00:01:00Z"),
+    );
+    expect(oversized?.filter((item) => item.minute === "2026-08-10T00:01:00Z")).toHaveLength(10);
+    expect(chunks.flat()).toHaveLength(12);
+  });
+
+  it("500 buckets of realistic size would overflow the transport cap without the byte budget", () => {
+    const buckets = Array.from({ length: 500 }, (_, index) =>
+      bucket(minuteStartIso(Date.parse("2026-08-10T00:00:00Z") + index * 60_000), 20),
+    );
+    expect(Buffer.byteLength(JSON.stringify(buckets))).toBeGreaterThan(64 * 1024);
+
+    const chunks = chunkByMinute(buckets, 500);
+
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const chunk of chunks) {
+      expect(Buffer.byteLength(JSON.stringify(chunk))).toBeLessThanOrEqual(
+        chunkingForTesting.USAGE_PUSH_MAX_STREAM_BYTES,
+      );
+    }
+    expect(chunks.flat()).toHaveLength(500);
+  });
+});
+
+describe("createAccountUsageReporter", () => {
+  it("pushes absolute buckets and advances the watermark only on success", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* seedUsageFixture(sql);
+
+        const flushedAt = Date.parse("2026-08-11T09:10:30.000Z");
+        let failPush = true;
+        const pushes: PushUsageRequest[] = [];
+        const { reporter } = makeReporterHarness(sql, {
+          now: () => flushedAt,
+          push: async (request) => {
+            if (failPush) throw new Error("account unreachable");
+            pushes.push(request);
+          },
+        });
+
+        yield* Effect.promise(() => reporter.flushNow());
+        const afterFailure = yield* readSyncState(sql);
+        expect(afterFailure?.watermarkMinute).toBeNull();
+        expect(afterFailure?.lastFailureAt).toBe(new Date(flushedAt).toISOString());
+        expect(pushes).toHaveLength(0);
+
+        failPush = false;
+        yield* Effect.promise(() => reporter.flushNow());
+        const afterSuccess = yield* readSyncState(sql);
+        expect(afterSuccess?.watermarkMinute).toBe("2026-08-11T09:09:00Z");
+        expect(afterSuccess?.lastFailureAt).toBeNull();
+        expect(afterSuccess?.accountIdentity).toBe("https://accounts.example.com#org_1");
+        expect(pushes).toHaveLength(1);
+        expect(pushes[0]?.environmentId).toBe("env-test");
+        expect(pushes[0]?.models).toHaveLength(3);
+        expect(pushes[0]?.skills).toHaveLength(1);
+
+        reporter.stop();
+      }),
+    );
+  });
+
+  it("recomputes a grown minute and re-pushes its larger absolute value", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* seedUsageFixture(sql);
+
+        const flushedAt = Date.parse("2026-08-11T09:07:10.000Z");
+        const { reporter, pushes } = makeReporterHarness(sql, { now: () => flushedAt });
+
+        yield* Effect.promise(() => reporter.flushNow());
+        const firstCodexBucket = pushes[0]?.request.models.find(
+          (bucket) => bucket.minute === "2026-08-11T09:06:00Z" && bucket.provider === "codex",
+        );
+        expect(firstCodexBucket?.tokens).toBe(250);
+
+        yield* seedTokenActivity(sql, {
+          activityId: "act-4",
+          threadId: "thread-a",
+          turnId: "turn-2",
+          sequence: 4,
+          createdAt: "2026-08-11T09:06:55.000Z",
+          payloadJson: '{"totalProcessedTokens":2450}',
+        });
+
+        yield* Effect.promise(() => reporter.flushNow());
+        const secondCodexBucket = pushes[1]?.request.models.find(
+          (bucket) => bucket.minute === "2026-08-11T09:06:00Z" && bucket.provider === "codex",
+        );
+        expect(secondCodexBucket?.tokens).toBe(850);
+
+        reporter.stop();
+      }),
+    );
+  });
+
+  it("re-backfills when a different user signs in to the same workspace, but not for the same user", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* seedUsageFixture(sql);
+
+        const flushedAt = Date.parse("2026-08-12T12:00:00.000Z");
+        let identity = "https://accounts.example.com#org_1#user_a";
+        const { reporter, pushes } = makeReporterHarness(sql, {
+          now: () => flushedAt,
+          accountIdentity: async () => identity,
+        });
+
+        yield* Effect.promise(() => reporter.flushNow());
+        expect(pushes).toHaveLength(1);
+
+        yield* Effect.promise(() => reporter.flushNow());
+        expect(pushes).toHaveLength(1);
+
+        identity = "https://accounts.example.com#org_1#user_b";
+        yield* Effect.promise(() => reporter.flushNow());
+        expect(pushes).toHaveLength(2);
+        expect(pushes[1]?.request.models).toHaveLength(3);
+        expect((yield* readSyncState(sql))?.accountIdentity).toBe(
+          "https://accounts.example.com#org_1#user_b",
+        );
+
+        reporter.stop();
+      }),
+    );
+  });
+
+  it("treats a NULL stored identity with a watermark as a mismatch and re-backfills", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* seedUsageFixture(sql);
+        yield* sql`
+          INSERT INTO account_usage_sync (id, watermark_minute, last_failure_at, account_identity)
+          VALUES (1, '2026-08-12T11:00:00Z', NULL, NULL)
+          ON CONFLICT (id) DO UPDATE SET
+            watermark_minute = '2026-08-12T11:00:00Z',
+            last_failure_at = NULL,
+            account_identity = NULL
+        `;
+
+        const flushedAt = Date.parse("2026-08-12T12:00:00.000Z");
+        const { reporter, pushes } = makeReporterHarness(sql, { now: () => flushedAt });
+
+        yield* Effect.promise(() => reporter.flushNow());
+        expect(pushes).toHaveLength(1);
+        expect(pushes[0]?.request.models).toHaveLength(3);
+
+        reporter.stop();
+      }),
+    );
+  });
+
+  it("coalesces bursts of notifyActivity into one debounced flush", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* seedUsageFixture(sql);
+
+        const { reporter, pushes } = makeReporterHarness(sql, {
+          debounceMs: 25,
+          isSignedIn: async () => true,
+        });
+
+        for (let index = 0; index < 10; index += 1) {
+          reporter.notifyActivity();
+        }
+        yield* Effect.promise(() => sleep(150));
+
+        expect(pushes).toHaveLength(1);
+        reporter.stop();
+      }),
+    );
+  });
+
+  it("waits ten times the last flush's local work before the next debounced flush", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* seedUsageFixture(sql);
+
+        let clock = Date.parse("2026-08-11T09:10:30.000Z");
+        let localWorkRuns = 0;
+        const harness: { notify?: () => void } = {};
+        const { reporter } = makeReporterHarness(sql, {
+          debounceMs: 5,
+          now: () => clock,
+          accountIdentity: async () => {
+            localWorkRuns += 1;
+            clock += 50;
+            harness.notify?.();
+            return "https://accounts.example.com#org_1";
+          },
+        });
+        harness.notify = () => reporter.notifyActivity();
+
+        yield* Effect.promise(() => sleep(200));
+        expect(localWorkRuns).toBe(1);
+        yield* Effect.promise(() => sleep(600));
+        expect(localWorkRuns).toBe(2);
+
+        reporter.stop();
+      }),
+    );
+  });
+
+  it("lets flushNow bypass the pacing gap", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* seedUsageFixture(sql);
+
+        let clock = Date.parse("2026-08-11T09:10:30.000Z");
+        let localWorkRuns = 0;
+        const { reporter } = makeReporterHarness(sql, {
+          debounceMs: 5,
+          now: () => clock,
+          accountIdentity: async () => {
+            localWorkRuns += 1;
+            clock += 50;
+            return "https://accounts.example.com#org_1";
+          },
+        });
+
+        yield* Effect.promise(() => reporter.flushNow());
+        reporter.notifyActivity();
+        yield* Effect.promise(() => reporter.flushNow());
+        expect(localWorkRuns).toBe(2);
+
+        reporter.stop();
+      }),
+    );
+  });
+
+  it("honors a flushNow that arrives while a backed-off debounced flush is running", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* seedUsageFixture(sql);
+
+        let failPushes = true;
+        let signInGate: Promise<void> | undefined;
+        let markGateReached: (() => void) | undefined;
+        const gateReached = new Promise<void>((resolve) => {
+          markGateReached = resolve;
+        });
+        const successfulPushes: PushUsageRequest[] = [];
+        const { reporter } = makeReporterHarness(sql, {
+          debounceMs: 5,
+          isSignedIn: async () => {
+            if (signInGate) {
+              markGateReached?.();
+              await signInGate;
+            }
+            return true;
+          },
+          push: async (request) => {
+            if (failPushes) throw new Error("service unavailable");
+            successfulPushes.push(request);
+          },
+        });
+
+        yield* Effect.promise(() => sleep(100));
+        expect((yield* readSyncState(sql))?.lastFailureAt).not.toBeNull();
+
+        let releaseSignIn: (() => void) | undefined;
+        signInGate = new Promise<void>((resolve) => {
+          releaseSignIn = resolve;
+        });
+        reporter.notifyActivity();
+        yield* Effect.promise(() => gateReached);
+        signInGate = undefined;
+        failPushes = false;
+        const nudge = reporter.flushNow();
+        releaseSignIn?.();
+        yield* Effect.promise(() => nudge);
+
+        expect(successfulPushes).toHaveLength(1);
+        reporter.stop();
+      }),
+    );
+  });
+
+  it("logs slow local work at most once per interval, with only its duration and window", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* seedUsageFixture(sql);
+
+        const startedAt = Date.parse("2026-08-11T09:10:30.000Z");
+        let clock = startedAt;
+        const logs: Array<{ message: string; data: Record<string, unknown> | undefined }> = [];
+        const { reporter } = makeReporterHarness(sql, {
+          now: () => clock,
+          accountIdentity: async () => {
+            clock += 1_500;
+            return "https://accounts.example.com#org_1";
+          },
+          log: (message, data) => logs.push({ message, data }),
+        });
+
+        yield* Effect.promise(() => reporter.flushNow());
+        expect(logs).toHaveLength(1);
+        expect(logs[0]?.data).toEqual({
+          durationMs: 1_500,
+          fromMinute: minuteStartIso(startedAt - 20 * 365 * 86_400_000),
+        });
+
+        yield* Effect.promise(() => reporter.flushNow());
+        expect(logs).toHaveLength(1);
+
+        clock += 10 * 60_000;
+        yield* Effect.promise(() => reporter.flushNow());
+        expect(logs).toHaveLength(2);
+        expect(Object.keys(logs[1]?.data ?? {})).toEqual(["durationMs", "fromMinute"]);
+
+        reporter.stop();
+      }),
+    );
+  });
+
+  it("splits more than 500 buckets across multiple byte- and count-bounded pushes", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* seedThread(sql, "thread-bulk", '{"provider":"codex","model":"gpt-5-codex"}');
+        const baseMs = Date.parse("2026-08-10T00:00:00.000Z");
+        yield* seedBulkUserMessages(sql, baseMs, 501);
+
+        const { reporter, pushes } = makeReporterHarness(sql, {
+          now: () => baseMs + 502 * 60_000,
+        });
+        yield* Effect.promise(() => reporter.flushNow());
+
+        expect(pushes.length).toBeGreaterThan(1);
+        const allModels = pushes.flatMap((push) => push.request.models);
+        expect(allModels).toHaveLength(501);
+        for (const push of pushes) {
+          const { models } = push.request;
+          expect(models.length).toBeGreaterThan(0);
+          expect(models.length).toBeLessThanOrEqual(500);
+          expect(Buffer.byteLength(JSON.stringify(models))).toBeLessThanOrEqual(
+            chunkingForTesting.USAGE_PUSH_MAX_STREAM_BYTES,
+          );
+          expect(push.request.skills).toHaveLength(0);
+        }
+        for (let index = 1; index < pushes.length; index += 1) {
+          const previousLast = pushes[index - 1]?.request.models.at(-1)?.minute ?? "";
+          const nextFirst = pushes[index]?.request.models[0]?.minute ?? "";
+          expect(nextFirst > previousLast).toBe(true);
+        }
+
+        reporter.stop();
+      }),
+    );
+  });
+
+  it("advances the watermark per chunk so a mid-backfill failure resumes, not replays", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* seedThread(sql, "thread-bulk", '{"provider":"codex","model":"gpt-5-codex"}');
+        const baseMs = Date.parse("2026-08-10T00:00:00.000Z");
+        yield* seedBulkUserMessages(sql, baseMs, 501);
+
+        let failFromPush = 2;
+        const pushes: PushUsageRequest[] = [];
+        const { reporter } = makeReporterHarness(sql, {
+          now: () => baseMs + 502 * 60_000,
+          push: async (request) => {
+            if (pushes.length + 1 >= failFromPush) {
+              throw new Error("429 too many requests");
+            }
+            pushes.push(request);
+          },
+        });
+
+        yield* Effect.promise(() => reporter.flushNow());
+        expect(pushes).toHaveLength(1);
+        const deliveredCount = pushes[0]?.models.length ?? 0;
+        expect(deliveredCount).toBeGreaterThan(0);
+        const afterFailure = yield* readSyncState(sql);
+        expect(afterFailure?.watermarkMinute).toBe(
+          minuteStartIso(baseMs + (deliveredCount - 1) * 60_000),
+        );
+        expect(afterFailure?.lastFailureAt).not.toBeNull();
+
+        failFromPush = Number.POSITIVE_INFINITY;
+        yield* Effect.promise(() => reporter.flushNow());
+        expect(pushes.length).toBeGreaterThan(1);
+        expect(pushes[1]?.models[0]?.minute).toBe(
+          minuteStartIso(baseMs + (deliveredCount - 3) * 60_000),
+        );
+        const resumed = pushes.slice(1).flatMap((request) => request.models);
+        expect(resumed.length).toBeLessThanOrEqual(501 - deliveredCount + 3);
+        const deliveredMinutes = new Set(
+          pushes.flatMap((request) => request.models.map((bucket) => bucket.minute)),
+        );
+        expect(deliveredMinutes.size).toBe(501);
+        const afterSuccess = yield* readSyncState(sql);
+        expect(afterSuccess?.watermarkMinute).toBe(minuteStartIso(baseMs + 501 * 60_000));
+        expect(afterSuccess?.lastFailureAt).toBeNull();
+
+        reporter.stop();
+      }),
+    );
+  });
+
+  it("stays fully inert while signed out", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* seedUsageFixture(sql);
+
+        const { reporter, pushes } = makeReporterHarness(sql, {
+          isSignedIn: async () => false,
+          debounceMs: 1,
+        });
+        reporter.notifyActivity();
+        yield* Effect.promise(() => reporter.flushNow());
+        yield* Effect.promise(() => sleep(30));
+
+        expect(pushes).toHaveLength(0);
+        const state = yield* readSyncState(sql);
+        expect(state?.watermarkMinute).toBeNull();
+        expect(state?.lastFailureAt).toBeNull();
+
+        reporter.stop();
+      }),
+    );
+  });
+
+  it("backs off after a failure until the backoff window has elapsed", async () => {
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* seedUsageFixture(sql);
+
+        let nowMs = Date.parse("2026-08-11T09:10:00.000Z");
+        let attempts = 0;
+        let failPush = true;
+        const { reporter, pushes } = makeReporterHarness(sql, {
+          debounceMs: 1,
+          failureBackoffMs: 60_000,
+          now: () => nowMs,
+          push: async () => {
+            attempts += 1;
+            if (failPush) throw new Error("boom");
+          },
+        });
+
+        reporter.notifyActivity();
+        yield* Effect.promise(() => sleep(50));
+        expect(attempts).toBe(1);
+
+        failPush = false;
+        nowMs += 30_000;
+        reporter.notifyActivity();
+        yield* Effect.promise(() => sleep(50));
+        expect(attempts).toBe(1);
+
+        nowMs += 31_000;
+        reporter.notifyActivity();
+        yield* Effect.promise(() => sleep(50));
+        expect(attempts).toBe(2);
+        const state = yield* readSyncState(sql);
+        expect(state?.lastFailureAt).toBeNull();
+        expect(state?.watermarkMinute).toBe(minuteStartIso(nowMs - 60_000));
+        expect(pushes.length).toBe(0);
+
+        reporter.stop();
+      }),
+    );
+  });
+  it("replaces historical usage for a late import and resumes its durable rewind after a failed push", async () => {
+    const home = await mkdtemp(join(tmpdir(), "synara-usage-import-"));
+    repairHomes.push(home);
+    await runReporterTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const nowMs = Date.parse("2026-10-10T12:00:00Z");
+        const historical = "2026-08-01T08:00:00.000Z";
+        const identity = "https://accounts.example.com#org_1#user_1";
+        yield* seedThread(sql, "late-import", '{"provider":"codex","model":"gpt-5-codex"}');
+        const initial = makeReporterHarness(sql, {
+          baseDir: home,
+          now: () => nowMs,
+          accountIdentity: async () => identity,
+        });
+        yield* Effect.promise(() => initial.reporter.flushNow());
+        initial.reporter.stop();
+        expect(initial.pushes).toHaveLength(0);
+        yield* seedUserMessage(sql, {
+          messageId: "late-message",
+          threadId: "late-import",
+          turnId: null,
+          createdAt: historical,
+        });
+        const payload = JSON.stringify({
+          threadId: "late-import",
+          messageId: "late-message",
+          role: "user",
+          source: "native",
+          createdAt: historical,
+        });
+        yield* sql`INSERT INTO orchestration_events
+        (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at,
+          command_id, actor_kind, payload_json, metadata_json)
+        VALUES ('late-event', 'thread', 'late-import', 1, 'thread.message-sent', ${historical},
+          'project-import:late-import:history:0:0', 'client', ${payload}, '{}')`;
+        yield* sql`INSERT INTO projection_state (projector, last_applied_sequence, updated_at)
+        VALUES ('projection.hot', 1, ${historical})`;
+        const failed = makeReporterHarness(sql, {
+          baseDir: home,
+          now: () => nowMs,
+          accountIdentity: async () => identity,
+          push: async () => {
+            throw new Error("offline");
+          },
+        });
+        yield* Effect.promise(() => failed.reporter.flushNow());
+        failed.reporter.stop();
+        expect((yield* readSyncState(sql))?.watermarkMinute).toBe("2026-08-01T08:00:00Z");
+        const restarted = makeReporterHarness(sql, {
+          baseDir: home,
+          now: () => nowMs,
+          accountIdentity: async () => identity,
+        });
+        yield* Effect.promise(() => restarted.reporter.flushNow());
+        expect(restarted.pushes).toHaveLength(1);
+        expect(restarted.pushes[0]?.request.models).toEqual([
+          {
+            minute: "2026-08-01T08:00:00Z",
+            provider: "codex",
+            model: "gpt-5-codex",
+            reasoning: null,
+            prompts: 1,
+            tokens: 0,
+            turns: 0,
+          },
+        ]);
+        yield* Effect.promise(() => restarted.reporter.flushNow());
+        restarted.reporter.stop();
+        expect(restarted.pushes).toHaveLength(1);
+        const other = makeReporterHarness(sql, {
+          baseDir: home,
+          now: () => nowMs,
+          accountIdentity: async () => "https://accounts.example.com#org_1#user_2",
+        });
+        yield* Effect.promise(() => other.reporter.flushNow());
+        other.reporter.stop();
+        expect(other.pushes[0]?.request.models[0]?.prompts).toBe(1);
+      }),
+    );
+  });
+});

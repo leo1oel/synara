@@ -1,11 +1,3 @@
-/**
- * ServerConfig - Runtime configuration services.
- *
- * Defines process-level server configuration and networking helpers used by
- * startup and runtime layers.
- *
- * @module ServerConfig
- */
 import { Effect, FileSystem, Layer, Path, ServiceMap } from "effect";
 import { existsSync } from "node:fs";
 import OS from "node:os";
@@ -66,9 +58,6 @@ export function remoteAccessPolicyError(
   return null;
 }
 
-/**
- * ServerDerivedPaths - Derived paths from the base directory.
- */
 export interface ServerDerivedPaths {
   readonly stateDir: string;
   readonly secretsDir: string;
@@ -80,16 +69,14 @@ export interface ServerDerivedPaths {
   readonly logsDir: string;
   readonly serverLogPath: string;
   readonly serverRuntimeStatePath: string;
+  readonly quitResumeStatePath: string;
   readonly providerLogsDir: string;
   readonly providerEventLogPath: string;
   readonly terminalLogsDir: string;
-  readonly anonymousIdPath: string;
   readonly environmentIdPath: string;
+  readonly hostIdentityPath: string;
 }
 
-/**
- * ServerConfigShape - Process/runtime configuration required by the server.
- */
 export interface ServerConfigShape extends ServerDerivedPaths {
   readonly mode: RuntimeMode;
   readonly port: number;
@@ -98,14 +85,22 @@ export interface ServerConfigShape extends ServerDerivedPaths {
   readonly homeDir: string;
   readonly chatWorkspaceRoot: string;
   readonly studioWorkspaceRoot: string;
+  readonly groupsWorkspaceRoot: string;
   readonly baseDir: string;
   readonly staticDir: string | undefined;
   readonly devUrl: URL | undefined;
   readonly publicUrl: URL | undefined;
+  readonly sshForwardPort?: number | undefined;
   readonly allowInsecureRemote: boolean;
+  readonly remoteBillingPolicyRequired?: boolean;
   readonly noBrowser: boolean;
   readonly authToken: string | undefined;
   readonly desktopShutdownToken?: string | undefined;
+  readonly trashDir?: string | undefined;
+  readonly migrationDivergenceConsent?: string | undefined;
+  // Another Synara home whose threads are union-imported once at startup
+  // (SYNARA_IMPORT_THREADS_FROM_HOME, see threadHomeImport.ts).
+  readonly importThreadsFromHome?: string | undefined;
   readonly autoBootstrapProjectFromCwd: boolean;
   readonly logProviderEvents: boolean;
   readonly logWebSocketEvents: boolean;
@@ -129,10 +124,7 @@ export function preparePrivateServerPaths(
   if (!existsSync(repairMarkerPath)) {
     repairPrivateTreeSync(paths.stateDir, platform);
   }
-  // Create or repair the main database before any SQLite client can open it.
-  // SQLite sidecars are created inside this 0700 state directory, which is the
-  // portable privacy boundary while SQLite owns their creation; POSIX startup
-  // repair additionally narrows existing regular files to 0600.
+  // SQLite sidecars are created in this 0700 state directory; POSIX repair also narrows existing files to 0600.
   ensurePrivateFileSync(paths.dbPath, { platform });
   ensurePrivateFileSync(repairMarkerPath, { platform });
 }
@@ -159,11 +151,12 @@ export const deriveServerPaths = Effect.fn(function* (
     logsDir,
     serverLogPath: join(logsDir, "server.log"),
     serverRuntimeStatePath: join(stateDir, "server-runtime.json"),
+    quitResumeStatePath: join(stateDir, "quit-resume.json"),
     providerLogsDir,
     providerEventLogPath: join(providerLogsDir, "events.log"),
     terminalLogsDir: join(logsDir, "terminals"),
-    anonymousIdPath: join(stateDir, "anonymous-id"),
     environmentIdPath: join(stateDir, "environment-id"),
+    hostIdentityPath: join(secretsDir, "host-identity.json"),
   };
 });
 
@@ -185,24 +178,24 @@ export function resolveDefaultStudioWorkspaceRoot(input: {
   return pathApi.join(resolveDefaultChatWorkspaceRoot(input), "Studio");
 }
 
+export function resolveDefaultGroupsWorkspaceRoot(input: {
+  readonly homeDir: string;
+  readonly platform?: NodeJS.Platform;
+}): string {
+  const pathApi = (input.platform ?? process.platform) === "win32" ? pathWin32 : pathPosix;
+  return pathApi.join(resolveDefaultChatWorkspaceRoot(input), "Groups");
+}
+
 export interface ResolvedWorkspaceRoots {
   readonly homeDir: string;
   readonly chatWorkspaceRoot: string;
   readonly studioWorkspaceRoot: string;
+  readonly groupsWorkspaceRoot: string;
 }
 
 /**
- * resolveCanonicalWorkspaceRoots - Derives homeDir/chatWorkspaceRoot/studioWorkspaceRoot
- * and canonicalizes each via {@link realpathNearestExisting}.
- *
- * Project rows store REALPATH-canonicalized workspace roots (see
- * `canonicalizeProjectWorkspaceRoot` in wsRpc.ts), so the roots the server
- * reports in config/welcome payloads must be canonicalized the same way.
- * Otherwise a symlinked chat/Studio ancestor (e.g. a symlinked `~/Documents`)
- * makes client-side classifiers mis-detect which container a thread belongs
- * to. The Studio root in particular may not exist yet (it's created lazily),
- * so canonicalization walks up to the nearest existing ancestor and
- * re-appends the not-yet-created remainder.
+ * Project rows store realpath-canonical roots, so reported roots must match.
+ * The Studio root may not exist yet, so walk up to the nearest existing ancestor.
  */
 export const resolveCanonicalWorkspaceRoots = Effect.fn(function* (input: {
   readonly homeDir: string;
@@ -216,16 +209,20 @@ export const resolveCanonicalWorkspaceRoots = Effect.fn(function* (input: {
   const studioWorkspaceRoot = yield* realpathNearestExisting(
     resolveDefaultStudioWorkspaceRoot({ homeDir, platform }),
   );
-  return { homeDir, chatWorkspaceRoot, studioWorkspaceRoot };
+  const groupsWorkspaceRoot = yield* realpathNearestExisting(
+    resolveDefaultGroupsWorkspaceRoot({ homeDir, platform }),
+  );
+  return { homeDir, chatWorkspaceRoot, studioWorkspaceRoot, groupsWorkspaceRoot };
 });
 
-/**
- * ServerConfig - Service tag for server runtime configuration.
- */
 export class ServerConfig extends ServiceMap.Service<ServerConfig, ServerConfigShape>()(
   "synara/config/ServerConfig",
 ) {
-  static readonly layerTest = (cwd: string, baseDirOrPrefix: string | { prefix: string }) =>
+  static readonly layerTest = (
+    cwd: string,
+    baseDirOrPrefix: string | { prefix: string },
+    overrides?: Partial<ServerConfigShape>,
+  ) =>
     Layer.effect(
       ServerConfig,
       Effect.gen(function* () {
@@ -245,7 +242,7 @@ export class ServerConfig extends ServiceMap.Service<ServerConfig, ServerConfigS
 
         yield* Effect.sync(() => preparePrivateServerPaths(derivedPaths));
 
-        const { homeDir, chatWorkspaceRoot, studioWorkspaceRoot } =
+        const { homeDir, chatWorkspaceRoot, studioWorkspaceRoot, groupsWorkspaceRoot } =
           yield* resolveCanonicalWorkspaceRoots({ homeDir: OS.homedir() });
 
         return {
@@ -253,6 +250,7 @@ export class ServerConfig extends ServiceMap.Service<ServerConfig, ServerConfigS
           homeDir,
           chatWorkspaceRoot,
           studioWorkspaceRoot,
+          groupsWorkspaceRoot,
           baseDir,
           ...derivedPaths,
           mode: "web",
@@ -263,11 +261,15 @@ export class ServerConfig extends ServiceMap.Service<ServerConfig, ServerConfigS
           host: undefined,
           authToken: undefined,
           desktopShutdownToken: undefined,
+          migrationDivergenceConsent: undefined,
           staticDir: undefined,
           devUrl,
           publicUrl: undefined,
           allowInsecureRemote: false,
+          remoteBillingPolicyRequired: false,
           noBrowser: false,
+          trashDir: path.join(baseDir, "trash"),
+          ...overrides,
         } satisfies ServerConfigShape;
       }),
     );
@@ -277,11 +279,7 @@ export const resolveStaticDir = Effect.fn(function* () {
   const { join, resolve } = yield* Path.Path;
   const { exists } = yield* FileSystem.FileSystem;
 
-  // The desktop shell passes a real-disk snapshot of the bundled client so static
-  // serving survives app.asar being replaced beneath the running app (a stale
-  // in-process asar header otherwise serves bytes from the wrong offsets).
-  // Honored only when it actually contains the client, so a stale or bogus env
-  // value degrades to the normal lookup instead of breaking serving.
+  // The snapshot survives app.asar being replaced under the running app (a stale header serves wrong offsets).
   const snapshotDir = process.env.SYNARA_STATIC_DIR?.trim();
   if (snapshotDir) {
     const snapshotClient = resolve(snapshotDir);

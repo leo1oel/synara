@@ -1,15 +1,18 @@
-// FILE: voiceRecorder.ts
-// Purpose: Captures microphone audio in the browser and normalizes it to Remodex-style WAV clips.
-// Layer: Client utility hook
-// Exports: useVoiceRecorder, formatVoiceRecordingDuration, isVoiceRecordingCancelledError
-// Depends on: browser media devices, Web Audio API, the streaming WAV encoder, and FileReader.
-
+import { SERVER_VOICE_TRANSCRIPTION_MAX_CLIP_DURATION_MS } from "@synara/contracts";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { encodeVoiceRecordingWav } from "./voiceRecorderEncoding";
+import {
+  encodeVoiceRecordingWav,
+  splitVoiceRecordingWav,
+  type EncodedVoiceRecordingWav,
+} from "./voiceRecorderEncoding";
 
 const TARGET_SAMPLE_RATE = 24_000;
 const BUFFER_SIZE = 2_048;
+// Display loudness on a decibel scale so quiet speech does not flatten at the
+// visual floor. The recorded PCM remains untouched for transcription.
+const WAVEFORM_FLOOR_DB = -60;
+const WAVEFORM_CEILING_DB = -12;
 
 export interface VoiceRecordingPayload {
   readonly audioBase64: string;
@@ -25,11 +28,13 @@ interface RecorderRuntime {
   readonly silentGainNode: GainNode;
   readonly stream: MediaStream;
   readonly chunks: Float32Array[];
-  readonly startedAt: number;
+  // Reset at the first real signal so the timer and clip skip device warm-up (Bluetooth profile switches, cold mics).
+  startedAt: number;
+  hasAudioSignal: boolean;
   sampleRateHz: number;
 }
 
-const MAX_WAVEFORM_SAMPLES = 160;
+export const MAX_WAVEFORM_SAMPLES = 160;
 
 class VoiceRecordingCancelledError extends Error {
   override readonly name = "VoiceRecordingCancelledError";
@@ -54,6 +59,8 @@ export function useVoiceRecorder() {
   const waveformLevelsRef = useRef<number[]>([]);
   const waveformLastEmitAtRef = useRef(0);
   const [isRecording, setIsRecording] = useState(false);
+  const [isStarting, setIsStarting] = useState(false);
+  const [hasAudioSignal, setHasAudioSignal] = useState(false);
   const [durationMs, setDurationMs] = useState(0);
   const [waveformLevels, setWaveformLevels] = useState<number[]>([]);
 
@@ -71,6 +78,8 @@ export function useVoiceRecorder() {
     runtimeRef.current = null;
     clearTimer();
     setIsRecording(false);
+    setIsStarting(false);
+    setHasAudioSignal(false);
 
     if (!runtime) {
       setDurationMs(0);
@@ -85,13 +94,11 @@ export function useVoiceRecorder() {
     await runtime.audioContext.close().catch(() => undefined);
 
     const sampleRateHz = runtime.sampleRateHz;
-    const duration = Math.max(0, performance.now() - runtime.startedAt);
     setDurationMs(0);
 
     return {
       chunks: runtime.chunks,
       sampleRateHz,
-      durationMs: duration,
     };
   }, [clearTimer]);
 
@@ -106,6 +113,7 @@ export function useVoiceRecorder() {
     const startGeneration = startGenerationRef.current + 1;
     startGenerationRef.current = startGeneration;
     isStartingRef.current = true;
+    setIsStarting(true);
     const assertStartIsCurrent = () => {
       if (startGenerationRef.current !== startGeneration) {
         throw new VoiceRecordingCancelledError("Voice recording was cancelled.");
@@ -149,6 +157,7 @@ export function useVoiceRecorder() {
         stream,
         chunks: [],
         startedAt: performance.now(),
+        hasAudioSignal: false,
         sampleRateHz: audioContext.sampleRate,
       };
 
@@ -182,16 +191,30 @@ export function useVoiceRecorder() {
           }
         }
 
+        // A warming-up device delivers exact digital silence; real input always carries some noise.
+        if (!runtime.hasAudioSignal) {
+          if (sumOfSquares === 0) {
+            return;
+          }
+          runtime.hasAudioSignal = true;
+          runtime.startedAt = performance.now();
+          setHasAudioSignal(true);
+        }
+
         runtime.chunks.push(monoSamples);
 
-        const rmsLevel = Math.min(
-          1,
-          Math.sqrt(sumOfSquares / Math.max(1, monoSamples.length)) * 3.2,
+        const rms = Math.sqrt(sumOfSquares / Math.max(1, monoSamples.length));
+        const decibels = rms > 0 ? 20 * Math.log10(rms) : WAVEFORM_FLOOR_DB;
+        const waveformLevel = Math.max(
+          0,
+          Math.min(1, (decibels - WAVEFORM_FLOOR_DB) / (WAVEFORM_CEILING_DB - WAVEFORM_FLOOR_DB)),
         );
         const now = performance.now();
         if (now - waveformLastEmitAtRef.current >= 45) {
           waveformLastEmitAtRef.current = now;
-          const nextLevels = [...waveformLevelsRef.current, rmsLevel].slice(-MAX_WAVEFORM_SAMPLES);
+          const nextLevels = [...waveformLevelsRef.current, waveformLevel].slice(
+            -MAX_WAVEFORM_SAMPLES,
+          );
           waveformLevelsRef.current = nextLevels;
           setWaveformLevels(nextLevels);
         }
@@ -201,11 +224,10 @@ export function useVoiceRecorder() {
       processorNode.connect(silentGainNode);
       silentGainNode.connect(audioContext.destination);
 
-      // Publish the runtime only while this startup still owns the current
-      // generation. This keeps future async setup additions cancellation-safe.
       assertStartIsCurrent();
       runtimeRef.current = runtime;
       isStartingRef.current = false;
+      setIsStarting(false);
       waveformLevelsRef.current = [];
       waveformLastEmitAtRef.current = 0;
       setWaveformLevels([]);
@@ -213,7 +235,7 @@ export function useVoiceRecorder() {
       setIsRecording(true);
       timerRef.current = window.setInterval(() => {
         const activeRuntime = runtimeRef.current;
-        if (!activeRuntime) {
+        if (!activeRuntime?.hasAudioSignal) {
           return;
         }
         setDurationMs(Math.max(0, performance.now() - activeRuntime.startedAt));
@@ -226,12 +248,13 @@ export function useVoiceRecorder() {
       await audioContext?.close().catch(() => undefined);
       if (startGenerationRef.current === startGeneration) {
         isStartingRef.current = false;
+        setIsStarting(false);
       }
       throw error;
     }
   }, []);
 
-  const stopRecording = useCallback(async (): Promise<VoiceRecordingPayload | null> => {
+  const stopRecording = useCallback(async () => {
     const recorded = await teardownRuntime();
     if (!recorded) {
       return null;
@@ -242,26 +265,14 @@ export function useVoiceRecorder() {
       recorded.sampleRateHz,
       TARGET_SAMPLE_RATE,
     );
-    if (!encoded) {
-      return null;
-    }
-
-    const audioBase64 = await blobToBase64(new Blob([encoded.bytes], { type: "audio/wav" }));
-
-    const payload: VoiceRecordingPayload = {
-      audioBase64,
-      mimeType: "audio/wav",
-      sampleRateHz: TARGET_SAMPLE_RATE,
-      durationMs: encoded.durationMs || recorded.durationMs,
-    };
-    return payload;
+    return encoded ? readTranscriptionClips(encoded) : null;
   }, [teardownRuntime]);
 
   const cancelRecording = useCallback(async () => {
     await teardownRuntime();
     waveformLevelsRef.current = [];
     waveformLastEmitAtRef.current = 0;
-    setWaveformLevels([]);
+    setWaveformLevels((current) => (current.length === 0 ? current : []));
   }, [teardownRuntime]);
 
   useEffect(
@@ -273,6 +284,8 @@ export function useVoiceRecorder() {
 
   return {
     isRecording,
+    isStarting,
+    hasAudioSignal,
     durationMs,
     waveformLevels,
     startRecording,
@@ -291,6 +304,23 @@ function createVoiceAudioContext(): AudioContext {
 
 function resolveVoiceProcessorBufferSize(sampleRateHz: number): number {
   return sampleRateHz > TARGET_SAMPLE_RATE * 1.5 ? BUFFER_SIZE * 2 : BUFFER_SIZE;
+}
+
+async function* readTranscriptionClips(
+  wav: EncodedVoiceRecordingWav,
+): AsyncIterable<VoiceRecordingPayload> {
+  for (const clip of splitVoiceRecordingWav(
+    wav,
+    TARGET_SAMPLE_RATE,
+    SERVER_VOICE_TRANSCRIPTION_MAX_CLIP_DURATION_MS,
+  )) {
+    yield {
+      audioBase64: await blobToBase64(new Blob([clip.bytes], { type: "audio/wav" })),
+      mimeType: "audio/wav",
+      sampleRateHz: TARGET_SAMPLE_RATE,
+      durationMs: clip.durationMs,
+    };
+  }
 }
 
 async function blobToBase64(blob: Blob): Promise<string> {

@@ -9,7 +9,7 @@ import type { PullRequestServiceShape } from "./Services/PullRequestService";
 
 type PullRequestOperations = Pick<
   PullRequestServiceShape,
-  "detail" | "diff" | "action" | "comment" | "setPinned"
+  "detail" | "diff" | "action" | "comment" | "editTitle" | "setPinned" | "updateBranch"
 >;
 
 export function makePullRequestOperations(dependencies: {
@@ -27,18 +27,22 @@ export function makePullRequestOperations(dependencies: {
     cwd: string,
     repository: string,
   ) => Effect.Effect<PullRequestDetail["mergeCapabilities"], unknown>;
-  withGitHubRead: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
+  withGitHubRead: GitHubCliShape["withRead"];
+  cacheDetail: (
+    input: { projectId: string; repository: string; number: number; forceRefresh: boolean },
+    load: Effect.Effect<PullRequestDetail, unknown>,
+  ) => Effect.Effect<PullRequestDetail, unknown>;
   finalizeMutationCaches: (
     repository: string,
     number: number,
-    options: { readonly invalidateReviewMatches: boolean },
+    options: { readonly wholeRepository: boolean },
   ) => Effect.Effect<void, never>;
 }): PullRequestOperations {
   const loadDetail = (project: OrchestrationProject, repositoryInput: string, number: number) =>
     Effect.gen(function* () {
       const repository = yield* dependencies.validateProjectRepository(project, repositoryInput);
       const [owner = "", repo = ""] = repository.split("/");
-      const [detail, mergeCapabilities, reviewCommentsResult] = yield* Effect.all(
+      const [detail, mergeCapabilities, reviewCommentsResult, stackResult] = yield* Effect.all(
         [
           dependencies.withGitHubRead(
             dependencies.github.getPullRequestDetail({
@@ -64,8 +68,20 @@ export function makePullRequestOperations(dependencies: {
                 Effect.succeed({ comments: [], truncated: false, incomplete: true }),
               ),
             ),
+          dependencies
+            .withGitHubRead(
+              dependencies.github.getPullRequestStack({
+                cwd: project.workspaceRoot,
+                repository,
+                number,
+              }),
+            )
+            .pipe(
+              Effect.map((stack) => ({ stack, incomplete: false as const })),
+              Effect.catch(() => Effect.succeed({ stack: null, incomplete: true as const })),
+            ),
         ],
-        { concurrency: 3 },
+        { concurrency: 4 },
       );
       const comments = [
         ...detail.comments,
@@ -86,6 +102,7 @@ export function makePullRequestOperations(dependencies: {
           url: comment.url,
           path: comment.path,
           reviewState: null,
+          line: comment.line ?? null,
         })),
       ].toSorted((left, right) => left.createdAt.localeCompare(right.createdAt));
       return {
@@ -98,13 +115,26 @@ export function makePullRequestOperations(dependencies: {
         commentsTruncated: reviewCommentsResult.truncated,
         commentsIncomplete: reviewCommentsResult.incomplete,
         mergeCapabilities,
+        stack: stackResult.stack,
+        stackMetadataIncomplete: stackResult.incomplete,
       } satisfies PullRequestDetail;
     });
 
   const detail: PullRequestServiceShape["detail"] = (input) =>
-    dependencies
-      .findProject(input.projectId)
-      .pipe(Effect.flatMap((project) => loadDetail(project, input.repository, input.number)));
+    Effect.gen(function* () {
+      const project = yield* dependencies.findProject(input.projectId);
+      // Validate before touching the cache so a crafted repository never reads a cached entry.
+      const repository = yield* dependencies.validateProjectRepository(project, input.repository);
+      return yield* dependencies.cacheDetail(
+        {
+          projectId: project.id,
+          repository,
+          number: input.number,
+          forceRefresh: input.forceRefresh === true,
+        },
+        loadDetail(project, repository, input.number),
+      );
+    });
 
   const diff: PullRequestServiceShape["diff"] = (input) =>
     Effect.gen(function* () {
@@ -125,17 +155,22 @@ export function makePullRequestOperations(dependencies: {
       const repository = yield* dependencies.validateProjectRepository(project, input.repository);
       if (input.action === "merge") {
         const mergeMethod = input.mergeMethod ?? "merge";
-        const capabilities = yield* dependencies.loadMergeCapabilities(
-          project.workspaceRoot,
+        const capabilities = yield* dependencies.github.getRepositoryMergeCapabilities({
+          cwd: project.workspaceRoot,
           repository,
-        );
+        });
         if (!isPullRequestMergeMethodAllowed(capabilities, mergeMethod)) {
           return yield* Effect.fail(
             new Error(`The repository does not allow the ${mergeMethod} merge method.`),
           );
         }
+        yield* dependencies.github.getPullRequestStack({
+          cwd: project.workspaceRoot,
+          repository,
+          number: input.number,
+        });
       }
-      yield* dependencies.github
+      const result = yield* dependencies.github
         .runPullRequestAction({
           cwd: project.workspaceRoot,
           repository,
@@ -146,7 +181,7 @@ export function makePullRequestOperations(dependencies: {
         .pipe(
           Effect.ensuring(
             dependencies.finalizeMutationCaches(repository, input.number, {
-              invalidateReviewMatches: true,
+              wholeRepository: input.action === "merge",
             }),
           ),
         );
@@ -155,6 +190,7 @@ export function makePullRequestOperations(dependencies: {
         repository,
         number: input.number,
         workspaceRoot: project.workspaceRoot,
+        mergeOutcome: result.mergeOutcome,
       };
     });
 
@@ -172,7 +208,7 @@ export function makePullRequestOperations(dependencies: {
         .pipe(
           Effect.ensuring(
             dependencies.finalizeMutationCaches(repository, input.number, {
-              invalidateReviewMatches: false,
+              wholeRepository: false,
             }),
           ),
         );
@@ -181,13 +217,40 @@ export function makePullRequestOperations(dependencies: {
         repository,
         number: input.number,
         workspaceRoot: project.workspaceRoot,
+        mergeOutcome: null,
+      };
+    });
+
+  const editTitle: PullRequestServiceShape["editTitle"] = (input) =>
+    Effect.gen(function* () {
+      const project = yield* dependencies.findProject(input.projectId);
+      const repository = yield* dependencies.validateProjectRepository(project, input.repository);
+      yield* dependencies.github
+        .editPullRequestTitle({
+          cwd: project.workspaceRoot,
+          repository,
+          number: input.number,
+          title: input.title,
+        })
+        .pipe(
+          Effect.ensuring(
+            dependencies.finalizeMutationCaches(repository, input.number, {
+              wholeRepository: false,
+            }),
+          ),
+        );
+      return {
+        projectId: project.id,
+        repository,
+        number: input.number,
+        workspaceRoot: project.workspaceRoot,
+        mergeOutcome: null,
       };
     });
 
   const setPinned: PullRequestServiceShape["setPinned"] = (input) =>
     Effect.gen(function* () {
       const project = yield* dependencies.findProject(input.projectId);
-      // Clearing an orphaned pin intentionally requires only a valid canonical repository key.
       const repository = yield* input.isPinned
         ? dependencies.validateProjectRepository(project, input.repository)
         : dependencies.validateRepository(input.repository);
@@ -205,5 +268,24 @@ export function makePullRequestOperations(dependencies: {
       };
     });
 
-  return { detail, diff, action, comment, setPinned };
+  const updateBranch: PullRequestServiceShape["updateBranch"] = (input) =>
+    Effect.gen(function* () {
+      const project = yield* dependencies.findProject(input.projectId);
+      const repository = yield* dependencies.validateProjectRepository(project, input.repository);
+      yield* dependencies.github
+        .updatePullRequestBranch({
+          cwd: project.workspaceRoot,
+          repository,
+          number: input.number,
+        })
+        .pipe(
+          Effect.ensuring(
+            dependencies.finalizeMutationCaches(repository, input.number, {
+              wholeRepository: false,
+            }),
+          ),
+        );
+    });
+
+  return { detail, diff, action, comment, editTitle, setPinned, updateBranch };
 }

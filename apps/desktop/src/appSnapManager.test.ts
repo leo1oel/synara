@@ -8,7 +8,7 @@ import { PassThrough } from "node:stream";
 
 import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@synara/contracts";
 import { SYNARA_DEVELOPMENT_BUNDLE_ID } from "@synara/shared/desktopIdentity";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi, type Mock } from "vitest";
 
 import {
   DesktopAppSnapManager,
@@ -38,7 +38,290 @@ async function flushPromises(): Promise<void> {
   await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
+describe("AppSnap permission probe freshness", () => {
+  function fixture() {
+    const children: FakeChildProcess[] = [];
+    const onState = vi.fn();
+    const spawn = vi.fn(() => {
+      const child = createFakeChildProcess();
+      children.push(child);
+      return child;
+    });
+    const manager = new DesktopAppSnapManager({
+      platform: "darwin",
+      helperPath: process.execPath,
+      captureDirectory: "/tmp/synara-appsnap-test",
+      excludedBundleId: SYNARA_DEVELOPMENT_BUNDLE_ID,
+      spawn: spawn as unknown as typeof ChildProcess.spawn,
+      onState,
+      onCaptured: vi.fn(),
+      onError: vi.fn(),
+    });
+    function reply(index: number, permissions: Record<string, string>, code = 0) {
+      const child = children[index]!;
+      child.stdout.end(`${JSON.stringify({ type: "permissions", ...permissions })}\n`);
+      child.stderr.end();
+      child.emit("close", code, null);
+    }
+    return { manager, children, spawn, reply, onState };
+  }
+
+  it("shares simultaneous checks and cached grants across Computer and AppSnap scopes", async () => {
+    const f = fixture();
+    try {
+      const first = f.manager.refreshState(["accessibility", "screenRecording", "inputMonitoring"]);
+      const concurrent = f.manager.refreshState([
+        "screenRecording",
+        "inputMonitoring",
+        "accessibility",
+      ]);
+      const subset = f.manager.refreshState();
+      await flushPromises();
+      expect(f.spawn).toHaveBeenCalledTimes(1);
+      f.reply(0, {
+        accessibility: "granted",
+        screenRecording: "granted",
+        inputMonitoring: "granted",
+      });
+      await Promise.all([first, concurrent, subset]);
+      await f.manager.refreshState();
+      expect(f.spawn).toHaveBeenCalledTimes(1);
+      const forced = f.manager.refreshState(["accessibility"], { force: true });
+      await flushPromises();
+      expect(f.spawn).toHaveBeenCalledTimes(2);
+      f.reply(1, { accessibility: "denied" });
+      expect(await forced).toMatchObject({ accessibilityPermission: "denied" });
+      const recovery = f.manager.refreshState(["accessibility"]);
+      await flushPromises();
+      f.reply(2, { accessibility: "granted" });
+      expect(await recovery).toMatchObject({ accessibilityPermission: "granted" });
+    } finally {
+      f.manager.dispose();
+    }
+  });
+
+  it("does not keep old green badges when the helper returns only part of the requested grants", async () => {
+    const f = fixture();
+    try {
+      const first = f.manager.refreshState();
+      await flushPromises();
+      f.reply(0, { inputMonitoring: "granted", screenRecording: "granted" });
+      await first;
+      const incomplete = f.manager.refreshState(undefined, { force: true });
+      await flushPromises();
+      f.reply(1, { screenRecording: "granted" });
+      expect(await incomplete).toMatchObject({
+        status: "error",
+        inputMonitoringPermission: "unknown",
+        screenRecordingPermission: "unknown",
+      });
+      const recovery = f.manager.refreshState();
+      await flushPromises();
+      f.reply(2, { inputMonitoring: "granted", screenRecording: "granted" });
+      expect(await recovery).toMatchObject({
+        inputMonitoringPermission: "granted",
+        screenRecordingPermission: "granted",
+      });
+    } finally {
+      f.manager.dispose();
+    }
+  });
+
+  it("rejects a failed helper even if it printed a complete grant report", async () => {
+    const f = fixture();
+    try {
+      const check = f.manager.refreshState(["accessibility"]);
+      await flushPromises();
+      f.reply(0, { accessibility: "granted" }, 1);
+      expect(await check).toMatchObject({ status: "error", accessibilityPermission: "unknown" });
+      expect(
+        f.onState.mock.calls.some(([state]) => state.accessibilityPermission === "granted"),
+      ).toBe(false);
+    } finally {
+      f.manager.dispose();
+    }
+  });
+
+  it("ignores late grants after a timed-out helper and allows a fresh recovery check", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const f = fixture();
+    try {
+      const check = f.manager.refreshState(["accessibility"]);
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await check).toMatchObject({ status: "error", accessibilityPermission: "unknown" });
+      expect(f.children[0]!.kill).toHaveBeenCalled();
+      f.reply(0, { accessibility: "granted" });
+      expect(f.manager.getState().accessibilityPermission).toBe("unknown");
+      const recovery = f.manager.refreshState(["accessibility"]);
+      await flushPromises();
+      f.reply(1, { accessibility: "granted" });
+      expect(await recovery).toMatchObject({ accessibilityPermission: "granted" });
+    } finally {
+      f.manager.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not let an obsolete setup error cancel its replacement", async () => {
+    const f = fixture();
+    try {
+      const obsolete = f.manager.startPermissionSetup(["accessibility"]);
+      await flushPromises();
+      const replacement = f.manager.startPermissionSetup(["screenRecording"]);
+      f.children[0]!.stdout.end(
+        `${JSON.stringify({
+          type: "error",
+          code: "permission_setup_registration_unresolved",
+          message: "old error",
+        })}\n`,
+      );
+      f.children[0]!.stderr.end();
+      f.children[0]!.emit("close", 1, null);
+      await obsolete;
+      await flushPromises();
+      f.reply(1, { screenRecording: "granted" });
+      expect(await replacement).toMatchObject({
+        screenRecordingPermission: "granted",
+        message: null,
+      });
+      expect(f.manager.getState().permissionSetupErrorCode).toBeUndefined();
+      expect(f.spawn).toHaveBeenCalledTimes(2);
+    } finally {
+      f.manager.dispose();
+    }
+  });
+
+  it("does not reopen a dismissed setup after its registration probe completes", async () => {
+    const f = fixture();
+    try {
+      const setup = f.manager.startPermissionSetup(["accessibility", "screenRecording"]);
+      await flushPromises();
+      f.manager.hidePermissionGuide();
+      f.reply(0, { accessibility: "denied", screenRecording: "denied" });
+      await setup;
+      expect(f.spawn).toHaveBeenCalledTimes(1);
+    } finally {
+      f.manager.dispose();
+    }
+  });
+});
+
 describe("desktop AppSnap platform state", () => {
+  it("checks and requests the legacy permission pair through the helper", async () => {
+    const checkChild = createFakeChildProcess();
+    const requestChild = createFakeChildProcess();
+    const spawn = vi
+      .fn()
+      .mockReturnValueOnce(checkChild)
+      .mockReturnValueOnce(requestChild) as unknown as typeof ChildProcess.spawn;
+    const manager = new DesktopAppSnapManager({
+      platform: "darwin",
+      helperPath: process.execPath,
+      captureDirectory: "/tmp/synara-appsnap-test",
+      excludedBundleId: SYNARA_DEVELOPMENT_BUNDLE_ID,
+      appBundlePath: "/Applications/Synara Test.app",
+      spawn,
+      onState: vi.fn(),
+      onCaptured: vi.fn(),
+      onError: vi.fn(),
+    });
+
+    const check = manager.refreshState();
+    await flushPromises();
+    expect(spawn).toHaveBeenNthCalledWith(
+      1,
+      process.execPath,
+      ["--check-permissions"],
+      expect.any(Object),
+    );
+    checkChild.stdout.end(
+      `${JSON.stringify({
+        type: "permissions",
+        inputMonitoring: "denied",
+        screenRecording: "granted",
+      })}\n`,
+    );
+    checkChild.stderr.end();
+    checkChild.emit("close", 0, null);
+    expect(await check).toMatchObject({
+      inputMonitoringPermission: "denied",
+      screenRecordingPermission: "granted",
+    });
+    expect((await check).accessibilityPermission).toBeUndefined();
+
+    const request = manager.requestPermissions();
+    await flushPromises();
+    expect(spawn).toHaveBeenNthCalledWith(
+      2,
+      process.execPath,
+      ["--request-permissions", "--app-path", "/Applications/Synara Test.app"],
+      expect.any(Object),
+    );
+    requestChild.stdout.end(
+      `${JSON.stringify({
+        type: "permissions",
+        inputMonitoring: "granted",
+        screenRecording: "granted",
+      })}\n`,
+    );
+    requestChild.stderr.end();
+    requestChild.emit("close", 0, null);
+    expect(await request).toMatchObject({
+      inputMonitoringPermission: "granted",
+      screenRecordingPermission: "granted",
+    });
+    manager.dispose();
+  });
+
+  it("passes an explicit permission set as --permission selectors", async () => {
+    const checkChild = createFakeChildProcess();
+    const spawn = vi.fn().mockReturnValueOnce(checkChild) as unknown as typeof ChildProcess.spawn;
+    const manager = new DesktopAppSnapManager({
+      platform: "darwin",
+      helperPath: process.execPath,
+      captureDirectory: "/tmp/synara-appsnap-test",
+      excludedBundleId: SYNARA_DEVELOPMENT_BUNDLE_ID,
+      spawn,
+      onState: vi.fn(),
+      onCaptured: vi.fn(),
+      onError: vi.fn(),
+    });
+
+    const check = manager.refreshState(["accessibility", "inputMonitoring", "screenRecording"]);
+    await flushPromises();
+    expect(spawn).toHaveBeenNthCalledWith(
+      1,
+      process.execPath,
+      [
+        "--check-permissions",
+        "--permission",
+        "accessibility",
+        "--permission",
+        "inputMonitoring",
+        "--permission",
+        "screenRecording",
+      ],
+      expect.any(Object),
+    );
+    checkChild.stdout.end(
+      `${JSON.stringify({
+        type: "permissions",
+        accessibility: "denied",
+        inputMonitoring: "granted",
+        screenRecording: "granted",
+      })}\n`,
+    );
+    checkChild.stderr.end();
+    checkChild.emit("close", 0, null);
+    expect(await check).toMatchObject({
+      accessibilityPermission: "denied",
+      inputMonitoringPermission: "granted",
+      screenRecordingPermission: "granted",
+    });
+    manager.dispose();
+  });
+
   it("exposes an explicit unsupported state outside macOS", async () => {
     const onState = vi.fn();
     const manager = new DesktopAppSnapManager({
@@ -123,8 +406,6 @@ describe("AppSnap shortcut availability", () => {
       available: false,
       reason: "macOS or another app is already using this shortcut.",
     });
-    // Universal in-app chords never reach the registry probe: reserving them
-    // would hijack the action (Copy, Spotlight, …) in every foreground app.
     expect(manager.checkShortcut({ kind: "key-chord", modifier: "command", key: "Space" })).toEqual(
       {
         available: false,
@@ -183,8 +464,6 @@ describe("AppSnap shortcut availability", () => {
     );
     expect(register).toHaveBeenLastCalledWith("Alt+S", expect.any(Function));
 
-    // The reserved accelerator's callback drives the capture: pressing the
-    // chord writes a trigger line to the helper's stdin.
     const reservationCallback = register.mock.calls.at(-1)?.[1] as (() => void) | undefined;
     reservationCallback?.();
     expect(watchChild.stdin.read()?.toString()).toBe("trigger\n");
@@ -196,6 +475,38 @@ describe("AppSnap shortcut availability", () => {
 });
 
 describe("AppSnap helper protocol", () => {
+  it("keeps bounded input-origin diagnostics without forwarding keystrokes or coordinates", () => {
+    const message = {
+      type: "physical-input",
+      kind: "keyboard",
+      pid: 720,
+      eventType: 12,
+      sourcePid: 0,
+      sourceStateId: 1,
+      sourceTagged: false,
+      modifierKey: false,
+      capturedAt: "2026-10-13T17:18:46.788Z",
+    };
+    expect(
+      parseAppSnapHelperMessage(
+        JSON.stringify({ ...message, keyCode: 0, text: "private", x: 100, y: 200 }),
+      ),
+    ).toEqual(message);
+    expect(
+      parseAppSnapHelperMessage(
+        JSON.stringify({
+          type: "physical-input",
+          kind: "pointer",
+          eventType: 999,
+          sourcePid: -1,
+          sourceStateId: 3,
+          sourceTagged: "private",
+          modifierKey: true,
+        }),
+      ),
+    ).toEqual({ type: "physical-input", kind: "pointer" });
+  });
+
   it("accepts typed permission and capture messages", () => {
     expect(
       parseAppSnapHelperMessage(
@@ -243,15 +554,18 @@ describe("AppSnap helper protocol", () => {
   it("serializes permission commands and waits for stdout to drain", async () => {
     const checkChild = createFakeChildProcess();
     const requestChild = createFakeChildProcess();
+    const freshCheckChild = createFakeChildProcess();
     const spawn = vi
       .fn()
       .mockReturnValueOnce(checkChild)
-      .mockReturnValueOnce(requestChild) as unknown as typeof ChildProcess.spawn;
+      .mockReturnValueOnce(requestChild)
+      .mockReturnValueOnce(freshCheckChild) as unknown as typeof ChildProcess.spawn;
     const manager = new DesktopAppSnapManager({
       platform: "darwin",
       helperPath: process.execPath,
       captureDirectory: "/tmp/synara-appsnap-test",
       excludedBundleId: SYNARA_DEVELOPMENT_BUNDLE_ID,
+      appBundlePath: "/Applications/Synara Test.app",
       spawn,
       onState: vi.fn(),
       onCaptured: vi.fn(),
@@ -286,7 +600,7 @@ describe("AppSnap helper protocol", () => {
     expect(spawn).toHaveBeenNthCalledWith(
       2,
       process.execPath,
-      ["--request-permissions"],
+      ["--request-permissions", "--app-path", "/Applications/Synara Test.app"],
       expect.any(Object),
     );
 
@@ -299,6 +613,16 @@ describe("AppSnap helper protocol", () => {
     );
     requestChild.stderr.end();
     requestChild.emit("close", 0, null);
+    await flushPromises();
+    freshCheckChild.stdout.end(
+      `${JSON.stringify({
+        type: "permissions",
+        inputMonitoring: "granted",
+        screenRecording: "granted",
+      })}\n`,
+    );
+    freshCheckChild.stderr.end();
+    freshCheckChild.emit("close", 0, null);
 
     await Promise.all([check, request]);
     expect(manager.getState()).toMatchObject({
@@ -484,12 +808,10 @@ describe("AppSnap helper protocol", () => {
   it("coalesces concurrent listener reconciliation while the capture directory is prepared", async () => {
     const captureDirectory = mkdtempSync(join(tmpdir(), "synara-appsnap-reconcile-"));
     const firstCheckChild = createFakeChildProcess();
-    const secondCheckChild = createFakeChildProcess();
     const watchChild = createFakeChildProcess();
     const spawn = vi
       .fn()
       .mockReturnValueOnce(firstCheckChild)
-      .mockReturnValueOnce(secondCheckChild)
       .mockReturnValueOnce(watchChild) as unknown as typeof ChildProcess.spawn;
     let releaseMkdir!: () => void;
     const mkdirGate = new Promise<void>((resolve) => {
@@ -526,21 +848,10 @@ describe("AppSnap helper protocol", () => {
 
       const refresh = manager.refreshState();
       await flushPromises();
-      secondCheckChild.stdout.end(
-        `${JSON.stringify({
-          type: "permissions",
-          inputMonitoring: "granted",
-          screenRecording: "granted",
-        })}\n`,
-      );
-      secondCheckChild.stderr.end();
-      secondCheckChild.emit("close", 0, null);
-      await flushPromises();
-
-      expect(spawn).toHaveBeenCalledTimes(2);
+      expect(spawn).toHaveBeenCalledTimes(1);
       releaseMkdir();
       await Promise.all([enable, refresh]);
-      expect(spawn).toHaveBeenCalledTimes(3);
+      expect(spawn).toHaveBeenCalledTimes(2);
       expect(spawn).toHaveBeenLastCalledWith(
         process.execPath,
         [
@@ -909,5 +1220,1207 @@ describe("AppSnap capture path guard", () => {
     expect(isPathInsideDirectory("/tmp/appsnap", "/tmp/appsnap/capture.png")).toBe(true);
     expect(isPathInsideDirectory("/tmp/appsnap", "/tmp/appsnap")).toBe(false);
     expect(isPathInsideDirectory("/tmp/appsnap", "/tmp/other/capture.png")).toBe(false);
+  });
+});
+
+describe("AppSnap window picker requests", () => {
+  async function createEnabledManager(): Promise<{
+    manager: DesktopAppSnapManager;
+    watchChild: FakeChildProcess;
+    captureDirectory: string;
+    onCaptured: Mock;
+    onError: Mock;
+    dispose: () => void;
+  }> {
+    const captureDirectory = mkdtempSync(join(tmpdir(), "synara-appsnap-picker-"));
+    const checkChild = createFakeChildProcess();
+    const watchChild = createFakeChildProcess();
+    const spawn = vi
+      .fn()
+      .mockReturnValueOnce(checkChild)
+      .mockReturnValueOnce(watchChild) as unknown as typeof ChildProcess.spawn;
+    const onCaptured = vi.fn();
+    const onError = vi.fn();
+    const manager = new DesktopAppSnapManager({
+      platform: "darwin",
+      helperPath: process.execPath,
+      captureDirectory,
+      excludedBundleId: SYNARA_DEVELOPMENT_BUNDLE_ID,
+      spawn,
+      onState: vi.fn(),
+      onCaptured,
+      onError,
+    });
+    const enable = manager.setEnabled(true);
+    await flushPromises();
+    checkChild.stdout.end(
+      `${JSON.stringify({ type: "permissions", inputMonitoring: "granted", screenRecording: "granted" })}\n`,
+    );
+    checkChild.stderr.end();
+    checkChild.emit("close", 0, null);
+    await enable;
+    return {
+      manager,
+      watchChild,
+      captureDirectory,
+      onCaptured,
+      onError,
+      dispose: () => {
+        manager.dispose();
+        rmSync(captureDirectory, { recursive: true, force: true });
+      },
+    };
+  }
+
+  function lastStdinLine(child: FakeChildProcess): string {
+    return child.stdin.read()?.toString().trimEnd() ?? "";
+  }
+
+  it("lists windows through a correlated request", async () => {
+    const { manager, watchChild, dispose } = await createEnabledManager();
+    try {
+      const listing = manager.listWindows();
+      await flushPromises();
+      const requestId = lastStdinLine(watchChild).slice("list-windows ".length);
+      watchChild.stdout.write(
+        `${JSON.stringify({
+          type: "windows",
+          requestId,
+          windows: [
+            {
+              windowId: 42,
+              appName: "Ghostty",
+              bundleIdentifier: "com.mitchellh.ghostty",
+              windowTitle: "dev",
+            },
+          ],
+        })}\n`,
+      );
+      expect(await listing).toEqual([
+        {
+          windowId: 42,
+          appName: "Ghostty",
+          bundleIdentifier: "com.mitchellh.ghostty",
+          windowTitle: "dev",
+          appIconDataUrl: null,
+        },
+      ]);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("times out listWindows when the helper never answers", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { manager, dispose } = await createEnabledManager();
+      try {
+        const listing = manager.listWindows();
+        const assertion = expect(listing).rejects.toThrow(
+          "Timed out while listing capturable windows.",
+        );
+        await vi.advanceTimersByTimeAsync(5_000);
+        await assertion;
+      } finally {
+        dispose();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("captures a specific window and keeps a pending record until acknowledged", async () => {
+    const { manager, watchChild, captureDirectory, dispose } = await createEnabledManager();
+    try {
+      const capturing = manager.captureWindow(77);
+      await flushPromises();
+      const requestId = lastStdinLine(watchChild).slice("capture-window ".length, -3);
+      expect(requestId).toMatch(/^picker-[a-f0-9-]+$/);
+      const capturePath = join(captureDirectory, "req-capture.png");
+      const captureBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7]);
+      writeFileSync(capturePath, captureBytes);
+      watchChild.stdout.write(`${JSON.stringify({ type: "triggered", id: requestId })}\n`);
+      watchChild.stdout.write(
+        `${JSON.stringify({
+          type: "captured",
+          id: requestId,
+          path: capturePath,
+          name: "req-capture.png",
+          sourceAppName: "Safari",
+        })}\n`,
+      );
+      const capture = await capturing;
+      expect(capture).toMatchObject({ id: requestId, name: "req-capture.png" });
+      await expect.poll(() => FS.existsSync(capturePath)).toBe(false);
+      expect(await manager.listPendingCaptures()).toHaveLength(1);
+      await manager.acknowledgeCapture(capture.id);
+      expect(await manager.listPendingCaptures()).toHaveLength(0);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("rejects values outside the macOS window id range before writing to the helper", async () => {
+    const { manager, watchChild, dispose } = await createEnabledManager();
+    try {
+      await expect(manager.captureWindow(0x1_0000_0000)).rejects.toThrow(
+        "captureWindow requires a valid macOS window id.",
+      );
+      expect(lastStdinLine(watchChild)).toBe("");
+    } finally {
+      dispose();
+    }
+  });
+
+  it("drops a late capture that arrives after the captureWindow timeout", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { manager, watchChild, captureDirectory, onCaptured, onError, dispose } =
+        await createEnabledManager();
+      try {
+        const capturing = manager.captureWindow(77);
+        await flushPromises();
+        const requestId = lastStdinLine(watchChild).slice("capture-window ".length, -3);
+        const assertion = expect(capturing).rejects.toThrow(
+          "Timed out while capturing the requested window.",
+        );
+        await vi.advanceTimersByTimeAsync(20_000);
+        await assertion;
+        const capturePath = join(captureDirectory, "late-capture.png");
+        writeFileSync(
+          capturePath,
+          Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7]),
+        );
+        watchChild.stdout.write(
+          `${JSON.stringify({
+            type: "captured",
+            id: requestId,
+            path: capturePath,
+            name: "late-capture.png",
+            sourceAppName: "Safari",
+          })}\n`,
+        );
+        watchChild.stdout.write(
+          `${JSON.stringify({
+            type: "error",
+            id: requestId,
+            code: "capture-failed",
+            message: "late helper error",
+          })}\n`,
+        );
+        await vi.waitFor(() => expect(FS.existsSync(capturePath)).toBe(false));
+        await flushPromises();
+        expect(onCaptured).not.toHaveBeenCalled();
+        expect(onError).not.toHaveBeenCalled();
+        expect(await manager.listPendingCaptures()).toHaveLength(0);
+      } finally {
+        dispose();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("removes a capture whose request times out while durable persistence is in flight", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { manager, watchChild, captureDirectory, onCaptured, dispose } =
+      await createEnabledManager();
+    const originalRename = FS.promises.rename;
+    let markRenameStarted!: () => void;
+    const renameStarted = new Promise<void>((resolve) => {
+      markRenameStarted = resolve;
+    });
+    let releaseRename!: () => void;
+    const renameRelease = new Promise<void>((resolve) => {
+      releaseRename = resolve;
+    });
+    const renameSpy = vi
+      .spyOn(FS.promises, "rename")
+      .mockImplementationOnce(async (oldPath, newPath) => {
+        markRenameStarted();
+        await renameRelease;
+        return originalRename(oldPath, newPath);
+      });
+
+    const originalUnlink = FS.promises.unlink;
+    let markCleanupFinished!: () => void;
+    const cleanupFinished = new Promise<void>((resolve) => {
+      markCleanupFinished = resolve;
+    });
+    const unlinkSpy = vi.spyOn(FS.promises, "unlink").mockImplementation(async (path) => {
+      await originalUnlink(path);
+      if (String(path).endsWith(".json")) markCleanupFinished();
+    });
+
+    try {
+      const capturing = manager.captureWindow(77);
+      await flushPromises();
+      const requestId = lastStdinLine(watchChild).slice("capture-window ".length, -3);
+      const capturePath = join(captureDirectory, `appsnap-${requestId}.png`);
+      writeFileSync(capturePath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7]));
+      watchChild.stdout.write(
+        `${JSON.stringify({
+          type: "captured",
+          id: requestId,
+          path: capturePath,
+          name: `appsnap-${requestId}.png`,
+        })}\n`,
+      );
+      await renameStarted;
+
+      const assertion = expect(capturing).rejects.toThrow(
+        "Timed out while capturing the requested window.",
+      );
+      await vi.advanceTimersByTimeAsync(20_000);
+      await assertion;
+      releaseRename();
+      await cleanupFinished;
+
+      expect(onCaptured).not.toHaveBeenCalled();
+      expect(await manager.listPendingCaptures()).toHaveLength(0);
+      expect(FS.existsSync(capturePath)).toBe(false);
+      expect(FS.readdirSync(captureDirectory)).toEqual([]);
+    } finally {
+      releaseRename();
+      renameSpy.mockRestore();
+      unlinkSpy.mockRestore();
+      vi.useRealTimers();
+      dispose();
+    }
+  });
+
+  it("does not recover an interrupted picker request as an unsolicited capture", async () => {
+    const { manager, watchChild, captureDirectory, dispose } = await createEnabledManager();
+    try {
+      const capturing = manager.captureWindow(77);
+      const assertion = expect(capturing).rejects.toThrow(
+        "AppSnap stopped listening while a request was in flight.",
+      );
+      await flushPromises();
+      const requestId = lastStdinLine(watchChild).slice("capture-window ".length, -3);
+      await manager.setEnabled(false);
+      await assertion;
+
+      const orphanedPickerPath = join(captureDirectory, `appsnap-${requestId}.png`);
+      writeFileSync(
+        orphanedPickerPath,
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7]),
+      );
+      manager.dispose();
+
+      const restoredManager = new DesktopAppSnapManager({
+        platform: "darwin",
+        helperPath: process.execPath,
+        captureDirectory,
+        excludedBundleId: SYNARA_DEVELOPMENT_BUNDLE_ID,
+        onState: vi.fn(),
+        onCaptured: vi.fn(),
+        onError: vi.fn(),
+      });
+      expect(await restoredManager.listPendingCaptures()).toHaveLength(0);
+      expect(FS.existsSync(orphanedPickerPath)).toBe(false);
+      restoredManager.dispose();
+    } finally {
+      dispose();
+    }
+  });
+
+  it("recovers an unacknowledged request-driven capture after a manager restart", async () => {
+    const captureDirectory = mkdtempSync(join(tmpdir(), "synara-appsnap-request-restart-"));
+    const firstCheckChild = createFakeChildProcess();
+    const watchChild = createFakeChildProcess();
+    const spawn = vi
+      .fn()
+      .mockReturnValueOnce(firstCheckChild)
+      .mockReturnValueOnce(watchChild) as unknown as typeof ChildProcess.spawn;
+    const firstManager = new DesktopAppSnapManager({
+      platform: "darwin",
+      helperPath: process.execPath,
+      captureDirectory,
+      excludedBundleId: SYNARA_DEVELOPMENT_BUNDLE_ID,
+      spawn,
+      onState: vi.fn(),
+      onCaptured: vi.fn(),
+      onError: vi.fn(),
+    });
+
+    try {
+      const enable = firstManager.setEnabled(true);
+      await flushPromises();
+      firstCheckChild.stdout.end(
+        `${JSON.stringify({
+          type: "permissions",
+          inputMonitoring: "granted",
+          screenRecording: "granted",
+        })}\n`,
+      );
+      firstCheckChild.stderr.end();
+      firstCheckChild.emit("close", 0, null);
+      await enable;
+
+      const capturing = firstManager.captureWindow(77);
+      await flushPromises();
+      const requestId = lastStdinLine(watchChild).slice("capture-window ".length, -3);
+      const capturePath = join(captureDirectory, "req-capture.png");
+      const captureBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7]);
+      writeFileSync(capturePath, captureBytes);
+      watchChild.stdout.write(`${JSON.stringify({ type: "triggered", id: requestId })}\n`);
+      watchChild.stdout.write(
+        `${JSON.stringify({
+          type: "captured",
+          id: requestId,
+          path: capturePath,
+          name: "req-capture.png",
+          sourceAppName: "Safari",
+        })}\n`,
+      );
+      const capture = await capturing;
+      firstManager.dispose();
+
+      const restoredManager = new DesktopAppSnapManager({
+        platform: "darwin",
+        helperPath: process.execPath,
+        captureDirectory,
+        excludedBundleId: SYNARA_DEVELOPMENT_BUNDLE_ID,
+        spawn,
+        onState: vi.fn(),
+        onCaptured: vi.fn(),
+        onError: vi.fn(),
+      });
+      const restored = await restoredManager.listPendingCaptures();
+      expect(restored).toHaveLength(1);
+      expect(restored[0]).toMatchObject({
+        id: requestId,
+        name: "req-capture.png",
+        sourceAppName: "Safari",
+      });
+      expect(Buffer.from(restored[0]!.bytes)).toEqual(captureBytes);
+
+      await restoredManager.acknowledgeCapture(capture.id);
+      expect(await restoredManager.listPendingCaptures()).toHaveLength(0);
+      restoredManager.dispose();
+
+      const finalManager = new DesktopAppSnapManager({
+        platform: "darwin",
+        helperPath: process.execPath,
+        captureDirectory,
+        excludedBundleId: SYNARA_DEVELOPMENT_BUNDLE_ID,
+        spawn,
+        onState: vi.fn(),
+        onCaptured: vi.fn(),
+        onError: vi.fn(),
+      });
+      expect(await finalManager.listPendingCaptures()).toHaveLength(0);
+      finalManager.dispose();
+    } finally {
+      firstManager.dispose();
+      rmSync(captureDirectory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("AppSnap permission guide", () => {
+  async function createGuideManager(): Promise<{
+    manager: DesktopAppSnapManager;
+    guideChild: FakeChildProcess;
+    onPermissionGuideState: Mock;
+    spawn: Mock;
+    dispose: () => void;
+  }> {
+    const captureDirectory = mkdtempSync(join(tmpdir(), "synara-appsnap-guide-"));
+    const guideChild = createFakeChildProcess();
+    const spawn = vi.fn().mockReturnValueOnce(guideChild);
+    const onPermissionGuideState = vi.fn();
+    const manager = new DesktopAppSnapManager({
+      platform: "darwin",
+      helperPath: process.execPath,
+      captureDirectory,
+      excludedBundleId: SYNARA_DEVELOPMENT_BUNDLE_ID,
+      appDisplayName: "Synara Test",
+      appBundlePath: "/Applications/Synara Test.app",
+      spawn,
+      onState: vi.fn(),
+      onCaptured: vi.fn(),
+      onError: vi.fn(),
+      onPermissionGuideState,
+    });
+    manager.showPermissionGuide("input-monitoring");
+    await flushPromises();
+    return {
+      manager,
+      guideChild,
+      onPermissionGuideState,
+      spawn,
+      dispose: () => {
+        manager.dispose();
+        rmSync(captureDirectory, { recursive: true, force: true });
+      },
+    };
+  }
+
+  function lastStdinLine(child: FakeChildProcess): string {
+    return child.stdin.read()?.toString().trimEnd() ?? "";
+  }
+
+  it("spawns the helper in permission-guide mode with the right arguments", async () => {
+    const { guideChild, dispose, spawn } = await createGuideManager();
+    try {
+      expect(lastStdinLine(guideChild)).toBe("");
+      expect(spawn).toHaveBeenCalledWith(
+        process.execPath,
+        [
+          "--permission-guide",
+          "--pane",
+          "input-monitoring",
+          "--app-path",
+          "/Applications/Synara Test.app",
+          "--app-name",
+          "Synara Test",
+        ],
+        expect.any(Object),
+      );
+    } finally {
+      dispose();
+    }
+  });
+
+  it("forwards guide state events to the renderer", async () => {
+    const { manager, guideChild, onPermissionGuideState, dispose } = await createGuideManager();
+    try {
+      guideChild.stdout.write(`${JSON.stringify({ type: "permission-guide", state: "shown" })}\n`);
+      await flushPromises();
+      expect(onPermissionGuideState).not.toHaveBeenCalledWith("shown");
+      guideChild.stdout.write(
+        `${JSON.stringify({ type: "permission-guide", state: "granted" })}\n`,
+      );
+      await flushPromises();
+      expect(onPermissionGuideState).toHaveBeenCalledWith("granted");
+    } finally {
+      dispose();
+    }
+  });
+
+  it("writes close and SIGTERMs the guide when hidden", async () => {
+    const { manager, guideChild, dispose } = await createGuideManager();
+    try {
+      manager.hidePermissionGuide();
+      await flushPromises();
+      expect(guideChild.stdin.read()?.toString().trimEnd()).toBe("close");
+      expect(guideChild.kill).not.toHaveBeenCalled();
+      await new Promise<void>((resolve) => setTimeout(resolve, 600));
+      expect(guideChild.kill).toHaveBeenCalledWith("SIGTERM");
+    } finally {
+      dispose();
+    }
+  });
+
+  it("forwards a crash/exit as closed when no final state was emitted", async () => {
+    const { manager, guideChild, onPermissionGuideState, dispose } = await createGuideManager();
+    try {
+      guideChild.stdout.write(`${JSON.stringify({ type: "permission-guide", state: "shown" })}\n`);
+      await flushPromises();
+      guideChild.emit("exit", 1, null);
+      guideChild.stdout.end();
+      guideChild.stderr.end();
+      guideChild.emit("close", 1, null);
+      await flushPromises();
+      expect(onPermissionGuideState).toHaveBeenLastCalledWith("closed");
+    } finally {
+      dispose();
+    }
+  });
+
+  it("never raises an OS prompt when a guide opens", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    const captureDirectory = mkdtempSync(join(tmpdir(), "synara-appsnap-guide-ax-"));
+    const guideChild = createFakeChildProcess();
+    const spawn = vi.fn().mockImplementation((_file: string, args: readonly string[]) => {
+      if (args.includes("--permission-guide")) return guideChild;
+      const requestChild = createFakeChildProcess();
+      setImmediate(() => {
+        requestChild.stdout.end(
+          `${JSON.stringify({ type: "permissions", accessibility: "denied" })}\n`,
+        );
+        requestChild.stderr.end();
+        requestChild.emit("close", 0, null);
+      });
+      return requestChild;
+    });
+    const manager = new DesktopAppSnapManager({
+      platform: "darwin",
+      helperPath: process.execPath,
+      captureDirectory,
+      excludedBundleId: SYNARA_DEVELOPMENT_BUNDLE_ID,
+      appDisplayName: "Synara Test",
+      appBundlePath: "/Applications/Synara Test.app",
+      spawn,
+      onState: vi.fn(),
+      onCaptured: vi.fn(),
+      onError: vi.fn(),
+      onPermissionGuideState: vi.fn(),
+    });
+    try {
+      manager.showPermissionGuide("accessibility");
+      await flushPromises();
+      expect(spawn).not.toHaveBeenCalledWith(
+        process.execPath,
+        ["--request-permissions", "--permission", "accessibility"],
+        expect.any(Object),
+      );
+      expect(spawn).toHaveBeenCalledWith(
+        process.execPath,
+        expect.arrayContaining(["--permission-guide", "--pane", "accessibility"]),
+        expect.any(Object),
+      );
+      const requestCalls = () =>
+        spawn.mock.calls.filter(([, args]) =>
+          (args as readonly string[]).includes("--request-permissions"),
+        );
+      expect(requestCalls()).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(800);
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(800);
+      await flushPromises();
+      expect(requestCalls()).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+      manager.dispose();
+      rmSync(captureDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("closes the guide when a fresh check sees the grant the coach cannot", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    const captureDirectory = mkdtempSync(join(tmpdir(), "synara-appsnap-guide-watch-"));
+    const guideChild = createFakeChildProcess();
+    const spawn = vi.fn().mockImplementation((_file: string, args: readonly string[]) => {
+      if (args.includes("--permission-guide")) return guideChild;
+      const checkChild = createFakeChildProcess();
+      setImmediate(() => {
+        checkChild.stdout.end(
+          `${JSON.stringify({ type: "permissions", accessibility: "granted" })}\n`,
+        );
+        checkChild.stderr.end();
+        checkChild.emit("close", 0, null);
+      });
+      return checkChild;
+    });
+    const onPermissionGuideState = vi.fn();
+    const manager = new DesktopAppSnapManager({
+      platform: "darwin",
+      helperPath: process.execPath,
+      captureDirectory,
+      excludedBundleId: SYNARA_DEVELOPMENT_BUNDLE_ID,
+      appDisplayName: "Synara Test",
+      appBundlePath: "/Applications/Synara Test.app",
+      spawn,
+      onState: vi.fn(),
+      onCaptured: vi.fn(),
+      onError: vi.fn(),
+      onPermissionGuideState,
+    });
+    try {
+      manager.showPermissionGuide("accessibility");
+      await flushPromises();
+      expect(onPermissionGuideState).not.toHaveBeenCalledWith("granted");
+      await vi.advanceTimersByTimeAsync(800);
+      await flushPromises();
+      await flushPromises();
+      expect(onPermissionGuideState).toHaveBeenCalledWith("granted");
+      expect(lastStdinLine(guideChild)).toBe("close");
+    } finally {
+      vi.useRealTimers();
+      manager.dispose();
+      rmSync(captureDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("skips overlapping watch ticks while a grant check is in flight", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    const captureDirectory = mkdtempSync(join(tmpdir(), "synara-appsnap-guide-dedup-"));
+    const guideChild = createFakeChildProcess();
+    const checkChildren: FakeChildProcess[] = [];
+    let releaseFirstCheck!: () => void;
+    const firstCheckGate = new Promise<void>((resolve) => {
+      releaseFirstCheck = resolve;
+    });
+    const spawn = vi.fn().mockImplementation((_file: string, args: readonly string[]) => {
+      if (args.includes("--permission-guide")) return guideChild;
+      const checkChild = createFakeChildProcess();
+      checkChildren.push(checkChild);
+      if (checkChildren.length === 1) {
+        void firstCheckGate.then(() => {
+          checkChild.stdout.end(
+            `${JSON.stringify({ type: "permissions", inputMonitoring: "denied" })}\n`,
+          );
+          checkChild.stderr.end();
+          checkChild.emit("close", 0, null);
+        });
+      } else {
+        setImmediate(() => {
+          checkChild.stdout.end(
+            `${JSON.stringify({ type: "permissions", inputMonitoring: "denied" })}\n`,
+          );
+          checkChild.stderr.end();
+          checkChild.emit("close", 0, null);
+        });
+      }
+      return checkChild;
+    });
+    const manager = new DesktopAppSnapManager({
+      platform: "darwin",
+      helperPath: process.execPath,
+      captureDirectory,
+      excludedBundleId: SYNARA_DEVELOPMENT_BUNDLE_ID,
+      appDisplayName: "Synara Test",
+      appBundlePath: "/Applications/Synara Test.app",
+      spawn,
+      onState: vi.fn(),
+      onCaptured: vi.fn(),
+      onError: vi.fn(),
+      onPermissionGuideState: vi.fn(),
+    });
+    try {
+      manager.showPermissionGuide("input-monitoring");
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(800);
+      await flushPromises();
+      expect(checkChildren).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(800);
+      await flushPromises();
+      expect(checkChildren).toHaveLength(1);
+      releaseFirstCheck();
+      await flushPromises();
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(800);
+      await flushPromises();
+      await flushPromises();
+      expect(checkChildren).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+      manager.dispose();
+      rmSync(captureDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("closes an ungranted guide after the 10-minute watch bound", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
+    });
+    const captureDirectory = mkdtempSync(join(tmpdir(), "synara-appsnap-guide-bound-"));
+    const guideChild = createFakeChildProcess();
+    const onState = vi.fn();
+    const spawn = vi.fn().mockImplementation((_file: string, args: readonly string[]) => {
+      if (args.includes("--permission-guide")) return guideChild;
+      const checkChild = createFakeChildProcess();
+      setImmediate(() => {
+        checkChild.stdout.end(
+          `${JSON.stringify({ type: "permissions", accessibility: "denied" })}\n`,
+        );
+        checkChild.stderr.end();
+        checkChild.emit("close", 0, null);
+      });
+      return checkChild;
+    });
+    const onPermissionGuideState = vi.fn();
+    const manager = new DesktopAppSnapManager({
+      platform: "darwin",
+      helperPath: process.execPath,
+      captureDirectory,
+      excludedBundleId: SYNARA_DEVELOPMENT_BUNDLE_ID,
+      appDisplayName: "Synara Test",
+      appBundlePath: "/Applications/Synara Test.app",
+      spawn,
+      onState,
+      onCaptured: vi.fn(),
+      onError: vi.fn(),
+      onPermissionGuideState,
+    });
+    try {
+      manager.showPermissionGuide("accessibility");
+      await flushPromises();
+      expect(onPermissionGuideState).not.toHaveBeenCalledWith("closed");
+      await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+      await flushPromises();
+      await flushPromises();
+      expect(onPermissionGuideState).toHaveBeenCalledWith("closed");
+      expect(lastStdinLine(guideChild)).toBe("close");
+      const closedCalls = onPermissionGuideState.mock.calls.filter(
+        ([state]) => state === "closed",
+      ).length;
+      await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+      await flushPromises();
+      expect(onPermissionGuideState.mock.calls.filter(([state]) => state === "closed").length).toBe(
+        closedCalls,
+      );
+    } finally {
+      vi.useRealTimers();
+      manager.dispose();
+      rmSync(captureDirectory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("AppSnap setup registration failures", () => {
+  const setupFailure = {
+    type: "error",
+    code: "permission_setup_identity_mismatch",
+    message:
+      "macOS is finding another copy of this app. Quit the other copies, then reopen the copy in Applications and try setup again.",
+  };
+
+  it("stops before opening Settings or a coach and preserves the error through passive refresh", async () => {
+    const captureDirectory = mkdtempSync(join(tmpdir(), "synara-appsnap-registration-"));
+    const calls: string[][] = [];
+    let registrationFails = true;
+    const spawn = vi.fn((_file: string, args: readonly string[]) => {
+      calls.push([...args]);
+      const child = createFakeChildProcess();
+      setImmediate(() => {
+        child.stdout.end(
+          `${JSON.stringify(args[0] === "--prepare-permission-setup" && registrationFails ? setupFailure : { type: "permissions", accessibility: "granted", inputMonitoring: "granted", screenRecording: "granted" })}\n`,
+        );
+        child.stderr.end();
+        child.emit("close", 0, null);
+      });
+      return child;
+    });
+    const openSettingsPane = vi.fn();
+    const onError = vi.fn();
+    const manager = new DesktopAppSnapManager({
+      platform: "darwin",
+      helperPath: process.execPath,
+      captureDirectory,
+      excludedBundleId: SYNARA_DEVELOPMENT_BUNDLE_ID,
+      appBundlePath: "/Applications/Synara Test.app",
+      appDisplayName: "Synara Test",
+      spawn: spawn as unknown as typeof ChildProcess.spawn,
+      openSettingsPane,
+      onState: vi.fn(),
+      onCaptured: vi.fn(),
+      onError,
+    });
+    try {
+      const failed = await manager.startPermissionSetup([
+        "accessibility",
+        "screenRecording",
+        "inputMonitoring",
+      ]);
+      expect(failed).toMatchObject({
+        status: "error",
+        message: setupFailure.message,
+        permissionSetupErrorCode: setupFailure.code,
+      });
+      expect(calls[0]).toEqual([
+        "--prepare-permission-setup",
+        "--permission",
+        "accessibility",
+        "--permission",
+        "screenRecording",
+        "--permission",
+        "inputMonitoring",
+        "--app-path",
+        "/Applications/Synara Test.app",
+      ]);
+      expect(openSettingsPane).not.toHaveBeenCalled();
+      expect(onError).toHaveBeenCalledWith(
+        expect.objectContaining({ code: setupFailure.code, message: setupFailure.message }),
+        true,
+      );
+      const refreshed = await manager.refreshState([
+        "accessibility",
+        "screenRecording",
+        "inputMonitoring",
+      ]);
+      expect(refreshed).toMatchObject({
+        status: "error",
+        message: setupFailure.message,
+        permissionSetupErrorCode: setupFailure.code,
+      });
+      expect(calls.map((args) => args[0])).toEqual([
+        "--prepare-permission-setup",
+        "--check-permissions",
+      ]);
+      await expect(
+        manager.startPermissionSetup(["accessibility", "screenRecording", "inputMonitoring"], {
+          throwOnFailure: true,
+        }),
+      ).rejects.toThrow(setupFailure.message);
+      registrationFails = false;
+      expect(
+        (
+          await manager.startPermissionSetup([
+            "accessibility",
+            "screenRecording",
+            "inputMonitoring",
+          ])
+        ).message,
+      ).toBeNull();
+      expect(manager.getState().permissionSetupErrorCode).toBeUndefined();
+      expect(openSettingsPane).not.toHaveBeenCalled();
+    } finally {
+      manager.dispose();
+      rmSync(captureDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("drains an exiting coach registration failure and cancels its poll", async () => {
+    vi.useFakeTimers();
+    const captureDirectory = mkdtempSync(join(tmpdir(), "synara-appsnap-coach-registration-"));
+    const child = createFakeChildProcess();
+    const spawn = vi.fn(() => child);
+    const onPermissionGuideState = vi.fn();
+    const onError = vi.fn();
+    const manager = new DesktopAppSnapManager({
+      platform: "darwin",
+      helperPath: process.execPath,
+      captureDirectory,
+      excludedBundleId: SYNARA_DEVELOPMENT_BUNDLE_ID,
+      appBundlePath: "/Applications/Synara Test.app",
+      appDisplayName: "Synara Test",
+      spawn: spawn as unknown as typeof ChildProcess.spawn,
+      onState: vi.fn(),
+      onCaptured: vi.fn(),
+      onError,
+      onPermissionGuideState,
+    });
+    try {
+      manager.showPermissionGuide("screen-recording");
+      child.emit("exit", 1, null);
+      child.stdout.end(`${JSON.stringify(setupFailure)}\n`);
+      child.stderr.end();
+      child.emit("close", 1, null);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(manager.getState()).toMatchObject({ status: "error", message: setupFailure.message });
+      expect(onPermissionGuideState).toHaveBeenLastCalledWith("closed");
+      expect(child.stdin.read()?.toString()).toBe("close\n");
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(onError).toHaveBeenCalledOnce();
+    } finally {
+      manager.dispose();
+      vi.useRealTimers();
+      rmSync(captureDirectory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("AppSnap permission setup sessions", () => {
+  function createSessionManager(state: {
+    accessibility: string;
+    screenRecording: string;
+    inputMonitoring: string;
+  }): {
+    manager: DesktopAppSnapManager;
+    guideChildren: FakeChildProcess[];
+    requests: string[];
+    openSettingsPane: Mock;
+    closeSettingsApp: Mock;
+    onPermissionGuideState: Mock;
+    dispose: () => void;
+  } {
+    const captureDirectory = mkdtempSync(join(tmpdir(), "synara-appsnap-session-"));
+    const guideChildren: FakeChildProcess[] = [];
+    const requests: string[] = [];
+    const openSettingsPane = vi.fn();
+    const closeSettingsApp = vi.fn();
+    const onPermissionGuideState = vi.fn();
+    const spawn = vi.fn().mockImplementation((_file: string, args: readonly string[]) => {
+      if (args.includes("--permission-guide")) {
+        const child = createFakeChildProcess();
+        guideChildren.push(child);
+        return child;
+      }
+      const child = createFakeChildProcess();
+      if (args.includes("--request-permissions")) requests.push(args.join(" "));
+      setImmediate(() => {
+        child.stdout.end(`${JSON.stringify({ type: "permissions", ...state })}\n`);
+        child.stderr.end();
+        child.emit("close", 0, null);
+      });
+      return child;
+    });
+    const manager = new DesktopAppSnapManager({
+      platform: "darwin",
+      helperPath: process.execPath,
+      captureDirectory,
+      excludedBundleId: SYNARA_DEVELOPMENT_BUNDLE_ID,
+      appDisplayName: "Synara Test",
+      appBundlePath: "/Applications/Synara Test.app",
+      spawn,
+      openSettingsPane,
+      closeSettingsApp,
+      onState: vi.fn(),
+      onCaptured: vi.fn(),
+      onError: vi.fn(),
+      onPermissionGuideState,
+    });
+    return {
+      manager,
+      guideChildren,
+      requests,
+      openSettingsPane,
+      closeSettingsApp,
+      onPermissionGuideState,
+      dispose: () => {
+        manager.dispose();
+        rmSync(captureDirectory, { recursive: true, force: true });
+      },
+    };
+  }
+
+  it("walks each missing pane in sequence with no OS prompt, then closes Settings", async () => {
+    const state = { accessibility: "denied", screenRecording: "denied", inputMonitoring: "denied" };
+    const { manager, guideChildren, requests, openSettingsPane, closeSettingsApp, dispose } =
+      createSessionManager(state);
+    try {
+      await manager.startPermissionSetup(["screenRecording", "accessibility", "screenRecording"]);
+      await flushPromises();
+      expect(openSettingsPane).toHaveBeenLastCalledWith("accessibility");
+      expect(requests).toEqual([]);
+      expect(guideChildren).toHaveLength(1);
+
+      state.accessibility = "granted";
+      await vi.waitFor(() => expect(guideChildren).toHaveLength(2), { timeout: 4000 });
+      expect(guideChildren[0]!.stdin.read()?.toString().trimEnd()).toBe("close");
+      expect(openSettingsPane).toHaveBeenLastCalledWith("screen-recording");
+      expect(requests).toEqual([]);
+
+      state.screenRecording = "granted";
+      await vi.waitFor(
+        () => expect(guideChildren[1]!.stdin.read()?.toString().trimEnd()).toBe("close"),
+        { timeout: 4000 },
+      );
+      await flushPromises();
+      expect(openSettingsPane).toHaveBeenCalledTimes(2);
+      expect(guideChildren).toHaveLength(2);
+      expect(closeSettingsApp).toHaveBeenCalledTimes(1);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("skips panes that are already granted", async () => {
+    const state = {
+      accessibility: "granted",
+      screenRecording: "denied",
+      inputMonitoring: "denied",
+    };
+    const { manager, guideChildren, requests, openSettingsPane, closeSettingsApp, dispose } =
+      createSessionManager(state);
+    try {
+      await manager.startPermissionSetup(["accessibility", "screenRecording"]);
+      await flushPromises();
+      expect(openSettingsPane).toHaveBeenCalledExactlyOnceWith("screen-recording");
+      expect(requests).toEqual([]);
+      expect(guideChildren).toHaveLength(1);
+      expect(closeSettingsApp).not.toHaveBeenCalled();
+    } finally {
+      dispose();
+    }
+  });
+
+  it("starts Computer's guide even when the separate AppSnap shortcut is unavailable", async () => {
+    const state = {
+      accessibility: "denied",
+      inputMonitoring: "granted",
+      screenRecording: "granted",
+    };
+    const { manager, openSettingsPane, dispose } = createSessionManager(state);
+    try {
+      await manager.setShortcut({ kind: "key-chord", modifier: "option", key: "KeyX" });
+      await manager.setEnabled(true);
+      await expect(
+        manager.startPermissionSetup(["accessibility", "screenRecording", "inputMonitoring"], {
+          throwOnFailure: true,
+        }),
+      ).resolves.toMatchObject({
+        status: "error",
+        message: expect.stringContaining("shortcut"),
+        accessibilityPermission: "denied",
+      });
+      expect(openSettingsPane).toHaveBeenCalledExactlyOnceWith("accessibility");
+    } finally {
+      dispose();
+    }
+  });
+
+  it("ends the session when the coach is dismissed instead of respawning", async () => {
+    const state = { accessibility: "denied", screenRecording: "denied", inputMonitoring: "denied" };
+    const { manager, guideChildren, requests, closeSettingsApp, onPermissionGuideState, dispose } =
+      createSessionManager(state);
+    try {
+      await manager.startPermissionSetup(["accessibility", "screenRecording"]);
+      await flushPromises();
+      expect(guideChildren).toHaveLength(1);
+      guideChildren[0]!.emit("exit", 0, null);
+      guideChildren[0]!.stdout.end();
+      guideChildren[0]!.stderr.end();
+      guideChildren[0]!.emit("close", 0, null);
+      await flushPromises();
+      await new Promise<void>((resolve) => setTimeout(resolve, 900));
+      expect(onPermissionGuideState).toHaveBeenLastCalledWith("closed");
+      expect(guideChildren).toHaveLength(1);
+      expect(requests).toEqual([]);
+      expect(closeSettingsApp).not.toHaveBeenCalled();
+    } finally {
+      dispose();
+    }
+  });
+
+  it("reports closed and ends the session when the guide helper fails to spawn", async () => {
+    const state = { accessibility: "denied", screenRecording: "denied", inputMonitoring: "denied" };
+    const { manager, guideChildren, requests, closeSettingsApp, onPermissionGuideState, dispose } =
+      createSessionManager(state);
+    try {
+      await manager.startPermissionSetup(["accessibility", "screenRecording"]);
+      await flushPromises();
+      expect(guideChildren).toHaveLength(1);
+      guideChildren[0]!.emit("error", new Error("spawn EACCES"));
+      await flushPromises();
+      await new Promise<void>((resolve) => setTimeout(resolve, 900));
+      expect(onPermissionGuideState).toHaveBeenLastCalledWith("closed");
+      expect(guideChildren).toHaveLength(1);
+      expect(requests).toEqual([]);
+      expect(closeSettingsApp).not.toHaveBeenCalled();
+    } finally {
+      dispose();
+    }
+  });
+
+  it("opens and closes nothing when every grant is already held", async () => {
+    const { manager, guideChildren, openSettingsPane, closeSettingsApp, dispose } =
+      createSessionManager({
+        accessibility: "granted",
+        screenRecording: "granted",
+        inputMonitoring: "granted",
+      });
+    try {
+      await manager.startPermissionSetup(["accessibility", "screenRecording"]);
+      await flushPromises();
+      expect(guideChildren).toHaveLength(0);
+      expect(openSettingsPane).not.toHaveBeenCalled();
+      expect(closeSettingsApp).not.toHaveBeenCalled();
+    } finally {
+      dispose();
+    }
+  });
+});
+
+describe("explicit AppSnap observation", () => {
+  it("captures while disabled without permission or manual callback side effects", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "synara-appsnap-request-"));
+    const child = createFakeChildProcess();
+    let outputDirectory = "";
+    const spawn = vi.fn((_file: string, args: readonly string[]) => {
+      outputDirectory = args[args.indexOf("--output-dir") + 1]!;
+      return child;
+    });
+    const onCaptured = vi.fn();
+    const onError = vi.fn();
+    const manager = new DesktopAppSnapManager({
+      platform: "darwin",
+      helperPath: "/fake/helper",
+      captureDirectory: directory,
+      excludedBundleId: "synara",
+      onState: vi.fn(),
+      onCaptured,
+      onError,
+      spawn: spawn as unknown as typeof ChildProcess.spawn,
+    });
+    try {
+      const capture = manager.captureCurrentApp("requested");
+      await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce());
+      expect(spawn.mock.calls[0]?.[1]).toContain("--external-trigger");
+      child.stdout.write('{"type":"ready"}\n');
+      expect(child.stdin.read()?.toString()).toBe("trigger\n");
+      const imagePath = join(outputDirectory, "capture.png");
+      writeFileSync(imagePath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0]));
+      child.stdout.write(
+        `${JSON.stringify({ type: "captured", id: "frame", path: imagePath, name: "capture.png", capturedAt: "2026-09-08T12:00:00Z", sourceAppName: "Preview" })}\n`,
+      );
+      await vi.waitFor(() => expect(child.kill).toHaveBeenCalledWith("SIGTERM"));
+      expect(FS.existsSync(outputDirectory)).toBe(true);
+      await expect(manager.captureCurrentApp("while-exiting")).rejects.toThrow("in progress");
+      child.emit("exit", 0, null);
+      await expect(capture).resolves.toMatchObject({ id: "frame", sourceAppName: "Preview" });
+      expect(manager.getState().enabled).toBe(false);
+      expect(onCaptured).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+      expect(child.kill).toHaveBeenCalledWith("SIGTERM");
+      expect(FS.existsSync(outputDirectory)).toBe(false);
+    } finally {
+      manager.dispose();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+  it("cancels only the matching request and rejects concurrent requests", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "synara-appsnap-cancel-"));
+    const child = createFakeChildProcess();
+    const spawn = vi.fn(() => child);
+    const manager = new DesktopAppSnapManager({
+      platform: "darwin",
+      helperPath: "/fake/helper",
+      captureDirectory: directory,
+      excludedBundleId: "synara",
+      onState: vi.fn(),
+      onCaptured: vi.fn(),
+      onError: vi.fn(),
+      spawn: spawn as unknown as typeof ChildProcess.spawn,
+    });
+    try {
+      const capture = manager.captureCurrentApp("cancel-me");
+      const rejected = expect(capture).rejects.toThrow("cancelled");
+      await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce());
+      await expect(manager.captureCurrentApp("second")).rejects.toThrow("in progress");
+      manager.cancelCapture("unrelated");
+      expect(child.kill).not.toHaveBeenCalled();
+      manager.cancelCapture("cancel-me");
+      await vi.waitFor(() => expect(child.kill).toHaveBeenCalledWith("SIGTERM"));
+      await expect(manager.captureCurrentApp("still-exiting")).rejects.toThrow("in progress");
+      child.emit("exit", null, "SIGTERM");
+      await rejected;
+      expect(child.kill).toHaveBeenCalledOnce();
+    } finally {
+      manager.dispose();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("AppSnap bounded helper shutdown", () => {
+  it("escalates only its owned helper and holds the request until exit", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "synara-appsnap-shutdown-"));
+    const child = createFakeChildProcess();
+    const spawn = vi.fn(() => child);
+    const manager = new DesktopAppSnapManager({
+      platform: "darwin",
+      helperPath: "/fake/helper",
+      captureDirectory: directory,
+      excludedBundleId: "synara",
+      onState: vi.fn(),
+      onCaptured: vi.fn(),
+      onError: vi.fn(),
+      spawn: spawn as unknown as typeof ChildProcess.spawn,
+    });
+    try {
+      const capture = manager.captureCurrentApp("shutdown");
+      const rejected = expect(capture).rejects.toThrow("cancelled");
+      await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce());
+      vi.useFakeTimers();
+      manager.cancelCapture("shutdown");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(child.kill).toHaveBeenCalledWith("SIGTERM");
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(child.kill).toHaveBeenLastCalledWith("SIGKILL");
+      await expect(manager.captureCurrentApp("blocked")).rejects.toThrow("in progress");
+      child.emit("exit", null, "SIGKILL");
+      await rejected;
+      expect(FS.readdirSync(directory)).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      manager.dispose();
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });

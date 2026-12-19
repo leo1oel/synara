@@ -40,7 +40,9 @@ describe("route Space synchronization", () => {
     const screen = await render(<RouteSpaceSyncFixture />);
 
     await page.getByRole("button").click();
-    await new Promise((resolve) => window.setTimeout(resolve, 1_600));
+    for (let frame = 0; frame < 2; frame += 1) {
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    }
 
     await expect.element(page.getByRole("button")).toHaveTextContent(selectedSpaceId);
     await screen.unmount();

@@ -1,11 +1,3 @@
-/**
- * CursorAcpSupport - helpers for Cursor ACP sessions and model selection.
- *
- * Owns spawn input construction, model picker flattening, and ACP config
- * mutations used by the Cursor provider adapter.
- *
- * @module CursorAcpSupport
- */
 import { type CursorModelOptions, type ProviderModelDescriptor } from "@synara/contracts";
 import { formatModelDisplayName, parseCursorCliReasoningEffort } from "@synara/shared/model";
 import { Effect, Layer, Schema, Scope, ServiceMap } from "effect";
@@ -31,6 +23,10 @@ import {
 export interface CursorAcpRuntimeCursorSettings {
   readonly apiEndpoint?: string;
   readonly binaryPath?: string;
+  readonly environment?: Readonly<Record<string, string>>;
+  readonly instanceId?: string;
+  readonly homeDir?: string;
+  readonly isolationRootDir?: string;
 }
 
 export const CURSOR_PARAMETERIZED_MODEL_PICKER_CAPABILITIES = {
@@ -45,11 +41,18 @@ export interface CursorAcpRuntimeInput extends Omit<
 > {
   readonly childProcessSpawner: ChildProcessSpawner.ChildProcessSpawner["Service"];
   readonly cursorSettings: CursorAcpRuntimeCursorSettings | null | undefined;
+  /**
+   * Whether the session may send `authenticate` (which opens Cursor's sign-in page)
+   * when setup reports auth-required. Background probes pass `false` so a signed-out
+   * account fails the probe instead of popping a browser; only a user-driven session
+   * keeps the default.
+   */
+  readonly allowInteractiveAuth?: boolean;
 }
 
 export interface CursorAcpModelSelectionErrorContext {
   readonly cause: AcpErrors.AcpError;
-  readonly step: "set-config-option" | "set-model";
+  readonly step: "read-config-options" | "set-config-option" | "set-model";
   readonly configId?: string;
 }
 
@@ -57,12 +60,10 @@ export interface CursorAcpModelSelectionNotice {
   readonly reason: "model-unavailable" | "model-rejected";
   readonly message: string;
   readonly requestedModel: string;
-  /** Model the session keeps running with, when one could be applied. */
   readonly appliedModel?: string;
   readonly cause?: AcpErrors.AcpError;
 }
 
-/** JSON-RPC invalid params: Cursor's answer to an unknown model value. */
 const CURSOR_INVALID_MODEL_ERROR_CODE = -32602;
 
 function isCursorModelRejection(cause: AcpErrors.AcpError): boolean {
@@ -99,11 +100,23 @@ export function buildCursorAcpSpawnInput(
     command: command.command,
     args: command.args,
     cwd,
-    // Keep ACP startup browserless without forcing CI/noninteractive flags onto user turns.
     env: buildProviderChildEnvironment({
       provider: "cursor",
-      overrides: CURSOR_AGENT_BROWSERLESS_ENV,
+      baseEnv: CURSOR_AGENT_BROWSERLESS_ENV,
     }),
+    providerEnvironment: {
+      driver: "cursor",
+      ...(cursorSettings?.instanceId !== undefined
+        ? { instanceId: cursorSettings.instanceId }
+        : {}),
+      ...(cursorSettings?.environment !== undefined
+        ? { environment: cursorSettings.environment }
+        : {}),
+      ...(cursorSettings?.homeDir !== undefined ? { homeDir: cursorSettings.homeDir } : {}),
+      ...(cursorSettings?.isolationRootDir !== undefined
+        ? { isolationRootDir: cursorSettings.isolationRootDir }
+        : {}),
+    },
   };
 }
 
@@ -129,6 +142,10 @@ export const makeCursorAcpRuntime = (
       AcpSessionRuntime.layer({
         ...input,
         spawn: buildCursorAcpSpawnInput(input.cursorSettings, input.cwd),
+        // Authenticate on demand only: always-auth makes cursor-agent re-open the
+        // OAuth login page on every session start (#1341); same pattern as Devin.
+        // Background probes never authenticate: the user signs in from the panel.
+        authPolicy: input.allowInteractiveAuth === false ? "never" : "on-demand",
         authMethodId: "cursor_login",
         authenticateMeta: { headless: true },
         clientCapabilities: CURSOR_PARAMETERIZED_MODEL_PICKER_CAPABILITIES,
@@ -420,15 +437,7 @@ export function parseCursorCliModelList(stdout: string): ReadonlyArray<ProviderM
   return models;
 }
 
-// ── ACP parameterized model discovery (cursor/list_available_models) ───
-//
-// The headless `cursor-agent models` CLI list pins every model to a single
-// context window, so it can't surface the 300k/1m (etc.) choice the native TUI
-// exposes. The richer per-model matrix lives behind the ACP extension method
-// `cursor/list_available_models`, which returns every model alongside its own
-// config options (context, effort/reasoning, thinking, fast). We project those
-// into ProviderModelDescriptors so the composer can offer the same selectors as
-// the built-in Claude models.
+// Headless `cursor-agent models` pins one context window; the richer matrix is behind ACP cursor/list_available_models.
 
 export const CURSOR_LIST_AVAILABLE_MODELS_METHOD = "cursor/list_available_models";
 
@@ -551,9 +560,6 @@ export function buildCursorAcpModelDescriptorsFromAvailableModels(
   return descriptors;
 }
 
-// Calls the Cursor ACP extension method and projects the response into model
-// descriptors. Decode failures surface as AcpError so the adapter can fall back
-// to the flat CLI list.
 export function fetchCursorAcpModelDescriptors(
   runtime: Pick<AcpSessionRuntimeShape, "request">,
   sessionId: string,
@@ -744,15 +750,6 @@ function cursorReasoningLabel(value: string): string {
   }
 }
 
-function cursorContextLabel(
-  value: string,
-  contextWindowOptions: NonNullable<ProviderModelDescriptor["contextWindowOptions"]>,
-): string {
-  return (
-    contextWindowOptions.find((option) => option.value === value)?.label ?? value.toUpperCase()
-  );
-}
-
 function isCursorEffortConfigOption(option: Acp.SessionConfigOption): boolean {
   const id = option.id.trim().toLowerCase();
   const name = option.name.trim().toLowerCase();
@@ -784,217 +781,6 @@ function isCursorContextConfigOption(option: Acp.SessionConfigOption): boolean {
   const id = option.id.trim().toLowerCase();
   const name = option.name.trim().toLowerCase();
   return id === "context" || id === "context_size" || name.includes("context");
-}
-
-function withCursorVariantName(
-  baseName: string,
-  effort: string | undefined,
-  defaultEffort: string | undefined,
-  contextWindow: string | undefined,
-  defaultContextWindow: string | undefined,
-  contextWindowOptions: NonNullable<ProviderModelDescriptor["contextWindowOptions"]>,
-  fastMode: boolean | undefined,
-): string {
-  const suffixes: Array<string> = [];
-  if (effort && effort !== defaultEffort) {
-    suffixes.push(cursorReasoningLabel(effort));
-  }
-  if (contextWindow && contextWindow !== defaultContextWindow) {
-    suffixes.push(cursorContextLabel(contextWindow, contextWindowOptions));
-  }
-  if (fastMode) {
-    suffixes.push("Fast");
-  }
-  return suffixes.length === 0 ? baseName : `${baseName} ${suffixes.join(" ")}`;
-}
-
-function buildCursorAcpModelDescriptor(input: {
-  readonly choice: CursorAcpModelChoice;
-  readonly slug: string;
-  readonly name: string;
-  readonly supportedReasoningEfforts: NonNullable<
-    ProviderModelDescriptor["supportedReasoningEfforts"]
-  >;
-  readonly defaultReasoningEffort?: string;
-  readonly contextWindowOptions: NonNullable<ProviderModelDescriptor["contextWindowOptions"]>;
-  readonly defaultContextWindow?: string;
-}): ProviderModelDescriptor {
-  return {
-    slug: input.slug,
-    name: input.name,
-    ...(input.choice.upstreamProviderId
-      ? { upstreamProviderId: input.choice.upstreamProviderId }
-      : {}),
-    ...(input.choice.upstreamProviderName
-      ? { upstreamProviderName: input.choice.upstreamProviderName }
-      : {}),
-    ...(input.supportedReasoningEfforts.length > 0 && input.defaultReasoningEffort
-      ? {
-          supportedReasoningEfforts: input.supportedReasoningEfforts,
-          defaultReasoningEffort: input.defaultReasoningEffort,
-        }
-      : {}),
-    ...(input.contextWindowOptions.length > 0 && input.defaultContextWindow
-      ? {
-          contextWindowOptions: input.contextWindowOptions.map((option) => ({
-            value: option.value,
-            label: option.label,
-            ...(option.value === input.defaultContextWindow ? { isDefault: true as const } : {}),
-          })),
-          defaultContextWindow: input.defaultContextWindow,
-        }
-      : {}),
-  };
-}
-
-function expandCursorParameterizedModelDescriptors(input: {
-  readonly choice: CursorAcpModelChoice;
-  readonly supportedReasoningEfforts: NonNullable<
-    ProviderModelDescriptor["supportedReasoningEfforts"]
-  >;
-  readonly defaultReasoningEffort?: string;
-  readonly contextWindowOptions: NonNullable<ProviderModelDescriptor["contextWindowOptions"]>;
-  readonly defaultContextWindow?: string;
-}): ReadonlyArray<ProviderModelDescriptor> {
-  const params = cursorModelParametersToObject(input.choice.slug);
-  const reasoningKey =
-    params.reasoning !== undefined ? "reasoning" : params.effort !== undefined ? "effort" : null;
-  const parameterReasoningEffort = normalizeCursorReasoningValue(
-    reasoningKey ? params[reasoningKey] : undefined,
-  );
-  const parameterContextWindow = params.context;
-  const hasFastParameter = params.fast !== undefined;
-  const canExpandReasoning = Boolean(reasoningKey && input.supportedReasoningEfforts.length > 0);
-  const canExpandContext = Boolean(parameterContextWindow && input.contextWindowOptions.length > 1);
-  const canExpandFast = hasFastParameter;
-
-  if (!canExpandReasoning && !canExpandContext && !canExpandFast) {
-    return [
-      buildCursorAcpModelDescriptor({
-        choice: input.choice,
-        slug: input.choice.slug,
-        name: input.choice.name,
-        supportedReasoningEfforts: input.supportedReasoningEfforts,
-        ...(parameterReasoningEffort ? { defaultReasoningEffort: parameterReasoningEffort } : {}),
-        contextWindowOptions: input.contextWindowOptions,
-        ...(parameterContextWindow ? { defaultContextWindow: parameterContextWindow } : {}),
-      }),
-    ];
-  }
-
-  const baseModel = stripCursorParameterizedSuffix(input.choice.slug);
-  const reasoningValues = canExpandReasoning
-    ? input.supportedReasoningEfforts.map((effort) => effort.value)
-    : [parameterReasoningEffort].filter((value): value is string => Boolean(value));
-  const contextValues = canExpandContext
-    ? input.contextWindowOptions.map((contextWindow) => contextWindow.value)
-    : [parameterContextWindow].filter((value): value is string => Boolean(value));
-  const fastValues = canExpandFast ? [false, true] : [undefined];
-  const variantDefaultEffort = parameterReasoningEffort ?? input.defaultReasoningEffort;
-  const variantDefaultContextWindow = parameterContextWindow ?? input.defaultContextWindow;
-  const descriptors: Array<ProviderModelDescriptor> = [];
-  const seen = new Set<string>();
-
-  for (const effort of reasoningValues.length > 0 ? reasoningValues : [undefined]) {
-    for (const contextWindow of contextValues.length > 0 ? contextValues : [undefined]) {
-      for (const fastMode of fastValues) {
-        const variantParams = { ...params };
-        if (reasoningKey && effort) {
-          variantParams[reasoningKey] = cursorReasoningParameterValue(effort);
-        }
-        if (contextWindow) {
-          variantParams.context = contextWindow;
-        }
-        if (fastMode !== undefined) {
-          variantParams.fast = String(fastMode);
-        }
-        const slug = buildCursorParameterizedModelSlug(baseModel, variantParams);
-        if (seen.has(slug)) {
-          continue;
-        }
-        seen.add(slug);
-        descriptors.push(
-          buildCursorAcpModelDescriptor({
-            choice: input.choice,
-            slug,
-            name: withCursorVariantName(
-              input.choice.name,
-              effort,
-              variantDefaultEffort,
-              contextWindow,
-              variantDefaultContextWindow,
-              input.contextWindowOptions,
-              fastMode,
-            ),
-            supportedReasoningEfforts: [],
-            contextWindowOptions: [],
-          }),
-        );
-      }
-    }
-  }
-
-  return descriptors;
-}
-
-export function buildCursorAcpModelDescriptors(
-  configOptions: ReadonlyArray<Acp.SessionConfigOption>,
-): ReadonlyArray<ProviderModelDescriptor> {
-  const choices = flattenCursorAcpModelChoices(configOptions);
-  if (choices.length === 0) {
-    return [];
-  }
-
-  const effortOption = findCursorEffortConfigOption(configOptions);
-  const supportedReasoningEfforts =
-    effortOption?.type === "select"
-      ? flattenSessionConfigSelectOptions(effortOption).flatMap((entry) => {
-          const value = normalizeCursorReasoningValue(entry.value);
-          if (!value) {
-            return [];
-          }
-          return [
-            {
-              value,
-              label: entry.name || value,
-            },
-          ];
-        })
-      : [];
-  const defaultReasoningEffort =
-    effortOption?.type === "select"
-      ? normalizeCursorReasoningValue(effortOption.currentValue)
-      : undefined;
-  const contextOption = configOptions.find(
-    (option) => option.category === "model_config" && isCursorContextConfigOption(option),
-  );
-  const contextWindowOptions =
-    contextOption?.type === "select"
-      ? flattenSessionConfigSelectOptions(contextOption).map((entry) => ({
-          value: entry.value,
-          label: entry.name || entry.value,
-          ...(contextOption.currentValue === entry.value ? { isDefault: true as const } : {}),
-        }))
-      : [];
-  const defaultContextWindow = contextWindowOptions.find((option) => option.isDefault)?.value;
-
-  const descriptors = choices.flatMap((choice) =>
-    expandCursorParameterizedModelDescriptors({
-      choice,
-      supportedReasoningEfforts,
-      ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
-      contextWindowOptions,
-      ...(defaultContextWindow ? { defaultContextWindow } : {}),
-    }),
-  );
-  const seen = new Set<string>();
-  return descriptors.filter((descriptor) => {
-    if (seen.has(descriptor.slug)) {
-      return false;
-    }
-    seen.add(descriptor.slug);
-    return true;
-  });
 }
 
 function toConfigValue(
@@ -1050,7 +836,6 @@ function resolveCursorChoiceParameterValue(input: {
   readonly key: string;
   readonly requestedValue: string;
 }): string | undefined {
-  // Match ACP's own parameter spelling so xhigh/extra-high variants remain valid.
   let sawParameterizedChoice = false;
   for (const choice of input.choices) {
     if (!cursorChoiceMatchesBase(choice, input.baseModel)) {
@@ -1068,6 +853,18 @@ function resolveCursorChoiceParameterValue(input: {
   return sawParameterizedChoice ? undefined : input.requestedValue;
 }
 
+function cursorBooleanParameterExposed(
+  choices: ReadonlyArray<CursorAcpModelChoice>,
+  baseModel: string,
+  parameterKey: string,
+): boolean {
+  return choices.some(
+    (choice) =>
+      cursorChoiceMatchesBase(choice, baseModel) &&
+      parseCursorModelParameters(choice.slug).has(parameterKey),
+  );
+}
+
 function cursorModelOptionValueSupported(input: {
   readonly configOptions: ReadonlyArray<Acp.SessionConfigOption>;
   readonly choices: ReadonlyArray<CursorAcpModelChoice>;
@@ -1081,11 +878,11 @@ function cursorModelOptionValueSupported(input: {
     return toConfigValue(option, input.value) !== undefined;
   }
   if (typeof input.value === "boolean") {
-    if (
-      input.value === false &&
-      (input.parameterKey === "fast" || input.parameterKey === "thinking")
-    ) {
-      return true;
+    if (input.parameterKey === "fast" || input.parameterKey === "thinking") {
+      return (
+        input.value === false ||
+        cursorBooleanParameterExposed(input.choices, input.baseModel, input.parameterKey)
+      );
     }
     return (
       resolveCursorChoiceParameterValue({
@@ -1112,7 +909,6 @@ function normalizeCursorAcpRuntimeOptions(input: {
   readonly baseModel: string;
   readonly options: CursorModelOptions | null | undefined;
 }): CursorModelOptions | undefined {
-  // Runtime choices are authoritative; persisted traits can outlive Cursor's model matrix.
   if (!input.options) {
     return undefined;
   }
@@ -1185,7 +981,6 @@ function collectCursorAcpConfigUpdates(
   configOptions: ReadonlyArray<Acp.SessionConfigOption>,
   options: CursorModelOptions | null | undefined,
 ): ReadonlyArray<{ readonly configId: string; readonly value: string | boolean }> {
-  if (!options) return [];
   const updates: Array<{ readonly configId: string; readonly value: string | boolean }> = [];
   const pushUpdate = (
     aliases: ReadonlyArray<string>,
@@ -1199,10 +994,11 @@ function collectCursorAcpConfigUpdates(
     updates.push({ configId: option.id, value: configValue });
   };
 
-  pushUpdate(["effort", "reasoning", "thought level"], options.reasoningEffort);
-  pushUpdate(["context", "context size", "context window"], options.contextWindow);
-  pushUpdate(["fast", "fast mode"], options.fastMode);
-  pushUpdate(["thinking"], options.thinking);
+  // The composer treats fast as off unless fastMode is true, so default it explicitly; apply effort last (fast variants default lower).
+  pushUpdate(["fast", "fast mode"], options?.fastMode ?? false);
+  pushUpdate(["thinking"], options?.thinking);
+  pushUpdate(["context", "context size", "context window"], options?.contextWindow);
+  pushUpdate(["effort", "reasoning", "thought level"], options?.reasoningEffort);
   return updates;
 }
 
@@ -1239,6 +1035,44 @@ function mergeCursorModelOptions(
     ...(override ?? {}),
   };
   return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+function defaultCursorReasoningEffortForBaseModel(baseModel: string): string | undefined {
+  const lower = stripCursorParameterizedSuffix(baseModel).toLowerCase();
+  if (lower.includes("gpt") || lower.includes("codex")) {
+    return "medium";
+  }
+  if (lower.includes("claude") || lower.includes("grok")) {
+    return "high";
+  }
+  return undefined;
+}
+
+function withCursorDefaultReasoningEffort(
+  baseModel: string,
+  options: CursorModelOptions | undefined,
+): CursorModelOptions | undefined {
+  if (!options || options.reasoningEffort || options.fastMode === undefined) {
+    return options;
+  }
+  const defaultEffort = defaultCursorReasoningEffortForBaseModel(baseModel);
+  return defaultEffort ? { ...options, reasoningEffort: defaultEffort } : options;
+}
+
+function withCursorFastModeDefault(
+  choices: ReadonlyArray<CursorAcpModelChoice>,
+  baseModel: string,
+  options: CursorModelOptions | undefined,
+): CursorModelOptions | undefined {
+  if (options?.fastMode !== undefined) {
+    return options;
+  }
+  const exposesFastParameter = choices.some(
+    (choice) =>
+      cursorChoiceMatchesBase(choice, baseModel) &&
+      parseCursorModelParameters(choice.slug).has("fast"),
+  );
+  return exposesFastParameter ? { ...(options ?? {}), fastMode: false } : options;
 }
 
 function cursorModelParametersEqualExceptFast(left: string, right: string): boolean {
@@ -1279,7 +1113,8 @@ function cursorModelChoiceSupportsRequestedParameters(choice: string, requested:
     if (choiceValue === requestedValue) {
       continue;
     }
-    if ((key === "fast" || key === "thinking") && requestedValue === "false") {
+    // Thinking-off is often omitted from advertised slugs, so thinking=false may match true; fast must not, as slugs bake in fast=true.
+    if (key === "thinking" && requestedValue === "false") {
       continue;
     }
     return false;
@@ -1305,8 +1140,6 @@ function resolveCursorAutoModelValue(
   );
 }
 
-// The session's own selection is the safest degrade target; the agent's default
-// ("auto") is the last resort. Both are session-advertised by construction.
 function resolveCursorSessionModelValue(
   configOptions: ReadonlyArray<Acp.SessionConfigOption>,
   choices: ReadonlyArray<CursorAcpModelChoice>,
@@ -1320,7 +1153,6 @@ function resolveCursorSessionModelValue(
 }
 
 type CursorAcpModelSelectionOutcome =
-  /** Nothing to apply: no model requested, or the agent picks it ("auto"). */
   | { readonly _tag: "None" }
   | { readonly _tag: "Resolved"; readonly value: string }
   | { readonly _tag: "Fallback"; readonly value: string; readonly requested: string }
@@ -1343,10 +1175,6 @@ function resolveCursorAcpModelSelection(
   }
 
   const exactChoice = choices.find((choice) => choice.slug === trimmed);
-  if (exactChoice) {
-    return { _tag: "Resolved", value: exactChoice.slug };
-  }
-
   const baseModel = resolveCursorAcpBaseModelId(trimmed);
   if (baseModel === "auto") {
     return { _tag: "None" };
@@ -1354,6 +1182,7 @@ function resolveCursorAcpModelSelection(
   const cliBaseModel = normalizeCursorCliBaseModelId(baseModel);
 
   const acpModelValue =
+    exactChoice?.slug ??
     choices.find((choice) => choice.slug === baseModel)?.slug ??
     choices.find((choice) => resolveCursorAcpBaseModelId(choice.slug) === baseModel)?.slug ??
     choices.find((choice) => resolveCursorAcpBaseModelId(choice.slug) === cliBaseModel)?.slug ??
@@ -1374,17 +1203,22 @@ function resolveCursorAcpModelSelection(
     return { _tag: "Resolved", value: resolvedModel };
   }
 
-  const relaxedMatch =
-    findCursorModelChoiceIgnoringFast(choices, resolvedModel) ??
-    findCursorModelChoiceWithSupportedParameters(choices, resolvedModel);
+  const relaxedIgnoringFast = findCursorModelChoiceIgnoringFast(choices, resolvedModel);
+  if (relaxedIgnoringFast) {
+    const hasFastConfig = findCursorFastConfigOption(configOptions) !== undefined;
+    const requestedFast = parseCursorModelParameters(resolvedModel).get("fast");
+    const advertisedFast = parseCursorModelParameters(relaxedIgnoringFast).get("fast");
+    // Without a dedicated fast config option, substituting the advertised slug would keep the fast value Cursor baked in.
+    if (hasFastConfig || requestedFast === advertisedFast) {
+      return { _tag: "Resolved", value: relaxedIgnoringFast };
+    }
+  }
+  const relaxedMatch = findCursorModelChoiceWithSupportedParameters(choices, resolvedModel);
   if (relaxedMatch) {
     return { _tag: "Resolved", value: relaxedMatch };
   }
 
-  // Parameterized ids ("model[context=1m,effort=high]") are accepted even though
-  // only base ids are advertised, so a parameterized value whose base is
-  // advertised still passes through. An unadvertised base never does: Cursor
-  // rejects it with -32602 and that used to abort the whole session start.
+  // Parameterized ids pass when their base is advertised; Cursor rejects an unadvertised base with -32602.
   const resolvedBase = stripCursorParameterizedSuffix(resolvedModel);
   if (choices.some((choice) => stripCursorParameterizedSuffix(choice.slug) === resolvedBase)) {
     return { _tag: "Resolved", value: resolvedModel };
@@ -1429,33 +1263,55 @@ function makeCursorRejectedModelNotice(
   };
 }
 
+function resolveCursorMergedSessionOptions(input: {
+  readonly configOptions: ReadonlyArray<Acp.SessionConfigOption>;
+  readonly choices: ReadonlyArray<CursorAcpModelChoice>;
+  readonly baseModel: string;
+  readonly model: string | null | undefined;
+  readonly options: CursorModelOptions | null | undefined;
+}): CursorModelOptions | undefined {
+  const runtimeSafeOptions = normalizeCursorAcpRuntimeOptions({
+    configOptions: input.configOptions,
+    choices: input.choices,
+    baseModel: input.baseModel,
+    options: mergeCursorModelOptions(
+      cursorModelOptionsFromModelParameters(input.model),
+      input.options,
+    ),
+  });
+  return withCursorDefaultReasoningEffort(
+    input.baseModel,
+    withCursorFastModeDefault(
+      input.choices,
+      input.baseModel,
+      mergeCursorModelOptions(cursorModelOptionsFromCliModelId(input.model), runtimeSafeOptions),
+    ),
+  );
+}
+
 export function applyCursorAcpModelSelection<E>(input: {
   readonly runtime: CursorAcpModelSelectionRuntime;
   readonly model: string | null | undefined;
   readonly options: CursorModelOptions | null | undefined;
   readonly mapError: (context: CursorAcpModelSelectionErrorContext) => E;
-  /** Model selection must degrade, never abort the session; notices go here. */
   readonly onNotice?: (notice: CursorAcpModelSelectionNotice) => Effect.Effect<void>;
 }): Effect.Effect<void, E> {
   const notify = (notice: CursorAcpModelSelectionNotice): Effect.Effect<void> =>
     input.onNotice ? input.onNotice(notice) : Effect.void;
+  const readConfigOptions = input.runtime.getConfigOptions.pipe(
+    Effect.mapError((cause) => input.mapError({ cause, step: "read-config-options" })),
+  );
   return Effect.gen(function* () {
-    const initialConfigOptions = yield* input.runtime.getConfigOptions;
+    const initialConfigOptions = yield* readConfigOptions;
     const choices = flattenCursorAcpModelChoices(initialConfigOptions);
     const baseModel = resolveCursorAcpBaseModelId(input.model);
-    const runtimeSafeOptions = normalizeCursorAcpRuntimeOptions({
+    const mergedOptions = resolveCursorMergedSessionOptions({
       configOptions: initialConfigOptions,
       choices,
       baseModel,
-      options: mergeCursorModelOptions(
-        cursorModelOptionsFromModelParameters(input.model),
-        input.options,
-      ),
+      model: input.model,
+      options: input.options,
     });
-    const mergedOptions = mergeCursorModelOptions(
-      cursorModelOptionsFromCliModelId(input.model),
-      runtimeSafeOptions,
-    );
     const selection = resolveCursorAcpModelSelection(
       initialConfigOptions,
       input.model,
@@ -1464,13 +1320,16 @@ export function applyCursorAcpModelSelection<E>(input: {
     if (selection._tag === "Fallback" || selection._tag === "Unavailable") {
       yield* notify(makeCursorUnavailableModelNotice(selection));
     }
+    let shouldApplyRequestedOptions = selection._tag === "None";
     if (selection._tag === "Resolved" || selection._tag === "Fallback") {
       const modelValue = selection.value;
-      yield* input.runtime.setModel(modelValue).pipe(
-        Effect.asVoid,
+      const modelApplied = yield* input.runtime.setModel(modelValue).pipe(
+        Effect.as(true),
         Effect.catch((cause) =>
           isCursorModelRejection(cause)
-            ? notify(makeCursorRejectedModelNotice(input.model, modelValue, cause))
+            ? notify(makeCursorRejectedModelNotice(input.model, modelValue, cause)).pipe(
+                Effect.as(false),
+              )
             : Effect.fail(
                 input.mapError({
                   cause,
@@ -1479,12 +1338,24 @@ export function applyCursorAcpModelSelection<E>(input: {
               ),
         ),
       );
+      shouldApplyRequestedOptions = selection._tag === "Resolved" && modelApplied;
     }
 
-    const configUpdates = collectCursorAcpConfigUpdates(
-      yield* input.runtime.getConfigOptions,
-      mergedOptions,
-    );
+    if (!shouldApplyRequestedOptions) {
+      return;
+    }
+
+    // Re-read after setModel: Auto often has no fast/effort options until GPT/Grok's dedicated toggles appear.
+    const appliedConfigOptions = yield* readConfigOptions;
+    const appliedChoices = flattenCursorAcpModelChoices(appliedConfigOptions);
+    const appliedOptions = resolveCursorMergedSessionOptions({
+      configOptions: appliedConfigOptions,
+      choices: appliedChoices,
+      baseModel,
+      model: input.model,
+      options: input.options,
+    });
+    const configUpdates = collectCursorAcpConfigUpdates(appliedConfigOptions, appliedOptions);
     for (const update of configUpdates) {
       yield* input.runtime.setConfigOption(update.configId, update.value).pipe(
         Effect.mapError((cause) =>

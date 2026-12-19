@@ -2,20 +2,47 @@ import { describe, expect, it } from "vitest";
 import { Schema } from "effect";
 
 import {
+  PullRequestActor,
+  PullRequestCommit,
+  PullRequestCommitAuthor,
   PullRequestCommentInput,
+  PullRequestEditTitleInput,
+  PullRequestActionResult,
   PullRequestDetail,
   PullRequestListEntry,
-  PullRequestReviewRequestCountResult,
-  PullRequestSetPinnedInput,
 } from "./pullRequests";
 
 const decodeListEntry = Schema.decodeUnknownSync(PullRequestListEntry);
 const decodeDetail = Schema.decodeUnknownSync(PullRequestDetail);
 const decodeCommentInput = Schema.decodeUnknownSync(PullRequestCommentInput);
-const decodeSetPinnedInput = Schema.decodeUnknownSync(PullRequestSetPinnedInput);
-const decodeReviewRequestCountResult = Schema.decodeUnknownSync(
-  PullRequestReviewRequestCountResult,
-);
+const decodeEditTitleInput = Schema.decodeUnknownSync(PullRequestEditTitleInput);
+const decodeActionResult = Schema.decodeUnknownSync(PullRequestActionResult);
+
+describe("PullRequestCommitAuthor", () => {
+  const decodeAuthor = Schema.decodeUnknownSync(PullRequestCommitAuthor);
+  const localAuthor = {
+    login: null,
+    name: "Local author",
+    avatarUrl: null,
+    url: null,
+  };
+
+  it("preserves name-only authors through the commit wire contract", () => {
+    const commit = Schema.decodeUnknownSync(PullRequestCommit)({
+      oid: "abc123",
+      messageHeadline: "Keep local author",
+      messageBody: "",
+      committedDate: "2026-09-08T13:18:37Z",
+      authors: [localAuthor],
+    });
+    expect(commit.authors).toEqual([localAuthor]);
+    expect(() => Schema.decodeUnknownSync(PullRequestActor)(localAuthor)).toThrow();
+  });
+
+  it.each(["", "   ", 123])("rejects invalid login %j", (login) => {
+    expect(() => decodeAuthor({ ...localAuthor, login })).toThrow();
+  });
+});
 
 function listEntry() {
   return {
@@ -42,11 +69,18 @@ function listEntry() {
 
 describe("PullRequestListEntry", () => {
   it("defaults legacy payloads missing pin and mergeability metadata", () => {
-    // The fixture deliberately omits both fields — this is what an older server sends.
     const decoded = decodeListEntry(listEntry());
     expect(decoded.isPinned).toBe(false);
     expect(decoded.projectContexts).toEqual([]);
     expect(decoded.mergeability).toBe("unknown");
+    expect(decoded.stack).toBeNull();
+    expect(decoded.commentCount).toBe(0);
+    expect(decoded.assignees).toEqual([]);
+    expect(decoded.viewerInvolvement).toEqual({
+      authored: false,
+      assigned: false,
+      involved: false,
+    });
     expect(
       decodeListEntry({ ...listEntry(), isPinned: true, mergeability: "conflicting" }),
     ).toMatchObject({ isPinned: true, mergeability: "conflicting" });
@@ -96,6 +130,24 @@ describe("PullRequestDetail", () => {
     });
 
     expect(decoded.mergeability).toBe("unknown");
+    expect(decoded.stack).toBeNull();
+    expect(decoded.stackMetadataIncomplete).toBe(false);
+    expect(
+      decodeDetail({ ...decoded, stackMetadataIncomplete: true }).stackMetadataIncomplete,
+    ).toBe(true);
+  });
+});
+
+describe("PullRequestActionResult", () => {
+  it("defaults old mutation acknowledgements to no merge outcome", () => {
+    expect(
+      decodeActionResult({
+        projectId: "project-1",
+        repository: "acme/widgets",
+        number: 42,
+        workspaceRoot: "/workspace/project-one",
+      }).mergeOutcome,
+    ).toBeNull();
   });
 });
 
@@ -112,31 +164,20 @@ describe("PullRequestCommentInput", () => {
   });
 });
 
-describe("PullRequestSetPinnedInput", () => {
-  it("decodes a project-scoped idempotent pin setter", () => {
-    expect(
-      decodeSetPinnedInput({
-        projectId: "project-1",
-        repository: "acme/widgets",
-        number: 42,
-        isPinned: true,
-      }),
-    ).toEqual({
-      projectId: "project-1",
-      repository: "acme/widgets",
-      number: 42,
-      isPinned: true,
-    });
-  });
-});
+describe("PullRequestEditTitleInput", () => {
+  const base = {
+    projectId: "project-1",
+    repository: "acme/widgets",
+    number: 42,
+  } as const;
 
-describe("PullRequestReviewRequestCountResult", () => {
-  it("requires a non-negative count and explicit completeness", () => {
-    expect(decodeReviewRequestCountResult({ count: 2, incomplete: true })).toEqual({
-      count: 2,
-      incomplete: true,
-    });
-    expect(() => decodeReviewRequestCountResult({ count: -1, incomplete: false })).toThrow();
-    expect(() => decodeReviewRequestCountResult({ count: 2 })).toThrow();
+  it("trims the title and accepts GitHub's maximum length", () => {
+    expect(decodeEditTitleInput({ ...base, title: "  Ship it  " }).title).toBe("Ship it");
+    expect(decodeEditTitleInput({ ...base, title: "x".repeat(256) }).title).toHaveLength(256);
+  });
+
+  it("rejects an empty title and one past GitHub's limit", () => {
+    expect(() => decodeEditTitleInput({ ...base, title: "   " })).toThrow();
+    expect(() => decodeEditTitleInput({ ...base, title: "x".repeat(257) })).toThrow();
   });
 });

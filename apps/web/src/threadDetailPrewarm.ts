@@ -1,8 +1,3 @@
-// FILE: threadDetailPrewarm.ts
-// Purpose: Short-lived thread-detail subscription prewarm controller for navigation intent.
-// Layer: Web subscription utility
-// Exports: Pure controller factory plus a React hook backed by thread-detail retention.
-
 import type { ThreadId } from "@synara/contracts";
 import { useEffect, useRef } from "react";
 import { hasThreadDetailResumeCursor } from "./threadDetailResumeCursors";
@@ -12,7 +7,7 @@ export const THREAD_DETAIL_PREWARM_RELEASE_MS = 10_000;
 export const THREAD_DETAIL_PREWARM_LIMIT = 5;
 
 type TimeoutHandle = ReturnType<typeof setTimeout>;
-type RetainThreadDetailSubscription = (threadId: ThreadId) => () => void;
+type RetainThreadDetailSubscription = typeof retainThreadDetailSubscription;
 
 interface ThreadDetailPrewarmClock {
   setTimeout(callback: () => void, delayMs: number): TimeoutHandle;
@@ -26,6 +21,7 @@ interface RetainedThreadPrewarmEntry {
 
 export interface ThreadDetailPrewarmController {
   prewarmThreadDetail(threadId: ThreadId): void;
+  prewarmThreadDetailForActivation(threadId: ThreadId): void;
   prewarmThreadDetails(threadIds: readonly ThreadId[]): void;
   dispose(): void;
 }
@@ -56,8 +52,7 @@ function uniqueEligibleThreadIds(
       continue;
     }
     seenThreadIds.add(threadId);
-    // Eligibility filters before the limit: ineligible (cold) threads must not
-    // consume prewarm slots that a cached thread later in the list could use.
+    // Filter eligibility before the limit so cold threads do not consume slots a later cached thread could use.
     if (!isEligible(threadId)) {
       continue;
     }
@@ -75,14 +70,13 @@ export function createThreadDetailPrewarmController(
 ): ThreadDetailPrewarmController {
   const retainThreadDetail =
     options.retainThreadDetailSubscription ?? retainThreadDetailSubscription;
-  // A speculative prewarm subscription is only cheap when it resumes from a
-  // cursor: without cached detail it would open a full-history snapshot stream
-  // and compete with real navigation for the per-client thread-stream budget.
+  // A prewarm is only cheap when it resumes from a cursor; a cold one opens a full-history stream competing with navigation.
   const canPrewarmThreadDetail = options.canPrewarmThreadDetail ?? hasThreadDetailResumeCursor;
   const releaseMs = options.releaseMs ?? THREAD_DETAIL_PREWARM_RELEASE_MS;
   const maxRetainedThreads = options.maxRetainedThreads ?? THREAD_DETAIL_PREWARM_LIMIT;
   const clock = options.clock ?? DEFAULT_CLOCK;
   const retainedThreadById = new Map<ThreadId, RetainedThreadPrewarmEntry>();
+  let coldActivationThreadId: ThreadId | null = null;
 
   const releaseThread = (threadId: ThreadId) => {
     const entry = retainedThreadById.get(threadId);
@@ -92,6 +86,7 @@ export function createThreadDetailPrewarmController(
     clock.clearTimeout(entry.timeoutId);
     entry.release();
     retainedThreadById.delete(threadId);
+    if (coldActivationThreadId === threadId) coldActivationThreadId = null;
   };
 
   const prewarmThreadDetail = (threadId: ThreadId) => {
@@ -99,11 +94,31 @@ export function createThreadDetailPrewarmController(
     if (!existing && !canPrewarmThreadDetail(threadId)) {
       return;
     }
+    retainThread(threadId, existing);
+  };
+
+  const prewarmThreadDetailForActivation = (threadId: ThreadId) => {
+    const existing = retainedThreadById.get(threadId);
+    if (existing || canPrewarmThreadDetail(threadId)) {
+      retainThread(threadId, existing);
+      return;
+    }
+    // Hold one speculative cold snapshot subscription at a time so bursts of presses cannot fan out streams.
+    if (coldActivationThreadId !== null) releaseThread(coldActivationThreadId);
+    retainThread(threadId, undefined, { speculative: true });
+    coldActivationThreadId = threadId;
+  };
+
+  const retainThread = (
+    threadId: ThreadId,
+    existing: RetainedThreadPrewarmEntry | undefined,
+    options?: Parameters<RetainThreadDetailSubscription>[1],
+  ) => {
     if (existing) {
       clock.clearTimeout(existing.timeoutId);
     }
 
-    const release = existing?.release ?? retainThreadDetail(threadId);
+    const release = existing?.release ?? retainThreadDetail(threadId, options);
     const timeoutId = clock.setTimeout(() => {
       const current = retainedThreadById.get(threadId);
       if (!current || current.release !== release) {
@@ -111,6 +126,7 @@ export function createThreadDetailPrewarmController(
       }
       current.release();
       retainedThreadById.delete(threadId);
+      if (coldActivationThreadId === threadId) coldActivationThreadId = null;
     }, releaseMs);
 
     retainedThreadById.set(threadId, { release, timeoutId });
@@ -118,12 +134,11 @@ export function createThreadDetailPrewarmController(
 
   return {
     prewarmThreadDetail,
+    prewarmThreadDetailForActivation,
     prewarmThreadDetails(threadIds) {
       const nextThreadIds = uniqueEligibleThreadIds(
         threadIds,
         maxRetainedThreads,
-        // Already-retained threads stay eligible: their prewarm retain is live
-        // even if the cursor moved underneath, matching prewarmThreadDetail.
         (threadId) => retainedThreadById.has(threadId) || canPrewarmThreadDetail(threadId),
       );
       const nextThreadIdSet = new Set(nextThreadIds);
@@ -131,14 +146,14 @@ export function createThreadDetailPrewarmController(
       for (const threadId of nextThreadIds) {
         prewarmThreadDetail(threadId);
       }
-      for (const threadId of [...retainedThreadById.keys()]) {
+      for (const threadId of retainedThreadById.keys()) {
         if (!nextThreadIdSet.has(threadId)) {
           releaseThread(threadId);
         }
       }
     },
     dispose() {
-      for (const threadId of [...retainedThreadById.keys()]) {
+      for (const threadId of retainedThreadById.keys()) {
         releaseThread(threadId);
       }
     },
@@ -163,12 +178,17 @@ export function useThreadDetailPrewarm(): Omit<ThreadDetailPrewarmController, "d
     controllerRef.current?.prewarmThreadDetail(threadId);
   };
 
+  const prewarmThreadDetailForActivation = (threadId: ThreadId) => {
+    controllerRef.current?.prewarmThreadDetailForActivation(threadId);
+  };
+
   const prewarmThreadDetails = (threadIds: readonly ThreadId[]) => {
     controllerRef.current?.prewarmThreadDetails(threadIds);
   };
 
   return {
     prewarmThreadDetail,
+    prewarmThreadDetailForActivation,
     prewarmThreadDetails,
   };
 }

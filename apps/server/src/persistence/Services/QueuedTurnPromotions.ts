@@ -3,12 +3,35 @@ import type { Effect } from "effect";
 
 import type { PersistenceSqlError } from "../Errors.ts";
 
+export const PENDING_QUEUED_TURN_PROMOTION_STATES = ["queued", "promoting"] as const;
+export const TERMINAL_QUEUED_TURN_PROMOTION_STATES = ["promoted", "cancelled"] as const;
+
+export type QueuedTurnPromotionState =
+  | (typeof PENDING_QUEUED_TURN_PROMOTION_STATES)[number]
+  | (typeof TERMINAL_QUEUED_TURN_PROMOTION_STATES)[number];
+
+export const QUEUED_TURN_PROMOTION_TRANSITIONS = {
+  queued: ["promoting", "cancelled"],
+  promoting: ["queued", "promoted", "cancelled"],
+  promoted: [],
+  cancelled: [],
+} as const satisfies Record<QueuedTurnPromotionState, ReadonlyArray<QueuedTurnPromotionState>>;
+
+export function canTransitionQueuedTurnPromotion(
+  from: QueuedTurnPromotionState,
+  to: QueuedTurnPromotionState,
+): boolean {
+  return (
+    QUEUED_TURN_PROMOTION_TRANSITIONS[from] as ReadonlyArray<QueuedTurnPromotionState>
+  ).includes(to);
+}
+
 export interface QueuedTurnPromotion {
   readonly queuedEventSequence: number;
   readonly threadId: string;
   readonly messageId: string;
   readonly dispatchMode: "queue" | "steer";
-  readonly state: "queued" | "promoting" | "promoted" | "cancelled";
+  readonly state: QueuedTurnPromotionState;
   readonly claimOwner: string | null;
   readonly attemptCount: number;
 }
@@ -45,12 +68,6 @@ export interface QueuedTurnPromotionRepositoryShape {
     readonly messageId: string;
     readonly updatedAt: string;
   }) => Effect.Effect<boolean, PersistenceSqlError>;
-  /**
-   * Cancel all in-flight promotions for a thread. Matches both 'queued' and
-   * 'promoting' rows so that a cancellation racing an in-flight drain cannot be
-   * resurrected: a cancelled 'promoting' row no longer matches `releaseClaim`
-   * (WHERE state='promoting'), so the drain's error path leaves it dead.
-   */
   readonly cancelThread: (input: {
     readonly threadId: string;
     readonly updatedAt: string;

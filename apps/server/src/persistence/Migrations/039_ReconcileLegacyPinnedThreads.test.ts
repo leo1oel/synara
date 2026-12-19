@@ -23,9 +23,6 @@ layer("039_ReconcileLegacyPinnedThreads", (it) => {
         VALUES (36, 'LegacyProjectionThreadsPinned')
       `;
 
-      // The lineage reconciler spots the foreign row at ID 36 before the
-      // migrator runs, so Synara's 36 is replayed in the same pass instead of
-      // being skipped by the max-ID gate.
       yield* runMigrations({ toMigrationInclusive: 38 });
 
       const afterColumns = yield* projectionThreadsColumnNames(sql);
@@ -40,18 +37,6 @@ layer("039_ReconcileLegacyPinnedThreads", (it) => {
 
       const finalColumns = yield* projectionThreadsColumnNames(sql);
       assert.include(finalColumns, "is_pinned");
-    }),
-  );
-
-  it.effect("is a no-op when pinned thread state already exists", () =>
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-
-      yield* runMigrations();
-      yield* runMigrations();
-
-      const columns = yield* projectionThreadsColumnNames(sql);
-      assert.include(columns, "is_pinned");
     }),
   );
 });

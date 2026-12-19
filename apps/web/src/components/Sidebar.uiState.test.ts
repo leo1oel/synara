@@ -4,13 +4,24 @@ import {
   normalizeSidebarProjectThreadListCwd,
   persistSidebarUiState,
   readSidebarUiState,
+  readSidebarUiStateSnapshot,
+  subscribeSidebarUiState,
+  subscribeSidebarUiStateWrites,
 } from "./Sidebar.uiState";
+import type { ActivityScopeSelection } from "./SidebarActivityView.logic";
+
+function dispatchStorageEvent(key: string) {
+  const event = new Event("storage");
+  Object.defineProperty(event, "key", { value: key });
+  window.dispatchEvent(event);
+}
 
 describe("Sidebar.uiState", () => {
   let storage = new Map<string, string>();
 
   beforeEach(() => {
     storage = new Map<string, string>();
+    const events = new EventTarget();
     Object.defineProperty(globalThis, "window", {
       configurable: true,
       value: {
@@ -26,6 +37,9 @@ describe("Sidebar.uiState", () => {
             storage.set(key, value);
           },
         },
+        addEventListener: events.addEventListener.bind(events),
+        removeEventListener: events.removeEventListener.bind(events),
+        dispatchEvent: events.dispatchEvent.bind(events),
       },
     });
   });
@@ -34,15 +48,28 @@ describe("Sidebar.uiState", () => {
     Reflect.deleteProperty(globalThis, "window");
   });
 
-  it("defaults collapsed sidebar UI state with no thread list paging", () => {
-    expect(readSidebarUiState()).toEqual({
-      chatSectionExpanded: false,
-      chatThreadListExtraPages: 0,
-      projectThreadListExtraPagesByCwd: {},
-      dismissedThreadStatusKeyByThreadId: {},
-      lastThreadRoute: null,
-      activityViewEnabled: false,
+  it("tells same-tab readers about writes and keeps one snapshot between them", () => {
+    let writes = 0;
+    const unsubscribe = subscribeSidebarUiStateWrites(() => {
+      writes += 1;
     });
+    const before = readSidebarUiStateSnapshot();
+    expect(readSidebarUiStateSnapshot()).toBe(before);
+
+    persistSidebarUiState({
+      ...readSidebarUiState(),
+      dismissedThreadStatusKeyByThreadId: { "thread-1": "Pending Approval:turn-1" },
+      activityGroupMode: "project",
+    });
+
+    expect(writes).toBe(1);
+    expect(readSidebarUiStateSnapshot().activityGroupMode).toBe("project");
+    expect(readSidebarUiStateSnapshot().dismissedThreadStatusKeyByThreadId).toEqual({
+      "thread-1": "Pending Approval:turn-1",
+    });
+    unsubscribe();
+    persistSidebarUiState(readSidebarUiState());
+    expect(writes).toBe(1);
   });
 
   it("persists project thread list paging by normalized cwd", () => {
@@ -62,13 +89,14 @@ describe("Sidebar.uiState", () => {
         splitViewId: "split-456",
       },
       activityViewEnabled: true,
+      activityScope: "project-123" as ActivityScopeSelection,
+      activityGroupMode: "project",
     });
 
     expect(readSidebarUiState()).toEqual({
       chatSectionExpanded: true,
       chatThreadListExtraPages: 2,
       projectThreadListExtraPagesByCwd: {
-        // Duplicate cwds that normalize to the same key keep the deepest paging.
         [normalizeSidebarProjectThreadListCwd("/Users/tester/Code/demo")]: 3,
         [normalizeSidebarProjectThreadListCwd("/Users/tester/Code/other")]: 2,
       },
@@ -80,6 +108,8 @@ describe("Sidebar.uiState", () => {
         splitViewId: "split-456",
       },
       activityViewEnabled: true,
+      activityScope: "project-123",
+      activityGroupMode: "project",
     });
   });
 
@@ -105,6 +135,8 @@ describe("Sidebar.uiState", () => {
           threadId: "thread-123",
           splitViewId: 42,
         },
+        activityScope: 42,
+        activityGroupMode: "invalid",
       }),
     );
 
@@ -121,7 +153,29 @@ describe("Sidebar.uiState", () => {
         threadId: "thread-123",
       },
       activityViewEnabled: false,
+      activityScope: null,
+      activityGroupMode: "time",
     });
+  });
+
+  it("adopts complete external sidebar state and stops observing after unsubscribe", () => {
+    const changes: Array<ReturnType<typeof readSidebarUiState>> = [];
+    const unsubscribe = subscribeSidebarUiState((state) => changes.push(state));
+    const next = {
+      ...readSidebarUiState(),
+      activityViewEnabled: true,
+      activityScope: "project-123" as ActivityScopeSelection,
+      activityGroupMode: "project" as const,
+      chatThreadListExtraPages: 3,
+    };
+    window.localStorage.setItem("synara:sidebar-ui:v1", JSON.stringify(next));
+    dispatchStorageEvent("unrelated");
+    expect(changes).toEqual([]);
+    dispatchStorageEvent("synara:sidebar-ui:v1");
+    expect(changes).toEqual([next]);
+    unsubscribe();
+    dispatchStorageEvent("synara:sidebar-ui:v1");
+    expect(changes).toEqual([next]);
   });
 
   it("migrates legacy all-or-nothing show-more state to one extra page", () => {
@@ -161,6 +215,8 @@ describe("Sidebar.uiState", () => {
       dismissedThreadStatusKeyByThreadId: {},
       lastThreadRoute: null,
       activityViewEnabled: false,
+      activityScope: null,
+      activityGroupMode: "time",
     });
   });
 });

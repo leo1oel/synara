@@ -1,20 +1,18 @@
-// FILE: wsNativeApi.test.ts
-// Purpose: Verifies the WebSocket-backed NativeApi adapter and push listener fanout.
-// Layer: Web transport tests
-// Depends on: wsTransport mock plus contracts channel constants.
-
 import {
   ApprovalRequestId,
   AutomationId,
   AutomationRunId,
   CommandId,
+  COMPUTER_WS_CHANNELS,
   type ContextMenuItem,
+  DEVICE_WS_CHANNELS,
   EventId,
   ORCHESTRATION_WS_CHANNELS,
   ORCHESTRATION_WS_METHODS,
   type OrchestrationEvent,
   ProjectId,
   ThreadId,
+  TurnId,
   type WsPushChannel,
   type WsPushData,
   type WsPushMessage,
@@ -25,8 +23,16 @@ import {
 } from "@synara/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const transportInstances: Array<{
+  url: string | undefined;
+  options: { onGenerationChanged?: () => void };
+  requests: unknown[][];
+  subscriptions: string[];
+}> = [];
+let reportShellFailure: ((failure: { code: string | null; error: Error }) => void) | undefined;
 const requestMock = vi.fn<(...args: Array<unknown>) => Promise<unknown>>();
 const disposeMock = vi.fn();
+const unsubscribeProjectAgentEventsMock = vi.fn(async (_projectId: string) => undefined);
 const showContextMenuFallbackMock =
   vi.fn<
     <T extends string>(
@@ -60,14 +66,33 @@ const subscribeMock = vi.fn<
 
 vi.mock("./wsTransport", () => {
   return {
+    rawSocketUrl: () => "ws://127.0.0.1:58001/ws",
     WsTransport: class MockWsTransport {
-      request = requestMock;
-      subscribe = subscribeMock;
+      readonly calls: (typeof transportInstances)[number];
+      constructor(url?: string, options: { onGenerationChanged?: () => void } = {}) {
+        this.calls = { url, options, requests: [], subscriptions: [] };
+        transportInstances.push(this.calls);
+      }
+      request = (...args: unknown[]) => {
+        this.calls.requests.push(args);
+        return requestMock(...args);
+      };
+      subscribe = (...args: Parameters<typeof subscribeMock>) => {
+        this.calls.subscriptions.push(args[0]);
+        return subscribeMock(...args);
+      };
+      unsubscribeProjectAgentEvents = unsubscribeProjectAgentEventsMock;
       onStateChange() {
         return () => undefined;
       }
       onCompatibilityIssue() {
         return () => undefined;
+      }
+      onShellStreamFailure(listener: (failure: { code: string | null; error: Error }) => void) {
+        reportShellFailure = listener;
+        return () => {
+          reportShellFailure = undefined;
+        };
       }
       onThreadStreamFailure() {
         return () => undefined;
@@ -85,6 +110,17 @@ vi.mock("./wsTransport", () => {
 
 vi.mock("./contextMenuFallback", () => ({
   showContextMenuFallback: showContextMenuFallbackMock,
+}));
+
+const withNativeMenuIconsMock = vi.fn(
+  async <T extends string>(items: readonly ContextMenuItem<T>[]) =>
+    items.map((item) =>
+      item.icon ? { ...item, iconDataUrl: `data:image/png;base64,${item.icon}` } : item,
+    ),
+);
+
+vi.mock("./lib/nativeMenuIcons", () => ({
+  withNativeMenuIcons: withNativeMenuIconsMock,
 }));
 
 let nextPushSequence = 1;
@@ -117,6 +153,8 @@ function getWindowForTest(): Window & typeof globalThis & { desktopBridge?: unkn
 const defaultProviders: ReadonlyArray<ServerProviderStatus> = [
   {
     provider: "codex",
+    instanceId: "codex",
+    driver: "codex",
     status: "ready",
     available: true,
     authStatus: "authenticated",
@@ -127,13 +165,17 @@ const defaultProviders: ReadonlyArray<ServerProviderStatus> = [
 beforeEach(() => {
   vi.resetModules();
   requestMock.mockReset();
+  transportInstances.length = 0;
   disposeMock.mockReset();
+  unsubscribeProjectAgentEventsMock.mockClear();
   showContextMenuFallbackMock.mockReset();
+  withNativeMenuIconsMock.mockClear();
   subscribeMock.mockClear();
   channelListeners.clear();
   latestPushByChannel.clear();
   nextPushSequence = 1;
   Reflect.deleteProperty(getWindowForTest(), "desktopBridge");
+  Reflect.deleteProperty(getWindowForTest(), "frameElement");
 });
 
 afterEach(() => {
@@ -142,6 +184,187 @@ afterEach(() => {
 });
 
 describe("wsNativeApi", () => {
+  it("keeps account requests and controller restarts independent from remote execution", async () => {
+    const scope = {
+      environmentId: "mini",
+      accountAuthority: "https://accounts.test",
+      userId: "owner",
+      organizationId: "personal",
+      channel: "beta",
+    };
+    const selected = {
+      hostId: "mini-host",
+      hostName: "Mini",
+      wsPath: "/ws/remote/mini-host",
+      executionScope: scope,
+    };
+    Object.assign(getWindowForTest(), {
+      frameElement: {
+        synaraWorkspace: { host: selected, controllerWsUrl: "ws://127.0.0.1:58001" },
+      },
+    });
+    let environments = 0;
+    requestMock.mockImplementation(async (method) => {
+      if (method === WS_METHODS.hostsConnect) return selected;
+      if (method === WS_METHODS.serverGetEnvironment)
+        return {
+          environmentId: environments++ === 0 ? "controller" : "mini",
+          label: "Computer",
+          platform: { os: "darwin", arch: "arm64" },
+          serverVersion: "1",
+          capabilities: { repositoryIdentity: true },
+        };
+      return {};
+    });
+    const { bootstrapExecutionContext } = await import("./lib/hosts/connectionClients");
+    await bootstrapExecutionContext();
+    const { createWsNativeApi } = await import("./wsNativeApi");
+    const api = createWsNativeApi();
+    transportInstances.forEach((instance) => {
+      instance.requests.length = 0;
+    });
+    await api.account.status();
+    await api.server.getEnvironment();
+    await api.server.listMcpConnectors();
+    await api.server.disconnectMcpConnector({ connectorId: "owner-connector" });
+    await expect(api.server.getMcpConnectorSetup()).rejects.toThrow(
+      "unavailable for remote workspaces",
+    );
+    await expect(
+      api.server.connectMcpConnector({ url: "https://connector.example/mcp" }),
+    ).rejects.toThrow("unavailable for remote workspaces");
+    expect(transportInstances).toHaveLength(2);
+    expect(transportInstances[0]!.requests.map((call) => call[0])).toEqual([
+      WS_METHODS.accountStatus,
+    ]);
+    expect(transportInstances[1]!.url).toBe("ws://127.0.0.1:58001/ws/remote/mini-host/ws");
+    expect(transportInstances[1]!.requests.map((call) => call[0])).toEqual([
+      WS_METHODS.serverGetEnvironment,
+      WS_METHODS.serverListMcpConnectors,
+      WS_METHODS.serverDisconnectMcpConnector,
+    ]);
+    expect(transportInstances[0]!.subscriptions).toEqual([]);
+    expect(transportInstances[1]!.subscriptions).toContain(WS_CHANNELS.serverWelcome);
+    expect(transportInstances[1]!.subscriptions).not.toContain(DEVICE_WS_CHANNELS.event);
+    expect(transportInstances[1]!.subscriptions).not.toContain(COMPUTER_WS_CHANNELS.event);
+    const cursors = await import("./threadDetailResumeCursors");
+    const thread = ThreadId.makeUnsafe("same-thread");
+    cursors.setThreadDetailResumeCursor(thread, 42);
+    transportInstances[0]!.options.onGenerationChanged?.();
+    expect(cursors.getThreadDetailResumeCursor(thread)).toBe(42);
+    transportInstances[1]!.options.onGenerationChanged?.();
+    expect(cursors.getThreadDetailResumeCursor(thread)).toBeUndefined();
+    Reflect.deleteProperty(getWindowForTest(), "frameElement");
+  });
+
+  it("keeps device and computer events subscribed for local execution", async () => {
+    const { createWsNativeApi } = await import("./wsNativeApi");
+    createWsNativeApi();
+
+    expect(transportInstances).toHaveLength(1);
+    expect(transportInstances[0]!.subscriptions).toContain(DEVICE_WS_CHANNELS.event);
+    expect(transportInstances[0]!.subscriptions).toContain(COMPUTER_WS_CHANNELS.event);
+  });
+
+  it("forwards exhausted shell failures and removes unsubscribed listeners", async () => {
+    const { createWsNativeApi, onShellStreamFailure } = await import("./wsNativeApi");
+    createWsNativeApi();
+    const listener = vi.fn();
+    const unsubscribe = onShellStreamFailure(listener);
+    const failure = {
+      code: "ORCHESTRATION_STREAM_OVERFLOW",
+      error: new Error("overflow exhausted"),
+    };
+    expect(reportShellFailure).toBeDefined();
+    reportShellFailure!(failure);
+    expect(listener).toHaveBeenCalledWith(failure);
+    unsubscribe();
+    reportShellFailure!(failure);
+    expect(listener).toHaveBeenCalledOnce();
+  });
+
+  it("sends only ids for a composer prediction and forwards its abort signal", async () => {
+    const { createWsNativeApi } = await import("./wsNativeApi");
+    const api = createWsNativeApi();
+    requestMock.mockResolvedValue({ suggestion: "Rerun that test" });
+    const controller = new AbortController();
+    const input = {
+      threadId: ThreadId.makeUnsafe("thread-1"),
+      expectedTurnId: TurnId.makeUnsafe("turn-1"),
+    };
+
+    await expect(
+      api.server.generateComposerPrediction(input, { signal: controller.signal }),
+    ).resolves.toEqual({ suggestion: "Rerun that test" });
+    expect(requestMock).toHaveBeenCalledExactlyOnceWith(
+      WS_METHODS.serverGenerateComposerPrediction,
+      input,
+      { signal: controller.signal },
+    );
+  });
+
+  it("gives a slow provider refresh a bounded deadline beyond the generic RPC timeout", async () => {
+    const { createWsNativeApi } = await import("./wsNativeApi");
+    const api = createWsNativeApi();
+    requestMock.mockResolvedValue({ providers: defaultProviders });
+
+    await expect(api.server.refreshProviders()).resolves.toEqual({
+      providers: defaultProviders,
+    });
+    expect(requestMock).toHaveBeenCalledExactlyOnceWith(
+      WS_METHODS.serverRefreshProviders,
+      undefined,
+      { timeoutMs: 180_000 },
+    );
+  });
+
+  it("forwards bounded Computer history and owner diagnostic requests through their RPCs", async () => {
+    const { createWsNativeApi } = await import("./wsNativeApi");
+    const api = createWsNativeApi();
+    requestMock.mockResolvedValue({
+      entries: [],
+      nextCursor: null,
+      truncated: false,
+      status: "missing",
+    });
+    await api.computer.getAuditHistory({ limit: 30, before: "cursor" });
+    expect(requestMock).toHaveBeenCalledExactlyOnceWith("computer.getAuditHistory", {
+      limit: 30,
+      before: "cursor",
+    });
+    requestMock.mockClear();
+    await api.server.readThreadDiagnostics({
+      source: "runtime",
+      threadId: ThreadId.makeUnsafe("thread-1"),
+      includeDetails: true,
+    });
+    expect(requestMock).toHaveBeenCalledExactlyOnceWith("server.readThreadDiagnostics", {
+      source: "runtime",
+      threadId: "thread-1",
+      includeDetails: true,
+    });
+  });
+  it("checks paused readiness without dropping immediate control revocation", async () => {
+    const { createWsNativeApi } = await import("./wsNativeApi");
+    const api = createWsNativeApi();
+    requestMock.mockResolvedValue({ inputPause: { windowId: "1357", message: "Input paused" } });
+    await expect(
+      api.computer.getState({ windowId: "1357", includeScreenshot: false }),
+    ).resolves.toMatchObject({ inputPause: { windowId: "1357" } });
+    expect(requestMock).toHaveBeenCalledExactlyOnceWith("computer.getState", {
+      windowId: "1357",
+      includeScreenshot: false,
+    });
+    requestMock.mockClear();
+    requestMock.mockResolvedValue({ enabled: false, generation: 1 });
+    await expect(
+      api.computer.setControlEnabled({ threadId: ThreadId.makeUnsafe("thread-1"), enabled: false }),
+    ).resolves.toEqual({ enabled: false, generation: 1 });
+    expect(requestMock).toHaveBeenCalledExactlyOnceWith("computer.setControlEnabled", {
+      threadId: "thread-1",
+      enabled: false,
+    });
+  });
   it("delivers and caches valid server.welcome payloads", async () => {
     const { createWsNativeApi, onServerWelcome } = await import("./wsNativeApi");
 
@@ -298,23 +521,55 @@ describe("wsNativeApi", () => {
 
     const payload = {
       settings: {
+        autoResumeAfterUsageLimits: false,
+        autoSwitchAccountOnUsageLimit: false,
+        usageLimitRecoveryEpoch: 0,
+        backgroundCompactionEnabled: false,
         enableAssistantStreaming: true,
         enableProviderUpdateChecks: true,
+        keepAwakeMode: "off",
+        turnIdleTimeout: "default",
+        lowerProviderProcessPriority: true,
         defaultThreadEnvMode: "local",
         addProjectBaseDirectory: "",
+        githubInboxIncludeUpstreams: false,
+        inboxChatRecapsEnabled: true,
+        sidechatExpiry: "1h",
+        threadTitleMaxWords: 6,
+        sourceControlWritingStyle: "repository",
+        sourceControlCustomInstructions: "",
+        gitAttributionEnabled: true,
         textGenerationModelSelection: { provider: "codex", model: "gpt-5.4-mini" },
+        compileRepairModelSelection: { provider: "codex", model: "gpt-5.4-mini" },
+        proofreadModelSelection: null,
         providers: {
-          codex: { enabled: true, binaryPath: "codex", homePath: "", customModels: [] },
-          claudeAgent: { enabled: true, binaryPath: "claude", launchArgs: "", customModels: [] },
-          cursor: { enabled: false, binaryPath: "agent", apiEndpoint: "", customModels: [] },
+          codex: {
+            enabled: true,
+            binaryPath: "codex",
+            homePath: "",
+            selectedAccountId: "default",
+            accounts: [],
+            customModels: [],
+          },
+          claudeAgent: {
+            enabled: true,
+            binaryPath: "claude",
+            homePath: "",
+            launchArgs: "",
+            enableArtifacts: false,
+            confirmColdCacheResume: false,
+            loadUserMcpServers: false,
+            customModels: [],
+          },
+          cursor: { enabled: true, binaryPath: "agent", apiEndpoint: "", customModels: [] },
+          devin: { enabled: true, binaryPath: "devin", customModels: [] },
           antigravity: { enabled: true, binaryPath: "agy", customModels: [] },
           grok: { enabled: true, binaryPath: "grok", customModels: [] },
           droid: { enabled: true, binaryPath: "droid", customModels: [] },
-          kilo: {
+          omp: {
             enabled: true,
-            binaryPath: "kilo",
-            serverUrl: "",
-            serverPasswordConfigured: false,
+            binaryPath: "omp",
+            agentDir: "",
             customModels: [],
           },
           opencode: {
@@ -327,7 +582,13 @@ describe("wsNativeApi", () => {
           },
           pi: { enabled: true, binaryPath: "pi", agentDir: "", customModels: [] },
         },
+        providerInstances: {},
         skills: { disabled: [] },
+        newThreadDefaults: {
+          modelSelectionByProvider: {},
+          activeProvider: null,
+          runtimeMode: null,
+        },
       },
     } as const;
     emitPush(WS_CHANNELS.serverSettingsUpdated, payload);
@@ -341,6 +602,27 @@ describe("wsNativeApi", () => {
     expect(lateListener).toHaveBeenCalledWith(payload);
   });
 
+  it("delivers and caches keep-awake updates", async () => {
+    const { createWsNativeApi, onServerKeepAwakeUpdated } = await import("./wsNativeApi");
+
+    createWsNativeApi();
+    const listener = vi.fn();
+    onServerKeepAwakeUpdated(listener);
+
+    const payload = {
+      keepAwake: { available: true, mode: "agent", active: true, error: null },
+    } as const;
+    emitPush(WS_CHANNELS.serverKeepAwakeUpdated, payload);
+
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(listener).toHaveBeenCalledWith(payload);
+
+    const lateListener = vi.fn();
+    onServerKeepAwakeUpdated(lateListener);
+    expect(lateListener).toHaveBeenCalledTimes(1);
+    expect(lateListener).toHaveBeenCalledWith(payload);
+  });
+
   it("forwards valid terminal and orchestration events", async () => {
     const { createWsNativeApi } = await import("./wsNativeApi");
 
@@ -348,12 +630,14 @@ describe("wsNativeApi", () => {
     const onTerminalEvent = vi.fn();
     const onDomainEvent = vi.fn();
     const onActionProgress = vi.fn();
+    const onWorktreeSetupProgress = vi.fn();
 
     api.terminal.onEvent(onTerminalEvent);
     expect(channelListeners.has(ORCHESTRATION_WS_CHANNELS.domainEvent)).toBe(false);
     const unsubscribeDomainEvent = api.orchestration.onDomainEvent(onDomainEvent);
     expect(channelListeners.get(ORCHESTRATION_WS_CHANNELS.domainEvent)?.size).toBe(1);
     api.git.onActionProgress(onActionProgress);
+    api.git.onWorktreeSetupProgress(onWorktreeSetupProgress);
 
     const terminalEvent = {
       threadId: "thread-1",
@@ -395,6 +679,11 @@ describe("wsNativeApi", () => {
       phase: "commit",
       label: "Committing...",
     });
+    emitPush(WS_CHANNELS.gitWorktreeSetupProgress, {
+      progressId: "progress-1",
+      kind: "phase_started",
+      phase: "worktree",
+    });
 
     expect(onTerminalEvent).toHaveBeenCalledTimes(1);
     expect(onTerminalEvent).toHaveBeenCalledWith(terminalEvent);
@@ -411,6 +700,49 @@ describe("wsNativeApi", () => {
       phase: "commit",
       label: "Committing...",
     });
+    expect(onWorktreeSetupProgress).toHaveBeenCalledTimes(1);
+    expect(onWorktreeSetupProgress).toHaveBeenCalledWith({
+      progressId: "progress-1",
+      kind: "phase_started",
+      phase: "worktree",
+    });
+  });
+
+  it("ref-counts project-agent subscriptions so an earlier unmount keeps the stream", async () => {
+    const { createWsNativeApi } = await import("./wsNativeApi");
+    const api = createWsNativeApi();
+    requestMock.mockResolvedValue(undefined);
+    const projectId = ProjectId.makeUnsafe("project-1");
+
+    await api.projectAgent.subscribe({ projectId });
+    await api.projectAgent.subscribe({ projectId });
+    expect(requestMock).toHaveBeenCalledExactlyOnceWith(WS_METHODS.subscribeProjectAgentEvents, {
+      projectId,
+    });
+
+    await api.projectAgent.unsubscribe({ projectId });
+    expect(unsubscribeProjectAgentEventsMock).not.toHaveBeenCalled();
+
+    await api.projectAgent.unsubscribe({ projectId });
+    expect(unsubscribeProjectAgentEventsMock).toHaveBeenCalledExactlyOnceWith(projectId);
+  });
+
+  it("re-subscribes the project-agent stream after the last unsubscribe", async () => {
+    const { createWsNativeApi } = await import("./wsNativeApi");
+    const api = createWsNativeApi();
+    requestMock.mockResolvedValue(undefined);
+    const projectId = ProjectId.makeUnsafe("project-1");
+
+    await api.projectAgent.subscribe({ projectId });
+    await api.projectAgent.unsubscribe({ projectId });
+    await api.projectAgent.subscribe({ projectId });
+
+    expect(
+      requestMock.mock.calls.filter(
+        ([method]) => method === WS_METHODS.subscribeProjectAgentEvents,
+      ),
+    ).toHaveLength(2);
+    expect(unsubscribeProjectAgentEventsMock).toHaveBeenCalledExactlyOnceWith(projectId);
   });
 
   it("forwards automation requests and events", async () => {
@@ -500,6 +832,22 @@ describe("wsNativeApi", () => {
     });
   });
 
+  it("runs thread-title regeneration without a client timeout", async () => {
+    requestMock.mockResolvedValue({ status: "renamed", title: "Backend auth" });
+    const { createWsNativeApi } = await import("./wsNativeApi");
+
+    const api = createWsNativeApi();
+    await api.orchestration.regenerateThreadTitle({
+      threadId: ThreadId.makeUnsafe("thread-1"),
+    });
+
+    expect(requestMock).toHaveBeenCalledWith(
+      ORCHESTRATION_WS_METHODS.regenerateThreadTitle,
+      { threadId: "thread-1" },
+      { timeoutMs: null },
+    );
+  });
+
   it("forwards terminal output ACKs to the websocket transport", async () => {
     requestMock.mockResolvedValue(undefined);
     const { createWsNativeApi } = await import("./wsNativeApi");
@@ -541,7 +889,10 @@ describe("wsNativeApi", () => {
   });
 
   it("forwards workspace file writes to the websocket project method", async () => {
-    requestMock.mockResolvedValue({ relativePath: "plan.md" });
+    requestMock.mockResolvedValue({
+      relativePath: "plan.md",
+      version: `sha256:${"1".repeat(64)}`,
+    });
     const { createWsNativeApi } = await import("./wsNativeApi");
 
     const api = createWsNativeApi();
@@ -563,6 +914,9 @@ describe("wsNativeApi", () => {
       relativePath: "src/app.ts",
       contents: "export {};\n",
       truncated: false,
+      version: `sha256:${"1".repeat(64)}`,
+      encoding: "utf8",
+      lineEnding: "lf",
     });
     const { createWsNativeApi } = await import("./wsNativeApi");
 
@@ -576,6 +930,37 @@ describe("wsNativeApi", () => {
       cwd: "/tmp/project",
       relativePath: "src/app.ts",
     });
+  });
+
+  it("forwards an abort signal on projects.readFile to the transport", async () => {
+    requestMock.mockResolvedValue({
+      relativePath: "src/app.ts",
+      contents: "export {};\n",
+      truncated: false,
+      version: `sha256:${"1".repeat(64)}`,
+      encoding: "utf8",
+      lineEnding: "lf",
+    });
+    const { createWsNativeApi } = await import("./wsNativeApi");
+    const controller = new AbortController();
+    const api = createWsNativeApi();
+
+    await api.projects.readFile(
+      {
+        cwd: "/tmp/project",
+        relativePath: "src/app.ts",
+      },
+      { signal: controller.signal },
+    );
+
+    expect(requestMock).toHaveBeenCalledWith(
+      WS_METHODS.projectsReadFile,
+      {
+        cwd: "/tmp/project",
+        relativePath: "src/app.ts",
+      },
+      { signal: controller.signal },
+    );
   });
 
   it("forwards local preview grant creation to the websocket project method", async () => {
@@ -617,7 +1002,7 @@ describe("wsNativeApi", () => {
       label: "Test Host",
       platform: { os: "darwin", arch: "arm64" },
       serverVersion: "0.0.38",
-      capabilities: { repositoryIdentity: true },
+      capabilities: { repositoryIdentity: true, deviceControl: true },
     });
     const { createWsNativeApi } = await import("./wsNativeApi");
 
@@ -625,6 +1010,60 @@ describe("wsNativeApi", () => {
     await api.server.getEnvironment();
 
     expect(requestMock).toHaveBeenCalledWith(WS_METHODS.serverGetEnvironment);
+  });
+
+  it("exposes and forwards the complete hosts namespace", async () => {
+    requestMock.mockResolvedValue(undefined);
+    const { createWsNativeApi } = await import("./wsNativeApi");
+
+    const api = createWsNativeApi() as ReturnType<typeof createWsNativeApi> & {
+      hosts: Record<string, (input?: unknown) => Promise<unknown>>;
+    };
+    const calls = [
+      ["listHosts", WS_METHODS.hostsList, undefined],
+      ["updateHost", WS_METHODS.hostsUpdate, { hostId: "host_1", discoverable: false }],
+      ["deleteHost", WS_METHODS.hostsDelete, { hostId: "host_1" }],
+      ["listDevices", WS_METHODS.hostsListDevices, undefined],
+      [
+        "revokeDevice",
+        WS_METHODS.hostsRevokeDevice,
+        { deviceId: "00000000-0000-4000-8000-000000000001" },
+      ],
+      ["approveDeviceLink", WS_METHODS.hostsApproveDeviceLink, { userCode: "ABCDEFGH" }],
+      ["requestGrant", WS_METHODS.hostsRequestGrant, { hostId: "host_1" }],
+      ["enrollment", WS_METHODS.hostsEnrollment, undefined],
+      ["unlinkLocalHost", WS_METHODS.hostsUnlinkLocalHost, undefined],
+      ["listSessions", WS_METHODS.hostsListSessions, undefined],
+      ["endSession", WS_METHODS.hostsEndSession, { sessionId: "session-1" }],
+      ["beginSyncKeyPairing", WS_METHODS.hostsBeginSyncKeyPairing, undefined],
+      [
+        "offerSyncKey",
+        WS_METHODS.hostsOfferSyncKey,
+        {
+          recipientDeviceId: "00000000-0000-4000-8000-000000000001",
+          recipientPublicJwk: { kty: "EC", crv: "P-256", x: "eA", y: "eQ" },
+        },
+      ],
+      ["receiveSyncKey", WS_METHODS.hostsReceiveSyncKey, undefined],
+      ["confirmSyncKey", WS_METHODS.hostsConfirmSyncKey, { verificationCode: "ABC234" }],
+      ["disconnect", WS_METHODS.hostsDisconnect, { hostId: "host_1" }],
+      ["listConnections", WS_METHODS.hostsListConnections, undefined],
+    ] as const;
+
+    for (const [method, wsMethod, input] of calls) {
+      await api.hosts[method]?.(input);
+      expect(requestMock).toHaveBeenLastCalledWith(
+        wsMethod,
+        ...(input === undefined ? [] : [input]),
+      );
+    }
+    await api.hosts.connect?.({ hostId: "host_1" });
+    expect(requestMock).toHaveBeenLastCalledWith(
+      WS_METHODS.hostsConnect,
+      { hostId: "host_1" },
+      { timeoutMs: 30_000 },
+    );
+    expect(api.hosts).not.toHaveProperty("checkReachability");
   });
 
   it("uses websocket RPC for external MCP management in packaged and browser builds", async () => {
@@ -661,34 +1100,6 @@ describe("wsNativeApi", () => {
       integrationId: "integration-1",
     });
     expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it("fetches auth session state over HTTP", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          authenticated: false,
-          auth: {
-            policy: "loopback-browser",
-            bootstrapMethods: ["one-time-token"],
-            sessionMethods: ["browser-session-cookie", "bearer-session-token"],
-            sessionCookieName: "synara_session",
-          },
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      ),
-    );
-    vi.stubGlobal("fetch", fetchMock);
-    const { createWsNativeApi } = await import("./wsNativeApi");
-
-    const api = createWsNativeApi();
-    const result = await api.server.getAuthSession();
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/api/auth/session",
-      expect.objectContaining({ credentials: "same-origin", method: "GET" }),
-    );
-    expect(result).toMatchObject({ authenticated: false });
   });
 
   it("posts auth bootstrap payloads over HTTP", async () => {
@@ -824,6 +1235,19 @@ describe("wsNativeApi", () => {
     expect(requestMock).toHaveBeenCalledWith(ORCHESTRATION_WS_METHODS.getFullThreadDiff, {
       threadId: "thread-1",
       toTurnCount: 1,
+    });
+  });
+
+  it("scopes orchestration replay requests to the visible thread when provided", async () => {
+    requestMock.mockResolvedValue([]);
+    const { createWsNativeApi } = await import("./wsNativeApi");
+    const api = createWsNativeApi();
+
+    await api.orchestration.replayEvents(41, ThreadId.makeUnsafe("thread-1"));
+
+    expect(requestMock).toHaveBeenCalledWith(ORCHESTRATION_WS_METHODS.replayEvents, {
+      fromSequenceExclusive: 41,
+      threadId: "thread-1",
     });
   });
 
@@ -963,6 +1387,7 @@ describe("wsNativeApi", () => {
   });
 
   it("forwards context menu metadata to desktop bridge", async () => {
+    vi.stubGlobal("navigator", { platform: "Win32" });
     const showContextMenu = vi.fn().mockResolvedValue("delete");
     Object.defineProperty(getWindowForTest(), "desktopBridge", {
       configurable: true,
@@ -982,10 +1407,48 @@ describe("wsNativeApi", () => {
       { x: 200, y: 300 },
     );
 
+    expect(api.browser.vault).toBeUndefined();
+
     expect(showContextMenu).toHaveBeenCalledWith(
       [
         { id: "rename", label: "Rename thread" },
         { id: "delete", label: "Delete", separatorBefore: true, destructive: true },
+      ],
+      { x: 200, y: 300 },
+    );
+    expect(withNativeMenuIconsMock).not.toHaveBeenCalled();
+  });
+
+  it("rasterizes context menu icons for the macOS desktop bridge", async () => {
+    vi.stubGlobal("navigator", { platform: "MacIntel" });
+    const showContextMenu = vi.fn().mockResolvedValue("rename");
+    Object.defineProperty(getWindowForTest(), "desktopBridge", {
+      configurable: true,
+      writable: true,
+      value: {
+        showContextMenu,
+      },
+    });
+
+    const { createWsNativeApi } = await import("./wsNativeApi");
+    const api = createWsNativeApi();
+    await api.contextMenu.show(
+      [
+        { id: "rename", label: "Rename thread", icon: "pencil" },
+        { id: "copy-thread-id", label: "Copy Thread ID" },
+      ],
+      { x: 200, y: 300 },
+    );
+
+    expect(showContextMenu).toHaveBeenCalledWith(
+      [
+        {
+          id: "rename",
+          label: "Rename thread",
+          icon: "pencil",
+          iconDataUrl: "data:image/png;base64,pencil",
+        },
+        { id: "copy-thread-id", label: "Copy Thread ID" },
       ],
       { x: 200, y: 300 },
     );
@@ -1080,6 +1543,7 @@ describe("wsNativeApi", () => {
     const api = createWsNativeApi();
     const result = await api.server.transcribeVoice({
       provider: "codex",
+      providerInstanceId: "codex_work",
       cwd: "/repo",
       audioBase64: "AQID",
       mimeType: "audio/wav",
@@ -1092,40 +1556,112 @@ describe("wsNativeApi", () => {
       expect.stringContaining("/api/voice/transcribe?"),
       expect.objectContaining({ method: "POST", body: Uint8Array.from([1, 2, 3]) }),
     );
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain("providerInstanceId=codex_work");
     expect(requestMock).not.toHaveBeenCalledWith(
       WS_METHODS.serverTranscribeVoice,
       expect.anything(),
     );
   });
 
-  it("falls back to WebSocket voice RPC when an older server has no upload route", async () => {
+  it.each([
+    { body: '"unexpected response"', status: 200 },
+    { body: "true", status: 200 },
+    { body: "null", status: 200 },
+    { body: "[]", status: 200 },
+    { body: '{"text":null}', status: 200 },
+    { body: '{"text":42}', status: 200 },
+    { body: '{"text":""}', status: 200 },
+    { body: '{"text":"   "}', status: 200 },
+    { body: "<html>Service unavailable</html>", status: 200 },
+    { body: '"unexpected response"', status: 502 },
+    { body: '{"error":"Upload rejected"}', status: 403 },
+  ])("rejects invalid voice responses: $status $body", async ({ body, status }) => {
     Object.defineProperty(getWindowForTest(), "desktopBridge", {
       configurable: true,
       writable: true,
       value: { getWsUrl: () => "ws://127.0.0.1:3773/ws?token=desktop-secret" },
     });
-    const fetchMock = vi
-      .fn<typeof fetch>()
-      .mockResolvedValue(new Response("Not Found", { status: 404 }));
-    vi.stubGlobal("fetch", fetchMock);
-    requestMock.mockResolvedValueOnce({ text: "legacy transport" });
-
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(new Response(body, { status })));
     const { createWsNativeApi } = await import("./wsNativeApi");
     const api = createWsNativeApi();
-    const input = {
-      provider: "codex" as const,
-      cwd: "/repo",
-      audioBase64: "AQID",
-      mimeType: "audio/wav",
-      sampleRateHz: 24_000,
-      durationMs: 1000,
-    };
 
-    await expect(api.server.transcribeVoice(input)).resolves.toEqual({
-      text: "legacy transport",
-    });
-    expect(requestMock).toHaveBeenCalledWith(WS_METHODS.serverTranscribeVoice, input, {
-      timeoutMs: null,
-    });
+    await expect(
+      api.server.transcribeVoice({
+        provider: "codex",
+        cwd: "/repo",
+        audioBase64: "AQID",
+        mimeType: "audio/wav",
+        sampleRateHz: 24_000,
+        durationMs: 1000,
+      }),
+    ).rejects.toThrow(
+      status === 403
+        ? "Upload rejected"
+        : status >= 400
+          ? `Voice transcription failed with status ${status}.`
+          : "The voice transcription service returned an invalid response. Please try again.",
+    );
+    expect(requestMock).not.toHaveBeenCalledWith(
+      WS_METHODS.serverTranscribeVoice,
+      expect.anything(),
+      expect.anything(),
+    );
   });
+
+  it.each([
+    { status: 404, stalledBody: false },
+    { status: 404, stalledBody: true },
+    { status: 405, stalledBody: true },
+  ])(
+    "falls back to WebSocket voice RPC for $status with stalled body: $stalledBody",
+    async ({ status, stalledBody }) => {
+      Object.defineProperty(getWindowForTest(), "desktopBridge", {
+        configurable: true,
+        writable: true,
+        value: { getWsUrl: () => "ws://127.0.0.1:3773/ws?token=desktop-secret" },
+      });
+      let finishBody: (() => void) | undefined;
+      const body = stalledBody
+        ? new ReadableStream<Uint8Array>({
+            start(controller) {
+              finishBody = () => controller.close();
+            },
+            cancel() {
+              finishBody = undefined;
+            },
+          })
+        : "Not Found";
+      const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(body, { status }));
+      vi.stubGlobal("fetch", fetchMock);
+      requestMock.mockResolvedValueOnce({ text: "legacy transport" });
+
+      const { createWsNativeApi } = await import("./wsNativeApi");
+      const api = createWsNativeApi();
+      const input = {
+        provider: "codex" as const,
+        cwd: "/repo",
+        audioBase64: "AQID",
+        mimeType: "audio/wav",
+        sampleRateHz: 24_000,
+        durationMs: 1000,
+      };
+
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const result = await Promise.race([
+          api.server.transcribeVoice(input),
+          new Promise<string>((resolve) => {
+            timeout = setTimeout(() => resolve("still waiting for an irrelevant error body"), 100);
+          }),
+        ]);
+        expect(result).toEqual({ text: "legacy transport" });
+        expect(requestMock).toHaveBeenCalledWith(WS_METHODS.serverTranscribeVoice, input, {
+          timeoutMs: null,
+        });
+      } finally {
+        clearTimeout(timeout);
+        finishBody?.();
+      }
+    },
+  );
 });

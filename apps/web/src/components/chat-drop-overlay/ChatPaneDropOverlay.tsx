@@ -1,20 +1,17 @@
-// FILE: ChatPaneDropOverlay.tsx
-// Purpose: Renders the 4-quadrant drop-zone overlay used to split a chat surface by dragging a sidebar thread.
-// Layer: UI component (route surfaces wrap it around <ChatView /> or empty-state placeholders)
-// Exports: ChatPaneDropOverlay component, drag MIME constant, drop-zone helpers used by tests
-
 import { useEffect, useRef, type DragEvent as ReactDragEvent, type ReactNode } from "react";
 import { type ThreadId } from "@synara/contracts";
 
 import { type SplitDirection, type SplitDropSide } from "../../splitViewStore";
+import {
+  getActiveThreadDragId,
+  isThreadDragTransfer,
+  isWithinThreadMentionDropzone,
+  readThreadDragPayload,
+  type ThreadDragPayload,
+} from "../../lib/threadDrag";
 import { cn } from "../../lib/utils";
 
-// Custom MIME so external file drops on the composer (which listen for `Files`) cannot trigger us.
-export const THREAD_DRAG_MIME = "application/x-synara-thread";
-
-export interface ThreadDragPayload {
-  threadId: ThreadId;
-}
+export { THREAD_DRAG_MIME, type ThreadDragPayload } from "../../lib/threadDrag";
 
 export type DropZone = "top" | "bottom" | "left" | "right";
 
@@ -42,15 +39,11 @@ function chooseAllowedZone(
 }
 
 interface ChatPaneDropOverlayProps {
-  // Centralized tree-aware predicate. Split panes use this to enforce the 2x2 depth cap.
   canDropInDirection?: (direction: SplitDirection) => boolean;
-  // ThreadIds whose drops should be ignored (e.g. threads already mounted in this split view).
   excludedThreadIds?: ReadonlySet<ThreadId>;
   onDrop(payload: ThreadDragPayload & { direction: SplitDirection; side: SplitDropSide }): void;
-  // Outer wrapper className. Defaults to a layout-neutral filler that participates in flex containers.
   className?: string;
   children: ReactNode;
-  // Identifier used to reset internal state when the wrapped surface changes (e.g. pane id).
   paneScopeId?: string;
 }
 
@@ -80,7 +73,6 @@ export function getDropZoneFromPointer(
       : chooseAllowedZone("right", "left", isZoneAllowed);
   }
 
-  // VS Code-style regions: favor left/right on wide panes, top/bottom on tall panes.
   const preferHorizontal = rect.width >= rect.height;
   const chooseHorizontal = () =>
     relX < 0.5
@@ -102,7 +94,7 @@ export function getDropZoneFromPointer(
   return chooseHorizontal();
 }
 
-export function dropZoneToDirectionSide(zone: DropZone): {
+function dropZoneToDirectionSide(zone: DropZone): {
   direction: SplitDirection;
   side: SplitDropSide;
 } {
@@ -113,30 +105,13 @@ export function dropZoneToDirectionSide(zone: DropZone): {
 }
 
 function isThreadDrag(event: ReactDragEvent): boolean {
-  const types = event.dataTransfer.types;
-  for (let index = 0; index < types.length; index += 1) {
-    if (types[index] === THREAD_DRAG_MIME) return true;
-  }
-  return false;
+  return isThreadDragTransfer(event.dataTransfer);
 }
 
 function parseThreadDragPayload(event: ReactDragEvent): ThreadDragPayload | null {
-  try {
-    const raw = event.dataTransfer.getData(THREAD_DRAG_MIME);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<ThreadDragPayload>;
-    if (typeof parsed.threadId === "string") {
-      return {
-        threadId: parsed.threadId as ThreadId,
-      };
-    }
-  } catch {
-    return null;
-  }
-  return null;
+  return readThreadDragPayload(event.dataTransfer);
 }
 
-// Applies the same thread constraints for hover feedback and the final drop.
 export function isThreadDragPayloadAllowed(
   payload: ThreadDragPayload,
   rules: ThreadDropRules,
@@ -203,7 +178,10 @@ export function ChatPaneDropOverlay(props: ChatPaneDropOverlayProps) {
   const getAllowedZoneForEvent = (event: ReactDragEvent<HTMLDivElement>) => {
     const zone = getZoneForEvent(event);
     if (!zone) return null;
-    const payload = parseThreadDragPayload(event);
+    // Drag data is unreadable until `drop`; fall back to the in-app drag source.
+    const activeThreadId = getActiveThreadDragId();
+    const payload =
+      parseThreadDragPayload(event) ?? (activeThreadId ? { threadId: activeThreadId } : null);
     if (
       payload &&
       !isThreadDragPayloadAllowed(payload, {
@@ -215,8 +193,15 @@ export function ChatPaneDropOverlay(props: ChatPaneDropOverlayProps) {
     return zone;
   };
 
+  const deferToMentionDropzone = (event: ReactDragEvent<HTMLDivElement>): boolean => {
+    if (!isWithinThreadMentionDropzone(event.target)) return false;
+    setPreviewZone(null);
+    return true;
+  };
+
   const handleDragEnter = (event: ReactDragEvent<HTMLDivElement>) => {
     if (!isThreadDrag(event)) return;
+    if (deferToMentionDropzone(event)) return;
     event.preventDefault();
     event.stopPropagation();
     rectRef.current = wrapperRef.current?.getBoundingClientRect() ?? null;
@@ -228,6 +213,7 @@ export function ChatPaneDropOverlay(props: ChatPaneDropOverlayProps) {
 
   const handleDragOver = (event: ReactDragEvent<HTMLDivElement>) => {
     if (!isThreadDrag(event)) return;
+    if (deferToMentionDropzone(event)) return;
     event.preventDefault();
     event.stopPropagation();
     const zone = getAllowedZoneForEvent(event);
@@ -246,6 +232,10 @@ export function ChatPaneDropOverlay(props: ChatPaneDropOverlayProps) {
 
   const handleDrop = (event: ReactDragEvent<HTMLDivElement>) => {
     if (!isThreadDrag(event)) return;
+    if (deferToMentionDropzone(event)) {
+      resetOverlayState();
+      return;
+    }
     event.preventDefault();
     event.stopPropagation();
     const zone = getZoneForEvent(event);

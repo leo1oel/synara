@@ -1,0 +1,424 @@
+import type { DesignFrame, DesignLayerTree } from "@synara/contracts";
+import {
+  DESIGN_LAYER_ATTRIBUTE,
+  DESIGN_VOID_TAGS,
+  isDesignSvgLayer,
+} from "@synara/shared/designCanvasLayers";
+import { designTextBlockKind, designTextRangeSpans } from "@synara/shared/designCanvasText";
+import { selectionKey, type CanvasSelectionItem } from "../canvasStores";
+import { contains, intersects, type ScreenRect } from "./canvasMeasure";
+
+export const FRAME_HOST_ATTRIBUTE = "data-canvas-frame-id";
+
+/** Additive layer flags kept as ordinary data attributes, so agents and old clients keep them. */
+export const LAYER_NAME_ATTRIBUTE = "data-name";
+export const LAYER_HIDDEN_ATTRIBUTE = "data-hidden";
+export const LAYER_LOCKED_ATTRIBUTE = "data-locked";
+
+export type LayerItem = Extract<CanvasSelectionItem, { kind: "layer" }>;
+
+export const isLayerItem = (item: CanvasSelectionItem): item is LayerItem => item.kind === "layer";
+
+export type LayerIndex = {
+  parent: ReadonlyMap<string, string | null>;
+  nodes: ReadonlyMap<string, DesignLayerTree["nodes"][number]>;
+  richText: ReadonlySet<string>;
+};
+
+export function indexLayers(tree: DesignLayerTree): LayerIndex {
+  const all = new Map(tree.nodes.map((node) => [node.id, node]));
+  const parent = new Map<string, string | null>();
+  const nodes = new Map<string, DesignLayerTree["nodes"][number]>();
+  const richText = new Set<string>();
+  const visit = (id: string, parentId: string | null) => {
+    const node = all.get(id);
+    if (!node || nodes.has(id)) return;
+    parent.set(id, parentId);
+    if (node.type === "element" && isDesignSvgLayer(node)) {
+      nodes.set(id, { ...node, children: [] });
+      return;
+    }
+    const spans = node.type === "element" ? designTextRangeSpans(all, id) : [];
+    if (node.type === "element" && spans.length > 0) {
+      const texts = node.children.flatMap((child) => {
+        const layer = all.get(child);
+        return layer?.type === "element" ? layer.children : [child];
+      });
+      nodes.set(id, { ...node, children: texts });
+      richText.add(id);
+      for (const text of texts) visit(text, id);
+      return;
+    }
+    nodes.set(id, node);
+    if (node.type === "element") for (const child of node.children) visit(child, id);
+  };
+  for (const id of tree.roots) visit(id, null);
+  return { parent, nodes, richText };
+}
+
+export function layerChain(index: LayerIndex, id: string): string[] {
+  const chain: string[] = [];
+  for (let current: string | null = id; current; current = index.parent.get(current) ?? null)
+    chain.unshift(current);
+  return chain;
+}
+
+export function layerFlag(index: LayerIndex | undefined, id: string, name: string): boolean {
+  const node = index?.nodes.get(id);
+  return node?.type === "element" && node.attributes[name] === "true";
+}
+
+export function layerSiblings(
+  index: LayerIndex,
+  roots: readonly string[],
+  id: string,
+): { parentId: string | null; siblings: readonly string[] } {
+  const parentId = index.parent.get(id) ?? null;
+  const parent = parentId ? index.nodes.get(parentId) : undefined;
+  return { parentId, siblings: parent?.type === "element" ? parent.children : roots };
+}
+
+export function elementChildren(
+  index: LayerIndex | undefined,
+  roots: readonly string[],
+  item: CanvasSelectionItem,
+): string[] {
+  const node = item.kind === "layer" ? index?.nodes.get(item.layerId) : undefined;
+  const children = item.kind === "frame" ? roots : node?.type === "element" ? node.children : [];
+  return children.filter((id) => index?.nodes.get(id)?.type === "element");
+}
+
+export function topLayers(index: LayerIndex | undefined, ids: readonly string[]): string[] {
+  const set = new Set(ids);
+  return ids.filter((id) => {
+    for (let parent = index?.parent.get(id); parent; parent = index?.parent.get(parent))
+      if (set.has(parent)) return false;
+    return true;
+  });
+}
+
+export const isTextOnly = (index: LayerIndex, id: string): boolean =>
+  designTextBlockKind(index.nodes, id) !== null;
+
+export function holdsLayers(index: LayerIndex, id: string): boolean {
+  const node = index.nodes.get(id);
+  return (
+    node?.type === "element" &&
+    !DESIGN_VOID_TAGS.has(node.tag) &&
+    !isDesignSvgLayer(node) &&
+    !isTextOnly(index, id)
+  );
+}
+
+export const HIT_TOLERANCE = 4;
+
+export function isLayerLocked(index: LayerIndex | undefined, id: string): boolean {
+  if (!index) return false;
+  for (let current: string | null = id; current; current = index.parent.get(current) ?? null)
+    if (layerFlag(index, current, LAYER_LOCKED_ATTRIBUTE)) return true;
+  return false;
+}
+
+export const inheritsLock = (index: LayerIndex | undefined, id: string) =>
+  index !== undefined && isLayerLocked(index, index.parent.get(id) ?? "");
+
+export function isLayerHidden(index: LayerIndex | undefined, id: string): boolean {
+  if (!index) return false;
+  for (let current: string | null = id; current; current = index.parent.get(current) ?? null)
+    if (layerFlag(index, current, LAYER_HIDDEN_ATTRIBUTE)) return true;
+  return false;
+}
+
+export function preorderLayers(index: LayerIndex, roots: readonly string[]): string[] {
+  const order: string[] = [];
+  const visit = (id: string) => {
+    const node = index.nodes.get(id);
+    if (node?.type !== "element") return;
+    order.push(id);
+    node.children.forEach(visit);
+  };
+  roots.forEach(visit);
+  return order;
+}
+
+export function orderHitStack(
+  index: LayerIndex,
+  roots: readonly string[],
+  exact: readonly string[],
+  near: Iterable<string>,
+): { stack: string[]; target: string | null } {
+  const top = exact.find((id) => index.nodes.has(id)) ?? null;
+  const inside = (id: string) => {
+    if (top === null) return true;
+    for (
+      let parent = index.parent.get(id) ?? null;
+      parent;
+      parent = index.parent.get(parent) ?? null
+    )
+      if (parent === top) return true;
+    return false;
+  };
+  const hits = new Set(exact);
+  const nearInside = new Set<string>();
+  for (const id of near)
+    if (!hits.has(id) && inside(id)) {
+      hits.add(id);
+      nearInside.add(id);
+    }
+  const order = preorderLayers(index, roots).filter((id) => hits.has(id));
+  const depth = (id: string) => layerChain(index, id).length;
+  let target = top;
+  for (const id of order)
+    if (nearInside.has(id) && (target === top || depth(id) >= depth(target!))) target = id;
+  if (target === null) return { stack: order, target: null };
+  return { stack: [...order.filter((id) => id !== target), target], target };
+}
+
+export function hitFromPath(path: readonly EventTarget[]): {
+  frameId: string;
+  layerId: string | null;
+} | null {
+  let layerId: string | null = null;
+  for (const target of path) {
+    if (!(target instanceof Element)) continue;
+    if (layerId === null && target.hasAttribute(DESIGN_LAYER_ATTRIBUTE))
+      layerId = target.getAttribute(DESIGN_LAYER_ATTRIBUTE);
+    const frameId = target.getAttribute(FRAME_HOST_ATTRIBUTE);
+    if (frameId) return { frameId, layerId };
+  }
+  return null;
+}
+
+function trimWrappers(
+  chain: readonly string[],
+  frame: Pick<DesignFrame, "width" | "height">,
+  index: LayerIndex,
+  measure: (id: string) => { width: number; height: number } | null,
+): string[] {
+  let start = 0;
+  while (start < chain.length) {
+    const id = chain[start]!;
+    const node = index.nodes.get(id);
+    const holds =
+      node?.type === "element" &&
+      node.children.some((child) => index.nodes.get(child)?.type === "element");
+    const size = holds ? measure(id) : null;
+    if (!size || size.width < frame.width * 0.98 || size.height < frame.height * 0.98) break;
+    start++;
+  }
+  return chain.slice(start);
+}
+
+export function resolveClickSelection(input: {
+  frame: Pick<DesignFrame, "id" | "width" | "height" | "layers">;
+  index: LayerIndex;
+  hitLayerId: string | null;
+  selection: readonly CanvasSelectionItem[];
+  deep: boolean;
+  measure: (id: string) => { width: number; height: number } | null;
+  depthOf?: (item: LayerItem) => number;
+}): CanvasSelectionItem | null {
+  const { frame, index, hitLayerId, selection } = input;
+  const frameItem: CanvasSelectionItem = { kind: "frame", frameId: frame.id };
+  const body = () =>
+    input.deep ||
+    !frame.layers.roots.some((id) => index.nodes.get(id)?.type === "element") ||
+    selection.some((item) => item.kind === "frame" && item.frameId === frame.id)
+      ? frameItem
+      : null;
+  if (!hitLayerId || !index.nodes.has(hitLayerId)) return body();
+  const layer = (layerId: string): CanvasSelectionItem => ({
+    kind: "layer",
+    frameId: frame.id,
+    layerId,
+  });
+  if (input.deep) return layer(hitLayerId);
+  const chain = layerChain(index, hitLayerId);
+  const inChain = new Set(chain);
+  const layers = selection.filter(isLayerItem);
+  const inside = layers.find((item) => item.frameId === frame.id && inChain.has(item.layerId));
+  if (inside) return layer(inside.layerId);
+  const reference = layers.find((item) => item.frameId === frame.id) ?? layers[0];
+  const depth = !reference
+    ? 0
+    : reference.frameId === frame.id
+      ? layerChain(index, reference.layerId).length - 1
+      : (input.depthOf?.(reference) ?? 0);
+  if (depth > 0) return layer(chain[Math.min(depth, chain.length - 1)]!);
+  const trimmed = trimWrappers(chain, frame, index, input.measure);
+  return trimmed.length ? layer(trimmed[0]!) : body();
+}
+
+export function resolveDrillSelection(input: {
+  frameId: string;
+  index: LayerIndex;
+  hitLayerId: string | null;
+  current: CanvasSelectionItem | undefined;
+}): CanvasSelectionItem | null {
+  const { index, hitLayerId, frameId, current } = input;
+  if (!hitLayerId) return null;
+  const chain = layerChain(index, hitLayerId);
+  if (!current || current.kind === "frame" || current.frameId !== frameId)
+    return chain[0] ? { kind: "layer", frameId, layerId: chain[0] } : null;
+  const at = chain.indexOf(current.layerId);
+  const next = at >= 0 ? chain[at + 1] : chain[0];
+  return next ? { kind: "layer", frameId, layerId: next } : null;
+}
+
+export const DOUBLE_CLICK_MS = 500;
+export const DOUBLE_CLICK_DISTANCE = 5;
+
+export const isDoubleClick = (
+  previous: { time: number; x: number; y: number } | null,
+  next: { time: number; x: number; y: number },
+) =>
+  previous !== null &&
+  next.time - previous.time <= DOUBLE_CLICK_MS &&
+  Math.hypot(next.x - previous.x, next.y - previous.y) <= DOUBLE_CLICK_DISTANCE;
+
+export function parentSelection(
+  index: LayerIndex | undefined,
+  item: CanvasSelectionItem,
+): CanvasSelectionItem | null {
+  if (item.kind === "frame") return null;
+  const parent = index?.parent.get(item.layerId) ?? null;
+  return parent
+    ? { kind: "layer", frameId: item.frameId, layerId: parent }
+    : { kind: "frame", frameId: item.frameId };
+}
+
+const LABEL_TEXT_LIMIT = 120;
+const clipText = (text: string) =>
+  text.length > LABEL_TEXT_LIMIT ? `${text.slice(0, LABEL_TEXT_LIMIT - 1).trimEnd()}…` : text;
+
+export function layerLabel(index: LayerIndex, id: string): string {
+  const node = index.nodes.get(id);
+  if (!node) return "Layer";
+  if (node.type === "element" && node.attributes["data-name"]?.trim())
+    return node.attributes["data-name"].trim();
+  if (node.type === "text") return clipText(node.text.trim()) || "Text";
+  const texts = node.children.flatMap((child) => {
+    const layer = index.nodes.get(child);
+    return layer?.type === "text" ? [layer.text] : [];
+  });
+  const text = index.richText.has(id)
+    ? texts.join("").replace(/\s+/g, " ").trim()
+    : texts
+        .map((value) => value.trim())
+        .join(" ")
+        .trim();
+  if (text && isTextOnly(index, id)) return clipText(text);
+  if (node.tag === "img") return node.attributes.alt?.trim() || "Image";
+  if (node.tag === "svg") {
+    const name = node.attributes["aria-label"]?.trim();
+    return name ? `SVG · ${name.slice(0, 32)}` : "SVG";
+  }
+  const hint =
+    node.attributes["aria-label"] ?? node.attributes.id ?? node.attributes.class?.split(/\s+/)[0];
+  const names: Record<string, string> = {
+    div: "Frame",
+    section: "Section",
+    header: "Header",
+    footer: "Footer",
+    nav: "Nav",
+    main: "Main",
+    aside: "Aside",
+    article: "Article",
+    ul: "List",
+    ol: "List",
+    li: "Item",
+    button: "Button",
+    a: "Link",
+    input: "Input",
+    table: "Table",
+    span: "Text",
+    p: "Paragraph",
+  };
+  const base = /^h[1-6]$/.test(node.tag) ? "Heading" : (names[node.tag] ?? node.tag);
+  return hint ? `${base} · ${hint.slice(0, 32)}` : base;
+}
+
+export function unlockedHitLayer(index: LayerIndex, layerId: string | null): string | null {
+  if (!layerId) return null;
+  let result: string | null = layerId;
+  for (let id: string | null = layerId; id; id = index.parent.get(id) ?? null)
+    if (layerFlag(index, id, LAYER_LOCKED_ATTRIBUTE)) result = index.parent.get(id) ?? null;
+  return result;
+}
+
+export function frameAtPoint<F extends Pick<DesignFrame, "x" | "y" | "width" | "height">>(
+  frames: readonly F[],
+  world: { x: number; y: number },
+): { frame: F; x: number; y: number } | null {
+  for (let at = frames.length - 1; at >= 0; at--) {
+    const frame = frames[at]!;
+    if (
+      world.x >= frame.x &&
+      world.y >= frame.y &&
+      world.x <= frame.x + frame.width &&
+      world.y <= frame.y + frame.height
+    )
+      return { frame, x: world.x - frame.x, y: world.y - frame.y };
+  }
+  return null;
+}
+
+export const MARQUEE_THRESHOLD = 5;
+
+export function marqueeSelection(input: {
+  frames: readonly Pick<DesignFrame, "id" | "layers">[];
+  rect: ScreenRect;
+  deep: boolean;
+  frameRect: (frameId: string) => ScreenRect | null;
+  layerRect: (frameId: string, layerId: string) => ScreenRect | null;
+  index: (frameId: string) => LayerIndex | undefined;
+}): CanvasSelectionItem[] {
+  const { rect, deep } = input;
+  const touched = input.frames.flatMap((frame) => {
+    const screen = input.frameRect(frame.id);
+    return screen && intersects(rect, screen) ? [{ frame, screen }] : [];
+  });
+  if (!deep && touched.some(({ screen }) => contains(rect, screen)))
+    return touched.map(({ frame }) => ({ kind: "frame", frameId: frame.id }));
+  const picked: CanvasSelectionItem[] = [];
+  for (const { frame, screen } of touched) {
+    if (contains(rect, screen)) {
+      picked.push({ kind: "frame", frameId: frame.id });
+      continue;
+    }
+    const index = input.index(frame.id);
+    if (!index) continue;
+    const pick = (layerId: string) => picked.push({ kind: "layer", frameId: frame.id, layerId });
+    const visit = (layerId: string): boolean => {
+      const node = index.nodes.get(layerId);
+      if (node?.type !== "element") return false;
+      if (layerFlag(index, layerId, LAYER_LOCKED_ATTRIBUTE)) return false;
+      if (layerFlag(index, layerId, LAYER_HIDDEN_ATTRIBUTE)) return false;
+      const box = input.layerRect(frame.id, layerId);
+      if (!box || !intersects(rect, box)) return false;
+      const children = node.children.filter((id) => index.nodes.get(id)?.type === "element");
+      if (!deep || contains(rect, box) || children.length === 0) {
+        pick(layerId);
+        return true;
+      }
+      let any = false;
+      for (const child of children) if (visit(child)) any = true;
+      if (!any) pick(layerId);
+      return true;
+    };
+    frame.layers.roots.forEach(visit);
+  }
+  return picked;
+}
+
+export function toggleSelection(
+  prior: readonly CanvasSelectionItem[],
+  picked: readonly CanvasSelectionItem[],
+): CanvasSelectionItem[] {
+  const pickedKeys = new Set(picked.map(selectionKey));
+  const priorKeys = new Set(prior.map(selectionKey));
+  return [
+    ...prior.filter((item) => !pickedKeys.has(selectionKey(item))),
+    ...picked.filter((item) => !priorKeys.has(selectionKey(item))),
+  ];
+}

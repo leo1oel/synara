@@ -1,3 +1,5 @@
+import { ACTIVE_AGENT_HOST_PROFILE } from "./hostProfile.ts";
+
 /**
  * Minimal MCP (Model Context Protocol) JSON-RPC handling for the Synara agent
  * gateway.
@@ -17,11 +19,9 @@
 export const MCP_DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 const MCP_SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
 
-export const JSON_RPC_PARSE_ERROR = -32700;
 export const JSON_RPC_INVALID_REQUEST = -32600;
 export const JSON_RPC_METHOD_NOT_FOUND = -32601;
 export const JSON_RPC_INVALID_PARAMS = -32602;
-export const JSON_RPC_INTERNAL_ERROR = -32603;
 
 export type JsonRpcId = string | number | null;
 
@@ -37,6 +37,11 @@ export interface JsonRpcNotification {
   readonly params: Record<string, unknown>;
 }
 
+export interface McpToolMeta {
+  readonly "anthropic/alwaysLoad"?: boolean;
+  readonly "anthropic/searchHint"?: string;
+}
+
 export interface McpToolDefinition {
   readonly name: string;
   readonly description: string;
@@ -49,6 +54,7 @@ export interface McpToolDefinition {
     readonly idempotentHint?: boolean;
     readonly openWorldHint?: boolean;
   };
+  readonly _meta?: McpToolMeta;
 }
 
 export interface McpToolCallResult {
@@ -90,11 +96,6 @@ export type ParsedMcpMessage =
   | { readonly kind: "response" }
   | { readonly kind: "invalid"; readonly id: JsonRpcId };
 
-/**
- * Classify one raw JSON-RPC message. Responses and notifications require no
- * reply body; invalid entries produce an error response bound to whatever id
- * could be recovered.
- */
 export function parseMcpMessage(raw: unknown): ParsedMcpMessage {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     return { kind: "invalid", id: null };
@@ -107,7 +108,6 @@ export function parseMcpMessage(raw: unknown): ParsedMcpMessage {
     return { kind: "invalid", id };
   }
   if (typeof record.method !== "string" || record.method.length === 0) {
-    // No method: either a client -> server response (has result/error) or garbage.
     if ("result" in record || "error" in record) {
       return { kind: "response" };
     }
@@ -153,8 +153,8 @@ export function buildMcpInitializeResult(input: {
       tools: { listChanged: false },
     },
     serverInfo: {
-      name: "synara",
-      title: "Synara App Control",
+      name: ACTIVE_AGENT_HOST_PROFILE.mcpServerName,
+      title: ACTIVE_AGENT_HOST_PROFILE.mcpServerTitle,
       version: input.serverVersion,
     },
     instructions: input.instructions,

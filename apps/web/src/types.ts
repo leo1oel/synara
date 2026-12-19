@@ -1,7 +1,3 @@
-// FILE: types.ts
-// Purpose: Shared web-app view models for threads, projects, terminal layout, and sidebar rows.
-// Exports: Runtime UI types consumed across store, routes, and components.
-
 import type {
   ModelSelection,
   MessageDispatchOrigin,
@@ -10,12 +6,16 @@ import type {
   TurnDispatchMode,
   OrchestrationLatestTurn,
   OrchestrationThreadPullRequest,
+  OrchestrationThreadPullRequestLink,
+  OrchestrationThread,
   OrchestrationProposedPlanId,
   PinnedMessage,
-  ThreadMarker,
+  PendingClaudeCacheReview,
+  ThreadGoalAchievement,
   OrchestrationSessionStatus,
   OrchestrationThreadActivity,
   ThreadHandoff,
+  ThreadSidechatContext,
   ProjectScript as ContractProjectScript,
   ThreadId,
   ProjectId,
@@ -25,6 +25,7 @@ import type {
   MessageId,
   ProviderMentionReference,
   ProviderSkillReference,
+  ProviderInstanceId,
   ProviderKind,
   CheckpointRef,
   ProviderInteractionMode,
@@ -33,53 +34,28 @@ import type {
   ThreadCreationSource,
   ThreadEnvironmentMode,
 } from "@synara/contracts";
+import type { ProjectAppearance } from "./lib/projectAppearance";
 
 export type SessionPhase = "disconnected" | "connecting" | "ready" | "running";
 export const DEFAULT_RUNTIME_MODE: RuntimeMode = "full-access";
 
 export const DEFAULT_INTERACTION_MODE: ProviderInteractionMode = "default";
-export const DEFAULT_THREAD_TERMINAL_HEIGHT = 280;
 export const DEFAULT_THREAD_TERMINAL_ID = "default";
-export const MAX_TERMINALS_PER_GROUP = 6;
 export type ThreadTerminalPresentationMode = "drawer" | "workspace";
 export type ThreadTerminalWorkspaceTab = "terminal" | "chat";
 export type ThreadTerminalWorkspaceLayout = "both" | "terminal-only";
 export type ThreadPrimarySurface = "chat" | "terminal";
 export type ProjectScript = ContractProjectScript;
 
-export type ThreadTerminalSplitDirection = "horizontal" | "vertical";
-export type ThreadTerminalSplitPosition = "top" | "right" | "bottom" | "left";
-
-export interface ThreadTerminalLeafNode {
-  type: "terminal";
-  paneId: string;
-  terminalIds: string[];
-  activeTerminalId: string;
-}
-
-export interface ThreadTerminalSplitNode {
-  type: "split";
-  id: string;
-  direction: ThreadTerminalSplitDirection;
-  children: ThreadTerminalLayoutNode[];
-  weights: number[];
-}
-
-export type ThreadTerminalLayoutNode = ThreadTerminalLeafNode | ThreadTerminalSplitNode;
-
-export interface ThreadTerminalGroup {
-  id: string;
-  activeTerminalId: string;
-  layout: ThreadTerminalLayoutNode;
-}
-
 export interface ChatImageAttachment {
   type: "image";
+  sourcePath?: string;
   id: string;
   name: string;
   mimeType: string;
   sizeBytes: number;
   previewUrl?: string;
+  thumbnailUrl?: string;
 }
 
 export interface ChatFileAttachment {
@@ -102,17 +78,24 @@ export type ChatAttachment =
   | ChatFileAttachment
   | ChatAssistantSelectionAttachment;
 
+export type OrchestrationMessageTextSegment =
+  import("@synara/contracts").OrchestrationMessageTextSegment;
+
 export interface ChatMessage {
   id: MessageId;
   role: "user" | "assistant" | "system";
   text: string;
+  textSegments?: OrchestrationMessageTextSegment[];
+  asyncUserInput?: import("@synara/contracts").AsyncUserInput;
   attachments?: ChatAttachment[];
   skills?: ProviderSkillReference[];
   mentions?: ProviderMentionReference[];
   dispatchMode?: TurnDispatchMode;
   dispatchOrigin?: MessageDispatchOrigin;
+  startsNewTurn?: boolean;
   turnId?: TurnId | null;
   createdAt: string;
+  updatedAt?: string;
   completedAt?: string | undefined;
   streaming: boolean;
   source?: OrchestrationMessageSource;
@@ -137,6 +120,7 @@ export interface TurnDiffFileChange {
 
 export interface TurnDiffSummary {
   turnId: TurnId;
+  startedAt?: string | undefined;
   completedAt: string;
   status?: string | undefined;
   files: TurnDiffFileChange[];
@@ -146,11 +130,11 @@ export interface TurnDiffSummary {
   checkpointTurnCounts?: number[] | undefined;
 }
 
-// Ephemeral client-side progress of the "New worktree" first-send setup
-// sequence (create worktree → link thread → start session). Rendered as a
-// transient transcript row; never persisted.
 export type WorktreeSetupStepId =
+  | "create-branch"
   | "create-worktree"
+  | "copy-changes"
+  | "copy-dependencies"
   | "prepare-thread"
   | "run-setup-action"
   | "start-session";
@@ -166,6 +150,8 @@ export interface WorktreeSetupSnapshot {
   steps: WorktreeSetupStep[];
 }
 
+export type WorktreeSetupResolutionAction = "cancel" | "work-locally";
+
 export interface Project {
   id: ProjectId;
   kind: ProjectKind;
@@ -173,6 +159,7 @@ export interface Project {
   remoteName: string;
   folderName: string;
   localName: string | null;
+  appearance?: ProjectAppearance | null;
   cwd: string;
   defaultModelSelection: ModelSelection | null;
   expanded: boolean;
@@ -182,6 +169,7 @@ export interface Project {
   createdAt?: string | undefined;
   updatedAt?: string | undefined;
   scripts: ProjectScript[];
+  additionalFolders?: ReadonlyArray<string>;
 }
 
 export interface Space {
@@ -216,6 +204,7 @@ export interface ThreadWorkspacePatch {
 }
 
 export interface Thread extends ThreadWorkspaceState {
+  isProjectImport?: boolean;
   id: ThreadId;
   codexThreadId: string | null;
   projectId: ProjectId;
@@ -230,13 +219,19 @@ export interface Thread extends ThreadWorkspaceState {
   createdAt: string;
   archivedAt?: string | null;
   settledAt?: string | null;
+  snoozedUntil?: string | null;
+  snoozeReminderAt?: string | null;
   updatedAt?: string | undefined;
   isPinned?: boolean;
   pinnedMessages?: PinnedMessage[];
-  threadMarkers?: ThreadMarker[];
   notes?: string;
+  goal?: string;
+  goalStartedAt?: string | null;
+  goalPausedAt?: string | null;
+  goalAchievements?: ThreadGoalAchievement[];
   latestTurn: OrchestrationLatestTurn | null;
   pendingSourceProposedPlan?: OrchestrationLatestTurn["sourceProposedPlan"];
+  pendingTurnStartMessageId?: MessageId | null;
   lastVisitedAt?: string | undefined;
   parentThreadId?: ThreadId | null;
   creationSource?: ThreadCreationSource | null;
@@ -246,18 +241,31 @@ export interface Thread extends ThreadWorkspaceState {
   subagentRole?: string | null;
   forkSourceThreadId?: ThreadId | null;
   sidechatSourceThreadId?: ThreadId | null;
+  sidechatContext?: ThreadSidechatContext | null;
+  sidechatLastActivityAt?: string | null;
+  sidechatExpiredAt?: string | null;
   handoff?: ThreadHandoff | null;
+  usageLimitRecovery?: OrchestrationThread["usageLimitRecovery"];
+  usageLimitRecoverySequence?: number;
+  claudeCacheReview?: PendingClaudeCacheReview | null;
+  claudeCacheReviewSequence?: number;
+  snoozeSequence?: number;
   lastKnownPr?: OrchestrationThreadPullRequest | null;
+  pullRequests?: ReadonlyArray<OrchestrationThreadPullRequestLink>;
   latestUserMessageAt?: string | null;
+  latestHumanMessageAt?: string | null;
   hasPendingApprovals?: boolean;
   hasPendingUserInput?: boolean;
   hasActionableProposedPlan?: boolean;
+  pendingBackgroundTaskCount?: number;
+  latestReplyPreview?: string;
   pendingInteractions?: OrchestrationPendingInteraction[];
   turnDiffSummaries: TurnDiffSummary[];
   activities: OrchestrationThreadActivity[];
 }
 
 export interface ThreadShell extends ThreadWorkspaceState {
+  isProjectImport?: boolean;
   id: ThreadId;
   codexThreadId: string | null;
   projectId: ProjectId;
@@ -269,15 +277,17 @@ export interface ThreadShell extends ThreadWorkspaceState {
   createdAt: string;
   archivedAt?: string | null;
   settledAt?: string | null;
+  snoozedUntil?: string | null;
+  snoozeReminderAt?: string | null;
   updatedAt?: string | undefined;
   isPinned?: boolean;
-  // Per-thread workspace annotations carried through the normalized projection so
-  // `getThreadFromState` reconstructs them (the shell is the source of truth for a Thread).
-  // These do not arrive on the sidebar shell snapshot, so the snapshot path preserves them
-  // from the previous shell rather than clobbering with `undefined`.
+  // These do not arrive on the sidebar shell snapshot, so the snapshot path keeps them from the previous shell instead of clobbering them.
   pinnedMessages?: PinnedMessage[];
-  threadMarkers?: ThreadMarker[];
   notes?: string;
+  goal?: string;
+  goalStartedAt?: string | null;
+  goalPausedAt?: string | null;
+  goalAchievements?: ThreadGoalAchievement[];
   parentThreadId?: ThreadId | null;
   creationSource?: ThreadCreationSource | null;
   sourceThreadId?: ThreadId | null;
@@ -286,12 +296,24 @@ export interface ThreadShell extends ThreadWorkspaceState {
   subagentRole?: string | null;
   forkSourceThreadId?: ThreadId | null;
   sidechatSourceThreadId?: ThreadId | null;
+  sidechatContext?: ThreadSidechatContext | null;
+  sidechatLastActivityAt?: string | null;
+  sidechatExpiredAt?: string | null;
   handoff?: ThreadHandoff | null;
+  usageLimitRecovery?: OrchestrationThread["usageLimitRecovery"];
+  usageLimitRecoverySequence?: number;
+  claudeCacheReview?: PendingClaudeCacheReview | null;
+  claudeCacheReviewSequence?: number;
+  snoozeSequence?: number;
   lastKnownPr?: OrchestrationThreadPullRequest | null;
+  pullRequests?: ReadonlyArray<OrchestrationThreadPullRequestLink>;
   latestUserMessageAt?: string | null;
+  latestHumanMessageAt?: string | null;
   hasPendingApprovals?: boolean;
   hasPendingUserInput?: boolean;
   hasActionableProposedPlan?: boolean;
+  pendingBackgroundTaskCount?: number;
+  latestReplyPreview?: string;
   pendingInteractions?: OrchestrationPendingInteraction[];
   lastVisitedAt?: string | undefined;
 }
@@ -299,6 +321,7 @@ export interface ThreadShell extends ThreadWorkspaceState {
 export interface ThreadTurnState {
   latestTurn: OrchestrationLatestTurn | null;
   pendingSourceProposedPlan?: OrchestrationLatestTurn["sourceProposedPlan"];
+  pendingTurnStartMessageId?: MessageId | null;
 }
 
 export interface SidebarThreadSummary {
@@ -318,26 +341,38 @@ export interface SidebarThreadSummary {
   createdAt: string;
   archivedAt?: string | null;
   settledAt?: string | null;
+  snoozedUntil?: string | null;
+  snoozeReminderAt?: string | null;
   updatedAt?: string | undefined;
   isPinned?: boolean;
   latestTurn: OrchestrationLatestTurn | null;
   lastVisitedAt?: string | undefined;
   parentThreadId?: ThreadId | null;
+  creationSource?: ThreadCreationSource | null;
+  sourceThreadId?: ThreadId | null;
   subagentAgentId?: string | null;
   subagentNickname?: string | null;
   subagentRole?: string | null;
   latestUserMessageAt: string | null;
+  latestHumanMessageAt?: string | null;
   hasPendingApprovals: boolean;
   hasPendingUserInput: boolean;
   hasActionableProposedPlan: boolean;
   hasLiveTailWork: boolean;
+  pendingBackgroundWorkCount: number;
+  hasUsageLimitRecovery?: boolean;
+  hasClaudeCacheReview?: boolean;
   forkSourceThreadId?: ThreadId | null;
   sidechatSourceThreadId?: ThreadId | null;
+  sidechatContext?: ThreadSidechatContext | null;
+  sidechatLastActivityAt?: string | null;
+  sidechatExpiredAt?: string | null;
   handoff?: ThreadHandoff | null;
   lastKnownPr?: OrchestrationThreadPullRequest | null;
+  pullRequests?: ReadonlyArray<OrchestrationThreadPullRequestLink>;
+  latestReplyPreview?: string;
 }
 
-/** Lightweight composer identity that ignores live turn/status churn. */
 export interface ComposerThreadMentionSource {
   id: ThreadId;
   projectId: ProjectId;
@@ -351,6 +386,9 @@ export interface ComposerThreadMentionSource {
 
 export interface ThreadSession {
   provider: ProviderKind;
+  runtimeMode?: RuntimeMode;
+  providerInstanceId?: ProviderInstanceId;
+  supportsNativeTurnSteering?: boolean;
   status: SessionPhase | "error" | "closed";
   activeTurnId?: TurnId | undefined;
   createdAt: string;

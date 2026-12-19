@@ -1,0 +1,137 @@
+import path from "node:path";
+import { normalizePath, type Rolldown } from "vite";
+
+export interface BootChunkStep {
+  readonly name: string;
+  readonly root: string;
+}
+
+export interface BootBandOptions {
+  readonly root: string;
+  readonly entry: string;
+  readonly steps: ReadonlyArray<BootChunkStep>;
+  readonly bandBytes: number;
+}
+
+export interface BootChunkGroupOptions extends BootBandOptions {
+  readonly priority: number;
+  readonly maxBandsPerStep: number;
+}
+
+// A huge module is mostly tree-shaken data (icon sets); counting its whole source would give it a near-empty band.
+const MODULE_BYTES_CAP = 150_000;
+
+type ModuleGraph = Pick<Rolldown.ChunkingContext, "getModuleInfo">;
+
+export function assignBootBands(graph: ModuleGraph, options: BootBandOptions): Map<string, string> {
+  const resolve = (file: string) => {
+    const absolute = path.resolve(options.root, file);
+    for (const id of [normalizePath(absolute), absolute]) {
+      if (graph.getModuleInfo(id)) return id;
+    }
+    throw new Error(`Boot chunk root ${file} is not in the module graph; update its step.`);
+  };
+  const stepOf = new Map<string, string | null>();
+  const starts: ReadonlyArray<readonly [string | null, string]> = [
+    [null, options.entry],
+    ...options.steps.map((step) => [step.name, step.root] as const),
+  ];
+  for (const [step, root] of starts) {
+    const pending = [resolve(root)];
+    for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
+      const info = stepOf.has(id) ? null : graph.getModuleInfo(id);
+      if (!info) continue;
+      stepOf.set(id, step);
+      pending.push(...info.importedIds);
+    }
+  }
+
+  const bands = new Map<string, string>();
+  for (const { name } of options.steps) {
+    const members = new Set([...stepOf].filter(([, step]) => step === name).map(([id]) => id));
+    let band = 0;
+    let bytes = 0;
+    for (const component of componentsDependenciesFirst(graph, members)) {
+      const size = component.reduce(
+        (sum, id) => sum + Math.min(graph.getModuleInfo(id)?.code?.length ?? 0, MODULE_BYTES_CAP),
+        0,
+      );
+      if (bytes > 0 && bytes + size > options.bandBytes) {
+        band += 1;
+        bytes = 0;
+      }
+      bytes += size;
+      for (const id of component) bands.set(id, `${name}-${band}`);
+    }
+  }
+  return bands;
+}
+
+function componentsDependenciesFirst(graph: ModuleGraph, members: ReadonlySet<string>): string[][] {
+  const order = new Map<string, number>();
+  const low = new Map<string, number>();
+  const onStack = new Set<string>();
+  const stack: string[] = [];
+  const components: string[][] = [];
+  const frames: Array<{ id: string; deps: string[]; next: number }> = [];
+  const enter = (id: string) => {
+    order.set(id, order.size);
+    low.set(id, order.get(id)!);
+    stack.push(id);
+    onStack.add(id);
+    const deps = (graph.getModuleInfo(id)?.importedIds ?? []).filter((dep) => members.has(dep));
+    frames.push({ id, deps, next: 0 });
+  };
+  for (const start of members) {
+    if (order.has(start)) continue;
+    enter(start);
+    while (frames.length > 0) {
+      const frame = frames.at(-1)!;
+      if (frame.next < frame.deps.length) {
+        const dep = frame.deps[frame.next]!;
+        frame.next += 1;
+        if (!order.has(dep)) enter(dep);
+        else if (onStack.has(dep)) low.set(frame.id, Math.min(low.get(frame.id)!, order.get(dep)!));
+        continue;
+      }
+      frames.pop();
+      const parent = frames.at(-1);
+      if (parent) low.set(parent.id, Math.min(low.get(parent.id)!, low.get(frame.id)!));
+      if (low.get(frame.id) !== order.get(frame.id)) continue;
+      const component: string[] = [];
+      let id: string;
+      do {
+        id = stack.pop()!;
+        onStack.delete(id);
+        component.push(id);
+      } while (id !== frame.id);
+      components.push(component);
+    }
+  }
+  return components;
+}
+
+/** Earlier bands first: a group pulls in static dependencies, so a later band first would take modules the earlier imports. */
+export function bootChunkGroups(options: BootChunkGroupOptions): Rolldown.CodeSplittingGroup[] {
+  let bands: Map<string, string> | undefined;
+  const groups: Rolldown.CodeSplittingGroup[] = [];
+  for (const [stepIndex, step] of options.steps.entries()) {
+    for (let band = 0; band < options.maxBandsPerStep; band += 1) {
+      const name = `${step.name}-${band}`;
+      const last = band === options.maxBandsPerStep - 1;
+      groups.push({
+        name: (moduleId, ctx) => {
+          bands ??= assignBootBands(ctx, options);
+          const assigned = bands.get(moduleId);
+          if (assigned === name) return name;
+          if (last && assigned?.startsWith(`${step.name}-`)) {
+            return Number(assigned.slice(step.name.length + 1)) > band ? name : null;
+          }
+          return null;
+        },
+        priority: options.priority - stepIndex * options.maxBandsPerStep - band,
+      });
+    }
+  }
+  return groups;
+}

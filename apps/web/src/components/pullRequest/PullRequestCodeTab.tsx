@@ -1,25 +1,23 @@
-// FILE: PullRequestCodeTab.tsx
-// Purpose: The Code tab of the pull request detail surface — owns the diff query and the
-//          patch viewport. Lazy-loaded by PullRequestDetailPanel so the diff renderer and its
-//          worker infrastructure never ship to users who only read the list or Summary.
-// Layer: Pull request presentation
-// Exports: PullRequestCodeTab (default export for React.lazy)
-
 import type { PullRequestDetail, PullRequestDetailInput } from "@synara/contracts";
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
 import { DiffPanelPatchViewport } from "~/components/DiffPanelPatchViewport";
 import { DiffWorkerPoolProvider } from "~/components/DiffWorkerPoolProvider";
 import { DiffPanelLoadingState } from "~/components/DiffPanelShell";
 import { useTheme } from "~/hooks/useTheme";
-import { getRenderablePatch, sortFileDiffsByPath, summarizePatchTotals } from "~/lib/diffRendering";
+import {
+  getRenderablePatch,
+  sortFileDiffsByPath,
+  summarizeRenderablePatchStats,
+} from "~/lib/diffRendering";
 import { pullRequestDiffQueryOptions } from "~/lib/pullRequestReactQuery";
 import { cn } from "~/lib/utils";
 import { PullRequestDiffStat } from "./PullRequestDiffStat";
 import { PullRequestMetaLine } from "./PullRequestMetaLine";
 import { PR_META_TEXT_CLASS_NAME } from "./pullRequestText";
 import { PullRequestWarningNote } from "./PullRequestWarningNote";
+import { t, useTranslation } from "~/i18n";
 
 export function PullRequestCodeTab({
   input,
@@ -28,34 +26,43 @@ export function PullRequestCodeTab({
   input: PullRequestDetailInput;
   detail: PullRequestDetail;
 }) {
+  const { t } = useTranslation();
+
   const { resolvedTheme } = useTheme();
   const [collapsedFiles, setCollapsedFiles] = useState<Set<string>>(() => new Set());
   const diffQuery = useQuery(pullRequestDiffQueryOptions(input));
 
-  const renderablePatch = getRenderablePatch(
-    diffQuery.data?.patch,
-    `pull-request:${input.projectId}:${input.number}`,
+  // Parse once per distinct patch: every collapse toggle or theme change re-renders this tab and a patch can be 8 MiB.
+  const patch = diffQuery.data?.patch;
+  const renderablePatch = useMemo(
+    () => getRenderablePatch(patch, `pull-request:${input.projectId}:${input.number}`),
+    [input.number, input.projectId, patch],
   );
-  const renderableFiles =
-    renderablePatch?.kind === "files" ? sortFileDiffsByPath(renderablePatch.files) : [];
-  const patchTotals = summarizePatchTotals(diffQuery.data?.patch);
+  const renderableFiles = useMemo(
+    () => (renderablePatch?.kind === "files" ? sortFileDiffsByPath(renderablePatch.files) : []),
+    [renderablePatch],
+  );
+  const patchTotals = useMemo(
+    () => summarizeRenderablePatchStats(renderablePatch),
+    [renderablePatch],
+  );
 
   return (
     <DiffWorkerPoolProvider>
       <div className="flex h-full min-h-0 flex-col">
         {diffQuery.data?.truncated ? (
           <PullRequestWarningNote shape="banner">
-            Diff exceeded 8 MiB and was truncated.
+            {t("git:diffExceeded8MiBAndWasTruncated")}
           </PullRequestWarningNote>
         ) : null}
         {patchTotals ? (
           <PullRequestMetaLine
             className={cn(
               PR_META_TEXT_CLASS_NAME,
-              "border-b border-border/60 px-3 py-2 text-muted-foreground",
+              "border-b border-border px-3 py-2 text-muted-foreground",
             )}
           >
-            <span>{patchTotals.fileCount} files</span>
+            <span>{t("lattice:files", { count: patchTotals.fileCount })}</span>
             <PullRequestDiffStat
               additions={patchTotals.additions}
               deletions={patchTotals.deletions}
@@ -64,7 +71,7 @@ export function PullRequestCodeTab({
           </PullRequestMetaLine>
         ) : null}
         {diffQuery.isPending ? (
-          <DiffPanelLoadingState label="Loading pull request diff…" />
+          <DiffPanelLoadingState label={t("git:loadingPullRequestDiff")} />
         ) : (
           <DiffPanelPatchViewport
             renderablePatch={renderablePatch}
@@ -88,10 +95,10 @@ export function PullRequestCodeTab({
               diffQuery.isError
                 ? diffQuery.error instanceof Error
                   ? diffQuery.error.message
-                  : "Could not load diff."
+                  : t("lattice:couldNotLoadDiff")
                 : null
             }
-            loadingLabel="Loading pull request diff…"
+            loadingLabel={t("git:loadingPullRequestDiff")}
             emptyLabel="This pull request has no file changes."
             unavailableLabel="The pull request diff is unavailable."
             viewKind="repo"

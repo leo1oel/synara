@@ -1,3 +1,4 @@
+import { MATE_DELEGATION_MESSAGE_PREFIX } from "@synara/contracts";
 import { Effect, Layer, Option } from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
@@ -33,17 +34,25 @@ const make = Effect.gen(function* () {
       Effect.mapError(toPersistenceSqlError("QueuedTurnPromotion.getBySequence")),
     );
 
-  const enqueue: QueuedTurnPromotionRepositoryShape["enqueue"] = (input) =>
-    sql`
+  const enqueue: QueuedTurnPromotionRepositoryShape["enqueue"] = (input) => {
+    // Delayed provider intents must not revive a hand-off the user stopped, so the durable outcome is checked inside the insert.
+    const admission = input.messageId.startsWith(MATE_DELEGATION_MESSAGE_PREFIX)
+      ? sql`NOT EXISTS (
+          SELECT 1 FROM mate_delegations
+          WHERE message_id = ${input.messageId} AND to_thread_id = ${input.threadId}
+            AND state IN ('cancelled', 'failed')
+        )`
+      : sql`1`;
+    return sql`
       INSERT INTO queued_turn_promotions (
         queued_event_sequence, thread_id, message_id, dispatch_mode, state,
         claim_owner, claimed_at, claim_expires_at, attempt_count,
         created_at, updated_at, promoted_at
-      ) VALUES (
-        ${input.queuedEventSequence}, ${input.threadId}, ${input.messageId},
+      )
+      SELECT ${input.queuedEventSequence}, ${input.threadId}, ${input.messageId},
         ${input.dispatchMode}, 'queued', NULL, NULL, NULL, 0,
         ${input.createdAt}, ${input.createdAt}, NULL
-      )
+      WHERE ${admission}
       ON CONFLICT DO UPDATE SET
         queued_event_sequence = excluded.queued_event_sequence,
         dispatch_mode = excluded.dispatch_mode,
@@ -58,6 +67,7 @@ const make = Effect.gen(function* () {
       WHERE queued_turn_promotions.state IN ('promoted', 'cancelled')
         AND excluded.queued_event_sequence > queued_turn_promotions.queued_event_sequence
     `.pipe(Effect.asVoid, Effect.mapError(toPersistenceSqlError("QueuedTurnPromotion.enqueue")));
+  };
 
   const claimNext: QueuedTurnPromotionRepositoryShape["claimNext"] = (input) =>
     sql
@@ -140,12 +150,7 @@ const make = Effect.gen(function* () {
     );
 
   const cancelThread: QueuedTurnPromotionRepositoryShape["cancelThread"] = (input) =>
-    // Cancel BOTH 'queued' and 'promoting' rows. A row claimed for a drain sits
-    // in 'promoting'; if we only cancelled 'queued', a thread deletion racing an
-    // in-flight drain could cancel nothing, and the drain's error path would
-    // later `releaseClaim` the row back to 'queued', resurrecting it. Cancelling
-    // the 'promoting' row means the later `releaseClaim` (WHERE state='promoting')
-    // no longer matches, so the cancelled turn stays dead.
+    // Cancel 'promoting' rows too, so a later releaseClaim (WHERE state='promoting') cannot resurrect the turn.
     sql`
       UPDATE queued_turn_promotions
       SET state = 'cancelled', claim_owner = NULL, claimed_at = NULL,

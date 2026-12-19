@@ -1,0 +1,145 @@
+import type { Mate, MateMascotShape } from "@synara/contracts";
+
+import { mascotEyePath } from "./mascotEyes";
+import { FIGURE_DROP, FIGURE_SCALE, MASCOT_FACES } from "./mascotFaces.generated";
+import { mascotImageUrl } from "./mascotImages";
+import { MASCOT_EYES, MATES_TONES, mascotToneKey } from "./mascotTones";
+
+const ICON_PX = 256;
+const ICON_PADDING = 0.02;
+const FIGURE_ALPHA = 8;
+
+export interface MascotIconSpec {
+  readonly shape: MateMascotShape;
+  readonly tone: string;
+  readonly eyes: string;
+}
+
+type MateIconSource = Pick<Mate, "mascot">;
+
+export function mascotIconSpec(mate: MateIconSource, dark: boolean): MascotIconSpec {
+  const shape = mate.mascot.shape in MASCOT_FACES ? mate.mascot.shape : "circle";
+  if (shape === "synara") {
+    const side = dark ? "paper" : "ink";
+    return { shape, tone: side, eyes: MATES_TONES[side].eyes };
+  }
+  return { shape, tone: mascotToneKey(mate.mascot.color), eyes: MASCOT_EYES };
+}
+
+export function createMascotIconCache(
+  render: (spec: MascotIconSpec) => Promise<string | null>,
+): (spec: MascotIconSpec) => Promise<string | null> {
+  const cache = new Map<string, Promise<string | null>>();
+  return (spec) => {
+    const key = `${spec.shape}-${spec.tone}`;
+    const cached = cache.get(key);
+    if (cached) return cached;
+    const drawing = render(spec)
+      .catch(() => null)
+      .then((icon) => {
+        if (icon === null) cache.delete(key);
+        return icon;
+      });
+    cache.set(key, drawing);
+    return drawing;
+  };
+}
+
+function drawMascot(
+  context: CanvasRenderingContext2D,
+  body: HTMLImageElement,
+  spec: MascotIconSpec,
+  origin: number,
+  size: number,
+): void {
+  context.save();
+  context.drawImage(body, origin, origin, size, size);
+  const face = MASCOT_FACES[spec.shape];
+  context.translate(origin, origin);
+  context.scale(size / 100, size / 100);
+  context.translate(50, 50 + FIGURE_DROP);
+  context.scale(FIGURE_SCALE * face.fit, FIGURE_SCALE * face.fit);
+  context.translate(-50, -50);
+  context.fillStyle = spec.eyes;
+  face.eyes.forEach((eye, index) => {
+    context.save();
+    context.translate(eye.x, eye.y);
+    context.rotate((eye.turn * Math.PI) / 180);
+    context.fill(new Path2D(mascotEyePath(eye, index as 0 | 1)));
+    context.restore();
+  });
+  context.restore();
+}
+
+function figureBounds(
+  canvas: HTMLCanvasElement,
+): { x: number; y: number; width: number; height: number } | null {
+  const context = canvas.getContext("2d");
+  if (!context) return null;
+  const { data, width, height } = context.getImageData(0, 0, canvas.width, canvas.height);
+  let left = width;
+  let top = height;
+  let right = -1;
+  let bottom = -1;
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      if (data[(y * width + x) * 4 + 3]! <= FIGURE_ALPHA) continue;
+      left = Math.min(left, x);
+      right = Math.max(right, x);
+      top = Math.min(top, y);
+      bottom = Math.max(bottom, y);
+    }
+  }
+  return right < 0 ? null : { x: left, y: top, width: right - left + 1, height: bottom - top + 1 };
+}
+
+function squareCanvas(): HTMLCanvasElement {
+  const canvas = document.createElement("canvas");
+  canvas.width = ICON_PX;
+  canvas.height = ICON_PX;
+  return canvas;
+}
+
+async function renderMascotIcon(spec: MascotIconSpec): Promise<string | null> {
+  const url = mascotImageUrl(spec.shape, spec.tone, ICON_PX);
+  if (!url || typeof document === "undefined") return null;
+  const body = new Image();
+  body.src = url;
+  await body.decode();
+  const figure = squareCanvas();
+  const figureContext = figure.getContext("2d");
+  if (!figureContext) return null;
+  drawMascot(figureContext, body, spec, 0, ICON_PX);
+  const bounds = figureBounds(figure);
+  if (!bounds) return null;
+  const icon = squareCanvas();
+  const context = icon.getContext("2d");
+  if (!context) return null;
+  const scale = (ICON_PX * (1 - ICON_PADDING * 2)) / Math.max(bounds.width, bounds.height);
+  const width = bounds.width * scale;
+  const height = bounds.height * scale;
+  context.drawImage(
+    figure,
+    bounds.x,
+    bounds.y,
+    bounds.width,
+    bounds.height,
+    (ICON_PX - width) / 2,
+    (ICON_PX - height) / 2,
+    width,
+    height,
+  );
+  return icon.toDataURL("image/png");
+}
+
+const cachedMascotIcon = createMascotIconCache(renderMascotIcon);
+
+function prefersDark(): boolean {
+  return (
+    typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)").matches
+  );
+}
+
+export function mateNotificationIcon(mate: MateIconSource): Promise<string | null> {
+  return cachedMascotIcon(mascotIconSpec(mate, prefersDark()));
+}

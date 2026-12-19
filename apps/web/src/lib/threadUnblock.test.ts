@@ -1,16 +1,11 @@
-// FILE: threadUnblock.test.ts
-// Purpose: Guards the "Unblock thread" recovery flow against reconciliation regressions.
-// Layer: Web orchestration helper tests
-// Depends on: threadUnblock helpers with a stubbed orchestration API.
-
 import type { OrchestrationListProviderDeliveryBlockersResult } from "@synara/contracts";
 import { ThreadId } from "@synara/contracts";
 import { describe, expect, it, vi } from "vitest";
 
 import {
-  describeThreadUnblockResult,
   isProviderDeliveryReconciliationConflict,
   PROVIDER_DELIVERY_RECONCILIATION_CONFLICT_CODE,
+  resolveThreadUnblockTarget,
   unblockThreadFromClient,
 } from "./threadUnblock";
 
@@ -46,10 +41,13 @@ function conflictError() {
 
 describe("unblockThreadFromClient", () => {
   it("abandons every blocker oldest-first", async () => {
-    const listProviderDeliveryBlockers = vi.fn(async () => [
-      blocker({ eventSequence: 42, state: "dead" }),
-      blocker({ eventSequence: 17, state: "uncertain" }),
-    ]);
+    const listProviderDeliveryBlockers = vi
+      .fn()
+      .mockResolvedValueOnce([
+        blocker({ eventSequence: 42, state: "dead" }),
+        blocker({ eventSequence: 17, state: "uncertain" }),
+      ])
+      .mockResolvedValue([]);
     const reconcileProviderDelivery = vi.fn(async (input: { eventSequence: number }) => ({
       eventSequence: input.eventSequence,
       threadId,
@@ -68,6 +66,7 @@ describe("unblockThreadFromClient", () => {
 
     expect(result).toEqual({ kind: "unblocked", reconciledCount: 2 });
     expect(listProviderDeliveryBlockers).toHaveBeenCalledWith({ threadId });
+    expect(listProviderDeliveryBlockers).toHaveBeenCalledTimes(2);
     expect(
       reconcileProviderDelivery.mock.calls.map(
         ([input]) => (input as never as { eventSequence: number }).eventSequence,
@@ -99,9 +98,10 @@ describe("unblockThreadFromClient", () => {
   it("treats a reconciliation conflict as settled elsewhere", async () => {
     const result = await unblockThreadFromClient(
       {
-        listProviderDeliveryBlockers: vi.fn(async () => [
-          blocker({ eventSequence: 17, state: "uncertain" }),
-        ]),
+        listProviderDeliveryBlockers: vi
+          .fn()
+          .mockResolvedValueOnce([blocker({ eventSequence: 17, state: "uncertain" })])
+          .mockResolvedValue([]),
         reconcileProviderDelivery: vi.fn(async () => {
           throw conflictError();
         }),
@@ -116,10 +116,13 @@ describe("unblockThreadFromClient", () => {
     let call = 0;
     const result = await unblockThreadFromClient(
       {
-        listProviderDeliveryBlockers: vi.fn(async () => [
-          blocker({ eventSequence: 17, state: "uncertain" }),
-          blocker({ eventSequence: 42, state: "uncertain" }),
-        ]),
+        listProviderDeliveryBlockers: vi
+          .fn()
+          .mockResolvedValueOnce([
+            blocker({ eventSequence: 17, state: "uncertain" }),
+            blocker({ eventSequence: 42, state: "uncertain" }),
+          ])
+          .mockResolvedValue([]),
         reconcileProviderDelivery: vi.fn(async () => {
           call += 1;
           if (call === 2) throw conflictError();
@@ -136,6 +139,39 @@ describe("unblockThreadFromClient", () => {
     );
 
     expect(result).toEqual({ kind: "unblocked", reconciledCount: 1 });
+  });
+
+  it("does not report success when replay creates a new provider blocker", async () => {
+    const remaining = {
+      ...blocker({ eventSequence: 43, state: "uncertain" }),
+      lastError: "Failed to prove Codex app-server process-tree exit",
+    };
+    await expect(
+      unblockThreadFromClient(
+        {
+          listProviderDeliveryBlockers: vi
+            .fn()
+            .mockResolvedValueOnce([blocker({ eventSequence: 17, state: "uncertain" })])
+            .mockResolvedValueOnce([remaining]),
+          reconcileProviderDelivery: vi.fn().mockResolvedValue({ state: "succeeded" }),
+        } as never,
+        threadId,
+      ),
+    ).rejects.toThrow("The provider is still blocking this thread. " + remaining.lastError);
+  });
+
+  it("does not treat a reconciliation conflict as recovery while blockers remain", async () => {
+    await expect(
+      unblockThreadFromClient(
+        {
+          listProviderDeliveryBlockers: vi.fn(async () => [
+            blocker({ eventSequence: 17, state: "uncertain" }),
+          ]),
+          reconcileProviderDelivery: vi.fn().mockRejectedValue(conflictError()),
+        } as never,
+        threadId,
+      ),
+    ).rejects.toThrow("The provider is still blocking this thread");
   });
 
   it("propagates unexpected reconciliation failures", async () => {
@@ -155,25 +191,26 @@ describe("unblockThreadFromClient", () => {
   });
 });
 
+describe("resolveThreadUnblockTarget", () => {
+  it("keeps a real thread id target", () => {
+    expect(resolveThreadUnblockTarget(threadId, null)).toBe(threadId);
+    expect(resolveThreadUnblockTarget(threadId, ThreadId.makeUnsafe("other"))).toBe(threadId);
+  });
+
+  it("falls back to the bound thread when a click event arrives instead", () => {
+    const clickEventLike = { type: "click", nativeEvent: {}, target: {} };
+    expect(resolveThreadUnblockTarget(clickEventLike, threadId)).toBe(threadId);
+    expect(resolveThreadUnblockTarget(clickEventLike, null)).toBeNull();
+    expect(resolveThreadUnblockTarget(undefined, threadId)).toBe(threadId);
+    expect(resolveThreadUnblockTarget(null, threadId)).toBe(threadId);
+  });
+});
+
 describe("isProviderDeliveryReconciliationConflict", () => {
   it("matches only the server conflict code", () => {
     expect(isProviderDeliveryReconciliationConflict(conflictError())).toBe(true);
     expect(isProviderDeliveryReconciliationConflict(new Error("Socket closed"))).toBe(false);
     expect(isProviderDeliveryReconciliationConflict(null)).toBe(false);
     expect(isProviderDeliveryReconciliationConflict({ code: "WS_REQUEST_TIMEOUT" })).toBe(false);
-  });
-});
-
-describe("describeThreadUnblockResult", () => {
-  it("always tells the user to resend the failed message", () => {
-    for (const result of [
-      { kind: "unblocked", reconciledCount: 1 },
-      { kind: "already-clear" },
-      { kind: "resolved-elsewhere" },
-    ] as const) {
-      const notice = describeThreadUnblockResult(result);
-      expect(notice.title.length).toBeGreaterThan(0);
-      expect(notice.description.toLowerCase()).toContain("resend");
-    }
   });
 });

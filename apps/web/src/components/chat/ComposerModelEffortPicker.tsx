@@ -4,6 +4,7 @@
 // Depends on: provider/model menu items, traits menu content (which owns the fast-mode
 //   toggle in its Effort header), shared menu primitives, and composer trait helpers.
 
+import { t } from "~/i18n";
 import {
   type ModelSlug,
   type ProviderAgentDescriptor,
@@ -20,7 +21,7 @@ import { cn } from "~/lib/utils";
 import { type ProviderModelOption } from "../../providerModelOptions";
 import { Button } from "../ui/button";
 import { Menu, MenuSeparator, MenuSub, MenuSubTrigger, MenuTrigger } from "../ui/menu";
-import { ShortcutKbd } from "../ui/shortcut-kbd";
+import { ShortcutKbd } from "../ui/kbd";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { PROVIDER_ICON_COMPONENT_BY_PROVIDER } from "../ProviderIcon";
 import {
@@ -28,6 +29,7 @@ import {
   COMPOSER_PICKER_MODEL_SUBMENU_HEIGHT_CLASS_NAME,
   COMPOSER_PICKER_TRIGGER_TEXT_CLASS_NAME,
 } from "./composerPickerStyles";
+import { ComposerEffortSliderCard } from "./ComposerEffortSliderCard";
 import { ComposerPickerMenuPopup, ComposerPickerMenuSubPopup } from "./ComposerPickerMenuPopup";
 import {
   getComposerTraitSelection,
@@ -40,7 +42,9 @@ import {
   ProviderModelMenuItems,
   resolveProviderModelLabel,
 } from "./ProviderModelPicker";
-import { TraitsMenuContent } from "./TraitsPicker";
+import { hasComposerAgentControls, TraitsMenuContent } from "./TraitsPicker";
+
+export type ComposerEffortControl = "menu" | "slider";
 
 type ComposerModelEffortPickerProps = {
   // Model picker data.
@@ -50,14 +54,20 @@ type ComposerModelEffortPickerProps = {
   providers?: ReadonlyArray<ServerProviderStatus>;
   modelOptionsByProvider: Record<ProviderKind, ReadonlyArray<ProviderModelOption>>;
   loadingModelProviders?: Partial<Record<ProviderKind, boolean>>;
+  discoveryErrorsByProvider?: Partial<Record<ProviderKind, string | undefined>>;
   hiddenProviders?: ReadonlyArray<ProviderKind>;
   providerOrder?: ReadonlyArray<ProviderKind>;
   compact?: boolean;
+  dense?: boolean;
   // Narrow-composer degradation: drop the model name (provider icon stays)
   // and/or the effort/status label; both remain available to assistive tech.
   hideModelLabel?: boolean;
   hideStatusLabel?: boolean;
   disabled?: boolean;
+  // "menu" (default) lists effort levels as radio rows; "slider" renders the
+  // effort ladder as a stepped slider card with the model list behind its label.
+  // Models without an effort ladder always fall back to the menu layout.
+  effortControl?: ComposerEffortControl;
   onProviderModelChange: (provider: ProviderKind, model: ModelSlug) => void;
   onSelectionCommitted?: () => void;
 
@@ -110,6 +120,16 @@ export function ComposerModelEffortPicker(props: ComposerModelEffortPickerProps)
   );
 
   const hasTraitsTopSection = hasVisibleComposerTraitControls(traitSelection);
+  const usesEffortSlider =
+    props.effortControl === "slider" && traitSelection.effortLevels.length > 0;
+  // Trait sections the slider card does not own (thinking, context window, agent).
+  const hasSliderCompanionTraits =
+    usesEffortSlider &&
+    (hasVisibleComposerTraitControls(traitSelection, {
+      includeEffort: false,
+      includeFastMode: false,
+    }) ||
+      hasComposerAgentControls(props.provider, props.runtimeAgents));
 
   const triggerStatusLabel = resolveComposerTraitStatusLabel(traitSelection);
   const showsFastBadge = showsComposerFastModeBadge(traitSelection);
@@ -137,16 +157,22 @@ export function ComposerModelEffortPicker(props: ComposerModelEffortPickerProps)
       variant="chrome"
       disabled={props.disabled ?? false}
       className={cn(
-        "min-w-0 shrink-0 justify-start gap-1.5 whitespace-nowrap px-2 sm:px-2.5 [&_svg]:mx-0",
+        "min-w-0 justify-start gap-1.5 whitespace-nowrap px-2 sm:px-2.5 [&_svg]:mx-0",
+        props.dense ? "!h-8 shrink-0" : "shrink-0",
         COMPOSER_PICKER_TRIGGER_TEXT_CLASS_NAME,
       )}
-      aria-label="Change model and reasoning"
+      aria-label={t("chat:modelEffort_changeModelAndReasoning")}
       {...(hiddenTriggerTitle.length > 0 ? { title: hiddenTriggerTitle } : {})}
     />
   );
 
   const triggerContent = (
-    <span className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+    <span
+      className={cn(
+        "flex min-w-0 items-center overflow-hidden",
+        props.dense ? "gap-[3px]" : "gap-1.5",
+      )}
+    >
       <ProviderIcon
         aria-hidden="true"
         className={cn(
@@ -185,6 +211,46 @@ export function ComposerModelEffortPicker(props: ComposerModelEffortPickerProps)
     </span>
   );
 
+  // Shared between the radio and slider layouts so both reach the same model list;
+  // each layout decides what a committed model selection closes.
+  const renderModelSubmenuPopup = (onAfterSelection: () => void) => (
+    <ComposerPickerMenuSubPopup
+      fixedWidth
+      className={COMPOSER_PICKER_MODEL_SUBMENU_HEIGHT_CLASS_NAME}
+    >
+      <ProviderModelMenuItems
+        provider={props.provider}
+        model={props.model}
+        lockedProvider={props.lockedProvider}
+        {...(props.providers ? { providers: props.providers } : {})}
+        modelOptionsByProvider={props.modelOptionsByProvider}
+        {...(props.loadingModelProviders
+          ? { loadingModelProviders: props.loadingModelProviders }
+          : {})}
+        {...(props.discoveryErrorsByProvider
+          ? { discoveryErrorsByProvider: props.discoveryErrorsByProvider }
+          : {})}
+        {...(props.hiddenProviders ? { hiddenProviders: props.hiddenProviders } : {})}
+        {...(props.providerOrder ? { providerOrder: props.providerOrder } : {})}
+        {...(props.disabled !== undefined ? { disabled: props.disabled } : {})}
+        onProviderModelChange={props.onProviderModelChange}
+        onAfterSelection={onAfterSelection}
+      />
+    </ComposerPickerMenuSubPopup>
+  );
+
+  const traitsMenuContentProps = {
+    provider: props.provider,
+    threadId: props.threadId,
+    model: props.model,
+    ...(props.runtimeModel ? { runtimeModel: props.runtimeModel } : {}),
+    ...(props.runtimeModels !== undefined ? { runtimeModels: props.runtimeModels } : {}),
+    ...(props.runtimeAgents !== undefined ? { runtimeAgents: props.runtimeAgents } : {}),
+    modelOptions: props.modelOptions,
+    prompt: props.prompt,
+    onPromptChange: props.onPromptChange,
+  };
+
   return (
     <Menu
       open={isMenuOpen}
@@ -204,10 +270,10 @@ export function ComposerModelEffortPicker(props: ComposerModelEffortPickerProps)
           {!isMenuOpen ? (
             <TooltipPopup side="top" sideOffset={6} variant="picker">
               <span className="inline-flex items-center gap-2 px-1 py-0.5">
-                <span>Change model</span>
+                <span>{t("chat:providerModelPicker_changeModel")}</span>
                 <ShortcutKbd
                   shortcutLabel={props.shortcutLabel}
-                  className="h-4 min-w-4 px-1 text-[length:var(--app-font-size-ui-2xs,9px)] text-muted-foreground"
+                  className="h-4 min-w-4 px-1 text-ui-2xs text-muted-foreground"
                 />
               </span>
             </TooltipPopup>
@@ -216,53 +282,61 @@ export function ComposerModelEffortPicker(props: ComposerModelEffortPickerProps)
       ) : (
         <MenuTrigger render={triggerButton}>{triggerContent}</MenuTrigger>
       )}
-      <ComposerPickerMenuPopup align="end" side="top" fixedWidth>
-        {hasTraitsTopSection ? (
-          <TraitsMenuContent
-            provider={props.provider}
-            threadId={props.threadId}
-            model={props.model}
-            {...(props.runtimeModel ? { runtimeModel: props.runtimeModel } : {})}
-            {...(props.runtimeModels !== undefined ? { runtimeModels: props.runtimeModels } : {})}
-            {...(props.runtimeAgents !== undefined ? { runtimeAgents: props.runtimeAgents } : {})}
-            modelOptions={props.modelOptions}
-            prompt={props.prompt}
-            onPromptChange={props.onPromptChange}
-            onSelectionComplete={handleAfterTraitsSelection}
-          />
-        ) : null}
-
-        {hasTraitsTopSection ? <MenuSeparator /> : null}
-
-        <MenuSub>
-          <MenuSubTrigger>
-            <ProviderIcon
-              aria-hidden="true"
-              className={cn("size-3 shrink-0", getProviderIconClassName(activeProvider))}
-            />
-            <span className="truncate">{modelLabel}</span>
-          </MenuSubTrigger>
-          <ComposerPickerMenuSubPopup
-            fixedWidth
-            className={COMPOSER_PICKER_MODEL_SUBMENU_HEIGHT_CLASS_NAME}
-          >
-            <ProviderModelMenuItems
+      <ComposerPickerMenuPopup
+        align="end"
+        side="top"
+        {...(usesEffortSlider
+          ? // Standard picker width; rounder shell so the slider reads as a card, not a menu.
+            { fixedWidth: true, className: "rounded-[1.25rem]" }
+          : { fixedWidth: true })}
+      >
+        {usesEffortSlider ? (
+          <>
+            <ComposerEffortSliderCard
               provider={props.provider}
+              threadId={props.threadId}
               model={props.model}
-              lockedProvider={props.lockedProvider}
-              {...(props.providers ? { providers: props.providers } : {})}
-              modelOptionsByProvider={props.modelOptionsByProvider}
-              {...(props.loadingModelProviders
-                ? { loadingModelProviders: props.loadingModelProviders }
-                : {})}
-              {...(props.hiddenProviders ? { hiddenProviders: props.hiddenProviders } : {})}
-              {...(props.providerOrder ? { providerOrder: props.providerOrder } : {})}
-              {...(props.disabled !== undefined ? { disabled: props.disabled } : {})}
-              onProviderModelChange={props.onProviderModelChange}
-              onAfterSelection={handleAfterModelSelection}
+              modelLabel={modelLabel}
+              {...(props.runtimeModel ? { runtimeModel: props.runtimeModel } : {})}
+              modelOptions={props.modelOptions}
+              prompt={props.prompt}
+              onPromptChange={props.onPromptChange}
+              renderModelSubmenuPopup={renderModelSubmenuPopup}
             />
-          </ComposerPickerMenuSubPopup>
-        </MenuSub>
+            {hasSliderCompanionTraits ? (
+              <>
+                <MenuSeparator />
+                <TraitsMenuContent
+                  {...traitsMenuContentProps}
+                  excludeEffort
+                  onSelectionComplete={handleAfterTraitsSelection}
+                />
+              </>
+            ) : null}
+          </>
+        ) : (
+          <>
+            {hasTraitsTopSection ? (
+              <TraitsMenuContent
+                {...traitsMenuContentProps}
+                onSelectionComplete={handleAfterTraitsSelection}
+              />
+            ) : null}
+
+            {hasTraitsTopSection ? <MenuSeparator /> : null}
+
+            <MenuSub>
+              <MenuSubTrigger>
+                <ProviderIcon
+                  aria-hidden="true"
+                  className={cn("size-3 shrink-0", getProviderIconClassName(activeProvider))}
+                />
+                <span className="truncate">{modelLabel}</span>
+              </MenuSubTrigger>
+              {renderModelSubmenuPopup(handleAfterModelSelection)}
+            </MenuSub>
+          </>
+        )}
       </ComposerPickerMenuPopup>
     </Menu>
   );

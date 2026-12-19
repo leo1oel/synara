@@ -1,0 +1,100 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { resolveConfiguredAccountUrl } from "@synara/shared/account";
+import { desktopFlavorFromBundleId } from "@synara/shared/betaFeatures";
+import { resolveAgentHostProfile } from "./agentGateway/hostProfile.ts";
+
+export const REMOTE_IMPORT_SUSPENSION_FILE = "remote-suspended-after-import.json";
+
+/**
+ * Lattice embeds the agent panel without a Synara account: no sign-in, Remote
+ * connections, live activity, profile or Inbox sync, whatever the environment says.
+ * Read per call, like the other gates, so tests can switch the host profile.
+ */
+export function synaraAccountUnavailableInHost(): string | undefined {
+  return resolveAgentHostProfile().id === "lattice"
+    ? "Synara accounts and Remote connections are not part of Lattice."
+    : undefined;
+}
+
+/**
+ * Composer follow-up suggestions start a provider model call after each settled turn.
+ * Lattice keeps them off for now, so the panel spends no usage the writer did not ask for.
+ */
+export function composerPredictionsUnavailableInHost(): string | undefined {
+  return resolveAgentHostProfile().id === "lattice"
+    ? "Composer suggestions are not part of Lattice."
+    : undefined;
+}
+
+/**
+ * The "Created with Synara" pull request footer names an app the writer never installed,
+ * and the embed has no Git settings page to turn it off, so Lattice never adds it.
+ */
+export function pullRequestAttributionUnavailableInHost(): string | undefined {
+  return resolveAgentHostProfile().id === "lattice"
+    ? "Synara attribution is not part of Lattice."
+    : undefined;
+}
+
+/** TLS/owner-pairing component and packaged Electron gates passed; release qualification is separate. */
+const REMOTE_V2_QUALIFIED = true;
+
+export function remoteConnectionsUnavailableReason(stateDir?: string): string | undefined {
+  const hostReason = synaraAccountUnavailableInHost();
+  if (hostReason) return hostReason;
+  const flavor = desktopFlavorFromBundleId(process.env.SYNARA_DESKTOP_BUNDLE_ID);
+  if (flavor === "production") {
+    const configuredAccountUrl = resolveConfiguredAccountUrl({});
+    const accountUrl = configuredAccountUrl ? URL.parse(configuredAccountUrl) : null;
+    if (
+      process.env.SYNARA_REMOTE_CONNECTIONS !== "1" ||
+      accountUrl?.protocol !== "https:" ||
+      (configuredAccountUrl !== accountUrl.origin &&
+        configuredAccountUrl !== `${accountUrl.origin}/`)
+    )
+      return "Remote connections are unavailable in Stable.";
+  }
+  if (process.versions.bun || Number(process.versions.node.split(".")[0]) !== 24)
+    return "Remote connections require the Node 24 server runtime.";
+  if (flavor === "unknown" && process.env.SYNARA_REMOTE_CONNECTIONS !== "1")
+    return "Set SYNARA_REMOTE_CONNECTIONS=1 to opt in to remote connections.";
+  if (stateDir && existsSync(join(stateDir, REMOTE_IMPORT_SUSPENSION_FILE)))
+    return "Reconnect this installation after the data import.";
+  if (!REMOTE_V2_QUALIFIED)
+    return "Remote protocol v2 and owner pairing are not qualified in this build.";
+  return undefined;
+}
+
+export function accountLiveActivityEnabled(stateDir?: string): boolean {
+  if (synaraAccountUnavailableInHost()) return false;
+  const flavor = desktopFlavorFromBundleId(process.env.SYNARA_DESKTOP_BUNDLE_ID);
+  return flavor !== "production" || remoteConnectionsUnavailableReason(stateDir) === undefined;
+}
+
+export function requireRemoteConnections(stateDir?: string): void {
+  const reason = remoteConnectionsUnavailableReason(stateDir);
+  if (reason) throw new Error(reason);
+}
+
+export function accountProfileSyncUnavailableReason(): string | undefined {
+  const hostReason = synaraAccountUnavailableInHost();
+  if (hostReason) return hostReason;
+  const flavor = desktopFlavorFromBundleId(process.env.SYNARA_DESKTOP_BUNDLE_ID);
+  const enabled =
+    process.env.SYNARA_ACCOUNT_PROFILE_SYNC === "1" ||
+    ((flavor === "production" || flavor === "remote") &&
+      process.env.SYNARA_ACCOUNT_PROFILE_SYNC === undefined);
+  if (!enabled)
+    return "Account profile sync is unavailable until SYNARA_ACCOUNT_PROFILE_SYNC=1 is set.";
+  return undefined;
+}
+
+export function requireAccountProfileSync(): void {
+  const reason = accountProfileSyncUnavailableReason();
+  if (reason) throw new Error(reason);
+}
+
+export function requireHostSecretsSync(): void {
+  throw new Error("Host secrets sync is unavailable in this build.");
+}

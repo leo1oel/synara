@@ -1,20 +1,8 @@
-// FILE: stats.ts
-// Purpose: Schemas for the local profile-stats RPCs that power the Profile page and
-// the shareable activity card. All metrics are backed by Synara's local DB
-// projections; no provider archive or cloud data is part of this contract.
-// Metrics are lifetime totals: deleting a thread or project from the app never
-// subtracts the work it already contributed to the profile.
-// Layer: shared contracts (schema-only, no runtime logic)
-
 import { Schema } from "effect";
 import { IsoDateTime, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas";
 import { ProviderKind } from "./orchestration";
+import { ProviderInstanceId } from "./providerInstance";
 
-// ── Input ────────────────────────────────────────────────────────────
-
-// The client passes its own fixed UTC offset (minutes east of UTC, i.e.
-// `-new Date().getTimezoneOffset()`) so the server can bucket activity by the
-// user's LOCAL day/hour rather than UTC.
 export const StatsGetProfileStatsInput = Schema.Struct({
   utcOffsetMinutes: Schema.Int,
 });
@@ -23,10 +11,6 @@ export type StatsGetProfileStatsInput = typeof StatsGetProfileStatsInput.Type;
 export const StatsGetProfileTokenStatsInput = StatsGetProfileStatsInput;
 export type StatsGetProfileTokenStatsInput = typeof StatsGetProfileTokenStatsInput.Type;
 
-// ── Building blocks ──────────────────────────────────────────────────
-
-// One day in the GitHub-style heatmap. `intensity` is a pre-bucketed 0–4 level so
-// the client never has to know the count distribution. `weekday` is 0 (Sun)–6 (Sat).
 export const ProfileHeatmapCell = Schema.Struct({
   day: TrimmedNonEmptyString,
   count: NonNegativeInt,
@@ -37,17 +21,16 @@ export type ProfileHeatmapCell = typeof ProfileHeatmapCell.Type;
 
 export const ProfileProviderUsage = Schema.Struct({
   provider: Schema.Union([ProviderKind, Schema.Literal("unknown")]),
+  instanceId: Schema.Union([ProviderInstanceId, Schema.Literal("unknown")]),
   model: TrimmedNonEmptyString,
   turnCount: NonNegativeInt,
   percent: Schema.Number,
 });
 export type ProfileProviderUsage = typeof ProfileProviderUsage.Type;
 
-// Token-based model mix. Tokens are attributed to the model selected for the
-// turn that processed them (thread selection is only a legacy-data fallback),
-// so switching models mid-thread keeps each model's share accurate.
 export const ProfileTokenModelUsage = Schema.Struct({
   provider: Schema.Union([ProviderKind, Schema.Literal("unknown")]),
+  instanceId: Schema.Union([ProviderInstanceId, Schema.Literal("unknown")]),
   model: TrimmedNonEmptyString,
   tokens: NonNegativeInt,
   percent: Schema.Number,
@@ -89,8 +72,6 @@ export const ProfileActivity = Schema.Struct({
   totalPromptsSent: NonNegativeInt,
   totalThreads: NonNegativeInt,
   promptsToday: NonNegativeInt,
-  // Activity heatmap counts native user prompts per local day (same source as
-  // totalPromptsSent), i.e. days the user actually used Synara.
   heatmapMetric: Schema.Literal("prompts"),
   heatmap: Schema.Array(ProfileHeatmapCell),
 });
@@ -105,8 +86,6 @@ export const ProfileActiveHours = Schema.Struct({
 export type ProfileActiveHours = typeof ProfileActiveHours.Type;
 
 export const ProfileInsights = Schema.Struct({
-  // Ranked by turn count. Token-based ranking lives on ProfileTokenStats; clients
-  // prefer it when available (see selectProfileTopProvider on the web).
   topProvider: Schema.NullOr(ProviderKind),
   topProviderPercent: Schema.NullOr(Schema.Number),
   topReasoning: Schema.NullOr(Schema.String),
@@ -129,8 +108,6 @@ export const ProfileTimezone = Schema.Struct({
 });
 export type ProfileTimezone = typeof ProfileTimezone.Type;
 
-// ── Aggregate result ─────────────────────────────────────────────────
-
 export const ProfileStats = Schema.Struct({
   generatedAt: IsoDateTime,
   timezone: ProfileTimezone,
@@ -149,22 +126,15 @@ export type ProfileStats = typeof ProfileStats.Type;
 export const StatsGetProfileStatsResult = ProfileStats;
 export type StatsGetProfileStatsResult = typeof StatsGetProfileStatsResult.Type;
 
-// Token totals come from Synara's projected context-window updates. `available`
-// is false when the DB has not recorded token totals yet.
 export const ProfileTokenStats = Schema.Struct({
   available: Schema.Boolean,
   lifetimeTotalTokens: Schema.NullOr(NonNegativeInt),
   peakDayTokens: Schema.NullOr(NonNegativeInt),
   peakDay: Schema.NullOr(TrimmedNonEmptyString),
   providers: Schema.Array(ProviderKind),
-  // Providers with recorded turns but no token telemetry (their adapters never
-  // emit context-window updates); excluded from token-based rankings.
   unavailableProviders: Schema.Array(ProviderKind),
-  // Most-used provider by tokens processed, among providers with token telemetry.
   topProvider: Schema.NullOr(ProviderKind),
   topProviderPercent: Schema.NullOr(Schema.Number),
-  // Per-model token shares; clients prefer this over the turn-based
-  // ProfileStats.providerModels when token telemetry is available.
   models: Schema.Array(ProfileTokenModelUsage),
   heatmapMetric: Schema.Literal("tokens"),
   heatmap: Schema.Array(ProfileHeatmapCell),
@@ -173,3 +143,147 @@ export type ProfileTokenStats = typeof ProfileTokenStats.Type;
 
 export const StatsGetProfileTokenStatsResult = ProfileTokenStats;
 export type StatsGetProfileTokenStatsResult = typeof StatsGetProfileTokenStatsResult.Type;
+
+export const STATS_RECAP_MAX_SLOT_BOUNDARIES = 24;
+export const STATS_RECAP_MAX_WINDOW_MS = 48 * 60 * 60 * 1000;
+
+export const StatsGetRecapInput = Schema.Struct({
+  from: IsoDateTime,
+  to: IsoDateTime,
+  slotBoundaries: Schema.Array(IsoDateTime).check(
+    Schema.isMaxLength(STATS_RECAP_MAX_SLOT_BOUNDARIES),
+  ),
+});
+export type StatsGetRecapInput = typeof StatsGetRecapInput.Type;
+
+export const StatsRecapTokens = Schema.Struct({
+  user: NonNegativeInt,
+  automation: NonNegativeInt,
+  agent: NonNegativeInt,
+});
+export type StatsRecapTokens = typeof StatsRecapTokens.Type;
+
+export const StatsRecapSlot = Schema.Struct({
+  from: IsoDateTime,
+  to: IsoDateTime,
+  prompts: NonNegativeInt,
+  chats: NonNegativeInt,
+  turns: NonNegativeInt,
+  failedTurns: NonNegativeInt,
+  agentWorkMs: NonNegativeInt,
+  tokens: StatsRecapTokens,
+  cacheReadTokens: Schema.optional(NonNegativeInt),
+});
+export type StatsRecapSlot = typeof StatsRecapSlot.Type;
+
+export const StatsRecapProject = Schema.Struct({
+  projectId: TrimmedNonEmptyString,
+  title: TrimmedNonEmptyString,
+  prompts: NonNegativeInt,
+  chats: NonNegativeInt,
+  tokens: NonNegativeInt,
+});
+export type StatsRecapProject = typeof StatsRecapProject.Type;
+
+export const StatsRecapModel = Schema.Struct({
+  provider: Schema.Union([ProviderKind, Schema.Literal("unknown")]),
+  model: TrimmedNonEmptyString,
+  turns: NonNegativeInt,
+  tokens: NonNegativeInt,
+});
+export type StatsRecapModel = typeof StatsRecapModel.Type;
+
+export const StatsGetRecapResult = Schema.Struct({
+  generatedAt: IsoDateTime,
+  totals: StatsRecapSlot,
+  slots: Schema.Array(StatsRecapSlot),
+  projects: Schema.Array(StatsRecapProject),
+  models: Schema.Array(StatsRecapModel),
+  unavailableProviders: Schema.Array(ProviderKind),
+});
+export type StatsGetRecapResult = typeof StatsGetRecapResult.Type;
+
+// Every time zone offset is a multiple of 15 minutes, so quarter-hour rows bucket into local days; the extra week allows whole local days.
+export const STATS_USAGE_ANALYTICS_MAX_WINDOW_MS = 373 * 24 * 60 * 60 * 1000;
+
+export const StatsUsageAnalyticsScope = Schema.Literals(["synara", "mac"]);
+export type StatsUsageAnalyticsScope = typeof StatsUsageAnalyticsScope.Type;
+
+export const StatsGetUsageAnalyticsInput = Schema.Struct({
+  from: IsoDateTime,
+  to: IsoDateTime,
+  scope: Schema.optional(StatsUsageAnalyticsScope),
+});
+export type StatsGetUsageAnalyticsInput = typeof StatsGetUsageAnalyticsInput.Type;
+
+const StatsUsageAnalyticsProvider = Schema.Union([ProviderKind, Schema.Literal("unknown")]);
+
+export const StatsUsageAnalyticsOrigin = Schema.Literals(["user", "automation", "agent"]);
+export type StatsUsageAnalyticsOrigin = typeof StatsUsageAnalyticsOrigin.Type;
+
+export const StatsUsageAnalyticsTokenRow = Schema.Struct({
+  hour: IsoDateTime,
+  provider: StatsUsageAnalyticsProvider,
+  model: TrimmedNonEmptyString,
+  projectId: Schema.NullOr(TrimmedNonEmptyString),
+  origin: Schema.NullOr(StatsUsageAnalyticsOrigin),
+  tokens: NonNegativeInt,
+  cacheReadTokens: NonNegativeInt,
+  unpricedTokens: NonNegativeInt,
+  unsplitTokens: NonNegativeInt,
+});
+export type StatsUsageAnalyticsTokenRow = typeof StatsUsageAnalyticsTokenRow.Type;
+
+export const StatsUsageAnalyticsTurnRow = Schema.Struct({
+  hour: IsoDateTime,
+  provider: StatsUsageAnalyticsProvider,
+  model: TrimmedNonEmptyString,
+  projectId: Schema.NullOr(TrimmedNonEmptyString),
+  turns: NonNegativeInt,
+  failedTurns: NonNegativeInt,
+});
+export type StatsUsageAnalyticsTurnRow = typeof StatsUsageAnalyticsTurnRow.Type;
+
+export const StatsUsageAnalyticsCostSource = Schema.Literals(["reported", "estimated"]);
+export type StatsUsageAnalyticsCostSource = typeof StatsUsageAnalyticsCostSource.Type;
+
+export const StatsUsageAnalyticsCostRow = Schema.Struct({
+  hour: IsoDateTime,
+  provider: StatsUsageAnalyticsProvider,
+  model: TrimmedNonEmptyString,
+  projectId: Schema.NullOr(TrimmedNonEmptyString),
+  source: StatsUsageAnalyticsCostSource,
+  costUsd: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+  turns: NonNegativeInt,
+});
+export type StatsUsageAnalyticsCostRow = typeof StatsUsageAnalyticsCostRow.Type;
+
+export const StatsUsageAnalyticsProject = Schema.Struct({
+  projectId: TrimmedNonEmptyString,
+  title: TrimmedNonEmptyString,
+});
+export type StatsUsageAnalyticsProject = typeof StatsUsageAnalyticsProject.Type;
+
+export const StatsUsageAnalyticsPricingStatus = Schema.Literals(["fresh", "cached", "unavailable"]);
+export type StatsUsageAnalyticsPricingStatus = typeof StatsUsageAnalyticsPricingStatus.Type;
+
+export const StatsUsageAnalyticsPricing = Schema.Struct({
+  status: StatsUsageAnalyticsPricingStatus,
+  fetchedAt: Schema.NullOr(IsoDateTime),
+});
+export type StatsUsageAnalyticsPricing = typeof StatsUsageAnalyticsPricing.Type;
+
+export const StatsGetUsageAnalyticsResult = Schema.Struct({
+  generatedAt: IsoDateTime,
+  from: IsoDateTime,
+  to: IsoDateTime,
+  tokens: Schema.Array(StatsUsageAnalyticsTokenRow),
+  turns: Schema.Array(StatsUsageAnalyticsTurnRow),
+  costs: Schema.Array(StatsUsageAnalyticsCostRow),
+  pricing: StatsUsageAnalyticsPricing,
+  scope: StatsUsageAnalyticsScope,
+  sessionFileProviders: Schema.Array(ProviderKind),
+  projects: Schema.Array(StatsUsageAnalyticsProject),
+  unavailableProviders: Schema.Array(ProviderKind),
+});
+export type StatsGetUsageAnalyticsResult = typeof StatsGetUsageAnalyticsResult.Type;

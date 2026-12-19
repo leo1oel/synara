@@ -1,0 +1,245 @@
+import {
+  execSync as nodeExecSync,
+  execFile as nodeExecFile,
+  spawn as nodeSpawn,
+  spawnSync as nodeSpawnSync,
+  type ChildProcess,
+  type ChildProcessWithoutNullStreams,
+  type ExecFileException,
+  type ExecFileOptionsWithStringEncoding,
+  type ExecSyncOptionsWithStringEncoding,
+  type SpawnOptions,
+  type SpawnSyncOptionsWithBufferEncoding,
+  type SpawnSyncOptionsWithStringEncoding,
+  type SpawnSyncReturns,
+} from "node:child_process";
+
+import {
+  lowerProcessPriority,
+  prepareProcess,
+  type ProcessLaunchInput,
+  type ProcessLaunchPlan,
+} from "./platformProcess.ts";
+import { resolveWindowsComSpec, resolveWindowsTaskkillExecutable } from "./platformEnvironment.ts";
+
+import { trackProcessSpawn } from "./processSpawnOutcome.ts";
+export { didProcessFailToSpawn } from "./processSpawnOutcome.ts";
+
+type ProcessPlanningOptions = Pick<ProcessLaunchInput, "platform" | "requireExecutable">;
+
+type ProcessGroupOptions = {
+  readonly ownProcessGroup?: boolean;
+  readonly lowerPriority?: boolean;
+};
+
+export type RuntimeSpawnOptions = Omit<
+  SpawnOptions,
+  "shell" | "windowsHide" | "windowsVerbatimArguments"
+> &
+  ProcessPlanningOptions &
+  ProcessGroupOptions;
+
+export type RuntimeSpawnSyncStringOptions = Omit<
+  SpawnSyncOptionsWithStringEncoding,
+  "shell" | "windowsHide" | "windowsVerbatimArguments"
+> &
+  ProcessPlanningOptions;
+
+export type RuntimeSpawnSyncBufferOptions = Omit<
+  SpawnSyncOptionsWithBufferEncoding,
+  "shell" | "windowsHide" | "windowsVerbatimArguments"
+> &
+  ProcessPlanningOptions;
+
+export type RuntimeExecFileOptions = Omit<
+  ExecFileOptionsWithStringEncoding,
+  "shell" | "windowsHide" | "windowsVerbatimArguments"
+> &
+  ProcessPlanningOptions;
+
+export type RuntimeExecShellSyncOptions = Omit<
+  ExecSyncOptionsWithStringEncoding,
+  "shell" | "windowsHide"
+> &
+  Pick<ProcessLaunchInput, "platform">;
+
+type PipeStdio = "pipe" | readonly ["pipe", "pipe", "pipe"];
+type PlanningOptions =
+  | RuntimeSpawnOptions
+  | RuntimeSpawnSyncStringOptions
+  | RuntimeSpawnSyncBufferOptions
+  | RuntimeExecFileOptions;
+
+function planFromOptions(
+  command: string,
+  args: ReadonlyArray<string>,
+  options: PlanningOptions,
+): ProcessLaunchPlan {
+  return prepareProcess(command, args, {
+    ...("lowerPriority" in options && options.lowerPriority ? { lowerPriority: true } : {}),
+    ...(options.platform !== undefined ? { platform: options.platform } : {}),
+    ...(typeof options.cwd === "string" ? { cwd: options.cwd } : {}),
+    ...(options.env !== undefined ? { env: options.env } : {}),
+    ...(options.requireExecutable !== undefined
+      ? { requireExecutable: options.requireExecutable }
+      : {}),
+  });
+}
+
+function runtimeOptions<T extends ProcessPlanningOptions & ProcessGroupOptions>(
+  options: T,
+): Omit<T, "platform" | "requireExecutable" | "ownProcessGroup" | "lowerPriority"> {
+  const {
+    platform: _platform,
+    requireExecutable: _requireExecutable,
+    ownProcessGroup: _ownProcessGroup,
+    lowerPriority: _lowerPriority,
+    ...nodeOptions
+  } = options;
+  return nodeOptions;
+}
+
+export function spawnProcess(
+  command: string,
+  args: ReadonlyArray<string>,
+  options?: RuntimeSpawnOptions & { readonly stdio?: PipeStdio },
+): ChildProcessWithoutNullStreams;
+export function spawnProcess(
+  command: string,
+  args: ReadonlyArray<string>,
+  options: RuntimeSpawnOptions,
+): ChildProcess;
+export function spawnProcess(
+  command: string,
+  args: ReadonlyArray<string>,
+  options: RuntimeSpawnOptions = {},
+): ChildProcess {
+  const plan = planFromOptions(command, args, options);
+  return spawnPlannedProcess(plan, options);
+}
+
+export function spawnPlannedProcess(
+  plan: ProcessLaunchPlan,
+  options?: RuntimeSpawnOptions & { readonly stdio?: PipeStdio },
+): ChildProcessWithoutNullStreams;
+export function spawnPlannedProcess(
+  plan: ProcessLaunchPlan,
+  options: RuntimeSpawnOptions,
+): ChildProcess;
+export function spawnPlannedProcess(
+  plan: ProcessLaunchPlan,
+  options: RuntimeSpawnOptions = {},
+): ChildProcess {
+  const child = nodeSpawn(plan.command, plan.args, {
+    ...runtimeOptions(options),
+    ...(options.ownProcessGroup
+      ? {
+          detached:
+            plan.executionBackend === "native" &&
+            (options.platform ?? process.platform) !== "win32",
+        }
+      : {}),
+    shell: false,
+    windowsHide: plan.windowsHide,
+    windowsVerbatimArguments: plan.windowsVerbatimArguments,
+  });
+  if (
+    options.lowerPriority &&
+    ((options.platform ?? process.platform) === "win32" || !plan.priorityBeforeExec)
+  ) {
+    lowerProcessPriority(child.pid, options);
+  }
+  return trackProcessSpawn(child);
+}
+
+export function spawnProcessSync(
+  command: string,
+  args: ReadonlyArray<string>,
+  options: RuntimeSpawnSyncStringOptions,
+): SpawnSyncReturns<string>;
+export function spawnProcessSync(
+  command: string,
+  args: ReadonlyArray<string>,
+  options?: RuntimeSpawnSyncBufferOptions,
+): SpawnSyncReturns<Buffer>;
+export function spawnProcessSync(
+  command: string,
+  args: ReadonlyArray<string>,
+  options: RuntimeSpawnSyncStringOptions | RuntimeSpawnSyncBufferOptions = {},
+): SpawnSyncReturns<string> | SpawnSyncReturns<Buffer> {
+  const plan = planFromOptions(command, args, options);
+  return nodeSpawnSync(plan.command, plan.args, {
+    ...runtimeOptions(options),
+    shell: false,
+    windowsHide: plan.windowsHide,
+    windowsVerbatimArguments: plan.windowsVerbatimArguments,
+  }) as SpawnSyncReturns<string> | SpawnSyncReturns<Buffer>;
+}
+
+export function execShellCommandSync(
+  command: string,
+  options: RuntimeExecShellSyncOptions,
+): string {
+  const { platform = process.platform, ...nodeOptions } = options;
+  const env = nodeOptions.env ?? process.env;
+  return nodeExecSync(command, {
+    ...nodeOptions,
+    shell: platform === "win32" ? resolveWindowsComSpec(env) : "/bin/sh",
+    windowsHide: platform === "win32",
+  });
+}
+
+export type TerminalKillSignal = "SIGTERM" | "SIGKILL";
+
+/** Never signal pid <= 1 (launchd/init), out-of-range values or this process. */
+function isSignalableOwnedPid(pid: number): boolean {
+  return Number.isSafeInteger(pid) && pid > 1 && pid <= 0x7fffffff && pid !== process.pid;
+}
+
+/** `taskkill /T /F` is the only tree-wide signal on Windows; run it directly because a shell-wrapped one flashes a console window. */
+function signalWindowsProcessTree(rootPid: number): void {
+  try {
+    execProcessFile(
+      resolveWindowsTaskkillExecutable(),
+      ["/pid", String(rootPid), "/T", "/F"],
+      { encoding: "utf8" },
+      () => undefined,
+    );
+  } catch {}
+}
+
+/** Windows routes through the tree boundary: an npm CLI is a `.cmd` shim run under cmd.exe, so killing the wrapper misses it. */
+export function signalOwnedChildProcess(
+  child: { readonly pid?: number | undefined; kill(signal?: NodeJS.Signals): unknown },
+  signal: TerminalKillSignal,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  if (child.pid === undefined || !isSignalableOwnedPid(child.pid)) return;
+  if (platform === "win32") {
+    signalWindowsProcessTree(child.pid);
+    return;
+  }
+  child.kill(signal);
+}
+
+export function execProcessFile(
+  command: string,
+  args: ReadonlyArray<string>,
+  options: RuntimeExecFileOptions,
+  callback: (error: ExecFileException | null, stdout: string, stderr: string) => void,
+): ChildProcess {
+  const plan = planFromOptions(command, args, options);
+  return trackProcessSpawn(
+    nodeExecFile(
+      plan.command,
+      plan.args,
+      {
+        ...runtimeOptions(options),
+        shell: false,
+        windowsHide: plan.windowsHide,
+        windowsVerbatimArguments: plan.windowsVerbatimArguments,
+      },
+      callback,
+    ),
+  );
+}

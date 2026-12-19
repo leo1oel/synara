@@ -1,21 +1,54 @@
-// FILE: diffRendering.test.ts
-// Purpose: Verifies shared git patch helpers used by diff chrome and header badges.
-// Layer: Web diff utility tests
-// Depends on: Vitest and diffRendering helpers
-
 import { describe, expect, it } from "vitest";
 import {
   buildFileDiffRenderKey,
   buildPatchCacheKey,
+  buildDiffPanelUnsafeCSS,
+  compareDiffPaths,
   fileDiffStatsByPath,
   getRenderablePatch,
+  hasUneditableGitMode,
+  MAX_RENDERABLE_LINE_LENGTH,
+  MAX_RENDERABLE_PATCH_BYTES,
   resolveDiffCopyText,
   resolveFileDiffStatByChangedPath,
+  resolveFileDiffIndexPaths,
   resolveFileDiffPath,
+  resolveFileDiffPrevPath,
   sortFileDiffsByPath,
   splitRepoRelativePath,
   summarizePatchTotals,
 } from "./diffRendering";
+
+describe("buildDiffPanelUnsafeCSS", () => {
+  it("exposes semantic font sizes and line height to every Pierre diff surface", () => {
+    const css = buildDiffPanelUnsafeCSS("light");
+
+    expect(css).toContain(
+      "--diffs-font-size: var(--app-font-size-diff-code, var(--app-font-size-chat-code, 11px))",
+    );
+    expect(css).toContain("--diffs-line-height: var(--app-line-height-diff-code, 20px)");
+    expect(css).toContain("--app-font-size-diff-header");
+    expect(css).toContain("--app-font-size-diff-meta");
+    expect(css).toContain("--app-font-weight-diff-meta");
+  });
+
+  it("pins Pierre's text branch to the selected theme", () => {
+    const css = buildDiffPanelUnsafeCSS("dark");
+
+    expect(css).toContain("color-scheme: dark");
+    expect(css).toContain("--diffs-fg: var(--foreground) !important");
+    expect(css).toContain("--diffs-dark: var(--foreground) !important");
+  });
+
+  it("injects Lattice-style scrollbars into Pierre's shadow DOM", () => {
+    const css = buildDiffPanelUnsafeCSS("light");
+
+    expect(css).toContain("*::-webkit-scrollbar-thumb:vertical");
+    expect(css).toContain("*::-webkit-scrollbar-thumb:horizontal");
+    expect(css).toContain("border-bottom-width: 5px");
+    expect(css).toContain("scrollbar-color: color-mix(in srgb, var(--foreground) 8%");
+  });
+});
 
 describe("buildPatchCacheKey", () => {
   it("returns a stable cache key for identical content", () => {
@@ -86,6 +119,214 @@ describe("resolveDiffCopyText", () => {
   });
 });
 
+const singleFileParser = (cacheKey: string) => (patch: string) => {
+  const renderable = getRenderablePatch(patch, cacheKey);
+  if (renderable?.kind !== "files" || renderable.files.length !== 1) {
+    throw new Error("expected one parsed file");
+  }
+  return renderable.files[0]!;
+};
+
+describe("resolveFileDiffPrevPath", () => {
+  const parseSingleFile = singleFileParser("prev-path:test");
+
+  it("returns the old path only for renamed files", () => {
+    const renamed = parseSingleFile(
+      [
+        "diff --git a/src/old.ts b/src/new.ts",
+        "similarity index 80%",
+        "rename from src/old.ts",
+        "rename to src/new.ts",
+        "index 1111111..2222222 100644",
+        "--- a/src/old.ts",
+        "+++ b/src/new.ts",
+        "@@ -1,1 +1,1 @@",
+        "-const value = 1;",
+        "+const value = 2;",
+        "",
+      ].join("\n"),
+    );
+    expect(resolveFileDiffPath(renamed)).toBe("src/new.ts");
+    expect(resolveFileDiffPrevPath(renamed)).toBe("src/old.ts");
+  });
+
+  it("reports no old path for added files, whose base side does not exist", () => {
+    const added = parseSingleFile(
+      [
+        "diff --git a/src/added.ts b/src/added.ts",
+        "new file mode 100644",
+        "index 0000000..2222222",
+        "--- /dev/null",
+        "+++ b/src/added.ts",
+        "@@ -0,0 +1,1 @@",
+        "+const value = 1;",
+        "",
+      ].join("\n"),
+    );
+    expect(added.type).toBe("new");
+    expect(resolveFileDiffPrevPath(added)).toBeNull();
+  });
+
+  it("reports no old path for in-place edits", () => {
+    const changed = parseSingleFile(
+      [
+        "diff --git a/src/one.ts b/src/one.ts",
+        "index 1111111..2222222 100644",
+        "--- a/src/one.ts",
+        "+++ b/src/one.ts",
+        "@@ -1,1 +1,1 @@",
+        "-const one = 1;",
+        "+const one = 2;",
+        "",
+      ].join("\n"),
+    );
+    expect(resolveFileDiffPrevPath(changed)).toBeNull();
+  });
+});
+
+describe("resolveFileDiffIndexPaths", () => {
+  const parseSingleFile = singleFileParser("index-paths:test");
+
+  it("returns both sides of a rename so unstaging also restores the old path", () => {
+    const renamed = parseSingleFile(
+      [
+        "diff --git a/old.txt b/new.txt",
+        "similarity index 100%",
+        "rename from old.txt",
+        "rename to new.txt",
+        "",
+      ].join("\n"),
+    );
+    expect(resolveFileDiffIndexPaths(renamed)).toEqual(["new.txt", "old.txt"]);
+  });
+
+  it("returns only the file's own path when it was not renamed", () => {
+    const changed = parseSingleFile(
+      [
+        "diff --git a/src/one.ts b/src/one.ts",
+        "index 1111111..2222222 100644",
+        "--- a/src/one.ts",
+        "+++ b/src/one.ts",
+        "@@ -1,1 +1,1 @@",
+        "-const one = 1;",
+        "+const one = 2;",
+        "",
+      ].join("\n"),
+    );
+    expect(resolveFileDiffIndexPaths(changed)).toEqual(["src/one.ts"]);
+  });
+
+  it("keeps a real a/ folder on the old side of a rename out of it", () => {
+    const renamed = parseSingleFile(
+      [
+        "diff --git a/a/old.txt b/new.txt",
+        "similarity index 100%",
+        "rename from a/old.txt",
+        "rename to new.txt",
+        "",
+      ].join("\n"),
+    );
+    expect(resolveFileDiffIndexPaths(renamed)).toEqual(["new.txt", "a/old.txt"]);
+  });
+
+  it("keeps a real b/ folder on the new side of a rename into it", () => {
+    const renamed = parseSingleFile(
+      [
+        "diff --git a/old.txt b/b/new.txt",
+        "similarity index 100%",
+        "rename from old.txt",
+        "rename to b/new.txt",
+        "",
+      ].join("\n"),
+    );
+    expect(resolveFileDiffIndexPaths(renamed)).toEqual(["b/new.txt", "old.txt"]);
+  });
+
+  it("keeps a real b/ folder on a plain change", () => {
+    const changed = parseSingleFile(
+      [
+        "diff --git a/b/x.txt b/b/x.txt",
+        "index 1111111..2222222 100644",
+        "--- a/b/x.txt",
+        "+++ b/b/x.txt",
+        "@@ -1,1 +1,1 @@",
+        "-a",
+        "+b",
+        "",
+      ].join("\n"),
+    );
+    expect(resolveFileDiffIndexPaths(changed)).toEqual(["b/x.txt"]);
+  });
+});
+
+describe("hasUneditableGitMode", () => {
+  const parseSingleFile = singleFileParser("symlink:test");
+
+  it("recognizes changed and added symlinks by their git mode", () => {
+    const changed = parseSingleFile(
+      [
+        "diff --git a/link b/link",
+        "index 1111111..2222222 120000",
+        "--- a/link",
+        "+++ b/link",
+        "@@ -1 +1 @@",
+        "-old-target",
+        "\\ No newline at end of file",
+        "+new-target",
+        "\\ No newline at end of file",
+        "",
+      ].join("\n"),
+    );
+    expect(hasUneditableGitMode(changed)).toBe(true);
+    const added = parseSingleFile(
+      [
+        "diff --git a/link b/link",
+        "new file mode 120000",
+        "index 0000000..2222222",
+        "--- /dev/null",
+        "+++ b/link",
+        "@@ -0,0 +1 @@",
+        "+target",
+        "\\ No newline at end of file",
+        "",
+      ].join("\n"),
+    );
+    expect(hasUneditableGitMode(added)).toBe(true);
+  });
+
+  it("recognizes submodule entries by their gitlink mode", () => {
+    const submodule = parseSingleFile(
+      [
+        "diff --git a/vendor/lib b/vendor/lib",
+        "index 1111111..2222222 160000",
+        "--- a/vendor/lib",
+        "+++ b/vendor/lib",
+        "@@ -1 +1 @@",
+        "-Subproject commit 1111111111111111111111111111111111111111",
+        "+Subproject commit 2222222222222222222222222222222222222222",
+        "",
+      ].join("\n"),
+    );
+    expect(hasUneditableGitMode(submodule)).toBe(true);
+  });
+
+  it("treats regular files as editable", () => {
+    const regular = parseSingleFile(
+      [
+        "diff --git a/src/one.ts b/src/one.ts",
+        "index 1111111..2222222 100644",
+        "--- a/src/one.ts",
+        "+++ b/src/one.ts",
+        "@@ -1,1 +1,1 @@",
+        "-const one = 1;",
+        "+const one = 2;",
+        "",
+      ].join("\n"),
+    );
+    expect(hasUneditableGitMode(regular)).toBe(false);
+  });
+});
+
 describe("file diff identity helpers", () => {
   const twoFilePatch = [
     "diff --git a/src/one.ts b/src/one.ts",
@@ -122,7 +363,6 @@ describe("file diff identity helpers", () => {
 
     const keys = renderable.files.map((file) => buildFileDiffRenderKey(file));
     expect(new Set(keys).size).toBe(keys.length);
-    // Re-parsing the same patch yields the same identity for selection persistence.
     const reparsed = getRenderablePatch(twoFilePatch, "git-pane:test");
     if (reparsed?.kind !== "files") return;
     expect(reparsed.files.map((file) => buildFileDiffRenderKey(file))).toEqual(keys);
@@ -149,20 +389,31 @@ describe("file diff identity helpers", () => {
   });
 });
 
-describe("splitRepoRelativePath", () => {
-  it("splits a nested path into a trailing-slash dir and leaf name", () => {
-    expect(splitRepoRelativePath("src/components/Foo.tsx")).toEqual({
-      dir: "src/components/",
-      name: "Foo.tsx",
-    });
-  });
-
-  it("treats a bare filename as having no directory", () => {
-    expect(splitRepoRelativePath("README.md")).toEqual({ dir: "", name: "README.md" });
-  });
-});
-
 describe("sortFileDiffsByPath", () => {
+  it("preserves default-locale ordering and stable case, accent, and numeric ties", () => {
+    const paths = [
+      "File2.ts",
+      "file02.ts",
+      "file10.ts",
+      "é.ts",
+      "E.ts",
+      "e.ts",
+      "日本2.ts",
+      "日本10.ts",
+    ];
+    const expected = paths.toSorted((left, right) =>
+      left.localeCompare(right, undefined, { numeric: true, sensitivity: "base" }),
+    );
+    expect(paths.toSorted(compareDiffPaths)).toEqual(expected);
+    for (const left of paths) {
+      for (const right of paths) {
+        expect(Math.sign(compareDiffPaths(left, right))).toBe(
+          Math.sign(left.localeCompare(right, undefined, { numeric: true, sensitivity: "base" })),
+        );
+      }
+    }
+  });
+
   const outOfOrderPatch = [
     "diff --git a/src/zebra.ts b/src/zebra.ts",
     "index 1111111..2222222 100644",
@@ -196,7 +447,6 @@ describe("sortFileDiffsByPath", () => {
     const original = [...renderable.files];
     const sorted = sortFileDiffsByPath(renderable.files);
 
-    // Numeric-aware ordering keeps item2 before item10, and the input is untouched.
     expect(sorted.map((file) => resolveFileDiffPath(file))).toEqual([
       "src/item2.ts",
       "src/item10.ts",
@@ -281,6 +531,75 @@ describe("fileDiffStatsByPath", () => {
       ]),
     );
   });
+
+  it("counts removed and added lines that look like file headers", () => {
+    const patch = [
+      "diff --git a/db/schema.sql b/db/schema.sql",
+      "index 1111111..2222222 100644",
+      "--- a/db/schema.sql",
+      "+++ b/db/schema.sql",
+      "@@ -1,4 +1,4 @@",
+      " CREATE TABLE users (id INTEGER);",
+      "--- drop legacy index",
+      "-DROP INDEX users_legacy;",
+      "+++ counter",
+      "+CREATE INDEX users_id ON users (id);",
+      " -- end",
+      "diff --git a/src/two.ts b/src/two.ts",
+      "index 3333333..4444444 100644",
+      "--- a/src/two.ts",
+      "+++ b/src/two.ts",
+      "@@ -1 +1 @@",
+      "-const two = 1;",
+      "+const two = 2;",
+    ].join("\n");
+
+    expect(fileDiffStatsByPath(patch)).toEqual(
+      new Map([
+        ["db/schema.sql", { additions: 2, deletions: 2 }],
+        ["src/two.ts", { additions: 1, deletions: 1 }],
+      ]),
+    );
+  });
+
+  it("separates files that have no diff --git line", () => {
+    const patch = [
+      "--- a/one.txt",
+      "+++ b/one.txt",
+      "@@ -1,2 +1,2 @@",
+      " keep",
+      "-old",
+      "+new",
+      "--- a/two.txt",
+      "+++ /dev/null",
+      "@@ -1,2 +0,0 @@",
+      "-first",
+      "-second",
+    ].join("\n");
+
+    expect(fileDiffStatsByPath(patch)).toEqual(
+      new Map([
+        ["one.txt", { additions: 1, deletions: 1 }],
+        ["two.txt", { additions: 0, deletions: 2 }],
+      ]),
+    );
+  });
+
+  it("still counts a hunk whose header understates its body", () => {
+    const patch = [
+      "--- a/one.txt",
+      "+++ b/one.txt",
+      "@@ -1,1 +1,1 @@",
+      "-old",
+      "+new",
+      "+extra line the header did not announce",
+      "\\ No newline at end of file",
+    ].join("\n");
+
+    expect(fileDiffStatsByPath(patch)).toEqual(
+      new Map([["one.txt", { additions: 2, deletions: 1 }]]),
+    );
+  });
 });
 
 describe("resolveFileDiffStatByChangedPath", () => {
@@ -319,5 +638,38 @@ describe("resolveFileDiffStatByChangedPath", () => {
     ]);
 
     expect(resolveFileDiffStatByChangedPath(statsByPath, "index.ts", 2)).toBeUndefined();
+  });
+});
+
+describe("getRenderablePatch budget", () => {
+  const header = ["diff --git a/main.log b/main.log", "--- a/main.log", "+++ b/main.log"];
+
+  it("renders an ordinary patch file by file", () => {
+    const patch = [...header, "@@ -1 +1 @@", "-before", "+after", ""].join("\n");
+    expect(getRenderablePatch(patch, "budget:test")?.kind).toBe("files");
+  });
+
+  it("falls back to raw text for one pathologically long line", () => {
+    // What a LaTeX .log or a minified bundle looks like to the highlighter.
+    const patch = [
+      ...header,
+      "@@ -1 +1 @@",
+      `+${"x".repeat(MAX_RENDERABLE_LINE_LENGTH + 1)}`,
+      "",
+    ].join("\n");
+    const renderable = getRenderablePatch(patch, "budget:test");
+    expect(renderable?.kind).toBe("raw");
+    if (renderable?.kind !== "raw") return;
+    expect(renderable.reason).toContain("too large");
+    // The content is still reachable, just not syntax highlighted.
+    expect(renderable.text).toContain("xxx");
+  });
+
+  it("falls back to raw text past the total size budget", () => {
+    const line = `+${"content ".repeat(10)}`;
+    const body = Array.from({ length: 8000 }, () => line).join("\n");
+    const patch = [...header, "@@ -1 +1 @@", body, ""].join("\n");
+    expect(patch.length).toBeGreaterThan(MAX_RENDERABLE_PATCH_BYTES);
+    expect(getRenderablePatch(patch, "budget:test")?.kind).toBe("raw");
   });
 });

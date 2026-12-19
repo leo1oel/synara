@@ -1,432 +1,539 @@
+import { ComposerReplyNote, type ComposerReply } from "./chat/ComposerReplyNote";
+import { CanvasSelectionCard, useCanvasSelectionCard } from "./canvas/CanvasSelectionChip";
+import { PULL_REQUEST_AUTO_FIX_ON } from "../betaFeatures";
+import { type LegendListRef } from "@legendapp/list/react";
 import {
-  type AutomationDefinition,
-  type AutomationSchedule,
-  type ApprovalRequestId,
-  DEFAULT_MODEL_BY_PROVIDER,
-  EventId,
+  parseComputerInvocation,
+  resolveComputerInvocationMode,
+} from "@synara/shared/computerInvocation";
+import { resolveComputerControlDefault } from "../computerControlMode";
+import {
+  CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND,
+  type Mate,
   MessageId,
-  type ModelSelection,
-  type NativeApi,
-  type OrchestrationShellSnapshot,
-  type ProjectScript,
-  type ModelSlug,
-  type ProviderKind,
-  type ProjectEntry,
-  type ProjectId,
-  type ProviderApprovalDecision,
-  type ProviderMentionReference,
-  type ProviderNativeCommandDescriptor,
-  type ProviderPluginDescriptor,
-  type ProviderRequestKind,
-  type ProviderSkillDescriptor,
-  type ProviderSkillReference,
-  type ProviderStartOptions,
-  type ProviderUserInputAnswers,
-  type PinnedMessage,
-  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
-  type ResolvedKeybindingsConfig,
-  type ServerProviderStatus,
-  ThreadId,
-  ThreadMarkerId,
-  type ThreadMarker,
-  type ThreadMarkerColor,
-  type ThreadMarkerStyle,
-  type TurnId,
-  type EditorId,
-  type KeybindingCommand,
   OrchestrationThreadActivity,
-  ProviderInteractionMode,
-  RuntimeMode,
+  PROVIDER_DISPLAY_NAMES,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+  ThreadId,
+  type AutomationDefinition,
+  type EditorId,
+  type ModelSelection,
+  type ModelSlug,
+  type PinnedMessage,
+  type PendingClaudeCacheReview,
+  type ProjectId,
+  type ProjectScript,
+  type ProviderInstanceId,
+  type ProviderKind,
+  type ResolvedKeybindingsConfig,
+  type RuntimeMode,
+  type ServerProviderStatus,
+  type ThreadGoalAchievement,
+  type TurnId,
 } from "@synara/contracts";
-import { automationRequiresTargetThread } from "@synara/shared/automationMode";
-import { providerSupportsNativeTurnSteering } from "@synara/shared/providerMetadata";
-import { getModelCapabilities, normalizeModelSlug } from "@synara/shared/model";
 import {
+  failedTailTurnHintFor,
   resolveLatestTailUserMessageEditTarget,
-  resolveTailUserMessageEditTarget,
 } from "@synara/shared/conversationEdit";
+import {
+  getModelCapabilities,
+  resolveApiModelId,
+  storedModelDisplaySlug,
+} from "@synara/shared/model";
+import { isProviderDeliveryBlockDetail } from "@synara/shared/providerDeliveryBlock";
+import {
+  resolveThreadWorkspaceCwd as resolveSharedThreadWorkspaceCwd,
+  resolveThreadBranchSourceCwd,
+  resolveThreadWorkspaceState,
+} from "@synara/shared/threadEnvironment";
 import { threadExportBlockedReason } from "@synara/shared/threadExport";
 import { pendingRequestInstanceKey } from "@synara/shared/threadSummary";
+import { deriveAssociatedWorktreeMetadata } from "@synara/shared/threadWorkspace";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
 import {
-  buildPromptThreadTitleFallback,
-  GENERIC_CHAT_THREAD_TITLE,
-} from "@synara/shared/chatThreads";
-import {
-  resolveThreadWorkspaceState,
-  resolveThreadBranchSourceCwd,
-  resolveThreadWorkspaceCwd as resolveSharedThreadWorkspaceCwd,
-} from "@synara/shared/threadEnvironment";
-import {
-  deriveAssociatedWorktreeMetadata,
-  workspaceRootsEqual,
-} from "@synara/shared/threadWorkspace";
-import {
-  lazy,
   Suspense,
+  lazy,
   useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
-  type MouseEvent,
   type ReactNode,
 } from "react";
-import { GoTasklist } from "react-icons/go";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Debouncer, useDebouncedValue } from "@tanstack/react-pacer";
-import { useNavigate } from "@tanstack/react-router";
-import { type LegendListRef } from "@legendapp/list/react";
+import { createPortal } from "react-dom";
+import { useCopyThreadIdToClipboard } from "~/hooks/useCopyToClipboard";
+import {
+  useDesktopTopBarTrafficLightGutterClassName,
+  useDesktopTopBarWindowControlsGutterClassName,
+} from "~/hooks/useDesktopTopBarGutter";
+import { useLocalStorage } from "~/hooks/useLocalStorage";
+import { useIsMobile } from "~/hooks/useMediaQuery";
+import { useComputerPreviewBudgetPx } from "~/hooks/useComputerPreviewBudgetPx";
+import { useNewChatDefault } from "~/hooks/useNewChatDefault";
+import { useRefreshProviderStatusesNow } from "~/hooks/useProviderStatusRefresh";
+import { useRepoDiffTotals } from "~/hooks/useRepoDiffTotals";
+import { useStableCallback } from "~/hooks/useStableCallback";
+import { closeDockTerminalPane } from "~/hooks/useTerminalSurfaceController";
+import { useThreadRecap } from "~/hooks/useThreadRecap";
+import { useComposerPrediction } from "~/hooks/useComposerPrediction";
+import {
+  canShowComposerPrediction,
+  resolveComposerPredictionInstanceId,
+  resolveComposerPredictionTarget,
+} from "~/lib/composerPrediction";
+import { executionNamespace, readExecutionContext } from "~/lib/hosts/executionContext";
+import { SINGLE_CHAT_PANE_SCOPE_ID } from "~/lib/chatPaneScope";
+import { flashMessageRow } from "~/lib/flashMessageRow";
+import { useMatesStore } from "~/mates/matesStore";
+import { formatComposerMentionToken } from "~/lib/composerMentions";
 import {
   GIT_WORKING_TREE_DIFF_LIVE_REFETCH_INTERVAL_MS,
+  gitBranchesQueryOptions,
   gitCreateDetachedWorktreeMutationOptions,
   gitGithubRepositoryQueryOptions,
-  gitBranchesQueryOptions,
+  gitStatusQueryOptions,
+  gitBranchPullRequestQueryOptions,
+  branchPullRequestForBranch,
 } from "~/lib/gitReactQuery";
-import { resolveProviderDiscoveryCwd } from "~/lib/providerDiscovery";
 import {
-  providerComposerCapabilitiesQueryOptions,
-  providerCommandsQueryOptions,
-  providerPluginsQueryOptions,
-  providerSkillsQueryOptions,
-  supportsNativeSlashCommandDiscovery,
-  supportsPluginDiscovery,
-  supportsSkillDiscovery,
-  supportsThreadCompaction,
-} from "~/lib/providerDiscoveryReactQuery";
-import { projectSearchEntriesQueryOptions } from "~/lib/projectReactQuery";
-import { serverConfigQueryOptions, serverQueryKeys } from "~/lib/serverReactQuery";
-import { useRefreshProviderStatusesNow } from "~/hooks/useProviderStatusRefresh";
-import { SINGLE_CHAT_PANE_SCOPE_ID } from "~/lib/chatPaneScope";
-import {
-  composerMentionPathNeedsQuoting,
-  formatComposerMentionToken,
-  filterPromptProviderMentionReferences,
-  filterPromptSkillReferences,
-  providerMentionReferencesEqual,
-  providerSkillReferencesEqual,
-  skillMentionPrefix,
-} from "~/lib/composerMentions";
-import { getLocalFolderBrowseRootPath, isLocalFolderMentionQuery } from "~/lib/localFolderMentions";
-import {
-  findProviderStatus,
-  isProviderUsable,
-  normalizeCustomBinaryPath,
-  normalizeProviderStatusForLocalConfig,
-  resolveProviderSendAvailabilityWithRefresh,
-} from "~/lib/providerAvailability";
-import {
-  loadConfirmedCustomBinaryPaths,
-  saveConfirmedCustomBinaryPaths,
-} from "../confirmedCustomBinaryPathStore";
-import { isElectron } from "../env";
-import { isScrollContainerNearBottom } from "../chat-scroll";
-import { stripDiffSearchParams } from "../diffRouteSearch";
-import { resolveSubagentPresentationForThread } from "../lib/subagentPresentation";
-import { ensureHomeChatProject, isHomeChatContainerProject } from "../lib/chatProjects";
-import { ensureStudioProject, isStudioContainerProject } from "../lib/studioProjects";
-import { resolveFirstSendTarget } from "../lib/chatFirstSend";
-import { readActiveSpaceId } from "../spacesUiStore";
-import {
-  createOrRecoverProjectFromPath,
-  PROJECT_CREATE_EXISTING_SYNC_ERROR,
-  PROJECT_CREATE_SYNC_ERROR,
-} from "../lib/projectCreation";
-import {
-  maybeResolveBrowserPromptAttachment,
-  type BrowserPromptAttachmentResolution,
-} from "../lib/browserPromptContext";
-import {
-  buildComposerFileAttachmentsFromFiles,
-  stageUploadComposerAttachments,
-  cloneComposerImageAttachment,
-  effectiveComposerAttachmentCount,
-  findPendingBlobComposerAttachments,
-  formatOutgoingComposerPrompt,
-  hydratePendingBlobComposerAttachments,
-  readFileAsDataUrl,
-} from "../lib/composerSend";
-import { composerImageBlobKey, persistComposerImageBlob } from "../lib/composerImageBlobStore";
-import { reconcileDeletedThreadFromClient } from "../lib/deletedThreadClientReconciliation";
-import { extractChatAutomationInvocation } from "../lib/automationIntent";
-import {
-  automationClarificationPrompt,
-  buildComposerAutomationDraft,
-  resolveComposerAutomationRequest,
-} from "../lib/composerAutomation";
-import {
-  acknowledgedRiskIdsForDraft,
-  hasBlockingAutomationDraftWarnings,
-  type AutomationDraftWarning,
-  type AutomationDraftWarningId,
-} from "../lib/automationDraft";
-import { dispatchThreadRename } from "../lib/threadRename";
-import { useHandleNewChat } from "../hooks/useHandleNewChat";
-import { splitComposerDropzoneFiles, useComposerDropzone } from "../hooks/useComposerDropzone";
-import { useComposerImageIntake } from "../hooks/useComposerImageIntake";
-import { useDiffRouteSearch } from "../hooks/useDiffRouteSearch";
-import {
-  buildThreadBreadcrumbs,
-  buildTranscriptAutoFollowSignal,
-  commitAfterRuntimeModePersistence,
-  createRuntimeModePersistenceQueue,
-  derivePromptHistoryFromMessages,
-  enrichSubagentWorkEntries,
-  hasFileUndoSettled,
-  persistModelSelectionBeforeRuntimeMode,
-  promptStillMatchesActiveHistoryBrowse,
-  type PendingFileUndo,
-  type PromptHistoryNavigationState,
-  resolveActiveThreadTitle,
-  resolveActiveTurnLiveDiffState,
-  resolveCommittedProviderModel,
-  resolveCycledModelSlug,
-  resolveDefaultEnvironmentPanelOpen,
-  resolveEnvironmentPanelOpen,
-  resolveEnvironmentPanelPreferenceAfterFirstSend,
-  resolveEnvironmentPanelPreferenceUpdate,
-  resolveEnvironmentPanelVisible,
-  resolveGitRepoUiState,
-  resolveProjectScriptTerminalTarget,
-  resolvePromptHistoryNavigation,
-  resolveThreadDetailHydration,
-  shouldHandlePromptHistoryNavigationKey,
-  shouldEnableComposerPastedTextCollapse,
-  shouldConsumePendingCustomBinaryConfirmation,
-  shouldShowComposerModelBootstrapSkeleton,
-} from "./ChatView.logic";
-import {
-  createRelevantWorkLogThreadsSelector,
-  createThreadLineageSelector,
-  localSubagentThreadId,
-} from "./ChatView.selectors";
-import {
-  clampCollapsedComposerCursor,
-  type ComposerTrigger,
-  collapseExpandedComposerCursor,
-  detectComposerTrigger,
-  expandCollapsedComposerCursor,
-  replaceTextRange,
-  stripComposerTriggerText,
-} from "../composer-logic";
-import {
-  ensureLeadingSpaceForReplacement,
-  extendReplacementRangeForTrailingSpace,
-} from "../composerTriggerInsertion";
-import {
-  createProjectSelector,
-  createComposerThreadMentionSourcesSelector,
-  createThreadSelector,
-} from "../storeSelectors";
-import { buildThreadSubscribeInput } from "../threadDetailResumeCursors";
-import { retainThreadDetailSubscription } from "../threadDetailSubscriptionRetention";
-import {
-  canOfferForkSlashCommand,
-  canOfferSideSlashCommand,
-  canOfferReviewSlashCommand,
-  hasProviderNativeSlashCommand,
-  providerSupportsTextNativeReviewCommand,
-  resolveComposerSlashRootBranch,
-} from "../composerSlashCommands";
-import {
-  derivePendingApprovals,
-  derivePendingUserInputs,
-  derivePhase,
-  deriveTimelineEntries,
-  deriveActiveWorkStartedAt,
-  deriveActiveTaskListState,
-  deriveActiveBackgroundTasksState,
-  findSidebarProposedPlan,
-  findLatestProposedPlan,
-  deriveWorkLogEntries,
-  omitRoutedSubagentWorkEntries,
-  buildSourceProposedPlanReference,
-  hasActionableProposedPlan,
-  hasLiveTurnTailWork,
-  isLatestTurnSettled,
-  type ActiveTaskListState,
-} from "../session-logic";
-import {
-  buildPendingUserInputAnswers,
-  derivePendingUserInputProgress,
-  hasCompletePendingUserInputAnswers,
-  omitNullPendingUserInputAnswers,
-  setPendingUserInputCustomAnswer,
-  togglePendingUserInputOptionSelection,
-  type PendingUserInputDraftAnswer,
-} from "../pendingUserInput";
-import { selectRightDockState, useRightDockStore } from "../rightDockStore";
-import { useStore } from "../store";
-import { RenameThreadDialog } from "./RenameThreadDialog";
-import { getThreadFromState } from "../threadDerivation";
-import { useWorkspacePathsStore } from "../workspacePathsStore";
-import {
-  buildPlanImplementationThreadTitle,
-  buildPlanImplementationPrompt,
-  proposedPlanTitle,
-  resolvePlanFollowUpSubmission,
-} from "../proposedPlan";
-import { truncateTitle } from "../truncateTitle";
-import {
-  DEFAULT_INTERACTION_MODE,
-  DEFAULT_RUNTIME_MODE,
-  DEFAULT_THREAD_TERMINAL_ID,
-  type ChatMessage,
-  type Thread,
-} from "../types";
-import { useTheme } from "../hooks/useTheme";
-import { useThreadWorkspaceHandoff } from "../hooks/useThreadWorkspaceHandoff";
-import {
-  buildSearchableModelOptions,
-  useComposerCommandMenuItems,
-} from "../hooks/useComposerCommandMenuItems";
-import { useProviderModelCatalog } from "../hooks/useProviderModelCatalog";
-import { useThreadHandoff } from "../hooks/useThreadHandoff";
-import { useThreadUnblock } from "../hooks/useThreadUnblock";
-import { useTurnDiffSummaries } from "../hooks/useTurnDiffSummaries";
-import BranchToolbar, { RuntimeUsageControls } from "./BranchToolbar";
-import {
-  normalizeRuntimeModeForProvider,
-  providerModelSupportsAutoRuntimeMode,
-} from "../lib/runtimeMode";
-import { SynaraLogo } from "./SynaraLogo";
-import { ThreadWorktreeHandoffDialog } from "./ThreadWorktreeHandoffDialog";
-import {
-  formatShortcutLabel,
-  resolveShortcutCommand,
-  shortcutLabelForCommand,
-} from "../keybindings";
-import PlanSidebar from "./PlanSidebar";
-import TerminalWorkspaceTabs from "./TerminalWorkspaceTabs";
-import {
-  ChevronDownIcon,
-  ComposerSendArrowIcon,
-  LayoutSidebarIcon,
+  CheckboxCheckedIcon,
+  CheckboxUncheckedIcon,
+  CircleQuestionIcon,
   LoaderCircleIcon,
   RefreshCwIcon,
   TemporaryThreadIcon,
+  FolderIcon,
 } from "~/lib/icons";
-import { ComposerQueuedHeader } from "./chat/ComposerQueuedHeader";
-import { ComposerLiveChangesHeader } from "./chat/ComposerLiveChangesHeader";
-import { ComposerPickerMenuPopup } from "./chat/ComposerPickerMenuPopup";
-import { Button } from "./ui/button";
-import { Skeleton } from "./ui/skeleton";
-import { Menu, MenuItem, MenuTrigger } from "./ui/menu";
-import { randomTerminalId } from "./terminal/terminalIds";
-import { cn, isMacPlatform, randomUUID } from "~/lib/utils";
-import { toastManager } from "./ui/toast";
-import { decodeProjectScriptKeybindingRule } from "~/lib/projectScriptKeybindings";
-import { type NewProjectScriptInput } from "./ProjectScriptsControl";
+import { getLocalFolderBrowseRootPath } from "~/lib/localFolderMentions";
 import {
-  commandForProjectScript,
-  nextProjectScriptId,
-  projectScriptRuntimeEnv,
-  projectScriptIdFromCommand,
-  setupProjectScript,
-  type ProjectScriptRunOptions,
-  type ProjectScriptRunResult,
-} from "~/projectScripts";
-import { runProjectCommandInTerminal } from "~/projectTerminalRunner";
-import { newCommandId, newMessageId, newProjectId, newThreadId } from "~/lib/utils";
+  findProviderStatus,
+  resolveProviderSendAvailabilityWithRefresh,
+  resolveVoiceTranscriptionTarget,
+} from "~/lib/providerAvailability";
+import { resolveProviderInstanceLabel } from "~/lib/providerInstancePresentation";
+import { holdQueuedComposerTurnsForStop } from "~/lib/queuedComposerDrain";
+import { resolveAuxiliaryTextGenerationSelection } from "~/lib/textGenerationCapabilities";
+import { cn, isMacNavigatorPlatform, newCommandId, newThreadId, randomUUID } from "~/lib/utils";
 import { readNativeApi } from "~/nativeApi";
-import { promoteThreadCreate } from "~/lib/threadCreatePromotion";
-import { readFavoriteModelSlugs } from "~/lib/modelFavorites";
 import {
-  getCustomBinaryPathForProvider,
-  getProviderStartOptions,
-  resolveAppModelSelection,
-  resolveAssistantDeliveryMode,
-  resolveFollowUpDispatchMode,
-  useAppSettings,
-} from "../appSettings";
-import { isTerminalFocused } from "../lib/terminalFocus";
-import { isEditableEventTarget } from "../lib/editableEventTarget";
+  setPanelShownByHost,
+  usePanelReadableByHost,
+  usePanelShownByHost,
+  usePanelThreadWarmth,
+} from "~/hooks/usePanelThreadWarmth";
+import { dispatchThreadSnoozedUntil, resolveSnoozeDeadline } from "~/lib/threadSnooze";
 import {
-  type ComposerFileAttachment,
-  type ComposerImageAttachment,
-  type ComposerAssistantSelectionAttachment,
-  type BrowserAnnotationDraft,
-  type DraftThreadEnvMode,
-  type PersistedComposerImageAttachment,
-  type QueuedComposerChatTurn,
-  type QueuedComposerPlanFollowUp,
-  type QueuedComposerTurn,
-  type RestoredComposerSourceProposedPlan,
-  captureComposerPromptHistorySavedDraft,
-  useComposerDraftStore,
-  useComposerThreadDraft,
-  useEffectiveComposerModelState,
-} from "../composerDraftStore";
-import { useTemporaryThreadStore } from "../temporaryThreadStore";
-import { useComposerFocusRequestStore } from "../composerFocusRequestStore";
-import { useWorkflowRunUiStore, useWorkflowRunUiThreadState } from "../workflowRunUiStore";
-import { appendComposerPromptText } from "../lib/chatReferences";
-import {
-  appendOriginalComposerPromptBlocks,
-  appendTerminalContextsToPrompt,
-  IMAGE_ONLY_BOOTSTRAP_PROMPT,
-  formatTerminalContextLabel,
-  insertInlineTerminalContextPlaceholder,
-  removeInlineTerminalContextPlaceholder,
-  syncTerminalContextsByIds,
-  terminalContextIdListsEqual,
-  type TerminalContextDraft,
-  type TerminalContextSelection,
-} from "../lib/terminalContext";
-import { registerTerminalContextComposerTarget } from "../lib/terminalContextComposerRegistry";
-import {
-  appendPastedTextsToPrompt,
-  createPastedTextDraft,
-  pastedTextTitle,
-  type PastedTextDraft,
-} from "../lib/composerPastedText";
-import {
-  appendAssistantSelectionsToPrompt,
-  formatAssistantSelectionQueuePreview,
-  formatAssistantSelectionTitleSeed,
-} from "../lib/assistantSelections";
-import {
-  appendBrowserAnnotationsToPrompt,
-  formatBrowserAnnotationLabel,
-} from "../lib/browserAnnotations";
-import {
-  appendFileCommentsToPrompt,
-  formatFileCommentLabel,
-  formatFileCommentTitleSeed,
-  type FileCommentDraft,
-} from "../lib/fileComments";
-import {
-  deriveContextWindowSelectionStatus,
-  deriveCumulativeCostUsd,
-  deriveLatestContextWindowSnapshot,
-  deriveSelectedContextWindowSnapshot,
-} from "../lib/contextWindow";
-import { useComposerVoiceController } from "./chat/useComposerVoiceController";
-import {
-  composerFooterPlanForTier,
-  resolveNextComposerFooterTier,
-  shouldUseCompactComposerFooter,
-} from "./composerFooterLayout";
-import { selectThreadTerminalState, useTerminalStateStore } from "../terminalStateStore";
-import {
-  resolveSplitViewFocusedThreadId,
-  selectSplitView,
-  type SplitViewPanePanelState,
-  useSplitViewStore,
-} from "../splitViewStore";
-import { ComposerPromptEditor, type ComposerPromptEditorHandle } from "./ComposerPromptEditor";
-import { PullRequestThreadDialog } from "./PullRequestThreadDialog";
-import { ChatHeader } from "./chat/ChatHeader";
-import { dispatchThreadNotes } from "~/pinnedMessages";
+  ChatLinkActionsContext,
+  parseGitHubItemUrl,
+  type ChatLinkActions,
+} from "~/lib/linkContextMenu";
+import { openExternalLink } from "~/lib/linkChips";
 import {
   mergeProjectInstructionsIntoThreadNotes,
   useProjectInstructionsStore,
 } from "~/projectInstructionsStore";
+import { projectScriptRuntimeEnv } from "@synara/shared/projectScripts";
+import {
+  resolveAppModelSelection,
+  resolveAssistantDeliveryMode,
+  resolveDefaultProviderInstanceId,
+  useAppSettings,
+} from "../appSettings";
+import {
+  collapseExpandedComposerCursor,
+  detectComposerTrigger,
+  expandCollapsedComposerCursor,
+  stripComposerTriggerText,
+} from "../composer-logic";
+import {
+  resolveNewThreadRuntimeMode,
+  useComposerDraftStore,
+  type ComposerImageAttachment,
+  type DraftThreadEnvMode,
+} from "../composerDraftStore";
+import { composerDraftHasUnsentContent } from "../composerDraftDomain";
+import { useComposerFocusRequestStore } from "../composerFocusRequestStore";
+import {
+  buildGoalSlashCommandPrompt,
+  canExecuteSideSlashCommand,
+  canOfferForkSlashCommand,
+  canOfferReviewSlashCommand,
+  canOfferSideSlashCommand,
+  hasProviderNativeSlashCommand,
+  resolveComposerSlashRootBranch,
+} from "../composerSlashCommands";
+import { stripDiffSearchParams } from "../diffRouteSearch";
+import { isDesktopPresentation } from "~/lib/hosts/workspacePresentation";
+import {
+  LATTICE_AGENT_PERMISSION_MODE_REQUEST,
+  LATTICE_AGENT_PERMISSION_MODE_SET,
+  buildLatticeProjectHistoryCheckpoints,
+  embedWorkspaceMatches,
+  postAgentPermissionModeToLattice,
+  postEmbedReadyToLattice,
+  postHostContextRequestToLattice,
+  postHostContextSelectionClearToLattice,
+  postPaperLibraryRequestToLattice,
+  postProjectHistoryToLattice,
+  readEmbedMode,
+  readLatticeAgentPanelOpenedMessage,
+  readLatticeAgentPanelVisibilityMessage,
+  readLatticeAgentPermissionModeMessage,
+  readLatticeCheckpointRestoreMessage,
+  readLatticeComposerFilesMessage,
+  readLatticeHostContextMessage,
+  readLatticePaperLibraryMessage,
+  type LatticePaperLibrarySnapshot,
+  openEmbeddedProviderSettings,
+  isSynaraEmbedMode,
+} from "../embedMode";
+import { useFeatureFlags } from "../featureFlags";
+import {
+  resolveThreadMentionForThreadId,
+  useComposerCommandMenuItems,
+} from "../hooks/useComposerCommandMenuItems";
+import { MCP_CONNECTORS_ON } from "../betaFeatures";
+import { useDesignCanvasAccess } from "./canvas/designCanvasAccess";
+import { mcpConnectorsQueryOptions } from "../lib/mcpConnectorsReactQuery";
+import { providerSupportsMcpConnectors } from "@synara/shared/mcpConnectors";
+import { useComposerThreadMentionDrop } from "../hooks/useComposerThreadMentionDrop";
+import { splitComposerDropzoneFiles, useComposerDropzone } from "../hooks/useComposerDropzone";
+import { useComposerImageIntake } from "../hooks/useComposerImageIntake";
+import { useComposerSlashCommands } from "../hooks/useComposerSlashCommands";
+import { useClaudeContextCompaction } from "../hooks/useClaudeContextCompaction";
+import { useDiffRouteSearch } from "../hooks/useDiffRouteSearch";
+import { useHandleNewChat } from "../hooks/useHandleNewChat";
+import { useHandleNewThread } from "../hooks/useHandleNewThread";
+import { useLatticeComposerPrompt } from "./chat/useLatticeComposerPrompt";
+import { useLatticeTurnActivity } from "./chat/useLatticeTurnActivity";
+import { useLatticeThreadTitles } from "./chat/useLatticeThreadTitles";
+import { useLatticeUsageSnapshot } from "./chat/useLatticeUsageSnapshot";
+import { useUnavailableModelFallback } from "./chat/useUnavailableModelFallback";
+import { ComposerClaudeNotice } from "./chat/ComposerClaudeNotice";
+import {
+  type ClaudeComposerModelSwitch,
+  needsAgentCliSetup,
+  resolveClaudeComposerNotice,
+} from "./chat/claudeComposerNotice";
+import { composerModelDisplayName } from "./chat/ComposerModelPicker.logic";
+import { localizeProviderStatusMessage } from "~/lib/providerStatusMessages";
+import { useTheme } from "../hooks/useTheme";
+import { useThreadHandoff } from "../hooks/useThreadHandoff";
+import { useThreadUnblock } from "../hooks/useThreadUnblock";
+import { useThreadWorkspaceHandoff } from "../hooks/useThreadWorkspaceHandoff";
+import { useTurnDiffSummaries } from "../hooks/useTurnDiffSummaries";
+import { useComputerControlModeChange } from "~/hooks/useComputerControlModeChange";
+import { useThreadComputerStateSeed } from "../hooks/useThreadComputerStateSeed";
+import {
+  useThreadComputerAvailability,
+  useThreadComputerControlGeneration,
+} from "../computerStateStore";
+import { formatShortcutLabel, shortcutLabelForCommand } from "../keybindings";
+import { isHomeChatContainerProject } from "../lib/chatProjects";
+import { resolveDraftFallbackModelSelection } from "../lib/draftFallbackModelSelection";
+import { isGroupContainerProject } from "../lib/groupProjects";
+import { appendComposerPromptText } from "../lib/chatReferences";
+import { deleteActiveThreadFromClient } from "../lib/activeThreadDelete";
+import { isForeignEmbeddedThread } from "../lib/embedThreadScope";
+import { getLiveLatticeHostContext, setLiveLatticeHostContext } from "../lib/latticeHostContext";
+import { createPastedTextDraft } from "../lib/composerPastedText";
+import {
+  buildComposerFileAttachmentsFromFiles,
+  effectiveComposerAttachmentCount,
+} from "../lib/composerSend";
+import {
+  deriveContextWindowSelectionStatus,
+  deriveComposerContextWindowLabel,
+  deriveObservedClaudeContextBudget,
+  deriveAppliedContextWindowSelection,
+  deriveCumulativeCostUsd,
+  deriveLatestContextWindowState,
+} from "../lib/contextWindow";
+import { reconcileDeletedThreadFromClient } from "../lib/deletedThreadClientReconciliation";
+import { resolveGroupCoordinatorDisplayName } from "../lib/groupCoordinatorName";
+import {
+  normalizeRuntimeModeForProvider,
+  providerModelSupportsAutoRuntimeMode,
+} from "../lib/runtimeMode";
+import { addSelectionToSide, startSelectionChat } from "../lib/selectionChat";
+import { waitForSidechatCreator } from "../lib/sidechatCreatorRegistry";
+import {
+  formatSubagentModelLabel,
+  resolveSubagentPresentationForThread,
+  resolveSubagentThreadStatusKind,
+} from "../lib/subagentPresentation";
+import {
+  insertInlineTerminalContextPlaceholder,
+  type TerminalContextSelection,
+} from "../lib/terminalContext";
+import { registerTerminalContextComposerTarget } from "../lib/terminalContextComposerRegistry";
+import {
+  resolveDiffEnvironmentState,
+  resolveThreadEnvironmentMode,
+} from "../lib/threadEnvironment";
+import {
+  canCreateThreadHandoff,
+  canSwitchThreadProviderNow,
+  deriveBlockedProviderHandoff,
+  ProviderHandoffBackgroundTasksError,
+  resolveAvailableHandoffTargets,
+  resolveThreadHandoffAvailability,
+  type ThreadHandoffTarget,
+} from "../lib/threadHandoff";
+import { FORK_THREAD_TARGET_LABELS } from "../lib/threadFork";
+import { buildDraftThreadRenameCreateInput, dispatchThreadRename } from "../lib/threadRename";
+import { useProjectEnvironmentStore } from "../projectEnvironmentStore";
+import { proposedPlanTitle } from "../proposedPlan";
+import { buildModelSelection, buildNextProviderOptions } from "../providerModelOptions";
+import { selectRightDockState, useRightDockStore } from "../rightDockStore";
+import { AutomationDialog, automationsForThread } from "../routes/-automations.shared";
+import {
+  deriveActiveBackgroundTasksState,
+  deriveActiveTaskListState,
+  derivePhase,
+  deriveRunningSubagentTasks,
+  deriveTimelineEntries,
+  findLatestProposedPlan,
+  findSidebarProposedPlan,
+  hasActionableProposedPlan,
+  deriveLatestTurnLiveness,
+  isSessionAliveForSubagents,
+  runningSessionActiveTurnId,
+  type ActiveTaskListState,
+} from "../session-logic";
+import {
+  resolveSplitViewFocusedThreadId,
+  selectSplitView,
+  useSplitViewStore,
+  type SplitView,
+  type SplitViewPanePanelState,
+} from "../splitViewStore";
+import { useStore } from "../store";
+import { mateEngineSync, saveMateEngineNow } from "../mates/mateEngineSync";
+import { useIsMateProject } from "../mates/mateHubs";
+import { useMateRuleAction } from "./mates/thread/useMateRuleOffer";
+import { useCreateProjectDialogStore } from "../createProjectDialogStore";
+import { useLatestProjectStore } from "../latestProjectStore";
+import { useSpacesUiStore } from "../spacesUiStore";
+import { isOrdinarySpaceProject } from "../lib/spaces";
+import { resolveLatestProjectTargetIdWithFallback } from "../lib/projectShortcutTargets";
+import {
+  createComposerThreadMentionSourcesSelector,
+  createProjectLastActivityAtSelector,
+  createProjectSelector,
+  createSidechatSummariesForSourceSelector,
+  createThreadSelector,
+} from "../storeSelectors";
+import { useTemporaryThreadStore } from "../temporaryThreadStore";
+import { useTerminalStateStore } from "../terminalStateStore";
+import { getThreadFromState } from "../threadDerivation";
+import { retryThreadDetailSync } from "../threadDetailSyncRetry";
+import { providerAccountsSectionId, SETTINGS_TARGETS } from "../settingsNavigation";
+import {
+  DEFAULT_INTERACTION_MODE,
+  DEFAULT_RUNTIME_MODE,
+  type ChatMessage,
+  type Thread,
+} from "../types";
+import { useWorkflowRunUiStore } from "../workflowRunUiStore";
+import { useWorkspacePathsStore } from "../workspacePathsStore";
+import BranchToolbar, { RuntimeUsageControls } from "./BranchToolbar";
+import {
+  ACTIVE_TURN_LAYOUT_SETTLE_DELAY_MS,
+  DISMISSED_PROVIDER_HEALTH_BANNERS_KEY,
+  DismissedProviderHealthBannersSchema,
+  PullRequestDialogState,
+  appendVoiceTranscriptToPrompt,
+  buildCollapsedCursorModelOptionsReset,
+  buildLocalDraftThread,
+  buildThreadBreadcrumbs,
+  canApplyComposerFocus,
+  commitAfterRuntimeModePersistence,
+  derivePromptHistoryFromMessages,
+  deriveRevertTurnCountIndex,
+  hasFileUndoSettled,
+  resolveActiveThreadTitle,
+  type TurnDispatchSettings,
+  resolveActiveTurnLiveDiffState,
+  resolveCommittedProviderModel,
+  resolveDefaultEnvironmentPanelOpen,
+  resolveEnvironmentPanelOpen,
+  shouldOfferComposerResume,
+  resolveComposerHighlightedItemId,
+  resolveEnvironmentPanelPreferenceUpdate,
+  resolveEnvironmentPanelVisible,
+  resolveEmbeddedProjectModelPreference,
+  resolveGitRepoUiState,
+  resolveMateFollowUpMode,
+  resolveSettledThreadBranchMismatch,
+  resolveThreadArtifactWorkspaceRoot,
+  resolveThreadDetailHydration,
+  resolveWorkingLabel,
+  shouldEnableComposerPastedTextCollapse,
+  shouldRenderProviderHealthBanner,
+  shouldShowResolveApprovalPlaceholder,
+  shouldShowComposerProviderInstancePicker,
+  shouldStartActiveTurnLayoutGrace,
+  turnNeedsProviderHandoff,
+  type PendingFileUndo,
+} from "./ChatView.logic";
+import {
+  createRunningChildThreadIdsSelector,
+  createThreadLineageSelector,
+} from "./ChatView.selectors";
+import { ComposerPromptEditor } from "./ComposerPromptEditor";
+const PlanSidebar = lazy(() => import("./PlanSidebar"));
+import { PullRequestThreadDialog } from "./PullRequestThreadDialog";
+import { isGenericChatThreadTitle } from "@synara/shared/chatThreads";
+import { RenameThreadDialog } from "./RenameThreadDialog";
+import { hasUnseenSnoozeReturn, resolveThreadProjectLabel } from "./Sidebar.logic";
+import { SidebarHeaderNavigationControls } from "./SidebarHeaderNavigationControls";
+import { SynaraLogo } from "@synara/profile-ui/logo";
+import { EmptyChatBackdrop } from "./chat/EmptyChatBackdrop";
+import { SponsorLandingBanner } from "./SponsorLandingBanner";
+import { ThreadWorktreeHandoffDialog } from "./ThreadWorktreeHandoffDialog";
+
+import { ChatComposerFooter } from "./chat/ChatComposerFooter";
+import { ChatHeader } from "./chat/ChatHeader";
+import { OpenThreadTabStrip } from "./chat/OpenThreadTabStrip";
+import { ChatSurfaceHeader } from "./chat/ChatSurfaceHeader";
+import { useAsyncUserInputResponse } from "./chat/useAsyncUserInputResponse";
+import { BackgroundTaskStopContext } from "./chat/BackgroundTaskRow";
+import { ChatTranscriptPane } from "./chat/ChatTranscriptPane";
+import { ComposerActiveTaskListCard } from "./chat/ComposerActiveTaskListCard";
+import { ComposerBranchMismatchBanner } from "./chat/ComposerBranchMismatchBanner";
+import { ComposerCapsule, ComposerCapsuleRow } from "./chat/ComposerCapsule";
+import { ComposerColumnFrame } from "./chat/ComposerColumnFrame";
+import { useComposerEditorRoom } from "./chat/composerEditorRoom";
+import { ComposerCommandItem, ComposerCommandMenu } from "./chat/ComposerCommandMenu";
+import { ComposerBlockedHandoffNotice } from "./chat/ComposerBlockedHandoffNotice";
+import { ComposerExpiredUserInputNotice } from "./chat/ComposerExpiredUserInputNotice";
+import { ComposerExtrasPanel, ComposerFileInput } from "./chat/ComposerExtrasPanel";
+import { ComposerExtrasTrigger } from "./chat/ComposerExtrasTrigger";
+import { ComposerGoalHeader } from "./chat/ComposerGoalHeader";
+import {
+  ComposerUsageLimitCapsules,
+  ComposerUsageLimitCard,
+  usageLimitCardKey,
+} from "./chat/ComposerUsageLimitCapsules";
+import { ComposerInputBanners } from "./chat/ComposerInputBanners";
+import { ComposerLatticeContextBar } from "./chat/ComposerLatticeContextBar";
+import { useComposerMenuClearance } from "./chat/composerMenuClearance";
+import { clearLatticeContextSelection } from "./chat/ComposerLatticeContextBar.logic";
+import { LatticeEmptyThread } from "./chat/LatticeEmptyThread";
+import { latticeStarterDraft } from "./chat/LatticeEmptyThread.logic";
+import { ComposerTransportNotice } from "./chat/ComposerTransportNotice";
+import { ComposerLiveChangesHeader } from "./chat/ComposerLiveChangesHeader";
+import {
+  ComposerLocalDirectoryMenu,
+  type ComposerLocalDirectoryMenuHandle,
+} from "./chat/ComposerLocalDirectoryMenu";
+import {
+  ComposerModelPicker,
+  type ComposerModelSelectionOptions,
+} from "./chat/ComposerModelPicker";
+import { ProviderInstancePicker } from "./chat/ProviderInstancePicker";
+import { ComposerPendingApprovalPanel } from "./chat/ComposerPendingApprovalPanel";
+import type {
+  ChatPendingApprovalSlotInput,
+  ChatTranscriptSlotInput,
+} from "./chat/chatTranscriptSlot";
+import {
+  HubPendingApprovals,
+  type HubPendingApprovalsProps,
+} from "./chat/group/HubPendingApprovals";
+import { ComposerDelegatedThreadsCapsule } from "./chat/ComposerDelegatedThreadsCapsule";
+import { ComposerRunningAgentsCapsule } from "./chat/ComposerRunningAgentsCapsule";
+import {
+  ComposerClaudeCacheReviewPanel,
+  isClaudeCacheReviewPanelVisible,
+  type ClaudeCacheReviewDecision,
+} from "./chat/ComposerClaudeCacheReviewPanel";
+import { ComposerPendingUserInputPanel } from "./chat/ComposerPendingUserInputPanel";
+import { ComposerQueuedHeader } from "./chat/ComposerQueuedHeader";
+import {
+  COMPUTER_CONTROL_HINT_EFFORT,
+  shouldShowComputerControlEffortHint,
+} from "./chat/composerComputerControlHint";
+import { ComposerComputerControlEffortHint } from "./chat/ComposerComputerControlEffortHint";
+import { ComposerTipRow } from "./chat/ComposerTipRow";
+import { COMPOSER_STACKED_PANEL_ICON_CLASS_NAME } from "./chat/composerStackedPanelStyles";
+import { ComposerPullRequestAutoFixHint } from "./chat/ComposerPullRequestAutoFixHint";
+import { ComposerReferenceAttachments } from "./chat/ComposerReferenceAttachments";
+import { ComposerSlashStatusDialog } from "./chat/ComposerSlashStatusDialog";
+import { ComposerMcpDialog } from "./chat/ComposerMcpDialog";
+import { subagentRunPhaseStatusKind, summarizeRunningAgents } from "./chat/SubagentRunCard.logic";
+import { collectLeaves } from "../splitView.logic";
+import { useOpenSubagentThread } from "./chat/useOpenSubagentThread";
+import { useSubagentRunControls } from "./chat/useSubagentRunControls";
+import type { SubagentThreadPresentation } from "./chat/SubagentThreadIntro";
+import { collectForegroundRunningSubagentStripItems } from "./chat/ComposerSubagentStrip.logic";
+import { ContextWindowMeter } from "./chat/ContextWindowMeter";
+import { ExpandedImageOverlay } from "./chat/ExpandedImageOverlay";
+import { ExpandedImagePreview } from "./chat/ExpandedImagePreview";
+import { useExpandedImagePreview } from "./chat/useExpandedImagePreview";
+import { ExpiredSidechatNotice } from "./chat/ExpiredSidechatNotice";
+import type { MessagesTimelineController } from "./chat/MessagesTimeline";
+import {
+  deriveTurnDiffSummaryIndex,
+  deriveTurnTimingByTurnId,
+} from "./chat/MessagesTimeline.logic";
+import { NewChatComputerPicker } from "./hosts/ComputerPicker";
+import { ProjectPicker } from "./chat/ProjectPicker";
+import { ProviderHealthBanner } from "./chat/ProviderHealthBanner";
+import { resolveProviderModelLabel } from "./chat/ProviderModelPicker";
+import { isMissingCheckpointBaselineActivity } from "../workLog";
+import type { RateLimitStatus } from "~/lib/rateLimitStatus";
+import { useRateLimitStatus } from "~/hooks/useRateLimitStatus";
+import { ThreadDetailHydrationState } from "./chat/ThreadDetailHydrationState";
+import { ThreadErrorBanner } from "./chat/ThreadErrorBanner";
+import { ChatThreadFindHost } from "./chat/ThreadFindBar";
+import { resolveTraitsTriggerSummary } from "./chat/TraitsPicker";
+import { TranscriptSelectionActionLayer } from "./chat/TranscriptSelectionActionLayer";
+import { WorkflowRunCapsule } from "./chat/WorkflowRunCard";
+import { deriveAgentActivityTimelineState } from "./chat/agentActivity.logic";
 import {
   ENVIRONMENT_DOCKED_CONTENT_INSET_PX,
+  ENVIRONMENT_DOCKED_MIN_COLUMN_WIDTH_PX,
   EnvironmentPanel,
   type EnvironmentPanelProps,
 } from "./chat/environment/EnvironmentPanel";
+import type { GroupSettingsSection } from "./chat/group/groupSettingsDialog.logic";
+import { CoordinatorSuggestions } from "./chat/project/CoordinatorSuggestions";
+import {
+  shouldShowCoordinatorSuggestions,
+  visibleCoordinatorSuggestionChips,
+} from "./chat/project/coordinatorSuggestions.logic";
+const LazyProjectPanel = lazy(() =>
+  import("./chat/project/ProjectPanel").then((module) => ({ default: module.ProjectPanel })),
+);
+function ProjectPanel(props: React.ComponentProps<typeof LazyProjectPanel>) {
+  return (
+    <Suspense fallback={null}>
+      <LazyProjectPanel {...props} />
+    </Suspense>
+  );
+}
+
+const LibraryPanel = lazy(() =>
+  import("./chat/group/LibraryPanel").then((module) => ({
+    default: module.LibraryPanel,
+  })),
+);
+import { useHubWorkItems } from "./chat/project/useHubWorkItems";
+import { hubWorkItemsBySourceMessage } from "./chat/project/hubWorkItems";
+import { useProjectAgentSummaries } from "./chat/project/useProjectAgentSummaries";
+import { useProjectAgentSummariesStore } from "./chat/project/useProjectAgentSummaries";
+import { GroupPausedBanner } from "./chat/group/GroupPausedBanner";
+import { useProjectInstructionsSource } from "./chat/project/useProjectInstructionsSource";
+import { resolveProjectPanelEnabled } from "./chat/auxiliary/auxiliaryPanel.logic";
+import { useAuxiliarySurface } from "./chat/auxiliary/useAuxiliarySurface";
+import {
+  createGroupAttentionCountSelector,
+  type GroupNeedsAttentionGroup,
+} from "./chat/project/groupOverview.logic";
 import { usePinnedMessageActions } from "./chat/environment/usePinnedMessageActions";
 import {
   CHAT_SURFACE_HEADER_DIVIDER_CLASS_NAME,
@@ -434,483 +541,103 @@ import {
   CHAT_SURFACE_HEADER_PADDING_X_CLASS,
   CHAT_SURFACE_HEADER_ROW_CLASS_NAME,
 } from "./chat/chatHeaderControls";
-import { SidebarHeaderNavigationControls } from "./SidebarHeaderNavigationControls";
-import { SidebarHeaderTrigger } from "./ui/sidebar";
+import type { LateComposerSendHandlers } from "./chat/chatSendTypes";
+import { composerTranscriptBottomInsetPx, useComposerOverlayHeight } from "./chat/composerOverlay";
 import {
-  useDesktopTopBarTrafficLightGutterClassName,
-  useDesktopTopBarWindowControlsGutterClassName,
-} from "~/hooks/useDesktopTopBarGutter";
-import { useNowMs } from "~/hooks/useNowMs";
-import { useThreadRecap } from "~/hooks/useThreadRecap";
-import { useRepoDiffTotals } from "~/hooks/useRepoDiffTotals";
-import { useIsMobile } from "~/hooks/useMediaQuery";
-import {
-  acknowledgedRiskIdsForFormWarnings,
-  AutomationDialog,
-  automationQueryKey,
-  createInputFromForm,
-  formatCadence,
-  automationsForThread,
-  isFormSubmittable,
-  providerOptionsForAutomationEdit,
-  projectModelSelection as automationProjectModelSelection,
-  type AutomationFormState,
-  updateInputFromForm,
-} from "../routes/-automations.shared";
-import { ChatTranscriptPane } from "./chat/ChatTranscriptPane";
-import { ThreadDetailHydrationState } from "./chat/ThreadDetailHydrationState";
-import type { MessagesTimelineController } from "./chat/MessagesTimeline";
-import { buildTurnDiffSummaryByAssistantMessageId } from "./chat/MessagesTimeline.logic";
-import { deriveAgentActivityTimelineState } from "./chat/agentActivity.logic";
-import { ExpandedImagePreview } from "./chat/ExpandedImagePreview";
-import {
-  AVAILABLE_PROVIDER_OPTIONS,
-  ProviderModelPicker,
-  resolveProviderModelLabel,
-} from "./chat/ProviderModelPicker";
-import { ComposerModelEffortPicker } from "./chat/ComposerModelEffortPicker";
-import { resolveTraitsTriggerSummary, TraitsPicker } from "./chat/TraitsPicker";
-import { ComposerCommandItem, ComposerCommandMenu } from "./chat/ComposerCommandMenu";
-import {
-  ComposerLocalDirectoryMenu,
-  type ComposerLocalDirectoryMenuHandle,
-} from "./chat/ComposerLocalDirectoryMenu";
-import { ComposerPendingApprovalPanel } from "./chat/ComposerPendingApprovalPanel";
-import { ComposerExtrasMenu } from "./chat/ComposerExtrasMenu";
-import { ContextWindowMeter } from "./chat/ContextWindowMeter";
-import { ComposerInputBanners } from "./chat/ComposerInputBanners";
-import { ComposerPendingUserInputPanel } from "./chat/ComposerPendingUserInputPanel";
-import { ComposerVoiceButton } from "./chat/ComposerVoiceButton";
-import { ComposerVoiceRecorderBar } from "./chat/ComposerVoiceRecorderBar";
-import { ComposerReferenceAttachments } from "./chat/ComposerReferenceAttachments";
-import { ComposerSlashStatusDialog } from "./chat/ComposerSlashStatusDialog";
-import { ExpandedImageOverlay } from "./chat/ExpandedImageOverlay";
-import { TranscriptSelectionActionLayer } from "./chat/TranscriptSelectionActionLayer";
-import { useChatTerminalController } from "./chat/useChatTerminalController";
-import { useChatAutomationSetup } from "./chat/useChatAutomationSetup";
-import { ComposerActiveTaskListCard } from "./chat/ComposerActiveTaskListCard";
-import { ComposerSubagentStrip } from "./chat/ComposerSubagentStrip";
-import {
-  collectForegroundRunningSubagentStripItems,
-  collectRunningSubagentStripItems,
-  deriveComposerSubagentStripItems,
-  type ComposerSubagentStripItem,
-} from "./chat/ComposerSubagentStrip.logic";
-import { WorkflowRunCard } from "./chat/WorkflowRunCard";
-import {
-  buildWorkflowResumePrompt,
-  deriveWorkflowRunState,
-  type WorkflowSubagentThreadRef,
-} from "./chat/WorkflowRunCard.logic";
-import { ComposerColumnFrame } from "./chat/ComposerColumnFrame";
-import { useTranscriptAssistantSelectionAction } from "./chat/useTranscriptAssistantSelectionAction";
-import {
-  scrollTranscriptToSettledEnd,
-  stopTranscriptScrollAtCurrentOffset,
-} from "./chat/transcriptScroll";
-import { resolveTranscriptMarkerRange } from "./chat/chatSelectionActions";
-import {
-  dispatchThreadMarkerAdd,
-  dispatchThreadMarkerDoneSet,
-  dispatchThreadMarkerLabelSet,
-  dispatchThreadMarkerRemove,
-} from "../threadMarkers";
-import { getComposerProviderState } from "./chat/composerProviderRegistry";
-import {
-  COMPOSER_COMMAND_MENU_FLOATING_WRAPPER_CLASS_NAME,
-  COMPOSER_INPUT_SHELL_CLASS_NAME,
-  COMPOSER_INPUT_SURFACE_CLASS_NAME,
-  COMPOSER_COLUMN_FRAME_CLASS_NAME,
-  COMPOSER_EDITOR_PADDING_CLASS_NAME,
-  COMPOSER_FOOTER_ROW_CLASS_NAME,
   CHAT_BACKGROUND_CLASS_NAME,
   CHAT_COLUMN_FRAME_CLASS_NAME,
   CHAT_COLUMN_GUTTER_CLASS_NAME,
+  COMPOSER_COLUMN_FRAME_CLASS_NAME,
+  COMPOSER_COMMAND_MENU_FLOATING_WRAPPER_CLASS_NAME,
+  COMPOSER_EDITOR_PADDING_CLASS_NAME,
+  COMPOSER_TOOLBAR_CHIP_TRIGGER_CLASS_NAME,
+  COMPOSER_INPUT_SHELL_CLASS_NAME,
+  COMPOSER_INPUT_SURFACE_CLASS_NAME,
+  COMPOSER_SINGLE_ROW_EDITOR_CLASS_NAME,
+  COMPOSER_SINGLE_ROW_SURFACE_CLASS_NAME,
+  COMPOSER_TOOLBAR_CAPSULE_HOVER_CLASS_NAME,
+  COMPOSER_TOOLBAR_TRIGGER_TEXT_CLASS_NAME,
   ENVIRONMENT_CONTENT_INSET_MOTION_CLASS,
+  COMPOSER_PLACEHOLDER_TEXT_CLASS_NAME,
+  FILE_DROP_HIGHLIGHT_CLASS_NAME,
 } from "./chat/composerPickerStyles";
 import { getComposerTraitSelection } from "./chat/composerTraits";
+import { deriveFastModeNotice } from "~/lib/fastModeState";
+import { AmbientRailSlot } from "./chat/AmbientRailSlot";
+import { ComputerPreviewPopover } from "./chat/ComputerPreviewPopover";
+import {
+  selectThreadComputerPreviewLayout,
+  selectThreadComputerPreviewSession,
+  useComputerPreviewStore,
+} from "../computerPreviewStore";
 import { resolveRuntimeModelDescriptor } from "./chat/runtimeModelCapabilities";
-import { ProjectPicker } from "./chat/ProjectPicker";
-import { FolderClosed } from "./FolderClosed";
-import { ProviderHealthBanner } from "./chat/ProviderHealthBanner";
-import { ThreadErrorBanner } from "./chat/ThreadErrorBanner";
+import { createThreadFindHighlightStore, type ThreadFindMatch } from "./chat/threadFind.logic";
+import { useChatAutomationCreation } from "./chat/useChatAutomationCreation";
+import { useChatAutomationSetup } from "./chat/useChatAutomationSetup";
+import { useChatComposerCommands } from "./chat/useChatComposerCommands";
+import { useChatComposerDraft } from "./chat/useChatComposerDraft";
+import { useChatComposerEditing } from "./chat/useChatComposerEditing";
+import { useChatKeyboardShortcuts } from "./chat/useChatKeyboardShortcuts";
+import { useComposerEffortCycle } from "./chat/useComposerEffortCycle";
+import { useChatLocalDispatch } from "./chat/useChatLocalDispatch";
+import { useChatPendingInteractions } from "./chat/useChatPendingInteractions";
+import { useChatProjectScripts } from "./chat/useChatProjectScripts";
+import { useChatProviderModels } from "./chat/useChatProviderModels";
+import { useChatProviderStatus } from "./chat/useChatProviderStatus";
+import { useChatQueuedTurns } from "./chat/useChatQueuedTurns";
+import { useChatRuntimeModes } from "./chat/useChatRuntimeModes";
+import { useLiveThreadModelSelection } from "./chat/useLiveThreadModelSelection";
+import { useDraftProviderPrewarm } from "../hooks/useDraftProviderPrewarm";
+import { useChatTerminalController } from "./chat/useChatTerminalController";
+import { useChatTimelineMessages } from "./chat/useChatTimelineMessages";
+import { useChatTranscriptScroll } from "./chat/useChatTranscriptScroll";
+import { useChatTurnFollowUps } from "./chat/useChatTurnFollowUps";
+import { useChatTurnSubmission } from "./chat/useChatTurnSubmission";
+import { useChatWorkLog } from "./chat/useChatWorkLog";
+import { useChatWorkspaceSelection } from "./chat/useChatWorkspaceSelection";
+import { useComposerDiscovery } from "./chat/useComposerDiscovery";
+import { useComposerReferences } from "./chat/useComposerReferences";
+import { useComposerSingleRow } from "./chat/useComposerSingleRow";
+import { useComposerVoiceController } from "./chat/useComposerVoiceController";
+import { useStopBackgroundTask } from "./chat/useThreadBackgroundTasks";
+import { useThreadErrorToast } from "./chat/useThreadErrorToast";
+import { useTranscriptAssistantSelectionAction } from "./chat/useTranscriptAssistantSelectionAction";
+import { observeLatticeComposerLayout } from "./chat/latticeComposerLayout";
 import {
-  RateLimitBanner,
-  deriveLatestRateLimitStatus,
-  type RateLimitStatus,
-} from "./chat/RateLimitBanner";
-import {
-  ACTIVE_TURN_LAYOUT_SETTLE_DELAY_MS,
-  appendVoiceTranscriptToPrompt,
-  shouldStartActiveTurnLayoutGrace,
-  buildExpiredTerminalContextToastCopy,
-  buildLocalDraftThread,
-  DISMISSED_PROVIDER_HEALTH_BANNERS_KEY,
-  DismissedProviderHealthBannersSchema,
-  collectUserMessageBlobPreviewUrls,
-  deriveComposerSendState,
-  failWorktreeSetupSnapshot,
-  filterSidechatTranscriptMessages,
-  hasServerAcknowledgedLocalDispatch,
-  resolveNextLocalDispatchSnapshot,
-  resolveThreadArtifactWorkspaceRoot,
-  WORKTREE_SETUP_ERROR_HOLD_MS,
-  worktreeSetupHasError,
-  LAST_INVOKED_SCRIPT_BY_PROJECT_KEY,
-  LastInvokedScriptByProjectSchema,
-  type LocalDispatchSnapshot,
-  type WorktreeSetupDispatchOptions,
-  PullRequestDialogState,
-  type QueuedSteerGate,
-  resolveQueuedSteerGateTransition,
-  shouldRenderProviderHealthBanner,
-  resolveRuntimeModeAfterApprovalDecision,
-  revokeBlobPreviewUrl,
-  revokeUserMessagePreviewUrls,
-} from "./ChatView.logic";
-import { useLocalStorage } from "~/hooks/useLocalStorage";
-import { useComposerSlashCommands } from "../hooks/useComposerSlashCommands";
-import { useFeatureFlags } from "../featureFlags";
-import { useHandleNewThread } from "../hooks/useHandleNewThread";
-import {
-  canCreateThreadHandoff,
-  resolveAvailableHandoffTargetProviders,
-  resolveThreadHandoffBadgeLabel,
-} from "../lib/threadHandoff";
-import {
-  resolveDiffEnvironmentState,
-  resolveThreadEnvironmentMode,
-} from "../lib/threadEnvironment";
-import { buildModelSelection, buildNextProviderOptions } from "../providerModelOptions";
-import {
-  isDuplicateProjectCreateError,
-  waitForRecoverableProjectForDuplicateCreate,
-} from "../lib/projectCreateRecovery";
+  COMPOSER_FOOTER_MODEL_LABEL_TIER,
+  COMPOSER_MODEL_LABEL_MIN_VISIBLE_WIDTH_PX,
+  composerFooterPlanForTier,
+  resolveNextComposerFooterTier,
+  shouldUseCompactComposerFooter,
+} from "./composerFooterLayout";
+import { Button } from "./ui/button";
+import { SidebarHeaderTrigger } from "./ui/sidebar";
+import { Skeleton } from "./ui/skeleton";
+import { toastManager } from "./ui/toast";
+import { isSidechatThread, isStandaloneSidechatThread } from "@synara/shared/sidechatThread";
+import { t, useTranslation } from "~/i18n";
+import { Translation } from "~/i18n/Translation";
 
-// The terminal drawer drags in xterm plus its addons (~223 KB gzip). Both mount points
-// are conditional, so loading it lazily keeps the terminal stack out of the initial
-// chat bundle and defers the cost to the first time a terminal is actually opened.
+// Lazy so xterm and its addons (~223 KB gzip) stay out of the initial chat bundle until a terminal is opened.
 const ThreadTerminalDrawer = lazy(() => import("./ThreadTerminalDrawer"));
 
-const ATTACHMENT_PREVIEW_HANDOFF_TTL_MS = 5000;
 const EMPTY_ACTIVITIES: OrchestrationThreadActivity[] = [];
 const EMPTY_MESSAGES: ChatMessage[] = [];
+const EMPTY_THREAD_SOURCES = [] as const;
+const selectNoThreadSources = () => EMPTY_THREAD_SOURCES;
 const EMPTY_PINNED_MESSAGES: readonly PinnedMessage[] = [];
-const EMPTY_THREAD_MARKERS: readonly ThreadMarker[] = [];
+const EMPTY_GOAL_ACHIEVEMENTS: readonly ThreadGoalAchievement[] = [];
 const EMPTY_PINNED_TEXT: ReadonlyMap<MessageId, string> = new Map();
 const EMPTY_KEYBINDINGS: ResolvedKeybindingsConfig = [];
-const EMPTY_PROJECT_ENTRIES: ProjectEntry[] = [];
-const EMPTY_PROVIDER_NATIVE_COMMANDS: ProviderNativeCommandDescriptor[] = [];
-const EMPTY_PROVIDER_SKILLS: ProviderSkillDescriptor[] = [];
-const LOCAL_PROJECT_DRAFT_CONTEXT = {
-  envMode: "local",
-  worktreePath: null,
-  branch: null,
-  lastKnownPr: null,
-} as const;
-const DRAFT_PROJECT_SYNC_MAX_ATTEMPTS = 6;
-const DRAFT_PROJECT_SYNC_DELAY_MS = 50;
-const SETUP_SCRIPT_TERMINAL_ACTIVITY_START_TIMEOUT_MS = 1_000;
-const SETUP_SCRIPT_TERMINAL_MAX_RUNTIME_MS = 10 * 60 * 1000;
 
-function terminalHasRunningSubprocess(threadId: ThreadId, terminalId: string): boolean {
-  const terminalState = selectThreadTerminalState(
-    useTerminalStateStore.getState().terminalStateByThreadId,
-    threadId,
-  );
-  return terminalState.runningTerminalIds.includes(terminalId);
-}
+const COMPOSER_EXTRAS_PANEL_ID = "composer-extras-panel";
 
-function waitForSetupScriptTerminalActivity(input: {
-  threadId: ThreadId;
-  terminalId: string;
-  observeStartTimeoutMs?: number;
-  maxRuntimeMs?: number;
-}): Promise<void> {
-  if (typeof window === "undefined") {
-    return Promise.resolve();
-  }
-
-  const observeStartTimeoutMs =
-    input.observeStartTimeoutMs ?? SETUP_SCRIPT_TERMINAL_ACTIVITY_START_TIMEOUT_MS;
-  const maxRuntimeMs = input.maxRuntimeMs ?? SETUP_SCRIPT_TERMINAL_MAX_RUNTIME_MS;
-
-  return new Promise((resolve) => {
-    let resolved = false;
-    let observedRunning = terminalHasRunningSubprocess(input.threadId, input.terminalId);
-    let observeStartTimer: number | null = null;
-    let maxRuntimeTimer: number | null = null;
-
-    const unsubscribe = useTerminalStateStore.subscribe(() => {
-      checkRunningState();
-    });
-
-    const clearTimers = () => {
-      if (observeStartTimer !== null) {
-        window.clearTimeout(observeStartTimer);
-        observeStartTimer = null;
-      }
-      if (maxRuntimeTimer !== null) {
-        window.clearTimeout(maxRuntimeTimer);
-        maxRuntimeTimer = null;
-      }
-    };
-
-    const finish = () => {
-      if (resolved) return;
-      resolved = true;
-      clearTimers();
-      unsubscribe();
-      resolve();
-    };
-
-    const ensureMaxRuntimeTimer = () => {
-      if (maxRuntimeTimer !== null) return;
-      maxRuntimeTimer = window.setTimeout(finish, maxRuntimeMs);
-    };
-
-    function checkRunningState() {
-      const running = terminalHasRunningSubprocess(input.threadId, input.terminalId);
-      if (running) {
-        observedRunning = true;
-        if (observeStartTimer !== null) {
-          window.clearTimeout(observeStartTimer);
-          observeStartTimer = null;
-        }
-        ensureMaxRuntimeTimer();
-        return;
-      }
-      if (observedRunning) {
-        finish();
-      }
-    }
-
-    checkRunningState();
-    if (!observedRunning) {
-      observeStartTimer = window.setTimeout(finish, observeStartTimeoutMs);
-    }
-  });
-}
-
-function waitForDraftProjectSyncDelay(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    window.setTimeout(resolve, ms);
-  });
-}
-
-// Waits for a project to appear in the shell snapshot before a local draft points at it.
-async function waitForShellProjectById(
-  api: NativeApi,
-  projectId: ProjectId,
-): Promise<{
-  project: OrchestrationShellSnapshot["projects"][number] | null;
-  snapshot: OrchestrationShellSnapshot | null;
-}> {
-  let latestSnapshot: OrchestrationShellSnapshot | null = null;
-  for (let attempt = 1; attempt <= DRAFT_PROJECT_SYNC_MAX_ATTEMPTS; attempt += 1) {
-    const snapshot = await api.orchestration.getShellSnapshot().catch(() => null);
-    if (snapshot) {
-      latestSnapshot = snapshot;
-      const project = snapshot.projects.find((candidate) => candidate.id === projectId) ?? null;
-      if (project) {
-        return { project, snapshot };
-      }
-    }
-    if (attempt < DRAFT_PROJECT_SYNC_MAX_ATTEMPTS) {
-      await waitForDraftProjectSyncDelay(DRAFT_PROJECT_SYNC_DELAY_MS * attempt);
-    }
-  }
-  return { project: null, snapshot: latestSnapshot };
-}
-
-function automationScheduleActivityPayload(schedule: AutomationSchedule) {
-  switch (schedule.type) {
-    case "manual":
-      return { type: "manual" } as const;
-    case "once":
-      return { type: "once", runAt: schedule.runAt } as const;
-    case "interval":
-      return { type: "interval", everySeconds: schedule.everySeconds } as const;
-    case "daily":
-      return schedule.timezone
-        ? { type: "daily", timeOfDay: schedule.timeOfDay, timezone: schedule.timezone }
-        : { type: "daily", timeOfDay: schedule.timeOfDay };
-    case "weekdays":
-      return schedule.timezone
-        ? { type: "weekdays", timeOfDay: schedule.timeOfDay, timezone: schedule.timezone }
-        : { type: "weekdays", timeOfDay: schedule.timeOfDay };
-    case "weekly":
-      return schedule.timezone
-        ? {
-            type: "weekly",
-            dayOfWeek: schedule.dayOfWeek,
-            timeOfDay: schedule.timeOfDay,
-            timezone: schedule.timezone,
-          }
-        : {
-            type: "weekly",
-            dayOfWeek: schedule.dayOfWeek,
-            timeOfDay: schedule.timeOfDay,
-          };
-    case "cron":
-      return {
-        type: "cron",
-        expression: schedule.expression,
-        timezone: schedule.timezone,
-      } as const;
-  }
-}
-
-function revokeBlobPreviewUrlsAfterPaint(previewUrls: readonly string[]): void {
-  if (previewUrls.length === 0 || typeof window === "undefined") {
-    return;
-  }
-  window.requestAnimationFrame(() => {
-    window.setTimeout(() => {
-      for (const previewUrl of previewUrls) {
-        revokeBlobPreviewUrl(previewUrl);
-      }
-    }, 0);
-  });
-}
-
-// Shared by the live-composer and prompt-history attachment sync effects:
-// AppSnap images persist their bytes as IndexedDB blobs (reusing an existing
-// blob key when valid), everything else inlines a data URL. Falls back to the
-// already-persisted attachments for images whose serialization fails.
-async function stagePersistedComposerImageAttachments(input: {
-  threadId: ThreadId;
-  images: ReadonlyArray<ComposerImageAttachment>;
-  getPersistedAttachments: () => PersistedComposerImageAttachment[];
-}): Promise<PersistedComposerImageAttachment[]> {
-  try {
-    const existingPersistedById = new Map(
-      input.getPersistedAttachments().map((attachment) => [attachment.id, attachment]),
-    );
-    const stagedAttachmentById = new Map<string, PersistedComposerImageAttachment>();
-    await Promise.all(
-      input.images.map(async (image) => {
-        try {
-          if (image.source?.kind === "appsnap") {
-            const existingPersisted = existingPersistedById.get(image.id);
-            const expectedBlobKey = composerImageBlobKey(input.threadId, image.id);
-            const blobKey =
-              existingPersisted?.blobKey === expectedBlobKey
-                ? expectedBlobKey
-                : await persistComposerImageBlob({
-                    threadId: input.threadId,
-                    imageId: image.id,
-                    file: image.file,
-                  });
-            stagedAttachmentById.set(image.id, {
-              id: image.id,
-              name: image.name,
-              mimeType: image.mimeType,
-              sizeBytes: image.sizeBytes,
-              blobKey,
-              source: image.source,
-            });
-            return;
-          }
-          const dataUrl = await readFileAsDataUrl(image.file);
-          stagedAttachmentById.set(image.id, {
-            id: image.id,
-            name: image.name,
-            mimeType: image.mimeType,
-            sizeBytes: image.sizeBytes,
-            dataUrl,
-          });
-        } catch {
-          const existingPersisted = existingPersistedById.get(image.id);
-          if (existingPersisted) {
-            stagedAttachmentById.set(image.id, existingPersisted);
-          }
-        }
-      }),
-    );
-    return Array.from(stagedAttachmentById.values());
-  } catch {
-    const currentImageIds = new Set(input.images.map((image) => image.id));
-    return input
-      .getPersistedAttachments()
-      .filter((attachment) => currentImageIds.has(attachment.id));
-  }
-}
-
-function eventTargetsComposer(
-  event: globalThis.KeyboardEvent,
-  composerForm: HTMLFormElement | null,
-): boolean {
-  if (!composerForm) return false;
-  const target = event.target;
-  return target instanceof Node ? composerForm.contains(target) : false;
-}
-
-function canHandleComposerPickerShortcut(
-  event: globalThis.KeyboardEvent,
-  composerForm: HTMLFormElement | null,
-): boolean {
-  if (!composerForm) return false;
-  if (eventTargetsComposer(event, composerForm)) return true;
-  const target = event.target;
-  return (
-    target === document.body ||
-    target === document.documentElement ||
-    document.activeElement === document.body ||
-    document.activeElement === document.documentElement
-  );
-}
 const EMPTY_AVAILABLE_EDITORS: EditorId[] = [];
-const EMPTY_PROVIDER_STATUSES: ServerProviderStatus[] = [];
-const EMPTY_PENDING_USER_INPUT_ANSWERS: Record<string, PendingUserInputDraftAnswer> = {};
+
 const EMPTY_TERMINAL_RUNTIME_ENV: Record<string, string> = {};
 const MAX_DISMISSED_PROVIDER_HEALTH_BANNERS = 50;
-const EMPTY_LAST_INVOKED_SCRIPT_BY_PROJECT: Record<string, string> = {};
+
 const EMPTY_DISMISSED_PROVIDER_HEALTH_BANNERS: ReadonlyArray<string> = [];
-
-function getThreadProviderCustomBinaryPathKey(threadId: Thread["id"], provider: ProviderKind) {
-  return `${threadId}:${provider}`;
-}
-
-function getConfirmedCustomBinarySessionKey(
-  thread: Thread | null | undefined,
-  provider: ProviderKind,
-): string | null {
-  const session = thread?.session;
-  if (!thread || session?.provider !== provider) {
-    return null;
-  }
-  if (session.status !== "ready" && session.status !== "running") {
-    return null;
-  }
-  return getThreadProviderCustomBinaryPathKey(thread.id, provider);
-}
-
-function getProviderStartOptionsCustomBinaryPath(
-  providerOptions: ProviderStartOptions | undefined,
-  provider: ProviderKind,
-): string | null {
-  switch (provider) {
-    case "codex":
-      return normalizeCustomBinaryPath(providerOptions?.codex?.binaryPath);
-    case "claudeAgent":
-      return normalizeCustomBinaryPath(providerOptions?.claudeAgent?.binaryPath);
-    case "antigravity":
-      return normalizeCustomBinaryPath(providerOptions?.antigravity?.binaryPath);
-    case "grok":
-      return normalizeCustomBinaryPath(providerOptions?.grok?.binaryPath);
-    case "droid":
-      return normalizeCustomBinaryPath(providerOptions?.droid?.binaryPath);
-    case "kilo":
-      return normalizeCustomBinaryPath(providerOptions?.kilo?.binaryPath);
-    case "opencode":
-      return normalizeCustomBinaryPath(providerOptions?.opencode?.binaryPath);
-    case "cursor":
-      return normalizeCustomBinaryPath(providerOptions?.cursor?.binaryPath);
-    case "pi":
-      return normalizeCustomBinaryPath(providerOptions?.pi?.binaryPath);
-  }
-}
 
 function getProviderHealthBannerDismissalKey(status: ServerProviderStatus | null): string | null {
   if (!status || status.status === "ready") {
@@ -918,6 +645,7 @@ function getProviderHealthBannerDismissalKey(status: ServerProviderStatus | null
   }
   return [
     status.provider,
+    status.instanceId ?? status.provider,
     status.status,
     status.available ? "available" : "unavailable",
     status.authStatus,
@@ -940,68 +668,10 @@ function getRateLimitBannerDismissalKey(
   ].join("\u001f");
 }
 
-type ComposerPluginSuggestion = {
-  plugin: ProviderPluginDescriptor;
-  mention: ProviderMentionReference;
-};
-
-const EMPTY_COMPOSER_PLUGIN_SUGGESTIONS: ComposerPluginSuggestion[] = [];
-
-function buildQueuedComposerPreviewText(input: {
-  trimmedPrompt: string;
-  images: ReadonlyArray<ComposerImageAttachment>;
-  files: ReadonlyArray<ComposerFileAttachment>;
-  assistantSelections: ReadonlyArray<{ id: string }>;
-  browserAnnotations: ReadonlyArray<BrowserAnnotationDraft>;
-  terminalContexts: ReadonlyArray<TerminalContextDraft>;
-  fileComments: ReadonlyArray<FileCommentDraft>;
-  pastedTexts: ReadonlyArray<PastedTextDraft>;
-}): string {
-  if (input.trimmedPrompt.length > 0) {
-    return input.trimmedPrompt;
-  }
-  const firstImage = input.images[0];
-  if (firstImage) {
-    return `Image: ${firstImage.name}`;
-  }
-  const firstFile = input.files[0];
-  if (firstFile) {
-    return `File: ${firstFile.name}`;
-  }
-  if (input.assistantSelections.length > 0) {
-    return formatAssistantSelectionQueuePreview(input.assistantSelections.length);
-  }
-  const firstBrowserAnnotation = input.browserAnnotations[0];
-  if (firstBrowserAnnotation) {
-    return `#${firstBrowserAnnotation.ordinal} ${formatBrowserAnnotationLabel(firstBrowserAnnotation)}`;
-  }
-  const firstTerminalContext = input.terminalContexts[0];
-  if (firstTerminalContext) {
-    return formatTerminalContextLabel(firstTerminalContext);
-  }
-  const firstFileComment = input.fileComments[0];
-  if (firstFileComment) {
-    return formatFileCommentLabel(firstFileComment);
-  }
-  const pastedTitle = formatPastedTextTitleSeed(input.pastedTexts);
-  if (pastedTitle) {
-    return pastedTitle;
-  }
-  return "Queued follow-up";
-}
-
-function formatPastedTextTitleSeed(pastedTexts: ReadonlyArray<PastedTextDraft>): string | null {
-  const firstPastedText = pastedTexts[0];
-  if (!firstPastedText) {
-    return null;
-  }
-  return pastedTexts.length === 1
-    ? pastedTextTitle(firstPastedText.text)
-    : `${pastedTexts.length} pasted texts`;
-}
-
-const COMPOSER_PATH_QUERY_DEBOUNCE_MS = 120;
 const VOICE_RECORDER_ACTION_ARM_DELAY_MS = 250;
+const EMPTY_LATTICE_PAPER_MENTIONS: NonNullable<
+  Parameters<typeof useComposerCommandMenuItems>[0]["paperMentionSources"]
+> = [];
 
 function warnVoiceGuard(event: string, details?: Record<string, unknown>) {
   if (!import.meta.env.DEV) {
@@ -1019,7 +689,7 @@ function ComposerControlSkeleton(props: { widthClassName: string }) {
     <div
       aria-hidden="true"
       className={cn(
-        "flex h-8 shrink-0 items-center rounded-md border border-border/50 px-2",
+        "flex h-8 shrink-0 items-center rounded-md border border-[color:var(--color-border-light)] px-2",
         props.widthClassName,
       )}
     >
@@ -1028,846 +698,81 @@ function ComposerControlSkeleton(props: { widthClassName: string }) {
   );
 }
 
-function ComposerModelLoadingControl(props: { widthClassName: string }) {
+function ComposerModelLoadingControl(props: { widthClassName?: string; compact?: boolean }) {
   return (
     <div
-      aria-label="Loading models"
+      aria-label={t("chat:providerModelPicker_loadingModels")}
       className={cn(
-        "flex h-8 shrink-0 items-center gap-2 rounded-md border border-border/50 px-2 text-muted-foreground",
+        "flex h-8 shrink-0 items-center gap-2 rounded-md border border-[color:var(--color-border-light)] px-2 text-muted-foreground",
+        props.compact && "w-8 justify-center px-0",
         props.widthClassName,
       )}
     >
       <RefreshCwIcon aria-hidden="true" className="size-3.5 animate-spin" />
-      <span className="truncate text-[length:var(--app-font-size-ui-xs,11px)]">Loading models</span>
+      <span className={cn("truncate text-ui-xs", props.compact && "sr-only")}>
+        {t("chat:providerModelPicker_loadingModels")}
+      </span>
     </div>
   );
 }
 
-interface PlanFollowUpSubmission {
-  text: string;
-  interactionMode: "default" | "plan";
-  dispatchMode: "queue" | "steer";
-  queuedTurn?: QueuedComposerPlanFollowUp;
-}
-
-/**
- * Send-path handlers that are declared *after* `onSend` in the component body (they depend on
- * state and callbacks that are set up later) yet have to be reachable from it — and, for
- * `send` itself, from the queued-turn dispatcher that is declared before it.
- *
- * Reading a later-declared binding from an earlier one makes React Compiler bail out on the
- * whole component ("Cannot access variable before it is declared") — silently, since
- * `panicThreshold` is unset — which would drop memoization for the single hottest component in
- * the app. Routing those calls through one latest-value ref keeps every reference well-ordered.
- * The ref is only ever read from user-driven send flows, never during render, and it is
- * refreshed in a layout effect so no passive-effect window can serve a stale handler.
- */
-interface LateComposerSendHandlers {
-  readonly send: (
-    event?: { preventDefault: () => void },
-    dispatchMode?: "queue" | "steer",
-    queuedTurn?: QueuedComposerChatTurn,
-  ) => Promise<boolean>;
-  readonly submitPlanFollowUp: (submission: PlanFollowUpSubmission) => Promise<boolean>;
-  readonly advanceActivePendingUserInput: (
-    answerOverrides?: Record<string, PendingUserInputDraftAnswer>,
-  ) => boolean;
-  readonly handleStandaloneSlashCommand: (trimmedPrompt: string) => Promise<boolean>;
-}
-
 interface ChatViewProps {
   threadId: ThreadId;
+  hideHeader?: boolean;
   paneScopeId?: string;
   surfaceMode?: "single" | "split";
-  presentationMode?: "default" | "editor";
+  presentationMode?: "default" | "editor" | "embed";
   isFocusedPane?: boolean;
   panelState?: SplitViewPanePanelState;
   onToggleDiffPanel?: () => void;
   onToggleRightDock?: () => void;
+  onToggleDockTerminal?: () => void;
   onToggleBrowserPanel?: () => void;
+  onToggleDevicePanel?: () => void;
   onOpenBrowserUrl?: (url: string) => void;
   onOpenTurnDiffPanel?: (turnId: TurnId, filePath?: string) => void;
   onSplitSurface?: () => void;
-  onMaximizeSurface?: () => void;
   viewModeAction?: {
     label: string;
     active: boolean;
     onClick: () => void;
   } | null;
-  onChangeThreadInSplitPane?: () => void;
   onCloseThreadPane?: () => void;
+  onOpenLinkedThread?: (threadId: ThreadId) => void;
+  openHubWorkerThreadId?: ThreadId | null;
+  renderTranscript?: (input: ChatTranscriptSlotInput) => ReactNode;
+  renderPendingApproval?: (input: ChatPendingApprovalSlotInput) => ReactNode;
+  renderHubApprovals?: (input: HubPendingApprovalsProps) => ReactNode;
+  composerPlaceholder?: string;
+  mateEngine?: Pick<Mate, "id" | "modelSelection"> | null;
+  composerStatusTarget?: HTMLElement | null;
+  composerReply?: ComposerReply | null;
 }
 
-function normalizeRestoredQueuedPrompt(value: string): string {
-  return value.trim().replace(/\s+/g, " ");
+function countTaskIdsOutside(
+  taskIds: ReadonlyArray<string> | undefined,
+  excluded: ReadonlyArray<string>,
+): number {
+  if (!taskIds) return 0;
+  const excludedIds = new Set(excluded);
+  return taskIds.filter((taskId) => !excludedIds.has(taskId)).length;
 }
 
-function composerPromptStillMatchesRestoredQueuedDraft(
-  restoredPrompt: string,
-  nextPrompt: string,
-): boolean {
-  const restored = normalizeRestoredQueuedPrompt(restoredPrompt);
-  const next = normalizeRestoredQueuedPrompt(nextPrompt);
-  if (next.length === 0) {
-    return false;
-  }
-  if (restored.length === 0) {
-    return true;
-  }
-  if (next.includes(restored)) {
-    return true;
-  }
-  if (next.length >= Math.min(16, restored.length) && restored.includes(next)) {
-    return true;
-  }
-  const probe = restored.slice(0, Math.min(48, restored.length));
-  return probe.length >= 16 && next.includes(probe);
-}
-
-// Builds an ephemeral transcript bubble for the conversational automation-setup
-// exchange. These never reach a provider and are not persisted; they render the
-// back-and-forth (user request, Synara's clarifying questions) inline like Codex.
-function makeAutomationSetupBubble(role: "user" | "assistant", text: string): ChatMessage {
-  return {
-    id: newMessageId(),
-    role,
-    text,
-    createdAt: new Date().toISOString(),
-    streaming: false,
-    source: "native",
-  };
-}
-
-export default function ChatView({
-  threadId,
-  paneScopeId: paneScopeIdProp,
-  surfaceMode: surfaceModeProp,
-  presentationMode: presentationModeProp,
-  isFocusedPane: isFocusedPaneProp,
-  panelState,
-  onToggleDiffPanel,
-  onToggleRightDock,
-  onToggleBrowserPanel,
-  onOpenBrowserUrl,
-  onOpenTurnDiffPanel,
-  onSplitSurface,
-  onMaximizeSurface,
-  viewModeAction: viewModeActionProp,
-  onChangeThreadInSplitPane,
-  onCloseThreadPane,
-}: ChatViewProps) {
-  // Prop defaults are resolved here instead of in the destructuring pattern: an
-  // AssignmentPattern in the parameter list makes React Compiler bail out (silently —
-  // `panicThreshold` is unset) on this entire component, the hottest one in the app.
-  // See ChatView.compiler.test.ts.
-  const paneScopeId = paneScopeIdProp ?? SINGLE_CHAT_PANE_SCOPE_ID;
-  const surfaceMode = surfaceModeProp ?? "single";
-  const presentationMode = presentationModeProp ?? "default";
-  const isFocusedPane = isFocusedPaneProp ?? true;
-  const viewModeAction = viewModeActionProp ?? null;
-  const markThreadVisited = useStore((store) => store.markThreadVisited);
-  const syncServerShellSnapshot = useStore((store) => store.syncServerShellSnapshot);
-  const setStoreThreadError = useStore((store) => store.setError);
-  const setStoreThreadWorkspace = useStore((store) => store.setThreadWorkspace);
-  const { settings, updateSettings } = useAppSettings();
-  const assistantDeliveryMode = resolveAssistantDeliveryMode(settings);
-  const desktopTopBarTrafficLightGutterClassName = useDesktopTopBarTrafficLightGutterClassName();
-  const desktopTopBarWindowControlsGutterClassName =
-    useDesktopTopBarWindowControlsGutterClassName();
-  const setComposerDraftModelSelectionAndSticky = useComposerDraftStore(
-    (store) => store.setModelSelectionAndSticky,
-  );
-  const timestampFormat = settings.timestampFormat;
-  const navigate = useNavigate();
+// V8 shares a render's closure context, so memoized command handlers in ChatView can pin prior transcripts across switches.
+function useChatThreadActions(
+  activeSplitView: SplitView | null,
+  projectId: ProjectId | null,
+  navigate: ReturnType<typeof useNavigate>,
+  t: ReturnType<typeof useTranslation>["t"],
+) {
   const { handleNewThread } = useHandleNewThread();
   const { handleNewChat } = useHandleNewChat();
-  const { createThreadHandoff } = useThreadHandoff();
-  const rawSearch = useDiffRouteSearch();
-  const activeSplitView = useSplitViewStore(
-    useMemo(() => selectSplitView(rawSearch.splitViewId ?? null), [rawSearch.splitViewId]),
-  );
   const removeThreadFromSplitViews = useSplitViewStore((store) => store.removeThreadFromSplitViews);
-  const { resolvedTheme } = useTheme();
-  const queryClient = useQueryClient();
-  const createWorktreeMutation = useMutation(
-    gitCreateDetachedWorktreeMutationOptions({ queryClient }),
-  );
-  const isEditorRail = presentationMode === "editor";
-  const isInactiveSplitPane = surfaceMode === "split" && !isFocusedPane;
-  const composerDraft = useComposerThreadDraft(threadId);
-  const prompt = composerDraft.prompt;
-  const composerPromptHistorySavedDraft = composerDraft.promptHistorySavedDraft;
-  const composerPromptHistorySavedDraftImages = composerPromptHistorySavedDraft?.images ?? null;
-  const composerImages = composerDraft.images;
-  const composerFiles = composerDraft.files;
-  const composerAssistantSelections = composerDraft.assistantSelections;
-  const composerBrowserAnnotations = composerDraft.browserAnnotations;
-  const composerFileComments = composerDraft.fileComments;
-  const composerTerminalContexts = composerDraft.terminalContexts;
-  const composerPastedTexts = composerDraft.pastedTexts;
-  const composerSkills = composerDraft.skills;
-  const composerMentions = composerDraft.mentions;
-  const queuedComposerTurns = composerDraft.queuedTurns;
-  const restoredSourceProposedPlan = composerDraft.restoredSourceProposedPlan;
-  const composerSendState = useMemo(
-    () =>
-      deriveComposerSendState({
-        prompt,
-        imageCount: composerImages.length,
-        fileCount: composerFiles.length,
-        assistantSelectionCount: composerAssistantSelections.length,
-        browserAnnotationCount: composerBrowserAnnotations.length,
-        fileCommentCount: composerFileComments.length,
-        terminalContexts: composerTerminalContexts,
-        pastedTexts: composerPastedTexts,
-      }),
-    [
-      composerAssistantSelections.length,
-      composerBrowserAnnotations.length,
-      composerFileComments.length,
-      composerFiles.length,
-      composerImages.length,
-      composerTerminalContexts,
-      composerPastedTexts,
-      prompt,
-    ],
-  );
-  const nonPersistedComposerImageIds = composerDraft.nonPersistedImageIds;
-  const durablyPersistedComposerImageIds = composerDraft.persistedAttachments;
-  const setComposerDraftPrompt = useComposerDraftStore((store) => store.setPrompt);
-  const setComposerDraftPromptHistorySavedDraft = useComposerDraftStore(
-    (store) => store.setPromptHistorySavedDraft,
-  );
-  const restoreComposerDraftPromptHistorySavedDraft = useComposerDraftStore(
-    (store) => store.restorePromptHistorySavedDraft,
-  );
-  const setComposerDraftModelSelection = useComposerDraftStore((store) => store.setModelSelection);
-  const setComposerDraftProviderModelOptions = useComposerDraftStore(
-    (store) => store.setProviderModelOptions,
-  );
-  const setComposerDraftRuntimeMode = useComposerDraftStore((store) => store.setRuntimeMode);
-  const setComposerDraftInteractionMode = useComposerDraftStore(
-    (store) => store.setInteractionMode,
-  );
-  const enqueueQueuedComposerTurn = useComposerDraftStore((store) => store.enqueueQueuedTurn);
-  const insertQueuedComposerTurn = useComposerDraftStore((store) => store.insertQueuedTurn);
-  const removeQueuedComposerTurnFromDraft = useComposerDraftStore(
-    (store) => store.removeQueuedTurn,
-  );
-  const addComposerDraftImages = useComposerDraftStore((store) => store.addImages);
-  const removeComposerDraftImage = useComposerDraftStore((store) => store.removeImage);
-  const addComposerDraftFiles = useComposerDraftStore((store) => store.addFiles);
-  const removeComposerDraftFile = useComposerDraftStore((store) => store.removeFile);
-  const addComposerDraftAssistantSelection = useComposerDraftStore(
-    (store) => store.addAssistantSelection,
-  );
-  const addComposerDraftBrowserAnnotations = useComposerDraftStore(
-    (store) => store.addBrowserAnnotations,
-  );
-  const removeComposerDraftBrowserAnnotation = useComposerDraftStore(
-    (store) => store.removeBrowserAnnotation,
-  );
-  const clearComposerDraftAssistantSelections = useComposerDraftStore(
-    (store) => store.clearAssistantSelections,
-  );
-  const addComposerDraftFileComment = useComposerDraftStore((store) => store.addFileComment);
-  const clearComposerDraftFileComments = useComposerDraftStore((store) => store.clearFileComments);
-  const insertComposerDraftTerminalContext = useComposerDraftStore(
-    (store) => store.insertTerminalContext,
-  );
-  const addComposerDraftTerminalContexts = useComposerDraftStore(
-    (store) => store.addTerminalContexts,
-  );
-  const removeComposerDraftTerminalContext = useComposerDraftStore(
-    (store) => store.removeTerminalContext,
-  );
-  const addComposerDraftPastedTexts = useComposerDraftStore((store) => store.addPastedTexts);
-  const removeComposerDraftPastedText = useComposerDraftStore((store) => store.removePastedText);
-  const setComposerDraftTerminalContexts = useComposerDraftStore(
-    (store) => store.setTerminalContexts,
-  );
-  const setComposerDraftSkills = useComposerDraftStore((store) => store.setSkills);
-  const setComposerDraftMentions = useComposerDraftStore((store) => store.setMentions);
-  const clearComposerDraftPersistedAttachments = useComposerDraftStore(
-    (store) => store.clearPersistedAttachments,
-  );
-  const syncComposerDraftPersistedAttachments = useComposerDraftStore(
-    (store) => store.syncPersistedAttachments,
-  );
-  const syncComposerDraftPromptHistorySavedDraftPersistedAttachments = useComposerDraftStore(
-    (store) => store.syncPromptHistorySavedDraftPersistedAttachments,
-  );
-  const setComposerDraftRestoredSourceProposedPlan = useComposerDraftStore(
-    (store) => store.setRestoredSourceProposedPlan,
-  );
-  const clearComposerDraftContent = useComposerDraftStore((store) => store.clearComposerContent);
-  const setDraftThreadContext = useComposerDraftStore((store) => store.setDraftThreadContext);
-  const moveDraftThreadToProject = useComposerDraftStore((store) => store.moveDraftThreadToProject);
-  const getDraftThreadByProjectId = useComposerDraftStore(
-    (store) => store.getDraftThreadByProjectId,
-  );
-  const getDraftThread = useComposerDraftStore((store) => store.getDraftThread);
-  const setProjectDraftThreadId = useComposerDraftStore((store) => store.setProjectDraftThreadId);
-  const clearProjectDraftThreadId = useComposerDraftStore(
-    (store) => store.clearProjectDraftThreadId,
-  );
-  const draftThread = useComposerDraftStore(
-    (store) => store.draftThreadsByThreadId[threadId] ?? null,
-  );
-  const hasTemporaryThreadMarker = useTemporaryThreadStore((store) =>
-    threadId ? store.temporaryThreadIds[threadId] === true : false,
-  );
-  const markTemporaryThread = useTemporaryThreadStore((store) => store.markTemporaryThread);
-  const clearTemporaryThread = useTemporaryThreadStore((store) => store.clearTemporaryThread);
-  const markWorkflowRunPaused = useWorkflowRunUiStore((store) => store.markPaused);
-  const markWorkflowRunDismissed = useWorkflowRunUiStore((store) => store.markDismissed);
-  const serverThread = useStore(useMemo(() => createThreadSelector(threadId), [threadId]));
-  const threadDetailSyncState = useStore((state) =>
-    threadId ? (state.threadDetailSyncById?.[threadId] ?? null) : null,
-  );
-  const composerThreadSummaries = useStore(
-    useMemo(() => createComposerThreadMentionSourcesSelector(), []),
-  );
-  const composerThreadProjects = useStore((state) => state.projects);
-  const crossTaskSourceThreadId =
-    serverThread?.creationSource && serverThread.sourceThreadId
-      ? serverThread.sourceThreadId
-      : null;
-  const crossTaskSourceThread = useStore(
-    useMemo(() => createThreadSelector(crossTaskSourceThreadId), [crossTaskSourceThreadId]),
-  );
-  const crossTaskOrigin = useMemo(
-    () =>
-      crossTaskSourceThreadId
-        ? {
-            sourceThreadId: crossTaskSourceThreadId,
-            sourceProvider: crossTaskSourceThread?.modelSelection.provider ?? null,
-          }
-        : null,
-    [crossTaskSourceThread?.modelSelection.provider, crossTaskSourceThreadId],
-  );
-  const fallbackDraftProjectId = draftThread?.projectId ?? null;
-  const fallbackDraftProject = useStore(
-    useMemo(() => createProjectSelector(fallbackDraftProjectId), [fallbackDraftProjectId]),
-  );
-  const promptRef = useRef(prompt);
-  const [isDragOverComposer, setIsDragOverComposer] = useState(false);
-  const [expandedImage, setExpandedImage] = useState<ExpandedImagePreview | null>(null);
-  const [optimisticUserMessages, setOptimisticUserMessages] = useState<ChatMessage[]>([]);
-  const optimisticUserMessagesRef = useRef(optimisticUserMessages);
-  // Mirror during the commit, before events or async continuations can observe
-  // the new UI with the previous render's preview URLs.
-  useLayoutEffect(() => {
-    optimisticUserMessagesRef.current = optimisticUserMessages;
-  }, [optimisticUserMessages]);
-  const composerAssistantSelectionsRef = useRef<ComposerAssistantSelectionAttachment[]>(
-    composerAssistantSelections,
-  );
-  const composerBrowserAnnotationsRef = useRef<BrowserAnnotationDraft[]>(
-    composerBrowserAnnotations,
-  );
-  const composerTerminalContextsRef = useRef<TerminalContextDraft[]>(composerTerminalContexts);
-  const composerFileCommentsRef = useRef<FileCommentDraft[]>(composerFileComments);
-  const composerPastedTextsRef = useRef<PastedTextDraft[]>(composerPastedTexts);
-  const [localDraftErrorsByThreadId, setLocalDraftErrorsByThreadId] = useState<
-    Record<ThreadId, string | null>
-  >({});
-  const [localDispatch, setLocalDispatch] = useState<LocalDispatchSnapshot | null>(null);
-  const failedWorktreeSetupDispatchStartedAtRef = useRef<string | null>(null);
-  const [isLocalConnecting, _setIsLocalConnecting] = useState(false);
-  const [isRevertingCheckpoint, setIsRevertingCheckpoint] = useState(false);
-  const [pendingFileUndo, setPendingFileUndo] = useState<PendingFileUndo | null>(null);
-  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
-  const [respondingRequestKeys, setRespondingRequestKeys] = useState<string[]>([]);
-  const [respondingUserInputRequestKeys, setRespondingUserInputRequestKeys] = useState<string[]>(
-    [],
-  );
-  const [pendingUserInputAnswersByRequestId, setPendingUserInputAnswersByRequestId] = useState<
-    Record<string, Record<string, PendingUserInputDraftAnswer>>
-  >({});
-  const pendingUserInputAnswersByRequestIdRef = useRef(pendingUserInputAnswersByRequestId);
-  const [pendingUserInputQuestionIndexByRequestId, setPendingUserInputQuestionIndexByRequestId] =
-    useState<Record<string, number>>({});
-  const [planSidebarOpen, setPlanSidebarOpen] = useState(false);
-  const [activeTaskListCompact, setActiveTaskListCompact] = useState(false);
-  const [subagentStripCompact, setSubagentStripCompact] = useState(false);
-  const [workflowRunCardCompact, setWorkflowRunCardCompact] = useState(false);
-  const [isComposerFooterCompact, setIsComposerFooterCompact] = useState(false);
-  // Width-aware visibility for the footer picker cluster (context meter,
-  // model name, traits label). Inputs live in a ref so the resize observer
-  // can re-plan without re-subscribing; the sync function is exposed via ref
-  // so label changes can re-plan without a resize.
-  const [composerFooterTier, setComposerFooterTier] = useState(0);
-  const composerFooterTierRef = useRef(0);
-  const composerFooterDemotionWidthsRef = useRef<ReadonlyArray<number | undefined>>([]);
-  const composerFooterLayoutSyncRef = useRef<(() => void) | null>(null);
-  const [confirmedCustomBinaryPathsByProvider, setConfirmedCustomBinaryPathsByProvider] = useState<
-    Partial<Record<ProviderKind, string>>
-  >(loadConfirmedCustomBinaryPaths);
-  const confirmedCustomBinarySessionKeysRef = useRef<Set<string>>(new Set());
-  const pendingCustomBinaryPathsByThreadProviderRef = useRef<Map<string, string>>(new Map());
-  const [composerCommandPicker, setComposerCommandPicker] = useState<
-    null | "fork-target" | "review-target"
-  >(null);
-  const [secondaryChromePlaceholderHeight, setSecondaryChromePlaceholderHeight] = useState(88);
-  // Tracks whether the user explicitly dismissed the sidebar for the active turn.
-  const planSidebarDismissedForTurnRef = useRef<string | null>(null);
-  // When set, the thread-change reset effect will open the sidebar instead of closing it.
-  // Used by "Implement in a new thread" to carry the sidebar-open intent across navigation.
-  const planSidebarOpenOnNextThreadRef = useRef(false);
-  const [composerHighlightedItemId, setComposerHighlightedItemId] = useState<string | null>(null);
-  const [pullRequestDialogState, setPullRequestDialogState] =
-    useState<PullRequestDialogState | null>(null);
-  const [attachmentPreviewHandoffByMessageId, setAttachmentPreviewHandoffByMessageId] = useState<
-    Record<string, string[]>
-  >({});
-  const [composerCursor, setComposerCursor] = useState(() =>
-    collapseExpandedComposerCursor(prompt, prompt.length),
-  );
-  const [composerTrigger, setComposerTrigger] = useState<ComposerTrigger | null>(() =>
-    detectComposerTrigger(prompt, prompt.length),
-  );
-  const [selectedComposerSkills, setSelectedComposerSkills] = useState<ProviderSkillReference[]>(
-    () => composerSkills,
-  );
-  const [selectedComposerMentions, setSelectedComposerMentions] = useState<
-    ProviderMentionReference[]
-  >(() => composerMentions);
-  const selectedComposerSkillsRef = useRef<ProviderSkillReference[]>(selectedComposerSkills);
-  const selectedComposerMentionsRef = useRef<ProviderMentionReference[]>(selectedComposerMentions);
-  // The setters below stamp these refs synchronously; layout effects backstop
-  // external state changes before another browser event can read stale values.
-  useLayoutEffect(() => {
-    selectedComposerSkillsRef.current = selectedComposerSkills;
-  }, [selectedComposerSkills]);
-  useLayoutEffect(() => {
-    selectedComposerMentionsRef.current = selectedComposerMentions;
-  }, [selectedComposerMentions]);
-  const updateSelectedComposerSkills = useCallback(
-    (
-      next:
-        | ProviderSkillReference[]
-        | ((existing: ProviderSkillReference[]) => ProviderSkillReference[]),
-    ) => {
-      const existing = selectedComposerSkillsRef.current;
-      const resolved = typeof next === "function" ? next(existing) : next;
-      selectedComposerSkillsRef.current = resolved;
-      setSelectedComposerSkills(resolved);
-      setComposerDraftSkills(threadId, resolved);
-    },
-    [setComposerDraftSkills, threadId],
-  );
-  const updateSelectedComposerMentions = useCallback(
-    (
-      next:
-        | ProviderMentionReference[]
-        | ((existing: ProviderMentionReference[]) => ProviderMentionReference[]),
-    ) => {
-      const existing = selectedComposerMentionsRef.current;
-      const resolved = typeof next === "function" ? next(existing) : next;
-      selectedComposerMentionsRef.current = resolved;
-      setSelectedComposerMentions(resolved);
-      setComposerDraftMentions(threadId, resolved);
-    },
-    [setComposerDraftMentions, threadId],
-  );
-  const [lastInvokedScriptByProjectId, setLastInvokedScriptByProjectId] = useLocalStorage(
-    LAST_INVOKED_SCRIPT_BY_PROJECT_KEY,
-    EMPTY_LAST_INVOKED_SCRIPT_BY_PROJECT,
-    LastInvokedScriptByProjectSchema,
-  );
-  const [dismissedProviderHealthBannerKeys, setDismissedProviderHealthBannerKeys] = useLocalStorage(
-    DISMISSED_PROVIDER_HEALTH_BANNERS_KEY,
-    EMPTY_DISMISSED_PROVIDER_HEALTH_BANNERS,
-    DismissedProviderHealthBannersSchema,
-  );
-  const [dismissedRateLimitBannerKey, setDismissedRateLimitBannerKey] = useState<string | null>(
-    null,
-  );
-  const [isModelPickerOpen, setIsModelPickerOpen] = useState(false);
-  const [isTraitsPickerOpen, setIsTraitsPickerOpen] = useState(false);
-  const legendListRef = useRef<LegendListRef | null>(null);
-  const timelineControllerRef = useRef<MessagesTimelineController | null>(null);
-  const isAtEndRef = useRef(true);
-  const autoFollowThreadIdRef = useRef<ThreadId | null>(null);
-  const pendingInteractionAnchorRef = useRef<{
-    element: HTMLElement;
-    top: number;
-  } | null>(null);
-  const pendingInteractionAnchorFrameRef = useRef<number | null>(null);
-  const showScrollDebouncer = useRef(
-    new Debouncer(() => setShowScrollToBottom(true), { wait: 150 }),
-  );
-
-  useEffect(() => {
-    // Async setState (post-paint) keeps this thread-change reset out of the
-    // render->effect->render cascade; the pickers already closed post-commit.
-    const settle = window.setTimeout(() => {
-      setComposerCommandPicker(null);
-      setIsModelPickerOpen(false);
-      setIsTraitsPickerOpen(false);
-    }, 0);
-    return () => window.clearTimeout(settle);
-  }, [threadId]);
-  useEffect(() => {
-    const scrollDebouncer = showScrollDebouncer.current;
-    return () => {
-      scrollDebouncer.cancel();
-      const pendingFrame = pendingInteractionAnchorFrameRef.current;
-      if (pendingFrame !== null) {
-        window.cancelAnimationFrame(pendingFrame);
-      }
-    };
-  }, []);
-  useEffect(() => {
-    // Thread-bound handoff dialog state is reset by the dedicated hook.
-  }, [threadId]);
-  const composerEditorRef = useRef<ComposerPromptEditorHandle>(null);
-  const composerFormRef = useRef<HTMLFormElement>(null);
-  // Set by whichever mounted GitActionsControl instance (header quick-action or the
-  // Environment panel row) last registered — either performs the identical commit &
-  // push mutation for this thread's repo, so it doesn't matter which one is "current".
-  const commitAndPushTriggerRef = useRef<(() => void) | null>(null);
-  const onRegisterCommitAndPushTrigger = useCallback((trigger: (() => void) | null) => {
-    commitAndPushTriggerRef.current = trigger;
-  }, []);
-  const pendingComposerFocusRef = useRef(false);
-  const promptHistoryNavigationRef = useRef<PromptHistoryNavigationState | null>(null);
-  const applyingPromptHistoryNavigationRef = useRef(false);
-  const expectedPromptHistoryPromptRef = useRef<string | null>(null);
-  const promptHistoryAppliedPromptRef = useRef<string | null>(null);
-  const composerFormHeightRef = useRef(0);
-  const composerImagesRef = useRef<ComposerImageAttachment[]>([]);
-  const composerFilesRef = useRef<ComposerFileAttachment[]>([]);
-  const composerSelectLockRef = useRef(false);
-  const composerMenuOpenRef = useRef(false);
-  const composerMenuItemsRef = useRef<ComposerCommandItem[]>([]);
-  const queuedComposerTurnsRef = useRef<QueuedComposerTurn[]>([]);
-  const restoredQueuedSourceProposedPlanRef = useRef<RestoredComposerSourceProposedPlan | null>(
-    restoredSourceProposedPlan ?? null,
-  );
-  const autoDispatchingQueuedTurnRef = useRef(false);
-  // Holds queued-composer auto-dispatch through a non-natively-steerable
-  // provider steer's interrupt→re-dispatch gap; see
-  // resolveQueuedSteerGateTransition.
-  const [queuedSteerGate, setQueuedSteerGate] = useState<QueuedSteerGate | null>(null);
-  // Bumped to re-evaluate auto-dispatch when only non-reactive guards (refs)
-  // blocked it; nothing else re-triggers the effect once they reset.
-  const [queuedAutoDispatchTick, setQueuedAutoDispatchTick] = useState(0);
-  const activeComposerMenuItemRef = useRef<ComposerCommandItem | null>(null);
-  const localDirectoryMenuRef = useRef<ComposerLocalDirectoryMenuHandle | null>(null);
-  const attachmentPreviewHandoffByMessageIdRef = useRef<Record<string, string[]>>({});
-  const attachmentPreviewHandoffTimeoutByMessageIdRef = useRef<Record<string, number>>({});
-  const sendInFlightRef = useRef(false);
-  const sendPreflightInFlightRef = useRef(false);
-  const dragDepthRef = useRef(0);
-  const terminalOpenByThreadRef = useRef<Record<string, boolean>>({});
-  const activatedThreadIdRef = useRef<ThreadId | null>(null);
-  useEffect(() => {
-    promptHistoryNavigationRef.current = null;
-    applyingPromptHistoryNavigationRef.current = false;
-    expectedPromptHistoryPromptRef.current = null;
-    promptHistoryAppliedPromptRef.current = null;
-  }, [threadId]);
-  // While a history browse is active the persisted draft prompt holds a
-  // recalled entry and the user's real draft snapshot sits in promptHistorySavedDraft.
-  // A non-null saved draft with no live navigation state means the browse was
-  // interrupted (thread switch, reload, unmount) — put the real draft back.
-  useEffect(() => {
-    if (promptHistoryNavigationRef.current !== null || composerPromptHistorySavedDraft === null) {
-      return;
-    }
-    restoreComposerDraftPromptHistorySavedDraft(threadId);
-    setComposerCursor(
-      collapseExpandedComposerCursor(
-        composerPromptHistorySavedDraft.prompt,
-        composerPromptHistorySavedDraft.prompt.length,
-      ),
-    );
-  }, [composerPromptHistorySavedDraft, restoreComposerDraftPromptHistorySavedDraft, threadId]);
-  const setRestoredQueuedSourceProposedPlan = useCallback(
-    (targetThreadId: ThreadId, source: RestoredComposerSourceProposedPlan | null) => {
-      restoredQueuedSourceProposedPlanRef.current = source;
-      setComposerDraftRestoredSourceProposedPlan(targetThreadId, source);
-    },
-    [setComposerDraftRestoredSourceProposedPlan],
-  );
-  useEffect(() => {
-    restoredQueuedSourceProposedPlanRef.current = restoredSourceProposedPlan ?? null;
-  }, [restoredSourceProposedPlan]);
-
-  const setPrompt = useCallback(
-    (nextPrompt: string) => {
-      setComposerDraftPrompt(threadId, nextPrompt);
-    },
-    [setComposerDraftPrompt, threadId],
-  );
-  const discardPromptHistoryNavigationForComposerMutation = useCallback(() => {
-    if (promptHistoryNavigationRef.current === null) {
-      return;
-    }
-    // Attachment edits mean the recalled prompt is now the user's draft; do not restore the old one.
-    promptHistoryNavigationRef.current = null;
-    applyingPromptHistoryNavigationRef.current = false;
-    expectedPromptHistoryPromptRef.current = null;
-    promptHistoryAppliedPromptRef.current = null;
-    setComposerDraftPromptHistorySavedDraft(threadId, null);
-  }, [setComposerDraftPromptHistorySavedDraft, threadId]);
-  const addComposerImagesToDraft = useCallback(
-    (images: ComposerImageAttachment[]) => {
-      discardPromptHistoryNavigationForComposerMutation();
-      return addComposerDraftImages(threadId, images);
-    },
-    [addComposerDraftImages, discardPromptHistoryNavigationForComposerMutation, threadId],
-  );
-  const addComposerFilesToDraft = useCallback(
-    (files: ComposerFileAttachment[]) => {
-      discardPromptHistoryNavigationForComposerMutation();
-      return addComposerDraftFiles(threadId, files);
-    },
-    [addComposerDraftFiles, discardPromptHistoryNavigationForComposerMutation, threadId],
-  );
-  const addComposerAssistantSelectionToDraft = useCallback(
-    (selection: ComposerAssistantSelectionAttachment) => {
-      discardPromptHistoryNavigationForComposerMutation();
-      return addComposerDraftAssistantSelection(threadId, selection);
-    },
-    [
-      addComposerDraftAssistantSelection,
-      discardPromptHistoryNavigationForComposerMutation,
-      threadId,
-    ],
-  );
-  const addComposerTerminalContextsToDraft = useCallback(
-    (contexts: TerminalContextDraft[]) => {
-      discardPromptHistoryNavigationForComposerMutation();
-      addComposerDraftTerminalContexts(threadId, contexts);
-    },
-    [addComposerDraftTerminalContexts, discardPromptHistoryNavigationForComposerMutation, threadId],
-  );
-  const addComposerPastedTextsToDraft = useCallback(
-    (pastedTexts: PastedTextDraft[]) => {
-      discardPromptHistoryNavigationForComposerMutation();
-      addComposerDraftPastedTexts(threadId, pastedTexts);
-    },
-    [addComposerDraftPastedTexts, discardPromptHistoryNavigationForComposerMutation, threadId],
-  );
-  const addComposerFileCommentToDraft = useCallback(
-    (comment: FileCommentDraft) => {
-      discardPromptHistoryNavigationForComposerMutation();
-      addComposerDraftFileComment(threadId, comment);
-    },
-    [addComposerDraftFileComment, discardPromptHistoryNavigationForComposerMutation, threadId],
-  );
-  const removeComposerImageFromDraft = useCallback(
-    (imageId: string) => {
-      discardPromptHistoryNavigationForComposerMutation();
-      removeComposerDraftImage(threadId, imageId);
-    },
-    [discardPromptHistoryNavigationForComposerMutation, removeComposerDraftImage, threadId],
-  );
-  const clearComposerAssistantSelectionsFromDraft = useCallback(() => {
-    discardPromptHistoryNavigationForComposerMutation();
-    clearComposerDraftAssistantSelections(threadId);
-  }, [
-    clearComposerDraftAssistantSelections,
-    discardPromptHistoryNavigationForComposerMutation,
-    threadId,
-  ]);
-  const clearComposerFileCommentsFromDraft = useCallback(() => {
-    discardPromptHistoryNavigationForComposerMutation();
-    clearComposerDraftFileComments(threadId);
-  }, [clearComposerDraftFileComments, discardPromptHistoryNavigationForComposerMutation, threadId]);
-  const removeComposerTerminalContextFromDraft = useCallback(
-    (contextId: string) => {
-      discardPromptHistoryNavigationForComposerMutation();
-      const contextIndex = composerTerminalContexts.findIndex(
-        (context) => context.id === contextId,
-      );
-      if (contextIndex < 0) {
-        return;
-      }
-      const nextPrompt = removeInlineTerminalContextPlaceholder(promptRef.current, contextIndex);
-      promptRef.current = nextPrompt.prompt;
-      setPrompt(nextPrompt.prompt);
-      removeComposerDraftTerminalContext(threadId, contextId);
-      setComposerCursor(nextPrompt.cursor);
-      setComposerTrigger(
-        detectComposerTrigger(
-          nextPrompt.prompt,
-          expandCollapsedComposerCursor(nextPrompt.prompt, nextPrompt.cursor),
-        ),
-      );
-    },
-    [
-      composerTerminalContexts,
-      discardPromptHistoryNavigationForComposerMutation,
-      removeComposerDraftTerminalContext,
-      setPrompt,
-      threadId,
-    ],
-  );
-  const removeComposerPastedTextFromDraft = useCallback(
-    (pastedTextId: string) => {
-      discardPromptHistoryNavigationForComposerMutation();
-      removeComposerDraftPastedText(threadId, pastedTextId);
-    },
-    [discardPromptHistoryNavigationForComposerMutation, removeComposerDraftPastedText, threadId],
-  );
-  const removeComposerBrowserAnnotationFromDraft = useCallback(
-    (annotationId: string) => {
-      discardPromptHistoryNavigationForComposerMutation();
-      removeComposerDraftBrowserAnnotation(threadId, annotationId);
-    },
-    [
-      discardPromptHistoryNavigationForComposerMutation,
-      removeComposerDraftBrowserAnnotation,
-      threadId,
-    ],
-  );
-  // "Show in text field": drop the full pasted text back into the editor (appended
-  // to the current prompt) and discard the card so it can be edited as normal text.
-  const showComposerPastedTextInField = useCallback(
-    (pastedTextId: string) => {
-      const pasted = composerPastedTexts.find((entry) => entry.id === pastedTextId);
-      if (!pasted) {
-        return;
-      }
-      discardPromptHistoryNavigationForComposerMutation();
-      const current = promptRef.current;
-      const separator = current.length > 0 && !current.endsWith("\n") ? "\n" : "";
-      const nextPrompt = `${current}${separator}${pasted.text}`;
-      promptRef.current = nextPrompt;
-      setPrompt(nextPrompt);
-      removeComposerDraftPastedText(threadId, pastedTextId);
-      setComposerCursor(collapseExpandedComposerCursor(nextPrompt, nextPrompt.length));
-      setComposerTrigger(detectComposerTrigger(nextPrompt, nextPrompt.length));
-      window.requestAnimationFrame(() => {
-        composerEditorRef.current?.focusAtEnd();
-      });
-    },
-    [
-      composerPastedTexts,
-      discardPromptHistoryNavigationForComposerMutation,
-      removeComposerDraftPastedText,
-      setPrompt,
-      threadId,
-    ],
-  );
-
-  const localDraftError = serverThread ? null : (localDraftErrorsByThreadId[threadId] ?? null);
-  const localDraftThread = useMemo(
-    () =>
-      draftThread
-        ? buildLocalDraftThread(
-            threadId,
-            draftThread,
-            fallbackDraftProject?.defaultModelSelection ?? {
-              provider: "codex",
-              model: DEFAULT_MODEL_BY_PROVIDER.codex,
-            },
-            localDraftError,
-          )
-        : undefined,
-    [draftThread, fallbackDraftProject?.defaultModelSelection, localDraftError, threadId],
-  );
-  const activeThread = serverThread ?? localDraftThread;
-  useEffect(() => {
-    if (
-      !pendingFileUndo ||
-      !hasFileUndoSettled({ pending: pendingFileUndo, thread: activeThread ?? null })
-    ) {
-      return;
-    }
-    // Async setState (post-paint) keeps this settled-undo cleanup out of the
-    // render->effect->render cascade.
-    const settle = window.setTimeout(() => {
-      setPendingFileUndo(null);
-      setIsRevertingCheckpoint(false);
-    }, 0);
-    return () => window.clearTimeout(settle);
-  }, [activeThread, pendingFileUndo]);
-  const runtimeMode =
-    composerDraft.runtimeMode ?? activeThread?.runtimeMode ?? DEFAULT_RUNTIME_MODE;
-  const runtimeModePersistenceQueuesRef = useRef(
-    new Map<ThreadId, ReturnType<typeof createRuntimeModePersistenceQueue>>(),
-  );
-  useEffect(() => {
-    const existing = runtimeModePersistenceQueuesRef.current.get(threadId);
-    if (existing) {
-      existing.syncAcknowledgedMode(runtimeMode);
-      return;
-    }
-    runtimeModePersistenceQueuesRef.current.set(
-      threadId,
-      createRuntimeModePersistenceQueue(runtimeMode),
-    );
-  }, [runtimeMode, threadId]);
-  const interactionMode =
-    composerDraft.interactionMode ?? activeThread?.interactionMode ?? DEFAULT_INTERACTION_MODE;
-  const isServerThread = serverThread !== undefined;
-  const isLocalDraftThread = !isServerThread && localDraftThread !== undefined;
-  const canCheckoutPullRequestIntoThread = isLocalDraftThread;
-  const diffOpen = rawSearch.panel === "diff";
-  const browserOpen = rawSearch.panel === "browser";
-  const resolvedDiffOpen = panelState ? panelState.panel === "diff" : diffOpen;
-  const activeThreadId = activeThread?.id ?? null;
-  const activeLatestTurn = activeThread?.latestTurn ?? null;
-  // Read once here so memo bodies depend on the turn id instead of the turn object: a
-  // `foo?.bar` read inside a memo makes React Compiler infer `foo` as the dependency, which
-  // no longer matches the hand-written `foo?.bar` dep and bails the whole component out.
-  const activeLatestTurnId = activeLatestTurn?.turnId ?? null;
-  const activeLatestTurnStartedAt = activeLatestTurn?.startedAt ?? null;
-  const activeLatestTurnState = activeLatestTurn?.state ?? null;
-  const activeLatestTurnCompletedAt = activeLatestTurn?.completedAt ?? null;
-  const threadActivities = activeThread?.activities ?? EMPTY_ACTIVITIES;
-  const hasLiveTurnTail = hasLiveTurnTailWork({
-    latestTurn: activeLatestTurn,
-    messages: activeThread?.messages ?? EMPTY_MESSAGES,
-    activities: threadActivities,
-    session: activeThread?.session ?? null,
-  });
-  const activeContextWindow = useMemo(
-    () => deriveLatestContextWindowSnapshot(threadActivities),
-    [threadActivities],
-  );
-  const activeCumulativeCostUsd = useMemo(
-    () => deriveCumulativeCostUsd(threadActivities),
-    [threadActivities],
-  );
-  const activeRateLimitStatus = useMemo(
-    () => deriveLatestRateLimitStatus(threadActivities),
-    [threadActivities],
-  );
-  const activeRateLimitBannerDismissalKey = useMemo(
-    () => getRateLimitBannerDismissalKey(activeRateLimitStatus, activeThread?.id ?? null),
-    [activeRateLimitStatus, activeThread?.id],
-  );
-  const visibleActiveRateLimitStatus =
-    activeRateLimitBannerDismissalKey === dismissedRateLimitBannerKey
-      ? null
-      : activeRateLimitStatus;
-  const latestTurnSettledByProvider = isLatestTurnSettled(
-    activeLatestTurn,
-    activeThread?.session ?? null,
-  );
-  const latestTurnSettled = latestTurnSettledByProvider && !hasLiveTurnTail;
-  // `latestTurnSettled` is also false when there is NO started turn (a brand-new
-  // chat), because `isLatestTurnSettled` treats a non-existent turn as unsettled.
-  // Gate live-turn UI on an actually-started turn so composer chrome cannot
-  // appear on a fresh chat just because the repo already has local edits.
-  const latestTurnLive = Boolean(activeLatestTurn?.startedAt) && !latestTurnSettled;
-  const activeProjectId = activeThread?.projectId ?? draftThread?.projectId ?? null;
-  const activeProject = useStore(
-    useMemo(() => createProjectSelector(activeProjectId), [activeProjectId]),
-  );
   const deletePlaceholderTerminalThread = useCallback(
     async (terminalThreadId: ThreadId) => {
       const api = readNativeApi();
       if (!api) return;
-      // Body kept in a nested function: React Compiler's BuildHIR cannot lower a value block
-      // (`?.`, `??`, ternary) that sits directly inside a `try`, and one of them makes the
-      // whole component bail out of compilation. The catch below still sees every rejection.
+      // Body in a nested function: React Compiler's BuildHIR cannot lower value blocks (?., ??, ternary) directly inside a `try` and bails out.
       const deleteEmptyTerminalThread = async () => {
         await api.orchestration.dispatchCommand({
           type: "thread.delete",
@@ -1897,7 +802,7 @@ export default function ChatView({
             return;
           }
         }
-        await handleNewChat({ fresh: true });
+        await handleNewChat();
       };
 
       try {
@@ -1911,6 +816,530 @@ export default function ChatView({
     },
     [activeSplitView, handleNewChat, navigate, removeThreadFromSplitViews],
   );
+  const handleClearConversation = useCallback(async () => {
+    if (!projectId) {
+      toastManager.add({
+        type: "warning",
+        title: t("chat:clearIsUnavailable"),
+        description: t("chat:openAProjectBeforeStartingAFreshThread"),
+      });
+      return;
+    }
+    await handleNewThread(projectId, { entryPoint: "chat" });
+  }, [projectId, handleNewThread, t]);
+  return { deletePlaceholderTerminalThread, handleClearConversation, handleNewThread };
+}
+
+export default function ChatView({
+  threadId,
+  hideHeader: hideHeaderProp,
+  paneScopeId: paneScopeIdProp,
+  surfaceMode: surfaceModeProp,
+  presentationMode: presentationModeProp,
+  isFocusedPane: isFocusedPaneProp,
+  panelState,
+  onToggleDiffPanel,
+  onToggleRightDock,
+  onToggleDockTerminal,
+  onToggleBrowserPanel,
+  onToggleDevicePanel,
+  onOpenBrowserUrl,
+  onOpenTurnDiffPanel,
+  onSplitSurface,
+  viewModeAction: viewModeActionProp,
+  onCloseThreadPane,
+  onOpenLinkedThread,
+  openHubWorkerThreadId,
+  renderTranscript,
+  renderPendingApproval,
+  renderHubApprovals,
+  composerPlaceholder,
+  composerStatusTarget: composerStatusTargetProp,
+  composerReply,
+  mateEngine,
+}: ChatViewProps) {
+  const { t } = useTranslation();
+
+  // An AssignmentPattern in the parameter list makes React Compiler silently bail on this whole component; see chatHotPath.compiler.test.ts.
+  const paneScopeId = paneScopeIdProp ?? SINGLE_CHAT_PANE_SCOPE_ID;
+  const hideHeader = hideHeaderProp ?? false;
+  const surfaceMode = surfaceModeProp ?? "single";
+  const presentationMode = presentationModeProp ?? "default";
+  const isFocusedPane = isFocusedPaneProp ?? true;
+  const viewModeAction = viewModeActionProp ?? null;
+  const composerStatusInBar = composerStatusTargetProp !== undefined;
+  const isMateChat = renderTranscript !== undefined;
+  const composerStatusTarget = composerStatusTargetProp ?? null;
+  const markThreadVisited = useStore((store) => store.markThreadVisited);
+  const syncServerShellSnapshot = useStore((store) => store.syncServerShellSnapshot);
+  const setStoreThreadError = useStore((store) => store.setError);
+  const setStoreThreadWorkspace = useStore((store) => store.setThreadWorkspace);
+  const { settings, updateSettings } = useAppSettings();
+  const newChatDefault = useNewChatDefault(settings);
+  const assistantDeliveryMode = resolveAssistantDeliveryMode(settings);
+  const desktopTopBarTrafficLightGutterClassName = useDesktopTopBarTrafficLightGutterClassName();
+  const desktopTopBarWindowControlsGutterClassName =
+    useDesktopTopBarWindowControlsGutterClassName();
+  const setComposerDraftModelSelectionAndSticky = useComposerDraftStore(
+    (store) => store.setModelSelectionAndSticky,
+  );
+  const timestampFormat = settings.timestampFormat;
+  const {
+    overlayRef: composerOverlayRef,
+    overlayHeightPx: composerOverlayHeightPx,
+    overlayBottomClearancePx: composerOverlayBottomClearancePx,
+  } = useComposerOverlayHeight();
+  const composerTranscriptInsetPx = composerTranscriptBottomInsetPx(composerOverlayHeightPx);
+  const navigate = useNavigate();
+  const designCanvasAccess = useDesignCanvasAccess();
+  const { continueThreadHandoff, createThreadHandoff } = useThreadHandoff();
+  const rawSearch = useDiffRouteSearch();
+  const activeSplitView = useSplitViewStore(
+    useMemo(() => selectSplitView(rawSearch.splitViewId ?? null), [rawSearch.splitViewId]),
+  );
+  const { resolvedTheme } = useTheme();
+  const queryClient = useQueryClient();
+  const createWorktreeMutation = useMutation(
+    gitCreateDetachedWorktreeMutationOptions({ queryClient }),
+  );
+  const isEditorRail = presentationMode === "editor";
+  const isEmbed = presentationMode === "embed";
+  const [latticePaperLibrary, setLatticePaperLibrary] =
+    useState<LatticePaperLibrarySnapshot | null>(null);
+  const environmentEnabled = !isEditorRail && !hideHeader;
+  // Status warnings (quota, missing checkpoints) moved out of the chat into the
+  // Environment panel, which Lattice's embedded panel does not offer: keep them
+  // in the chat there instead of dropping them.
+  const environmentPanelReachable = environmentEnabled && !isEmbed;
+  const isInactiveSplitPane = surfaceMode === "split" && !isFocusedPane;
+  const draftState = useChatComposerDraft({ threadId });
+  const {
+    composerDraft,
+    prompt,
+    composerImages,
+    composerFiles,
+    composerAssistantSelections,
+    composerBrowserAnnotations,
+    composerFileComments,
+    composerTerminalContexts,
+    composerPastedTexts,
+    composerPullRequestContexts,
+    composerSkills,
+    composerMentions,
+    queuedComposerTurns,
+    composerSendState,
+    nonPersistedComposerImageIds,
+    durablyPersistedComposerImageIds,
+    setComposerDraftPrompt,
+    setComposerDraftPromptHistorySavedDraft,
+    restoreComposerDraftPromptHistorySavedDraft,
+    setComposerDraftModelSelection,
+    setComposerDraftProviderModelOptions,
+    setComposerDraftRuntimeMode,
+    setComposerDraftInteractionMode,
+    setComposerDraftComputerControlMode,
+    setComposerDraftComputerControl,
+    insertQueuedComposerTurn,
+    removeQueuedComposerTurnFromDraft,
+    removeComposerDraftFile,
+    addComposerDraftBrowserAnnotations,
+    insertComposerDraftTerminalContext,
+    addComposerDraftPastedTexts,
+    setComposerDraftTerminalContexts,
+    clearComposerDraftContent,
+    setDraftThreadContext,
+    getDraftThreadByProjectId,
+    getDraftThread,
+    setProjectDraftThreadId,
+    clearProjectDraftThreadId,
+    promptRef,
+    composerAssistantSelectionsRef,
+    composerCursor,
+    setComposerCursor,
+    composerTrigger,
+    setComposerTrigger,
+    composerEditorRef,
+    promptHistoryNavigationRef,
+    applyingPromptHistoryNavigationRef,
+    expectedPromptHistoryPromptRef,
+    promptHistoryAppliedPromptRef,
+    composerImagesRef,
+    composerFilesRef,
+    restoredQueuedSourceProposedPlanRef,
+    setRestoredQueuedSourceProposedPlan,
+    setPrompt,
+    discardPromptHistoryNavigationForComposerMutation,
+    addComposerImagesToDraft,
+    addComposerFilesToDraft,
+    addComposerAssistantSelectionToDraft,
+    addComposerTerminalContextsToDraft,
+    addComposerPastedTextsToDraft,
+    addComposerFileCommentToDraft,
+    removeComposerImageFromDraft,
+    clearComposerAssistantSelectionsFromDraft,
+    clearComposerFileCommentsFromDraft,
+    removeComposerTerminalContextFromDraft,
+    removeComposerPastedTextFromDraft,
+    addComposerPullRequestContextsToDraft,
+    removeComposerPullRequestContextFromDraft,
+    removeComposerBrowserAnnotationFromDraft,
+    showComposerPastedTextInField,
+  } = draftState;
+  const draftThread = useComposerDraftStore(
+    (store) => store.draftThreadsByThreadId[threadId] ?? null,
+  );
+  const hasTemporaryThreadMarker = useTemporaryThreadStore((store) =>
+    threadId ? store.temporaryThreadIds[threadId] === true : false,
+  );
+  const markTemporaryThread = useTemporaryThreadStore((store) => store.markTemporaryThread);
+  const clearTemporaryThread = useTemporaryThreadStore((store) => store.clearTemporaryThread);
+  const markWorkflowRunPaused = useWorkflowRunUiStore((store) => store.markPaused);
+  const markWorkflowRunDismissed = useWorkflowRunUiStore((store) => store.markDismissed);
+  const serverThread = useStore(useMemo(() => createThreadSelector(threadId), [threadId]));
+  const threadDetailSyncState = useStore((state) =>
+    threadId ? (state.threadDetailSyncById?.[threadId] ?? null) : null,
+  );
+  const crossTaskSourceThreadId =
+    serverThread?.creationSource && serverThread.sourceThreadId
+      ? serverThread.sourceThreadId
+      : null;
+  const crossTaskSourceThread = useStore((state) =>
+    crossTaskSourceThreadId ? (state.threadShellById?.[crossTaskSourceThreadId] ?? null) : null,
+  );
+  // Read outside the memo: an in-memo optional-chained read mismatches the deps and makes React Compiler skip the component.
+  const crossTaskSourceProvider = crossTaskSourceThread?.modelSelection.provider ?? null;
+  const crossTaskOrigin = useMemo(
+    () =>
+      crossTaskSourceThreadId
+        ? {
+            sourceThreadId: crossTaskSourceThreadId,
+            sourceProvider: crossTaskSourceProvider,
+          }
+        : null,
+    [crossTaskSourceProvider, crossTaskSourceThreadId],
+  );
+  const forkSourceThreadId = serverThread?.sidechatSourceThreadId
+    ? null
+    : (serverThread?.forkSourceThreadId ?? null);
+  const forkSourceTitle = useStore((state) =>
+    forkSourceThreadId ? (state.threadShellById?.[forkSourceThreadId]?.title ?? null) : null,
+  );
+  const forkSource = useMemo(
+    () =>
+      forkSourceThreadId
+        ? {
+            sourceThreadId: forkSourceThreadId,
+            sourceTitle: forkSourceTitle ?? "chat",
+          }
+        : null,
+    [forkSourceTitle, forkSourceThreadId],
+  );
+  const fallbackDraftProjectId = draftThread?.projectId ?? null;
+  const fallbackDraftProject = useStore(
+    useMemo(() => createProjectSelector(fallbackDraftProjectId), [fallbackDraftProjectId]),
+  );
+  const fallbackDraftProjectModelPreference = resolveEmbeddedProjectModelPreference({
+    embedded: isEmbed,
+    selection: fallbackDraftProject?.defaultModelSelection,
+  });
+  const draftFallbackModelSelection = useMemo<ModelSelection>(
+    () =>
+      resolveDraftFallbackModelSelection({
+        projectDefault: fallbackDraftProjectModelPreference,
+        newChatDefault,
+      }),
+    [fallbackDraftProjectModelPreference, newChatDefault],
+  );
+
+  const [isDragOverComposer, setIsDragOverComposer] = useState(false);
+  const { expandedImage, setExpandedImage, closeExpandedImage, navigateExpandedImage } =
+    useExpandedImagePreview();
+
+  const [localDraftErrorsByThreadId, setLocalDraftErrorsByThreadId] = useState<
+    Record<ThreadId, string | null>
+  >({});
+
+  const [isRevertingCheckpoint, setIsRevertingCheckpoint] = useState(false);
+  const [pendingFileUndo, setPendingFileUndo] = useState<PendingFileUndo | null>(null);
+
+  const [planSidebarOpen, setPlanSidebarOpen] = useState(false);
+  const [isComposerFooterCompact, setIsComposerFooterCompact] = useState(false);
+  const [composerFooterTier, setComposerFooterTier] = useState(0);
+  const composerFooterTierRef = useRef(0);
+  const composerFooterDemotionWidthsRef = useRef<ReadonlyArray<number | undefined>>([]);
+  const composerFooterLayoutSyncRef = useRef<(() => void) | null>(null);
+
+  const [composerCommandPicker, setComposerCommandPicker] = useState<
+    null | "fork-target" | "review-target"
+  >(null);
+  const [isComposerExtrasPanelOpen, setIsComposerExtrasPanelOpen] = useState(false);
+  const planSidebarDismissedForTurnRef = useRef<string | null>(null);
+  const planSidebarOpenOnNextThreadRef = useRef(false);
+  const [composerHighlightedItemId, setComposerHighlightedItemId] = useState<string | null>(null);
+  const [pullRequestDialogState, setPullRequestDialogState] = useState<
+    (PullRequestDialogState & { threadId: ThreadId }) | null
+  >(null);
+
+  const [dismissedProviderHealthBannerKeys, setDismissedProviderHealthBannerKeys] = useLocalStorage(
+    DISMISSED_PROVIDER_HEALTH_BANNERS_KEY,
+    EMPTY_DISMISSED_PROVIDER_HEALTH_BANNERS,
+    DismissedProviderHealthBannersSchema,
+  );
+  const [dismissedRateLimitBannerKey, setDismissedRateLimitBannerKey] = useState<string | null>(
+    null,
+  );
+  const [collapsedUsageLimitCardKey, setCollapsedUsageLimitCardKey] = useState<string | null>(null);
+  const [collapsedPendingUserInputKey, setCollapsedPendingUserInputKey] = useState<string | null>(
+    null,
+  );
+  const [dismissedClaudeSwitchKey, setDismissedClaudeSwitchKey] = useState<string | null>(null);
+  const [submittedClaudeSwitchKey, setSubmittedClaudeSwitchKey] = useState<string | null>(null);
+  const [isModelPickerOpen, setIsModelPickerOpen] = useState(false);
+  const [isTraitsPickerOpen, setIsTraitsPickerOpen] = useState(false);
+  const legendListRef = useRef<LegendListRef | null>(null);
+  const timelineControllerRef = useRef<MessagesTimelineController | null>(null);
+  const [threadFindOpen, setThreadFindOpen] = useState(false);
+  const [threadFindFocusNonce, setThreadFindFocusNonce] = useState(0);
+  const [threadFindHighlightStore] = useState(() => createThreadFindHighlightStore());
+  const handleThreadFindJump = (match: ThreadFindMatch) => {
+    if (renderTranscript) {
+      flashMessageRow(match.messageId);
+      return;
+    }
+    timelineControllerRef.current?.scrollToMessage(match.messageId, {
+      ...(match.segmentIndex === undefined ? {} : { segmentIndex: match.segmentIndex }),
+      fineScrollFind: true,
+    });
+  };
+  const handleThreadFindActiveMatchChange = (match: ThreadFindMatch | null) => {
+    threadFindHighlightStore.setActiveMatch(match);
+    timelineControllerRef.current?.setActiveFindMatch(match);
+  };
+
+  useEffect(() => {
+    const settle = window.setTimeout(() => {
+      setComposerCommandPicker(null);
+      setIsComposerExtrasPanelOpen(false);
+      setIsModelPickerOpen(false);
+      setIsTraitsPickerOpen(false);
+      setThreadFindOpen(false);
+      threadFindHighlightStore.set(null);
+    }, 0);
+    return () => window.clearTimeout(settle);
+  }, [
+    setComposerCommandPicker,
+    setIsComposerExtrasPanelOpen,
+    setIsModelPickerOpen,
+    setIsTraitsPickerOpen,
+    setThreadFindOpen,
+    threadId,
+    threadFindHighlightStore,
+  ]);
+
+  const composerFormRef = useRef<HTMLFormElement>(null);
+  const composerFileInputRef = useRef<HTMLInputElement>(null);
+  const composerStatusRowRef = useRef<HTMLDivElement>(null);
+  const commitAndPushTriggerRef = useRef<(() => void) | null>(null);
+  const onRegisterCommitAndPushTrigger = useCallback(
+    (trigger: (() => void) | null) => {
+      commitAndPushTriggerRef.current = trigger;
+    },
+    [commitAndPushTriggerRef],
+  );
+  const pendingComposerFocusRef = useRef(false);
+
+  const composerFormHeightRef = useRef(0);
+
+  const composerSelectLockRef = useRef(false);
+  const composerMenuOpenRef = useRef(false);
+  const composerMenuItemsRef = useRef<ComposerCommandItem[]>([]);
+
+  const activeComposerMenuItemRef = useRef<ComposerCommandItem | null>(null);
+  const localDirectoryMenuRef = useRef<ComposerLocalDirectoryMenuHandle | null>(null);
+
+  const sendInFlightRef = useMemo(() => ({ threadId, current: false }), [threadId]);
+  const sendPreflightInFlightRef = useRef(false);
+  const dragDepthRef = useRef(0);
+  const terminalOpenByThreadRef = useRef<Record<string, boolean>>({});
+  const activatedThreadIdRef = useRef<ThreadId | null>(null);
+
+  const localDraftError = serverThread ? null : (localDraftErrorsByThreadId[threadId] ?? null);
+  const localDraftThread = useMemo(
+    () =>
+      draftThread
+        ? buildLocalDraftThread(threadId, draftThread, draftFallbackModelSelection, localDraftError)
+        : undefined,
+    [draftThread, draftFallbackModelSelection, localDraftError, threadId],
+  );
+  const activeThread = serverThread ?? localDraftThread;
+  useThreadComputerStateSeed(threadId);
+  const computerAvailability = useThreadComputerAvailability(threadId);
+  const computerControlGeneration =
+    useThreadComputerControlGeneration(threadId) ?? composerDraft.computerControlGeneration ?? 0;
+  const computerControlAvailable = computerAvailability?.kind === "available";
+  const [activeThreadBranchAtActivation, setActiveThreadBranchAtActivation] = useState<{
+    threadId: ThreadId;
+    branch: string | null;
+    isSettled: boolean;
+  } | null>(null);
+  const [
+    settledThreadBranchWarningDismissedThreadId,
+    setSettledThreadBranchWarningDismissedThreadId,
+  ] = useState<ThreadId | null>(null);
+  const pendingThreadBranchActivationRef = useRef<{
+    threadId: ThreadId;
+    branch: string | null;
+    isSettled: boolean;
+  } | null>(null);
+  useEffect(() => {
+    if (!activeThread || activeThreadBranchAtActivation?.threadId === activeThread.id) {
+      return;
+    }
+    // Stored post-paint: writing on the activating commit would re-render the whole chat before first paint; the ref keeps the first capture.
+    if (pendingThreadBranchActivationRef.current?.threadId !== activeThread.id) {
+      pendingThreadBranchActivationRef.current = {
+        threadId: activeThread.id,
+        branch: activeThread.branch,
+        isSettled: activeThread.settledAt != null,
+      };
+    }
+    const activation = pendingThreadBranchActivationRef.current;
+    const settle = window.setTimeout(() => {
+      setActiveThreadBranchAtActivation(activation);
+      setSettledThreadBranchWarningDismissedThreadId(null);
+    }, 0);
+    return () => window.clearTimeout(settle);
+  }, [
+    setActiveThreadBranchAtActivation,
+    setSettledThreadBranchWarningDismissedThreadId,
+    pendingThreadBranchActivationRef,
+    activeThread,
+    activeThreadBranchAtActivation?.threadId,
+  ]);
+  const settledThreadBranchAtActivation =
+    activeThreadBranchAtActivation !== null &&
+    activeThreadBranchAtActivation.threadId === activeThread?.id &&
+    activeThreadBranchAtActivation.isSettled
+      ? activeThreadBranchAtActivation.branch
+      : activeThread?.branch;
+  useEffect(() => {
+    if (
+      !pendingFileUndo ||
+      !hasFileUndoSettled({ pending: pendingFileUndo, thread: activeThread ?? null })
+    ) {
+      return;
+    }
+    const settle = window.setTimeout(() => {
+      setPendingFileUndo(null);
+      setIsRevertingCheckpoint(false);
+    }, 0);
+    return () => window.clearTimeout(settle);
+  }, [setIsRevertingCheckpoint, setPendingFileUndo, activeThread, pendingFileUndo]);
+  const [runtimeModeAcknowledgement, setRuntimeModeAcknowledgement] = useState<{
+    threadId: ThreadId;
+    baseMode: RuntimeMode;
+    baseUpdatedAt: string;
+    mode: RuntimeMode;
+  } | null>(null);
+  const serverRuntimeMode = serverThread?.runtimeMode;
+  const serverThreadUpdatedAt = serverThread?.updatedAt;
+  const acknowledgeRuntimeModeChange = useCallback(
+    (mode: RuntimeMode) => {
+      if (serverRuntimeMode === undefined || serverThreadUpdatedAt === undefined) return;
+      setRuntimeModeAcknowledgement({
+        threadId,
+        baseMode: serverRuntimeMode,
+        baseUpdatedAt: serverThreadUpdatedAt,
+        mode,
+      });
+    },
+    [serverRuntimeMode, serverThreadUpdatedAt, threadId],
+  );
+  const acknowledgedRuntimeMode =
+    runtimeModeAcknowledgement?.threadId === threadId &&
+    runtimeModeAcknowledgement.baseMode === serverRuntimeMode &&
+    runtimeModeAcknowledgement.baseUpdatedAt === serverThreadUpdatedAt
+      ? runtimeModeAcknowledgement.mode
+      : serverRuntimeMode;
+  const runtimeMode =
+    acknowledgedRuntimeMode ??
+    composerDraft.runtimeMode ??
+    activeThread?.runtimeMode ??
+    DEFAULT_RUNTIME_MODE;
+
+  const interactionMode =
+    composerDraft.interactionMode ?? activeThread?.interactionMode ?? DEFAULT_INTERACTION_MODE;
+  const isServerThread = serverThread !== undefined;
+  const isLocalDraftThread = !isServerThread && localDraftThread !== undefined;
+  const canCheckoutPullRequestIntoThread = isLocalDraftThread;
+  const diffOpen = rawSearch.panel === "diff";
+  const browserOpen = rawSearch.panel === "browser";
+  const resolvedDiffOpen = panelState ? panelState.panel === "diff" : diffOpen;
+  const onRespondToAsyncUserInput = useAsyncUserInputResponse(threadId);
+  const activeThreadId = activeThread?.id ?? null;
+  const activeLatestTurn = activeThread?.latestTurn ?? null;
+  // Read once so memos depend on the turn id; a `foo?.bar` read inside a memo makes React Compiler infer `foo` and bail out.
+  const activeLatestTurnId = activeLatestTurn?.turnId ?? null;
+  const activeLatestTurnState = activeLatestTurn?.state ?? null;
+  const isNativeSubagentMessagingUnavailable = Boolean(
+    activeThread &&
+    (activeThread.creationSource === "provider_native" ||
+      activeThread.id.startsWith("subagent:")) &&
+    ((activeThread.session?.provider ?? activeThread.modelSelection.provider) === "codex" ||
+      activeThread.session?.status !== "running" ||
+      activeThread.session.activeTurnId === null ||
+      activeLatestTurnState !== "running" ||
+      activeLatestTurnId !== activeThread.session.activeTurnId),
+  );
+  const threadActivities = activeThread?.activities ?? EMPTY_ACTIVITIES;
+  const {
+    settled: latestTurnSettled,
+    live: latestTurnLive,
+    activeTurnId: activeTurnIdForTranscript,
+    workStartedAt: activeWorkStartedAt,
+  } = deriveLatestTurnLiveness({
+    latestTurn: activeLatestTurn,
+    messages: activeThread?.messages ?? EMPTY_MESSAGES,
+    activities: threadActivities,
+    session: activeThread?.session ?? null,
+  });
+  const activeContextWindowState = useMemo(
+    () => deriveLatestContextWindowState(threadActivities),
+    [threadActivities],
+  );
+  const activeContextWindow = activeContextWindowState.snapshot;
+  const activeCumulativeCostUsd = useMemo(
+    () => deriveCumulativeCostUsd(threadActivities),
+    [threadActivities],
+  );
+  const threadProvider = activeThread?.session?.provider ?? activeThread?.modelSelection.provider;
+  const quotaInstanceId =
+    activeThread?.session?.providerInstanceId ??
+    activeThread?.modelSelection.instanceId ??
+    threadProvider;
+  const activeRateLimitStatus = useRateLimitStatus(
+    threadActivities,
+    threadProvider,
+    quotaInstanceId,
+  );
+  const enabledRateLimitStatus =
+    activeRateLimitStatus?.status === "allowed_warning" && !settings.showRateLimitWarnings
+      ? null
+      : activeRateLimitStatus;
+  const activeRateLimitBannerDismissalKey = useMemo(
+    () => getRateLimitBannerDismissalKey(activeRateLimitStatus, activeThread?.id ?? null),
+    [activeRateLimitStatus, activeThread?.id],
+  );
+  const visibleActiveRateLimitStatus =
+    activeRateLimitBannerDismissalKey === dismissedRateLimitBannerKey
+      ? null
+      : enabledRateLimitStatus;
+  const activeProjectId = activeThread?.projectId ?? draftThread?.projectId ?? null;
+  const activeProject = useStore(
+    useMemo(() => createProjectSelector(activeProjectId), [activeProjectId]),
+  );
+  const { deletePlaceholderTerminalThread, handleClearConversation, handleNewThread } =
+    useChatThreadActions(activeSplitView, activeProject?.id ?? null, navigate, t);
   const {
     terminalState,
     terminalFocusRequestId,
@@ -1922,28 +1351,13 @@ export default function ChatView({
     setTerminalPresentationMode,
     setTerminalWorkspaceLayout,
     setTerminalWorkspaceTab,
-    setTerminalHeight,
     setTerminalMetadataInStore: storeSetTerminalMetadata,
     setTerminalActivityInStore: storeSetTerminalActivity,
     openChatThreadPageInStore: storeOpenChatThreadPage,
     openTerminalThreadPageInStore: storeOpenTerminalThreadPage,
-    newTerminalInStore: storeNewTerminal,
-    setActiveTerminalInStore: storeSetActiveTerminal,
-    closeTerminalGroupInStore: storeCloseTerminalGroup,
-    resizeTerminalSplitInStore: storeResizeTerminalSplit,
     toggleTerminalVisibility,
-    expandTerminalWorkspace,
-    collapseTerminalWorkspace,
-    splitTerminalLeft,
-    splitTerminalRight,
-    splitTerminalDown,
-    splitTerminalUp,
-    createNewTerminal,
-    createNewTerminalTab,
     createTerminalFromShortcut,
-    moveTerminalToNewGroup,
     openNewFullWidthTerminal,
-    activateTerminal,
     closeTerminal,
     handleTerminalSessionExited,
     closeActiveWorkspaceView,
@@ -1957,45 +1371,59 @@ export default function ChatView({
     confirmTerminalClose: settings.confirmTerminalTabClose,
     onDeletePlaceholderThread: deletePlaceholderTerminalThread,
   });
-  const projectInstructions = useProjectInstructionsStore((state) =>
+  const localProjectInstructions = useProjectInstructionsStore((state) =>
     activeProjectId ? (state.instructionsByProjectId[activeProjectId] ?? "") : "",
   );
   const setProjectInstructions = useProjectInstructionsStore((state) => state.setInstructions);
+  const serverProjectInstructions = useProjectInstructionsSource(activeProjectId ?? null);
+  const projectInstructions = serverProjectInstructions.serverBacked
+    ? serverProjectInstructions.instructions
+    : localProjectInstructions;
   const homeDir = useWorkspacePathsStore((state) => state.homeDir);
   const chatWorkspaceRoot = useWorkspacePathsStore((state) => state.chatWorkspaceRoot);
   const studioWorkspaceRoot = useWorkspacePathsStore((state) => state.studioWorkspaceRoot);
+  const groupsWorkspaceRoot = useWorkspacePathsStore((state) => state.groupsWorkspaceRoot);
   const [renameDialogOpen, setRenameDialogOpen] = useState(false);
+  // The chat picked by a history-menu pencil; null renames the active chat.
+  const [renameTarget, setRenameTarget] = useState<{ id: ThreadId; title: string } | null>(null);
   const isHomeChatContainer = isHomeChatContainerProject(activeProject, {
     homeDir,
     chatWorkspaceRoot,
   });
-  const isStudioContainer = isStudioContainerProject(activeProject, {
+  const isGroupContainer = isGroupContainerProject(activeProject, {
     homeDir,
     chatWorkspaceRoot,
     studioWorkspaceRoot,
+    groupsWorkspaceRoot,
   });
-  const isContainerLandingProject = isHomeChatContainer || isStudioContainer;
+  const isMateHub = useIsMateProject(activeProject?.id);
+  const isContainerLandingProject = isHomeChatContainer || isGroupContainer;
   const activeProjectDisplayName = isHomeChatContainer
     ? activeProject?.folderName
     : activeProject?.name;
   const isChatProject = isContainerLandingProject;
   const activeProjectScripts =
     activeProject?.kind === "project" ? activeProject.scripts : undefined;
+  // Read once so the memo depends on two fields; the thread object changes identity with every streamed token.
+  const activeThreadParentId = activeThread?.parentThreadId ?? null;
+  const lineageThreadId = activeThreadParentId ? activeThreadId : null;
   const threadLineageThreads = useStore(
-    useMemo(() => createThreadLineageSelector(activeThread?.id ?? null), [activeThread?.id]),
+    useMemo(() => createThreadLineageSelector(lineageThreadId), [lineageThreadId]),
   );
   const threadBreadcrumbs = useMemo(
-    () => buildThreadBreadcrumbs(threadLineageThreads, activeThread),
-    [activeThread, threadLineageThreads],
+    () =>
+      buildThreadBreadcrumbs(
+        threadLineageThreads,
+        activeThreadId ? { id: activeThreadId, parentThreadId: activeThreadParentId } : null,
+      ),
+    [activeThreadId, activeThreadParentId, threadLineageThreads],
   );
-  // Studio threads are always local. Their optional "Use a folder" cwd is stored separately
-  // from Git worktree metadata; the server migration repairs the legacy mixed representation.
-  const resolvedThreadEnvMode = isStudioContainer
+  const resolvedThreadEnvMode = isGroupContainer
     ? "local"
     : isServerThread
       ? (activeThread?.envMode ?? null)
       : (draftThread?.envMode ?? null);
-  const resolvedThreadWorktreePath = isStudioContainer
+  const resolvedThreadWorktreePath = isGroupContainer
     ? null
     : isServerThread
       ? (activeThread?.worktreePath ?? null)
@@ -2038,17 +1466,23 @@ export default function ChatView({
         return;
       }
       setPullRequestDialogState({
+        threadId,
         initialReference: reference ?? null,
         key: Date.now(),
       });
       setComposerHighlightedItemId(null);
     },
-    [canCheckoutPullRequestIntoThread],
+    [
+      setComposerHighlightedItemId,
+      setPullRequestDialogState,
+      canCheckoutPullRequestIntoThread,
+      threadId,
+    ],
   );
 
   const closePullRequestDialog = useCallback(() => {
     setPullRequestDialogState(null);
-  }, []);
+  }, [setPullRequestDialogState]);
 
   const openOrReuseProjectDraftThread = useCallback(
     async (input: {
@@ -2058,7 +1492,7 @@ export default function ChatView({
       lastKnownPr?: Thread["lastKnownPr"];
     }) => {
       if (!activeProject) {
-        throw new Error("No active project is available for this pull request.");
+        throw new Error(t("lattice:noActiveProjectIsAvailableForThis"));
       }
       const draftThreadContext = {
         branch: input.branch,
@@ -2095,7 +1529,7 @@ export default function ChatView({
       setProjectDraftThreadId(activeProject.id, nextThreadId, {
         ...draftThreadContext,
         createdAt: new Date().toISOString(),
-        runtimeMode: DEFAULT_RUNTIME_MODE,
+        runtimeMode: resolveNewThreadRuntimeMode(),
         interactionMode: DEFAULT_INTERACTION_MODE,
       });
       await navigate({
@@ -2108,6 +1542,7 @@ export default function ChatView({
       clearProjectDraftThreadId,
       getDraftThread,
       getDraftThreadByProjectId,
+      t,
       isServerThread,
       navigate,
       setDraftThreadContext,
@@ -2132,515 +1567,299 @@ export default function ChatView({
     [openOrReuseProjectDraftThread],
   );
 
+  const autoReadThreadId = activeThread?.id;
+  const activeTurnCompletedAt = activeLatestTurn?.completedAt;
+  const panelShownByHost = usePanelShownByHost();
+  const panelReadableByHost = usePanelReadableByHost();
+  const canReadInPanel = !isEmbed || panelReadableByHost;
   useEffect(() => {
-    if (!activeThread?.id) return;
+    if (!autoReadThreadId || isInactiveSplitPane || !canReadInPanel) return;
     if (!latestTurnSettled) return;
-    if (!activeLatestTurn?.completedAt) return;
-    const turnCompletedAt = Date.parse(activeLatestTurn.completedAt);
+    if (!activeTurnCompletedAt) return;
+    const turnCompletedAt = Date.parse(activeTurnCompletedAt);
     if (Number.isNaN(turnCompletedAt)) return;
-    const lastVisitedAt = activeThread.lastVisitedAt ? Date.parse(activeThread.lastVisitedAt) : NaN;
+    const visitedAt = getThreadFromState(useStore.getState(), autoReadThreadId)?.lastVisitedAt;
+    const lastVisitedAt = visitedAt ? Date.parse(visitedAt) : NaN;
     if (!Number.isNaN(lastVisitedAt) && lastVisitedAt >= turnCompletedAt) return;
 
-    markThreadVisited(activeThread.id);
+    markThreadVisited(autoReadThreadId);
   }, [
-    activeThread?.id,
-    activeThread?.lastVisitedAt,
-    activeLatestTurn?.completedAt,
+    autoReadThreadId,
+    canReadInPanel,
+    activeTurnCompletedAt,
+    isInactiveSplitPane,
     latestTurnSettled,
     markThreadVisited,
   ]);
 
-  const sessionProvider = activeThread?.session?.provider ?? null;
-  const selectedProviderByThreadId = composerDraft.activeProvider ?? null;
-  const threadProvider =
-    activeThread?.modelSelection.provider ?? activeProject?.defaultModelSelection?.provider ?? null;
-  const hasThreadStarted = Boolean(
-    activeThread &&
-    (activeThread.latestTurn !== null ||
-      activeThread.messages.length > 0 ||
-      activeThread.session !== null),
-  );
-  const lockedProvider: ProviderKind | null = hasThreadStarted
-    ? (sessionProvider ?? threadProvider ?? selectedProviderByThreadId ?? null)
-    : null;
-  const selectedProvider: ProviderKind =
-    lockedProvider ?? selectedProviderByThreadId ?? threadProvider ?? settings.defaultProvider;
-  const previousSelectedProviderRef = useRef<{
-    threadId: ThreadId;
-    provider: ProviderKind;
-  } | null>(null);
-  const featureFlags = useFeatureFlags();
-  const showDebugTaskBanner = import.meta.env.DEV && featureFlags["show-debug-task-banner"];
-  const serverConfigQuery = useQuery(serverConfigQueryOptions());
-  const composerModelHintByProvider = useMemo<Record<ProviderKind, string | null>>(() => {
-    const threadModelSelection = activeThread?.modelSelection ?? null;
-    const projectModelSelection = activeProject?.defaultModelSelection ?? null;
-    const draftSelections = composerDraft.modelSelectionByProvider;
-
-    const resolveHint = (provider: ProviderKind): string | null =>
-      draftSelections[provider]?.model ??
-      (threadModelSelection?.provider === provider ? threadModelSelection.model : null) ??
-      (projectModelSelection?.provider === provider ? projectModelSelection.model : null);
-
-    return {
-      codex: resolveHint("codex"),
-      claudeAgent: resolveHint("claudeAgent"),
-      cursor: resolveHint("cursor"),
-      antigravity: resolveHint("antigravity"),
-      grok: resolveHint("grok"),
-      droid: resolveHint("droid"),
-      kilo: resolveHint("kilo"),
-      opencode: resolveHint("opencode"),
-      pi: resolveHint("pi"),
+  // Stamp the reminder time rather than now: a client clock behind the server would leave the stamp before it.
+  const activeSnoozedUntil = activeThread?.snoozedUntil;
+  const activeSnoozeReminderAt = activeThread?.snoozeReminderAt;
+  useEffect(() => {
+    if (!autoReadThreadId || isInactiveSplitPane || !canReadInPanel || !activeSnoozeReminderAt)
+      return;
+    const returned = {
+      snoozedUntil: activeSnoozedUntil,
+      snoozeReminderAt: activeSnoozeReminderAt,
+      lastVisitedAt: getThreadFromState(useStore.getState(), autoReadThreadId)?.lastVisitedAt,
     };
+    if (hasUnseenSnoozeReturn(returned))
+      markThreadVisited(autoReadThreadId, activeSnoozeReminderAt);
   }, [
-    activeProject?.defaultModelSelection,
-    activeThread?.modelSelection,
-    composerDraft.modelSelectionByProvider,
+    autoReadThreadId,
+    canReadInPanel,
+    isInactiveSplitPane,
+    activeSnoozedUntil,
+    activeSnoozeReminderAt,
+    markThreadVisited,
   ]);
-  const providerModelDiscoveryCwd = resolveProviderDiscoveryCwd({
-    activeThreadWorktreePath: resolvedThreadWorktreePath,
-    activeProjectCwd: activeProject?.cwd ?? null,
-    serverCwd: serverConfigQuery.data?.cwd ?? null,
+
+  const { coordinatorThreadIds, summariesByProjectId, summaryFor } = useProjectAgentSummaries();
+  const isCoordinatorConversation = Boolean(
+    activeThread && coordinatorThreadIds.has(activeThread.id),
+  );
+  const mateEngineSwitchable =
+    mateEngine != null &&
+    activeThread != null &&
+    canSwitchThreadProviderNow({ thread: activeThread });
+  const providerModels = useChatProviderModels({
+    threadId,
+    activeThread,
+    activeProject,
+    composerDraft,
+    settings,
+    newChatDefault,
+    resolvedThreadWorktreePath,
+    allowProviderHandoff: isServerThread && (!isCoordinatorConversation || mateEngineSwitchable),
   });
   const {
+    lockedProvider,
+    boundProvider,
+    serverConfigQuery,
+    selectedProvider,
+    providerInstances,
+    selectedProviderInstanceId,
+    providerModelDiscoveryCwd,
     customModelsByProvider,
     modelOptionsByProvider,
+    modelOptionsByProviderInstance,
     loadingModelProviders,
+    refreshModels,
+    discoveryErrorsByProvider,
     runtimeModelsByProvider,
-    selectedRuntimeAgents: dynamicAgents,
-    selectedProviderModelsLoading,
+    runtimeModelsByProviderInstance,
+    dynamicAgents,
     selectedProviderRuntimeModelDiscoveryPending,
-  } = useProviderModelCatalog({
-    selectedProvider,
-    discoveryEnabled: isModelPickerOpen,
-    cwd: providerModelDiscoveryCwd,
-    modelHintByProvider: composerModelHintByProvider,
-    agentDiscoveryPolicy: "eager-core",
+    composerModelOptions,
+    selectedModel,
+    selectedRuntimeModel,
+    composerProviderState,
+    selectedPromptEffort,
+    selectedModelSelection,
+    providerOptionsForDispatch,
+    selectedModelForPickerWithCustomFallback,
+    showComposerModelBootstrapSkeleton,
+    searchableModelOptions,
+  } = providerModels;
+  usePanelThreadWarmth({
+    enabled: isEmbed,
+    threadId: activeThreadId,
+    projectId: activeProjectId,
+    modelSelection: selectedModelSelection,
+    runtimeMode,
   });
-  const { modelOptions: composerModelOptions, selectedModel } = useEffectiveComposerModelState({
+  useLiveThreadModelSelection({
+    threadId,
+    serverModelSelection: mateEngine ? mateEngine.modelSelection : serverThread?.modelSelection,
+    composerModelSelection: selectedModelSelection,
+    ...(mateEngine ? { sync: mateEngineSync } : {}),
+  });
+  useDraftProviderPrewarm({
+    threadId,
+    enabled:
+      isLocalDraftThread &&
+      (resolvedThreadEnvMode ?? "local") === "local" &&
+      resolvedThreadWorktreePath === null &&
+      resolvedThreadWorkingDirectory === null,
+    projectId: activeProject?.id,
+    modelSelection: selectedModelSelection,
+    runtimeMode,
+    prompt,
+  });
+  const selectedProviderInstances = useMemo(
+    () => providerInstances.filter((instance) => instance.provider === selectedProvider),
+    [providerInstances, selectedProvider],
+  );
+  const selectedProviderInstanceLabel = resolveProviderInstanceLabel(
+    selectedProviderInstances,
+    selectedProviderInstanceId,
+    t,
+  );
+  const showProviderInstancePicker = shouldShowComposerProviderInstancePicker({
+    selectedProviderInstanceId,
+    providerInstances: selectedProviderInstances,
+  });
+  const showExpandedCursorModelVariants = false;
+  const composerReferences = useComposerReferences({
     threadId,
     selectedProvider,
-    threadModelSelection: activeThread?.modelSelection,
-    projectModelSelection: activeProject?.defaultModelSelection,
-    customModelsByProvider,
-    availableModelOptionsByProvider: modelOptionsByProvider,
+    prompt,
+    composerSkills,
+    composerMentions,
   });
-  const draftModelSelectionForSelectedProvider =
-    composerDraft.modelSelectionByProvider[selectedProvider] ?? null;
-  const persistedClaudeSupportsAutoMode =
-    selectedProvider === "claudeAgent"
-      ? draftModelSelectionForSelectedProvider?.provider === "claudeAgent" &&
-        draftModelSelectionForSelectedProvider.model === selectedModel
-        ? draftModelSelectionForSelectedProvider.supportsAutoMode
-        : activeThread?.modelSelection.provider === "claudeAgent" &&
-            activeThread.modelSelection.model === selectedModel
-          ? activeThread.modelSelection.supportsAutoMode
-          : undefined
-      : undefined;
-  const selectedRuntimeModel = useMemo(() => {
-    const discovered = resolveRuntimeModelDescriptor({
-      provider: selectedProvider,
-      model: selectedModel,
-      runtimeModels: runtimeModelsByProvider[selectedProvider],
-    });
-    if (discovered) {
-      return discovered;
-    }
-    return selectedProvider === "claudeAgent" &&
-      typeof persistedClaudeSupportsAutoMode === "boolean"
-      ? {
-          slug: selectedModel,
-          name: selectedModel,
-          supportsAutoMode: persistedClaudeSupportsAutoMode,
-        }
-      : undefined;
-  }, [persistedClaudeSupportsAutoMode, runtimeModelsByProvider, selectedModel, selectedProvider]);
-  const composerProviderState = useMemo(
-    () =>
-      getComposerProviderState({
-        provider: selectedProvider,
-        model: selectedModel,
-        runtimeModel: selectedRuntimeModel,
-        prompt,
-        modelOptions: composerModelOptions,
-      }),
-    [composerModelOptions, prompt, selectedModel, selectedProvider, selectedRuntimeModel],
-  );
-  const selectedPromptEffort = composerProviderState.promptEffort;
-  const selectedModelOptionsForDispatch = composerProviderState.modelOptionsForDispatch;
-  const selectedModelSelection = useMemo<ModelSelection>(() => {
-    if (selectedProvider === "pi" && draftModelSelectionForSelectedProvider?.provider === "pi") {
-      return buildModelSelection(
-        selectedProvider,
-        draftModelSelectionForSelectedProvider.model,
-        selectedModelOptionsForDispatch ?? draftModelSelectionForSelectedProvider.options,
-      );
-    }
-    return buildModelSelection(
-      selectedProvider,
-      selectedModel,
-      selectedModelOptionsForDispatch,
-      selectedProvider === "claudeAgent" ? selectedRuntimeModel?.supportsAutoMode : undefined,
-    );
-  }, [
-    draftModelSelectionForSelectedProvider,
-    selectedModel,
-    selectedModelOptionsForDispatch,
-    selectedProvider,
-    selectedRuntimeModel,
-  ]);
-  const providerOptionsForDispatch = useMemo(() => getProviderStartOptions(settings), [settings]);
-  const selectedModelForPicker =
-    selectedModelSelection.provider === selectedProvider
-      ? selectedModelSelection.model
-      : selectedModel;
-  const selectedModelForPickerWithCustomFallback = useMemo(() => {
-    const currentOptions = modelOptionsByProvider[selectedProvider];
-    return currentOptions.some((option) => option.slug === selectedModelForPicker)
-      ? selectedModelForPicker
-      : (normalizeModelSlug(selectedModelForPicker, selectedProvider) ?? selectedModelForPicker);
-  }, [modelOptionsByProvider, selectedModelForPicker, selectedProvider]);
-  const persistedComposerModelSelection =
-    sessionProvider && activeThread?.modelSelection.provider !== sessionProvider
-      ? activeProject?.defaultModelSelection?.provider === selectedProvider
-        ? activeProject.defaultModelSelection
-        : null
-      : (activeThread?.modelSelection ?? activeProject?.defaultModelSelection ?? null);
-  const providerModelsLoading = selectedProviderModelsLoading;
-  const selectedProviderRequiresRuntimeModels =
-    selectedProvider === "cursor" ||
-    selectedProvider === "antigravity" ||
-    selectedProvider === "droid" ||
-    selectedProvider === "kilo" ||
-    selectedProvider === "opencode" ||
-    selectedProvider === "pi";
-  const showComposerModelBootstrapSkeleton = shouldShowComposerModelBootstrapSkeleton({
-    selectedProvider,
-    selectedModel,
-    persistedModelSelection: persistedComposerModelSelection,
-    draftModelSelection: draftModelSelectionForSelectedProvider,
-    providerModelsLoading,
-    requiresDiscoveredModels: selectedProviderRequiresRuntimeModels,
+  const {
+    selectedComposerSkills,
+    selectedComposerMentions,
+    updateSelectedComposerSkills,
+    updateSelectedComposerMentions,
+  } = composerReferences;
+  const computerControlMode = resolveComputerInvocationMode({
+    messageText: prompt,
+    enableComputerControl: resolveComputerControlDefault(settings.computerControlEnabled),
   });
-  const searchableModelOptions = useMemo(
-    () =>
-      buildSearchableModelOptions({
-        providerOptions: AVAILABLE_PROVIDER_OPTIONS,
-        modelOptionsByProvider,
-        providerOrder: settings.providerOrder,
-        hiddenProviders: settings.hiddenProviders,
-        protectedProviders: [selectedProvider],
-        lockedProvider,
-      }),
-    [
-      lockedProvider,
-      modelOptionsByProvider,
-      selectedProvider,
-      settings.hiddenProviders,
-      settings.providerOrder,
-    ],
-  );
+  const enableComputerControl = computerControlMode !== "off";
+  const featureFlags = useFeatureFlags();
+  const showDebugTaskBanner = import.meta.env.DEV && featureFlags["show-debug-task-banner"];
+
   const phase = derivePhase(activeThread?.session ?? null);
-  const isConnecting = isLocalConnecting || phase === "connecting";
-  // User messages intentionally have no turn id; assistant messages are the stable
-  // bridge for deciding which historical work can fold into visible replies.
-  // Memoized on purpose: an inline Set would change identity every render and cascade
-  // through the memoized work-log/timeline chain into the virtualized list, which resets
-  // in a loop on unstable data.
-  const workLogVisibleTurnIds = useMemo(() => {
-    const turnIds = new Set<TurnId>();
-    for (const message of activeThread?.messages ?? []) {
-      if (message.turnId) {
-        turnIds.add(message.turnId);
-      }
-    }
-    if (activeLatestTurnId) {
-      turnIds.add(activeLatestTurnId);
-    }
-    return turnIds;
-  }, [activeLatestTurnId, activeThread?.messages]);
-  const rawWorkLogEntries = useMemo(
+  const usageLimitInputs = {
+    rateLimitStatus: enabledRateLimitStatus,
+    recovery: phase !== "running" ? (activeThread?.usageLimitRecovery ?? null) : null,
+  };
+  const activeUsageLimitCardKey = activeThread
+    ? usageLimitCardKey(activeThread.id, usageLimitInputs)
+    : null;
+  const usageLimitCardOpen =
+    activeUsageLimitCardKey !== null && activeUsageLimitCardKey !== collapsedUsageLimitCardKey;
+  const isConnecting = phase === "connecting";
+  const providerDisplayName =
+    PROVIDER_DISPLAY_NAMES[activeThread?.session?.provider ?? selectedProvider];
+  const {
+    workLogEntries,
+    subagentRunThreads,
+    backgroundedSubagentToolUseIds,
+    subagentTaskEnds,
+    subagentRuntimeRetired,
+    subagentRunParentId: runningSubagentRunParentId,
+    subagentRunLiveTurnId,
+    subagentCardScan,
+    subagentRootSessionStatus,
+    subagentThreadRunRow,
+    composerSubagentStripItems,
+    subagentRoster,
+    stripSourceThreadId,
+    workflowRunState,
+  } = useChatWorkLog({
+    activeThread,
+    latestTurnSettled,
+    latestTurnLive,
+    keepMissingCheckpointNotices: !environmentPanelReachable,
+  });
+  const runningSubagentRun = subagentCardScan.latestRunningCard;
+  const isSubagentThreadView = Boolean(activeThread?.parentThreadId);
+  const runningSubagentTasks = useMemo(
     () =>
-      deriveWorkLogEntries(threadActivities, activeLatestTurnId ?? undefined, {
-        visibleTurnIds: workLogVisibleTurnIds,
-        activeTurnId: latestTurnLive ? activeLatestTurnId : null,
-        activeTurnStartedAt: activeLatestTurnStartedAt,
-        latestTurnState: activeLatestTurnState,
-        latestTurnCompletedAt: activeLatestTurnCompletedAt,
+      deriveRunningSubagentTasks({
+        activities: threadActivities,
+        liveTurnId: subagentRunLiveTurnId,
+        sessionStatus: subagentRootSessionStatus,
       }),
-    [
-      activeLatestTurnCompletedAt,
-      activeLatestTurnId,
-      activeLatestTurnStartedAt,
-      activeLatestTurnState,
-      latestTurnLive,
-      threadActivities,
-      workLogVisibleTurnIds,
-    ],
+    [subagentRootSessionStatus, subagentRunLiveTurnId, threadActivities],
   );
-  const hasWorkLogSubagents = useMemo(
-    () => rawWorkLogEntries.some((entry) => (entry.subagents?.length ?? 0) > 0),
-    [rawWorkLogEntries],
-  );
-  const relevantWorkLogThreads = useStore(
+  const runningChildParentId = isSessionAliveForSubagents(subagentRootSessionStatus)
+    ? runningSubagentRunParentId
+    : null;
+  const runningChildSourceId = isSubagentThreadView ? activeThreadId : null;
+  const runningChildThreadIds = useStore(
     useMemo(
-      () =>
-        createRelevantWorkLogThreadsSelector({
-          workEntries: rawWorkLogEntries,
-          parentThreadId: activeThread?.id ?? null,
-          enabled: hasWorkLogSubagents,
-        }),
-      [activeThread?.id, hasWorkLogSubagents, rawWorkLogEntries],
+      () => createRunningChildThreadIdsSelector(runningChildParentId, runningChildSourceId),
+      [runningChildParentId, runningChildSourceId],
     ),
   );
-  const enrichedWorkLogEntries = useMemo(
+  const runningAgents = useMemo(
     () =>
-      hasWorkLogSubagents
-        ? enrichSubagentWorkEntries(
-            rawWorkLogEntries,
-            relevantWorkLogThreads,
-            activeThread?.id ?? null,
-          )
-        : rawWorkLogEntries,
-    [activeThread?.id, hasWorkLogSubagents, rawWorkLogEntries, relevantWorkLogThreads],
-  );
-  // Subagents are presented by the composer strip (and their own threads); the
-  // transcript drops the routed fan-out rows entirely. The enriched list above is
-  // still what feeds the strip-adjacent derivations that need receiver metadata.
-  const workLogEntries = useMemo(
-    () => omitRoutedSubagentWorkEntries(enrichedWorkLogEntries),
-    [enrichedWorkLogEntries],
-  );
-  // The strip's liveness (running/settled) reads the child thread's own session and
-  // tail activities, so retain a detail subscription while a subagent runs; settled
-  // subagents stay on whatever the store already holds.
-  const liveSubagentThreadIdsKey = useMemo(() => {
-    if (!hasWorkLogSubagents) {
-      return "";
-    }
-    const threadIds = new Set<string>();
-    for (const entry of enrichedWorkLogEntries) {
-      for (const subagent of entry.subagents ?? []) {
-        if (subagent.isActive && subagent.resolvedThreadId) {
-          threadIds.add(subagent.resolvedThreadId);
-        }
-      }
-    }
-    return [...threadIds].toSorted().join("\n");
-  }, [enrichedWorkLogEntries, hasWorkLogSubagents]);
-  useEffect(() => {
-    if (!liveSubagentThreadIdsKey) {
-      return;
-    }
-    const releases = liveSubagentThreadIdsKey
-      .split("\n")
-      .map((threadId) => retainThreadDetailSubscription(ThreadId.makeUnsafe(threadId)));
-    return () => {
-      for (const release of releases) {
-        release();
-      }
-    };
-  }, [liveSubagentThreadIdsKey]);
-  // Native-CLI parity: while a subagent thread is open, the strip derives from the
-  // PARENT thread's activities so all sibling subagents (plus a way back to the
-  // main thread) stay visible, with the open subagent marked as viewed.
-  const stripParentThreadId = activeThread?.parentThreadId ?? null;
-  const stripParentThread = useStore(
-    useMemo(() => createThreadSelector(stripParentThreadId), [stripParentThreadId]),
-  );
-  // Deep links can land on a subagent thread before the parent has a detail
-  // subscription; retain one so the parent's activities hydrate for the strip.
-  useEffect(() => {
-    if (!stripParentThreadId) {
-      return;
-    }
-    return retainThreadDetailSubscription(stripParentThreadId);
-  }, [stripParentThreadId]);
-  const stripSourceThreadId = stripParentThread?.id ?? activeThread?.id ?? null;
-  const stripSourceActivities = stripParentThread?.activities ?? threadActivities;
-  const stripSourceLatestTurnId = stripParentThread
-    ? (stripParentThread.latestTurn?.turnId ?? null)
-    : (activeLatestTurn?.turnId ?? null);
-  const stripSourceLatestTurnState = stripParentThread
-    ? (stripParentThread.latestTurn?.state ?? null)
-    : activeLatestTurnState;
-  const stripSourceLatestTurnStartedAt = stripParentThread
-    ? (stripParentThread.latestTurn?.startedAt ?? null)
-    : activeLatestTurnStartedAt;
-  const stripSourceLatestTurnCompletedAt = stripParentThread
-    ? (stripParentThread.latestTurn?.completedAt ?? null)
-    : activeLatestTurnCompletedAt;
-  const stripVisibleTurnIds = useMemo(() => {
-    if (!stripParentThread) {
-      return workLogVisibleTurnIds;
-    }
-    const turnIds = new Set<TurnId>();
-    for (const message of stripParentThread.messages) {
-      if (message.turnId) {
-        turnIds.add(message.turnId);
-      }
-    }
-    if (stripParentThread.latestTurn?.turnId) {
-      turnIds.add(stripParentThread.latestTurn.turnId);
-    }
-    return turnIds;
-  }, [stripParentThread, workLogVisibleTurnIds]);
-  const stripLiveTurnId = stripParentThread
-    ? isLatestTurnSettled(stripParentThread.latestTurn, stripParentThread.session ?? null)
-      ? null
-      : (stripParentThread.latestTurn?.turnId ?? null)
-    : latestTurnSettled
-      ? null
-      : (activeLatestTurn?.turnId ?? null);
-  // Composer-strip source: the strip needs the routed subagent entries the
-  // transcript drops, so it derives from the parent thread's own activities.
-  const stripRawWorkLogEntries = useMemo(
-    () =>
-      deriveWorkLogEntries(stripSourceActivities, stripSourceLatestTurnId ?? undefined, {
-        visibleTurnIds: stripVisibleTurnIds,
-        activeTurnId: stripLiveTurnId,
-        activeTurnStartedAt: stripSourceLatestTurnStartedAt,
-        latestTurnState: stripSourceLatestTurnState,
-        latestTurnCompletedAt: stripSourceLatestTurnCompletedAt,
+      summarizeRunningAgents({
+        scan: subagentCardScan,
+        tasks: runningSubagentTasks,
+        runningChildThreadIds,
+        rootThreadId: runningSubagentRunParentId,
+        entries: workLogEntries,
+        liveTurnId: subagentRunLiveTurnId,
       }),
     [
-      stripLiveTurnId,
-      stripSourceActivities,
-      stripSourceLatestTurnCompletedAt,
-      stripSourceLatestTurnId,
-      stripSourceLatestTurnStartedAt,
-      stripSourceLatestTurnState,
-      stripVisibleTurnIds,
-    ],
-  );
-  const hasStripWorkLogSubagents = useMemo(
-    () => stripRawWorkLogEntries.some((entry) => (entry.subagents?.length ?? 0) > 0),
-    [stripRawWorkLogEntries],
-  );
-  const stripRelevantWorkLogThreads = useStore(
-    useMemo(
-      () =>
-        createRelevantWorkLogThreadsSelector({
-          workEntries: stripRawWorkLogEntries,
-          parentThreadId: stripSourceThreadId,
-          enabled: hasStripWorkLogSubagents,
-        }),
-      [stripSourceThreadId, hasStripWorkLogSubagents, stripRawWorkLogEntries],
-    ),
-  );
-  const stripWorkLogEntries = useMemo(
-    () =>
-      hasStripWorkLogSubagents
-        ? enrichSubagentWorkEntries(
-            stripRawWorkLogEntries,
-            stripRelevantWorkLogThreads,
-            stripSourceThreadId,
-          )
-        : stripRawWorkLogEntries,
-    [
-      stripSourceThreadId,
-      hasStripWorkLogSubagents,
-      stripRawWorkLogEntries,
-      stripRelevantWorkLogThreads,
+      runningChildThreadIds,
+      runningSubagentRunParentId,
+      runningSubagentTasks,
+      subagentCardScan,
+      subagentRunLiveTurnId,
+      workLogEntries,
     ],
   );
   const [openAgentActivityId, setOpenAgentActivityId] = useState<string | null>(null);
   const agentActivityTimelineState = useMemo(
-    () => deriveAgentActivityTimelineState(workLogEntries),
-    [workLogEntries],
+    () => deriveAgentActivityTimelineState(workLogEntries, threadProvider),
+    [workLogEntries, threadProvider],
   );
   const openAgentActivityDetail = openAgentActivityId
     ? (agentActivityTimelineState.detailById.get(openAgentActivityId) ?? null)
     : null;
   useEffect(() => {
-    // Async setState (post-paint) keeps this thread-change reset out of the
-    // render->effect->render cascade.
     const settle = window.setTimeout(() => {
       setOpenAgentActivityId(null);
     }, 0);
     return () => window.clearTimeout(settle);
-  }, [activeThread?.id]);
+  }, [setOpenAgentActivityId, activeThread?.id]);
   useEffect(() => {
     if (!openAgentActivityId || agentActivityTimelineState.detailById.has(openAgentActivityId)) {
       return;
     }
-    // Async setState (post-paint) keeps this stale-detail cleanup out of the
-    // render->effect->render cascade.
     const settle = window.setTimeout(() => {
       setOpenAgentActivityId(null);
     }, 0);
     return () => window.clearTimeout(settle);
-  }, [agentActivityTimelineState.detailById, openAgentActivityId]);
-  const pendingApprovals = useMemo(
-    () =>
-      derivePendingApprovals(threadActivities, activeThread?.pendingInteractions, {
-        authoritativeHasPending: activeThread?.hasPendingApprovals,
-        latestTurnId: activeThread?.latestTurn?.turnId,
-      }),
-    [
-      activeThread?.hasPendingApprovals,
-      activeThread?.latestTurn?.turnId,
-      activeThread?.pendingInteractions,
-      threadActivities,
-    ],
+  }, [setOpenAgentActivityId, agentActivityTimelineState.detailById, openAgentActivityId]);
+  const pendingInteractions = useChatPendingInteractions({
+    threadId,
+    activeThread,
+    runtimeMode,
+    promptRef,
+    setPrompt,
+    setComposerCursor,
+    setComposerTrigger,
+    setComposerHighlightedItemId,
+  });
+  const {
+    respondingRequestKeys,
+    pendingApprovals,
+    pendingUserInputs,
+    pendingUserInputAnswersByRequestIdRef,
+    setPendingUserInputAnswersByRequestId,
+    expiredQuestionDrafts,
+    activePendingUserInput,
+    activePendingUserInputKey,
+    activePendingDraftAnswers,
+    activePendingQuestionIndex,
+    activePendingProgress,
+    activePendingQuestion,
+    activePendingResolvedAnswers,
+    activePendingIsResponding,
+    activePendingApproval,
+    onRespondToApproval,
+    userInputSubmissionVersion,
+    onCancelActivePendingUserInput,
+    onToggleActivePendingUserInputOption,
+    onChangeActivePendingUserInputCustomAnswer,
+    onAdvanceActivePendingUserInput,
+    onPreviousActivePendingUserInputQuestion,
+  } = pendingInteractions;
+  const approvalRuleAction = useMateRuleAction(
+    threadId,
+    activePendingApproval,
+    onRespondToApproval,
   );
-  const pendingUserInputs = useMemo(
-    () =>
-      derivePendingUserInputs(threadActivities, activeThread?.pendingInteractions, {
-        authoritativeHasPending: activeThread?.hasPendingUserInput,
-        latestTurnId: activeThread?.latestTurn?.turnId,
-      }),
-    [
-      activeThread?.hasPendingUserInput,
-      activeThread?.latestTurn?.turnId,
-      activeThread?.pendingInteractions,
-      threadActivities,
-    ],
-  );
-  const activePendingUserInput = pendingUserInputs[0] ?? null;
-  const activePendingUserInputKey = activePendingUserInput
-    ? pendingRequestInstanceKey(
-        activePendingUserInput.requestId,
-        activePendingUserInput.lifecycleGeneration,
-      )
-    : null;
-  const activePendingDraftAnswers = useMemo(
-    () =>
-      activePendingUserInputKey
-        ? (pendingUserInputAnswersByRequestId[activePendingUserInputKey] ??
-          EMPTY_PENDING_USER_INPUT_ANSWERS)
-        : EMPTY_PENDING_USER_INPUT_ANSWERS,
-    [activePendingUserInputKey, pendingUserInputAnswersByRequestId],
-  );
-  const activePendingQuestionIndex = activePendingUserInputKey
-    ? (pendingUserInputQuestionIndexByRequestId[activePendingUserInputKey] ?? 0)
-    : 0;
-  const activePendingProgress = useMemo(
-    () =>
-      activePendingUserInput
-        ? derivePendingUserInputProgress(
-            activePendingUserInput.questions,
-            activePendingDraftAnswers,
-            activePendingQuestionIndex,
-          )
-        : null,
-    [activePendingDraftAnswers, activePendingQuestionIndex, activePendingUserInput],
-  );
-  // Read once here for the same reason as `activeLatestTurnId`: an `activePendingProgress?.x`
-  // read inside a memo body makes React Compiler infer `activePendingProgress` as the
-  // dependency, which no longer matches the hand-written property-path dep.
-  const activePendingQuestion = activePendingProgress?.activeQuestion ?? null;
-  const activePendingResolvedAnswers = useMemo(
-    () =>
-      activePendingUserInput
-        ? buildPendingUserInputAnswers(activePendingUserInput.questions, activePendingDraftAnswers)
-        : null,
-    [activePendingDraftAnswers, activePendingUserInput],
-  );
-  const activePendingIsResponding = activePendingUserInputKey
-    ? respondingUserInputRequestKeys.includes(activePendingUserInputKey)
-    : false;
+  const pendingQuestionOpen =
+    activePendingUserInputKey !== null &&
+    activePendingUserInputKey !== collapsedPendingUserInputKey;
   const activeProposedPlan = useMemo(() => {
     if (!latestTurnSettled) {
       return null;
@@ -2695,9 +1914,19 @@ export default function ChatView({
       sidebarPlanSourceThreadProposedPlans,
     ],
   );
-  const planSidebarLabel = sidebarProposedPlan ? "Plan details" : "Tasks";
-  const planSidebarToggleLabel = planSidebarOpen ? `Hide ${planSidebarLabel}` : planSidebarLabel;
-  const planSidebarToggleTitle = `${planSidebarOpen ? "Hide" : "Show"} ${planSidebarLabel.toLowerCase()} sidebar`;
+  const planSidebarLabel = sidebarProposedPlan ? t("chat:planDetails") : t("chat:tasks");
+  const planSidebarToggleLabel = planSidebarOpen
+    ? sidebarProposedPlan
+      ? t("lattice:hidePlanDetails")
+      : t("lattice:hideTasks")
+    : planSidebarLabel;
+  const planSidebarToggleTitle = sidebarProposedPlan
+    ? planSidebarOpen
+      ? t("lattice:hidePlanDetailsSidebar")
+      : t("lattice:showPlanDetailsSidebar")
+    : planSidebarOpen
+      ? t("lattice:hideTasksSidebar")
+      : t("lattice:showTasksSidebar");
   const activeTaskList = useMemo((): ActiveTaskListState | null => {
     if (showDebugTaskBanner) {
       return {
@@ -2720,10 +1949,7 @@ export default function ChatView({
       };
     }
 
-    // Only while a turn is live: deriveActiveTaskListState falls back to the latest
-    // unfinished prior-turn list (follow-up turns, reloads mid-turn), but once the
-    // thread is idle the card must clear — providers routinely end a turn without
-    // marking every task completed, and an unfinished list must not linger forever.
+    // deriveActiveTaskListState falls back to unfinished prior-turn lists, and providers often end a turn without completing every task.
     return latestTurnSettled
       ? null
       : deriveActiveTaskListState(threadActivities, activeLatestTurn?.turnId);
@@ -2735,234 +1961,112 @@ export default function ChatView({
         : deriveActiveBackgroundTasksState(threadActivities, activeLatestTurn?.turnId ?? undefined),
     [activeLatestTurn?.turnId, latestTurnSettled, threadActivities],
   );
-  // Task tool_use_ids the provider confirmed as backgrounded via task_updated
-  // patches (last patch wins, so re-foregrounded tasks drop back out).
-  const backgroundedSubagentToolUseIds = useMemo(() => {
-    const toolUseIds = new Set<string>();
-    for (const activity of stripSourceActivities) {
-      if (activity.kind !== "task.updated") {
-        continue;
-      }
-      const payload =
-        activity.payload && typeof activity.payload === "object"
-          ? (activity.payload as Record<string, unknown>)
-          : null;
-      const toolUseId = typeof payload?.toolUseId === "string" ? payload.toolUseId : null;
-      if (!toolUseId || typeof payload?.isBackgrounded !== "boolean") {
-        continue;
-      }
-      if (payload.isBackgrounded) {
-        toolUseIds.add(toolUseId);
-      } else {
-        toolUseIds.delete(toolUseId);
-      }
-    }
-    return toolUseIds;
-  }, [stripSourceActivities]);
-  const composerSubagentStripItems = useMemo(
-    () =>
-      deriveComposerSubagentStripItems({
-        workEntries: stripWorkLogEntries,
-        liveTurnId: stripLiveTurnId,
-        backgroundedProviderThreadIds: backgroundedSubagentToolUseIds,
-        viewedThreadId: stripParentThread ? (activeThread?.id ?? null) : null,
-        parentRow: stripParentThread
-          ? { threadId: stripParentThread.id, label: stripParentThread.title ?? null }
-          : null,
-      }),
-    [
-      activeThread?.id,
-      backgroundedSubagentToolUseIds,
-      stripLiveTurnId,
-      stripParentThread,
-      stripWorkLogEntries,
-    ],
-  );
-  // Links workflow agent rows to their subagent child threads (and models) when the
-  // Task tool_use_id produced one; agents spawned without a tool call stay unlinked.
-  const workflowSubagentThreadsByToolUseId = useMemo(() => {
-    const refs = new Map<string, WorkflowSubagentThreadRef>();
-    for (const entry of enrichedWorkLogEntries) {
-      for (const subagent of entry.subagents ?? []) {
-        if (!subagent.providerThreadId) {
-          continue;
-        }
-        refs.set(subagent.providerThreadId, {
-          threadId: subagent.resolvedThreadId ?? subagent.threadId,
-          model: subagent.model,
-          effort: subagent.effort,
-        });
-      }
-    }
-    return refs;
-  }, [enrichedWorkLogEntries]);
-  // Persisted (per-thread) workflow run flags: pausedByUser tells the settled
-  // card apart from a plain stop; dismissed retires a settled card the run's
-  // activities would otherwise keep visible. Survive reloads via
-  // workflowRunUiStore instead of living in component state.
-  const workflowRunUiThreadState = useWorkflowRunUiThreadState(activeThreadId);
-  const pausedWorkflowTaskIds = useMemo(
-    () => new Set(workflowRunUiThreadState.pausedByUser),
-    [workflowRunUiThreadState.pausedByUser],
-  );
-  const dismissedWorkflowTaskIds = useMemo(
-    () => new Set(workflowRunUiThreadState.dismissed),
-    [workflowRunUiThreadState.dismissed],
-  );
-  const workflowRunState = useMemo(
-    () =>
-      deriveWorkflowRunState({
-        activities: threadActivities,
-        subagentThreadsByToolUseId: workflowSubagentThreadsByToolUseId,
-        pausedByUserTaskIds: pausedWorkflowTaskIds,
-        dismissedTaskIds: dismissedWorkflowTaskIds,
-      }),
-    [
-      threadActivities,
-      workflowSubagentThreadsByToolUseId,
-      pausedWorkflowTaskIds,
-      dismissedWorkflowTaskIds,
-    ],
-  );
-  const workflowNowMs = useNowMs(workflowRunState !== null && !workflowRunState.settled);
+
   const showPlanFollowUpPrompt =
     pendingUserInputs.length === 0 &&
     interactionMode === "plan" &&
     latestTurnSettled &&
     hasActionableProposedPlan(activeProposedPlan);
-  const activePendingApproval = pendingApprovals[0] ?? null;
-  const serverAcknowledgedLocalDispatch = useMemo(
-    () =>
-      hasServerAcknowledgedLocalDispatch({
-        localDispatch,
-        phase,
-        latestTurn: activeLatestTurn,
-        session: activeThread?.session ?? null,
-        messages: activeThread?.messages ?? EMPTY_MESSAGES,
-        hasPendingApproval: activePendingApproval !== null,
-        hasPendingUserInput: activePendingUserInput !== null,
-        threadError: activeThread?.error,
-      }),
-    [
-      activeLatestTurn,
-      activePendingApproval,
-      activePendingUserInput,
-      activeThread?.error,
-      activeThread?.messages,
-      activeThread?.session,
-      localDispatch,
-      phase,
-    ],
-  );
-  const isSendBusy = localDispatch !== null && !serverAcknowledgedLocalDispatch;
-  const activeWorktreeSetup = localDispatch?.worktreeSetup ?? null;
-  const isPreparingWorktree = activeWorktreeSetup !== null;
+
+  const localDispatchState = useChatLocalDispatch({
+    threadId,
+    phase,
+    activeLatestTurn,
+    activeThread,
+    activePendingApproval,
+    activePendingUserInput,
+  });
+  const {
+    localDispatch,
+    worktreeSetupPendingAction,
+    turnTakenOver,
+    isSendBusy,
+    isAwaitingTurnStart,
+    isSettlingTurnDispatch,
+    activeWorktreeSetup,
+    isPreparingWorktree,
+    beginLocalDispatch,
+    resetLocalDispatch,
+    onResolveWorktreeSetup,
+    armLocalDispatchAckFallback,
+  } = localDispatchState;
   const hasLiveTurn = phase === "running";
-  // Providers that clear `activeTurnId` on every terminal event (Claude) would
-  // otherwise leave the transcript with no active turn while work is still in
-  // progress, collapsing the newest answer into a closed "Worked for" disclosure.
-  // The latest turn is the transcript's own notion of "current", so fall back to it.
-  const activeTurnIdForTranscript = activeThread?.session?.activeTurnId ?? activeLatestTurnId;
-  // The edit affordance must mirror the exact policy the server decider applies:
-  // resolve the editable target from the raw sequence-ordered thread messages and
-  // the running-session turn id — never from the createdAt-sorted timeline rows,
-  // whose optimistic/filtered entries can surface the button on a message the
-  // validators then reject.
+  // Resolve the edit target from raw sequence-ordered messages like the server; createdAt-sorted rows can show the button on a rejected message.
   const editableUserMessageId = useMemo(() => {
     if (!activeThread || !isServerThread) {
       return null;
     }
     const editTarget = resolveLatestTailUserMessageEditTarget({
       messages: activeThread.messages,
-      activeTurnId:
-        activeThread.session?.orchestrationStatus === "running"
-          ? (activeThread.session.activeTurnId ?? null)
-          : null,
+      activeTurnId: runningSessionActiveTurnId(activeThread.session),
+      failedTailTurn: failedTailTurnHintFor(activeThread.latestTurn),
     });
     return editTarget.editable ? (editTarget.messageId as MessageId) : null;
   }, [activeThread, isServerThread]);
-  // Defence in depth against a session stuck at "running" with no turn to
-  // complete: nothing would ever drain the composer queue, so messages routed
-  // into it would be swallowed. Server-side reconciliation settles these
-  // sessions; this keeps the composer usable until it does.
-  const hasQueueableLiveTurn = hasLiveTurn && activeThread?.session?.activeTurnId != null;
+  // Defence in depth: a session stuck at "running" with no turn would swallow queued messages since nothing drains the queue.
+  const canQueueFollowUp =
+    (hasLiveTurn && activeThread?.session?.activeTurnId != null) ||
+    (isAwaitingTurnStart && !isSendBusy);
+  const automationState = useChatAutomationSetup({
+    threadId,
+    hasLiveTurn,
+    promptRef,
+    setComposerDraftPrompt,
+  });
   const {
-    automationProjects,
+    automationProjects: threadProjects,
     automationThreads,
     automationData,
-    automationUpdateMutation,
     automationDraftForm,
-    setAutomationDraftForm,
-    automationEditingDefinition,
-    setAutomationEditingDefinition,
     automationDraftWarnings,
-    setAutomationDraftWarnings,
-    setAutomationDraftWarningContext,
     acknowledgedAutomationWarnings,
-    setAcknowledgedAutomationWarnings,
     automationDraftOpen,
-    setAutomationDraftOpen,
     setAutomationDraftDialogOpen,
     isAutomationDraftSubmitting,
     setIsAutomationDraftSubmitting,
     automationDraftSubmittingRef,
     pendingAutomationConversation,
-    setPendingAutomationConversation,
-    activeThreadIdRef,
-    pendingAutomationConversationRef,
-    hasLiveTurnRef,
     isPendingSetupBubbleId,
     cancelAutomationConversation,
     toggleAutomationWarning,
     updateAutomationDraftForm,
     resetAutomationDraftState,
-    openAutomationEditDialog,
-  } = useChatAutomationSetup({
-    threadId,
-    activeProjectId,
-    hasLiveTurn,
-    promptRef,
-    setComposerDraftPrompt,
-  });
-  const isWorking = hasLiveTurn || isSendBusy || isConnecting || isRevertingCheckpoint;
-  const hasStreamingAssistantText =
-    activeThread?.messages.some((message) => message.role === "assistant" && message.streaming) ??
-    false;
+  } = automationState;
+  const isWorking =
+    hasLiveTurn || isSendBusy || isConnecting || isRevertingCheckpoint || isAwaitingTurnStart;
+  const recoverableTurnId = activeLatestTurnState === "error" ? activeLatestTurnId : null;
+  const turnRecoveryDisabled =
+    isSendBusy ||
+    isConnecting ||
+    isWorking ||
+    pendingApprovals.length > 0 ||
+    pendingUserInputs.length > 0;
+  const hasStreamingAssistantText = Boolean(
+    activeThread?.messages.findLast((message) => message.role === "assistant" && message.streaming),
+  );
   const activeTurnLayoutLive = isWorking || !latestTurnSettled;
   const [keepSettledActiveTurnLayout, setKeepSettledActiveTurnLayout] = useState(false);
   const previousActiveTurnLayoutLiveRef = useRef(activeTurnLayoutLive);
   const previousActiveTurnLayoutKeyRef = useRef<string | null>(null);
-  const activeWorkStartedAt = hasLiveTurnTail
-    ? (activeLatestTurn?.startedAt ?? null)
-    : hasLiveTurn
-      ? deriveActiveWorkStartedAt(activeLatestTurn, activeThread?.session ?? null, null)
-      : null;
   const activeTurnLayoutKey =
     activeThreadId === null ? null : `${activeThreadId}:${activeLatestTurn?.turnId ?? "idle"}`;
   const activeTurnInProgress = activeTurnLayoutLive || keepSettledActiveTurnLayout;
   const isComposerApprovalState = activePendingApproval !== null;
-  const isComposerEditorDisabled = isConnecting || isComposerApprovalState;
+  const isSidechatExpired = Boolean(activeThread?.sidechatExpiredAt);
+  const backgroundTaskStopThreadId =
+    !environmentPanelReachable && isServerThread && !isSidechatExpired ? activeThreadId : null;
+  const stopBackgroundTask = useStopBackgroundTask(backgroundTaskStopThreadId);
+  const isComposerEditorDisabled =
+    isConnecting ||
+    isComposerApprovalState ||
+    isSidechatExpired ||
+    isNativeSubagentMessagingUnavailable;
   const canCollapsePastedTextToDraft = shouldEnableComposerPastedTextCollapse({
     isComposerApprovalState,
     hasPendingUserInput: pendingUserInputs.length > 0,
     showPlanFollowUpPrompt,
   });
   const composerFooterHasWideActions = showPlanFollowUpPrompt || activePendingProgress !== null;
-  const handoffDisabled = !(
-    activeThread &&
-    activeProject &&
-    isServerThread &&
-    canCreateThreadHandoff({
-      thread: activeThread,
-      isBusy: isWorking,
-      hasPendingApprovals: pendingApprovals.length > 0,
-      hasPendingUserInput: pendingUserInputs.length > 0,
-    })
-  );
-  const lastSyncedPendingInputRef = useRef<{
-    requestId: string | null;
-    questionId: string | null;
-  } | null>(null);
   useLayoutEffect(() => {
     if (previousActiveTurnLayoutKeyRef.current !== activeTurnLayoutKey) {
       previousActiveTurnLayoutKeyRef.current = activeTurnLayoutKey;
@@ -2994,186 +2098,32 @@ export default function ChatView({
     return () => {
       window.clearTimeout(timeoutId);
     };
-  }, [activeLatestTurn?.startedAt, activeTurnLayoutKey, activeTurnLayoutLive]);
-
-  useEffect(() => {
-    const nextCustomAnswer = activePendingProgress?.customAnswer;
-    if (typeof nextCustomAnswer !== "string") {
-      lastSyncedPendingInputRef.current = null;
-      return;
-    }
-    const nextRequestId = activePendingUserInput?.requestId ?? null;
-    const nextQuestionId = activePendingProgress?.activeQuestion?.id ?? null;
-    const questionChanged =
-      lastSyncedPendingInputRef.current?.requestId !== nextRequestId ||
-      lastSyncedPendingInputRef.current?.questionId !== nextQuestionId;
-    const textChangedExternally = promptRef.current !== nextCustomAnswer;
-
-    lastSyncedPendingInputRef.current = {
-      requestId: nextRequestId,
-      questionId: nextQuestionId,
-    };
-
-    if (!questionChanged && !textChangedExternally) {
-      return;
-    }
-
-    promptRef.current = nextCustomAnswer;
-    const nextCursor = collapseExpandedComposerCursor(nextCustomAnswer, nextCustomAnswer.length);
-    setComposerCursor(nextCursor);
-    setComposerTrigger(
-      detectComposerTrigger(
-        nextCustomAnswer,
-        expandCollapsedComposerCursor(nextCustomAnswer, nextCursor),
-      ),
-    );
-    setComposerHighlightedItemId(null);
   }, [
-    activePendingProgress?.customAnswer,
-    activePendingUserInput?.requestId,
-    activePendingProgress?.activeQuestion?.id,
+    setKeepSettledActiveTurnLayout,
+    previousActiveTurnLayoutLiveRef,
+    previousActiveTurnLayoutKeyRef,
+    activeLatestTurn?.startedAt,
+    activeTurnLayoutKey,
+    activeTurnLayoutLive,
   ]);
-  useLayoutEffect(() => {
-    attachmentPreviewHandoffByMessageIdRef.current = attachmentPreviewHandoffByMessageId;
-  }, [attachmentPreviewHandoffByMessageId]);
-  const clearAttachmentPreviewHandoffs = useCallback(() => {
-    for (const timeoutId of Object.values(attachmentPreviewHandoffTimeoutByMessageIdRef.current)) {
-      window.clearTimeout(timeoutId);
-    }
-    attachmentPreviewHandoffTimeoutByMessageIdRef.current = {};
-    for (const previewUrls of Object.values(attachmentPreviewHandoffByMessageIdRef.current)) {
-      for (const previewUrl of previewUrls) {
-        revokeBlobPreviewUrl(previewUrl);
-      }
-    }
-    attachmentPreviewHandoffByMessageIdRef.current = {};
-    setAttachmentPreviewHandoffByMessageId({});
-  }, []);
-  useEffect(() => {
-    return () => {
-      clearAttachmentPreviewHandoffs();
-      for (const message of optimisticUserMessagesRef.current) {
-        revokeUserMessagePreviewUrls(message);
-      }
-    };
-  }, [clearAttachmentPreviewHandoffs]);
-  const handoffAttachmentPreviews = useCallback((messageId: MessageId, previewUrls: string[]) => {
-    if (previewUrls.length === 0) return;
 
-    const previousPreviewUrls = attachmentPreviewHandoffByMessageIdRef.current[messageId] ?? [];
-    const replacedPreviewUrls = previousPreviewUrls.filter(
-      (previewUrl) => !previewUrls.includes(previewUrl),
-    );
-    revokeBlobPreviewUrlsAfterPaint(replacedPreviewUrls);
-    setAttachmentPreviewHandoffByMessageId((existing) => {
-      const next = {
-        ...existing,
-        [messageId]: previewUrls,
-      };
-      attachmentPreviewHandoffByMessageIdRef.current = next;
-      return next;
+  const { timelineMessages, optimisticUserMessages, setOptimisticUserMessages } =
+    useChatTimelineMessages({
+      threadId,
+      activeThread,
+      pendingAutomationConversation,
     });
-
-    const existingTimeout = attachmentPreviewHandoffTimeoutByMessageIdRef.current[messageId];
-    if (typeof existingTimeout === "number") {
-      window.clearTimeout(existingTimeout);
+  const visibleQueuedComposerTurns = useMemo(() => {
+    if (optimisticUserMessages.length === 0 || queuedComposerTurns.length === 0) {
+      return queuedComposerTurns;
     }
-    attachmentPreviewHandoffTimeoutByMessageIdRef.current[messageId] = window.setTimeout(() => {
-      const currentPreviewUrls = attachmentPreviewHandoffByMessageIdRef.current[messageId];
-      setAttachmentPreviewHandoffByMessageId((existing) => {
-        if (!(messageId in existing)) return existing;
-        const next = { ...existing };
-        delete next[messageId];
-        attachmentPreviewHandoffByMessageIdRef.current = next;
-        return next;
-      });
-      delete attachmentPreviewHandoffTimeoutByMessageIdRef.current[messageId];
-      // Let React swap the transcript back to persisted /attachments URLs before
-      // invalidating blob previews that may still be mounted in the old row.
-      if (currentPreviewUrls) {
-        revokeBlobPreviewUrlsAfterPaint(currentPreviewUrls);
-      }
-    }, ATTACHMENT_PREVIEW_HANDOFF_TTL_MS);
-  }, []);
-  const serverMessages = activeThread?.messages;
-  const timelineMessages = useMemo(() => {
-    const messages = filterSidechatTranscriptMessages(
-      serverMessages ?? [],
-      Boolean(activeThread?.sidechatSourceThreadId),
+    const optimisticQueueIds = new Set(
+      optimisticUserMessages.map((message) => message.queuedTurnId),
     );
-    const serverMessagesWithPreviewHandoff =
-      Object.keys(attachmentPreviewHandoffByMessageId).length === 0
-        ? messages
-        : // Spread only fires for the few messages that actually changed;
-          // unchanged ones early-return their original reference.
-          // In-place mutation would break React's immutable state contract.
-          // oxlint-disable-next-line no-map-spread
-          messages.map((message) => {
-            if (
-              message.role !== "user" ||
-              !message.attachments ||
-              message.attachments.length === 0
-            ) {
-              return message;
-            }
-            const handoffPreviewUrls = attachmentPreviewHandoffByMessageId[message.id];
-            if (!handoffPreviewUrls || handoffPreviewUrls.length === 0) {
-              return message;
-            }
-
-            let changed = false;
-            let imageIndex = 0;
-            const attachments = message.attachments.map((attachment) => {
-              if (attachment.type !== "image") {
-                return attachment;
-              }
-              const handoffPreviewUrl = handoffPreviewUrls[imageIndex];
-              imageIndex += 1;
-              if (!handoffPreviewUrl || attachment.previewUrl === handoffPreviewUrl) {
-                return attachment;
-              }
-              changed = true;
-              return {
-                ...attachment,
-                previewUrl: handoffPreviewUrl,
-              };
-            });
-
-            return changed ? { ...message, attachments } : message;
-          });
-
-    // Ephemeral automation-setup bubbles render after everything else, at the tail.
-    // Gated on the originating thread so a same-pane switch never leaks the previous
-    // thread's setup into the newly rendered conversation (the reset effect runs after
-    // the first render, so the guard must be here too).
-    const setupBubbles =
-      pendingAutomationConversation && pendingAutomationConversation.threadId === threadId
-        ? pendingAutomationConversation.bubbles
-        : [];
-    // Optimistic messages exist only briefly after a send; skip the full-transcript
-    // id Set on the common (streaming-flush) path where there is nothing to reconcile.
-    let pendingMessages = optimisticUserMessages;
-    if (optimisticUserMessages.length > 0) {
-      const serverIds = new Set(serverMessagesWithPreviewHandoff.map((message) => message.id));
-      pendingMessages = optimisticUserMessages.filter((message) => !serverIds.has(message.id));
-    }
-    const withPending =
-      pendingMessages.length === 0
-        ? serverMessagesWithPreviewHandoff
-        : [...serverMessagesWithPreviewHandoff, ...pendingMessages];
-    return setupBubbles.length === 0 ? withPending : [...withPending, ...setupBubbles];
-  }, [
-    activeThread?.sidechatSourceThreadId,
-    serverMessages,
-    attachmentPreviewHandoffByMessageId,
-    optimisticUserMessages,
-    pendingAutomationConversation,
-    threadId,
-  ]);
+    return queuedComposerTurns.filter((turn) => !optimisticQueueIds.has(turn.id));
+  }, [optimisticUserMessages, queuedComposerTurns]);
   const promptHistory = useMemo(() => {
     const activeMessages = activeThread?.messages ?? EMPTY_MESSAGES;
-    // Optimistic messages exist only briefly after a send; skip the full-transcript
-    // id Set on the common (streaming-flush) path where there is nothing to reconcile.
     if (optimisticUserMessages.length === 0) {
       return derivePromptHistoryFromMessages(activeMessages);
     }
@@ -3183,69 +2133,209 @@ export default function ChatView({
     );
     return derivePromptHistoryFromMessages([...activeMessages, ...pendingOptimisticMessages]);
   }, [activeThread?.messages, optimisticUserMessages]);
+  const activeGroupSummary = isCoordinatorConversation ? summaryFor(activeThread?.projectId) : null;
+  const hubWorkItems = useHubWorkItems(
+    isCoordinatorConversation ? (activeThread?.projectId ?? null) : null,
+  );
+  const hubWorkItemsByMessageId = useMemo(
+    () => hubWorkItemsBySourceMessage(hubWorkItems, activeThread?.id),
+    [hubWorkItems, activeThread?.id],
+  );
+  const hubApprovalThreadIds = useMemo(
+    () =>
+      [
+        ...new Set([
+          ...(activeGroupSummary?.memberThreadIds ?? []),
+          ...hubWorkItems.flatMap((item) => (item.workerThreadId ? [item.workerThreadId] : [])),
+        ]),
+      ].filter((id) => id !== activeThread?.id),
+    [activeGroupSummary?.memberThreadIds, hubWorkItems, activeThread?.id],
+  );
+  const crossTaskOriginGroupName =
+    crossTaskSourceThreadId && coordinatorThreadIds.has(crossTaskSourceThreadId)
+      ? (threadProjects.find((project) => project.id === crossTaskSourceThread?.projectId)?.name ??
+        null)
+      : null;
+  const subagentParentThreadId = serverThread?.parentThreadId
+    ? (crossTaskSourceThreadId ?? serverThread.parentThreadId)
+    : null;
+  const subagentParentTitle = crossTaskSourceThread
+    ? crossTaskSourceThread.parentThreadId
+      ? resolveSubagentPresentationForThread({ thread: crossTaskSourceThread }).primaryLabel
+      : crossTaskSourceThread.title
+    : null;
+  const subagentStartedAt = !subagentParentThreadId
+    ? null
+    : subagentThreadRunRow?.startedAtMs != null
+      ? new Date(subagentThreadRunRow.startedAtMs).toISOString()
+      : (serverThread?.messages.find((message) => message.dispatchOrigin === "agent")?.createdAt ??
+        serverThread?.createdAt ??
+        null);
+  const subagentStatusKind = serverThread?.parentThreadId
+    ? subagentThreadRunRow
+      ? subagentRunPhaseStatusKind(subagentThreadRunRow.phase)
+      : latestTurnLive
+        ? "running"
+        : resolveSubagentThreadStatusKind({
+            error: serverThread.error,
+            session: serverThread.session,
+            latestTurn: serverThread.latestTurn,
+          })
+    : null;
+  const subagentRole = serverThread?.subagentRole ?? null;
+  const subagentModelLabel =
+    (serverThread
+      ? formatSubagentModelLabel(
+          storedModelDisplaySlug(
+            serverThread.modelSelection.model,
+            serverThread.modelSelection.provider,
+          ),
+        )
+      : undefined) ?? null;
+  const subagentProvider = serverThread?.modelSelection.provider ?? null;
+  const subagentEndedAt =
+    subagentThreadRunRow?.endedAtMs != null
+      ? new Date(subagentThreadRunRow.endedAtMs).toISOString()
+      : (serverThread?.latestTurn?.completedAt ?? null);
+  const subagentThread = useMemo<SubagentThreadPresentation | null>(
+    () =>
+      subagentParentThreadId && subagentProvider
+        ? {
+            parentThreadId: subagentParentThreadId,
+            parentTitle: subagentParentTitle ?? "the parent thread",
+            role: subagentRole,
+            modelLabel: subagentModelLabel,
+            provider: subagentProvider,
+            statusKind: subagentStatusKind,
+            startedAt: subagentStartedAt,
+            endedAt: subagentEndedAt,
+          }
+        : null,
+    [
+      subagentEndedAt,
+      subagentModelLabel,
+      subagentParentThreadId,
+      subagentParentTitle,
+      subagentProvider,
+      subagentRole,
+      subagentStartedAt,
+      subagentStatusKind,
+    ],
+  );
+  const resolvedCrossTaskOrigin = useMemo(
+    () =>
+      subagentThread
+        ? null
+        : crossTaskOrigin && crossTaskOriginGroupName
+          ? { ...crossTaskOrigin, coordinatorGroupName: crossTaskOriginGroupName }
+          : crossTaskOrigin,
+    [crossTaskOrigin, crossTaskOriginGroupName, subagentThread],
+  );
+  const [coordinatorSettingsOpen, setCoordinatorSettingsOpen] = useState(false);
+  const [coordinatorSettingsSection, setCoordinatorSettingsSection] = useState<
+    GroupSettingsSection | undefined
+  >(undefined);
+  const coordinatorSuggestionChips = visibleCoordinatorSuggestionChips({
+    hasGoal: activeGroupSummary?.hasGoal,
+    instructionsConfigured: activeGroupSummary?.instructionsConfigured,
+    linkedProjectCount: activeGroupSummary?.linkedProjectIds?.length ?? 0,
+  });
+  const showCoordinatorSuggestions =
+    isGroupContainer &&
+    !isMateHub &&
+    coordinatorSuggestionChips.length > 0 &&
+    shouldShowCoordinatorSuggestions({
+      isCoordinatorThread: isCoordinatorConversation,
+      messages: activeThread?.messages ?? EMPTY_MESSAGES,
+    });
+  const handoffAvailability = resolveThreadHandoffAvailability({
+    isGroupContainer,
+    isCoordinatorThread: isCoordinatorConversation,
+  });
+  const handoffDisabled = !(
+    activeThread &&
+    activeProject &&
+    isServerThread &&
+    handoffAvailability.providerHandoff &&
+    canCreateThreadHandoff({
+      thread: activeThread,
+      isBusy: isWorking,
+      hasPendingApprovals: pendingApprovals.length > 0,
+      hasPendingUserInput: pendingUserInputs.length > 0,
+    })
+  );
+  const providerSwitchBlocked = mateEngine
+    ? !(
+        activeThread &&
+        mateEngineSwitchable &&
+        isServerThread &&
+        canSwitchThreadProviderNow({
+          thread: activeThread,
+          isBusy: isWorking,
+          hasPendingApprovals: pendingApprovals.length > 0,
+          hasPendingUserInput: pendingUserInputs.length > 0,
+        })
+      )
+    : handoffDisabled;
+  const activeThreadActivities = activeThread?.activities;
+  const activeThreadLatestTurn = activeThread?.latestTurn;
+  const activeThreadModelSelection = activeThread?.modelSelection;
+  const blockedProviderHandoff = useMemo(
+    () =>
+      activeThreadActivities && activeThreadLatestTurn !== undefined && activeThreadModelSelection
+        ? deriveBlockedProviderHandoff({
+            activities: activeThreadActivities,
+            latestTurn: activeThreadLatestTurn,
+            modelSelection: activeThreadModelSelection,
+          })
+        : null,
+    [activeThreadActivities, activeThreadLatestTurn, activeThreadModelSelection],
+  );
+  const [dismissedBlockedHandoffId, setDismissedBlockedHandoffId] = useState<string | null>(null);
+  const visibleBlockedProviderHandoff =
+    blockedProviderHandoff && blockedProviderHandoff.activityId !== dismissedBlockedHandoffId
+      ? blockedProviderHandoff
+      : null;
   const timelineEntries = useMemo(
     () =>
       deriveTimelineEntries(
         timelineMessages,
         activeThread?.proposedPlans ?? [],
         agentActivityTimelineState.timelineWorkEntries,
+        { suppressCoordinatorCheckins: isCoordinatorConversation },
       ),
-    [activeThread?.proposedPlans, agentActivityTimelineState.timelineWorkEntries, timelineMessages],
+    [
+      activeThread?.proposedPlans,
+      agentActivityTimelineState.timelineWorkEntries,
+      isCoordinatorConversation,
+      timelineMessages,
+    ],
   );
   const enteringUserMessageIds = useMemo<ReadonlySet<MessageId>>(
     () => new Set(optimisticUserMessages.map((message) => message.id)),
     [optimisticUserMessages],
   );
-  // The user message a local send anchored at the top of the transcript viewport.
-  // Set at the send sites and kept after the turn settles — collapsing the tail
-  // spacer when a turn ends would visibly yank the settled transcript. The next
-  // send replaces it, and thread switches reset it via the per-thread timeline
-  // remount plus the threadId guard at the render site.
+  // Kept after the turn settles: collapsing the tail spacer would visibly yank the settled transcript.
   const [tailAnchor, setTailAnchor] = useState<{
     threadId: ThreadId;
     messageId: MessageId;
   } | null>(null);
-  // True from send until the tail-anchor hook finishes sliding the sent message
-  // to the viewport top. The auto-follow effect stays quiet while set so the
-  // anchored slide has exactly one scroll owner (see useTailAnchorScroll).
-  const tailAnchorScrollInFlightRef = useRef(false);
-  // --- Pinned messages & notes (per-thread, server-synced through sidepanel commands) ---
+
   const pinnedMessages = activeThread?.pinnedMessages ?? EMPTY_PINNED_MESSAGES;
-  const threadMarkers = activeThread?.threadMarkers ?? EMPTY_THREAD_MARKERS;
+  const goalAchievements = activeThread?.goalAchievements ?? EMPTY_GOAL_ACHIEVEMENTS;
   const threadNotes = activeThread?.notes ?? "";
   const pinnedMessageIds = useMemo(
     () => new Set(pinnedMessages.map((pin) => pin.messageId)),
     [pinnedMessages],
   );
-  const markerMessageIds = useMemo(
-    () => new Set(threadMarkers.map((marker) => marker.messageId)),
-    [threadMarkers],
-  );
-  // Resolve live text for the Environment panel in one transcript pass.
-  const { markerMessageTextById, pinnedMessageTextById } = useMemo(() => {
-    const needsPinnedText = pinnedMessageIds.size > 0;
-    const needsMarkerText = markerMessageIds.size > 0;
-    if (!needsPinnedText && !needsMarkerText) {
-      return {
-        pinnedMessageTextById: EMPTY_PINNED_TEXT,
-        markerMessageTextById: EMPTY_PINNED_TEXT,
-      };
-    }
-    const pinnedTextById = new Map<MessageId, string>();
-    const markerTextById = new Map<MessageId, string>();
+  const pinnedMessageTextById = useMemo(() => {
+    if (!environmentEnabled || pinnedMessageIds.size === 0) return EMPTY_PINNED_TEXT;
+    const textById = new Map<MessageId, string>();
     for (const message of timelineMessages) {
-      if (needsPinnedText && pinnedMessageIds.has(message.id)) {
-        pinnedTextById.set(message.id, message.text);
-      }
-      if (needsMarkerText && markerMessageIds.has(message.id)) {
-        markerTextById.set(message.id, message.text);
-      }
+      if (pinnedMessageIds.has(message.id)) textById.set(message.id, message.text);
     }
-    return {
-      pinnedMessageTextById: needsPinnedText ? pinnedTextById : EMPTY_PINNED_TEXT,
-      markerMessageTextById: needsMarkerText ? markerTextById : EMPTY_PINNED_TEXT,
-    };
-  }, [markerMessageIds, pinnedMessageIds, timelineMessages]);
+    return textById;
+  }, [environmentEnabled, pinnedMessageIds, timelineMessages]);
   const {
     handleTogglePinMessage,
     handleTogglePinnedMessageDone,
@@ -3255,7 +2345,6 @@ export default function ChatView({
   } = usePinnedMessageActions({ activeThreadId, pinnedMessages });
   const handleTogglePinMessageGuarded = useCallback(
     (messageId: MessageId) => {
-      // Never pin an ephemeral automation-setup bubble; its id vanishes when setup ends.
       if (isPendingSetupBubbleId(messageId)) {
         return;
       }
@@ -3263,8 +2352,7 @@ export default function ChatView({
     },
     [handleTogglePinMessage, isPendingSetupBubbleId],
   );
-  // Stable identity: this is forwarded to the memoized MessagesTimeline, so an inline
-  // arrow here would defeat its `memo()` and re-derive every row on every keystroke.
+  // Stable identity: forwarded to memoized MessagesTimeline; an inline arrow would defeat memo() on every keystroke.
   const canPinMessage = useCallback(
     (messageId: MessageId) => !isPendingSetupBubbleId(messageId),
     [isPendingSetupBubbleId],
@@ -3284,87 +2372,83 @@ export default function ChatView({
       .then(() => {
         toastManager.add({
           type: "success",
-          title: "Project instructions added to notepad.",
+          title: t("chat:projectInstructionsAddedToNotepad"),
         });
       })
-      .catch(() => {
-        // `handleNotesChange` already surfaces the save failure through the shared notes toast.
-      });
-  }, [activeThreadId, handleNotesChange, projectInstructions, threadNotes]);
-  const handleJumpToPinnedMessage = useCallback((messageId: MessageId) => {
-    timelineControllerRef.current?.scrollToMessage(messageId);
-  }, []);
-  const handleJumpToThreadMarker = useCallback((marker: ThreadMarker) => {
-    timelineControllerRef.current?.scrollToMarker(marker);
-  }, []);
-  const handleRemoveThreadMarker = useCallback(
-    (markerId: ThreadMarkerId) => {
-      if (!activeThreadId) {
-        return;
-      }
-      void dispatchThreadMarkerRemove(activeThreadId, markerId).catch((error) => {
-        console.error("Failed to remove thread marker", error);
-        toastManager.add({
-          type: "error",
-          title: "Could not remove marker.",
-        });
-      });
+      .catch(() => {});
+  }, [activeThreadId, handleNotesChange, projectInstructions, threadNotes, t]);
+  const handleJumpToPinnedMessage = useCallback(
+    (messageId: MessageId) => {
+      timelineControllerRef.current?.scrollToMessage(messageId);
     },
-    [activeThreadId],
+    [timelineControllerRef],
   );
-  const handleToggleThreadMarkerDone = useCallback(
-    (markerId: ThreadMarkerId) => {
-      if (!activeThreadId) {
-        return;
-      }
-      const marker = threadMarkers.find((candidate) => candidate.id === markerId);
-      if (!marker) {
-        return;
-      }
-      void dispatchThreadMarkerDoneSet(activeThreadId, markerId, !marker.done).catch((error) => {
-        console.error("Failed to update thread marker", error);
-        toastManager.add({
-          type: "error",
-          title: "Could not update marker.",
-        });
-      });
-    },
-    [activeThreadId, threadMarkers],
-  );
-  const handleRenameThreadMarker = useCallback(
-    (markerId: ThreadMarkerId, label: string | null) => {
-      if (!activeThreadId) {
-        return;
-      }
-      void dispatchThreadMarkerLabelSet(activeThreadId, markerId, label).catch((error) => {
-        console.error("Failed to rename thread marker", error);
-        toastManager.add({
-          type: "error",
-          title: "Could not rename marker.",
-        });
-      });
-    },
-    [activeThreadId],
-  );
-  // Before treating an empty timeline as a genuinely new thread, wait for the
-  // detail snapshot: a server thread whose history has not synced yet must show
-  // a loading (or failed) transcript state instead of the empty landing.
+
   const threadDetailHydration = resolveThreadDetailHydration({
     isServerThread,
     hasTimelineEntries: timelineEntries.length > 0,
     detailSyncState: threadDetailSyncState,
   });
+  // Turn/session updates can arrive before the first transcript row; terminal turns may lack start timestamps after restore/import.
+  const hasPendingThreadWork =
+    isWorking || (activeLatestTurnState === "running" && !latestTurnSettled);
   const handleRetryThreadDetailSync = useCallback(() => {
-    useStore.getState().clearThreadDetailSyncFailure(threadId);
-    const api = readNativeApi();
-    void api?.orchestration
-      .subscribeThread(buildThreadSubscribeInput(threadId))
-      .catch(() => undefined);
+    void retryThreadDetailSync(threadId).catch(() => undefined);
   }, [threadId]);
+  const activeThreadIsSidechat = Boolean(activeThread && isSidechatThread(activeThread));
+  // A starter fills the composer through the prompt setter declared further
+  // down; the ref keeps the empty-state element below stable across renders.
+  const latticeStarterPromptRef = useRef<((prompt: string) => void) | null>(null);
+  // The selection's context bar floats above the composer, outside its
+  // measured height; the empty thread's starters keep clear of both.
+  const [latticeContextBarHeightPx, setLatticeContextBarHeightPx] = useState(0);
+  // The composer's upward menus rise above that floating bar instead of opening under it.
+  const [latticeContextBarLayer, setLatticeContextBarLayer] = useState<HTMLDivElement | null>(null);
+  const [composerMenuLayer, setComposerMenuLayer] = useState<HTMLDivElement | null>(null);
+  useComposerMenuClearance({
+    menu: composerMenuLayer,
+    floatingLayer: latticeContextBarLayer,
+    layoutContainerRef: composerFormRef,
+  });
+  const handleLatticeStarter = useCallback((prompt: string) => {
+    latticeStarterPromptRef.current?.(prompt);
+  }, []);
+  // A reply's suggested follow-up fills the composer the same way, through a
+  // ref so the memoized transcript keeps one stable handler.
+  const followUpPromptRef = useRef<((prompt: string) => void) | null>(null);
+  const handleSelectFollowUp = useCallback((prompt: string) => {
+    followUpPromptRef.current?.(prompt);
+  }, []);
+  const showSourceSidechats = environmentEnabled && !activeThreadIsSidechat;
+  const sourceThreadSidechats = useStore(
+    useMemo(
+      () =>
+        showSourceSidechats
+          ? createSidechatSummariesForSourceSelector(threadId)
+          : selectNoThreadSources,
+      [showSourceSidechats, threadId],
+    ),
+  );
   // Stable identity: this element is forwarded to the memoized MessagesTimeline, so
   // building it inline in JSX would defeat its `memo()` on every keystroke.
   const transcriptEmptyStateContent = useMemo((): ReactNode => {
-    if (isEditorRail) {
+    if (
+      isEmbed &&
+      !isEditorRail &&
+      threadDetailHydration === "ready" &&
+      !hasPendingThreadWork &&
+      !activeThreadIsSidechat &&
+      !activeThread?.parentThreadId
+    ) {
+      return (
+        <LatticeEmptyThread
+          bottomInsetPx={composerTranscriptInsetPx}
+          contextBarHeightPx={latticeContextBarHeightPx}
+          onStarter={handleLatticeStarter}
+        />
+      );
+    }
+    if (isEditorRail || isEmbed) {
       return <span aria-hidden="true" />;
     }
     if (threadDetailHydration !== "ready") {
@@ -3375,74 +2459,151 @@ export default function ChatView({
         />
       );
     }
-    return undefined;
-  }, [handleRetryThreadDetailSync, isEditorRail, threadDetailHydration]);
-  // Empty top-level threads render the centered landing composer instead of the transcript pane.
-  // Home-scoped chats get the global "What should we work on?" copy plus the project picker,
-  // while project-scoped drafts reuse the same centered layout with folder-specific copy.
+    return hasPendingThreadWork || activeThreadIsSidechat ? <span aria-hidden="true" /> : undefined;
+  }, [
+    activeThread?.parentThreadId,
+    activeThreadIsSidechat,
+    composerTranscriptInsetPx,
+    handleLatticeStarter,
+    latticeContextBarHeightPx,
+    handleRetryThreadDetailSync,
+    hasPendingThreadWork,
+    isEditorRail,
+    isEmbed,
+    threadDetailHydration,
+  ]);
   const isCenteredEmptyLanding =
+    renderTranscript === undefined &&
     timelineEntries.length === 0 &&
+    !hasPendingThreadWork &&
     !activeThread?.parentThreadId &&
+    !activeThreadIsSidechat &&
     !isEditorRail &&
+    !isEmbed &&
     threadDetailHydration === "ready";
   const isEmptyChatLanding =
     isCenteredEmptyLanding && Boolean(homeDir) && isContainerLandingProject;
+  const standaloneSidechatContext =
+    activeThread && isStandaloneSidechatThread(activeThread) ? activeThread.sidechatContext : null;
+  const standaloneSidechatItemNoun =
+    standaloneSidechatContext?.itemKind === "issue" ? t("settings:issue") : t("chat:pullRequest");
   const { turnDiffSummaries, inferredCheckpointTurnCountByTurnId } =
     useTurnDiffSummaries(activeThread);
-  const turnDiffSummaryByAssistantMessageId = useMemo(() => {
-    const messagesForDiffAnchoring: {
-      id: MessageId;
-      role: "user" | "assistant" | "system";
-      turnId: TurnId | null;
-    }[] = [];
-    for (const message of timelineMessages) {
-      messagesForDiffAnchoring.push({
-        id: message.id,
-        role: message.role,
-        turnId: message.turnId ?? null,
-      });
-    }
-    return buildTurnDiffSummaryByAssistantMessageId({
-      turnDiffSummaries: turnDiffSummaries.map((summary) => ({
-        ...summary,
-        checkpointTurnCount:
-          summary.checkpointTurnCount ?? inferredCheckpointTurnCountByTurnId[summary.turnId],
-      })),
-      messages: messagesForDiffAnchoring,
-    });
-  }, [inferredCheckpointTurnCountByTurnId, turnDiffSummaries, timelineMessages]);
-  const revertTurnCountByUserMessageId = useMemo(() => {
-    const byUserMessageId = new Map<MessageId, number>();
-    for (let index = 0; index < timelineEntries.length; index += 1) {
-      const entry = timelineEntries[index];
-      if (!entry || entry.kind !== "message" || entry.message.role !== "user") {
-        continue;
-      }
 
-      for (let nextIndex = index + 1; nextIndex < timelineEntries.length; nextIndex += 1) {
-        const nextEntry = timelineEntries[nextIndex];
-        if (!nextEntry || nextEntry.kind !== "message") {
-          continue;
-        }
-        if (nextEntry.message.role === "user") {
-          break;
-        }
-        const summary = turnDiffSummaryByAssistantMessageId.get(nextEntry.message.id);
-        if (!summary) {
-          continue;
-        }
-        const turnCount =
-          summary.checkpointTurnCount ?? inferredCheckpointTurnCountByTurnId[summary.turnId];
-        if (typeof turnCount !== "number") {
-          break;
-        }
-        byUserMessageId.set(entry.message.id, Math.max(0, turnCount - 1));
-        break;
-      }
-    }
+  useEffect(() => {
+    if (!isEmbed || !activeThread?.id || !activeProject?.cwd || !composerFormRef.current) return;
+    const config = readEmbedMode();
+    if (!config || !embedWorkspaceMatches(config, activeProject.cwd)) return;
+    // The route can mount before this deferred view. Signal from its committed
+    // composer, without waiting for paints in an iframe the host still covers.
+    postEmbedReadyToLattice(config);
+  }, [activeProject?.cwd, activeThread?.id, isEmbed]);
 
-    return byUserMessageId;
-  }, [inferredCheckpointTurnCountByTurnId, timelineEntries, turnDiffSummaryByAssistantMessageId]);
+  useEffect(() => {
+    if (!isEmbed) return;
+    const config = readEmbedMode();
+    if (!config?.hostOrigin) return;
+    const onHostMessage = (event: MessageEvent) => {
+      const context = readLatticeHostContextMessage(event, config);
+      if (context) setLiveLatticeHostContext(context);
+      const papers = readLatticePaperLibraryMessage(event, config);
+      if (papers) setLatticePaperLibrary(papers);
+      // Parsing this message here preserves the host handshake even though the
+      // upstream quote surface no longer needs a remount side effect.
+      readLatticeAgentPanelOpenedMessage(event, config);
+      const panelVisible = readLatticeAgentPanelVisibilityMessage(event, config);
+      if (panelVisible !== null) {
+        setPanelShownByHost(panelVisible, event.data.foreground !== false);
+        // Usage polling stops while the panel is hidden; refetching restarts it. The server
+        // serves its cached snapshots, so this does not start provider CLIs.
+        if (panelVisible) {
+          void queryClient.refetchQueries({
+            queryKey: ["server", "allProviderUsage"],
+            type: "active",
+          });
+        }
+      }
+    };
+    postHostContextRequestToLattice(config);
+    postPaperLibraryRequestToLattice(config);
+    window.addEventListener("message", onHostMessage);
+    return () => {
+      window.removeEventListener("message", onHostMessage);
+      setLiveLatticeHostContext(null);
+      setLatticePaperLibrary(null);
+    };
+  }, [isEmbed, queryClient]);
+
+  const clearLiveLatticeHostSelection = useCallback(() => {
+    if (!isEmbed) return;
+    const context = getLiveLatticeHostContext();
+    const config = readEmbedMode();
+    if (!context || !config?.hostOrigin) return;
+    setLiveLatticeHostContext(clearLatticeContextSelection(context));
+    postHostContextSelectionClearToLattice(config);
+  }, [isEmbed]);
+
+  useEffect(() => {
+    if (!isEmbed || !activeThread || !activeProject) return;
+    const config = readEmbedMode();
+    if (!config?.hostOrigin || !embedWorkspaceMatches(config, activeProject.cwd)) return;
+    postProjectHistoryToLattice(
+      config,
+      activeThread.id,
+      buildLatticeProjectHistoryCheckpoints({
+        threadId: activeThread.id,
+        threadTitle: activeThread.title,
+        messages: activeThread.messages,
+        summaries: turnDiffSummaries,
+        inferredCheckpointTurnCountByTurnId,
+      }),
+    );
+  }, [
+    activeProject,
+    activeThread,
+    inferredCheckpointTurnCountByTurnId,
+    isEmbed,
+    turnDiffSummaries,
+  ]);
+  // Both lookups below are keyed on their own inputs rather than the entries array,
+  // which is rebuilt on every streaming flush: a chunk that only grows assistant text
+  // leaves the diff anchors and the user-message list untouched, so the previous map
+  // (and every row memo keyed on its identity) is reused instead of re-derived.
+  const turnDiffSummaryByAssistantMessageId = useMemo(
+    () =>
+      deriveTurnDiffSummaryIndex({
+        threadId,
+        turnDiffSummaries,
+        messages: timelineMessages,
+        inferredCheckpointTurnCountByTurnId,
+      }).byAssistantMessageId,
+    [inferredCheckpointTurnCountByTurnId, threadId, timelineMessages, turnDiffSummaries],
+  );
+  const activeLatestTurnForTiming = activeThread?.latestTurn ?? null;
+  const turnTimingByTurnId = useMemo(
+    () =>
+      deriveTurnTimingByTurnId({
+        turnDiffSummaries,
+        latestTurn: activeLatestTurnForTiming,
+        activities: threadActivities,
+      }),
+    [activeLatestTurnForTiming, threadActivities, turnDiffSummaries],
+  );
+  const revertTurnCountByUserMessageId = useMemo(
+    () =>
+      deriveRevertTurnCountIndex({
+        threadId,
+        entries: timelineEntries,
+        turnDiffSummaryByAssistantMessageId,
+        inferredCheckpointTurnCountByTurnId,
+      }).byUserMessageId,
+    [
+      inferredCheckpointTurnCountByTurnId,
+      threadId,
+      timelineEntries,
+      turnDiffSummaryByAssistantMessageId,
+    ],
+  );
 
   const threadWorkspaceCwd = activeProject
     ? resolveSharedThreadWorkspaceCwd({
@@ -3453,12 +2614,12 @@ export default function ChatView({
       })
     : null;
   const threadArtifactWorkspaceRoot = resolveThreadArtifactWorkspaceRoot({
-    isStudioContainer,
+    isGroupContainer,
     projectCwd: activeProject?.cwd ?? null,
     threadWorkspaceCwd,
   });
   const gitCwd = threadWorkspaceCwd;
-  const gitBranchSourceCwd = isStudioContainer
+  const gitBranchSourceCwd = isGroupContainer
     ? threadWorkspaceCwd
     : activeProject
       ? resolveThreadBranchSourceCwd({
@@ -3466,91 +2627,103 @@ export default function ChatView({
           worktreePath: resolvedThreadWorktreePath,
         })
       : null;
-  const composerTriggerKind = composerTrigger?.kind ?? null;
-  const mentionTriggerQuery = composerTrigger?.kind === "mention" ? composerTrigger.query : "";
-  const isMentionTrigger = composerTriggerKind === "mention";
-  const platform = typeof navigator === "undefined" ? "" : navigator.platform;
+
   const branchesQuery = useQuery(gitBranchesQueryOptions(gitBranchSourceCwd));
+  const gitStatusQuery = useQuery(gitStatusQueryOptions(gitBranchSourceCwd));
+  const branchPullRequestQuery = useQuery(
+    gitBranchPullRequestQueryOptions(
+      gitBranchSourceCwd,
+      PULL_REQUEST_AUTO_FIX_ON && isServerThread,
+    ),
+  );
   const localFolderBrowseRootPath = getLocalFolderBrowseRootPath(
     serverConfigQuery.data?.homeDir ?? null,
-    isMacPlatform(platform),
+    isMacNavigatorPlatform(),
   );
-  const isLocalFolderBrowserOpen =
-    composerCommandPicker === null &&
-    isMentionTrigger &&
-    isLocalFolderMentionQuery(mentionTriggerQuery);
-  const isSkillTrigger = composerTriggerKind === "skill";
-  const [debouncedPathQuery, composerPathQueryDebouncer] = useDebouncedValue(
+  const [isContextWindowMeterOpen, setIsContextWindowMeterOpen] = useState(false);
+  const {
     mentionTriggerQuery,
-    { wait: COMPOSER_PATH_QUERY_DEBOUNCE_MS },
-    (debouncerState) => ({ isPending: debouncerState.isPending }),
-  );
-  const effectiveMentionQuery = mentionTriggerQuery.length > 0 ? debouncedPathQuery : "";
-  const composerSkillCwd = providerModelDiscoveryCwd;
-  const providerComposerCapabilitiesQuery = useQuery(
-    providerComposerCapabilitiesQueryOptions(selectedProvider),
-  );
-  const providerCommandsQuery = useQuery(
-    providerCommandsQueryOptions({
-      provider: selectedProvider,
-      cwd: composerSkillCwd,
+    isLocalFolderBrowserOpen,
+    providerPlugins,
+    providerNativeCommands,
+    providerArtifacts,
+    providerSkills,
+    workspaceEntries,
+    effectiveComposerTrigger,
+    effectiveComposerTriggerKind,
+    supportsTextNativeReviewCommand,
+    isComposerMenuLoading,
+    canCompactThread,
+    isNativeCommandDiscoveryPending,
+  } = useComposerDiscovery({
+    threadId,
+    selectedProvider,
+    selectedProviderInstanceId,
+    composerTrigger,
+    composerCommandPicker,
+    providerModelDiscoveryCwd,
+    providerOptionsForDispatch,
+    gitCwd,
+    piAgentDir: settings.piAgentDir,
+    ompAgentDir: settings.ompAgentDir,
+    discoverNativeCompaction:
+      selectedProvider === "claudeAgent" &&
+      (isContextWindowMeterOpen || activeThread?.claudeCacheReview != null),
+  });
+  const canRequestNativeClaudeCompaction =
+    selectedProvider === "claudeAgent" &&
+    hasProviderNativeSlashCommand(
+      "claudeAgent",
+      providerNativeCommands.map((command) => command.name),
+      "compact",
+    );
+  const claudeCompactDisabledReason = !canRequestNativeClaudeCompaction
+    ? isNativeCommandDiscoveryPending
+      ? t("lattice:checkingClaudeSAvailableCommands")
+      : t("lattice:compactionIsUnavailableForThisClaudeSession")
+    : hasLiveTurn || isConnecting || (activeBackgroundTasks?.activeCount ?? 0) > 0
+      ? t("lattice:waitForClaudeAndItsBackgroundTasks")
+      : activePendingApproval || pendingUserInputs.length > 0
+        ? t("lattice:resolveThePendingRequestBeforeCompacting")
+        : null;
+  const standaloneClaudeCompactDisabledReason =
+    activeThread?.claudeCacheReview != null
+      ? t("lattice:chooseHowToResumeTheHeldMessage")
+      : isWorking
+        ? t("lattice:waitForClaudeToFinishBeforeCompacting")
+        : claudeCompactDisabledReason;
+  const { compact: onCompactClaudeContext, isSubmitting: isRequestingClaudeCompaction } =
+    useClaudeContextCompaction({
       threadId,
-      binaryPath:
-        (selectedProvider === "opencode"
-          ? providerOptionsForDispatch?.opencode?.binaryPath
-          : selectedProvider === "kilo"
-            ? providerOptionsForDispatch?.kilo?.binaryPath
-            : null) ?? null,
-      serverUrl:
-        (selectedProvider === "opencode"
-          ? providerOptionsForDispatch?.opencode?.serverUrl
-          : selectedProvider === "kilo"
-            ? providerOptionsForDispatch?.kilo?.serverUrl
-            : null) ?? null,
-      experimentalWebSockets:
-        selectedProvider === "opencode"
-          ? providerOptionsForDispatch?.opencode?.experimentalWebSockets
-          : undefined,
-      agentDir: selectedProvider === "pi" ? settings.piAgentDir || null : null,
-      enabled:
-        (composerTriggerKind === "slash-command" || composerTriggerKind === "slash-model") &&
-        supportsNativeSlashCommandDiscovery(providerComposerCapabilitiesQuery.data) &&
-        composerSkillCwd !== null,
-    }),
+      disabledReason: standaloneClaudeCompactDisabledReason,
+      onBegin: beginLocalDispatch,
+      onAccepted: armLocalDispatchAckFallback,
+      onFailure: resetLocalDispatch,
+    });
+  const cacheReviewMessageId = activeThread?.claudeCacheReview?.messageId;
+  const cacheReviewMessage = cacheReviewMessageId
+    ? activeThread?.messages.find((entry) => entry.id === cacheReviewMessageId)
+    : undefined;
+  const cacheReviewIsCompactionRequest = /^\/compact(?:\s|$)/u.test(
+    cacheReviewMessage?.text.trim() ?? "",
   );
-  const canDiscoverProviderSkills =
-    selectedProvider === "pi" || supportsSkillDiscovery(providerComposerCapabilitiesQuery.data);
-  const providerSkillsQuery = useQuery(
-    providerSkillsQueryOptions({
-      provider: selectedProvider,
-      cwd: composerSkillCwd,
-      threadId,
-      agentDir: selectedProvider === "pi" ? settings.piAgentDir || null : null,
-      enabled:
-        (isSkillTrigger || composerTriggerKind === "slash-command" || selectedProvider === "pi") &&
-        canDiscoverProviderSkills &&
-        composerSkillCwd !== null,
-    }),
+  const onRespondToClaudeCacheReview = useCallback(
+    async (review: PendingClaudeCacheReview, decision: ClaudeCacheReviewDecision) => {
+      const api = readNativeApi();
+      if (!api) throw new Error(t("lattice:reconnectBeforeChoosingHowToResume"));
+      await api.orchestration.dispatchCommand({
+        type: "thread.claude-cache.respond",
+        commandId: newCommandId(),
+        threadId,
+        messageId: review.messageId,
+        reviewId: review.reviewId,
+        decision: decision === "never" ? "continue" : decision,
+        createdAt: new Date().toISOString(),
+      });
+      if (decision === "never") updateSettings({ claudeConfirmColdCacheResume: false });
+    },
+    [t, threadId, updateSettings],
   );
-  const providerPluginsQuery = useQuery(
-    providerPluginsQueryOptions({
-      provider: selectedProvider,
-      cwd: composerSkillCwd,
-      threadId,
-      enabled:
-        supportsPluginDiscovery(providerComposerCapabilitiesQuery.data) &&
-        composerSkillCwd !== null,
-    }),
-  );
-  const workspaceEntriesQuery = useQuery(
-    projectSearchEntriesQueryOptions({
-      cwd: gitCwd,
-      query: effectiveMentionQuery,
-      enabled: isMentionTrigger && !isLocalFolderBrowserOpen,
-      limit: 80,
-    }),
-  );
-  const workspaceEntries = workspaceEntriesQuery.data?.entries ?? EMPTY_PROJECT_ENTRIES;
   const activeRootBranch = useMemo(
     () =>
       resolveComposerSlashRootBranch({
@@ -3560,51 +2733,47 @@ export default function ChatView({
       }),
     [activeProject?.cwd, activeThread?.branch, branchesQuery.data?.branches],
   );
-  // Keep plugin suggestions referentially stable so prompt-sync effects do not loop on rerender.
-  const providerPlugins = useMemo(
-    () =>
-      providerPluginsQuery.data?.marketplaces.flatMap((marketplace) =>
-        marketplace.plugins.map((plugin) => ({
-          plugin,
-          mention: {
-            name: plugin.name,
-            path: `plugin://${plugin.name}@${marketplace.name}`,
-          } satisfies ProviderMentionReference,
-        })),
-      ) ?? EMPTY_COMPOSER_PLUGIN_SUGGESTIONS,
-    [providerPluginsQuery.data],
-  );
-  const providerNativeCommands =
-    providerCommandsQuery.data?.commands ?? EMPTY_PROVIDER_NATIVE_COMMANDS;
-  const providerNativeCommandNames = useMemo(
-    () => providerNativeCommands.map((command) => command.name),
-    [providerNativeCommands],
-  );
-  const effectiveComposerTrigger = useMemo(() => {
-    if (
-      composerTrigger?.kind === "slash-model" &&
-      hasProviderNativeSlashCommand(selectedProvider, providerNativeCommandNames, "model")
-    ) {
-      return {
-        ...composerTrigger,
-        kind: "slash-command" as const,
-        query: "model",
-      };
+  const currentActiveGitBranch = useMemo(() => {
+    if (gitStatusQuery.data !== undefined) {
+      return gitStatusQuery.data.branch;
     }
-    return composerTrigger;
-  }, [composerTrigger, providerNativeCommandNames, selectedProvider]);
-  const effectiveComposerTriggerKind = effectiveComposerTrigger?.kind ?? null;
-  const supportsTextNativeReviewCommand = useMemo(
-    () => providerSupportsTextNativeReviewCommand(selectedProvider, providerNativeCommands),
-    [providerNativeCommands, selectedProvider],
-  );
-  const providerSkills = providerSkillsQuery.data?.skills ?? EMPTY_PROVIDER_SKILLS;
+
+    return (
+      branchesQuery.data?.branches.find(
+        (branch) =>
+          branch.current === true &&
+          (branch.worktreePath === null ||
+            branch.worktreePath === undefined ||
+            branch.worktreePath === activeProject?.cwd),
+      )?.name ?? null
+    );
+  }, [activeProject?.cwd, branchesQuery.data?.branches, gitStatusQuery.data]);
+  const settledThreadBranchMismatch = resolveSettledThreadBranchMismatch({
+    isSettled:
+      activeThread?.settledAt != null &&
+      settledThreadBranchWarningDismissedThreadId !== activeThread.id,
+    isLocalWorkspace: !isGroupContainer && resolvedThreadWorktreePath === null,
+    threadBranch: settledThreadBranchAtActivation,
+    currentBranch: currentActiveGitBranch,
+  });
+
   const selectedModelCaps = useMemo(
     () => getModelCapabilities(selectedProvider, selectedModel),
     [selectedModel, selectedProvider],
   );
   const supportsFastSlashCommand = selectedModelCaps.supportsFastMode;
   const currentProviderModelOptions = composerModelOptions?.[selectedProvider];
+  const { isEffortPreviewOpen, cycleEffort, dismissEffortPreview } = useComposerEffortCycle({
+    threadId,
+    provider: selectedProvider,
+    providerInstanceId: selectedProviderInstanceId,
+    model: selectedModel,
+    runtimeModel: selectedRuntimeModel,
+    modelOptions: currentProviderModelOptions,
+    prompt,
+  });
+  const isComposerModelEffortPickerOpen =
+    isModelPickerOpen || isTraitsPickerOpen || isEffortPreviewOpen;
   const fastModeEnabled =
     supportsFastSlashCommand &&
     (currentProviderModelOptions as { fastMode?: boolean } | undefined)?.fastMode === true;
@@ -3632,25 +2801,60 @@ export default function ChatView({
       selectedMentionCount: selectedComposerMentions.length,
       interactionMode,
     });
+  const sideSlashCommandContext = {
+    imageCount: composerImages.length,
+    terminalContextCount: composerTerminalContexts.length,
+    selectedSkillCount: selectedComposerSkills.length,
+    selectedMentionCount: selectedComposerMentions.length,
+    interactionMode,
+    isSidechat: activeThread ? isSidechatThread(activeThread) : false,
+  } as const;
+  const canExecuteSideCommand =
+    isServerThread &&
+    activeThread !== undefined &&
+    canExecuteSideSlashCommand(sideSlashCommandContext);
   const canOfferSideCommand =
     isServerThread &&
     activeThread !== undefined &&
     canOfferSideSlashCommand({
       prompt: composerPromptWithoutActiveSlashTrigger,
-      imageCount: composerImages.length,
-      terminalContextCount: composerTerminalContexts.length,
-      selectedSkillCount: selectedComposerSkills.length,
-      selectedMentionCount: selectedComposerMentions.length,
-      interactionMode,
-      isSidechat: Boolean(activeThread.sidechatSourceThreadId),
+      ...sideSlashCommandContext,
     });
-  // Export is hidden while the thread is running so archives cannot capture a
-  // partial assistant response. Same shared predicate as the server's 409
-  // guard, so the composer and the export route cannot drift.
+  // Export is hidden while running so archives cannot capture a partial response; same predicate as the server's 409 guard.
   const canOfferExportCommand =
     isServerThread &&
     activeThread !== undefined &&
     threadExportBlockedReason(activeThread) === null;
+  // Dock sidechats (the canvas's own chat among them) have no dock to open a design beside.
+  // Lattice has no Synara account to unlock a design with, so the embed never offers /design.
+  const canOfferDesignCommand =
+    designCanvasAccess !== "pending" && !hideHeader && !isSynaraEmbedMode();
+  // Connectors are mentionable only where the session receives them.
+  const connectorsMentionable =
+    MCP_CONNECTORS_ON && providerSupportsMcpConnectors(selectedProvider);
+  const connectorsQuery = useQuery({
+    ...mcpConnectorsQueryOptions(),
+    enabled: connectorsMentionable,
+  });
+  const mentionableConnectors = useMemo(
+    () =>
+      connectorsMentionable
+        ? (connectorsQuery.data ?? []).filter((connector) => connector.status === "connected")
+        : [],
+    [connectorsMentionable, connectorsQuery.data],
+  );
+  // A sidebar update can touch thousands of mention candidates; subscribe only while the @ menu needs them.
+  const mentionMenuActive = effectiveComposerTriggerKind === "mention";
+  const composerThreadSummaries = useStore(
+    useMemo(
+      () =>
+        mentionMenuActive ? createComposerThreadMentionSourcesSelector() : selectNoThreadSources,
+      [mentionMenuActive],
+    ),
+  );
+  const composerMates = useMatesStore((state) =>
+    mentionMenuActive && state.status === "ready" ? state.data.mates : null,
+  );
   const normalComposerMenuItems = useComposerCommandMenuItems({
     composerTrigger: effectiveComposerTrigger,
     provider: selectedProvider,
@@ -3661,7 +2865,7 @@ export default function ChatView({
     searchableModelOptions,
     supportsFastSlashCommand,
     canOfferCompactCommand:
-      supportsThreadCompaction(providerComposerCapabilitiesQuery.data) &&
+      canCompactThread &&
       isServerThread &&
       activeThread?.session !== null &&
       activeThread?.session?.status !== "closed",
@@ -3669,12 +2873,18 @@ export default function ChatView({
     canOfferForkCommand,
     canOfferSideCommand,
     canOfferExportCommand,
+    canOfferDesignCommand,
+    providerArtifacts,
     dynamicAgents,
     threadMentionSources: {
       threads: composerThreadSummaries,
-      projects: composerThreadProjects,
+      projects: threadProjects,
       currentThreadId: threadId,
+      ...(isEmbed ? { scopeProjectId: activeProjectId } : {}),
     },
+    paperMentionSources: latticePaperLibrary?.papers ?? EMPTY_LATTICE_PAPER_MENTIONS,
+    connectors: mentionableConnectors,
+    mates: composerMates,
   });
   const composerMenuItems = useMemo(() => {
     if (composerCommandPicker === "fork-target") {
@@ -3683,18 +2893,18 @@ export default function ChatView({
           id: "fork-target:worktree",
           type: "fork-target" as const,
           target: "worktree" as const,
-          label: "Fork Into New Worktree",
-          description: "Continue in a new worktree",
+          label: FORK_THREAD_TARGET_LABELS.worktree,
+          description: t("chat:continueInANewWorktree"),
         },
         {
           id: "fork-target:local",
           type: "fork-target" as const,
           target: "local" as const,
-          label: "Fork Into Local",
+          label: FORK_THREAD_TARGET_LABELS.local,
           description:
             activeThread?.worktreePath || activeThread?.envMode === "worktree"
-              ? "Continue in this local worktree"
-              : "Continue in the current local thread",
+              ? t("chat:continueInThisLocalWorktree")
+              : t("chat:continueInTheCurrentLocalThread"),
         },
       ];
     }
@@ -3704,15 +2914,15 @@ export default function ChatView({
           id: "review-target:changes",
           type: "review-target" as const,
           target: "changes" as const,
-          label: "Review Uncommitted Changes",
-          description: "Review local uncommitted changes",
+          label: t("lattice:reviewUncommittedChanges"),
+          description: t("chat:reviewLocalUncommittedChanges"),
         },
         {
           id: "review-target:base-branch",
           type: "review-target" as const,
           target: "base-branch" as const,
-          label: "Review Against Base Branch",
-          description: "Review the current branch diff against its base",
+          label: t("lattice:reviewAgainstBaseBranch"),
+          description: t("chat:reviewTheCurrentBranchDiffAgainstItsBase"),
         },
       ];
     }
@@ -3722,9 +2932,13 @@ export default function ChatView({
     activeThread?.envMode,
     activeThread?.worktreePath,
     composerCommandPicker,
+    t,
     normalComposerMenuItems,
+    t,
   ]);
   const composerMenuOpen = Boolean(composerTrigger || composerCommandPicker);
+  const composerExtrasPanelOpen = isComposerExtrasPanelOpen && !composerMenuOpen;
+  const composerOverlayOpen = composerMenuOpen || composerExtrasPanelOpen;
   const activeComposerMenuItem = useMemo(
     () =>
       composerMenuItems.find((item) => item.id === composerHighlightedItemId) ??
@@ -3737,7 +2951,14 @@ export default function ChatView({
     composerMenuOpenRef.current = composerMenuOpen;
     composerMenuItemsRef.current = composerMenuItems;
     activeComposerMenuItemRef.current = activeComposerMenuItem;
-  }, [composerMenuOpen, composerMenuItems, activeComposerMenuItem]);
+  }, [
+    composerMenuOpenRef,
+    composerMenuItemsRef,
+    activeComposerMenuItemRef,
+    composerMenuOpen,
+    composerMenuItems,
+    activeComposerMenuItem,
+  ]);
   const nonPersistedComposerImageIdSet = useMemo(() => {
     const durableBlobIds = new Set(
       durablyPersistedComposerImageIds
@@ -3748,110 +2969,35 @@ export default function ChatView({
   }, [durablyPersistedComposerImageIds, nonPersistedComposerImageIds]);
   const keybindings = serverConfigQuery.data?.keybindings ?? EMPTY_KEYBINDINGS;
   const availableEditors = serverConfigQuery.data?.availableEditors ?? EMPTY_AVAILABLE_EDITORS;
-  const rememberCustomBinaryPathForDispatch = useCallback(
-    (input: {
-      threadId: Thread["id"];
-      provider: ProviderKind;
-      providerOptions: ProviderStartOptions | undefined;
-    }) => {
-      const pendingKey = getThreadProviderCustomBinaryPathKey(input.threadId, input.provider);
-      const customBinaryPath = getProviderStartOptionsCustomBinaryPath(
-        input.providerOptions,
-        input.provider,
-      );
-      if (!customBinaryPath) {
-        pendingCustomBinaryPathsByThreadProviderRef.current.delete(pendingKey);
-        return;
-      }
-      pendingCustomBinaryPathsByThreadProviderRef.current.set(pendingKey, customBinaryPath);
-    },
-    [],
-  );
-  useEffect(() => {
-    const provider = activeThread?.session?.provider;
-    if (!activeThread || !provider) {
-      return;
-    }
-
-    const sessionKey = getConfirmedCustomBinarySessionKey(activeThread, provider);
-    if (!sessionKey) {
-      confirmedCustomBinarySessionKeysRef.current.delete(
-        getThreadProviderCustomBinaryPathKey(activeThread.id, provider),
-      );
-      return;
-    }
-    const customBinaryPath =
-      pendingCustomBinaryPathsByThreadProviderRef.current.get(sessionKey) ?? null;
-    if (
-      !shouldConsumePendingCustomBinaryConfirmation({
-        sessionAlreadyChecked: confirmedCustomBinarySessionKeysRef.current.has(sessionKey),
-        pendingCustomBinaryPath: customBinaryPath,
-      })
-    ) {
-      return;
-    }
-    confirmedCustomBinarySessionKeysRef.current.add(sessionKey);
-
-    pendingCustomBinaryPathsByThreadProviderRef.current.delete(sessionKey);
-    if (!customBinaryPath) {
-      return;
-    }
-
-    setConfirmedCustomBinaryPathsByProvider((existing) =>
-      existing[provider] === customBinaryPath
-        ? existing
-        : {
-            ...existing,
-            [provider]: customBinaryPath,
-          },
-    );
-  }, [
+  const { rememberCustomBinaryPathForDispatch, providerStatuses } = useChatProviderStatus({
     activeThread,
-    activeThread?.id,
-    activeThread?.session?.provider,
-    activeThread?.session?.status,
-  ]);
-  // Persist confirmations so a custom binary path that already started a session
-  // stays trusted across restarts, instead of re-showing the availability warning.
-  useEffect(() => {
-    saveConfirmedCustomBinaryPaths(confirmedCustomBinaryPathsByProvider);
-  }, [confirmedCustomBinaryPathsByProvider]);
-  const providerStatuses = useMemo(
+    settings,
+    configuredProviderStatuses: serverConfigQuery.data?.providers,
+  });
+  const activeThreadProvider = activeThread?.modelSelection.provider ?? null;
+  const activeThreadProviderInstanceId =
+    activeThread?.session?.providerInstanceId ?? activeThread?.modelSelection.instanceId;
+  const handoffTargets = useMemo(
     () =>
-      (serverConfigQuery.data?.providers ?? EMPTY_PROVIDER_STATUSES)
-        .map((status) => {
-          const customBinaryPath = getCustomBinaryPathForProvider(settings, status.provider);
-          return normalizeProviderStatusForLocalConfig({
-            provider: status.provider,
-            status,
-            customBinaryPath,
-            confirmedCustomBinaryPath: confirmedCustomBinaryPathsByProvider[status.provider],
-          });
-        })
-        .flatMap((status) => (status ? [status] : [])),
-    [confirmedCustomBinaryPathsByProvider, serverConfigQuery.data?.providers, settings],
-  );
-  const handoffBadgeLabel = useMemo(
-    () => (activeThread ? resolveThreadHandoffBadgeLabel(activeThread) : null),
-    [activeThread],
-  );
-  const handoffBadgeSourceProvider = activeThread?.handoff?.sourceProvider ?? null;
-  const handoffBadgeTargetProvider = activeThread?.handoff
-    ? activeThread.modelSelection.provider
-    : null;
-  const handoffTargetProviders = useMemo(
-    () =>
-      activeThread
-        ? resolveAvailableHandoffTargetProviders(activeThread.modelSelection.provider).filter(
-            (provider) => isProviderUsable(findProviderStatus(providerStatuses, provider)),
-          )
+      activeThreadProvider
+        ? resolveAvailableHandoffTargets({
+            sourceProvider: activeThreadProvider,
+            sourceProviderInstanceId: activeThreadProviderInstanceId,
+            providerInstances,
+            providerStatuses,
+          })
         : [],
-    [activeThread, providerStatuses],
+    [activeThreadProvider, activeThreadProviderInstanceId, providerInstances, providerStatuses],
   );
-  const handoffActionLabel = activeThread ? "Hand off thread" : "Create handoff thread";
+  const sidechatTargetProviders = useMemo(
+    () => [...new Set(handoffTargets.map((target) => target.provider))],
+    [handoffTargets],
+  );
+
+  const handoffActionLabel = activeThread ? t("chat:handOffThread") : t("chat:createHandoffThread");
   const activeProviderStatus = useMemo(
-    () => findProviderStatus(providerStatuses, selectedProvider),
-    [selectedProvider, providerStatuses],
+    () => findProviderStatus(providerStatuses, selectedProvider, selectedProviderInstanceId),
+    [selectedProvider, selectedProviderInstanceId, providerStatuses],
   );
   const activeProviderHealthBannerDismissalKey = useMemo(
     () => getProviderHealthBannerDismissalKey(activeProviderStatus),
@@ -3859,28 +3005,36 @@ export default function ChatView({
   );
   const visibleActiveProviderStatus =
     activeProviderHealthBannerDismissalKey &&
-    dismissedProviderHealthBannerKeys.includes(activeProviderHealthBannerDismissalKey)
+    (dismissedProviderHealthBannerKeys ?? EMPTY_DISMISSED_PROVIDER_HEALTH_BANNERS).includes(
+      activeProviderHealthBannerDismissalKey,
+    )
       ? null
       : activeProviderStatus;
-  const voiceProviderStatus = useMemo(
-    () => findProviderStatus(providerStatuses, "codex"),
-    [providerStatuses],
+  const voiceProviderTarget = useMemo(
+    () =>
+      resolveVoiceTranscriptionTarget({
+        statuses: providerStatuses,
+        providerInstances,
+        selectedProvider,
+        selectedProviderInstanceId,
+      }),
+    [providerInstances, providerStatuses, selectedProvider, selectedProviderInstanceId],
   );
+  const voiceProviderStatus = voiceProviderTarget?.status ?? null;
   const refreshProviderStatuses = useRefreshProviderStatusesNow();
   const activeProjectCwd = activeProject?.cwd ?? null;
-  const activeThreadWorktreePath = isStudioContainer ? null : (activeThread?.worktreePath ?? null);
+  const activeThreadWorktreePath = isGroupContainer ? null : (activeThread?.worktreePath ?? null);
   const hasNativeUserMessages = useMemo(
     () =>
       activeThread?.messages.some(
-        (message) => message.role === "user" && message.source === "native",
+        (message) =>
+          message.role === "user" &&
+          (message.source === "native" || message.source === "async-user-input"),
       ) ?? false,
     [activeThread?.messages],
   );
-  // Left to React Compiler instead of a manual `useMemo`: the hand-written dep array could
-  // not be preserved (the compiler cannot prove `threadWorkspaceCwd` is never mutated), which
-  // bailed the whole component out of compilation. The empty case returns a module-level
-  // constant so its identity is stable no matter how the value is memoized.
-  const terminalRuntimeProjectCwd = isStudioContainer ? threadWorkspaceCwd : activeProjectCwd;
+  // Left to React Compiler: the hand-written dep array could not be preserved (it cannot prove threadWorkspaceCwd is unmutated) and bailed out.
+  const terminalRuntimeProjectCwd = isGroupContainer ? threadWorkspaceCwd : activeProjectCwd;
   const threadTerminalRuntimeEnv = terminalRuntimeProjectCwd
     ? projectScriptRuntimeEnv({
         project: {
@@ -3890,12 +3044,10 @@ export default function ChatView({
       })
     : EMPTY_TERMINAL_RUNTIME_ENV;
   const isGitRepo = resolveGitRepoUiState({
-    isStudioContainer,
+    isGroupContainer,
     queriedIsRepo: branchesQuery.data?.isRepo,
   });
-  // Studio never offers "Initialize Git": its reference folder is ordinary cwd context,
-  // so Git actions appear only when that selected folder is already a repository.
-  const showGitActions = isStudioContainer
+  const showGitActions = isGroupContainer
     ? Boolean(resolvedThreadWorkingDirectory) && isGitRepo
     : !isContainerLandingProject || Boolean(resolvedThreadWorktreePath);
   const repoDiffTotals = useRepoDiffTotals({
@@ -3903,8 +3055,7 @@ export default function ChatView({
     isGitRepo,
     refetchInterval: repoDiffBadgeRefreshIntervalMs,
   });
-  // The composer live strip is turn-scoped; repoDiffTotals can include unrelated
-  // local edits that existed before the active agent turn started.
+  // repoDiffTotals can include local edits that predate the active agent turn.
   const activeTurnLiveDiffState = useMemo(
     () =>
       resolveActiveTurnLiveDiffState({
@@ -3914,34 +3065,8 @@ export default function ChatView({
       }),
     [activeLatestTurn?.turnId, turnDiffSummaries, workLogEntries],
   );
-  const splitTerminalShortcutLabel = useMemo(
-    () =>
-      shortcutLabelForCommand(keybindings, "terminal.splitRight") ??
-      shortcutLabelForCommand(keybindings, "terminal.split"),
-    [keybindings],
-  );
-  const splitTerminalDownShortcutLabel = useMemo(
-    () => shortcutLabelForCommand(keybindings, "terminal.splitDown"),
-    [keybindings],
-  );
-  const newTerminalShortcutLabel = useMemo(
-    () => shortcutLabelForCommand(keybindings, "terminal.new"),
-    [keybindings],
-  );
-  const closeTerminalShortcutLabel = useMemo(
-    () => shortcutLabelForCommand(keybindings, "terminal.close"),
-    [keybindings],
-  );
-  const closeWorkspaceShortcutLabel = useMemo(
-    () => shortcutLabelForCommand(keybindings, "terminal.workspace.closeActive"),
-    [keybindings],
-  );
   const diffPanelShortcutLabel = useMemo(
     () => shortcutLabelForCommand(keybindings, "diff.toggle"),
-    [keybindings],
-  );
-  const chatSplitShortcutLabel = useMemo(
-    () => shortcutLabelForCommand(keybindings, "chat.split"),
     [keybindings],
   );
   const modelPickerShortcutLabel = useMemo(
@@ -3955,10 +3080,6 @@ export default function ChatView({
         altKey: false,
         modKey: true,
       }),
-    [keybindings],
-  );
-  const traitsPickerShortcutLabel = useMemo(
-    () => shortcutLabelForCommand(keybindings, "traitsPicker.toggle"),
     [keybindings],
   );
   const onToggleDiff = useCallback(() => {
@@ -4002,9 +3123,9 @@ export default function ChatView({
       void api?.browser.open({ threadId, initialUrl: url }).catch((error) => {
         toastManager.add({
           type: "error",
-          title: "Could not open repository",
+          title: t("chat:couldNotOpenRepository"),
           description:
-            error instanceof Error ? error.message : "The in-app browser could not open GitHub.",
+            error instanceof Error ? error.message : t("chat:theInAppBrowserCouldNotOpenGitHub"),
         });
       });
       if (onOpenBrowserUrl) {
@@ -4021,8 +3142,57 @@ export default function ChatView({
         }),
       });
     },
-    [navigate, onOpenBrowserUrl, threadId],
+    [navigate, onOpenBrowserUrl, threadId, t],
   );
+  // Left to the React Compiler to memoize: manual hooks here cannot be preserved.
+  const openRightDockPane = useRightDockStore((store) => store.openPane);
+  const sidechatHostThreadId = hideHeader ? (activeThread?.sidechatSourceThreadId ?? null) : null;
+  const opensPullRequestInCodeReview = hideHeader && standaloneSidechatContext !== null;
+  const openLinkInBrowser = hideHeader ? openExternalLink : openBrowserUrl;
+  const openGitHubItemLink = (url: string) => {
+    const item = parseGitHubItemUrl(url);
+    if (!item || !activeProjectId) {
+      openLinkInBrowser(url);
+      return;
+    }
+    const { kind, repository, number } = item;
+    void queryClient.fetchQuery(gitGithubRepositoryQueryOptions(gitBranchSourceCwd)).then(
+      (result) => {
+        const belongsToProject = result.repositories.some(
+          (candidate) => candidate.nameWithOwner.toLowerCase() === repository.toLowerCase(),
+        );
+        if (!belongsToProject) {
+          openLinkInBrowser(url);
+          return;
+        }
+        if (kind === "issue" || opensPullRequestInCodeReview) {
+          void navigate({
+            to: "/pull-requests",
+            search: {
+              kind,
+              selectedProjectId: activeProjectId,
+              selectedRepo: repository,
+              number,
+            },
+          });
+          return;
+        }
+        openRightDockPane(sidechatHostThreadId ?? threadId, {
+          kind: "pullRequest",
+          pullRequestProjectId: activeProjectId,
+          pullRequestRepository: repository,
+          pullRequestNumber: number,
+          pullRequestInitialTab: "summary",
+        });
+      },
+      () => openLinkInBrowser(url),
+    );
+  };
+  const chatLinkActions: ChatLinkActions = {
+    openInBrowserPanel: openLinkInBrowser,
+    openGitHubItem: openGitHubItemLink,
+    githubLinkOpenTarget: settings.githubLinkOpenTarget,
+  };
 
   const envLocked = Boolean(
     activeThread &&
@@ -4036,45 +3206,9 @@ export default function ChatView({
     threadEntryPoint: terminalState.entryPoint,
     terminalWorkspaceTerminalTabActive,
   });
-  // Terminal-only threads should not pay to mount the hidden chat/composer pane.
   const shouldRenderChatPaneContent = !(
     terminalWorkspaceTerminalTabActive && terminalState.workspaceLayout === "terminal-only"
   );
-  const secondaryChromeThreadId = activeThread?.id ?? threadId;
-  const shouldDeferSecondaryChrome =
-    activeThread !== undefined && !isCenteredEmptyLanding && !terminalWorkspaceTerminalTabActive;
-  const [secondaryChromeState, setSecondaryChromeState] = useState(() => ({
-    threadId: secondaryChromeThreadId,
-    ready: true,
-  }));
-  const secondaryChromeReady =
-    !shouldDeferSecondaryChrome ||
-    (secondaryChromeState.threadId === secondaryChromeThreadId && secondaryChromeState.ready);
-
-  useEffect(() => {
-    if (!shouldDeferSecondaryChrome) {
-      setSecondaryChromeState((current) =>
-        current.threadId === secondaryChromeThreadId && current.ready
-          ? current
-          : { threadId: secondaryChromeThreadId, ready: true },
-      );
-      return;
-    }
-
-    setSecondaryChromeState({
-      threadId: secondaryChromeThreadId,
-      ready: false,
-    });
-    const frame = window.requestAnimationFrame(() => {
-      setSecondaryChromeState({
-        threadId: secondaryChromeThreadId,
-        ready: true,
-      });
-    });
-    return () => {
-      window.cancelAnimationFrame(frame);
-    };
-  }, [secondaryChromeThreadId, shouldDeferSecondaryChrome]);
   const setThreadError = useCallback(
     (targetThreadId: ThreadId | null, error: string | null) => {
       if (!targetThreadId) return;
@@ -4092,7 +3226,7 @@ export default function ChatView({
         };
       });
     },
-    [setStoreThreadError],
+    [setLocalDraftErrorsByThreadId, setStoreThreadError],
   );
   const composerImageAttachmentCount = useCallback(
     () =>
@@ -4119,35 +3253,62 @@ export default function ChatView({
     onError: setComposerImagePreparationError,
   });
 
-  const focusComposer = useCallback(() => {
-    // Secondary chrome is deferred during thread switches; replay focus once it
-    // mounts. A disabled editor (dispatch connecting, pending approval) cannot
-    // take focus either, so keep the request pending until it re-enables.
+  const resolveComposerFocusTarget = useCallback(() => {
+    const focused = document.activeElement;
+    if (
+      focused instanceof HTMLElement &&
+      focused.closest('[role="menu"], [role="listbox"], [role="dialog"], [aria-expanded="true"]')
+    ) {
+      return "owned-elsewhere" as const;
+    }
+    // Never ask the renderer to focus while another app owns the desktop; on macOS that can activate Synara and switch Spaces.
     const editor = composerEditorRef.current;
-    if (!secondaryChromeReady || !editor || isComposerEditorDisabled) {
+    if (
+      !editor ||
+      !canApplyComposerFocus({
+        windowHasFocus: document.hasFocus(),
+        editorAvailable: true,
+        editorDisabled: isComposerEditorDisabled,
+      })
+    ) {
+      return null;
+    }
+    return editor;
+  }, [composerEditorRef, isComposerEditorDisabled]);
+  const focusComposer = useCallback(() => {
+    const target = resolveComposerFocusTarget();
+    if (target === "owned-elsewhere") {
+      pendingComposerFocusRef.current = false;
+      return;
+    }
+    if (!target) {
       pendingComposerFocusRef.current = true;
       return;
     }
     pendingComposerFocusRef.current = false;
-    editor.focusAtEnd();
-  }, [secondaryChromeReady, isComposerEditorDisabled]);
+    target.focusAtEnd();
+  }, [pendingComposerFocusRef, resolveComposerFocusTarget]);
   const toggleComposerFocus = useCallback(() => {
     const editor = composerEditorRef.current;
-    if (secondaryChromeReady && editor?.isFocused()) {
+    if (editor?.isFocused()) {
       pendingComposerFocusRef.current = false;
       editor.blur();
       return;
     }
     focusComposer();
-  }, [focusComposer, secondaryChromeReady]);
+  }, [composerEditorRef, pendingComposerFocusRef, focusComposer]);
   const scheduleComposerFocus = useCallback(() => {
     pendingComposerFocusRef.current = true;
     window.requestAnimationFrame(() => {
       focusComposer();
     });
-  }, [focusComposer]);
-  // External panels (diff headers, file explorer, preview) bump this nonce after
-  // inserting a reference so the composer visibly receives the text.
+  }, [pendingComposerFocusRef, focusComposer]);
+  const { change: handleComputerControlModeChange, sequence: computerControlChangeSequence } =
+    useComputerControlModeChange({
+      threadId,
+      setMode: setComposerDraftComputerControlMode,
+      focusComposer: scheduleComposerFocus,
+    });
   const composerFocusRequestNonce = useComposerFocusRequestStore(
     (store) => store.requestsByThreadId[threadId] ?? 0,
   );
@@ -4157,27 +3318,65 @@ export default function ChatView({
     }
   }, [composerFocusRequestNonce, scheduleComposerFocus]);
   useEffect(() => {
-    if (!secondaryChromeReady || !pendingComposerFocusRef.current) return;
+    if (!pendingComposerFocusRef.current) return;
     const frame = window.requestAnimationFrame(() => {
       focusComposer();
     });
     return () => {
       window.cancelAnimationFrame(frame);
     };
-  }, [focusComposer, secondaryChromeReady, secondaryChromeThreadId]);
-  // Keep the two composer picker menus mutually exclusive so shortcuts always open one surface.
-  const handleModelPickerOpenChange = useCallback((open: boolean) => {
-    setIsModelPickerOpen(open);
-    if (open) {
-      setIsTraitsPickerOpen(false);
-    }
-  }, []);
-  const handleTraitsPickerOpenChange = useCallback((open: boolean) => {
-    setIsTraitsPickerOpen(open);
-    if (open) {
-      setIsModelPickerOpen(false);
-    }
-  }, []);
+  }, [pendingComposerFocusRef, focusComposer, threadId]);
+  useEffect(() => {
+    let pendingFrame: number | null = null;
+    const handleWindowFocus = () => {
+      if (!pendingComposerFocusRef.current) return;
+      if (pendingFrame !== null) window.cancelAnimationFrame(pendingFrame);
+      pendingFrame = window.requestAnimationFrame(() => {
+        pendingFrame = null;
+        if (!pendingComposerFocusRef.current) return;
+        const activeElement = document.activeElement;
+        if (
+          document.hasFocus() &&
+          activeElement &&
+          activeElement !== document.body &&
+          activeElement !== document.documentElement
+        ) {
+          pendingComposerFocusRef.current = false;
+          return;
+        }
+        focusComposer();
+      });
+    };
+    window.addEventListener("focus", handleWindowFocus);
+    return () => {
+      window.removeEventListener("focus", handleWindowFocus);
+      if (pendingFrame !== null) window.cancelAnimationFrame(pendingFrame);
+    };
+  }, [pendingComposerFocusRef, focusComposer]);
+  const handleModelPickerOpenChange = useCallback(
+    (open: boolean) => {
+      dismissEffortPreview();
+      setIsModelPickerOpen(open);
+      if (open) {
+        setIsTraitsPickerOpen(false);
+      }
+    },
+    [dismissEffortPreview, setIsModelPickerOpen, setIsTraitsPickerOpen],
+  );
+  const handleOpenRecoveryModelPicker = useCallback(
+    () => handleModelPickerOpenChange(true),
+    [handleModelPickerOpenChange],
+  );
+  const handleTraitsPickerOpenChange = useCallback(
+    (open: boolean) => {
+      dismissEffortPreview();
+      setIsTraitsPickerOpen(open);
+      if (open) {
+        setIsModelPickerOpen(false);
+      }
+    },
+    [dismissEffortPreview, setIsModelPickerOpen, setIsTraitsPickerOpen],
+  );
   const appendVoiceTranscriptToComposer = useCallback(
     (transcript: string) => {
       const nextPrompt = appendVoiceTranscriptToPrompt(promptRef.current, transcript);
@@ -4191,10 +3390,12 @@ export default function ChatView({
       setComposerTrigger(detectComposerTrigger(nextPrompt, nextPrompt.length));
       scheduleComposerFocus();
     },
-    [scheduleComposerFocus, setPrompt],
+    [promptRef, setComposerCursor, setComposerTrigger, scheduleComposerFocus, setPrompt],
   );
   const {
     isVoiceRecording,
+    isVoiceStarting,
+    isVoiceWaitingForAudio,
     isVoiceTranscribing,
     voiceWaveformLevels,
     voiceRecordingDurationLabel,
@@ -4207,16 +3408,28 @@ export default function ChatView({
     activeThreadId: activeThread?.id ?? null,
     threadId,
     selectedProvider,
+    selectedProviderInstanceId,
+    voiceProviderInstanceId: voiceProviderTarget?.instanceId ?? "codex",
     activeProviderStatus: voiceProviderStatus,
     pendingUserInputCount: pendingUserInputs.length,
     onTranscriptReady: appendVoiceTranscriptToComposer,
     refreshVoiceStatus: refreshProviderStatuses,
     actionArmDelayMs: VOICE_RECORDER_ACTION_ARM_DELAY_MS,
     failureCopy: {
-      transcriptionFailedTitle: "Couldn't transcribe voice note",
+      transcriptionFailedTitle: t("lattice:couldnTTranscribeVoiceNote"),
     },
     onGuardWarning: warnVoiceGuard,
   });
+  const [composerAutoSendRequest, setComposerAutoSendRequest] = useState(0);
+  const finishComposerVoiceRecordingFromEnter = useCallback(() => {
+    const autoSend = settings.voiceEnterBehavior === "send";
+    const promptBeforeTranscript = promptRef.current;
+    void submitComposerVoiceRecording().then((transcribed) => {
+      if (autoSend && transcribed && promptRef.current !== promptBeforeTranscript) {
+        setComposerAutoSendRequest((current) => current + 1);
+      }
+    });
+  }, [promptRef, settings.voiceEnterBehavior, submitComposerVoiceRecording]);
   const addTerminalContextToDraft = useCallback(
     (selection: TerminalContextSelection) => {
       if (!activeThreadId) {
@@ -4260,6 +3473,10 @@ export default function ChatView({
       });
     },
     [
+      promptRef,
+      setComposerCursor,
+      setComposerTrigger,
+      composerEditorRef,
       activeThreadId,
       composerCursor,
       composerTerminalContexts,
@@ -4267,27 +3484,23 @@ export default function ChatView({
       insertComposerDraftTerminalContext,
     ],
   );
-  // Terminal-only workspaces intentionally have no mounted composer. Do not
-  // publish a global-looking action with nowhere to insert the selection.
   const canAddTerminalContextToChat = activeThread !== undefined && shouldRenderChatPaneContent;
-  // Keep the published capability stable while cursor and draft state change;
-  // dock terminals should not rerender for ordinary composer edits.
   const addTerminalContextToDraftRef = useRef(addTerminalContextToDraft);
   useLayoutEffect(() => {
     addTerminalContextToDraftRef.current = addTerminalContextToDraft;
-  }, [addTerminalContextToDraft]);
-  const addRegisteredTerminalContextToDraft = useCallback((selection: TerminalContextSelection) => {
-    addTerminalContextToDraftRef.current(selection);
-  }, []);
+  }, [addTerminalContextToDraftRef, addTerminalContextToDraft]);
+  const addRegisteredTerminalContextToDraft = useCallback(
+    (selection: TerminalContextSelection) => {
+      addTerminalContextToDraftRef.current(selection);
+    },
+    [addTerminalContextToDraftRef],
+  );
   useLayoutEffect(() => {
     if (!canAddTerminalContextToChat) {
       return;
     }
     return registerTerminalContextComposerTarget(paneScopeId, addRegisteredTerminalContextToDraft);
   }, [addRegisteredTerminalContextToDraft, canAddTerminalContextToChat, paneScopeId]);
-  // Collapse an oversized paste into an attachment card above the composer instead
-  // of flooding the editor with raw text. The card holds the full content until the
-  // user sends or clicks "Show in text field".
   const addPastedTextToDraft = useCallback(
     (text: string) => {
       if (!activeThread) {
@@ -4304,26 +3517,31 @@ export default function ChatView({
     },
     [activeThread, addComposerDraftPastedTexts, discardPromptHistoryNavigationForComposerMutation],
   );
-  // The terminal's panel toggle mirrors the right dock's collapse control: it shows
-  // or hides the side panel only when this thread already has a pane to show.
   const rightDockOpen = useRightDockStore((store) => selectRightDockState(threadId)(store).open);
   const isMobileViewport = useIsMobile();
-  // Temporary threads are visually identical to regular chats — they use the same
-  // Environment panel + header controls. "Temporary" is purely a sidebar badge +
-  // auto-delete-on-leave concern, never a stripped-down chat UI.
-  const environmentEnabled = !isEditorRail;
-  const environmentUsesFloatingOverlay =
+  const [mainContentElement, setMainContentElement] = useState<HTMLDivElement | null>(null);
+  const [isNarrowChatColumn, setIsNarrowChatColumn] = useState(false);
+  useLayoutEffect(() => {
+    if (!mainContentElement) return;
+    const update = () => {
+      const width = mainContentElement.clientWidth;
+      setIsNarrowChatColumn(width > 0 && width < ENVIRONMENT_DOCKED_MIN_COLUMN_WIDTH_PX);
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(mainContentElement);
+    return () => observer.disconnect();
+  }, [mainContentElement]);
+  const isConstrainedChatLayout =
     isTerminalEnvironmentContext || isMobileViewport || rightDockOpen || surfaceMode === "split";
+  const environmentUsesFloatingOverlay = isConstrainedChatLayout || isNarrowChatColumn;
   const environmentDefaultOpen = resolveDefaultEnvironmentPanelOpen({
     environmentEnabled,
     isCenteredEmptyLanding,
     isTerminalPrimarySurface,
-    isConstrainedChatLayout: environmentUsesFloatingOverlay,
+    isConstrainedChatLayout,
     settingsDefaultOpen: settings.environmentPanelDefaultOpen,
   });
-  // Every close (header toggle or panel action click) stores the cross-chat preference,
-  // so a dismissed panel stays closed when switching threads until it is toggled back on.
-  // The same toggle also persists to settings so the preference survives reloads.
   const [environmentPanelPreferenceOpen, setEnvironmentPanelPreferenceOpen] = useState<
     boolean | null
   >(null);
@@ -4335,9 +3553,7 @@ export default function ChatView({
         updateSettings({ environmentPanelDefaultOpen: update.settingsDefaultOpen });
       }
     },
-    // The state setter is stable, so listing it changes nothing at runtime — but React
-    // Compiler infers it as a dependency here and refuses to compile the component when the
-    // hand-written array omits it.
+    // The setter is stable, but React Compiler infers it as a dependency and refuses to compile when the hand-written array omits it.
     [setEnvironmentPanelPreferenceOpen, updateSettings],
   );
   const setEnvironmentPanelOpenPreference = useCallback(
@@ -4356,6 +3572,43 @@ export default function ChatView({
     environmentEnabled,
     environmentPanelOpen,
   });
+  const projectPanelEnabled = resolveProjectPanelEnabled({
+    environmentEnabled,
+    isGroupContainer: isGroupContainer && !isMateHub,
+  });
+  const { auxiliarySurface, chooseAuxiliarySurface, setGroupPanelClosed } = useAuxiliarySurface({
+    projectId: activeProjectId,
+    projectPanelEnabled,
+    environmentPanelVisible,
+  });
+  const setEnvironmentFromAuxiliary = useCallback(
+    (open: boolean) => {
+      chooseAuxiliarySurface(open ? "environment" : null);
+      setEnvironmentPanelOpenPreference(open);
+    },
+    [chooseAuxiliarySurface, setEnvironmentPanelOpenPreference],
+  );
+  const setProjectFromAuxiliary = useCallback(
+    (open: boolean) => {
+      chooseAuxiliarySurface(open ? "project" : null);
+      setGroupPanelClosed(!open);
+      if (open) {
+        closeEnvironmentPanelAfterAction();
+      }
+    },
+    [chooseAuxiliarySurface, setGroupPanelClosed, closeEnvironmentPanelAfterAction],
+  );
+  const libraryReturnHub = useRef<ProjectId | null>(null);
+  const [activityVisit, setActivityVisit] = useState(0);
+  const setLibraryFromAuxiliary = useCallback(
+    (open: boolean) => {
+      chooseAuxiliarySurface(open ? "library" : null);
+      if (open) {
+        closeEnvironmentPanelAfterAction();
+      }
+    },
+    [chooseAuxiliarySurface, closeEnvironmentPanelAfterAction],
+  );
   const githubRepositoryQuery = useQuery(
     gitGithubRepositoryQueryOptions(gitBranchSourceCwd, environmentPanelVisible),
   );
@@ -4366,211 +3619,57 @@ export default function ChatView({
     latestTurnSettled,
     codexHomePath: settings.codexHomePath || null,
     providerOptions: providerOptionsForDispatch ?? null,
-  });
-  const hasRightDockPanes = useRightDockStore(
-    (store) => selectRightDockState(threadId)(store).panes.length > 0,
-  );
-  const setRightDockOpen = useRightDockStore((store) => store.setDockOpen);
-  const toggleRightDock = useCallback(() => {
-    setRightDockOpen(threadId, !rightDockOpen);
-  }, [rightDockOpen, setRightDockOpen, threadId]);
-  const terminalDrawerProps = useMemo(
-    () => ({
-      threadId,
-      onTogglePanel: hasRightDockPanes ? toggleRightDock : undefined,
-      isPanelOpen: hasRightDockPanes ? rightDockOpen : undefined,
-      cwd: gitCwd ?? activeProject?.cwd ?? "",
-      runtimeEnv: threadTerminalRuntimeEnv,
-      height: terminalState.terminalHeight,
-      terminalIds: terminalState.terminalIds,
-      terminalLabelsById: terminalState.terminalLabelsById,
-      terminalTitleOverridesById: terminalState.terminalTitleOverridesById,
-      terminalCliKindsById: terminalState.terminalCliKindsById,
-      terminalAttentionStatesById: terminalState.terminalAttentionStatesById ?? {},
-      runningTerminalIds: terminalState.runningTerminalIds,
-      activeTerminalId: terminalState.activeTerminalId,
-      terminalGroups: terminalState.terminalGroups,
-      activeTerminalGroupId: terminalState.activeTerminalGroupId,
-      focusRequestId: terminalFocusRequestId,
-      onSplitTerminal: splitTerminalRight,
-      onSplitTerminalDown: splitTerminalDown,
-      onNewTerminal: createNewTerminal,
-      onNewTerminalTab: createNewTerminalTab,
-      onMoveTerminalToGroup: moveTerminalToNewGroup,
-      splitShortcutLabel: splitTerminalShortcutLabel ?? undefined,
-      splitDownShortcutLabel: splitTerminalDownShortcutLabel ?? undefined,
-      newShortcutLabel: newTerminalShortcutLabel ?? undefined,
-      closeShortcutLabel: closeTerminalShortcutLabel ?? undefined,
-      workspaceCloseShortcutLabel: closeWorkspaceShortcutLabel ?? undefined,
-      onActiveTerminalChange: activateTerminal,
-      onCloseTerminal: closeTerminal,
-      onTerminalSessionExited: handleTerminalSessionExited,
-      onCloseTerminalGroup: (groupId: string) => {
-        if (!activeThreadId) return;
-        storeCloseTerminalGroup(activeThreadId, groupId);
-      },
-      onHeightChange: setTerminalHeight,
-      onResizeTerminalSplit: (groupId: string, splitId: string, weights: number[]) => {
-        if (!activeThreadId) return;
-        storeResizeTerminalSplit(activeThreadId, groupId, splitId, weights);
-      },
-      onTerminalMetadataChange: (
-        terminalId: string,
-        metadata: {
-          cliKind: "codex" | "claude" | "antigravity" | null;
-          label: string;
-        },
-      ) => {
-        if (!activeThreadId) return;
-        storeSetTerminalMetadata(activeThreadId, terminalId, metadata);
-      },
-      onTerminalActivityChange: (
-        terminalId: string,
-        activity: {
-          hasRunningSubprocess: boolean;
-          agentState: "running" | "attention" | "review" | null;
-        },
-      ) => {
-        if (!activeThreadId) return;
-        storeSetTerminalActivity(activeThreadId, terminalId, activity);
-      },
-      ...(canAddTerminalContextToChat ? { onAddTerminalContext: addTerminalContextToDraft } : {}),
+    textGenerationModelSelection: resolveAuxiliaryTextGenerationSelection({
+      provider: selectedProvider,
+      modelSelection: selectedModelSelection,
     }),
-    [
-      activeProject?.cwd,
-      activateTerminal,
-      addTerminalContextToDraft,
-      closeTerminal,
-      handleTerminalSessionExited,
-      closeTerminalShortcutLabel,
-      closeWorkspaceShortcutLabel,
-      createNewTerminal,
-      createNewTerminalTab,
-      moveTerminalToNewGroup,
-      gitCwd,
-      activeThreadId,
-      newTerminalShortcutLabel,
-      setTerminalHeight,
-      splitTerminalRight,
-      splitTerminalDown,
-      splitTerminalShortcutLabel,
-      splitTerminalDownShortcutLabel,
-      storeCloseTerminalGroup,
-      storeResizeTerminalSplit,
-      storeSetTerminalActivity,
-      storeSetTerminalMetadata,
-      terminalFocusRequestId,
-      terminalState.activeTerminalGroupId,
-      terminalState.activeTerminalId,
-      terminalState.terminalAttentionStatesById,
-      terminalState.terminalCliKindsById,
-      terminalState.terminalGroups,
-      terminalState.terminalHeight,
-      terminalState.terminalIds,
-      terminalState.terminalLabelsById,
-      terminalState.terminalTitleOverridesById,
-      terminalState.runningTerminalIds,
-      threadId,
-      threadTerminalRuntimeEnv,
-      toggleRightDock,
-      rightDockOpen,
-      hasRightDockPanes,
-      canAddTerminalContextToChat,
-    ],
-  );
-  const runProjectScript = useCallback(
-    async (
-      script: ProjectScript,
-      options?: ProjectScriptRunOptions,
-    ): Promise<ProjectScriptRunResult | null> => {
-      const api = readNativeApi();
-      if (!api || !activeThreadId || !activeProject || !activeThread) return null;
-      if (options?.rememberAsLastInvoked !== false) {
-        setLastInvokedScriptByProjectId((current) => {
-          if (current[activeProject.id] === script.id) return current;
-          return { ...current, [activeProject.id]: script.id };
-        });
-      }
-      const targetCwd = options?.cwd ?? gitCwd ?? activeProject.cwd;
-      const baseTerminalId =
-        terminalState.activeTerminalId ||
-        terminalState.terminalIds[0] ||
-        DEFAULT_THREAD_TERMINAL_ID;
-      const { shouldCreateNewTerminal, terminalId: targetTerminalId } =
-        resolveProjectScriptTerminalTarget({
-          baseTerminalId,
-          createTerminalId: randomTerminalId,
-          hasRunningTerminal: terminalState.runningTerminalIds.length > 0,
-          preferNewTerminal: options?.preferNewTerminal,
-          terminalOpen: terminalState.terminalOpen,
-        });
-
-      setTerminalOpen(true);
-      if (shouldCreateNewTerminal) {
-        storeNewTerminal(activeThreadId, targetTerminalId);
-      } else {
-        storeSetActiveTerminal(activeThreadId, targetTerminalId);
-      }
-      requestTerminalFocus();
-
-      // Nested function so the `try` body holds no value blocks — see the comment on
-      // `deleteEmptyTerminalThread` above for why React Compiler requires this shape.
-      const runScriptInTargetTerminal = async () => {
-        const { metadata } = await runProjectCommandInTerminal({
-          api,
-          threadId: activeThreadId,
-          terminalId: targetTerminalId,
-          project: {
-            cwd: isStudioContainer ? targetCwd : activeProject.cwd,
-          },
-          cwd: targetCwd,
-          command: script.command,
-          worktreePath: options?.worktreePath ?? activeThread.worktreePath ?? null,
-          ...(options?.env ? { env: options.env } : {}),
-        });
-        if (metadata) {
-          storeSetTerminalMetadata(activeThreadId, targetTerminalId, {
-            cliKind: metadata.cliKind,
-            label: metadata.label,
-          });
-        }
-      };
-
-      try {
-        await runScriptInTargetTerminal();
-        return { terminalId: targetTerminalId };
-      } catch (error) {
-        setThreadError(
-          activeThreadId,
-          error instanceof Error ? error.message : `Failed to run script "${script.name}".`,
-        );
-        if (options?.throwOnError) {
-          throw error instanceof Error
-            ? error
-            : new Error(`Failed to run script "${script.name}".`);
-        }
-        return null;
-      }
+  });
+  const terminalDrawerProps = {
+    threadId,
+    cwd: gitCwd ?? activeProject?.cwd ?? "",
+    runtimeEnv: threadTerminalRuntimeEnv,
+    terminalLabelsById: terminalState.terminalLabelsById,
+    terminalTitleOverridesById: terminalState.terminalTitleOverridesById,
+    terminalCliKindsById: terminalState.terminalCliKindsById,
+    activeTerminalId: terminalState.activeTerminalId,
+    focusRequestId: terminalFocusRequestId,
+    onTerminalSessionExited: handleTerminalSessionExited,
+    onTerminalMetadataChange: (
+      terminalId: string,
+      metadata: {
+        cliKind: "codex" | "claude" | "antigravity" | null;
+        label: string;
+      },
+    ) => {
+      if (!activeThreadId) return;
+      storeSetTerminalMetadata(activeThreadId, terminalId, metadata);
     },
-    [
-      activeProject,
-      activeThread,
-      activeThreadId,
-      gitCwd,
-      isStudioContainer,
-      requestTerminalFocus,
-      setTerminalOpen,
-      setThreadError,
-      storeNewTerminal,
-      storeSetActiveTerminal,
-      storeSetTerminalMetadata,
-      setLastInvokedScriptByProjectId,
-      terminalState.activeTerminalId,
-      terminalState.terminalOpen,
-      terminalState.runningTerminalIds,
-      terminalState.terminalIds,
-    ],
-  );
+    onTerminalActivityChange: (
+      terminalId: string,
+      activity: {
+        hasRunningSubprocess: boolean;
+        agentState: "running" | "attention" | "review" | null;
+      },
+    ) => {
+      if (!activeThreadId) return;
+      storeSetTerminalActivity(activeThreadId, terminalId, activity);
+    },
+    ...(canAddTerminalContextToChat ? { onAddTerminalContext: addTerminalContextToDraft } : {}),
+  };
+  const {
+    runProjectScript,
+    saveProjectScript,
+    updateProjectScript,
+    deleteProjectScript,
+    lastInvokedScriptByProjectId,
+  } = useChatProjectScripts({
+    activeThreadId,
+    activeThread,
+    activeProject,
+    gitCwd,
+    isGroupContainer,
+    setThreadError,
+  });
   const stopActiveThreadSession = useCallback(async () => {
     const api = readNativeApi();
     if (
@@ -4608,506 +3707,77 @@ export default function ChatView({
     stopActiveThreadSession,
     runProjectScript,
   });
-  const persistProjectScripts = useCallback(
-    async (input: {
-      projectId: ProjectId;
-      projectCwd: string;
-      previousScripts: ProjectScript[];
-      nextScripts: ProjectScript[];
-      keybinding?: string | null;
-      keybindingCommand: KeybindingCommand;
-    }) => {
-      const api = readNativeApi();
-      if (!api) return;
-
-      await api.orchestration.dispatchCommand({
-        type: "project.meta.update",
-        commandId: newCommandId(),
-        projectId: input.projectId,
-        scripts: input.nextScripts,
-      });
-
-      const keybindingRule = decodeProjectScriptKeybindingRule({
-        keybinding: input.keybinding,
-        command: input.keybindingCommand,
-      });
-
-      if (isElectron && keybindingRule) {
-        await api.server.upsertKeybinding(keybindingRule);
-        await queryClient.invalidateQueries({ queryKey: serverQueryKeys.all });
-      }
-    },
-    [queryClient],
-  );
-  const saveProjectScript = useCallback(
-    async (input: NewProjectScriptInput) => {
-      if (!activeProject) return;
-      const nextId = nextProjectScriptId(
-        input.name,
-        activeProject.scripts.map((script) => script.id),
-      );
-      const nextScript: ProjectScript = {
-        id: nextId,
-        name: input.name,
-        command: input.command,
-        icon: input.icon,
-        runOnWorktreeCreate: input.runOnWorktreeCreate,
-      };
-      const nextScripts = input.runOnWorktreeCreate
-        ? [
-            ...activeProject.scripts.map((script) =>
-              script.runOnWorktreeCreate ? { ...script, runOnWorktreeCreate: false } : script,
-            ),
-            nextScript,
-          ]
-        : [...activeProject.scripts, nextScript];
-
-      await persistProjectScripts({
-        projectId: activeProject.id,
-        projectCwd: activeProject.cwd,
-        previousScripts: activeProject.scripts,
-        nextScripts,
-        keybinding: input.keybinding,
-        keybindingCommand: commandForProjectScript(nextId),
-      });
-    },
-    [activeProject, persistProjectScripts],
-  );
-  const updateProjectScript = useCallback(
-    async (scriptId: string, input: NewProjectScriptInput) => {
-      if (!activeProject) return;
-      const existingScript = activeProject.scripts.find((script) => script.id === scriptId);
-      if (!existingScript) {
-        throw new Error("Script not found.");
-      }
-
-      const updatedScript: ProjectScript = {
-        ...existingScript,
-        name: input.name,
-        command: input.command,
-        icon: input.icon,
-        runOnWorktreeCreate: input.runOnWorktreeCreate,
-      };
-      const nextScripts = activeProject.scripts.map((script) =>
-        script.id === scriptId
-          ? updatedScript
-          : input.runOnWorktreeCreate
-            ? { ...script, runOnWorktreeCreate: false }
-            : script,
-      );
-
-      await persistProjectScripts({
-        projectId: activeProject.id,
-        projectCwd: activeProject.cwd,
-        previousScripts: activeProject.scripts,
-        nextScripts,
-        keybinding: input.keybinding,
-        keybindingCommand: commandForProjectScript(scriptId),
-      });
-    },
-    [activeProject, persistProjectScripts],
-  );
-  const deleteProjectScript = useCallback(
-    async (scriptId: string) => {
-      if (!activeProject) return;
-      const nextScripts = activeProject.scripts.filter((script) => script.id !== scriptId);
-
-      const deletedName = activeProject.scripts.find((s) => s.id === scriptId)?.name;
-      // Resolved before the `try`: a value block (`??`) inside a try body makes React
-      // Compiler bail out on the whole component.
-      const deletedScriptToastTitle = `Deleted action "${deletedName ?? "Unknown"}"`;
-
-      try {
-        await persistProjectScripts({
-          projectId: activeProject.id,
-          projectCwd: activeProject.cwd,
-          previousScripts: activeProject.scripts,
-          nextScripts,
-          keybinding: null,
-          keybindingCommand: commandForProjectScript(scriptId),
-        });
-        toastManager.add({
-          type: "success",
-          title: deletedScriptToastTitle,
-        });
-      } catch (error) {
-        toastManager.add({
-          type: "error",
-          title: "Could not delete action",
-          description: error instanceof Error ? error.message : "An unexpected error occurred.",
-        });
-      }
-    },
-    [activeProject, persistProjectScripts],
-  );
-
-  const persistRuntimeModeChange = useCallback(
-    async (mode: RuntimeMode): Promise<boolean> => {
-      let queue = runtimeModePersistenceQueuesRef.current.get(threadId);
-      if (!queue) {
-        queue = createRuntimeModePersistenceQueue(runtimeMode);
-        runtimeModePersistenceQueuesRef.current.set(threadId, queue);
-      }
-      return queue.persist(mode, async (currentMode, nextMode) => {
-        if (serverThread) {
-          const api = readNativeApi();
-          if (!api) {
-            toastManager.add({
-              type: "error",
-              title: "Could not update access mode",
-              description: "Synara is not connected to the server.",
-            });
-            return false;
-          }
-          const persistenceInput = {
-            currentModelSelection: serverThread.modelSelection,
-            ...(nextMode === "auto" ? { nextModelSelection: selectedModelSelection } : {}),
-            currentRuntimeMode: currentMode,
-            nextRuntimeMode: nextMode,
-            persistModelSelection: (modelSelection: ModelSelection) =>
-              api.orchestration.dispatchCommand({
-                type: "thread.meta.update",
-                commandId: newCommandId(),
-                threadId,
-                modelSelection,
-              }),
-            persistRuntimeMode: (runtimeMode: RuntimeMode) =>
-              api.orchestration.dispatchCommand({
-                type: "thread.runtime-mode.set",
-                commandId: newCommandId(),
-                threadId,
-                runtimeMode,
-                createdAt: new Date().toISOString(),
-              }),
-          };
-          try {
-            await persistModelSelectionBeforeRuntimeMode(persistenceInput);
-          } catch (error) {
-            toastManager.add({
-              type: "error",
-              title: "Could not update access mode",
-              description: error instanceof Error ? error.message : "An unexpected error occurred.",
-            });
-            return false;
-          }
-        }
-        setComposerDraftRuntimeMode(threadId, nextMode);
-        if (isLocalDraftThread) {
-          setDraftThreadContext(threadId, { runtimeMode: nextMode });
-        }
-        scheduleComposerFocus();
-        return true;
-      });
-    },
-    [
-      isLocalDraftThread,
-      runtimeMode,
-      scheduleComposerFocus,
-      selectedModelSelection,
-      serverThread,
-      setComposerDraftRuntimeMode,
-      setDraftThreadContext,
-      threadId,
-    ],
-  );
-  const handleRuntimeModeChange = useCallback(
-    (mode: RuntimeMode) => {
-      void persistRuntimeModeChange(mode);
-    },
-    [persistRuntimeModeChange],
-  );
-
-  useEffect(() => {
-    if (
-      activeThread &&
-      runtimeMode === "auto" &&
-      !providerModelSupportsAutoRuntimeMode(
-        selectedProvider,
-        selectedRuntimeModel,
-        activeProviderStatus,
-      )
-    ) {
-      handleRuntimeModeChange("approval-required");
-    }
-  }, [
-    activeProviderStatus,
-    activeThread,
+  const {
+    persistRuntimeModeChange,
     handleRuntimeModeChange,
+    handleInteractionModeChange,
+    resetInteractionMode,
+    persistThreadSettingsForNextTurn,
+  } = useChatRuntimeModes({
+    onRuntimeModePersisted: acknowledgeRuntimeModeChange,
+    threadId,
+    activeThread,
+    serverThread,
+    isLocalDraftThread,
     runtimeMode,
+    interactionMode,
     selectedProvider,
     selectedRuntimeModel,
+    selectedModelSelection,
+    activeProviderStatus,
+    scheduleComposerFocus,
+  });
+  // The dismissal ref is written here, not inside a state updater: React may replay updaters.
+  const togglePlanSidebar = useCallback(() => {
+    if (planSidebarOpen) {
+      planSidebarDismissedForTurnRef.current =
+        activeTaskList?.turnId ?? sidebarProposedPlan?.turnId ?? "__dismissed__";
+    } else {
+      planSidebarDismissedForTurnRef.current = null;
+    }
+    setPlanSidebarOpen(!planSidebarOpen);
+  }, [
+    planSidebarOpen,
+    setPlanSidebarOpen,
+    planSidebarDismissedForTurnRef,
+    activeTaskList?.turnId,
+    sidebarProposedPlan?.turnId,
   ]);
 
-  const handleInteractionModeChange = useCallback(
-    (mode: ProviderInteractionMode) => {
-      if (mode === interactionMode) return;
-      setComposerDraftInteractionMode(threadId, mode);
-      if (isLocalDraftThread) {
-        setDraftThreadContext(threadId, { interactionMode: mode });
-      }
-      if (serverThread) {
-        const api = readNativeApi();
-        if (api) {
-          void api.orchestration
-            .dispatchCommand({
-              type: "thread.interaction-mode.set",
-              commandId: newCommandId(),
-              threadId,
-              interactionMode: mode,
-              createdAt: new Date().toISOString(),
-            })
-            .catch((error) => {
-              toastManager.add({
-                type: "error",
-                title: "Could not update plan mode",
-                description:
-                  error instanceof Error ? error.message : "An unexpected error occurred.",
-              });
-            });
-        }
-      }
-      scheduleComposerFocus();
-    },
-    [
-      interactionMode,
-      isLocalDraftThread,
-      scheduleComposerFocus,
-      serverThread,
-      setComposerDraftInteractionMode,
-      setDraftThreadContext,
-      threadId,
-    ],
-  );
-  const toggleInteractionMode = useCallback(() => {
-    handleInteractionModeChange(interactionMode === "plan" ? "default" : "plan");
-  }, [handleInteractionModeChange, interactionMode]);
-  const togglePlanSidebar = useCallback(() => {
-    setPlanSidebarOpen((open) => {
-      if (open) {
-        planSidebarDismissedForTurnRef.current =
-          activeTaskList?.turnId ?? sidebarProposedPlan?.turnId ?? "__dismissed__";
-      } else {
-        planSidebarDismissedForTurnRef.current = null;
-      }
-      return !open;
-    });
-  }, [activeTaskList?.turnId, sidebarProposedPlan?.turnId]);
-  const setPlanMode = useCallback(
-    (enabled: boolean) => {
-      handleInteractionModeChange(enabled ? "plan" : "default");
-    },
-    [handleInteractionModeChange],
-  );
-  const persistThreadSettingsForNextTurn = useCallback(
-    async (input: {
-      threadId: ThreadId;
-      createdAt: string;
-      modelSelection?: ModelSelection;
-      runtimeMode: RuntimeMode;
-      interactionMode: ProviderInteractionMode;
-    }) => {
-      if (!serverThread) {
-        return;
-      }
-      const api = readNativeApi();
-      if (!api) {
-        return;
-      }
-
-      await persistModelSelectionBeforeRuntimeMode({
-        currentModelSelection: serverThread.modelSelection,
-        ...(input.modelSelection !== undefined ? { nextModelSelection: input.modelSelection } : {}),
-        currentRuntimeMode: serverThread.runtimeMode,
-        nextRuntimeMode: input.runtimeMode,
-        persistModelSelection: (modelSelection) =>
-          api.orchestration.dispatchCommand({
-            type: "thread.meta.update",
-            commandId: newCommandId(),
-            threadId: input.threadId,
-            modelSelection,
-          }),
-        persistRuntimeMode: (runtimeMode) =>
-          api.orchestration.dispatchCommand({
-            type: "thread.runtime-mode.set",
-            commandId: newCommandId(),
-            threadId: input.threadId,
-            runtimeMode,
-            createdAt: input.createdAt,
-          }),
-      });
-
-      if (input.interactionMode !== serverThread.interactionMode) {
-        await api.orchestration.dispatchCommand({
-          type: "thread.interaction-mode.set",
-          commandId: newCommandId(),
-          threadId: input.threadId,
-          interactionMode: input.interactionMode,
-          createdAt: input.createdAt,
-        });
-      }
-    },
-    [serverThread],
-  );
-
-  // Scroll helpers stay list-owned so transcript updates stop bouncing through
-  // a separate measurement/controller loop during streaming.
-  // Guards isAtEndRef from flipping during reflow-induced scroll events that
-  // fire immediately after an explicit scrollToEnd.
-  const programmaticScrollUntilRef = useRef(0);
-  // The arrow's smooth jump is followed by one exact settle after LegendList
-  // has measured the tail. A user gesture invalidates that pending settle.
-  const settledScrollRequestRef = useRef(0);
-  const settledScrollInFlightRef = useRef(false);
-  // Smooth only the first auto-follow after a send; live stream re-sticks stay cheap.
-  const animateNextAutoFollowScrollRef = useRef(false);
-  const scrollToEnd = useCallback((animated = false) => {
-    programmaticScrollUntilRef.current = performance.now() + 200;
-    legendListRef.current?.scrollToEnd?.({ animated });
-  }, []);
-  const armTranscriptAutoFollow = useCallback((targetThreadId: ThreadId, animated = false) => {
-    autoFollowThreadIdRef.current = targetThreadId;
-    animateNextAutoFollowScrollRef.current = animated;
-    isAtEndRef.current = true;
-    showScrollDebouncer.current.cancel();
-    setShowScrollToBottom(false);
-  }, []);
-  const clearTranscriptAutoFollow = useCallback(() => {
-    const settledScrollTarget = settledScrollInFlightRef.current ? legendListRef.current : null;
-    autoFollowThreadIdRef.current = null;
-    animateNextAutoFollowScrollRef.current = false;
-    settledScrollRequestRef.current += 1;
-    settledScrollInFlightRef.current = false;
-    programmaticScrollUntilRef.current = 0;
-    // A user scroll gesture takes over from any in-flight tail-anchor slide.
-    tailAnchorScrollInFlightRef.current = false;
-    if (settledScrollTarget) {
-      void stopTranscriptScrollAtCurrentOffset(settledScrollTarget);
-    }
-  }, []);
-  const transcriptMessageCount = useMemo(
-    () => timelineEntries.filter((entry) => entry.kind === "message").length,
-    [timelineEntries],
-  );
-  const latestTranscriptMessage = useMemo(() => {
-    for (let index = timelineEntries.length - 1; index >= 0; index -= 1) {
-      const entry = timelineEntries[index];
-      if (entry?.kind === "message") {
-        return entry.message;
-      }
-    }
-    return null;
-  }, [timelineEntries]);
-  const transcriptTailKey = latestTranscriptMessage
-    ? [
-        latestTranscriptMessage.id,
-        latestTranscriptMessage.role,
-        latestTranscriptMessage.streaming ? "streaming" : "settled",
-        latestTranscriptMessage.text.length > 0 ? "content" : "empty",
-        latestTranscriptMessage.text.length,
-        latestTranscriptMessage.completedAt ?? "",
-      ].join(":")
-    : "empty";
-  const transcriptAutoFollowSignal = buildTranscriptAutoFollowSignal({
-    messageCount: transcriptMessageCount,
-    tailKey: transcriptTailKey,
+  const {
+    showScrollToBottom,
+    isUserScrollDetached,
+    tailAnchorScrollInFlightRef,
+    armTranscriptAutoFollow,
+    onTranscriptNavigate,
+    onIsAtEndChange,
+    onScrollToBottom,
+    onMessagesClickCaptureBase,
+    onMessagesPointerDownBase,
+    onMessagesPointerUpBase,
+    onMessagesPointerCancelBase,
+    onMessagesScrollBase,
+    onMessagesTouchEndBase,
+    onMessagesTouchMoveBase,
+    onMessagesTouchStartBase,
+    onMessagesWheelBase,
+    onEmbeddedScrollIntent,
+  } = useChatTranscriptScroll({
+    activeThreadId,
+    legendListRef,
+    timelineEntries,
+    hasStreamingAssistantText,
+    composerTranscriptInsetPx,
+    isInactiveSplitPane,
   });
-  const onIsAtEndChange = useCallback((isAtEnd: boolean) => {
-    if (isAtEndRef.current === isAtEnd) return;
-    if (
-      !isAtEnd &&
-      (settledScrollInFlightRef.current || performance.now() < programmaticScrollUntilRef.current)
-    ) {
-      return;
-    }
-    isAtEndRef.current = isAtEnd;
-    if (isAtEnd) {
-      showScrollDebouncer.current.cancel();
-      setShowScrollToBottom(false);
-    } else {
-      showScrollDebouncer.current.maybeExecute();
-    }
-  }, []);
-  const cancelPendingInteractionAnchorAdjustment = useCallback(() => {
-    const pendingFrame = pendingInteractionAnchorFrameRef.current;
-    if (pendingFrame === null) return;
-    pendingInteractionAnchorFrameRef.current = null;
-    window.cancelAnimationFrame(pendingFrame);
-  }, []);
-  const onMessagesClickCaptureBase = useCallback(
-    (event: MouseEvent<HTMLDivElement>) => {
-      const scrollContainer = legendListRef.current?.getScrollableNode?.();
-      if (!(scrollContainer instanceof HTMLElement) || !(event.target instanceof Element)) return;
-
-      const trigger = event.target.closest<HTMLElement>(
-        "button, summary, [role='button'], [data-scroll-anchor-target]",
-      );
-      if (!trigger || !scrollContainer.contains(trigger)) return;
-      if (trigger.closest("[data-scroll-anchor-ignore]")) return;
-
-      pendingInteractionAnchorRef.current = {
-        element: trigger,
-        top: trigger.getBoundingClientRect().top,
-      };
-
-      cancelPendingInteractionAnchorAdjustment();
-      pendingInteractionAnchorFrameRef.current = window.requestAnimationFrame(() => {
-        pendingInteractionAnchorFrameRef.current = null;
-        const anchor = pendingInteractionAnchorRef.current;
-        pendingInteractionAnchorRef.current = null;
-        const activeScrollContainer = legendListRef.current?.getScrollableNode?.();
-        if (!(activeScrollContainer instanceof HTMLElement) || !anchor) return;
-        if (!anchor.element.isConnected || !activeScrollContainer.contains(anchor.element)) return;
-
-        const nextTop = anchor.element.getBoundingClientRect().top;
-        const delta = nextTop - anchor.top;
-        if (Math.abs(delta) < 0.5) return;
-
-        activeScrollContainer.scrollTop += delta;
-      });
-    },
-    [cancelPendingInteractionAnchorAdjustment],
-  );
-  const onMessagesPointerCancelBase = useCallback(() => {
-    clearTranscriptAutoFollow();
-  }, [clearTranscriptAutoFollow]);
-  const onMessagesPointerDownBase = useCallback(() => {
-    clearTranscriptAutoFollow();
-  }, [clearTranscriptAutoFollow]);
-  const onMessagesPointerUpBase = useCallback(() => {}, []);
-  const onMessagesScrollBase = useCallback(() => {}, []);
-  const onMessagesTouchEndBase = useCallback(() => {}, []);
-  const onMessagesTouchMoveBase = useCallback(() => {
-    clearTranscriptAutoFollow();
-  }, [clearTranscriptAutoFollow]);
-  const onMessagesTouchStartBase = useCallback(() => {
-    clearTranscriptAutoFollow();
-  }, [clearTranscriptAutoFollow]);
-  const onMessagesWheelBase = useCallback(() => {
-    clearTranscriptAutoFollow();
-  }, [clearTranscriptAutoFollow]);
   useLayoutEffect(() => {
-    const shouldFollowPendingTurn =
-      activeThread?.id !== undefined && autoFollowThreadIdRef.current === activeThread.id;
-    if (!isAtEndRef.current && !shouldFollowPendingTurn) {
-      return;
-    }
-    // Re-apply the bottom stick only for real transcript messages; tool/work
-    // rows can arrive quickly and should not churn scroll/layout work.
-    const frameId = window.requestAnimationFrame(() => {
-      // The tail-anchor slide owns the scroll after a send; a re-snap here
-      // would hard-jump past the smooth slide mid-flight. Once the anchor
-      // settles the spacer keeps the end position exact, so nothing is missed.
-      if (tailAnchorScrollInFlightRef.current) {
-        return;
-      }
-      const shouldAnimate = animateNextAutoFollowScrollRef.current;
-      animateNextAutoFollowScrollRef.current = false;
-      scrollToEnd(shouldAnimate);
-    });
-    return () => {
-      window.cancelAnimationFrame(frameId);
-    };
-  }, [activeThread?.id, scrollToEnd, transcriptAutoFollowSignal]);
+    if (settings.anchorSentMessagesToTop) return;
+    tailAnchorScrollInFlightRef.current = false;
+    setTailAnchor(null);
+  }, [settings.anchorSentMessagesToTop, tailAnchorScrollInFlightRef]);
+  const selectionChatEnvMode = useProjectEnvironmentStore((state) =>
+    activeProject ? state.envModeByProjectId[activeProject.id] : undefined,
+  );
   const {
     pendingTranscriptSelectionAction,
     commitTranscriptAssistantSelection,
@@ -5127,6 +3797,7 @@ export default function ChatView({
     enabled:
       Boolean(activeThread) &&
       !isInactiveSplitPane &&
+      !isSidechatExpired &&
       pendingUserInputs.length === 0 &&
       !isComposerApprovalState,
     composerImagesRef,
@@ -5146,95 +3817,9 @@ export default function ChatView({
     onMessagesTouchStartBase,
     onMessagesWheelBase,
   });
-  const createMarkerFromPendingSelection = useCallback(
-    (style: ThreadMarkerStyle, color: ThreadMarkerColor) => {
-      const pendingSelection = pendingTranscriptSelectionAction;
-      if (!pendingSelection || !activeThreadId) {
-        return;
-      }
-      const messageId = MessageId.makeUnsafe(pendingSelection.selection.assistantMessageId);
-      if (isPendingSetupBubbleId(messageId)) {
-        // Don't mark an ephemeral automation-setup bubble; it disappears when setup ends.
-        dismissTranscriptSelectionAction();
-        window.getSelection()?.removeAllRanges();
-        return;
-      }
-      const message = timelineMessages.find((candidate) => candidate.id === messageId);
-      if (!message) {
-        toastManager.add({
-          type: "warning",
-          title: "Could not find the selected message.",
-        });
-        return;
-      }
-      const range = resolveTranscriptMarkerRange({
-        messageText: message.text,
-        selectedText: pendingSelection.selection.text,
-      });
-      if (!range) {
-        toastManager.add({
-          type: "warning",
-          title: "Select a unique phrase to mark it.",
-          description: "Try including a few more words so Synara can find the exact place.",
-        });
-        return;
-      }
-      dismissTranscriptSelectionAction();
-      window.getSelection()?.removeAllRanges();
-      const sameStyleOverlappingMarkers = threadMarkers.filter(
-        (marker) =>
-          marker.messageId === messageId &&
-          marker.style === style &&
-          marker.startOffset < range.endOffset &&
-          range.startOffset < marker.endOffset,
-      );
-      if (sameStyleOverlappingMarkers.length > 0) {
-        for (const marker of sameStyleOverlappingMarkers) {
-          void dispatchThreadMarkerRemove(activeThreadId, marker.id).catch((error) => {
-            console.error("Failed to remove thread marker", error);
-            toastManager.add({
-              type: "error",
-              title: "Could not remove marker.",
-            });
-          });
-        }
-        return;
-      }
-      void dispatchThreadMarkerAdd({
-        threadId: activeThreadId,
-        markerId: ThreadMarkerId.makeUnsafe(crypto.randomUUID()),
-        messageId,
-        startOffset: range.startOffset,
-        endOffset: range.endOffset,
-        selectedText: message.text.slice(range.startOffset, range.endOffset),
-        style,
-        color,
-      }).catch((error) => {
-        console.error("Failed to create thread marker", error);
-        toastManager.add({
-          type: "error",
-          title: "Could not create marker.",
-        });
-      });
-    },
-    [
-      activeThreadId,
-      dismissTranscriptSelectionAction,
-      isPendingSetupBubbleId,
-      pendingTranscriptSelectionAction,
-      threadMarkers,
-      timelineMessages,
-    ],
-  );
-  const createHighlightFromPendingSelection = useCallback(() => {
-    createMarkerFromPendingSelection("highlight", "yellow");
-  }, [createMarkerFromPendingSelection]);
-  const createUnderlineFromPendingSelection = useCallback(() => {
-    createMarkerFromPendingSelection("underline", "blue");
-  }, [createMarkerFromPendingSelection]);
 
+  // Runs for unfocused split panes too: a side chat in a narrow dock is always one, and skipping it left the footer clipped.
   useLayoutEffect(() => {
-    if (isInactiveSplitPane) return;
     const composerForm = composerFormRef.current;
     if (!composerForm) return;
     const measureComposerFormWidth = () => composerForm.clientWidth;
@@ -5244,24 +3829,26 @@ export default function ChatView({
         hasWideActions: composerFooterHasWideActions,
       });
       setIsComposerFooterCompact((previous) => (previous === nextCompact ? previous : nextCompact));
-      // Tier the footer controls by MEASURED overflow: demote one step while
-      // the footer row's content is wider than the row, promote back (with
-      // hysteresis) when the recorded overflow width is comfortably exceeded.
-      const footerRow = composerForm.querySelector<HTMLElement>("[data-chat-composer-footer]");
+      const footerRow =
+        composerStatusRowRef.current ??
+        composerForm.querySelector<HTMLElement>("[data-chat-composer-footer]");
       if (footerRow) {
         const rowOverflows = footerRow.scrollWidth > footerRow.clientWidth + 1;
-        // The leading cluster clips (overflow-hidden) in compact mode instead
-        // of growing the row's scrollWidth, so check it directly — a clipped
-        // "+"/access-rules cluster must also demote the tier.
         const leadingCluster = footerRow.querySelector<HTMLElement>("[data-chat-composer-leading]");
         const leadingClips =
           nextCompact &&
           leadingCluster !== null &&
           leadingCluster.scrollWidth > leadingCluster.clientWidth + 1;
+        const modelLabel = footerRow.querySelector<HTMLElement>("[data-composer-model-label]");
+        const modelLabelNeedsSpace =
+          modelLabel !== null &&
+          modelLabel.scrollWidth > modelLabel.clientWidth + 1 &&
+          (composerFooterTierRef.current < COMPOSER_FOOTER_MODEL_LABEL_TIER ||
+            modelLabel.clientWidth < COMPOSER_MODEL_LABEL_MIN_VISIBLE_WIDTH_PX);
         const nextStep = resolveNextComposerFooterTier({
           currentTier: composerFooterTierRef.current,
           clientWidth: footerRow.clientWidth,
-          isOverflowing: rowOverflows || leadingClips,
+          isOverflowing: rowOverflows || leadingClips || modelLabelNeedsSpace,
           demotionWidths: composerFooterDemotionWidthsRef.current,
         });
         composerFooterDemotionWidthsRef.current = nextStep.demotionWidths;
@@ -5275,425 +3862,176 @@ export default function ChatView({
 
     const measuredHeight = Math.ceil(composerForm.getBoundingClientRect().height);
     composerFormHeightRef.current = measuredHeight;
-    if (measuredHeight > 0) {
-      setSecondaryChromePlaceholderHeight((current) =>
-        current === measuredHeight ? current : measuredHeight,
-      );
-    }
     syncComposerFooterLayout();
     if (typeof ResizeObserver === "undefined") return;
 
     const observer = new ResizeObserver((entries) => {
-      const [entry] = entries;
-      if (!entry) return;
-
       syncComposerFooterLayout();
-
-      const nextHeight = entry.contentRect.height;
-      composerFormHeightRef.current = nextHeight;
-      const roundedNextHeight = Math.ceil(nextHeight);
-      if (roundedNextHeight > 0) {
-        setSecondaryChromePlaceholderHeight((current) =>
-          current === roundedNextHeight ? current : roundedNextHeight,
-        );
-      }
+      const formEntry = entries.find((entry) => entry.target === composerForm);
+      if (formEntry) composerFormHeightRef.current = formEntry.contentRect.height;
     });
 
     observer.observe(composerForm);
+    if (composerStatusRowRef.current) observer.observe(composerStatusRowRef.current);
     return () => {
       observer.disconnect();
-    };
-  }, [activeThread?.id, composerFooterHasWideActions, isInactiveSplitPane]);
-
-  useLayoutEffect(() => {
-    if (isInactiveSplitPane || typeof ResizeObserver === "undefined") return;
-    const composerForm = composerFormRef.current;
-    if (!composerForm) return;
-
-    let previousHeight = composerForm.getBoundingClientRect().height;
-    let pendingScrollTimeout: number | null = null;
-    const observer = new ResizeObserver((entries) => {
-      const [entry] = entries;
-      if (!entry) return;
-
-      const nextHeight = entry.contentRect.height;
-      const heightDelta = nextHeight - previousHeight;
-      previousHeight = nextHeight;
-      if (Math.abs(heightDelta) < 0.5) return;
-
-      const scrollContainer = legendListRef.current?.getScrollableNode?.();
-      // A composer resize can make LegendList report `isAtEnd: false` after the viewport
-      // has already changed. Reconstruct the pre-resize viewport so only an existing
-      // tail stick is preserved; a user who was already scrolled away stays there.
-      const wasNearEndBeforeResize =
-        scrollContainer instanceof HTMLElement &&
-        isScrollContainerNearBottom({
-          scrollTop: scrollContainer.scrollTop,
-          clientHeight: scrollContainer.clientHeight + heightDelta,
-          scrollHeight: scrollContainer.scrollHeight,
-        });
-      if (!wasNearEndBeforeResize) return;
-
-      if (pendingScrollTimeout !== null) {
-        window.clearTimeout(pendingScrollTimeout);
-      }
-      pendingScrollTimeout = window.setTimeout(() => {
-        pendingScrollTimeout = null;
-        scrollToEnd(false);
-      }, 0);
-    });
-
-    observer.observe(composerForm);
-    return () => {
-      observer.disconnect();
-      if (pendingScrollTimeout !== null) {
-        window.clearTimeout(pendingScrollTimeout);
-      }
     };
   }, [
+    setIsComposerFooterCompact,
+    setComposerFooterTier,
+    composerFooterTierRef,
+    composerFooterDemotionWidthsRef,
+    composerFooterLayoutSyncRef,
+    composerFormRef,
+    composerFormHeightRef,
     activeThread?.id,
-    isInactiveSplitPane,
-    scrollToEnd,
-    secondaryChromeReady,
-    shouldRenderChatPaneContent,
+    composerFooterHasWideActions,
+    isCenteredEmptyLanding,
   ]);
+  const canvasSelectionCard = useCanvasSelectionCard(threadId);
+  const composerPrediction = useComposerPrediction({
+    target: resolveComposerPredictionTarget({
+      enabled:
+        settings.showComposerSuggestions &&
+        readExecutionContext()?.execution.capabilities.composerPredictions === true &&
+        isServerThread &&
+        !isEditorRail &&
+        !isInactiveSplitPane &&
+        !activeThreadIsSidechat,
+      hostId: executionNamespace() ?? null,
+      threadId: activeThread?.id ?? null,
+      providerInstanceId: resolveComposerPredictionInstanceId(activeThread),
+      latestTurn: activeLatestTurn,
+      latestTurnSettled,
+      hasStreamingAssistant: hasStreamingAssistantText,
+    }),
+    canShow: canShowComposerPrediction({
+      prompt,
+      hasAttachments:
+        composerImages.length > 0 ||
+        composerFiles.length > 0 ||
+        composerTerminalContexts.length > 0 ||
+        composerPastedTexts.length > 0 ||
+        composerAssistantSelections.length > 0 ||
+        composerBrowserAnnotations.length > 0 ||
+        composerPullRequestContexts.length > 0 ||
+        composerFileComments.length > 0 ||
+        canvasSelectionCard !== null,
+      menuOpen: composerMenuOpen,
+      hasLiveTurn: isWorking,
+      hasQueuedTurns: visibleQueuedComposerTurns.length > 0,
+      hasPendingUserInput: pendingUserInputs.length > 0 || activePendingProgress !== null,
+      isApprovalState: isComposerApprovalState,
+      isReadOnly:
+        isSubagentThreadView || isNativeSubagentMessagingUnavailable || isComposerEditorDisabled,
+    }),
+    prompt,
+  });
+
+  const composerSingleRow = useComposerSingleRow({
+    formRef: composerFormRef,
+    prompt: activePendingProgress ? activePendingProgress.customAnswer : prompt,
+    prediction: composerPrediction.ghost,
+    eligible:
+      !isCenteredEmptyLanding &&
+      !isComposerApprovalState &&
+      !showPlanFollowUpPrompt &&
+      !(pendingAutomationConversation && pendingAutomationConversation.threadId === threadId) &&
+      !(serverThread?.snoozedUntil != null && serverThread.archivedAt == null) &&
+      !isPreparingComposerImages &&
+      composerAssistantSelections.length === 0 &&
+      composerBrowserAnnotations.length === 0 &&
+      composerFileComments.length === 0 &&
+      composerPastedTexts.length === 0 &&
+      composerPullRequestContexts.length === 0 &&
+      composerFiles.length === 0 &&
+      composerImages.length === 0 &&
+      canvasSelectionCard === null,
+  });
 
   useEffect(() => {
-    isAtEndRef.current = true;
-    settledScrollRequestRef.current += 1;
-    settledScrollInFlightRef.current = false;
-    programmaticScrollUntilRef.current = 0;
-    showScrollDebouncer.current.cancel();
-    // Capture the carried sidebar-open intent synchronously (ref reads/writes stay
-    // in render->commit order); defer only the setState so this thread-change reset
-    // stays out of the render->effect->render cascade.
     const openPlanSidebar = planSidebarOpenOnNextThreadRef.current;
     planSidebarOpenOnNextThreadRef.current = false;
     planSidebarDismissedForTurnRef.current = null;
     const settle = window.setTimeout(() => {
       setPullRequestDialogState(null);
       setRenameDialogOpen(false);
-      setShowScrollToBottom(false);
+
       setPlanSidebarOpen(openPlanSidebar);
     }, 0);
     return () => window.clearTimeout(settle);
-  }, [activeThread?.id]);
+  }, [
+    setPlanSidebarOpen,
+    planSidebarDismissedForTurnRef,
+    planSidebarOpenOnNextThreadRef,
+    setPullRequestDialogState,
+    setRenameDialogOpen,
+    activeThread?.id,
+  ]);
+
+  const resolvedComposerHighlightedItemId = useMemo(
+    () =>
+      resolveComposerHighlightedItemId({
+        menuOpen: composerMenuOpen,
+        highlightedItemId: composerHighlightedItemId,
+        items: composerMenuItems,
+      }),
+    [composerHighlightedItemId, composerMenuItems, composerMenuOpen],
+  );
+  if (resolvedComposerHighlightedItemId !== composerHighlightedItemId) {
+    setComposerHighlightedItemId(resolvedComposerHighlightedItemId);
+  }
 
   useEffect(() => {
-    if (!composerMenuOpen) {
-      setComposerHighlightedItemId(null);
-      return;
-    }
-    setComposerHighlightedItemId((existing) =>
-      existing && composerMenuItems.some((item) => item.id === existing)
-        ? existing
-        : (composerMenuItems[0]?.id ?? null),
-    );
-  }, [composerMenuItems, composerMenuOpen]);
-
-  useEffect(() => {
-    // Async setState (post-paint) keeps this thread-change reset out of the
-    // render->effect->render cascade.
     const settle = window.setTimeout(() => {
       setIsRevertingCheckpoint(false);
     }, 0);
     return () => window.clearTimeout(settle);
-  }, [activeThread?.id]);
+  }, [setIsRevertingCheckpoint, activeThread?.id]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!activeThread?.id || terminalState.terminalOpen || isInactiveSplitPane) return;
+    const target = resolveComposerFocusTarget();
+    if (target && target !== "owned-elsewhere") target.claimFocusAtEnd();
     const frame = window.requestAnimationFrame(() => {
       focusComposer();
     });
     return () => {
       window.cancelAnimationFrame(frame);
     };
-  }, [activeThread?.id, focusComposer, isInactiveSplitPane, terminalState.terminalOpen]);
-
-  useEffect(() => {
-    composerImagesRef.current = composerImages;
-  }, [composerImages]);
-
-  useEffect(() => {
-    composerFilesRef.current = composerFiles;
-  }, [composerFiles]);
-
-  useEffect(() => {
-    composerAssistantSelectionsRef.current = composerAssistantSelections;
-  }, [composerAssistantSelections]);
-
-  useEffect(() => {
-    composerBrowserAnnotationsRef.current = composerBrowserAnnotations;
-  }, [composerBrowserAnnotations]);
-
-  useEffect(() => {
-    composerTerminalContextsRef.current = composerTerminalContexts;
-  }, [composerTerminalContexts]);
-
-  useEffect(() => {
-    composerFileCommentsRef.current = composerFileComments;
-  }, [composerFileComments]);
-
-  useEffect(() => {
-    composerPastedTextsRef.current = composerPastedTexts;
-  }, [composerPastedTexts]);
-
-  useEffect(() => {
-    queuedComposerTurnsRef.current = queuedComposerTurns;
-  }, [queuedComposerTurns]);
-
-  useEffect(() => {
-    autoDispatchingQueuedTurnRef.current = false;
-    // Async setState (post-paint) keeps this thread-change reset out of the
-    // render->effect->render cascade.
-    const settle = window.setTimeout(() => {
-      setQueuedSteerGate(null);
-    }, 0);
-    return () => window.clearTimeout(settle);
-  }, [threadId]);
-
-  useEffect(() => {
-    if (!activeThread?.id) return;
-    if (activeThread.messages.length === 0) {
-      return;
-    }
-    // No optimistic messages → nothing to reconcile; skip the full-transcript id Set
-    // this effect would otherwise rebuild on every streaming flush.
-    if (optimisticUserMessages.length === 0) {
-      return;
-    }
-    const serverIds = new Set(activeThread.messages.map((message) => message.id));
-    const removedMessages = optimisticUserMessages.filter((message) => serverIds.has(message.id));
-    if (removedMessages.length === 0) {
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      setOptimisticUserMessages((existing) =>
-        existing.filter((message) => !serverIds.has(message.id)),
-      );
-    }, 0);
-    for (const removedMessage of removedMessages) {
-      const previewUrls = collectUserMessageBlobPreviewUrls(removedMessage);
-      if (previewUrls.length > 0) {
-        handoffAttachmentPreviews(removedMessage.id, previewUrls);
-        continue;
-      }
-      revokeUserMessagePreviewUrls(removedMessage);
-    }
-    return () => {
-      window.clearTimeout(timer);
-    };
-  }, [activeThread?.id, activeThread?.messages, handoffAttachmentPreviews, optimisticUserMessages]);
-
-  useEffect(() => {
-    promptRef.current = prompt;
-    if (
-      promptHistoryNavigationRef.current !== null &&
-      prompt !== promptHistoryAppliedPromptRef.current
-    ) {
-      // Another writer (queued-turn restore, automation restore, insertion)
-      // replaced the prompt while a history browse was active. The new prompt
-      // is authoritative: end the browse and drop the saved pre-browse draft
-      // so it cannot clobber this prompt later.
-      promptHistoryNavigationRef.current = null;
-      expectedPromptHistoryPromptRef.current = null;
-      setComposerDraftPromptHistorySavedDraft(threadId, null);
-    }
-    setComposerCursor((existing) => clampCollapsedComposerCursor(prompt, existing));
-  }, [prompt, setComposerDraftPromptHistorySavedDraft, threadId]);
-
-  useLayoutEffect(() => {
-    updateSelectedComposerSkills(composerSkills);
-    updateSelectedComposerMentions(composerMentions);
   }, [
-    composerMentions,
-    composerSkills,
-    threadId,
-    updateSelectedComposerMentions,
-    updateSelectedComposerSkills,
+    activeThread?.id,
+    focusComposer,
+    isInactiveSplitPane,
+    resolveComposerFocusTarget,
+    terminalState.terminalOpen,
   ]);
 
-  useEffect(() => {
-    updateSelectedComposerSkills((existing) => {
-      const nextSkills = filterPromptSkillReferences(prompt, existing, selectedProvider);
-      return providerSkillReferencesEqual(existing, nextSkills) ? existing : nextSkills;
-    });
-  }, [prompt, selectedProvider, updateSelectedComposerSkills]);
-
-  useEffect(() => {
-    updateSelectedComposerMentions((existing) => {
-      const nextMentions = filterPromptProviderMentionReferences(prompt, existing);
-      return providerMentionReferencesEqual(existing, nextMentions) ? existing : nextMentions;
-    });
-  }, [prompt, updateSelectedComposerMentions]);
-
-  // Provider references are provider-specific; keep draft restores from looking like manual switches.
-  useEffect(() => {
-    const previous = previousSelectedProviderRef.current;
-    previousSelectedProviderRef.current = {
-      threadId,
-      provider: selectedProvider,
-    };
-    if (!previous || previous.threadId !== threadId || previous.provider === selectedProvider) {
-      return;
-    }
-    updateSelectedComposerSkills([]);
-    updateSelectedComposerMentions([]);
-  }, [selectedProvider, threadId, updateSelectedComposerMentions, updateSelectedComposerSkills]);
-
   useLayoutEffect(() => {
-    // ChatView stays mounted across thread switches, so clear thread-local overlays before paint.
-    setOptimisticUserMessages((existing) => {
-      if (existing.length === 0) return existing;
-      for (const message of existing) {
-        revokeUserMessagePreviewUrls(message);
-      }
-      return [];
-    });
     setExpandedImage(null);
-  }, [threadId]);
+    setWorktreeHandoffDialogOpen(false);
+  }, [setExpandedImage, setWorktreeHandoffDialogOpen, threadId]);
 
   useEffect(() => {
     dragDepthRef.current = 0;
-    // Async setState (post-paint) keeps this thread-change reset out of the
-    // render->effect->render cascade. The pre-paint overlay clear (optimistic
-    // messages, expanded image) lives in the layout effect above, so deferring
-    // these residual resets by a tick is imperceptible.
     const settle = window.setTimeout(() => {
-      setOptimisticUserMessages((existing) => {
-        if (existing.length === 0) return existing;
-        for (const message of existing) {
-          revokeUserMessagePreviewUrls(message);
-        }
-        return [];
-      });
-      setLocalDispatch(null);
       setComposerHighlightedItemId(null);
       setComposerCursor(
         collapseExpandedComposerCursor(promptRef.current, promptRef.current.length),
       );
       setComposerTrigger(detectComposerTrigger(promptRef.current, promptRef.current.length));
       setIsDragOverComposer(false);
-      setExpandedImage(null);
     }, 0);
     return () => window.clearTimeout(settle);
-  }, [threadId]);
-
-  useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      if (composerImages.length === 0) {
-        const hasDeferredBlobAttachment =
-          useComposerDraftStore
-            .getState()
-            .draftsByThreadId[threadId]?.persistedAttachments.some(
-              (attachment) => attachment.blobKey,
-            ) ?? false;
-        if (hasDeferredBlobAttachment) {
-          return;
-        }
-        clearComposerDraftPersistedAttachments(threadId);
-        return;
-      }
-      const staged = await stagePersistedComposerImageAttachments({
-        threadId,
-        images: composerImages,
-        getPersistedAttachments: () =>
-          useComposerDraftStore.getState().draftsByThreadId[threadId]?.persistedAttachments ?? [],
-      });
-      if (cancelled) {
-        return;
-      }
-      // Stage attachments in persisted draft state first so persist middleware can write them.
-      void syncComposerDraftPersistedAttachments(threadId, staged);
-    })();
-    return () => {
-      cancelled = true;
-    };
   }, [
-    clearComposerDraftPersistedAttachments,
-    composerImages,
-    syncComposerDraftPersistedAttachments,
+    promptRef,
+    setComposerCursor,
+    setComposerTrigger,
+    setIsDragOverComposer,
+    setComposerHighlightedItemId,
+    dragDepthRef,
     threadId,
   ]);
-
-  useEffect(() => {
-    if (
-      !composerPromptHistorySavedDraftImages ||
-      composerPromptHistorySavedDraftImages.length === 0
-    ) {
-      return;
-    }
-    let cancelled = false;
-    void (async () => {
-      const staged = await stagePersistedComposerImageAttachments({
-        threadId,
-        images: composerPromptHistorySavedDraftImages,
-        getPersistedAttachments: () =>
-          useComposerDraftStore.getState().draftsByThreadId[threadId]?.promptHistorySavedDraft
-            ?.persistedAttachments ?? [],
-      });
-      if (cancelled) {
-        return;
-      }
-      void syncComposerDraftPromptHistorySavedDraftPersistedAttachments(threadId, staged);
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    composerPromptHistorySavedDraftImages,
-    syncComposerDraftPromptHistorySavedDraftPersistedAttachments,
-    threadId,
-  ]);
-
-  const closeExpandedImage = useCallback(() => {
-    setExpandedImage(null);
-  }, []);
-  const navigateExpandedImage = useCallback((direction: -1 | 1) => {
-    setExpandedImage((existing) => {
-      if (!existing || existing.images.length <= 1) {
-        return existing;
-      }
-      const nextIndex =
-        (existing.index + direction + existing.images.length) % existing.images.length;
-      if (nextIndex === existing.index) {
-        return existing;
-      }
-      return { ...existing, index: nextIndex };
-    });
-  }, []);
-
-  useEffect(() => {
-    if (!expandedImage) {
-      return;
-    }
-
-    const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        closeExpandedImage();
-        return;
-      }
-      if (expandedImage.images.length <= 1) {
-        return;
-      }
-      if (event.key === "ArrowLeft") {
-        event.preventDefault();
-        event.stopPropagation();
-        navigateExpandedImage(-1);
-        return;
-      }
-      if (event.key !== "ArrowRight") return;
-      event.preventDefault();
-      event.stopPropagation();
-      navigateExpandedImage(1);
-    };
-
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [closeExpandedImage, expandedImage, navigateExpandedImage]);
 
   useEffect(() => {
     if (!composerMenuOpen) {
@@ -5714,10 +4052,15 @@ export default function ChatView({
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [composerMenuOpen]);
+  }, [
+    setComposerTrigger,
+    setComposerCommandPicker,
+    setComposerHighlightedItemId,
+    composerMenuOpen,
+  ]);
 
-  const activeWorktreePath = isStudioContainer ? null : activeThread?.worktreePath;
-  const envMode: DraftThreadEnvMode = isStudioContainer
+  const activeWorktreePath = isGroupContainer ? null : activeThread?.worktreePath;
+  const envMode: DraftThreadEnvMode = isGroupContainer
     ? "local"
     : isServerThread
       ? resolveThreadEnvironmentMode({
@@ -5730,92 +4073,31 @@ export default function ChatView({
     worktreePath: resolvedThreadWorktreePath,
   });
 
-  const beginLocalDispatch = useCallback(
-    (options?: WorktreeSetupDispatchOptions) => {
-      setLocalDispatch((current) => {
-        const next = resolveNextLocalDispatchSnapshot(
-          options ? { current, activeThread, options } : { current, activeThread },
-        );
-        if (next !== current) {
-          failedWorktreeSetupDispatchStartedAtRef.current = null;
-        }
-        return next;
-      });
-    },
-    [activeThread],
+  // Assemble once so send callbacks depend on one value instead of six easy-to-forget ones (commit ca0e72f3e).
+  const turnDispatchSettings = useMemo<TurnDispatchSettings>(
+    () => ({
+      modelSelection: selectedModelSelection,
+      providerOptions: providerOptionsForDispatch,
+      enableComputerControl,
+      computerControlMode,
+      computerControlGeneration,
+      assistantDeliveryMode,
+      runtimeMode,
+      interactionMode,
+      envMode,
+    }),
+    [
+      assistantDeliveryMode,
+      computerControlGeneration,
+      computerControlMode,
+      enableComputerControl,
+      envMode,
+      interactionMode,
+      providerOptionsForDispatch,
+      runtimeMode,
+      selectedModelSelection,
+    ],
   );
-
-  const failLocalDispatchWorktreeSetup = useCallback(() => {
-    setLocalDispatch((current) => {
-      if (!current?.worktreeSetup) {
-        return current;
-      }
-      const failed = failWorktreeSetupSnapshot(current.worktreeSetup);
-      failedWorktreeSetupDispatchStartedAtRef.current = current.startedAt;
-      return failed === current.worktreeSetup ? current : { ...current, worktreeSetup: failed };
-    });
-  }, []);
-
-  const resetLocalDispatch = useCallback(() => {
-    failedWorktreeSetupDispatchStartedAtRef.current = null;
-    setLocalDispatch(null);
-  }, []);
-
-  // Fallback cleanup for a failed worktree setup: clears the dispatch after the
-  // error hold unless a newer dispatch already replaced it.
-  const scheduleFailedWorktreeSetupDispatchReset = useCallback(() => {
-    const failedDispatchStartedAt = failedWorktreeSetupDispatchStartedAtRef.current;
-    window.setTimeout(() => {
-      setLocalDispatch((current) => {
-        if (
-          !failedDispatchStartedAt ||
-          !current ||
-          current.startedAt !== failedDispatchStartedAt ||
-          !worktreeSetupHasError(current.worktreeSetup)
-        ) {
-          return current;
-        }
-        failedWorktreeSetupDispatchStartedAtRef.current = null;
-        return null;
-      });
-    }, WORKTREE_SETUP_ERROR_HOLD_MS);
-  }, []);
-
-  const localDispatchWorktreeSetupFailed = worktreeSetupHasError(activeWorktreeSetup);
-  useEffect(() => {
-    if (!serverAcknowledgedLocalDispatch) {
-      return;
-    }
-    // A failed worktree setup would otherwise reset in the same commit that
-    // painted the error (thread errors count as acknowledgement), so hold the
-    // row briefly before letting it animate out.
-    if (localDispatchWorktreeSetupFailed) {
-      const failedDispatchStartedAt = localDispatch?.startedAt;
-      if (!failedDispatchStartedAt) {
-        return;
-      }
-      const holdTimeout = window.setTimeout(() => {
-        setLocalDispatch((current) => {
-          if (
-            !current ||
-            current.startedAt !== failedDispatchStartedAt ||
-            !worktreeSetupHasError(current.worktreeSetup)
-          ) {
-            return current;
-          }
-          failedWorktreeSetupDispatchStartedAtRef.current = null;
-          return null;
-        });
-      }, WORKTREE_SETUP_ERROR_HOLD_MS);
-      return () => window.clearTimeout(holdTimeout);
-    }
-    resetLocalDispatch();
-  }, [
-    localDispatch?.startedAt,
-    localDispatchWorktreeSetupFailed,
-    resetLocalDispatch,
-    serverAcknowledgedLocalDispatch,
-  ]);
 
   useEffect(() => {
     if (!activeThreadId) return;
@@ -5837,7 +4119,13 @@ export default function ChatView({
     }
 
     terminalOpenByThreadRef.current[activeThreadId] = current;
-  }, [activeThreadId, focusComposer, requestTerminalFocus, terminalState.terminalOpen]);
+  }, [
+    terminalOpenByThreadRef,
+    activeThreadId,
+    focusComposer,
+    requestTerminalFocus,
+    terminalState.terminalOpen,
+  ]);
 
   useEffect(() => {
     if (!activeThreadId) {
@@ -5852,7 +4140,7 @@ export default function ChatView({
       return;
     }
     storeOpenTerminalThreadPage(activeThreadId);
-  }, [activeThreadId, storeOpenTerminalThreadPage, terminalState.entryPoint]);
+  }, [activatedThreadIdRef, activeThreadId, storeOpenTerminalThreadPage, terminalState.entryPoint]);
 
   useEffect(() => {
     if (!terminalWorkspaceOpen) {
@@ -5880,28 +4168,36 @@ export default function ChatView({
   const onInterrupt = useCallback(async () => {
     const api = readNativeApi();
     if (!api || !activeThread) return;
-    await api.orchestration.dispatchCommand({
-      type: "thread.turn.interrupt",
-      commandId: newCommandId(),
-      threadId: activeThread.id,
-      createdAt: new Date().toISOString(),
-    });
-  }, [activeThread]);
+    const releaseQueueHold = holdQueuedComposerTurnsForStop(activeThread.id);
+    await api.orchestration
+      .dispatchCommand({
+        type: "thread.turn.interrupt",
+        requestedBy: "user",
+        ...(activeThread.usageLimitRecovery && phase !== "running"
+          ? { usageLimitRecoveryId: activeThread.usageLimitRecovery.id }
+          : {}),
+        commandId: newCommandId(),
+        threadId: activeThread.id,
+        createdAt: new Date().toISOString(),
+      })
+      .catch((error: unknown) => {
+        releaseQueueHold();
+        throw error;
+      });
+  }, [activeThread, phase]);
 
-  // A rejected interrupt (orchestration dispatch timeout, dead runtime) leaves the
-  // UI spinning with no explanation, so the stop affordances report it.
   const onInterruptFromStopControl = useCallback(() => {
     void onInterrupt().catch((error: unknown) => {
       toastManager.add({
         type: "error",
-        title: "Could not stop the current response",
+        title: t("chat:couldNotStopTheCurrentResponse"),
         description:
           error instanceof Error
             ? error.message
-            : "The interrupt request failed. Try again in a moment.",
+            : t("chat:theInterruptRequestFailedTryAgainInAMoment"),
       });
     });
-  }, [onInterrupt]);
+  }, [onInterrupt, t]);
 
   const onStopWorkflowRun = useCallback(async () => {
     const api = readNativeApi();
@@ -5915,58 +4211,15 @@ export default function ChatView({
     });
   }, [activeThread, workflowRunState]);
 
-  const onBackgroundSubagentStripItem = useCallback(
-    async (item: ComposerSubagentStripItem) => {
-      const api = readNativeApi();
-      // The Task tool_use lives on the strip source thread (the parent while a
-      // subagent thread is open), so route the command there.
-      if (!api || !stripSourceThreadId) return;
-      await api.orchestration.dispatchCommand({
-        type: "thread.task.background",
-        commandId: newCommandId(),
-        threadId: stripSourceThreadId,
-        toolUseId: item.providerThreadId,
-        createdAt: new Date().toISOString(),
-      });
-    },
-    [stripSourceThreadId],
-  );
+  const {
+    backgroundSubagent: onBackgroundSubagentStripItem,
+    stopSubagent: onStopSubagentStripItem,
+  } = useSubagentRunControls(stripSourceThreadId);
 
-  // Stop goes through the interrupt seam: on a subagent thread the reactor
-  // resolves the tool_use_id and stops that task instead of the whole turn.
-  // Target the canonical child id derived from the strip source thread —
-  // item.threadId can still be the raw tool_use_id while client-side thread
-  // resolution lags, which the server would reject as an unknown thread.
-  const onStopSubagentStripItem = useCallback(
-    async (item: ComposerSubagentStripItem) => {
-      const api = readNativeApi();
-      if (!api || !stripSourceThreadId) return;
-      await api.orchestration.dispatchCommand({
-        type: "thread.turn.interrupt",
-        commandId: newCommandId(),
-        threadId: localSubagentThreadId(stripSourceThreadId, item.providerThreadId),
-        createdAt: new Date().toISOString(),
-      });
-    },
-    [stripSourceThreadId],
-  );
-
-  // Stop-all fans out through the same per-row stop so both paths share one seam.
-  const onStopAllSubagentStripItems = useCallback(async () => {
-    const running = collectRunningSubagentStripItems(composerSubagentStripItems);
-    await Promise.all(running.map((item) => onStopSubagentStripItem(item)));
-  }, [composerSubagentStripItems, onStopSubagentStripItem]);
-
-  // Ctrl+B parity with the native CLI: send every foreground running subagent to
-  // the background at once, fanning through the same per-row background dispatch.
   const onBackgroundAllForegroundSubagentStripItems = useCallback(async () => {
     const foreground = collectForegroundRunningSubagentStripItems(composerSubagentStripItems);
     await Promise.all(foreground.map((item) => onBackgroundSubagentStripItem(item)));
   }, [composerSubagentStripItems, onBackgroundSubagentStripItem]);
-
-  // Pause is the same stop command; the persisted flag makes the settled card
-  // read as paused (with a resume affordance) instead of plain stopped, across
-  // reloads too.
   const onPauseWorkflowRun = useCallback(async () => {
     if (!workflowRunState || !activeThreadId) return;
     const { workflowTaskId } = workflowRunState;
@@ -5981,375 +4234,276 @@ export default function ChatView({
   }, [activeThreadId, markWorkflowRunDismissed, workflowRunState]);
 
   const onProviderModelSelect = useCallback(
-    async (provider: ProviderKind, model: ModelSlug) => {
+    async (
+      provider: ProviderKind,
+      model: ModelSlug,
+      selectionOptions?: ComposerModelSelectionOptions,
+    ) => {
       if (!activeThread) return;
+      const keepFocus = selectionOptions?.focusComposer === false;
+      const refocusComposer = keepFocus ? () => undefined : scheduleComposerFocus;
       if (lockedProvider !== null && provider !== lockedProvider) {
-        scheduleComposerFocus();
+        refocusComposer();
+        return;
+      }
+      const resolvedInstanceId =
+        selectionOptions?.instanceId ?? resolveDefaultProviderInstanceId(settings, provider);
+      const lockedInstanceId =
+        lockedProvider !== null
+          ? (activeThread.session?.providerInstanceId ??
+            activeThread.modelSelection.instanceId ??
+            selectedProviderInstanceId)
+          : undefined;
+      if (lockedInstanceId && resolvedInstanceId !== lockedInstanceId) {
+        refocusComposer();
         return;
       }
       const resolvedModel = resolveCommittedProviderModel({
         selectedModel: model,
-        availableOptions: modelOptionsByProvider[provider],
+        availableOptions:
+          modelOptionsByProviderInstance[resolvedInstanceId] ?? modelOptionsByProvider[provider],
         fallback: () => resolveAppModelSelection(provider, customModelsByProvider, model),
       });
       const runtimeModel = resolveRuntimeModelDescriptor({
         provider,
         model: resolvedModel,
-        runtimeModels: runtimeModelsByProvider[provider],
+        runtimeModels:
+          runtimeModelsByProviderInstance[resolvedInstanceId] ?? runtimeModelsByProvider[provider],
       });
       const nextModelSelection = buildModelSelection(
         provider,
         resolvedModel,
-        undefined,
+        selectionOptions?.modelOptions,
         provider === "claudeAgent" ? runtimeModel?.supportsAutoMode : undefined,
+        { instanceId: resolvedInstanceId },
       );
-      const providerStatus = findProviderStatus(providerStatuses, provider);
+      const providerStatus = findProviderStatus(providerStatuses, provider, resolvedInstanceId);
       const nextRuntimeMode =
         runtimeMode === "auto" &&
         !providerModelSupportsAutoRuntimeMode(provider, runtimeModel, providerStatus)
           ? "approval-required"
           : normalizeRuntimeModeForProvider(runtimeMode, provider);
-      // Commit the canonical downgrade before storing an incompatible model.
-      // On failure the Auto draft remains visible so compatibility checks can retry.
       const didCommitSelection = await commitAfterRuntimeModePersistence({
         currentRuntimeMode: runtimeMode,
         nextRuntimeMode,
         persistRuntimeMode: persistRuntimeModeChange,
         commit: () => {
           setComposerDraftModelSelectionAndSticky(activeThread.id, nextModelSelection);
-          if (provider === "cursor") {
-            setComposerDraftProviderModelOptions(activeThread.id, provider, undefined, {
-              persistSticky: true,
-              model: resolvedModel,
-            });
+          if (provider === "cursor" && !selectionOptions?.modelOptions) {
+            setComposerDraftProviderModelOptions(
+              activeThread.id,
+              provider,
+              undefined,
+              buildCollapsedCursorModelOptionsReset({
+                provider,
+                instanceId: resolvedInstanceId,
+                model: resolvedModel,
+                showExpandedCursorModelVariants,
+              }) ?? {
+                persistSticky: true,
+                model: resolvedModel,
+                instanceId: resolvedInstanceId,
+              },
+            );
           }
         },
       });
       if (!didCommitSelection) {
-        scheduleComposerFocus();
+        refocusComposer();
         return;
       }
-      scheduleComposerFocus();
+      refocusComposer();
     },
     [
       activeThread,
       customModelsByProvider,
       lockedProvider,
       modelOptionsByProvider,
+      modelOptionsByProviderInstance,
       persistRuntimeModeChange,
       providerStatuses,
       runtimeMode,
       runtimeModelsByProvider,
+      runtimeModelsByProviderInstance,
       scheduleComposerFocus,
+      selectedProviderInstanceId,
+      settings,
       setComposerDraftModelSelectionAndSticky,
       setComposerDraftProviderModelOptions,
+      showExpandedCursorModelVariants,
     ],
   );
 
-  useEffect(() => {
-    if (surfaceMode === "split" && !isFocusedPane) {
-      return;
-    }
-
-    const handler = (event: globalThis.KeyboardEvent) => {
-      if (!activeThreadId || event.defaultPrevented) return;
-      // Mirror terminal interrupt semantics without stealing regular copy shortcuts.
-      if (
-        hasLiveTurn &&
-        isMacPlatform(navigator.platform) &&
-        event.ctrlKey &&
-        !event.metaKey &&
-        !event.altKey &&
-        !event.shiftKey &&
-        event.key.toLowerCase() === "c" &&
-        eventTargetsComposer(event, composerFormRef.current)
-      ) {
-        event.preventDefault();
-        event.stopPropagation();
-        onInterruptFromStopControl();
-        return;
-      }
-      // Ctrl+B mirrors the native CLI: background all foreground running
-      // subagents. Literal Ctrl on every platform, but stays out of the
-      // terminal, where Ctrl+B is real shell input (readline cursor-back,
-      // tmux prefix), and out of text-editing surfaces, where Ctrl+B is the
-      // native macOS "move cursor back" binding. Silent no-op (event
-      // untouched) when nothing qualifies.
-      if (
-        event.ctrlKey &&
-        !event.metaKey &&
-        !event.altKey &&
-        !event.shiftKey &&
-        event.key.toLowerCase() === "b" &&
-        !isTerminalFocused() &&
-        !isEditableEventTarget(event) &&
-        collectForegroundRunningSubagentStripItems(composerSubagentStripItems).length > 0
-      ) {
-        event.preventDefault();
-        event.stopPropagation();
-        void onBackgroundAllForegroundSubagentStripItems();
-        return;
-      }
-      const composerPickerShortcutActive =
-        !isTerminalFocused() &&
-        !isVoiceRecording &&
-        !isVoiceTranscribing &&
-        !isComposerApprovalState &&
-        canHandleComposerPickerShortcut(event, composerFormRef.current);
-      const shortcutContext = {
-        terminalFocus: isTerminalFocused(),
-        terminalOpen: Boolean(terminalState.terminalOpen),
-        terminalWorkspaceOpen,
-        terminalWorkspaceTerminalOnly: terminalState.workspaceLayout === "terminal-only",
-        terminalWorkspaceTerminalTabActive,
-        terminalWorkspaceChatTabActive,
-      };
-
-      const command = resolveShortcutCommand(event, keybindings, {
-        context: shortcutContext,
+  const onProviderInstanceSelect = useCallback(
+    (instanceId: ProviderInstanceId) => {
+      void onProviderModelSelect(selectedProvider, selectedModelForPickerWithCustomFallback, {
+        instanceId,
       });
-      if (!command) return;
-
-      if (command === "composer.focus.toggle") {
-        if (isComposerApprovalState || isVoiceRecording || isVoiceTranscribing) return;
-        event.preventDefault();
-        event.stopPropagation();
-        toggleComposerFocus();
-        return;
-      }
-
-      if (command === "modelPicker.toggle") {
-        if (!composerPickerShortcutActive) return;
-        event.preventDefault();
-        event.stopPropagation();
-        handleModelPickerOpenChange(true);
-        scheduleComposerFocus();
-        return;
-      }
-
-      if (command === "model.next" || command === "model.previous") {
-        if (!composerPickerShortcutActive) return;
-        event.preventDefault();
-        event.stopPropagation();
-        const direction = command === "model.next" ? "next" : "previous";
-        const providerOptions = modelOptionsByProvider[selectedProvider] ?? [];
-        const nextSlug = resolveCycledModelSlug({
-          currentModel: selectedModel,
-          options: providerOptions,
-          favoriteSlugs: readFavoriteModelSlugs(selectedProvider),
-          direction,
+    },
+    [onProviderModelSelect, selectedModelForPickerWithCustomFallback, selectedProvider],
+  );
+  // A turn that failed with "model not available to this account" greys that model
+  // in the picker; move the composer to the provider's default before the next send,
+  // and say so above the composer.
+  const [claudeModelSwitch, setClaudeModelSwitch] = useState<ClaudeComposerModelSwitch | null>(
+    null,
+  );
+  const selectedProviderCatalog =
+    modelOptionsByProviderInstance[selectedProviderInstanceId] ??
+    modelOptionsByProvider[selectedProvider];
+  const modelDisplayNameFor = (slug: string) =>
+    composerModelDisplayName(
+      selectedProvider,
+      selectedProviderCatalog?.find((option) => option.slug === slug)?.name ?? slug,
+    );
+  useUnavailableModelFallback({
+    enabled: activeThread !== undefined,
+    provider: selectedProvider,
+    instanceId: selectedProviderInstanceId,
+    model: selectedModelForPickerWithCustomFallback,
+    statuses: providerStatuses,
+    options: selectedProviderCatalog,
+    select: (provider, model, instanceId, from) => {
+      if (activeThread) {
+        setClaudeModelSwitch({
+          threadId: activeThread.id,
+          turnId: activeLatestTurn?.turnId ?? null,
+          fromName: modelDisplayNameFor(from),
+          toModel: model,
+          toName: modelDisplayNameFor(model),
         });
-        if (!nextSlug) return;
-        onProviderModelSelect(selectedProvider, nextSlug as ModelSlug);
-        return;
       }
+      void onProviderModelSelect(provider, model, { instanceId, focusComposer: false });
+    },
+  });
+  // The one Claude problem worth saying next to the composer (see claudeComposerNotice).
+  const latestTurnFailure = useMemo(() => {
+    if (!activeLatestTurnId) return null;
+    for (let index = workLogEntries.length - 1; index >= 0; index -= 1) {
+      const entry = workLogEntries[index];
+      if (entry?.turnFailure && entry.turnId === activeLatestTurnId) return entry.turnFailure;
+    }
+    return null;
+  }, [activeLatestTurnId, workLogEntries]);
+  // Only Lattice's panel says it: it runs the writer's own CLIs and has no onboarding.
+  const agentCliSetupNeeded = isEmbed && needsAgentCliSetup(providerStatuses);
+  const claudeComposerNotice = resolveClaudeComposerNotice({
+    agentCliSetupNeeded: agentCliSetupNeeded ? { message: t("lattice:agentSetup_title") } : null,
+    provider: selectedProvider,
+    threadId: activeThread?.id ?? null,
+    selectedModel: selectedModelForPickerWithCustomFallback,
+    latestTurnId: activeLatestTurnId,
+    latestTurnFailure,
+    providerStatus: activeProviderStatus ?? null,
+    modelSwitch: claudeModelSwitch,
+    translateStatus: (message) => localizeProviderStatusMessage(t, message),
+    describeSwitch: (from, to) => t("lattice:claudeModelSwitchedToDefault", { from, to }),
+  });
+  const [dismissedClaudeNoticeKey, setDismissedClaudeNoticeKey] = useState<string | null>(null);
+  // A CLI installed while the panel was away is found when the writer comes back to it:
+  // the server re-adds the usual install folders to PATH before every probe.
+  const panelWasShownRef = useRef(false);
+  useEffect(() => {
+    // Only on the panel being shown, not on every status change while it is.
+    const becameShown = panelShownByHost && !panelWasShownRef.current;
+    panelWasShownRef.current = panelShownByHost;
+    if (becameShown && agentCliSetupNeeded) void refreshProviderStatuses({ silent: true });
+  }, [agentCliSetupNeeded, panelShownByHost, refreshProviderStatuses]);
+  const visibleClaudeComposerNotice =
+    claudeComposerNotice && claudeComposerNotice.key !== dismissedClaudeNoticeKey
+      ? claudeComposerNotice
+      : null;
+  const openProviderAccountSettings = useCallback(() => {
+    void navigate({
+      to: "/settings",
+      search: {
+        section: "accounts",
+        target: providerAccountsSectionId(selectedProvider),
+      },
+    });
+  }, [navigate, selectedProvider]);
 
-      if (command === "traitsPicker.toggle") {
-        if (!composerPickerShortcutActive) return;
-        event.preventDefault();
-        event.stopPropagation();
-        handleTraitsPickerOpenChange(true);
-        scheduleComposerFocus();
-        return;
-      }
+  const copyThreadIdToClipboard = useCopyThreadIdToClipboard();
 
-      if (command === "terminal.toggle") {
-        event.preventDefault();
-        event.stopPropagation();
-        toggleTerminalVisibility();
-        return;
-      }
+  const handleCycleEffort = useCallback(() => {
+    if (!cycleEffort()) return false;
+    setIsModelPickerOpen(false);
+    setIsTraitsPickerOpen(false);
+    return true;
+  }, [cycleEffort]);
 
-      if (command === "terminal.split" || command === "terminal.splitRight") {
-        event.preventDefault();
-        event.stopPropagation();
-        if (!terminalState.terminalOpen) {
-          setTerminalOpen(true);
-        }
-        splitTerminalRight();
-        return;
-      }
+  const closeActiveThreadTabRef = useRef<(() => boolean) | null>(null);
+  const onCloseActiveThreadTab = useStableCallback(() => {
+    // The embedding host owns Cmd/Ctrl+W (Lattice: File > Close Window), so a wide embedded
+    // panel with the tab strip mounted leaves the chord to it like a narrow one does.
+    if (isEmbed) return false;
+    return closeActiveThreadTabRef.current?.() ?? false;
+  });
+  const onCloseDockTerminalPane = useStableCallback((paneId: string) => {
+    if (!activeThreadId) return;
+    void closeDockTerminalPane({
+      hostThreadId: activeThreadId,
+      paneId,
+      confirmationEnabled: settings.confirmTerminalTabClose,
+    });
+  });
 
-      if (command === "terminal.splitLeft") {
-        event.preventDefault();
-        event.stopPropagation();
-        if (!terminalState.terminalOpen) {
-          setTerminalOpen(true);
-        }
-        splitTerminalLeft();
-        return;
-      }
-
-      if (command === "terminal.splitDown") {
-        event.preventDefault();
-        event.stopPropagation();
-        if (!terminalState.terminalOpen) {
-          setTerminalOpen(true);
-        }
-        splitTerminalDown();
-        return;
-      }
-
-      if (command === "terminal.splitUp") {
-        event.preventDefault();
-        event.stopPropagation();
-        if (!terminalState.terminalOpen) {
-          setTerminalOpen(true);
-        }
-        splitTerminalUp();
-        return;
-      }
-
-      if (command === "terminal.close") {
-        event.preventDefault();
-        event.stopPropagation();
-        if (!terminalState.terminalOpen) return;
-        closeTerminal(terminalState.activeTerminalId);
-        return;
-      }
-
-      if (command === "terminal.new") {
-        event.preventDefault();
-        event.stopPropagation();
-        createTerminalFromShortcut();
-        return;
-      }
-
-      if (command === "terminal.workspace.newFullWidth") {
-        event.preventDefault();
-        event.stopPropagation();
-        openNewFullWidthTerminal();
-        return;
-      }
-
-      if (command === "terminal.workspace.closeActive") {
-        event.preventDefault();
-        event.stopPropagation();
-        closeActiveWorkspaceView();
-        return;
-      }
-
-      if (command === "terminal.workspace.terminal") {
-        event.preventDefault();
-        event.stopPropagation();
-        if (!terminalWorkspaceOpen) return;
-        setTerminalWorkspaceTab("terminal");
-        return;
-      }
-
-      if (command === "terminal.workspace.chat") {
-        event.preventDefault();
-        event.stopPropagation();
-        if (!terminalWorkspaceOpen) return;
-        setTerminalWorkspaceTab("chat");
-        return;
-      }
-
-      if (command === "diff.toggle") {
-        event.preventDefault();
-        event.stopPropagation();
-        onToggleDiff();
-        return;
-      }
-
-      if (command === "git.commitAndPush") {
-        if (commitAndPushTriggerRef.current) {
-          event.preventDefault();
-          event.stopPropagation();
-          commitAndPushTriggerRef.current();
-          return;
-        }
-        // No registered trigger inside a git-enabled thread means the action just
-        // isn't runnable right now (clean tree, behind upstream, action in flight)
-        // — tell the user instead of eating the chord silently. Outside git threads
-        // the chord falls through untouched.
-        if (showGitActions && isGitRepo) {
-          event.preventDefault();
-          event.stopPropagation();
-          toastManager.add({
-            type: "info",
-            title: "Nothing to commit or push.",
-          });
-        }
-        return;
-      }
-
-      if (command === "browser.toggle") {
-        event.preventDefault();
-        event.stopPropagation();
-        if (!isElectron) return;
-        onToggleBrowser();
-        return;
-      }
-
-      if (command === "chat.split") {
-        event.preventDefault();
-        event.stopPropagation();
-        if (surfaceMode === "single" && onSplitSurface) {
-          onSplitSurface();
-        }
-        return;
-      }
-
-      const scriptId = projectScriptIdFromCommand(command);
-      if (!scriptId || !activeProject) return;
-      const script = activeProject.scripts.find((entry) => entry.id === scriptId);
-      if (!script) return;
-      event.preventDefault();
-      event.stopPropagation();
-      void runProjectScript(script);
-    };
-    window.addEventListener("keydown", handler, { capture: true });
-    return () => window.removeEventListener("keydown", handler, { capture: true });
-  }, [
-    activeProject,
-    terminalState.terminalOpen,
-    terminalState.activeTerminalId,
-    terminalState.workspaceLayout,
-    activeThreadId,
-    closeTerminal,
-    closeActiveWorkspaceView,
-    createTerminalFromShortcut,
-    setTerminalOpen,
-    openNewFullWidthTerminal,
-    runProjectScript,
-    keybindings,
-    splitTerminalDown,
-    splitTerminalLeft,
-    splitTerminalRight,
-    splitTerminalUp,
-    terminalWorkspaceChatTabActive,
-    terminalWorkspaceOpen,
-    terminalWorkspaceTerminalTabActive,
-    onToggleBrowser,
-    onToggleDiff,
-    onInterruptFromStopControl,
+  useChatKeyboardShortcuts({
+    onToggleDevicePanel,
+    onToggleRightDock,
+    onToggleDockTerminal,
     onSplitSurface,
-    showGitActions,
-    isGitRepo,
+    surfaceMode,
+    isFocusedPane,
+    activeThreadId,
+    hasLiveTurn,
+    composerFormRef,
+    onInterruptFromStopControl,
     composerSubagentStripItems,
     onBackgroundAllForegroundSubagentStripItems,
-    isFocusedPane,
-    hasLiveTurn,
-    handleModelPickerOpenChange,
-    handleTraitsPickerOpenChange,
-    isComposerApprovalState,
     isVoiceRecording,
     isVoiceTranscribing,
-    setTerminalWorkspaceTab,
-    surfaceMode,
-    scheduleComposerFocus,
+    onVoiceRecordingEnter: finishComposerVoiceRecordingFromEnter,
+    isComposerApprovalState,
+    terminalState,
+    terminalWorkspaceOpen,
+    terminalWorkspaceTerminalTabActive,
+    terminalWorkspaceChatTabActive,
+    keybindings,
     toggleComposerFocus,
-    toggleTerminalVisibility,
-    activeThread,
-    selectedProvider,
-    selectedModel,
+    shouldRenderChatPaneContent,
+    setThreadFindOpen,
+    setThreadFindFocusNonce,
+    handleModelPickerOpenChange,
+    scheduleComposerFocus,
     modelOptionsByProvider,
+    modelOptionsByProviderInstance,
+    selectedProvider,
+    selectedProviderInstanceId,
+    selectedModel,
     onProviderModelSelect,
-  ]);
+    handleTraitsPickerOpenChange,
+    cycleEffort: handleCycleEffort,
+    toggleTerminalVisibility,
+    setTerminalOpen,
+    closeTerminal,
+    createTerminalFromShortcut,
+    openNewFullWidthTerminal,
+    closeActiveWorkspaceView,
+    setTerminalWorkspaceTab,
+    onCloseActiveThreadTab,
+    onCloseDockTerminalPane,
+    onToggleDiff,
+    commitAndPushTriggerRef,
+    showGitActions,
+    isGitRepo,
+    onToggleBrowser,
+    copyThreadIdToClipboard,
+    activeProject,
+    runProjectScript,
+    activeThread,
+  });
 
-  // Preserve the original "single mic button" contract:
-  // first click starts recording, the next click submits/transcribes.
   const toggleComposerVoiceRecording = useCallback(() => {
     if (isVoiceTranscribing) {
       return;
@@ -6366,22 +4520,21 @@ export default function ChatView({
     submitComposerVoiceRecording,
   ]);
 
-  // --- Composer attachment entry points -------------------------------------
   const addComposerImages = useCallback(
     (files: readonly File[]) => {
-      if (!activeThreadId || files.length === 0) return;
+      if (!activeThreadId || files.length === 0 || isSidechatExpired) return;
 
       if (pendingUserInputs.length > 0) {
         toastManager.add({
           type: "error",
-          title: "Attach images after answering plan questions.",
+          title: t("chat:attachImagesAfterAnsweringPlanQuestions"),
         });
         return;
       }
 
       enqueueComposerImages(files);
     },
-    [activeThreadId, enqueueComposerImages, pendingUserInputs.length],
+    [activeThreadId, enqueueComposerImages, isSidechatExpired, pendingUserInputs.length, t],
   );
 
   const removeComposerImage = (imageId: string) => {
@@ -6390,12 +4543,12 @@ export default function ChatView({
 
   const addComposerFiles = useCallback(
     (files: readonly File[]) => {
-      if (!activeThreadId || files.length === 0) return;
+      if (!activeThreadId || files.length === 0 || isSidechatExpired) return;
 
       if (pendingUserInputs.length > 0) {
         toastManager.add({
           type: "error",
-          title: "Attach files after answering plan questions.",
+          title: t("chat:attachFilesAfterAnsweringPlanQuestions"),
         });
         return;
       }
@@ -6415,7 +4568,15 @@ export default function ChatView({
           : error,
       );
     },
-    [activeThreadId, addComposerFilesToDraft, pendingUserInputs.length, setThreadError],
+    [
+      activeThreadId,
+      addComposerFilesToDraft,
+      t,
+      isSidechatExpired,
+      pendingUserInputs.length,
+      setThreadError,
+      t,
+    ],
   );
 
   const addComposerAttachments = useCallback(
@@ -6431,6 +4592,60 @@ export default function ChatView({
     [addComposerFiles, addComposerImages],
   );
 
+  // Native drops are intercepted by Tauri and relayed as files, not DOM drops.
+  useEffect(() => {
+    if (!isEmbed) return;
+    const config = readEmbedMode();
+    if (!config?.hostOrigin) return;
+    const receive = (event: MessageEvent) => {
+      const files = readLatticeComposerFilesMessage(event, config);
+      if (!files) return;
+      addComposerAttachments(files);
+      focusComposer();
+    };
+    window.addEventListener("message", receive);
+    return () => window.removeEventListener("message", receive);
+  }, [addComposerAttachments, focusComposer, isEmbed]);
+
+  useEffect(() => {
+    if (!isEmbed) return;
+    const config = readEmbedMode();
+    if (!config?.hostOrigin) return;
+    const autoModeAvailable = providerModelSupportsAutoRuntimeMode(
+      selectedProvider,
+      selectedRuntimeModel,
+      activeProviderStatus,
+    );
+    const publish = () => postAgentPermissionModeToLattice(config, runtimeMode, autoModeAvailable);
+    const receive = (event: MessageEvent) => {
+      const message = readLatticeAgentPermissionModeMessage(event, config);
+      if (!message) return;
+      if (message.type === LATTICE_AGENT_PERMISSION_MODE_REQUEST) {
+        publish();
+        return;
+      }
+      if (
+        message.type === LATTICE_AGENT_PERMISSION_MODE_SET &&
+        message.mode !== runtimeMode &&
+        (message.mode !== "auto" || autoModeAvailable)
+      ) {
+        handleRuntimeModeChange(message.mode);
+        return;
+      }
+      publish();
+    };
+    publish();
+    window.addEventListener("message", receive);
+    return () => window.removeEventListener("message", receive);
+  }, [
+    activeProviderStatus,
+    handleRuntimeModeChange,
+    isEmbed,
+    runtimeMode,
+    selectedProvider,
+    selectedRuntimeModel,
+  ]);
+
   const removeComposerFile = (fileId: string) => {
     discardPromptHistoryNavigationForComposerMutation();
     removeComposerDraftFile(threadId, fileId);
@@ -6443,6 +4658,7 @@ export default function ChatView({
     onComposerDragLeave,
     onComposerDrop,
   } = useComposerDropzone({
+    disabled: isSidechatExpired,
     addImages: addComposerImages,
     fileSupport: {
       genericFiles: "accept",
@@ -6459,6 +4675,34 @@ export default function ChatView({
     setIsDragOverComposer,
   });
 
+  const { isThreadDragOverComposer, threadMentionDropzoneProps } = useComposerThreadMentionDrop({
+    disabled: isSidechatExpired,
+    currentThreadId: threadId,
+    onDropThread: (droppedThreadId) => {
+      const state = useStore.getState();
+      const mention = resolveThreadMentionForThreadId({
+        threads: createComposerThreadMentionSourcesSelector()(state),
+        projects: state.projects,
+        currentThreadId: threadId,
+        threadId: droppedThreadId,
+      });
+      if (!mention) {
+        toastManager.add({
+          type: "error",
+          title: t("chat:couldNotReferenceThisChat"),
+          description: t("chat:thisChatIsUnavailableOrCannotBeMentionedHere"),
+        });
+        return;
+      }
+      discardPromptHistoryNavigationForComposerMutation();
+      appendComposerPromptText(threadId, formatComposerMentionToken(mention.name));
+      updateSelectedComposerMentions((existing) => [
+        ...existing.filter((existingMention) => existingMention.name !== mention.name),
+        mention,
+      ]);
+    },
+  });
+
   const onRevertToTurnCount = useCallback(
     async (turnCount: number) => {
       const api = readNativeApi();
@@ -6470,9 +4714,9 @@ export default function ChatView({
       }
       const confirmed = await api.dialogs.confirm(
         [
-          `Revert this thread to checkpoint ${turnCount}?`,
-          "This will discard newer messages and turn diffs in this thread.",
-          "This action cannot be undone.",
+          t("lattice:revertThisThreadToCheckpoint", { turnCount }),
+          t("lattice:thisWillDiscardNewerMessagesAndTurn"),
+          t("chat:checkpoint_revertConfirmWarning"),
         ].join("\n"),
       );
       if (!confirmed) {
@@ -6493,12 +4737,21 @@ export default function ChatView({
       } catch (err) {
         setThreadError(
           activeThread.id,
-          err instanceof Error ? err.message : "Failed to revert thread state.",
+          err instanceof Error ? err.message : t("lattice:failedToRevertThreadState"),
         );
       }
       setIsRevertingCheckpoint(false);
     },
-    [activeThread, hasLiveTurn, isConnecting, isRevertingCheckpoint, isSendBusy, setThreadError],
+    [
+      t,
+      setIsRevertingCheckpoint,
+      activeThread,
+      hasLiveTurn,
+      isConnecting,
+      isRevertingCheckpoint,
+      isSendBusy,
+      setThreadError,
+    ],
   );
 
   const onUndoTurnFiles = useCallback(
@@ -6507,31 +4760,32 @@ export default function ChatView({
       if (!api || !activeThread || isRevertingCheckpoint || turnCounts.length === 0) return;
 
       if (hasLiveTurn || isSendBusy || isConnecting) {
-        setThreadError(activeThread.id, "Interrupt the current turn before undoing file changes.");
+        setThreadError(
+          activeThread.id,
+          t("lattice:interruptTheCurrentTurnBeforeUndoingFileChanges"),
+        );
         return;
       }
       const confirmed = await api.dialogs.confirm(
         [
-          "Undo the file changes shown in this card?",
-          "Earlier file changes will remain available to undo.",
-          "Messages and provider conversation history will be kept.",
-          "This action cannot be undone.",
+          t("lattice:undoTheFileChangesShownInThisCard"),
+          t("lattice:earlierFileChangesWillRemainAvailableToUndo"),
+          t("lattice:messagesAndProviderConversationHistoryWillBeKept"),
+          t("chat:checkpoint_revertConfirmWarning"),
         ].join("\n"),
       );
       if (!confirmed) return;
 
       setIsRevertingCheckpoint(true);
       setThreadError(activeThread.id, null);
-      // The card can merge several turns. The server refuses to undo a turn while
-      // newer file changes are still applied, so revert newest-first and stop at
-      // the first failure rather than leaving the card half-undone silently.
+      // The server refuses to undo a turn while newer file changes are applied, so revert newest-first and stop at the first failure.
       const orderedTurnCounts = [...new Set(turnCounts)].toSorted((left, right) => right - left);
       const requestedAt = new Date().toISOString();
       setPendingFileUndo({
         threadId: activeThread.id,
         turnCounts: orderedTurnCounts,
         existingFailureActivityIds: activeThread.activities
-          .filter((activity) => activity.kind === "checkpoint.revert.failed")
+          .filter((activity) => activity.kind === CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND)
           .map((activity) => activity.id),
       });
       const dispatchReverts = async () => {
@@ -6551,34 +4805,97 @@ export default function ChatView({
         setIsRevertingCheckpoint(false);
         setThreadError(
           activeThread.id,
-          err instanceof Error ? err.message : "Failed to undo file changes.",
+          err instanceof Error ? err.message : t("lattice:failedToUndoFileChanges"),
         );
       });
     },
-    [activeThread, hasLiveTurn, isConnecting, isRevertingCheckpoint, isSendBusy, setThreadError],
+    [
+      t,
+      setIsRevertingCheckpoint,
+      setPendingFileUndo,
+      activeThread,
+      hasLiveTurn,
+      isConnecting,
+      isRevertingCheckpoint,
+      isSendBusy,
+      setThreadError,
+    ],
   );
 
-  const onCreateHandoffThread = useCallback(
-    async (targetProvider: ProviderKind) => {
-      if (!activeThread || handoffDisabled) {
-        return;
-      }
+  useEffect(() => {
+    if (!isEmbed || !activeThread) return;
+    const config = readEmbedMode();
+    if (!config?.hostOrigin) return;
+    const receive = (event: MessageEvent) => {
+      const request = readLatticeCheckpointRestoreMessage(event, config);
+      if (!request || request.threadId !== activeThread.id) return;
+      void onUndoTurnFiles([request.turnCount]);
+    };
+    window.addEventListener("message", receive);
+    return () => window.removeEventListener("message", receive);
+  }, [activeThread, isEmbed, onUndoTurnFiles]);
 
-      try {
-        await createThreadHandoff(activeThread, targetProvider);
-      } catch (error) {
-        toastManager.add({
-          type: "error",
-          title: "Could not create handoff thread",
-          description:
-            error instanceof Error
-              ? error.message
-              : "An error occurred while creating the handoff thread.",
-        });
-      }
-    },
-    [activeThread, createThreadHandoff, handoffDisabled],
-  );
+  // Stable: it reads the whole thread, which changes with every streamed token.
+  const onCreateHandoffThread = useStableCallback(async (target: ThreadHandoffTarget) => {
+    if (!activeThread || handoffDisabled) {
+      return;
+    }
+
+    try {
+      await createThreadHandoff(activeThread, target.provider, target.instanceId);
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: t("chat:toast_couldNotCreateHandoffThread"),
+        description:
+          error instanceof Error
+            ? error.message
+            : t("chat:toast_couldNotCreateHandoffThreadDescription"),
+      });
+    }
+  });
+
+  const onContinueHandoffInThread = useStableCallback(async (target: ThreadHandoffTarget) => {
+    if (!activeThread || handoffDisabled) {
+      return;
+    }
+
+    try {
+      await continueThreadHandoff(activeThread, target.provider, target.instanceId);
+    } catch (error) {
+      if (error instanceof ProviderHandoffBackgroundTasksError) return;
+      toastManager.add({
+        type: "error",
+        title: t("chat:couldNotHandOffThisThread"),
+        description:
+          error instanceof Error
+            ? error.message
+            : t("chat:anErrorOccurredWhileHandingOffTheThread"),
+      });
+    }
+  });
+
+  const onStopTasksAndSwitchProvider = useStableCallback(async () => {
+    if (!activeThread || !blockedProviderHandoff) {
+      return;
+    }
+    const target = blockedProviderHandoff.info.targetModelSelection;
+    try {
+      await continueThreadHandoff(activeThread, target.provider, target.instanceId, target, {
+        stopBackgroundTasks: true,
+      });
+      scheduleComposerFocus();
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: t("chat:couldNotHandOffThisThread"),
+        description:
+          error instanceof Error
+            ? error.message
+            : t("chat:anErrorOccurredWhileHandingOffTheThread"),
+      });
+    }
+  });
 
   const clearComposerInput = useCallback(
     (threadId: ThreadId) => {
@@ -6595,6 +4912,13 @@ export default function ChatView({
       setComposerTrigger(null);
     },
     [
+      promptRef,
+      setComposerCursor,
+      setComposerTrigger,
+      promptHistoryNavigationRef,
+      applyingPromptHistoryNavigationRef,
+      expectedPromptHistoryPromptRef,
+      setComposerHighlightedItemId,
       clearComposerDraftContent,
       setRestoredQueuedSourceProposedPlan,
       updateSelectedComposerMentions,
@@ -6602,2425 +4926,245 @@ export default function ChatView({
     ],
   );
 
-  const createAutomationFromForm = useCallback(
-    async (input: {
-      readonly form: AutomationFormState;
-      readonly warnings: readonly AutomationDraftWarning[];
-      readonly acknowledgedWarningIds: ReadonlySet<AutomationDraftWarningId>;
-      readonly providerOptions?: ProviderStartOptions;
-      readonly activityThreadId?: ThreadId | null;
-    }): Promise<boolean> => {
-      const api = readNativeApi();
-      if (!api || !activeProject) {
-        return false;
-      }
-      if (automationDraftSubmittingRef.current) {
-        return false;
-      }
-      if (!isFormSubmittable(input.form)) {
-        return false;
-      }
-      if (hasBlockingAutomationDraftWarnings(input.warnings, input.acknowledgedWarningIds)) {
-        return false;
-      }
-      const acknowledgedRisks = acknowledgedRiskIdsForDraft(
-        input.warnings,
-        input.acknowledgedWarningIds,
-      );
-      const activityThreadId =
-        input.activityThreadId ?? (isServerThread ? (activeThread?.id ?? null) : null);
-      const createdAt = new Date().toISOString();
-      const automationInput = createInputFromForm(
-        input.form,
-        input.providerOptions ?? providerOptionsForDispatch,
-        acknowledgedRisks,
-        activityThreadId,
-      );
-      automationDraftSubmittingRef.current = true;
-      setIsAutomationDraftSubmitting(true);
-      return await (async () => {
-        const definition = await api.automation.create(automationInput);
-        if (activityThreadId) {
-          void (async () => {
-            try {
-              await api.orchestration.dispatchCommand({
-                type: "thread.activity.append",
-                commandId: newCommandId(),
-                threadId: activityThreadId,
-                activity: {
-                  id: EventId.makeUnsafe(randomUUID()),
-                  tone: "info",
-                  kind: "automation.created",
-                  summary: `Created automation: ${definition.name} - ${formatCadence(definition.schedule)}`,
-                  payload: {
-                    source: "chat-composer",
-                    automationId: definition.id,
-                    automationName: definition.name,
-                    mode: definition.mode,
-                    cadenceLabel: formatCadence(definition.schedule),
-                    schedule: automationScheduleActivityPayload(definition.schedule),
-                  },
-                  turnId: null,
-                  createdAt,
-                },
-                createdAt,
-              });
-            } catch {
-              toastManager.add({
-                type: "warning",
-                title: "Thread note not added",
-                description:
-                  "The automation was created, but Synara could not add the activity note.",
-              });
-            }
-          })();
-        }
-        void queryClient.invalidateQueries({ queryKey: automationQueryKey });
-        clearComposerInput(activeThread?.id ?? threadId);
-        resetAutomationDraftState();
-        toastManager.add({
-          type: "success",
-          title: "Automation created",
-          description: `${definition.name} - ${formatCadence(definition.schedule)}`,
-        });
-        return true;
-      })()
-        .catch((error: unknown) => {
-          toastManager.add({
-            type: "error",
-            title: "Could not create automation",
-            description:
-              error instanceof Error ? error.message : "Synara could not save the automation.",
-          });
-          return false;
-        })
-        .finally(() => {
-          automationDraftSubmittingRef.current = false;
-          setIsAutomationDraftSubmitting(false);
-        });
-    },
-    [
-      activeProject,
-      activeThread,
-      automationDraftSubmittingRef,
-      clearComposerInput,
-      isServerThread,
-      providerOptionsForDispatch,
-      queryClient,
-      resetAutomationDraftState,
-      setIsAutomationDraftSubmitting,
-      threadId,
-    ],
-  );
-
-  const ensureAutomationTargetThread = useCallback(
-    async (input: {
-      readonly titleSeed: string;
-      readonly threadModelSelection: ModelSelection;
-      readonly threadRuntimeMode: RuntimeMode;
-      readonly threadInteractionMode: ProviderInteractionMode;
-    }): Promise<ThreadId | null> => {
-      const api = readNativeApi();
-      if (!api || !activeProject || !activeThread) {
-        toastManager.add({
-          type: "warning",
-          title: "Chat required",
-          description: "Open a chat before creating a chat-bound automation.",
-        });
-        return null;
-      }
-      if (isServerThread) {
-        return activeThread.id;
-      }
-
-      const title = buildPromptThreadTitleFallback(input.titleSeed || GENERIC_CHAT_THREAD_TITLE);
-      // Nested function so the `try` body holds no value blocks — see the comment on
-      // `deleteEmptyTerminalThread` above for why React Compiler requires this shape.
-      const promoteDraftForAutomation = async (): Promise<ThreadId | null> => {
-        const result = await promoteThreadCreate(
-          {
-            type: "thread.create",
-            commandId: newCommandId(),
-            threadId: activeThread.id,
-            projectId: activeProject.id,
-            title,
-            modelSelection: input.threadModelSelection,
-            runtimeMode: input.threadRuntimeMode,
-            interactionMode: input.threadInteractionMode,
-            envMode: activeThread.envMode ?? (activeThread.worktreePath ? "worktree" : "local"),
-            branch: activeThread.branch ?? null,
-            worktreePath: activeThread.worktreePath ?? null,
-            workingDirectory: activeThread.workingDirectory ?? null,
-            associatedWorktreePath: activeThreadAssociatedWorktree.associatedWorktreePath,
-            associatedWorktreeBranch: activeThreadAssociatedWorktree.associatedWorktreeBranch,
-            associatedWorktreeRef: activeThreadAssociatedWorktree.associatedWorktreeRef,
-            lastKnownPr: activeThread.lastKnownPr ?? null,
-            createdAt: activeThread.createdAt,
-          },
-          api,
-          { force: true },
-        );
-        if (result === "unavailable") {
-          toastManager.add({
-            type: "error",
-            title: "Could not create chat",
-            description: "Synara could not promote this draft before saving the automation.",
-          });
-          return null;
-        }
-
-        const inheritedProjectInstructions =
-          useProjectInstructionsStore.getState().instructionsByProjectId[activeProject.id] ?? "";
-        const inheritedThreadNotes = mergeProjectInstructionsIntoThreadNotes({
-          threadNotes,
-          projectInstructions: inheritedProjectInstructions,
-        });
-        if (inheritedThreadNotes !== threadNotes && inheritedThreadNotes.trim().length > 0) {
-          void dispatchThreadNotes(activeThread.id, inheritedThreadNotes).catch(() => undefined);
-        }
-
-        return activeThread.id;
-      };
-
-      try {
-        return await promoteDraftForAutomation();
-      } catch (error) {
-        toastManager.add({
-          type: "error",
-          title: "Could not create chat",
-          description:
-            error instanceof Error
-              ? error.message
-              : "Synara could not promote this draft before saving the automation.",
-        });
-        return null;
-      }
-    },
-    [activeProject, activeThread, activeThreadAssociatedWorktree, isServerThread, threadNotes],
-  );
-
-  const prepareAutomationFormForCreate = useCallback(
-    async (
-      form: AutomationFormState,
-    ): Promise<{
-      readonly form: AutomationFormState;
-      readonly activityThreadId: ThreadId | null;
-    } | null> => {
-      const activityThreadId = isServerThread ? (activeThread?.id ?? null) : null;
-      if (!automationRequiresTargetThread(form.mode) || !activeThread) {
-        return { form, activityThreadId };
-      }
-      if (isServerThread || form.targetThreadId !== activeThread.id) {
-        return { form, activityThreadId };
-      }
-
-      // Draft review can keep the local draft ID in the form; promote it only when
-      // the automation is actually submitted so cancelling review leaves no empty thread.
-      const targetThreadId = await ensureAutomationTargetThread({
-        titleSeed: form.prompt || form.name,
-        threadModelSelection: selectedModelSelection,
-        threadRuntimeMode: runtimeMode,
-        threadInteractionMode: interactionMode,
-      });
-      if (!targetThreadId) {
-        return null;
-      }
-      return {
-        form: { ...form, targetThreadId },
-        activityThreadId: targetThreadId,
-      };
-    },
-    [
-      activeThread,
-      ensureAutomationTargetThread,
-      interactionMode,
-      isServerThread,
-      runtimeMode,
-      selectedModelSelection,
-    ],
-  );
-
-  const updateAutomationFromForm = useCallback(
-    async (input: {
-      readonly definition: AutomationDefinition;
-      readonly form: AutomationFormState;
-      readonly warnings: readonly AutomationDraftWarning[];
-      readonly acknowledgedWarningIds: ReadonlySet<AutomationDraftWarningId>;
-      readonly providerOptions?: ProviderStartOptions;
-    }): Promise<boolean> => {
-      if (automationDraftSubmittingRef.current) {
-        return false;
-      }
-      if (!isFormSubmittable(input.form)) {
-        return false;
-      }
-      if (hasBlockingAutomationDraftWarnings(input.warnings, input.acknowledgedWarningIds)) {
-        return false;
-      }
-      const acknowledgedRisks = acknowledgedRiskIdsForFormWarnings(
-        input.warnings,
-        input.acknowledgedWarningIds,
-      );
-      automationDraftSubmittingRef.current = true;
-      setIsAutomationDraftSubmitting(true);
-      return await (async () => {
-        const providerOptions =
-          input.providerOptions ??
-          providerOptionsForAutomationEdit(
-            input.definition,
-            input.form,
-            providerOptionsForDispatch,
-          );
-        const updated = await automationUpdateMutation.mutateAsync(
-          updateInputFromForm(input.definition, input.form, providerOptions, acknowledgedRisks),
-        );
-        resetAutomationDraftState();
-        toastManager.add({
-          type: "success",
-          title: "Automation updated",
-          description: `${updated.name} - ${formatCadence(updated.schedule)}`,
-        });
-        return true;
-      })()
-        .catch(() => false)
-        .finally(() => {
-          automationDraftSubmittingRef.current = false;
-          setIsAutomationDraftSubmitting(false);
-        });
-    },
-    [
-      automationDraftSubmittingRef,
-      automationUpdateMutation,
-      providerOptionsForDispatch,
-      resetAutomationDraftState,
-      setIsAutomationDraftSubmitting,
-    ],
-  );
-
-  const submitAutomationDraft = useCallback(async () => {
-    if (!automationDraftForm) {
-      return;
-    }
-    if (automationEditingDefinition) {
-      await updateAutomationFromForm({
-        definition: automationEditingDefinition,
-        form: automationDraftForm,
-        warnings: automationDraftWarnings,
-        acknowledgedWarningIds: acknowledgedAutomationWarnings,
-      });
-      return;
-    }
-    if (
-      !isFormSubmittable(automationDraftForm) ||
-      hasBlockingAutomationDraftWarnings(automationDraftWarnings, acknowledgedAutomationWarnings)
-    ) {
-      return;
-    }
-    const preparedCreate = await prepareAutomationFormForCreate(automationDraftForm);
-    if (!preparedCreate) {
-      return;
-    }
-    await createAutomationFromForm({
-      form: preparedCreate.form,
-      warnings: automationDraftWarnings,
-      acknowledgedWarningIds: acknowledgedAutomationWarnings,
-      activityThreadId: preparedCreate.activityThreadId,
-    });
-  }, [
-    acknowledgedAutomationWarnings,
-    automationEditingDefinition,
+  const automationCreation = useChatAutomationCreation({
+    threadId,
+    activeProject,
+    automationDraftSubmittingRef,
+    isServerThread,
+    activeThread,
+    providerOptionsForDispatch,
+    setIsAutomationDraftSubmitting,
+    queryClient,
+    clearComposerInput,
+    resetAutomationDraftState,
+    activeThreadAssociatedWorktree,
+    threadNotes,
+    selectedModelSelection,
+    runtimeMode,
+    interactionMode,
     automationDraftForm,
     automationDraftWarnings,
-    createAutomationFromForm,
-    prepareAutomationFormForCreate,
-    updateAutomationFromForm,
-  ]);
+    acknowledgedAutomationWarnings,
+  });
+  const { submitAutomationDraft } = automationCreation;
 
-  const restoreQueuedTurnToComposer = useCallback(
-    (queuedTurn: QueuedComposerTurn) => {
-      if (!activeThread) {
-        return;
-      }
-      const nextPrompt = queuedTurn.kind === "chat" ? queuedTurn.prompt : queuedTurn.text;
-      const restoredImages =
-        queuedTurn.kind === "chat" ? queuedTurn.images.map(cloneComposerImageAttachment) : [];
-      const restoredFiles = queuedTurn.kind === "chat" ? queuedTurn.files : [];
-      const restoredAssistantSelections =
-        queuedTurn.kind === "chat" ? queuedTurn.assistantSelections : [];
-      const restoredBrowserAnnotations =
-        queuedTurn.kind === "chat" ? queuedTurn.browserAnnotations : [];
-      const restoredFileComments = queuedTurn.kind === "chat" ? queuedTurn.fileComments : [];
-      promptRef.current = nextPrompt;
-      clearComposerDraftContent(activeThread.id);
-      setComposerDraftPrompt(activeThread.id, nextPrompt);
-      // Editing a queued turn should recreate the same draft state the user queued.
-      setDraftThreadContext(activeThread.id, {
-        runtimeMode: queuedTurn.runtimeMode,
-        interactionMode: queuedTurn.interactionMode,
-        ...(queuedTurn.kind === "chat" ? { envMode: queuedTurn.envMode } : {}),
-      });
-      if (queuedTurn.kind === "chat") {
-        if (restoredImages.length > 0) {
-          addComposerImagesToDraft(restoredImages);
-        }
-        if (restoredFiles.length > 0) {
-          addComposerFilesToDraft(restoredFiles);
-        }
-        for (const selection of restoredAssistantSelections) {
-          addComposerAssistantSelectionToDraft(selection);
-        }
-        if (restoredBrowserAnnotations.length > 0) {
-          addComposerDraftBrowserAnnotations(activeThread.id, restoredBrowserAnnotations);
-        }
-        for (const comment of restoredFileComments) {
-          addComposerFileCommentToDraft(comment);
-        }
-        if (queuedTurn.terminalContexts.length > 0) {
-          addComposerTerminalContextsToDraft(queuedTurn.terminalContexts);
-        }
-        if (queuedTurn.pastedTexts.length > 0) {
-          addComposerPastedTextsToDraft(queuedTurn.pastedTexts);
-        }
-        updateSelectedComposerSkills(queuedTurn.skills);
-        updateSelectedComposerMentions(queuedTurn.mentions);
-      } else {
-        updateSelectedComposerSkills([]);
-        updateSelectedComposerMentions([]);
-      }
-      setRestoredQueuedSourceProposedPlan(
-        activeThread.id,
-        queuedTurn.kind === "chat" && queuedTurn.sourceProposedPlan
-          ? {
-              threadId: activeThread.id,
-              restoredPrompt: nextPrompt,
-              sourceProposedPlan: queuedTurn.sourceProposedPlan,
-            }
-          : null,
-      );
-      setComposerDraftModelSelection(activeThread.id, queuedTurn.modelSelection);
-      setComposerDraftRuntimeMode(activeThread.id, queuedTurn.runtimeMode);
-      setComposerDraftInteractionMode(activeThread.id, queuedTurn.interactionMode);
-      setComposerCursor(collapseExpandedComposerCursor(nextPrompt, nextPrompt.length));
-      setComposerTrigger(detectComposerTrigger(nextPrompt, nextPrompt.length));
-      scheduleComposerFocus();
-    },
-    [
-      activeThread,
-      addComposerAssistantSelectionToDraft,
-      addComposerDraftBrowserAnnotations,
-      addComposerFileCommentToDraft,
-      addComposerFilesToDraft,
-      addComposerImagesToDraft,
-      addComposerTerminalContextsToDraft,
-      addComposerPastedTextsToDraft,
-      clearComposerDraftContent,
-      scheduleComposerFocus,
-      setDraftThreadContext,
-      setRestoredQueuedSourceProposedPlan,
-      setComposerDraftInteractionMode,
-      setComposerDraftModelSelection,
-      setComposerDraftPrompt,
-      setComposerDraftRuntimeMode,
-      updateSelectedComposerMentions,
-      updateSelectedComposerSkills,
-    ],
-  );
-
-  const removeQueuedComposerTurn = useCallback(
-    (queuedTurnId: string) => {
-      removeQueuedComposerTurnFromDraft(threadId, queuedTurnId);
-    },
-    [removeQueuedComposerTurnFromDraft, threadId],
-  );
-
-  // See `LateComposerSendHandlers`: declared here so both `dispatchQueuedComposerTurn` (above)
-  // and `onSend` (below) can reach handlers that are only declared further down.
   const lateComposerSendHandlersRef = useRef<LateComposerSendHandlers | null>(null);
-
-  const onSend = async (
-    e?: { preventDefault: () => void },
-    requestedDispatchMode?: "queue" | "steer",
-    queuedTurn?: QueuedComposerChatTurn,
-  ): Promise<boolean> => {
-    const dispatchMode =
-      requestedDispatchMode ??
-      resolveFollowUpDispatchMode({
-        behavior: settings.followUpBehavior,
-        hasLiveTurn,
-      });
-    e?.preventDefault();
-    const api = readNativeApi();
-    const lateSendHandlers = lateComposerSendHandlersRef.current;
-    if (
-      !api ||
-      !lateSendHandlers ||
-      !activeThread ||
-      isSendBusy ||
-      isConnecting ||
-      isVoiceTranscribing ||
-      sendPreflightInFlightRef.current ||
-      sendInFlightRef.current
-    ) {
-      return false;
-    }
-    if (!queuedTurn) {
-      sendPreflightInFlightRef.current = true;
-      await waitForPendingComposerImages();
-      sendPreflightInFlightRef.current = false;
-    }
-    if (activePendingProgress) {
-      const activeQuestion = activePendingProgress.activeQuestion;
-      const liveComposerSnapshot = composerEditorRef.current?.readSnapshot() ?? null;
-      const livePendingAnswerText = liveComposerSnapshot?.value ?? promptRef.current;
-      const currentDraftAnswer =
-        activePendingUserInputKey && activeQuestion
-          ? pendingUserInputAnswersByRequestIdRef.current[activePendingUserInputKey]?.[
-              activeQuestion.id
-            ]
-          : undefined;
-      const answerOverrides =
-        activeQuestion && livePendingAnswerText.trim().length > 0
-          ? {
-              [activeQuestion.id]: setPendingUserInputCustomAnswer(
-                currentDraftAnswer,
-                livePendingAnswerText,
-              ),
-            }
-          : undefined;
-      if (activePendingUserInputKey && answerOverrides) {
-        const nextRequestAnswers = {
-          ...pendingUserInputAnswersByRequestIdRef.current[activePendingUserInputKey],
-          ...answerOverrides,
-        };
-        pendingUserInputAnswersByRequestIdRef.current = {
-          ...pendingUserInputAnswersByRequestIdRef.current,
-          [activePendingUserInputKey]: nextRequestAnswers,
-        };
-        setPendingUserInputAnswersByRequestId((existing) => ({
-          ...existing,
-          [activePendingUserInputKey]: nextRequestAnswers,
-        }));
-      }
-      return lateSendHandlers.advanceActivePendingUserInput(answerOverrides);
-    }
-    const queuedChatTurn = queuedTurn ?? null;
-    const liveComposerSnapshot =
-      queuedChatTurn === null ? (composerEditorRef.current?.readSnapshot() ?? null) : null;
-    let promptForSend = queuedChatTurn?.prompt ?? liveComposerSnapshot?.value ?? promptRef.current;
-    let composerImagesForSend =
-      queuedChatTurn?.images ??
-      useComposerDraftStore.getState().draftsByThreadId[activeThread.id]?.images ??
-      composerImages;
-    // AppSnap captures persist as IndexedDB blobs and hydrate into `images`
-    // asynchronously (see AppSnapCoordinator). Right after a reload the user can
-    // hit send before that hydration finishes; without this, the not-yet-hydrated
-    // capture would be silently dropped from the message and then have its blob
-    // deleted when the composer clears after send. Live sends only: a queued turn
-    // already captured a fully-resolved image snapshot when it was queued.
-    if (queuedChatTurn === null) {
-      const pendingBlobAttachments = findPendingBlobComposerAttachments({
-        persistedAttachments:
-          useComposerDraftStore.getState().draftsByThreadId[activeThread.id]
-            ?.persistedAttachments ?? [],
-        images: composerImagesForSend,
-      });
-      if (pendingBlobAttachments.length > 0) {
-        const hydratedPendingImages =
-          await hydratePendingBlobComposerAttachments(pendingBlobAttachments);
-        if (hydratedPendingImages.length > 0) {
-          composerImagesForSend = [...composerImagesForSend, ...hydratedPendingImages];
-        }
-      }
-    }
-    const composerFilesForSend = queuedChatTurn?.files ?? composerFiles;
-    const composerAssistantSelectionsForSend =
-      queuedChatTurn?.assistantSelections ?? composerAssistantSelections;
-    const composerBrowserAnnotationsForSend =
-      queuedChatTurn?.browserAnnotations ?? composerBrowserAnnotations;
-    const composerFileCommentsForSend = queuedChatTurn?.fileComments ?? composerFileComments;
-    const composerTerminalContextsForSend =
-      queuedChatTurn?.terminalContexts ?? composerTerminalContexts;
-    const composerPastedTextsForSend = queuedChatTurn?.pastedTexts ?? composerPastedTexts;
-    const selectedComposerSkillsForSend =
-      queuedChatTurn?.skills ?? selectedComposerSkillsRef.current;
-    const selectedComposerMentionsForSend =
-      queuedChatTurn?.mentions ?? selectedComposerMentionsRef.current;
-    const selectedProviderForSend = queuedChatTurn?.selectedProvider ?? selectedProvider;
-    const selectedModelForSend = queuedChatTurn?.selectedModel ?? selectedModel;
-    const selectedPromptEffortForSend =
-      queuedChatTurn?.selectedPromptEffort ?? selectedPromptEffort;
-    const selectedModelSelectionForSend = queuedChatTurn?.modelSelection ?? selectedModelSelection;
-    const providerOptionsForDispatchForSend =
-      queuedChatTurn?.providerOptionsForDispatch ?? providerOptionsForDispatch;
-    const runtimeModeForSend = queuedChatTurn?.runtimeMode ?? runtimeMode;
-    let interactionModeForSend = queuedChatTurn?.interactionMode ?? interactionMode;
-    const envModeForSend = queuedChatTurn?.envMode ?? envMode;
-    const {
-      trimmedPrompt: trimmed,
-      sendableTerminalContexts: sendableComposerTerminalContexts,
-      expiredTerminalContextCount,
-      sendablePastedTexts: sendableComposerPastedTexts,
-      hasSendableContent,
-    } = deriveComposerSendState({
-      prompt: promptForSend,
-      imageCount: composerImagesForSend.length,
-      fileCount: composerFilesForSend.length,
-      assistantSelectionCount: composerAssistantSelectionsForSend.length,
-      browserAnnotationCount: composerBrowserAnnotationsForSend.length,
-      fileCommentCount: composerFileCommentsForSend.length,
-      terminalContexts: composerTerminalContextsForSend,
-      pastedTexts: composerPastedTextsForSend,
-    });
-    let trimmedPromptForSend = trimmed;
-    const restoredQueuedPlanDraftSource =
-      queuedChatTurn === null &&
-      restoredQueuedSourceProposedPlanRef.current?.threadId === activeThread.id &&
-      composerPromptStillMatchesRestoredQueuedDraft(
-        restoredQueuedSourceProposedPlanRef.current.restoredPrompt,
-        promptForSend,
-      )
-        ? restoredQueuedSourceProposedPlanRef.current
-        : null;
-    const isLivePlanFollowUpSubmission =
-      queuedChatTurn === null &&
-      restoredQueuedPlanDraftSource === null &&
-      showPlanFollowUpPrompt &&
-      activeProposedPlan !== null;
-    const hasStructuredPlanFollowUpContent =
-      composerImagesForSend.length > 0 ||
-      composerFilesForSend.length > 0 ||
-      composerAssistantSelectionsForSend.length > 0 ||
-      composerBrowserAnnotationsForSend.length > 0 ||
-      composerFileCommentsForSend.length > 0 ||
-      sendableComposerTerminalContexts.length > 0 ||
-      sendableComposerPastedTexts.length > 0;
-    // Queued chat turns already captured their intended mode. Live plan follow-ups
-    // with attachments must use the normal send path so references are preserved.
-    if (isLivePlanFollowUpSubmission) {
-      const followUp = resolvePlanFollowUpSubmission({
-        draftText: trimmed,
-        planMarkdown: activeProposedPlan.planMarkdown,
-      });
-      if (hasStructuredPlanFollowUpContent) {
-        promptForSend = followUp.text;
-        interactionModeForSend = followUp.interactionMode;
-        trimmedPromptForSend = followUp.text.trim();
-      } else {
-        if (hasQueueableLiveTurn && dispatchMode === "queue") {
-          clearComposerInput(activeThread.id);
-          scheduleComposerFocus();
-          enqueueQueuedComposerTurn(activeThread.id, {
-            id: randomUUID(),
-            kind: "plan-follow-up",
-            createdAt: new Date().toISOString(),
-            previewText: followUp.text.trim(),
-            text: followUp.text,
-            interactionMode: followUp.interactionMode,
-            selectedProvider,
-            selectedModel,
-            selectedPromptEffort,
-            modelSelection: selectedModelSelection,
-            ...(providerOptionsForDispatch ? { providerOptionsForDispatch } : {}),
-            runtimeMode,
-          });
-          return true;
-        }
-        clearComposerInput(activeThread.id);
-        scheduleComposerFocus();
-        return lateSendHandlers.submitPlanFollowUp({
-          text: followUp.text,
-          interactionMode: followUp.interactionMode,
-          dispatchMode,
-        });
-      }
-    }
-    const hasNoStructuredComposerContext =
-      composerImagesForSend.length === 0 &&
-      composerFilesForSend.length === 0 &&
-      composerAssistantSelectionsForSend.length === 0 &&
-      composerBrowserAnnotationsForSend.length === 0 &&
-      composerFileCommentsForSend.length === 0 &&
-      sendableComposerTerminalContexts.length === 0 &&
-      sendableComposerPastedTexts.length === 0 &&
-      // Provider mentions are structured turn metadata, and automation definitions persist text only.
-      selectedComposerMentionsForSend.length === 0;
-    const hasPromptOnlySendableContent = hasNoStructuredComposerContext;
-    if (hasPromptOnlySendableContent) {
-      const handledSlashCommand =
-        await lateSendHandlers.handleStandaloneSlashCommand(trimmedPromptForSend);
-      if (handledSlashCommand) {
-        // A slash command (e.g. /clear) consumes the composer, so abandon any in-progress
-        // automation setup rather than leaving a stale banner/request behind.
-        pendingAutomationConversationRef.current = null;
-        setPendingAutomationConversation(null);
-        return true;
-      }
-    }
-    const sourceProposedPlanForSend =
-      queuedChatTurn?.sourceProposedPlan ??
-      restoredQueuedPlanDraftSource?.sourceProposedPlan ??
-      (isLivePlanFollowUpSubmission && activeProposedPlan && interactionModeForSend === "default"
-        ? buildSourceProposedPlanReference({
-            threadId: activeThread.id,
-            proposedPlan: activeProposedPlan,
-          })
-        : undefined);
-    if (!hasSendableContent) {
-      if (expiredTerminalContextCount > 0) {
-        const toastCopy = buildExpiredTerminalContextToastCopy(
-          expiredTerminalContextCount,
-          "empty",
-        );
-        toastManager.add({
-          type: "warning",
-          title: toastCopy.title,
-          description: toastCopy.description,
-        });
-      }
-      return false;
-    }
-    if (!activeProject) return false;
-    if (queuedChatTurn === null && !isLivePlanFollowUpSubmission) {
-      const conversation = pendingAutomationConversation;
-      // While gathering missing details, fold the reply into the cleaned request so it
-      // re-resolves as a whole rather than parsing the bare answer (and never re-parses
-      // "could you create an automation" scaffolding as the task).
-      const messageForAutomation = conversation
-        ? `${conversation.accumulatedMessage}\n${trimmedPromptForSend}`
-        : trimmedPromptForSend;
-      const automationRequest = await resolveComposerAutomationRequest({
-        message: messageForAutomation,
-        cwd: threadWorkspaceCwd ?? activeProject.cwd,
-        generateIntent: (request) => api.server.generateAutomationIntent(request),
-      });
-      // Drop a stale resolve: bail if the user switched threads, or cancelled/changed the
-      // setup, while generateAutomationIntent was awaiting.
-      if (
-        activeThreadIdRef.current !== threadId ||
-        pendingAutomationConversationRef.current !== conversation ||
-        (!hasLiveTurn && hasLiveTurnRef.current)
-      ) {
-        return true;
-      }
-      if (automationRequest.type !== "normal-chat") {
-        if (automationRequest.type === "needs-clarification") {
-          // Conversational setup only runs for prompt-only sends while no turn is live:
-          // clearing the composer would drop attachments/mentions Cancel can't restore,
-          // and ephemeral setup bubbles must not anchor a running turn's work rows.
-          if (!hasPromptOnlySendableContent || hasLiveTurn) {
-            toastManager.add({
-              type: "warning",
-              title: "Automation needs a bit more detail",
-              description:
-                automationRequest.reason ??
-                'Add what it should do and how often, e.g. "every weekday at 9am, summarize my PRs".',
-            });
-            return true;
-          }
-          // Render the exchange in-thread: echo the user's words as a bubble and ask for
-          // what's missing as an assistant bubble. Nothing reaches a provider; the cleaned
-          // automationMessage accumulates for the next re-resolve and for Cancel's restore.
-          const question = automationClarificationPrompt(automationRequest.missingFields);
-          const priorBubbles = conversation?.bubbles ?? [];
-          // Drop the submitted request from the composer (it is captured in
-          // accumulatedMessage, so re-folding it would duplicate the scaffold) while
-          // preserving anything typed *after* it during the async resolve.
-          const liveDraft = promptRef.current.trimStart();
-          const leftover = liveDraft.startsWith(trimmedPromptForSend)
-            ? liveDraft.slice(trimmedPromptForSend.length).trimStart()
-            : liveDraft;
-          promptRef.current = leftover;
-          setComposerDraftPrompt(activeThread.id, leftover);
-          setComposerTrigger(null);
-          // Bring the new question into view even if the user had scrolled up.
-          armTranscriptAutoFollow(activeThread.id, true);
-          setPendingAutomationConversation({
-            threadId: activeThread.id,
-            accumulatedMessage: automationRequest.automationMessage,
-            bubbles: [
-              ...priorBubbles,
-              makeAutomationSetupBubble("user", trimmedPromptForSend),
-              makeAutomationSetupBubble("assistant", question),
-            ],
-          });
-          return true;
-        }
-
-        pendingAutomationConversationRef.current = null;
-        setPendingAutomationConversation(null);
-        const automationIntent = automationRequest.resolution.intent;
-        const automationTargetThreadId =
-          automationIntent.executionScope === "thread" ? activeThread.id : null;
-        const automationDraft = buildComposerAutomationDraft({
-          resolution: automationRequest.resolution,
-          projectId: activeProject.id,
-          projectModelSelection: automationProjectModelSelection(
-            automationProjects,
-            activeProject.id,
-          ),
-          selectedModelSelection: selectedModelSelectionForSend,
-          targetThreadId: automationTargetThreadId,
-          hasEphemeralContext: !hasPromptOnlySendableContent,
-        });
-        // A multi-turn setup always confirms before creating, so the user reviews the
-        // parsed task/schedule (and any scaffolding the parser kept) rather than it
-        // silently auto-creating a recurring job.
-        if (automationDraft.needsDraftReview || conversation !== null) {
-          if (conversation !== null) {
-            // Keep the full multi-turn request in the composer so dismissing the review
-            // dialog doesn't lose it (the single-turn path likewise leaves its text).
-            // Restore only the text; any attachments/mentions on the final reply stay.
-            const liveDraft = promptRef.current.trimStart();
-            const leftover = liveDraft.startsWith(trimmedPromptForSend)
-              ? liveDraft.slice(trimmedPromptForSend.length).trimStart()
-              : liveDraft;
-            const restoredPrompt = leftover
-              ? `${messageForAutomation}\n${leftover}`
-              : messageForAutomation;
-            promptRef.current = restoredPrompt;
-            setComposerDraftPrompt(activeThread.id, restoredPrompt);
-          }
-          setAutomationEditingDefinition(null);
-          setAutomationDraftWarningContext(automationDraft.warningContext);
-          setAutomationDraftForm(automationDraft.form);
-          setAutomationDraftWarnings(automationDraft.warnings);
-          setAcknowledgedAutomationWarnings(automationDraft.acknowledgedWarningIds);
-          setAutomationDraftOpen(true);
-          return true;
-        }
-        const preparedAutomation = await prepareAutomationFormForCreate(automationDraft.form);
-        if (!preparedAutomation) {
-          return true;
-        }
-        await createAutomationFromForm({
-          form: preparedAutomation.form,
-          warnings: automationDraft.warnings,
-          acknowledgedWarningIds: automationDraft.acknowledgedWarningIds,
-          activityThreadId: preparedAutomation.activityThreadId,
-          ...(providerOptionsForDispatchForSend
-            ? { providerOptions: providerOptionsForDispatchForSend }
-            : {}),
-        });
-        return true;
-      }
-      if (conversation) {
-        // The combined text no longer reads as an automation; abandon setup and let
-        // this message send as a normal chat turn instead of looping on the question.
-        pendingAutomationConversationRef.current = null;
-        setPendingAutomationConversation(null);
-      }
-    }
-    sendPreflightInFlightRef.current = true;
-    const sendProviderAvailability = await resolveProviderSendAvailabilityWithRefresh({
-      provider: selectedModelSelectionForSend.provider,
-      statuses: providerStatuses,
-      refreshStatuses: () => refreshProviderStatuses({ silent: true }),
-    }).finally(() => {
-      sendPreflightInFlightRef.current = false;
-    });
-    if (!sendProviderAvailability.usable) {
-      toastManager.add({
-        type: "error",
-        title: sendProviderAvailability.unavailableReason,
-      });
-      return false;
-    }
-
-    const browserPromptAttachment: BrowserPromptAttachmentResolution =
-      await maybeResolveBrowserPromptAttachment({
-        api,
-        threadId: activeThread.id,
-        prompt: promptForSend,
-      }).catch(
-        (): BrowserPromptAttachmentResolution => ({
-          requested: false,
-          image: null,
-        }),
-      );
-    if (browserPromptAttachment.image) {
-      const nextAttachmentCount =
-        composerImagesForSend.length +
-        composerFilesForSend.length +
-        composerAssistantSelectionsForSend.length +
-        (browserPromptAttachment.image ? 1 : 0);
-      if (nextAttachmentCount <= PROVIDER_SEND_TURN_MAX_ATTACHMENTS) {
-        composerImagesForSend = [...composerImagesForSend, browserPromptAttachment.image];
-      } else {
-        toastManager.add({
-          type: "warning",
-          title: `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} references per message.`,
-          description:
-            "The current browser screenshot was skipped because this message is already at the attachment limit.",
-        });
-      }
-    } else if (browserPromptAttachment.requested) {
-      const description =
-        browserPromptAttachment.reason === "no-open-browser"
-          ? "Open the in-app browser first, then try again."
-          : browserPromptAttachment.reason === "no-active-tab"
-            ? "The in-app browser has no active tab to capture yet."
-            : browserPromptAttachment.reason === "attachment-processing-failed"
-              ? "The browser screenshot could not be optimized for attachment."
-              : "The current browser context could not be attached.";
-      toastManager.add({
-        type: "warning",
-        title: "Couldn’t attach the in-app browser context",
-        description,
-      });
-    }
-
-    if (hasQueueableLiveTurn && dispatchMode === "queue" && queuedChatTurn === null) {
-      clearComposerInput(activeThread.id);
-      scheduleComposerFocus();
-      const queuedImagesForPersistence = await Promise.all(
-        composerImagesForSend.map(async (image) => {
-          try {
-            return {
-              ...image,
-              previewUrl: await readFileAsDataUrl(image.file),
-            };
-          } catch {
-            return image;
-          }
-        }),
-      );
-      enqueueQueuedComposerTurn(activeThread.id, {
-        id: randomUUID(),
-        kind: "chat",
-        createdAt: new Date().toISOString(),
-        previewText: buildQueuedComposerPreviewText({
-          trimmedPrompt: trimmed,
-          images: queuedImagesForPersistence,
-          files: composerFilesForSend,
-          assistantSelections: composerAssistantSelectionsForSend,
-          browserAnnotations: composerBrowserAnnotationsForSend,
-          terminalContexts: sendableComposerTerminalContexts,
-          fileComments: composerFileCommentsForSend,
-          pastedTexts: sendableComposerPastedTexts,
-        }),
-        prompt: promptForSend,
-        images: queuedImagesForPersistence,
-        files: composerFilesForSend,
-        assistantSelections: composerAssistantSelectionsForSend,
-        browserAnnotations: composerBrowserAnnotationsForSend,
-        fileComments: composerFileCommentsForSend,
-        terminalContexts: sendableComposerTerminalContexts,
-        pastedTexts: sendableComposerPastedTexts,
-        skills: selectedComposerSkillsForSend,
-        mentions: selectedComposerMentionsForSend,
-        selectedProvider: selectedProviderForSend,
-        selectedModel: selectedModelForSend,
-        selectedPromptEffort: selectedPromptEffortForSend,
-        modelSelection: selectedModelSelectionForSend,
-        ...(providerOptionsForDispatchForSend
-          ? { providerOptionsForDispatch: providerOptionsForDispatchForSend }
-          : {}),
-        ...(sourceProposedPlanForSend ? { sourceProposedPlan: sourceProposedPlanForSend } : {}),
-        runtimeMode: runtimeModeForSend,
-        interactionMode: interactionModeForSend,
-        envMode: envModeForSend,
-      });
-      return true;
-    }
-    const threadIdForSend = activeThread.id;
-    const isFirstMessage = !isServerThread || !hasNativeUserMessages;
-    const firstSendCreatedAt = new Date();
-    let firstComposerImageNameForTitle: string | null = null;
-    if (composerImagesForSend.length > 0) {
-      firstComposerImageNameForTitle = composerImagesForSend[0]?.name ?? null;
-    }
-    let titleSeed = trimmedPromptForSend;
-    if (!titleSeed) {
-      if (firstComposerImageNameForTitle) {
-        titleSeed = `Image: ${firstComposerImageNameForTitle}`;
-      } else if (composerFilesForSend.length > 0) {
-        titleSeed = `File: ${composerFilesForSend[0]?.name ?? "attachment"}`;
-      } else if (composerAssistantSelectionsForSend.length > 0) {
-        titleSeed = formatAssistantSelectionTitleSeed(composerAssistantSelectionsForSend.length);
-      } else if (composerBrowserAnnotationsForSend.length > 0) {
-        titleSeed = formatBrowserAnnotationLabel(composerBrowserAnnotationsForSend[0]!);
-      } else if (sendableComposerTerminalContexts.length > 0) {
-        titleSeed = formatTerminalContextLabel(sendableComposerTerminalContexts[0]!);
-      } else if (composerFileCommentsForSend.length > 0) {
-        titleSeed = formatFileCommentTitleSeed(composerFileCommentsForSend.length);
-      } else if (sendableComposerPastedTexts.length > 0) {
-        titleSeed =
-          formatPastedTextTitleSeed(sendableComposerPastedTexts) ?? GENERIC_CHAT_THREAD_TITLE;
-      } else {
-        titleSeed = GENERIC_CHAT_THREAD_TITLE;
-      }
-    }
-    // Keep the optimistic label short while the server asks Codex for a better summary.
-    const title = buildPromptThreadTitleFallback(titleSeed);
-    const currentStoreState = useStore.getState();
-    // Keep an optimistically selected Space across the command/snapshot race. The server
-    // validates this best-effort target and degrades genuinely stale/deleted ids to Void.
-    const activeSpaceIdForSend = readActiveSpaceId();
-    const firstSendTarget = resolveFirstSendTarget({
-      activeProject,
-      chatWorkspaceRoot,
-      createdAt: firstSendCreatedAt,
-      isFirstMessage,
-      isHomeChatContainer,
-      isStudioContainer,
-      projects: currentStoreState.projects,
-      // Studio reference folders change the thread cwd without moving the chat out of
-      // the managed Studio project. Home-chat folder selection keeps its project routing.
-      selectedWorkspaceRoot: isHomeChatContainer ? (resolvedThreadWorktreePath ?? null) : null,
-      title,
-      titleSeed,
-    });
-    let {
-      targetProjectId: targetProjectIdForSend,
-      targetProjectKind: targetProjectKindForSend,
-      targetProjectCwd: targetProjectCwdForSend,
-      targetProjectScripts: targetProjectScriptsForSend,
-      targetProjectDefaultModelSelection: targetProjectDefaultModelSelectionForSend,
-    } = firstSendTarget.kind === "create-project"
-      ? {
-          targetProjectId: activeProject.id,
-          targetProjectKind: activeProject.kind,
-          targetProjectCwd: activeProject.cwd,
-          targetProjectScripts: activeProject.kind === "project" ? activeProject.scripts : [],
-          targetProjectDefaultModelSelection: activeProject.defaultModelSelection ?? null,
-        }
-      : firstSendTarget.target;
-    let nextRuntimeModeForSend = runtimeModeForSend;
-    let nextThreadEnvMode = envModeForSend;
-    let nextThreadBranch = isStudioContainer ? null : activeThread.branch;
-    let nextThreadWorktreePath = isStudioContainer ? null : activeThread.worktreePath;
-    let nextThreadWorkingDirectory = isStudioContainer
-      ? resolvedThreadWorkingDirectory
-      : (activeThread.workingDirectory ?? null);
-    let nextAssociatedWorktreePath = isStudioContainer
-      ? null
-      : (activeThread.associatedWorktreePath ?? null);
-    let nextAssociatedWorktreeBranch = isStudioContainer
-      ? null
-      : (activeThread.associatedWorktreeBranch ?? null);
-    let nextAssociatedWorktreeRef = isStudioContainer
-      ? null
-      : (activeThread.associatedWorktreeRef ?? null);
-
-    if (isFirstMessage && isContainerLandingProject && firstSendTarget.kind !== "current") {
-      if (firstSendTarget.kind === "create-project") {
-        const projectId = newProjectId();
-        const createdAt = firstSendCreatedAt.toISOString();
-        // Managed chat rows stay global; a folder mention creates an ordinary project and
-        // should inherit the Space where the first send originated. Resolved before the
-        // `try`: a value block inside a try body makes React Compiler bail out on the whole
-        // component.
-        const createProjectSpaceFields =
-          firstSendTarget.creation.kind === "project" ? { spaceId: activeSpaceIdForSend } : {};
-        try {
-          await api.orchestration.dispatchCommand({
-            type: "project.create",
-            commandId: newCommandId(),
-            projectId,
-            kind: firstSendTarget.creation.kind,
-            title: firstSendTarget.creation.title,
-            workspaceRoot: firstSendTarget.creation.workspaceRoot,
-            createWorkspaceRootIfMissing: firstSendTarget.creation.createWorkspaceRootIfMissing,
-            defaultModelSelection: firstSendTarget.creation.defaultModelSelection,
-            ...createProjectSpaceFields,
-            createdAt,
-          });
-          targetProjectIdForSend = projectId;
-          targetProjectKindForSend = firstSendTarget.creation.kind;
-          targetProjectCwdForSend = firstSendTarget.creation.workspaceRoot;
-          targetProjectScriptsForSend = [];
-          targetProjectDefaultModelSelectionForSend =
-            firstSendTarget.creation.defaultModelSelection;
-        } catch (error) {
-          const description =
-            error instanceof Error ? error.message : "Failed to create the selected project.";
-          if (!isDuplicateProjectCreateError(description)) {
-            throw error;
-          }
-
-          // If the server already knows this workspace root, reuse that project and continue.
-          const { snapshot, project: recoveredProject } =
-            await waitForRecoverableProjectForDuplicateCreate({
-              message: description,
-              workspaceRoot: firstSendTarget.creation.workspaceRoot,
-              loadSnapshot: () => api.orchestration.getShellSnapshot().catch(() => null),
-            });
-          if (!snapshot || !recoveredProject) {
-            throw error;
-          }
-
-          syncServerShellSnapshot(snapshot);
-          targetProjectIdForSend = recoveredProject.id;
-          targetProjectKindForSend = recoveredProject.kind ?? firstSendTarget.creation.kind;
-          targetProjectCwdForSend = recoveredProject.workspaceRoot;
-          targetProjectScriptsForSend =
-            (recoveredProject.kind ?? firstSendTarget.creation.kind) === "project"
-              ? [...recoveredProject.scripts]
-              : [];
-          targetProjectDefaultModelSelectionForSend =
-            recoveredProject.defaultModelSelection ??
-            firstSendTarget.creation.defaultModelSelection;
-        }
-      }
-
-      clearProjectDraftThreadId(targetProjectIdForSend);
-      setDraftThreadContext(threadIdForSend, {
-        projectId: targetProjectIdForSend,
-        envMode: "local",
-        worktreePath: null,
-        workingDirectory: null,
-        branch: null,
-      });
-      nextThreadEnvMode = "local";
-      nextThreadBranch = null;
-      nextThreadWorktreePath = null;
-      nextThreadWorkingDirectory = null;
-      nextAssociatedWorktreePath = null;
-      nextAssociatedWorktreeBranch = null;
-      nextAssociatedWorktreeRef = null;
-    }
-
-    // The branch query can finish just after the user chooses New worktree. Use the
-    // resolved active branch at send time instead of rejecting an otherwise valid fast send.
-    if (
-      isFirstMessage &&
-      nextThreadEnvMode === "worktree" &&
-      !nextThreadWorktreePath &&
-      !nextThreadBranch
-    ) {
-      nextThreadBranch = activeRootBranch ?? null;
-    }
-
-    const baseBranchForWorktree =
-      isFirstMessage && nextThreadEnvMode === "worktree" && !nextThreadWorktreePath
-        ? nextThreadBranch
-        : null;
-
-    // In worktree mode, require an explicit base branch so we don't silently
-    // fall back to local execution when branch selection is missing.
-    const shouldCreateWorktree =
-      isFirstMessage && nextThreadEnvMode === "worktree" && !nextThreadWorktreePath;
-    if (shouldCreateWorktree && !nextThreadBranch) {
-      setStoreThreadError(
-        threadIdForSend,
-        "Select a base branch before sending in New worktree mode.",
-      );
-      return false;
-    }
-
-    const setupScriptForWorktree = baseBranchForWorktree
-      ? setupProjectScript(targetProjectScriptsForSend)
-      : null;
-    const worktreeSetupScriptName = setupScriptForWorktree?.name ?? null;
-    const messageIdForSend = newMessageId();
-
-    sendInFlightRef.current = true;
-    beginLocalDispatch({
-      expectedUserMessageId: messageIdForSend,
-      ...(baseBranchForWorktree
-        ? { worktreeSetupStepId: "create-worktree", setupScriptName: worktreeSetupScriptName }
-        : {}),
-    });
-
-    const composerImagesSnapshot = [...composerImagesForSend];
-    const composerFilesSnapshot = [...composerFilesForSend];
-    const composerAssistantSelectionsSnapshot = [...composerAssistantSelectionsForSend];
-    const composerBrowserAnnotationsSnapshot = composerBrowserAnnotationsForSend.map(
-      (annotation) => ({ ...annotation, source: { ...annotation.source } }),
-    );
-    const composerFileCommentsSnapshot = [...composerFileCommentsForSend];
-    const composerTerminalContextsSnapshot = [...sendableComposerTerminalContexts];
-    const composerPastedTextsSnapshot = [...sendableComposerPastedTexts];
-    const composerSkillsSnapshot = [...selectedComposerSkillsForSend];
-    const composerMentionsSnapshot = [...selectedComposerMentionsForSend];
-    // Trailing blocks are appended innermost-to-outermost: assistant selections,
-    // terminal contexts, file comments, pasted text, then browser annotations
-    // (outermost). The display
-    // extractors unwrap them in the reverse order.
-    const messageTextForSend = appendBrowserAnnotationsToPrompt(
-      appendPastedTextsToPrompt(
-        appendFileCommentsToPrompt(
-          appendTerminalContextsToPrompt(
-            appendAssistantSelectionsToPrompt(promptForSend, composerAssistantSelectionsSnapshot),
-            composerTerminalContextsSnapshot,
-          ),
-          composerFileCommentsSnapshot,
-        ),
-        composerPastedTextsSnapshot,
-      ),
-      composerBrowserAnnotationsSnapshot,
-      messageIdForSend,
-    );
-    const messageCreatedAt = new Date().toISOString();
-    const outgoingTextSeed =
-      messageTextForSend || (composerImagesSnapshot.length > 0 ? IMAGE_ONLY_BOOTSTRAP_PROMPT : "");
-    const outgoingMessageText = formatOutgoingComposerPrompt({
-      provider: selectedProviderForSend,
-      model: selectedModelForSend,
-      effort: selectedPromptEffortForSend,
-      text: outgoingTextSeed,
-    });
-    const mentionedSkillsForSend = filterPromptSkillReferences(
-      outgoingMessageText,
-      selectedComposerSkillsForSend,
-      selectedProviderForSend,
-    );
-    const mentionedPluginMentionsForSend = filterPromptProviderMentionReferences(
-      outgoingMessageText,
-      selectedComposerMentionsForSend,
-    );
-    const turnAttachmentsPromise = stageUploadComposerAttachments({
-      threadId: threadIdForSend,
-      images: composerImagesSnapshot,
-      files: composerFilesSnapshot,
-      assistantSelections: composerAssistantSelectionsSnapshot,
-    });
-    const optimisticAttachments = [
-      ...composerAssistantSelectionsSnapshot,
-      ...composerImagesSnapshot.map((image) => ({
-        type: "image" as const,
-        id: image.id,
-        name: image.name,
-        mimeType: image.mimeType,
-        sizeBytes: image.sizeBytes,
-        previewUrl: image.previewUrl,
-      })),
-      ...composerFilesSnapshot.map((file) => ({
-        type: "file" as const,
-        id: file.id,
-        name: file.name,
-        mimeType: file.mimeType,
-        sizeBytes: file.sizeBytes,
-      })),
-    ];
-    // Sending the first message flips the centered empty landing into a normal
-    // transcript. Clear session-only landing overrides when default-open is enabled;
-    // otherwise keep the transition closed.
-    if (isCenteredEmptyLanding) {
-      setEnvironmentPanelPreferenceOpen(
-        resolveEnvironmentPanelPreferenceAfterFirstSend({
-          isCenteredEmptyLanding,
-          settingsDefaultOpen: settings.environmentPanelDefaultOpen,
-          currentPreferenceOpen: environmentPanelPreferenceOpen,
-        }),
-      );
-    }
-    setOptimisticUserMessages((existing) => [
-      ...existing,
-      {
-        id: messageIdForSend,
-        role: "user",
-        text: outgoingMessageText,
-        dispatchMode,
-        ...(optimisticAttachments.length > 0 ? { attachments: optimisticAttachments } : {}),
-        ...(mentionedSkillsForSend.length > 0 ? { skills: mentionedSkillsForSend } : {}),
-        ...(mentionedPluginMentionsForSend.length > 0
-          ? { mentions: mentionedPluginMentionsForSend }
-          : {}),
-        createdAt: messageCreatedAt,
-        streaming: false,
-        source: "native",
-      },
-    ]);
-    // Mark the transcript as anchored before the optimistic row lands. The tail
-    // anchor sizes the spacer that lets this message sit at the viewport top,
-    // and its hook owns the slide; auto-follow stays armed for bookkeeping but
-    // pauses until the in-flight flag clears.
-    armTranscriptAutoFollow(threadIdForSend, true);
-    tailAnchorScrollInFlightRef.current = true;
-    setTailAnchor({ threadId: threadIdForSend, messageId: messageIdForSend });
-
-    setThreadError(threadIdForSend, null);
-    if (expiredTerminalContextCount > 0) {
-      const toastCopy = buildExpiredTerminalContextToastCopy(
-        expiredTerminalContextCount,
-        "omitted",
-      );
-      toastManager.add({
-        type: "warning",
-        title: toastCopy.title,
-        description: toastCopy.description,
-      });
-    }
-    // Queued turns are dispatched from their captured snapshot, so this send path
-    // must not clear a separate live draft the user may already be editing.
-    if (queuedChatTurn === null) {
-      promptHistoryNavigationRef.current = null;
-      applyingPromptHistoryNavigationRef.current = false;
-      expectedPromptHistoryPromptRef.current = null;
-      promptRef.current = "";
-      clearComposerDraftContent(threadIdForSend, { preservePreviewUrls: true });
-      if (isLivePlanFollowUpSubmission) {
-        setComposerDraftInteractionMode(threadIdForSend, interactionModeForSend);
-      }
-      setComposerHighlightedItemId(null);
-      setComposerCursor(0);
-      setComposerTrigger(null);
-      // A clicked submit button steals focus; return it after the controlled
-      // draft reset so rapid follow-up typing lands in the composer.
-      scheduleComposerFocus();
-    }
-
-    let createdServerThreadForLocalDraft = false;
-    let createdWorktreeForSendPath: string | null = null;
-    let turnStartSucceeded = false;
-    await (async () => {
-      // On first message: lock in branch + create worktree if needed.
-      if (baseBranchForWorktree) {
-        const result = await createWorktreeMutation.mutateAsync({
-          cwd: targetProjectCwdForSend,
-          ref: baseBranchForWorktree,
-          ...(baseBranchForWorktree === activeRootBranch
-            ? { copyChangesFrom: targetProjectCwdForSend }
-            : {}),
-        });
-        beginLocalDispatch({
-          worktreeSetupStepId: "prepare-thread",
-          setupScriptName: worktreeSetupScriptName,
-        });
-        nextThreadBranch = result.worktree.branch;
-        nextThreadWorktreePath = result.worktree.path;
-        createdWorktreeForSendPath = result.worktree.path;
-        const nextAssociatedWorktree = {
-          associatedWorktreePath: result.worktree.path,
-          associatedWorktreeBranch: null,
-          associatedWorktreeRef: result.worktree.ref,
-        };
-        nextAssociatedWorktreePath = nextAssociatedWorktree.associatedWorktreePath;
-        nextAssociatedWorktreeBranch = nextAssociatedWorktree.associatedWorktreeBranch;
-        nextAssociatedWorktreeRef = nextAssociatedWorktree.associatedWorktreeRef;
-        if (isServerThread) {
-          await api.orchestration.dispatchCommand({
-            type: "thread.meta.update",
-            commandId: newCommandId(),
-            threadId: threadIdForSend,
-            envMode: "worktree",
-            branch: result.worktree.branch,
-            worktreePath: result.worktree.path,
-            associatedWorktreePath: nextAssociatedWorktree.associatedWorktreePath,
-            associatedWorktreeBranch: nextAssociatedWorktree.associatedWorktreeBranch,
-            associatedWorktreeRef: nextAssociatedWorktree.associatedWorktreeRef,
-          });
-          // Keep local thread state in sync immediately so terminal drawer opens
-          // with the worktree cwd/env instead of briefly using the project root.
-          setStoreThreadWorkspace(threadIdForSend, {
-            branch: result.worktree.branch,
-            worktreePath: result.worktree.path,
-            ...nextAssociatedWorktree,
-          });
-        }
-      }
-
-      const threadCreateModelSelection: ModelSelection = buildModelSelection(
-        selectedModelSelectionForSend.provider,
-        selectedModelSelectionForSend.model ||
-          selectedModelForSend ||
-          targetProjectDefaultModelSelectionForSend?.model ||
-          DEFAULT_MODEL_BY_PROVIDER.codex,
-        selectedModelSelectionForSend.options,
-        selectedModelSelectionForSend.provider === "claudeAgent"
-          ? selectedModelSelectionForSend.supportsAutoMode
-          : undefined,
-      );
-
-      if (isLocalDraftThread) {
-        const inheritedProjectInstructions =
-          useProjectInstructionsStore.getState().instructionsByProjectId[targetProjectIdForSend] ??
-          "";
-        const inheritedThreadNotes = mergeProjectInstructionsIntoThreadNotes({
-          threadNotes,
-          projectInstructions: inheritedProjectInstructions,
-        });
-        await promoteThreadCreate(
-          {
-            type: "thread.create",
-            commandId: newCommandId(),
-            threadId: threadIdForSend,
-            projectId: targetProjectIdForSend,
-            title,
-            modelSelection: threadCreateModelSelection,
-            runtimeMode: nextRuntimeModeForSend,
-            interactionMode: interactionModeForSend,
-            envMode: nextThreadEnvMode,
-            branch: nextThreadBranch,
-            worktreePath: nextThreadWorktreePath,
-            workingDirectory: nextThreadWorkingDirectory,
-            associatedWorktreePath: nextAssociatedWorktreePath,
-            associatedWorktreeBranch: nextAssociatedWorktreeBranch,
-            associatedWorktreeRef: nextAssociatedWorktreeRef,
-            lastKnownPr: activeThread.lastKnownPr ?? null,
-            createdAt: activeThread.createdAt,
-          },
-          api,
-        );
-        // `thread.create` does not carry notes, so seed the freshly created
-        // server thread's notepad with the inherited project instructions via a
-        // dedicated meta update. Best-effort: a failure here must not abort the turn.
-        if (inheritedThreadNotes !== threadNotes && inheritedThreadNotes.trim().length > 0) {
-          try {
-            await dispatchThreadNotes(threadIdForSend, inheritedThreadNotes);
-          } catch {
-            // Seeding is non-critical; project instructions can still be copied
-            // into the notepad manually from the Environment panel.
-          }
-        }
-        if (targetProjectKindForSend === "chat") {
-          await api.orchestration.dispatchCommand({
-            type: "project.meta.update",
-            commandId: newCommandId(),
-            projectId: targetProjectIdForSend,
-            title,
-          });
-        }
-        createdServerThreadForLocalDraft = true;
-      }
-
-      const setupScript = setupScriptForWorktree;
-      if (setupScript) {
-        let shouldRunSetupScript = false;
-        if (isServerThread) {
-          shouldRunSetupScript = true;
-        } else {
-          if (createdServerThreadForLocalDraft) {
-            shouldRunSetupScript = true;
-          }
-        }
-        if (shouldRunSetupScript) {
-          beginLocalDispatch({
-            worktreeSetupStepId: "run-setup-action",
-            setupScriptName: setupScript.name,
-          });
-          const setupScriptOptions: Parameters<typeof runProjectScript>[1] = {
-            worktreePath: nextThreadWorktreePath,
-            rememberAsLastInvoked: false,
-            throwOnError: true,
-          };
-          if (nextThreadWorktreePath) {
-            setupScriptOptions.cwd = nextThreadWorktreePath;
-          }
-          const setupTerminal = await runProjectScript(setupScript, setupScriptOptions);
-          if (setupTerminal) {
-            await waitForSetupScriptTerminalActivity({
-              threadId: threadIdForSend,
-              terminalId: setupTerminal.terminalId,
-            });
-          }
-        }
-      }
-
-      if (isServerThread) {
-        await persistThreadSettingsForNextTurn({
-          threadId: threadIdForSend,
-          createdAt: messageCreatedAt,
-          modelSelection: selectedModelSelectionForSend,
-          runtimeMode: nextRuntimeModeForSend,
-          interactionMode: interactionModeForSend,
-        });
-      }
-
-      beginLocalDispatch(
-        baseBranchForWorktree
-          ? { worktreeSetupStepId: "start-session", setupScriptName: worktreeSetupScriptName }
-          : undefined,
-      );
-      const stagedTurnAttachments = await turnAttachmentsPromise;
-      rememberCustomBinaryPathForDispatch({
-        threadId: threadIdForSend,
-        provider: selectedModelSelectionForSend.provider,
-        providerOptions: providerOptionsForDispatchForSend,
-      });
-      await stagedTurnAttachments.runWithDispatch((turnAttachments) =>
-        api.orchestration.dispatchCommand({
-          type: "thread.turn.start",
-          commandId: newCommandId(),
-          threadId: threadIdForSend,
-          message: {
-            messageId: messageIdForSend,
-            role: "user",
-            text: outgoingMessageText,
-            attachments: turnAttachments,
-            ...(mentionedSkillsForSend.length > 0 ? { skills: mentionedSkillsForSend } : {}),
-            ...(mentionedPluginMentionsForSend.length > 0
-              ? { mentions: mentionedPluginMentionsForSend }
-              : {}),
-          },
-          modelSelection: selectedModelSelectionForSend,
-          ...(providerOptionsForDispatchForSend
-            ? { providerOptions: providerOptionsForDispatchForSend }
-            : {}),
-          assistantDeliveryMode,
-          dispatchMode,
-          runtimeMode: nextRuntimeModeForSend,
-          interactionMode: interactionModeForSend,
-          ...(sourceProposedPlanForSend ? { sourceProposedPlan: sourceProposedPlanForSend } : {}),
-          createdAt: messageCreatedAt,
-        }),
-      );
-      turnStartSucceeded = true;
-      // Steers on providers without native mid-turn steering interrupt the live
-      // turn before re-dispatching; hold queued auto-dispatch through that gap
-      // so it can't race the steer. The live session provider decides the
-      // interrupt path server-side, so the gate keys off it rather than the
-      // requested model selection.
-      const liveProviderForSteerGate =
-        activeThread?.session?.provider ?? selectedModelSelectionForSend.provider;
-      if (
-        dispatchMode === "steer" &&
-        !providerSupportsNativeTurnSteering(liveProviderForSteerGate)
-      ) {
-        setQueuedSteerGate({
-          sawInterruptGap: false,
-          gapStartedAt: null,
-          armedActiveTurnId: activeThread?.session?.activeTurnId ?? null,
-        });
-      }
-      if (sourceProposedPlanForSend) {
-        planSidebarDismissedForTurnRef.current = null;
-        setPlanSidebarOpen(true);
-      }
-      if (queuedChatTurn === null) {
-        setRestoredQueuedSourceProposedPlan(threadIdForSend, null);
-      }
-    })().catch(async (err: unknown) => {
-      // Uploads start in parallel with workspace/session preparation. If any
-      // earlier step fails, settle that promise and release every staged blob.
-      await turnAttachmentsPromise.then(
-        (staged) => staged.cleanup(),
-        () => undefined,
-      );
-      // Surface the failure on whichever setup step was active (no-op for
-      // sends without a worktree setup in flight).
-      failLocalDispatchWorktreeSetup();
-      if (createdServerThreadForLocalDraft && !turnStartSucceeded) {
-        // This rollback cleans up a retryable draft promotion; do not tombstone the draft id.
-        await api.orchestration
-          .dispatchCommand({
-            type: "thread.delete",
-            commandId: newCommandId(),
-            threadId: threadIdForSend,
-          })
-          .catch(() => undefined);
-      }
-      if (createdWorktreeForSendPath && !turnStartSucceeded) {
-        const removed = await api.git
-          .removeWorktree({
-            cwd: targetProjectCwdForSend,
-            path: createdWorktreeForSendPath,
-            force: true,
-          })
-          .then(
-            () => true,
-            () => false,
-          );
-        if (removed && isServerThread) {
-          await api.orchestration
-            .dispatchCommand({
-              type: "thread.meta.update",
-              commandId: newCommandId(),
-              threadId: threadIdForSend,
-              envMode: "local",
-              branch: null,
-              worktreePath: null,
-              associatedWorktreePath: null,
-              associatedWorktreeBranch: null,
-              associatedWorktreeRef: null,
-            })
-            .then(
-              () =>
-                setStoreThreadWorkspace(threadIdForSend, {
-                  branch: null,
-                  worktreePath: null,
-                  associatedWorktreePath: null,
-                  associatedWorktreeBranch: null,
-                  associatedWorktreeRef: null,
-                }),
-              () => undefined,
-            );
-        }
-      }
-      if (
-        queuedChatTurn === null &&
-        !turnStartSucceeded &&
-        promptRef.current.length === 0 &&
-        composerImagesRef.current.length === 0 &&
-        composerFilesRef.current.length === 0 &&
-        composerAssistantSelectionsRef.current.length === 0 &&
-        composerBrowserAnnotationsRef.current.length === 0 &&
-        composerFileCommentsRef.current.length === 0 &&
-        composerTerminalContextsRef.current.length === 0 &&
-        composerPastedTextsRef.current.length === 0
-      ) {
-        setOptimisticUserMessages((existing) => {
-          const removed = existing.filter((message) => message.id === messageIdForSend);
-          for (const message of removed) {
-            revokeUserMessagePreviewUrls(message);
-          }
-          const next = existing.filter((message) => message.id !== messageIdForSend);
-          return next.length === existing.length ? existing : next;
-        });
-        promptRef.current = promptForSend;
-        setPrompt(promptForSend);
-        if (sourceProposedPlanForSend) {
-          setRestoredQueuedSourceProposedPlan(threadIdForSend, {
-            threadId: threadIdForSend,
-            restoredPrompt: promptForSend,
-            sourceProposedPlan: sourceProposedPlanForSend,
-          });
-        }
-        setComposerCursor(collapseExpandedComposerCursor(promptForSend, promptForSend.length));
-        addComposerImagesToDraft(composerImagesSnapshot.map(cloneComposerImageAttachment));
-        addComposerFilesToDraft(composerFilesSnapshot);
-        for (const selection of composerAssistantSelectionsSnapshot) {
-          addComposerAssistantSelectionToDraft(selection);
-        }
-        addComposerDraftBrowserAnnotations(threadIdForSend, composerBrowserAnnotationsSnapshot);
-        for (const comment of composerFileCommentsSnapshot) {
-          addComposerFileCommentToDraft(comment);
-        }
-        addComposerTerminalContextsToDraft(composerTerminalContextsSnapshot);
-        addComposerPastedTextsToDraft(composerPastedTextsSnapshot);
-        updateSelectedComposerSkills(composerSkillsSnapshot);
-        updateSelectedComposerMentions(composerMentionsSnapshot);
-        setComposerTrigger(detectComposerTrigger(promptForSend, promptForSend.length));
-      }
-      setThreadError(
-        threadIdForSend,
-        err instanceof Error ? err.message : "Failed to send message.",
-      );
-    });
-    sendInFlightRef.current = false;
-    if (!turnStartSucceeded) {
-      if (baseBranchForWorktree) {
-        scheduleFailedWorktreeSetupDispatchReset();
-      } else {
-        resetLocalDispatch();
-      }
-    }
-    return turnStartSucceeded;
-  };
-
-  const onRespondToApproval = useCallback(
-    async (
-      requestId: ApprovalRequestId,
-      decision: ProviderApprovalDecision,
-      lifecycleGeneration?: string,
-      requestKind?: ProviderRequestKind,
-    ) => {
-      const api = readNativeApi();
-      if (!api || !activeThreadId) return;
-      const requestKey = pendingRequestInstanceKey(requestId, lifecycleGeneration);
-
-      setRespondingRequestKeys((existing) =>
-        existing.includes(requestKey) ? existing : [...existing, requestKey],
-      );
-      // Persist supervised "always allow" client-side so the next turn (after an
-      // idle-stop or runtime restart) uses full access. Auto remains the durable
-      // thread policy; its server-side override applies only to the live session.
-      const durableRuntimeMode = resolveRuntimeModeAfterApprovalDecision(
-        runtimeMode,
-        decision,
-        requestKind,
-      );
-      if (durableRuntimeMode) {
-        setComposerDraftRuntimeMode(activeThreadId, durableRuntimeMode);
-      }
-      await api.orchestration
-        .dispatchCommand({
-          type: "thread.approval.respond",
-          commandId: newCommandId(),
-          threadId: activeThreadId,
-          requestId,
-          decision,
-          ...(lifecycleGeneration !== undefined ? { lifecycleGeneration } : {}),
-          createdAt: new Date().toISOString(),
-        })
-        .catch((err: unknown) => {
-          setStoreThreadError(
-            activeThreadId,
-            err instanceof Error ? err.message : "Failed to submit approval decision.",
-          );
-        });
-      setRespondingRequestKeys((existing) => existing.filter((key) => key !== requestKey));
-    },
-    [activeThreadId, runtimeMode, setComposerDraftRuntimeMode, setStoreThreadError],
-  );
-
-  const onRespondToUserInput = useCallback(
-    async (
-      requestId: ApprovalRequestId,
-      answers: ProviderUserInputAnswers,
-      lifecycleGeneration?: string,
-    ) => {
-      const api = readNativeApi();
-      if (!api || !activeThreadId) return;
-      const requestKey = pendingRequestInstanceKey(requestId, lifecycleGeneration);
-      const dispatchAnswers = hasCompletePendingUserInputAnswers(answers)
-        ? answers
-        : omitNullPendingUserInputAnswers(answers);
-
-      setRespondingUserInputRequestKeys((existing) =>
-        existing.includes(requestKey) ? existing : [...existing, requestKey],
-      );
-      await api.orchestration
-        .dispatchCommand({
-          type: "thread.user-input.respond",
-          commandId: newCommandId(),
-          threadId: activeThreadId,
-          requestId,
-          answers: dispatchAnswers,
-          ...(lifecycleGeneration !== undefined ? { lifecycleGeneration } : {}),
-          createdAt: new Date().toISOString(),
-        })
-        .catch((err: unknown) => {
-          setStoreThreadError(
-            activeThreadId,
-            err instanceof Error ? err.message : "Failed to submit user input.",
-          );
-        });
-      setRespondingUserInputRequestKeys((existing) => existing.filter((key) => key !== requestKey));
-    },
-    [activeThreadId, setStoreThreadError],
-  );
-
-  const onCancelActivePendingUserInput = useCallback(() => {
-    if (!activePendingUserInput || activePendingIsResponding) {
-      return;
-    }
-    promptRef.current = "";
-    setPrompt("");
-    setComposerCursor(0);
-    setComposerTrigger(null);
-    void onRespondToUserInput(
-      activePendingUserInput.requestId,
-      {},
-      activePendingUserInput.lifecycleGeneration,
-    );
-  }, [activePendingIsResponding, activePendingUserInput, onRespondToUserInput, setPrompt]);
-
-  const setActivePendingUserInputQuestionIndex = useCallback(
-    (nextQuestionIndex: number) => {
-      if (!activePendingUserInputKey) {
-        return;
-      }
-      setPendingUserInputQuestionIndexByRequestId((existing) => ({
-        ...existing,
-        [activePendingUserInputKey]: nextQuestionIndex,
-      }));
-    },
-    [activePendingUserInputKey],
-  );
-
-  const onToggleActivePendingUserInputOption = useCallback(
-    (questionId: string, optionLabel: string) => {
-      if (!activePendingUserInput || !activePendingUserInputKey) {
-        return null;
-      }
-      const question = activePendingUserInput.questions.find((entry) => entry.id === questionId);
-      if (!question) {
-        return null;
-      }
-      const nextDraftAnswer = togglePendingUserInputOptionSelection(
-        question,
-        pendingUserInputAnswersByRequestIdRef.current[activePendingUserInputKey]?.[questionId],
-        optionLabel,
-      );
-      const nextRequestAnswers = {
-        ...pendingUserInputAnswersByRequestIdRef.current[activePendingUserInputKey],
-        [questionId]: nextDraftAnswer,
-      };
-      pendingUserInputAnswersByRequestIdRef.current = {
-        ...pendingUserInputAnswersByRequestIdRef.current,
-        [activePendingUserInputKey]: nextRequestAnswers,
-      };
-      setPendingUserInputAnswersByRequestId((existing) => ({
-        ...existing,
-        [activePendingUserInputKey]: nextRequestAnswers,
-      }));
-      promptRef.current = "";
-      setComposerCursor(0);
-      setComposerTrigger(null);
-      return nextDraftAnswer;
-    },
-    [activePendingUserInput, activePendingUserInputKey],
-  );
-
-  const onChangeActivePendingUserInputCustomAnswer = useCallback(
-    (
-      questionId: string,
-      value: string,
-      nextCursor: number,
-      expandedCursor: number,
-      cursorAdjacentToMention: boolean,
-    ) => {
-      if (!activePendingUserInputKey) {
-        return;
-      }
-      promptRef.current = value;
-      const nextDraftAnswer = setPendingUserInputCustomAnswer(
-        pendingUserInputAnswersByRequestIdRef.current[activePendingUserInputKey]?.[questionId],
-        value,
-      );
-      const nextRequestAnswers = {
-        ...pendingUserInputAnswersByRequestIdRef.current[activePendingUserInputKey],
-        [questionId]: nextDraftAnswer,
-      };
-      pendingUserInputAnswersByRequestIdRef.current = {
-        ...pendingUserInputAnswersByRequestIdRef.current,
-        [activePendingUserInputKey]: nextRequestAnswers,
-      };
-      setPendingUserInputAnswersByRequestId((existing) => ({
-        ...existing,
-        [activePendingUserInputKey]: nextRequestAnswers,
-      }));
-      setComposerCursor(nextCursor);
-      setComposerTrigger(
-        cursorAdjacentToMention ? null : detectComposerTrigger(value, expandedCursor),
-      );
-    },
-    [activePendingUserInputKey],
-  );
-
-  const onAdvanceActivePendingUserInput = useCallback(
-    (answerOverrides?: Record<string, PendingUserInputDraftAnswer>): boolean => {
-      if (!activePendingUserInput || !activePendingUserInputKey || !activePendingProgress) {
-        return false;
-      }
-      const pendingDraftAnswers =
-        answerOverrides && Object.keys(answerOverrides).length > 0
-          ? {
-              ...pendingUserInputAnswersByRequestIdRef.current[activePendingUserInputKey],
-              ...answerOverrides,
-            }
-          : (pendingUserInputAnswersByRequestIdRef.current[activePendingUserInputKey] ??
-            activePendingDraftAnswers);
-      if (answerOverrides && Object.keys(answerOverrides).length > 0) {
-        pendingUserInputAnswersByRequestIdRef.current = {
-          ...pendingUserInputAnswersByRequestIdRef.current,
-          [activePendingUserInputKey]: pendingDraftAnswers,
-        };
-        setPendingUserInputAnswersByRequestId((existing) => ({
-          ...existing,
-          [activePendingUserInputKey]: pendingDraftAnswers,
-        }));
-      }
-      const resolvedAnswers = buildPendingUserInputAnswers(
-        activePendingUserInput.questions,
-        pendingDraftAnswers,
-      );
-      if (activePendingProgress.isLastQuestion) {
-        if (resolvedAnswers) {
-          void onRespondToUserInput(
-            activePendingUserInput.requestId,
-            resolvedAnswers,
-            activePendingUserInput.lifecycleGeneration,
-          );
-          return true;
-        }
-        return false;
-      }
-      const activeQuestionId = activePendingProgress.activeQuestion?.id ?? null;
-      const hasActiveOverride = activeQuestionId
-        ? answerOverrides?.[activeQuestionId] !== undefined
-        : false;
-      if (!activePendingProgress.canAdvance && !hasActiveOverride) {
-        return false;
-      }
-      setActivePendingUserInputQuestionIndex(activePendingProgress.questionIndex + 1);
-      return true;
-    },
-    [
-      activePendingDraftAnswers,
-      activePendingProgress,
-      activePendingUserInput,
-      activePendingUserInputKey,
-      onRespondToUserInput,
-      setActivePendingUserInputQuestionIndex,
-    ],
-  );
-
-  const onPreviousActivePendingUserInputQuestion = useCallback(() => {
-    if (!activePendingProgress) {
-      return;
-    }
-    setActivePendingUserInputQuestionIndex(Math.max(activePendingProgress.questionIndex - 1, 0));
-  }, [activePendingProgress, setActivePendingUserInputQuestionIndex]);
-
-  async function onSubmitPlanFollowUp({
-    text,
-    interactionMode: nextInteractionMode,
-    dispatchMode,
-    queuedTurn,
-  }: {
-    text: string;
-    interactionMode: "default" | "plan";
-    dispatchMode: "queue" | "steer";
-    queuedTurn?: QueuedComposerPlanFollowUp;
-  }): Promise<boolean> {
-    const api = readNativeApi();
-    if (
-      !api ||
-      !activeThread ||
-      !isServerThread ||
-      isSendBusy ||
-      isConnecting ||
-      sendInFlightRef.current
-    ) {
-      return false;
-    }
-
-    const trimmed = text.trim();
-    if (!trimmed) {
-      return false;
-    }
-
-    const threadIdForSend = activeThread.id;
-    const messageIdForSend = newMessageId();
-    const messageCreatedAt = new Date().toISOString();
-    const outgoingMessageText = formatOutgoingComposerPrompt({
-      provider: queuedTurn?.selectedProvider ?? selectedProvider,
-      model: queuedTurn?.selectedModel ?? selectedModel,
-      effort: queuedTurn?.selectedPromptEffort ?? selectedPromptEffort,
-      text: trimmed,
-    });
-
-    sendInFlightRef.current = true;
-    beginLocalDispatch({ expectedUserMessageId: messageIdForSend });
-    setThreadError(threadIdForSend, null);
-    setOptimisticUserMessages((existing) => [
-      ...existing,
-      {
-        id: messageIdForSend,
-        role: "user",
-        text: outgoingMessageText,
-        dispatchMode,
-        createdAt: messageCreatedAt,
-        streaming: false,
-        source: "native",
-      },
-    ]);
-    armTranscriptAutoFollow(threadIdForSend, true);
-    tailAnchorScrollInFlightRef.current = true;
-    setTailAnchor({ threadId: threadIdForSend, messageId: messageIdForSend });
-
-    // Nested function so the `try` body holds no value blocks — see the comment on
-    // `deleteEmptyTerminalThread` above for why React Compiler requires this shape.
-    const dispatchPlanFollowUpTurn = async () => {
-      await persistThreadSettingsForNextTurn({
-        threadId: threadIdForSend,
-        createdAt: messageCreatedAt,
-        modelSelection: queuedTurn?.modelSelection ?? selectedModelSelection,
-        runtimeMode: queuedTurn?.runtimeMode ?? runtimeMode,
-        interactionMode: nextInteractionMode,
-      });
-
-      // Keep the mode toggle and plan-follow-up banner in sync immediately
-      // while the same-thread implementation turn is starting.
-      setComposerDraftInteractionMode(threadIdForSend, nextInteractionMode);
-
-      const providerOptionsForPlanDispatch =
-        queuedTurn?.providerOptionsForDispatch ?? providerOptionsForDispatch;
-      const modelSelectionForPlanDispatch = queuedTurn?.modelSelection ?? selectedModelSelection;
-      const sourceProposedPlan =
-        nextInteractionMode === "default"
-          ? buildSourceProposedPlanReference({
-              threadId: activeThread.id,
-              proposedPlan: activeProposedPlan,
-            })
-          : undefined;
-      rememberCustomBinaryPathForDispatch({
-        threadId: threadIdForSend,
-        provider: modelSelectionForPlanDispatch.provider,
-        providerOptions: providerOptionsForPlanDispatch,
-      });
-      await api.orchestration.dispatchCommand({
-        type: "thread.turn.start",
-        commandId: newCommandId(),
-        threadId: threadIdForSend,
-        message: {
-          messageId: messageIdForSend,
-          role: "user",
-          text: outgoingMessageText,
-          attachments: [],
-        },
-        modelSelection: modelSelectionForPlanDispatch,
-        ...(providerOptionsForPlanDispatch
-          ? {
-              providerOptions: providerOptionsForPlanDispatch,
-            }
-          : {}),
-        assistantDeliveryMode,
-        dispatchMode,
-        runtimeMode: queuedTurn?.runtimeMode ?? runtimeMode,
-        interactionMode: nextInteractionMode,
-        ...(sourceProposedPlan ? { sourceProposedPlan } : {}),
-        createdAt: messageCreatedAt,
-      });
-      // Steers on providers without native mid-turn steering interrupt the live
-      // turn before re-dispatching; hold queued auto-dispatch through that gap
-      // so it can't race the steer. The live session provider decides the
-      // interrupt path server-side, so the gate keys off it rather than the
-      // requested model selection.
-      const livePlanProviderForSteerGate =
-        activeThread?.session?.provider ?? modelSelectionForPlanDispatch.provider;
-      if (
-        dispatchMode === "steer" &&
-        !providerSupportsNativeTurnSteering(livePlanProviderForSteerGate)
-      ) {
-        setQueuedSteerGate({
-          sawInterruptGap: false,
-          gapStartedAt: null,
-          armedActiveTurnId: activeThread?.session?.activeTurnId ?? null,
-        });
-      }
-      // Optimistically open the plan sidebar when implementing (not refining).
-      // "default" mode here means the agent is executing the plan, which produces
-      // step-tracking activities that the sidebar will display.
-      if (nextInteractionMode === "default") {
-        planSidebarDismissedForTurnRef.current = null;
-        setPlanSidebarOpen(true);
-      }
-    };
-
-    try {
-      await dispatchPlanFollowUpTurn();
-      sendInFlightRef.current = false;
-      return true;
-    } catch (err) {
-      setOptimisticUserMessages((existing) =>
-        existing.filter((message) => message.id !== messageIdForSend),
-      );
-      setThreadError(
-        threadIdForSend,
-        err instanceof Error ? err.message : "Failed to send plan follow-up.",
-      );
-      sendInFlightRef.current = false;
-      resetLocalDispatch();
-      return false;
-    }
-  }
-
-  const onEditUserMessage = useCallback(
-    async (messageId: MessageId, text: string): Promise<boolean> => {
-      const api = readNativeApi();
-      if (!api || !activeThread || !isServerThread || isRevertingCheckpoint) {
-        return false;
-      }
-      const editTarget = resolveTailUserMessageEditTarget({
-        messages: activeThread.messages,
-        messageId,
-        activeTurnId:
-          activeThread.session?.orchestrationStatus === "running"
-            ? (activeThread.session.activeTurnId ?? null)
-            : null,
-      });
-      if (!editTarget.editable) {
-        setThreadError(activeThread.id, "Only the latest rollbackable user message can be edited.");
-        return false;
-      }
-      const originalMessage = activeThread.messages[editTarget.messageIndex];
-      if (!originalMessage || originalMessage.role !== "user") {
-        setThreadError(activeThread.id, "Only the latest rollbackable user message can be edited.");
-        return false;
-      }
-      if (isSendBusy || isConnecting || sendInFlightRef.current) {
-        setThreadError(activeThread.id, "Wait for the current send to start before editing.");
-        return false;
-      }
-
-      setIsRevertingCheckpoint(true);
-      setThreadError(activeThread.id, null);
-      const messageCreatedAt = new Date().toISOString();
-      const editedTextWithOriginalContext = appendOriginalComposerPromptBlocks({
-        editedPrompt: text,
-        originalPrompt: originalMessage.text,
-        messageId,
-      });
-      const outgoingMessageText = formatOutgoingComposerPrompt({
-        provider: selectedProvider,
-        model: selectedModel,
-        effort: selectedPromptEffort,
-        text: editedTextWithOriginalContext,
-      });
-      return await (async () => {
-        await persistThreadSettingsForNextTurn({
-          threadId: activeThread.id,
-          createdAt: messageCreatedAt,
-          modelSelection: selectedModelSelection,
-          runtimeMode,
-          interactionMode,
-        });
-        await api.orchestration.dispatchCommand({
-          type: "thread.message.edit-and-resend",
-          commandId: newCommandId(),
-          threadId: activeThread.id,
-          messageId,
-          text: outgoingMessageText,
-          modelSelection: selectedModelSelection,
-          ...(providerOptionsForDispatch ? { providerOptions: providerOptionsForDispatch } : {}),
-          assistantDeliveryMode,
-          runtimeMode,
-          interactionMode,
-          createdAt: messageCreatedAt,
-        });
-        return true;
-      })()
-        .catch((err: unknown) => {
-          setThreadError(
-            activeThread.id,
-            err instanceof Error ? err.message : "Failed to edit message.",
-          );
-          return false;
-        })
-        .finally(() => {
-          setIsRevertingCheckpoint(false);
-        });
-    },
-    [
-      activeThread,
-      isConnecting,
-      isRevertingCheckpoint,
-      isSendBusy,
-      isServerThread,
-      interactionMode,
-      persistThreadSettingsForNextTurn,
-      providerOptionsForDispatch,
-      runtimeMode,
-      selectedModel,
-      selectedModelSelection,
-      selectedPromptEffort,
-      selectedProvider,
-      setThreadError,
-      assistantDeliveryMode,
-    ],
-  );
-
-  const dispatchQueuedComposerTurn = useCallback(
-    async (queuedTurn: QueuedComposerTurn, dispatchMode: "queue" | "steer"): Promise<boolean> => {
-      const lateSendHandlers = lateComposerSendHandlersRef.current;
-      if (!lateSendHandlers) {
-        return false;
-      }
-      if (queuedTurn.kind === "chat") {
-        return lateSendHandlers.send(undefined, dispatchMode, queuedTurn);
-      }
-      return lateSendHandlers.submitPlanFollowUp({
-        text: queuedTurn.text,
-        interactionMode: queuedTurn.interactionMode,
-        dispatchMode,
-        queuedTurn,
-      });
-    },
-    [],
-  );
-
-  // Resuming a workflow is a normal composer turn instructing the agent to
-  // re-invoke the Workflow tool against the persisted script; completed agent()
-  // calls replay from cache, so a paused run picks up where it stopped. Sent as
-  // a pre-built chat turn so it takes the exact send path a queued turn does.
-  const onResumeWorkflowRun = useCallback(async () => {
-    if (!workflowRunState?.scriptPath || !workflowRunState.runId) return;
-    const lateSendHandlers = lateComposerSendHandlersRef.current;
-    if (!lateSendHandlers) return;
-    const { workflowTaskId } = workflowRunState;
-    const prompt = buildWorkflowResumePrompt(workflowRunState.scriptPath, workflowRunState.runId);
-    const sent = await lateSendHandlers.send(undefined, "queue", {
-      id: randomUUID(),
-      kind: "chat",
-      createdAt: new Date().toISOString(),
-      previewText: prompt,
-      prompt,
-      images: [],
-      files: [],
-      assistantSelections: [],
-      browserAnnotations: [],
-      terminalContexts: [],
-      fileComments: [],
-      pastedTexts: [],
-      skills: [],
-      mentions: [],
-      selectedProvider,
-      selectedModel,
-      selectedPromptEffort,
-      modelSelection: selectedModelSelection,
-      ...(providerOptionsForDispatch ? { providerOptionsForDispatch } : {}),
-      runtimeMode,
-      interactionMode,
-      envMode,
-    });
-    if (sent && activeThreadId) {
-      markWorkflowRunDismissed(activeThreadId, workflowTaskId);
-    }
-  }, [
-    activeThreadId,
-    envMode,
-    interactionMode,
-    markWorkflowRunDismissed,
-    providerOptionsForDispatch,
-    runtimeMode,
-    selectedModel,
-    selectedModelSelection,
-    selectedPromptEffort,
-    selectedProvider,
-    workflowRunState,
-  ]);
-
-  const onSteerQueuedComposerTurn = useCallback(
-    async (queuedTurn: QueuedComposerTurn) => {
-      const previousQueue = queuedComposerTurnsRef.current;
-      const queuedIndex = previousQueue.findIndex((entry) => entry.id === queuedTurn.id);
-      if (queuedIndex < 0) {
-        return;
-      }
-      removeQueuedComposerTurnFromDraft(threadId, queuedTurn.id);
-      const succeeded = await dispatchQueuedComposerTurn(queuedTurn, "steer");
-      if (succeeded) {
-        return;
-      }
-      insertQueuedComposerTurn(threadId, queuedTurn, queuedIndex);
-    },
-    [
-      dispatchQueuedComposerTurn,
-      insertQueuedComposerTurn,
-      removeQueuedComposerTurnFromDraft,
-      threadId,
-    ],
-  );
-
-  const onEditQueuedComposerTurn = useCallback(
-    (queuedTurn: QueuedComposerTurn) => {
-      removeQueuedComposerTurn(queuedTurn.id);
-      restoreQueuedTurnToComposer(queuedTurn);
-    },
-    [removeQueuedComposerTurn, restoreQueuedTurnToComposer],
-  );
-
-  // Advance/expire the steer gate as the session moves through the
-  // interrupt→steered-turn handoff (or fails out of it).
-  const sessionErroredForSteerGate = activeThread?.session?.status === "error";
-  const activeTurnIdForSteerGate = activeThread?.session?.activeTurnId ?? null;
-  useEffect(() => {
-    if (!queuedSteerGate) {
-      return;
-    }
-    const transition = resolveQueuedSteerGateTransition({
-      gate: queuedSteerGate,
-      phase,
-      sessionErrored: sessionErroredForSteerGate,
-      activeTurnId: activeTurnIdForSteerGate,
-      now: Date.now(),
-    });
-    if (transition.kind === "clear") {
-      setQueuedSteerGate(null);
-      return;
-    }
-    if (
-      transition.gate.sawInterruptGap !== queuedSteerGate.sawInterruptGap ||
-      transition.gate.gapStartedAt !== queuedSteerGate.gapStartedAt ||
-      transition.gate.armedActiveTurnId !== queuedSteerGate.armedActiveTurnId
-    ) {
-      setQueuedSteerGate(transition.gate);
-      return;
-    }
-    if (transition.expiresInMs === null) {
-      return;
-    }
-    const timer = window.setTimeout(() => setQueuedSteerGate(null), transition.expiresInMs);
-    return () => window.clearTimeout(timer);
-  }, [activeTurnIdForSteerGate, phase, queuedSteerGate, sessionErroredForSteerGate]);
-
-  useEffect(() => {
-    if (
-      hasQueueableLiveTurn ||
-      phase === "disconnected" ||
-      isSendBusy ||
-      isConnecting ||
-      queuedSteerGate !== null ||
-      activePendingApproval !== null ||
-      activePendingProgress !== null ||
-      pendingUserInputs.length > 0 ||
-      queuedComposerTurns.length === 0
-    ) {
-      return;
-    }
-    if (
-      autoDispatchingQueuedTurnRef.current ||
-      sendInFlightRef.current ||
-      sendPreflightInFlightRef.current
-    ) {
-      // These guards are refs, so nothing re-triggers this effect once they
-      // reset; poll until the in-flight send settles instead of leaving the
-      // queue stuck at the end of a turn.
-      const timer = window.setTimeout(() => setQueuedAutoDispatchTick((tick) => tick + 1), 250);
-      return () => window.clearTimeout(timer);
-    }
-    const nextQueuedTurn = queuedComposerTurns[0];
-    if (!nextQueuedTurn) {
-      return;
-    }
-    autoDispatchingQueuedTurnRef.current = true;
-    void (async () => {
-      const succeeded = await dispatchQueuedComposerTurn(nextQueuedTurn, "queue");
-      if (succeeded) {
-        removeQueuedComposerTurnFromDraft(threadId, nextQueuedTurn.id);
-      }
-      autoDispatchingQueuedTurnRef.current = false;
-    })();
-  }, [
+  const {
+    setQueuedSteerGate,
+    removeQueuedComposerTurn,
+    onSteerQueuedComposerTurn,
+    onEditQueuedComposerTurn,
+    queuePause,
+    steerInFlight,
+    onResumeQueuedComposerTurns,
+    onEditPausedQueuedComposerTurn,
+  } = useChatQueuedTurns({
+    threadId,
+    queuedComposerTurns,
+    activeThread,
+    promptRef,
+    clearComposerDraftContent,
+    setComposerDraftPrompt,
+    setDraftThreadContext,
+    addComposerImagesToDraft,
+    addComposerFilesToDraft,
+    addComposerAssistantSelectionToDraft,
+    addComposerDraftBrowserAnnotations,
+    addComposerFileCommentToDraft,
+    addComposerTerminalContextsToDraft,
+    addComposerPastedTextsToDraft,
+    addComposerPullRequestContextsToDraft,
+    updateSelectedComposerSkills,
+    updateSelectedComposerMentions,
+    setRestoredQueuedSourceProposedPlan,
+    setComposerDraftModelSelection,
+    setComposerDraftRuntimeMode,
+    setComposerDraftInteractionMode,
+    setComposerDraftComputerControlMode,
+    setComposerDraftComputerControl,
+    setComposerCursor,
+    setComposerTrigger,
+    scheduleComposerFocus,
+    removeQueuedComposerTurnFromDraft,
+    lateComposerSendHandlersRef,
+    insertQueuedComposerTurn,
+    phase,
+    localDispatch,
+    isLocalDraftThread,
+    activeLatestTurn,
+    isConnecting,
     activePendingApproval,
     activePendingProgress,
-    dispatchQueuedComposerTurn,
-    phase,
-    isConnecting,
-    isSendBusy,
-    pendingUserInputs.length,
-    hasQueueableLiveTurn,
-    queuedAutoDispatchTick,
-    queuedComposerTurns,
-    queuedSteerGate,
-    removeQueuedComposerTurnFromDraft,
+    pendingUserInputs,
+    hasPendingCacheReview: activeThread?.claudeCacheReview != null,
+    sendInFlightRef,
+    sendPreflightInFlightRef,
+  });
+
+  const canSendWithProviderHandoff = useStableCallback(
+    (modelSelection?: ModelSelection): boolean => {
+      const target = modelSelection ?? selectedModelSelection;
+      if (
+        !activeThread ||
+        !providerSwitchBlocked ||
+        !turnNeedsProviderHandoff({ thread: activeThread, modelSelection: target })
+      ) {
+        return true;
+      }
+      const targetName =
+        target.provider === activeThread.modelSelection.provider
+          ? (providerInstances.find((instance) => instance.instanceId === target.instanceId)
+              ?.label ?? target.provider)
+          : (PROVIDER_DISPLAY_NAMES[target.provider] ?? target.provider);
+      toastManager.add({
+        type: "error",
+        title: t("common:cannotSwitchToYet", { value0: targetName }),
+        description: t("chat:waitForTheCurrentTurnToFinishAndAnswer"),
+      });
+      return false;
+    },
+  );
+  const prepareProviderHandoffForSend = useStableCallback(
+    async (threadForSend: Thread, selectionForSend: ModelSelection): Promise<void> => {
+      if (mateEngine) {
+        await saveMateEngineNow(threadForSend.id, selectionForSend);
+        return;
+      }
+      await continueThreadHandoff(
+        threadForSend,
+        selectionForSend.provider,
+        selectionForSend.instanceId,
+        selectionForSend,
+      );
+    },
+  );
+
+  const mateFollowUpMode = isMateChat
+    ? resolveMateFollowUpMode(
+        activeThread?.session?.provider ?? activeThread?.modelSelection.provider ?? "",
+      )
+    : null;
+  const composerReplyQuoteRef = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    composerReplyQuoteRef.current = composerReply?.quote ?? null;
+  }, [composerReply]);
+  const { onSend: submitComposerTurn } = useChatTurnSubmission({
     threadId,
-  ]);
-
-  const onImplementPlanInNewThread = useCallback(async () => {
-    const api = readNativeApi();
-    if (
-      !api ||
-      !activeThread ||
-      !activeProject ||
-      !activeProposedPlan ||
-      !isServerThread ||
-      isSendBusy ||
-      isConnecting ||
-      sendInFlightRef.current
-    ) {
-      return;
-    }
-
-    const createdAt = new Date().toISOString();
-    const nextThreadId = newThreadId();
-    const planMarkdown = activeProposedPlan.planMarkdown;
-    const implementationPrompt = buildPlanImplementationPrompt(planMarkdown);
-    const outgoingImplementationPrompt = formatOutgoingComposerPrompt({
-      provider: selectedProvider,
-      model: selectedModel,
-      effort: selectedPromptEffort,
-      text: implementationPrompt,
-    });
-    const nextThreadTitle = truncateTitle(buildPlanImplementationThreadTitle(planMarkdown));
-    const nextThreadModelSelection: ModelSelection = selectedModelSelection;
-    const sourceProposedPlan = buildSourceProposedPlanReference({
-      threadId: activeThread.id,
-      proposedPlan: activeProposedPlan,
-    });
-
-    sendInFlightRef.current = true;
-    beginLocalDispatch();
-    const finish = () => {
-      sendInFlightRef.current = false;
-      resetLocalDispatch();
-    };
-
-    await api.orchestration
-      .dispatchCommand({
-        type: "thread.create",
-        commandId: newCommandId(),
-        threadId: nextThreadId,
-        projectId: activeProject.id,
-        title: nextThreadTitle,
-        modelSelection: nextThreadModelSelection,
-        runtimeMode,
-        interactionMode: "default",
-        envMode: activeThread.envMode ?? (activeThread.worktreePath ? "worktree" : "local"),
-        branch: activeThread.branch,
-        worktreePath: activeThread.worktreePath,
-        workingDirectory: activeThread.workingDirectory ?? null,
-        lastKnownPr: activeThread.lastKnownPr ?? null,
-        associatedWorktreePath: activeThreadAssociatedWorktree.associatedWorktreePath,
-        associatedWorktreeBranch: activeThreadAssociatedWorktree.associatedWorktreeBranch,
-        associatedWorktreeRef: activeThreadAssociatedWorktree.associatedWorktreeRef,
-        createdAt,
-      })
-      .then(() => {
-        rememberCustomBinaryPathForDispatch({
-          threadId: nextThreadId,
-          provider: selectedModelSelection.provider,
-          providerOptions: providerOptionsForDispatch,
-        });
-        return api.orchestration.dispatchCommand({
-          type: "thread.turn.start",
-          commandId: newCommandId(),
-          threadId: nextThreadId,
-          message: {
-            messageId: newMessageId(),
-            role: "user",
-            text: outgoingImplementationPrompt,
-            attachments: [],
-          },
-          modelSelection: selectedModelSelection,
-          ...(providerOptionsForDispatch ? { providerOptions: providerOptionsForDispatch } : {}),
-          assistantDeliveryMode,
-          dispatchMode: "queue",
-          runtimeMode,
-          interactionMode: "default",
-          ...(sourceProposedPlan ? { sourceProposedPlan } : {}),
-          createdAt,
-        });
-      })
-      .then(() => api.orchestration.getShellSnapshot())
-      .then((snapshot) => {
-        syncServerShellSnapshot(snapshot);
-        // Signal that the plan sidebar should open on the new thread.
-        planSidebarOpenOnNextThreadRef.current = true;
-        return navigate({
-          to: "/$threadId",
-          params: { threadId: nextThreadId },
-        });
-      })
-      .catch(async (err) => {
-        const deletedOnServer = await api.orchestration
-          .dispatchCommand({
-            type: "thread.delete",
-            commandId: newCommandId(),
-            threadId: nextThreadId,
-          })
-          .then(() => true)
-          .catch(() => false);
-        if (deletedOnServer) {
-          void reconcileDeletedThreadFromClient({
-            threadId: nextThreadId,
-            removeDeletedThreadFromClientState:
-              useStore.getState().removeDeletedThreadFromClientState,
-          });
-        }
-        toastManager.add({
-          type: "error",
-          title: "Could not start implementation thread",
-          description:
-            err instanceof Error ? err.message : "An error occurred while creating the new thread.",
-        });
-      })
-      .then(finish, finish);
-  }, [
-    activeProject,
-    activeProposedPlan,
+    composerReplyQuoteRef,
+    hasLiveTurn,
+    ...(mateFollowUpMode ? { mateFollowUpMode } : {}),
+    canSendWithProviderHandoff,
+    prepareProviderHandoffForSend,
+    lateComposerSendHandlersRef,
     activeThread,
-    activeThreadAssociatedWorktree,
-    beginLocalDispatch,
     isConnecting,
-    isSendBusy,
+    sendPreflightInFlightRef,
+    sendInFlightRef,
+    turnDispatchSettings,
+    computerControlChangeSequence,
+    showPlanFollowUpPrompt,
+    activeProposedPlan,
+    canQueueFollowUp,
+    clearComposerInput,
+    scheduleComposerFocus,
+    activeProject,
+    threadWorkspaceCwd,
+    refreshProviderStatuses,
     isServerThread,
-    navigate,
-    resetLocalDispatch,
-    runtimeMode,
-    selectedPromptEffort,
-    selectedModelSelection,
-    providerOptionsForDispatch,
-    rememberCustomBinaryPathForDispatch,
-    selectedProvider,
-    assistantDeliveryMode,
+    hasNativeUserMessages,
+    chatWorkspaceRoot,
+    isHomeChatContainer,
+    isGroupContainer,
+    resolvedThreadWorktreePath,
+    resolvedThreadWorkingDirectory,
+    currentActiveGitBranch,
+    isContainerLandingProject,
     syncServerShellSnapshot,
+    gitBranchSourceCwd,
+    setStoreThreadError,
+    queryClient,
+    isCenteredEmptyLanding,
+    setEnvironmentPanelPreferenceOpen,
+    environmentPanelPreferenceOpen,
+    setTailAnchor,
+    setThreadError,
+    setComposerHighlightedItemId,
+    setStoreThreadWorkspace,
+    createWorktreeMutation,
+    isLocalDraftThread,
+    threadNotes,
+    setSettledThreadBranchWarningDismissedThreadId,
+    setQueuedSteerGate,
+    planSidebarDismissedForTurnRef,
+    setPlanSidebarOpen,
+    settings,
+    isVoiceTranscribing,
+    waitForPendingComposerImages,
+    armTranscriptAutoFollow,
+    tailAnchorScrollInFlightRef,
+    providerStatuses,
+    rememberCustomBinaryPathForDispatch,
+    setOptimisticUserMessages,
+    runProjectScript,
+    persistThreadSettingsForNextTurn,
+    draftState,
+    providerModels,
+    composerReferences,
+    pendingInteractions,
+    localDispatchState,
+    automationState,
+    automationCreation,
+  });
+
+  const {
+    onSubmitPlanFollowUp,
+    onResumeTurn,
+    onEditUserMessage,
+    onResumeWorkflowRun,
+    onImplementPlanInNewThread,
+  } = useChatTurnFollowUps({
+    threadId,
+    activeThread,
+    isServerThread,
+    isConnecting,
+    sendInFlightRef,
+    setThreadError,
+    setTailAnchor,
+    anchorSentMessagesToTop: settings.anchorSentMessagesToTop,
+    turnDispatchSettings,
+    computerControlChangeSequence,
+    setComposerDraftComputerControlMode,
+    activeProposedPlan,
+    setQueuedSteerGate,
+    planSidebarDismissedForTurnRef,
+    setPlanSidebarOpen,
+    isRevertingCheckpoint,
+    setIsRevertingCheckpoint,
+    isSendBusy,
+    beginLocalDispatch,
+    armLocalDispatchAckFallback,
+    resetLocalDispatch,
+    selectedProvider,
     selectedModel,
-  ]);
+    selectedPromptEffort,
+    setOptimisticUserMessages,
+    armTranscriptAutoFollow,
+    tailAnchorScrollInFlightRef,
+    persistThreadSettingsForNextTurn,
+    canSendWithProviderHandoff,
+    prepareProviderHandoffForSend,
+    setComposerDraftInteractionMode,
+    rememberCustomBinaryPathForDispatch,
+    workflowRunState,
+    lateComposerSendHandlersRef,
+    activeThreadId,
+    markWorkflowRunDismissed,
+    activeProject,
+    activeThreadAssociatedWorktree,
+    syncServerShellSnapshot,
+    planSidebarOpenOnNextThreadRef,
+    navigate,
+  });
 
   const setPromptFromTraits = useCallback(
     (nextPrompt: string) => {
@@ -9036,8 +5180,75 @@ export default function ChatView({
       setComposerTrigger(detectComposerTrigger(nextPrompt, nextPrompt.length));
       scheduleComposerFocus();
     },
-    [scheduleComposerFocus, setPrompt],
+    [promptRef, setComposerCursor, setComposerTrigger, scheduleComposerFocus, setPrompt],
   );
+  useEffect(() => {
+    latticeStarterPromptRef.current = (prompt) =>
+      setPromptFromTraits(latticeStarterDraft(promptRef.current, prompt));
+  }, [promptRef, setPromptFromTraits]);
+  useLatticeComposerPrompt({
+    enabled: isEmbed && !isInactiveSplitPane,
+    threadId,
+    projectId: activeProject?.id ?? null,
+    hasPendingApproval: activePendingApproval !== null,
+    hasPendingUserInput: pendingUserInputs.length > 0,
+    hasLiveTurn,
+    isSendBusy,
+    isConnecting,
+    queuedTurnCount: queuedComposerTurns.length,
+    turnDispatchSettings,
+    selectedProvider,
+    selectedModel,
+    selectedPromptEffort,
+    readComposerPrompt: () => composerEditorRef.current?.readSnapshot()?.value ?? promptRef.current,
+    setComposerPromptAndFocus: setPromptFromTraits,
+    isProviderUsable: async () =>
+      (
+        await resolveProviderSendAvailabilityWithRefresh({
+          provider: turnDispatchSettings.modelSelection.provider,
+          instanceId: turnDispatchSettings.modelSelection.instanceId,
+          statuses: providerStatuses,
+          refreshStatuses: () => refreshProviderStatuses({ silent: true }),
+        })
+      ).usable,
+    enqueueQueuedTurn: draftState.enqueueQueuedComposerTurn,
+    sendQueuedTurn: (turn) => submitComposerTurn(undefined, "queue", turn),
+    createThread: handleNewThread,
+  });
+  useLatticeTurnActivity({
+    enabled: isEmbed && !isInactiveSplitPane,
+    threadId: activeThreadId,
+    projectCwd: activeProject?.cwd ?? null,
+    turnId: activeLatestTurnId,
+    turnLive: latestTurnLive,
+    awaitingInput: activePendingApproval !== null || pendingUserInputs.length > 0,
+    provider: {
+      id: activeThread?.session?.provider ?? selectedProvider,
+      label: providerDisplayName,
+    },
+    workLogEntries,
+  });
+  useLatticeThreadTitles({
+    enabled: isEmbed && !isInactiveSplitPane,
+    projectId: activeProjectId,
+    projectCwd: activeProject?.cwd ?? null,
+  });
+  useLatticeUsageSnapshot({
+    enabled: isEmbed && !isInactiveSplitPane,
+    hiddenProviders: settings.hiddenProviders,
+  });
+  // The prompt a follow-up chip last wrote: choosing another chip replaces it
+  // while it is untouched, and anything the user typed is kept.
+  const followUpDraftRef = useRef<string | null>(null);
+  useEffect(() => {
+    followUpPromptRef.current = (prompt) => {
+      const current = promptRef.current;
+      const typed = current.trim();
+      const replace = !typed || typed === followUpDraftRef.current;
+      followUpDraftRef.current = prompt.trim();
+      setPromptFromTraits(replace ? prompt : `${current.trimEnd()}\n\n${prompt}`);
+    };
+  }, [promptRef, setPromptFromTraits]);
   const selectedProviderModelOptions = composerModelOptions?.[selectedProvider];
   const composerTraitSelection = getComposerTraitSelection(
     selectedProvider,
@@ -9045,155 +5256,301 @@ export default function ChatView({
     prompt,
     selectedProviderModelOptions,
     selectedRuntimeModel,
+    t,
   );
-  const runtimeUsageContextWindow = useMemo(
-    () =>
-      activeContextWindow ??
-      (selectedProvider === "claudeAgent"
-        ? deriveSelectedContextWindowSnapshot(composerTraitSelection.contextWindow)
-        : null),
-    [activeContextWindow, composerTraitSelection.contextWindow, selectedProvider],
+  const runtimeUsageContextWindow = activeContextWindow;
+  const switchesClaudeAccount =
+    selectedProvider === "claudeAgent" &&
+    activeThread?.modelSelection.provider === "claudeAgent" &&
+    (selectedModelSelection.instanceId ?? selectedProvider) !==
+      (activeThread.modelSelection.instanceId ?? selectedProvider);
+  const claudeSwitchKey =
+    (activeThread?.messages.length ?? 0) > 0 &&
+    boundProvider === "claudeAgent" &&
+    activeThread?.modelSelection.provider === "claudeAgent" &&
+    (selectedProvider !== "claudeAgent" ||
+      switchesClaudeAccount ||
+      resolveApiModelId(selectedModelSelection) !== resolveApiModelId(activeThread.modelSelection))
+      ? JSON.stringify([
+          threadId,
+          resolveApiModelId(activeThread.modelSelection),
+          selectedProvider,
+          selectedModelSelection.instanceId,
+          resolveApiModelId(selectedModelSelection),
+        ])
+      : null;
+  if (
+    claudeSwitchKey === null &&
+    (dismissedClaudeSwitchKey !== null || submittedClaudeSwitchKey !== null)
+  ) {
+    setDismissedClaudeSwitchKey(null);
+    setSubmittedClaudeSwitchKey(null);
+  }
+  const showComposerResume =
+    !showPlanFollowUpPrompt &&
+    !composerSendState.hasSendableContent &&
+    shouldOfferComposerResume({
+      isServerThread,
+      messages: activeThread?.messages ?? EMPTY_MESSAGES,
+      latestTurn: activeLatestTurn,
+      hasLiveWork: isWorking,
+      hasPendingRequests: pendingApprovals.length > 0 || pendingUserInputs.length > 0,
+      hasUsageLimitRecovery: activeThread?.usageLimitRecovery != null,
+      hasQueuedTurns: visibleQueuedComposerTurns.length > 0,
+      hasCacheReview: activeThread?.claudeCacheReview != null,
+      deliveryBlocked: isProviderDeliveryBlockDetail(activeThread?.error),
+    });
+  const onResumeFromComposer = useCallback(() => {
+    void onResumeTurn();
+  }, [onResumeTurn]);
+  const [submittingMateThread, setSubmittingMateThread] = useState<ThreadId | null>(null);
+  const canStartMateSubmission = useStableCallback(
+    () => isMateChat && !hasPendingThreadWork && !sendPreflightInFlightRef.current,
+  );
+  const onSend = useCallback(
+    async (...args: Parameters<typeof submitComposerTurn>) => {
+      if (isNativeSubagentMessagingUnavailable) {
+        args[0]?.preventDefault();
+        return false;
+      }
+      if (showComposerResume && args[2] === undefined) {
+        args[0]?.preventDefault();
+        return onResumeTurn();
+      }
+      const switchKeyForSend = claudeSwitchKey;
+      const startMate = args[2] === undefined && canStartMateSubmission();
+      if (startMate) setSubmittingMateThread(threadId);
+      const submission = submitComposerTurn(...args);
+      const accepted = await (startMate
+        ? submission.finally(() => {
+            setSubmittingMateThread((current) => (current === threadId ? null : current));
+          })
+        : submission);
+      if (accepted && switchKeyForSend !== null && args[2] === undefined) {
+        setSubmittedClaudeSwitchKey(switchKeyForSend);
+      }
+      // The next send retires the "switched models" notice above the composer.
+      if (accepted) setClaudeModelSwitch(null);
+      // The reply went out with these words.
+      if (accepted && args[2] === undefined) composerReply?.onClear();
+      return accepted;
+    },
+    [
+      canStartMateSubmission,
+      claudeSwitchKey,
+      composerReply,
+      isNativeSubagentMessagingUnavailable,
+      onResumeTurn,
+      showComposerResume,
+      submitComposerTurn,
+      threadId,
+    ],
+  );
+  const showClaudeModelSwitchNote =
+    claudeSwitchKey !== null &&
+    claudeSwitchKey !== dismissedClaudeSwitchKey &&
+    claudeSwitchKey !== submittedClaudeSwitchKey &&
+    !isSendBusy &&
+    !isConnecting &&
+    !isRevertingCheckpoint &&
+    !isAwaitingTurnStart &&
+    !activePendingApproval &&
+    pendingUserInputs.length === 0 &&
+    activeThread?.claudeCacheReview == null &&
+    // The "switched models" notice already says the model changed; one notice is enough.
+    visibleClaudeComposerNotice?.kind !== "model-switched";
+  const appliedContextWindowSelection = useMemo(
+    () => deriveAppliedContextWindowSelection(threadActivities),
+    [threadActivities],
   );
   const contextWindowSelectionStatus = useMemo(
     () =>
       deriveContextWindowSelectionStatus({
         activeSnapshot: runtimeUsageContextWindow,
+        ...(selectedProvider === "claudeAgent"
+          ? { appliedValue: appliedContextWindowSelection }
+          : {}),
         selectedValue:
           selectedProvider === "claudeAgent" ? composerTraitSelection.contextWindow : null,
       }),
-    [runtimeUsageContextWindow, composerTraitSelection.contextWindow, selectedProvider],
+    [
+      runtimeUsageContextWindow,
+      composerTraitSelection.contextWindow,
+      selectedProvider,
+      appliedContextWindowSelection,
+    ],
   );
-  const useSplitComposerPickerControls = isLocalDraftThread && !hasThreadStarted;
+  const observedClaudeContextBudget = useMemo(
+    () => deriveObservedClaudeContextBudget(threadActivities),
+    [threadActivities],
+  );
+  const composerContextWindowLabel = deriveComposerContextWindowLabel({
+    provider: selectedProvider,
+    model: selectedModel,
+    snapshot: runtimeUsageContextWindow,
+    status: contextWindowSelectionStatus,
+    observedBudget: observedClaudeContextBudget,
+  });
+  // Claude reports the speed it actually serves; the selection is only a request.
+  const composerFastModeNotice = useMemo(
+    () => (selectedProvider === "claudeAgent" ? deriveFastModeNotice(threadActivities, t) : null),
+    [selectedProvider, threadActivities, t],
+  );
   const composerFooterControlsPlan = useMemo(
     () => composerFooterPlanForTier(composerFooterTier, Boolean(runtimeUsageContextWindow)),
     [composerFooterTier, runtimeUsageContextWindow],
   );
-  // The displayed labels changed (model switch, effort change, picker layout):
-  // recorded overflow widths no longer apply, so reset to the richest tier and
-  // let the measured-overflow loop demote again before paint if needed.
   const composerFooterModelLabel = resolveProviderModelLabel({
     provider: selectedProvider,
     lockedProvider,
     model: selectedModelForPickerWithCustomFallback,
     modelOptionsByProvider,
+    modelOptionsByProviderInstance,
+    selectedProviderInstanceId,
   });
-  const composerFooterTraitsSummary = resolveTraitsTriggerSummary({
-    provider: selectedProvider,
-    model: selectedModelForPickerWithCustomFallback,
-    prompt,
-    modelOptions: selectedProviderModelOptions,
-    ...(selectedRuntimeModel ? { runtimeModel: selectedRuntimeModel } : {}),
-    runtimeAgents: dynamicAgents,
-  });
+  const composerFooterTraitsSummary = resolveTraitsTriggerSummary(
+    {
+      provider: selectedProvider,
+      model: selectedModelForPickerWithCustomFallback,
+      prompt,
+      modelOptions: selectedProviderModelOptions,
+      ...(selectedRuntimeModel ? { runtimeModel: selectedRuntimeModel } : {}),
+      runtimeAgents: dynamicAgents,
+    },
+    t,
+  );
   const composerFooterPlanInputsKey = [
+    selectedProviderInstanceLabel,
     composerFooterModelLabel,
     composerFooterTraitsSummary.summaryText,
+    composerContextWindowLabel,
     Boolean(runtimeUsageContextWindow),
-    useSplitComposerPickerControls,
   ].join(":");
   useLayoutEffect(() => {
     composerFooterDemotionWidthsRef.current = [];
     composerFooterTierRef.current = 0;
     setComposerFooterTier(0);
     composerFooterLayoutSyncRef.current?.();
-  }, [composerFooterPlanInputsKey]);
-  // After a tier renders, re-measure before paint: a still-overflowing footer
-  // demotes another step until it fits (bounded by COMPOSER_FOOTER_MAX_TIER).
+  }, [
+    setComposerFooterTier,
+    composerFooterTierRef,
+    composerFooterDemotionWidthsRef,
+    composerFooterLayoutSyncRef,
+    composerFooterPlanInputsKey,
+  ]);
   useLayoutEffect(() => {
     composerFooterLayoutSyncRef.current?.();
-  }, [composerFooterTier]);
+  }, [composerFooterLayoutSyncRef, composerFooterTier]);
+  useLayoutEffect(() => {
+    if (!isEmbed) return;
+    return observeLatticeComposerLayout(
+      composerFormRef.current,
+      showComposerModelBootstrapSkeleton,
+    );
+  }, [
+    composerFormRef,
+    activeThread?.id,
+    composerFooterPlanInputsKey,
+    composerFooterTier,
+    isComposerApprovalState,
+    isEmbed,
+    shouldRenderChatPaneContent,
+    showComposerModelBootstrapSkeleton,
+  ]);
   const composerModelPickerWidthClassName = isComposerFooterCompact ? "w-32" : "w-36 sm:w-44";
   const composerOptionsPickerWidthClassName = isComposerFooterCompact ? "w-28" : "w-32";
   const composerModelEffortPickerWidthClassName = isComposerFooterCompact ? "w-40" : "w-44 sm:w-52";
-  const isComposerModelEffortPickerOpen = isModelPickerOpen || isTraitsPickerOpen;
   const handleComposerModelEffortPickerOpenChange = useCallback(
     (open: boolean) => {
       if (open) {
         handleModelPickerOpenChange(true);
       } else {
+        dismissEffortPreview();
         setIsModelPickerOpen(false);
         setIsTraitsPickerOpen(false);
       }
     },
-    [handleModelPickerOpenChange],
+    [
+      dismissEffortPreview,
+      setIsModelPickerOpen,
+      setIsTraitsPickerOpen,
+      handleModelPickerOpenChange,
+    ],
   );
-  const composerPickerControls = showComposerModelBootstrapSkeleton ? (
-    useSplitComposerPickerControls ? (
-      <>
-        {selectedProviderRuntimeModelDiscoveryPending ? (
-          <ComposerModelLoadingControl widthClassName={composerModelPickerWidthClassName} />
-        ) : (
-          <ComposerControlSkeleton widthClassName={composerModelPickerWidthClassName} />
-        )}
-        <ComposerControlSkeleton widthClassName={composerOptionsPickerWidthClassName} />
-      </>
+  // Handlers read live thread and draft state and are recreated per token or keystroke; one identity stops children re-rendering.
+  const handleProviderModelChange = useStableCallback(onProviderModelSelect);
+  const composerModelAndTraitsControls = showComposerModelBootstrapSkeleton ? (
+    isEmbed ? (
+      <ComposerModelLoadingControl compact />
     ) : selectedProviderRuntimeModelDiscoveryPending ? (
       <ComposerModelLoadingControl widthClassName={composerModelEffortPickerWidthClassName} />
     ) : (
       <ComposerControlSkeleton widthClassName={composerModelEffortPickerWidthClassName} />
     )
-  ) : useSplitComposerPickerControls ? (
-    <>
-      <ProviderModelPicker
-        compact={isComposerFooterCompact}
-        hideLabel={!composerFooterControlsPlan.showModelLabel}
-        provider={selectedProvider}
-        model={selectedModelForPickerWithCustomFallback}
-        lockedProvider={lockedProvider}
-        providers={providerStatuses}
-        modelOptionsByProvider={modelOptionsByProvider}
-        loadingModelProviders={loadingModelProviders}
-        hiddenProviders={settings.hiddenProviders}
-        providerOrder={settings.providerOrder}
-        onProviderModelChange={onProviderModelSelect}
-        onSelectionCommitted={scheduleComposerFocus}
-        open={isModelPickerOpen}
-        onOpenChange={handleModelPickerOpenChange}
-        shortcutLabel={modelPickerShortcutLabel}
-      />
-      <TraitsPicker
-        provider={selectedProvider}
-        threadId={threadId}
-        model={selectedModelForPickerWithCustomFallback}
-        runtimeModel={selectedRuntimeModel}
-        runtimeModels={runtimeModelsByProvider[selectedProvider]}
-        runtimeAgents={dynamicAgents}
-        modelOptions={selectedProviderModelOptions}
-        prompt={prompt}
-        onPromptChange={setPromptFromTraits}
-        open={isTraitsPickerOpen}
-        onOpenChange={handleTraitsPickerOpenChange}
-        onSelectionCommitted={scheduleComposerFocus}
-        shortcutLabel={traitsPickerShortcutLabel}
-        hideLabel={!composerFooterControlsPlan.showTraitsLabel}
-      />
-    </>
   ) : (
-    <ComposerModelEffortPicker
-      compact={isComposerFooterCompact}
-      hideModelLabel={!composerFooterControlsPlan.showModelLabel}
-      hideStatusLabel={!composerFooterControlsPlan.showTraitsLabel}
+    <ComposerModelPicker
+      dense={isEmbed}
+      collapseAccountName={!composerFooterControlsPlan.showAccountName}
+      hideContextWindowLabel={!composerFooterControlsPlan.showContextWindowLabel}
+      contextWindowLabel={composerContextWindowLabel}
+      showEffortBars={
+        settings.composerEffortBars &&
+        composerFooterControlsPlan.showEffortBars &&
+        !composerStatusInBar
+      }
+      showEffortLabel={settings.composerEffortLabel}
+      fastModeNotice={composerFastModeNotice}
+      effortControl={settings.composerEffortSlider ? "slider" : "menu"}
       provider={selectedProvider}
       model={selectedModelForPickerWithCustomFallback}
       lockedProvider={lockedProvider}
       providers={providerStatuses}
       modelOptionsByProvider={modelOptionsByProvider}
+      modelOptionsByProviderInstance={modelOptionsByProviderInstance}
       loadingModelProviders={loadingModelProviders}
+      onRefreshModels={refreshModels}
+      discoveryErrorsByProvider={discoveryErrorsByProvider}
       hiddenProviders={settings.hiddenProviders}
       providerOrder={settings.providerOrder}
+      providerInstances={providerInstances}
+      selectedProviderInstanceId={selectedProviderInstanceId}
       threadId={threadId}
       runtimeModel={selectedRuntimeModel}
-      runtimeModels={runtimeModelsByProvider[selectedProvider]}
+      runtimeModelsByProvider={runtimeModelsByProvider}
+      runtimeModelsByProviderInstance={runtimeModelsByProviderInstance}
       runtimeAgents={dynamicAgents}
       modelOptions={selectedProviderModelOptions}
       prompt={prompt}
       onPromptChange={setPromptFromTraits}
-      onProviderModelChange={onProviderModelSelect}
+      onProviderModelChange={handleProviderModelChange}
+      warning={claudeComposerNotice?.blocksNextSend ? claudeComposerNotice.message : null}
       onSelectionCommitted={scheduleComposerFocus}
       open={isComposerModelEffortPickerOpen}
       onOpenChange={handleComposerModelEffortPickerOpenChange}
       shortcutLabel={modelPickerShortcutLabel}
     />
+  );
+  const composerPickerControls = (
+    <>
+      {showProviderInstancePicker ? (
+        showComposerModelBootstrapSkeleton ? (
+          <ComposerControlSkeleton widthClassName={isComposerFooterCompact ? "w-10" : "w-32"} />
+        ) : (
+          <ProviderInstancePicker
+            provider={selectedProvider}
+            providerInstances={providerInstances}
+            providers={providerStatuses}
+            selectedProviderInstanceId={selectedProviderInstanceId}
+            selectionLocked={lockedProvider !== null}
+            compact={isComposerFooterCompact}
+            hideLabel={!composerFooterControlsPlan.showAccountName}
+            onProviderInstanceChange={onProviderInstanceSelect}
+            onManageAccounts={openProviderAccountSettings}
+          />
+        )
+      ) : null}
+      {composerModelAndTraitsControls}
+    </>
   );
   const toggleFastMode = useCallback(() => {
     if (!composerTraitSelection.caps.supportsFastMode) {
@@ -9206,7 +5563,7 @@ export default function ChatView({
       buildNextProviderOptions(selectedProvider, selectedProviderModelOptions, {
         fastMode: !composerTraitSelection.fastModeEnabled,
       }),
-      { persistSticky: true },
+      { instanceId: selectedProviderInstanceId, persistSticky: true },
     );
     scheduleComposerFocus();
   }, [
@@ -9214,500 +5571,89 @@ export default function ChatView({
     composerTraitSelection.fastModeEnabled,
     scheduleComposerFocus,
     selectedProvider,
+    selectedProviderInstanceId,
     selectedProviderModelOptions,
     setComposerDraftProviderModelOptions,
     threadId,
   ]);
-  const onEnvModeChange = useCallback(
-    (mode: DraftThreadEnvMode) => {
-      const nextBranch =
-        mode === "worktree"
-          ? (activeThread?.branch ?? draftThread?.branch ?? activeRootBranch ?? null)
-          : (activeThread?.branch ?? draftThread?.branch ?? null);
-      if (isLocalDraftThread) {
-        setDraftThreadContext(threadId, {
-          envMode: mode,
-          ...(mode === "local" ? { worktreePath: null } : {}),
-          ...(nextBranch ? { branch: nextBranch } : {}),
-        });
-      }
-      if (isServerThread && activeThread && !hasNativeUserMessages && !activeThread.session) {
-        const api = readNativeApi();
-        if (api) {
-          void api.orchestration.dispatchCommand({
-            type: "thread.meta.update",
-            commandId: newCommandId(),
-            threadId,
-            envMode: mode,
-            ...(nextBranch ? { branch: nextBranch } : {}),
-            ...(mode === "local" ? { worktreePath: null } : {}),
-          });
-        }
-      }
-      scheduleComposerFocus();
-    },
-    [
-      activeThread,
-      activeRootBranch,
-      draftThread?.branch,
-      hasNativeUserMessages,
-      isLocalDraftThread,
-      isServerThread,
-      scheduleComposerFocus,
-      setDraftThreadContext,
-      threadId,
-    ],
-  );
-
-  const moveEmptyDraftToLocalProject = useCallback(
-    (
-      projectId: ProjectId,
-      options?: {
-        restoreComposerFocus?: boolean;
-      },
-    ) => {
-      // Project moves reset branch; the previous project's current branch may not exist here.
-      moveDraftThreadToProject(threadId, projectId, LOCAL_PROJECT_DRAFT_CONTEXT);
-      if (options?.restoreComposerFocus ?? true) {
-        scheduleComposerFocus();
-      }
-    },
-    [moveDraftThreadToProject, scheduleComposerFocus, threadId],
-  );
-
-  const handleResetWorkspaceToHome = useCallback(() => {
-    // The inline reset action prevents pointer-down from stealing editor focus. Avoid refocusing
-    // an already-focused editor: focusAtEnd would move its cursor and schedule a redundant frame.
-    // Picker-menu resets still restore focus because the editor is no longer active in that path.
-    const restoreComposerFocus = !composerEditorRef.current?.isFocused();
-    if (isLocalDraftThread) {
-      if (isStudioContainer) {
-        setDraftThreadContext(threadId, {
-          envMode: "local",
-          branch: null,
-          worktreePath: null,
-          workingDirectory: null,
-          lastKnownPr: null,
-        });
-        if (restoreComposerFocus) {
-          scheduleComposerFocus();
-        }
-        return;
-      }
-      if (!isHomeChatContainer) {
-        return (async () => {
-          if (!homeDir) {
-            throw new Error("Home folder is not available yet.");
-          }
-          const homeProjectId = await ensureHomeChatProject({ homeDir, chatWorkspaceRoot });
-          if (!homeProjectId) {
-            throw new Error("Unable to prepare a normal chat.");
-          }
-          const api = readNativeApi();
-          if (!api) {
-            throw new Error("App is still connecting. Try again in a moment.");
-          }
-          const hasHomeProjectInStore = useStore
-            .getState()
-            .projects.some((project) => project.id === homeProjectId);
-          if (!hasHomeProjectInStore) {
-            const { project, snapshot } = await waitForShellProjectById(api, homeProjectId);
-            if (!project || !snapshot) {
-              throw new Error(PROJECT_CREATE_SYNC_ERROR);
-            }
-            syncServerShellSnapshot(snapshot);
-          }
-          moveEmptyDraftToLocalProject(homeProjectId, { restoreComposerFocus });
-        })();
-      }
-      setDraftThreadContext(threadId, {
-        envMode: "local",
-        worktreePath: null,
-        workingDirectory: null,
-        branch: null,
-        lastKnownPr: null,
-      });
-      if (restoreComposerFocus) {
-        scheduleComposerFocus();
-      }
-      return;
-    }
-
-    if (activeThread) {
-      setStoreThreadWorkspace(activeThread.id, {
-        envMode: "local",
-        worktreePath: null,
-        ...(isStudioContainer ? { workingDirectory: null } : {}),
-      });
-      const api = readNativeApi();
-      if (api && !hasNativeUserMessages && !activeThread.session) {
-        void api.orchestration.dispatchCommand({
-          type: "thread.meta.update",
-          commandId: newCommandId(),
-          threadId: activeThread.id,
-          envMode: "local",
-          worktreePath: null,
-          ...(isStudioContainer ? { workingDirectory: null } : {}),
-        });
-      }
-    }
-    if (restoreComposerFocus) {
-      scheduleComposerFocus();
-    }
-  }, [
-    activeThread,
-    chatWorkspaceRoot,
-    hasNativeUserMessages,
-    homeDir,
-    isHomeChatContainer,
-    isLocalDraftThread,
-    isStudioContainer,
-    moveEmptyDraftToLocalProject,
-    scheduleComposerFocus,
-    setDraftThreadContext,
-    setStoreThreadWorkspace,
-    studioWorkspaceRoot,
-    syncServerShellSnapshot,
+  const {
+    onEnvModeChange,
+    handleResetWorkspaceToHome,
+    handleSelectWorkspaceRoot,
+    handleSelectProjectForEmptyDraft,
+    handleCreateProjectFromPickerPath,
+  } = useChatWorkspaceSelection({
     threadId,
-  ]);
+    activeThread,
+    activeProject,
+    activeRootBranch,
+    gitBranches: branchesQuery.data?.branches,
+    isServerThread,
+    isLocalDraftThread,
+    isHomeChatContainer,
+    isGroupContainer,
+    hasNativeUserMessages,
+    composerEditorRef,
+    scheduleComposerFocus,
+    newChatDefault,
+  });
 
-  const handleSelectWorkspaceRoot = useCallback(
-    (workspaceRoot: string) => {
-      if (isStudioContainer) {
-        if (isLocalDraftThread) {
-          setDraftThreadContext(threadId, {
-            envMode: "local",
-            branch: null,
-            worktreePath: null,
-            workingDirectory: workspaceRoot,
-          });
-        } else if (activeThread) {
-          setStoreThreadWorkspace(activeThread.id, {
-            envMode: "local",
-            branch: null,
-            worktreePath: null,
-            workingDirectory: workspaceRoot,
-          });
-          if (!hasNativeUserMessages && !activeThread.session) {
-            const api = readNativeApi();
-            if (api) {
-              void api.orchestration.dispatchCommand({
-                type: "thread.meta.update",
-                commandId: newCommandId(),
-                threadId: activeThread.id,
-                envMode: "local",
-                branch: null,
-                worktreePath: null,
-                workingDirectory: workspaceRoot,
-              });
-            }
-          }
-        }
-        scheduleComposerFocus();
-        return;
-      }
-      if (isLocalDraftThread) {
-        setDraftThreadContext(threadId, {
-          envMode: "worktree",
-          worktreePath: workspaceRoot,
-        });
-        scheduleComposerFocus();
-        return;
-      }
-
-      if (activeThread) {
-        setStoreThreadWorkspace(activeThread.id, {
-          envMode: "worktree",
-          worktreePath: workspaceRoot,
-        });
-      }
-      scheduleComposerFocus();
-    },
-    [
-      activeThread,
-      hasNativeUserMessages,
-      isLocalDraftThread,
-      isStudioContainer,
-      scheduleComposerFocus,
-      setDraftThreadContext,
-      setStoreThreadWorkspace,
-      threadId,
-    ],
-  );
-
-  const handleSelectProjectForEmptyDraft = useCallback(
-    (projectId: ProjectId) => {
-      if (!isLocalDraftThread) {
-        return;
-      }
-      const project = useStore
-        .getState()
-        .projects.find((candidate) => candidate.id === projectId && candidate.kind === "project");
-      if (!project) {
-        throw new Error("Selected project is not available.");
-      }
-      if (draftThread?.projectId === projectId) {
-        scheduleComposerFocus();
-        return;
-      }
-      moveEmptyDraftToLocalProject(projectId);
-    },
-    [
-      draftThread?.projectId,
-      isLocalDraftThread,
-      moveEmptyDraftToLocalProject,
-      scheduleComposerFocus,
-    ],
-  );
-
-  const handleCreateProjectFromPickerPath = useCallback(
-    async (workspaceRoot: string) => {
-      if (!isLocalDraftThread) {
-        return;
-      }
-      const api = readNativeApi();
-      if (!api) {
-        throw new Error("App is still connecting. Try again in a moment.");
-      }
-
-      const existingProject = useStore
-        .getState()
-        .projects.find(
-          (project) =>
-            project.kind === "project" && workspaceRootsEqual(project.cwd, workspaceRoot),
-        );
-      if (existingProject) {
-        handleSelectProjectForEmptyDraft(existingProject.id);
-        return;
-      }
-
-      const creationResult = await createOrRecoverProjectFromPath({
-        api,
-        workspaceRoot,
-        createIfMissing: false,
-        loadSnapshot: () => api.orchestration.getShellSnapshot().catch(() => null),
-      });
-      if (creationResult.snapshot) {
-        syncServerShellSnapshot(creationResult.snapshot);
-      }
-      if (!creationResult.created && !creationResult.project) {
-        throw new Error(PROJECT_CREATE_EXISTING_SYNC_ERROR);
-      }
-      if (!creationResult.project) {
-        throw new Error(PROJECT_CREATE_SYNC_ERROR);
-      }
-      moveEmptyDraftToLocalProject(creationResult.project.id);
-    },
-    [
-      handleSelectProjectForEmptyDraft,
-      isLocalDraftThread,
-      moveEmptyDraftToLocalProject,
-      syncServerShellSnapshot,
-    ],
-  );
-
-  const applyPromptReplacement = useCallback(
-    (
-      rangeStart: number,
-      rangeEnd: number,
-      replacement: string,
-      options?: { expectedText?: string; cursorOffset?: number },
-    ): number | false => {
-      const currentText = promptRef.current;
-      const safeStart = Math.max(0, Math.min(currentText.length, rangeStart));
-      const safeEnd = Math.max(safeStart, Math.min(currentText.length, rangeEnd));
-      if (
-        options?.expectedText !== undefined &&
-        currentText.slice(safeStart, safeEnd) !== options.expectedText
-      ) {
-        return false;
-      }
-      const next = replaceTextRange(promptRef.current, rangeStart, rangeEnd, replacement);
-      let nextCursor = collapseExpandedComposerCursor(next.text, next.cursor);
-      // Apply cursor offset if specified (e.g., -1 to position inside parentheses)
-      if (options?.cursorOffset !== undefined) {
-        nextCursor = Math.max(0, nextCursor + options.cursorOffset);
-      }
-      promptRef.current = next.text;
-      const activePendingQuestion = activePendingProgress?.activeQuestion;
-      if (activePendingQuestion && activePendingUserInputKey) {
-        const nextDraftAnswer = setPendingUserInputCustomAnswer(
-          pendingUserInputAnswersByRequestIdRef.current[activePendingUserInputKey]?.[
-            activePendingQuestion.id
-          ],
-          next.text,
-        );
-        const nextRequestAnswers = {
-          ...pendingUserInputAnswersByRequestIdRef.current[activePendingUserInputKey],
-          [activePendingQuestion.id]: nextDraftAnswer,
-        };
-        pendingUserInputAnswersByRequestIdRef.current = {
-          ...pendingUserInputAnswersByRequestIdRef.current,
-          [activePendingUserInputKey]: nextRequestAnswers,
-        };
-        setPendingUserInputAnswersByRequestId((existing) => ({
-          ...existing,
-          [activePendingUserInputKey]: nextRequestAnswers,
-        }));
-      } else {
-        setPrompt(next.text);
-      }
-      setComposerCursor(nextCursor);
-      setComposerTrigger(
-        detectComposerTrigger(next.text, expandCollapsedComposerCursor(next.text, nextCursor)),
-      );
-      window.requestAnimationFrame(() => {
-        composerEditorRef.current?.focusAt(nextCursor);
-      });
-      return nextCursor;
-    },
-    [activePendingProgress?.activeQuestion, activePendingUserInputKey, setPrompt],
-  );
-
-  const readComposerSnapshot = useCallback((): {
-    value: string;
-    cursor: number;
-    expandedCursor: number;
-    selectionCollapsed: boolean;
-    terminalContextIds: string[];
-  } => {
-    const editorSnapshot = composerEditorRef.current?.readSnapshot();
-    if (editorSnapshot) {
-      return editorSnapshot;
-    }
-    return {
-      value: promptRef.current,
-      cursor: composerCursor,
-      expandedCursor: expandCollapsedComposerCursor(promptRef.current, composerCursor),
-      selectionCollapsed: true,
-      terminalContextIds: composerTerminalContexts.map((context) => context.id),
-    };
-  }, [composerCursor, composerTerminalContexts]);
-
-  const resolveActiveComposerTrigger = useCallback((): {
-    snapshot: {
-      value: string;
-      cursor: number;
-      expandedCursor: number;
-      selectionCollapsed: boolean;
-    };
-    trigger: ComposerTrigger | null;
-  } => {
-    const snapshot = readComposerSnapshot();
-    return {
-      snapshot,
-      trigger: detectComposerTrigger(snapshot.value, snapshot.expandedCursor),
-    };
-  }, [readComposerSnapshot]);
-
-  // Shared insertion path for picker selections (mentions, plugins, skills,
-  // agents, provider-native commands, local folders). Guarantees the replacement
-  // is flanked by a leading space when landing next to a non-whitespace char and
-  // absorbs an existing trailing space so we don't end up with double spaces.
-  const applyComposerTriggerReplacement = useCallback(
-    (params: {
-      snapshot: { value: string };
-      trigger: ComposerTrigger;
-      base: string;
-      cursorOffset?: number;
-      onApplied?: () => void;
-    }): number | false => {
-      const { snapshot, trigger, base, cursorOffset, onApplied } = params;
-      const replacement = ensureLeadingSpaceForReplacement(
-        snapshot.value,
-        trigger.rangeStart,
-        base,
-      );
-      const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
-        snapshot.value,
-        trigger.rangeEnd,
-        replacement,
-      );
-      const options: { expectedText: string; cursorOffset?: number } = {
-        expectedText: snapshot.value.slice(trigger.rangeStart, replacementRangeEnd),
-      };
-      if (cursorOffset !== undefined) {
-        options.cursorOffset = cursorOffset;
-      }
-      const applied = applyPromptReplacement(
-        trigger.rangeStart,
-        replacementRangeEnd,
-        replacement,
-        options,
-      );
-      if (applied !== false) {
-        onApplied?.();
-        setComposerHighlightedItemId(null);
-      }
-      return applied;
-    },
-    [applyPromptReplacement],
-  );
-
-  // Replaces the active `@...` token with a completed absolute folder mention.
-  const handleSelectLocalDirectoryMention = useCallback(
-    (absolutePath: string) => {
-      const { snapshot, trigger } = resolveActiveComposerTrigger();
-      if (!trigger) return;
-      applyComposerTriggerReplacement({
-        snapshot,
-        trigger,
-        base: `${formatComposerMentionToken(absolutePath)} `,
-      });
-    },
-    [applyComposerTriggerReplacement, resolveActiveComposerTrigger],
-  );
-
-  // Rewrites the active `@...` mention to an absolute folder path with a trailing separator
-  // so the local-folder picker stays open and the user can keep browsing by clicking or typing.
-  // Paths that need quoting (spaces, parentheses, …) are written as an unclosed
-  // `@"...` so detectComposerTrigger keeps matching while the user descends (#351).
-  const handleNavigateLocalFolder = useCallback(
-    (absolutePath: string) => {
-      const { snapshot, trigger } = resolveActiveComposerTrigger();
-      if (!trigger) return;
-      const separator = absolutePath.includes("\\") ? "\\" : "/";
-      const withTrailingSeparator = absolutePath.endsWith(separator)
-        ? absolutePath
-        : `${absolutePath}${separator}`;
-      const base = composerMentionPathNeedsQuoting(withTrailingSeparator)
-        ? `@"${withTrailingSeparator}`
-        : `@${withTrailingSeparator}`;
-      applyComposerTriggerReplacement({ snapshot, trigger, base });
-    },
-    [applyComposerTriggerReplacement, resolveActiveComposerTrigger],
-  );
-
-  const setComposerPromptValue = useCallback(
-    (nextPrompt: string) => {
-      setRestoredQueuedSourceProposedPlan(threadId, null);
-      promptRef.current = nextPrompt;
-      setPrompt(nextPrompt);
-      const nextCursor = collapseExpandedComposerCursor(nextPrompt, nextPrompt.length);
-      setComposerCursor(nextCursor);
-      setComposerTrigger(detectComposerTrigger(nextPrompt, nextPrompt.length));
-      setComposerHighlightedItemId(null);
-      window.requestAnimationFrame(() => {
-        composerEditorRef.current?.focusAt(nextCursor);
-      });
-    },
-    [setPrompt, setRestoredQueuedSourceProposedPlan, threadId],
-  );
-
-  const clearComposerSlashDraft = useCallback(() => {
-    promptRef.current = "";
-    setRestoredQueuedSourceProposedPlan(threadId, null);
-    clearComposerDraftContent(threadId);
-    setComposerHighlightedItemId(null);
-    setComposerCursor(0);
-    setComposerTrigger(null);
-    scheduleComposerFocus();
-  }, [
+  const {
+    applyPromptReplacement,
+    resolveActiveComposerTrigger,
+    applyComposerTriggerReplacement,
+    handleSelectLocalDirectoryMention,
+    handleNavigateLocalFolder,
+    setComposerPromptValue,
+    clearComposerSlashDraft,
+  } = useChatComposerEditing({
+    threadId,
+    promptRef,
+    activePendingProgress,
+    activePendingUserInputKey,
+    pendingUserInputAnswersByRequestIdRef,
+    setPendingUserInputAnswersByRequestId,
+    setPrompt,
+    setComposerCursor,
+    setComposerTrigger,
+    composerEditorRef,
+    composerCursor,
+    composerTerminalContexts,
+    setComposerHighlightedItemId,
+    setRestoredQueuedSourceProposedPlan,
     clearComposerDraftContent,
     scheduleComposerFocus,
-    setRestoredQueuedSourceProposedPlan,
-    threadId,
-  ]);
+  });
+
+  const onSendVisualChoice = useCallback(
+    (message: string) => {
+      const draft = (
+        composerEditorRef.current?.readSnapshot()?.value ?? promptRef.current
+      ).trimEnd();
+      const stagedDraft = useComposerDraftStore.getState().draftsByThreadId[threadId];
+      const hasStagedContext =
+        isPreparingComposerImages ||
+        (stagedDraft !== undefined &&
+          (composerDraftHasUnsentContent({ ...stagedDraft, prompt: "" }) ||
+            stagedDraft.skills.length > 0 ||
+            stagedDraft.mentions.length > 0));
+      if (draft.length > 0 || hasStagedContext) {
+        setComposerPromptValue(draft.length > 0 ? `${draft}\n\n${message}` : message);
+        return;
+      }
+      setComposerPromptValue(message);
+      setComposerAutoSendRequest((current) => current + 1);
+    },
+    [composerEditorRef, promptRef, setComposerPromptValue, threadId, isPreparingComposerImages],
+  );
+
+  const handleEnableComputerControlFromDenial = useCallback(() => {
+    const currentPrompt = composerEditorRef.current?.readSnapshot()?.value ?? promptRef.current;
+    if (!parseComputerInvocation(currentPrompt)) {
+      setComposerPromptValue(`/computer-use ${currentPrompt}`);
+    }
+    handleComputerControlModeChange("request");
+  }, [composerEditorRef, promptRef, setComposerPromptValue, handleComputerControlModeChange]);
 
   const slashEditorActions = useMemo(
     () => ({
@@ -9719,6 +5665,7 @@ export default function ChatView({
       setComposerHighlightedItemId,
     }),
     [
+      setComposerHighlightedItemId,
       applyPromptReplacement,
       clearComposerSlashDraft,
       resolveActiveComposerTrigger,
@@ -9728,33 +5675,43 @@ export default function ChatView({
   );
 
   const {
+    handleForkFromMessage,
     handleForkTargetSelection,
     handleReviewTargetSelection,
     isSlashStatusDialogOpen,
     setIsSlashStatusDialogOpen,
+    isMcpDialogOpen,
+    setIsMcpDialogOpen,
     handleStandaloneSlashCommand,
     handleSlashCommandSelection,
+    clearThreadGoal,
+    setThreadGoalPaused,
   } = useComposerSlashCommands({
     activeProject,
     activeThread,
     activeRootBranch,
     isServerThread,
+    isLocalDraftThread,
     supportsFastSlashCommand,
     canOfferCompactCommand:
-      supportsThreadCompaction(providerComposerCapabilitiesQuery.data) &&
+      canCompactThread &&
       isServerThread &&
       activeThread?.session !== null &&
       activeThread?.session?.status !== "closed",
-    canOfferSideCommand,
+    canExecuteSideCommand,
+    sidechatTargetProviders: sidechatTargetProviders,
     canOfferExportCommand,
+    canOfferDesignCommand,
+    designCanvasLocked: designCanvasAccess === "locked",
+    openDesignLibrary: () => void navigate({ to: "/canvas" }),
     supportsTextNativeReviewCommand,
     fastModeEnabled,
     providerNativeCommands,
-    providerCommandDiscoveryCwd: composerSkillCwd,
+    providerCommandDiscoveryCwd: providerModelDiscoveryCwd,
     selectedProvider,
+    selectedProviderInstanceId,
     currentProviderModelOptions,
     selectedModelSelection,
-    environmentMode: envMode ?? null,
     runtimeMode,
     interactionMode,
     threadId,
@@ -9765,17 +5722,7 @@ export default function ChatView({
         params: { threadId: nextThreadId },
         ...(options?.splitViewId ? { search: () => ({ splitViewId: options.splitViewId }) } : {}),
       }),
-    handleClearConversation: async () => {
-      if (!activeProject) {
-        toastManager.add({
-          type: "warning",
-          title: "Clear is unavailable",
-          description: "Open a project before starting a fresh thread.",
-        });
-        return;
-      }
-      await handleNewThread(activeProject.id, { entryPoint: "chat" });
-    },
+    handleClearConversation,
     handleInteractionModeChange,
     openForkTargetPicker: () => {
       setComposerCommandPicker("fork-target");
@@ -9789,9 +5736,38 @@ export default function ChatView({
     editorActions: slashEditorActions,
   });
 
-  // Refreshed on every commit, in a layout effect rather than a passive one: the queued
-  // dispatcher can run from the same commit's follow-up work, so there must be no window
-  // where it sees the previous render's handlers. See `LateComposerSendHandlers`.
+  const insertGoalSlashCommandInComposer = useCallback(() => {
+    const currentPrompt = promptRef.current;
+    if (/^\s*\/goal\b/i.test(currentPrompt)) {
+      scheduleComposerFocus();
+      return;
+    }
+    setComposerPromptValue(buildGoalSlashCommandPrompt(currentPrompt));
+  }, [promptRef, scheduleComposerFocus, setComposerPromptValue]);
+
+  const editThreadGoalInComposer = useCallback(() => {
+    const currentGoal = activeThread?.goal?.trim();
+    if (!activeThread || !currentGoal) {
+      return;
+    }
+    const nextPrompt = buildGoalSlashCommandPrompt(currentGoal);
+    promptRef.current = nextPrompt;
+    clearComposerDraftContent(activeThread.id);
+    setComposerDraftPrompt(activeThread.id, nextPrompt);
+    setComposerCursor(collapseExpandedComposerCursor(nextPrompt, nextPrompt.length));
+    setComposerTrigger(detectComposerTrigger(nextPrompt, nextPrompt.length));
+    scheduleComposerFocus();
+  }, [
+    promptRef,
+    setComposerCursor,
+    setComposerTrigger,
+    activeThread,
+    clearComposerDraftContent,
+    scheduleComposerFocus,
+    setComposerDraftPrompt,
+  ]);
+
+  // Refreshed in a layout effect: the queued dispatcher can run from the same commit's follow-up work and must not see old handlers.
   useLayoutEffect(() => {
     lateComposerSendHandlersRef.current = {
       send: onSend,
@@ -9801,463 +5777,78 @@ export default function ChatView({
     };
   });
 
-  const onSelectComposerItem = useCallback(
-    (item: ComposerCommandItem) => {
-      if (composerSelectLockRef.current) return;
-      composerSelectLockRef.current = true;
-      window.requestAnimationFrame(() => {
-        composerSelectLockRef.current = false;
-      });
-      if (item.type === "fork-target") {
-        setComposerCommandPicker(null);
-        setComposerHighlightedItemId(null);
-        void handleForkTargetSelection(item.target);
-        return;
-      }
-      if (item.type === "review-target") {
-        setComposerCommandPicker(null);
-        setComposerHighlightedItemId(null);
-        void handleReviewTargetSelection(item.target);
-        return;
-      }
-      const { snapshot, trigger } = resolveActiveComposerTrigger();
-      if (!trigger) return;
-      if (item.type === "path") {
-        applyComposerTriggerReplacement({
-          snapshot,
-          trigger,
-          base: `${formatComposerMentionToken(item.path)} `,
-        });
-        return;
-      }
-      if (item.type === "local-root") {
-        handleNavigateLocalFolder(localFolderBrowseRootPath ?? "/");
-        return;
-      }
-      if (item.type === "slash-command") {
-        handleSlashCommandSelection(item);
-        return;
-      }
-      if (item.type === "provider-native-command") {
-        if (selectedProvider === "codex" && item.command.toLowerCase() === "review") {
-          setComposerCommandPicker("review-target");
-          setComposerHighlightedItemId("review-target:changes");
-          scheduleComposerFocus();
-          return;
-        }
-        applyComposerTriggerReplacement({
-          snapshot,
-          trigger,
-          base: `/${item.command} `,
-        });
-        return;
-      }
-      if (item.type === "skill") {
-        applyComposerTriggerReplacement({
-          snapshot,
-          trigger,
-          base: `${skillMentionPrefix(selectedProvider)}${item.skill.name} `,
-          onApplied: () => {
-            updateSelectedComposerSkills((existing) => {
-              const nextSkill = {
-                name: item.skill.name,
-                path: item.skill.path,
-              } satisfies ProviderSkillReference;
-              return existing.some(
-                (skill) => skill.name === nextSkill.name && skill.path === nextSkill.path,
-              )
-                ? existing
-                : [...existing, nextSkill];
-            });
-          },
-        });
-        return;
-      }
-      if (item.type === "plugin" || item.type === "thread") {
-        applyComposerTriggerReplacement({
-          snapshot,
-          trigger,
-          base: `${formatComposerMentionToken(item.mention.name)} `,
-          onApplied: () => {
-            updateSelectedComposerMentions((existing) => {
-              const nextMention = item.mention;
-              const nextWithoutSameName = existing.filter(
-                (mention) => mention.name !== nextMention.name,
-              );
-              return [...nextWithoutSameName, nextMention];
-            });
-          },
-        });
-        return;
-      }
-      if (item.type === "model") {
-        onProviderModelSelect(item.provider, item.model);
-        applyComposerTriggerReplacement({ snapshot, trigger, base: "" });
-        return;
-      }
-      if (item.type === "agent") {
-        // Insert @alias() and position cursor inside the parentheses.
-        applyComposerTriggerReplacement({
-          snapshot,
-          trigger,
-          base: `@${item.alias}()`,
-          cursorOffset: -1,
-        });
-      }
-    },
-    [
-      applyComposerTriggerReplacement,
-      scheduleComposerFocus,
-      handleForkTargetSelection,
-      handleNavigateLocalFolder,
-      handleReviewTargetSelection,
-      handleSlashCommandSelection,
-      onProviderModelSelect,
-      setComposerCommandPicker,
-      localFolderBrowseRootPath,
-      selectedProvider,
-      updateSelectedComposerMentions,
-      updateSelectedComposerSkills,
-      resolveActiveComposerTrigger,
-    ],
-  );
-  const onComposerMenuItemHighlighted = useCallback((itemId: string | null) => {
-    setComposerHighlightedItemId(itemId);
-  }, []);
-  const nudgeComposerMenuHighlight = useCallback(
-    (key: "ArrowDown" | "ArrowUp") => {
-      if (composerMenuItems.length === 0) {
-        return;
-      }
-      const highlightedIndex = composerMenuItems.findIndex(
-        (item) => item.id === composerHighlightedItemId,
-      );
-      const normalizedIndex =
-        highlightedIndex >= 0 ? highlightedIndex : key === "ArrowDown" ? -1 : 0;
-      const offset = key === "ArrowDown" ? 1 : -1;
-      const nextIndex =
-        (normalizedIndex + offset + composerMenuItems.length) % composerMenuItems.length;
-      const nextItem = composerMenuItems[nextIndex];
-      setComposerHighlightedItemId(nextItem?.id ?? null);
-    },
-    [composerHighlightedItemId, composerMenuItems],
-  );
-  const isComposerMenuLoading =
-    (composerTriggerKind === "mention" &&
-      ((mentionTriggerQuery.length > 0 && composerPathQueryDebouncer.state.isPending) ||
-        workspaceEntriesQuery.isLoading ||
-        workspaceEntriesQuery.isFetching ||
-        providerPluginsQuery.isLoading ||
-        providerPluginsQuery.isFetching)) ||
-    (composerTriggerKind === "slash-command" &&
-      (providerCommandsQuery.isLoading ||
-        providerCommandsQuery.isFetching ||
-        providerSkillsQuery.isLoading ||
-        providerSkillsQuery.isFetching)) ||
-    (composerTriggerKind === "skill" &&
-      (providerComposerCapabilitiesQuery.isLoading ||
-        providerComposerCapabilitiesQuery.isFetching ||
-        providerSkillsQuery.isLoading ||
-        providerSkillsQuery.isFetching));
+  useEffect(() => {
+    if (composerAutoSendRequest === 0) return;
+    void lateComposerSendHandlersRef.current?.send();
+  }, [composerAutoSendRequest]);
 
-  const onPromptChange = useCallback(
-    (
-      nextPrompt: string,
-      nextCursor: number,
-      expandedCursor: number,
-      cursorAdjacentToMention: boolean,
-      terminalContextIds: string[],
-    ) => {
-      if (activePendingQuestion && activePendingUserInput) {
-        const interruptedNavigation = promptHistoryNavigationRef.current;
-        if (interruptedNavigation !== null) {
-          // An active question ended the history browse while the persisted
-          // prompt still held a recalled entry; put the real draft back.
-          promptHistoryNavigationRef.current = null;
-          restoreComposerDraftPromptHistorySavedDraft(threadId);
-          promptRef.current = interruptedNavigation.draft;
-          setPrompt(interruptedNavigation.draft);
-        }
-        expectedPromptHistoryPromptRef.current = null;
-        onChangeActivePendingUserInputCustomAnswer(
-          activePendingQuestion.id,
-          nextPrompt,
-          nextCursor,
-          expandedCursor,
-          cursorAdjacentToMention,
-        );
-        return;
-      }
-      const expectedPromptHistoryPrompt = expectedPromptHistoryPromptRef.current;
-      if (expectedPromptHistoryPrompt !== null) {
-        if (nextPrompt === expectedPromptHistoryPrompt) {
-          expectedPromptHistoryPromptRef.current = null;
-        } else {
-          // The user edited past the recalled entry: the edited text is the
-          // draft now, so the saved pre-browse draft must not be restored.
-          promptHistoryNavigationRef.current = null;
-          expectedPromptHistoryPromptRef.current = null;
-          setComposerDraftPromptHistorySavedDraft(threadId, null);
-        }
-      } else if (!applyingPromptHistoryNavigationRef.current) {
-        const activePromptHistoryNavigation = promptHistoryNavigationRef.current;
-        if (
-          activePromptHistoryNavigation !== null &&
-          !promptStillMatchesActiveHistoryBrowse({
-            state: activePromptHistoryNavigation,
-            history: promptHistory,
-            nextPrompt,
-            appliedPrompt: promptHistoryAppliedPromptRef.current,
-          })
-        ) {
-          promptHistoryNavigationRef.current = null;
-          setComposerDraftPromptHistorySavedDraft(threadId, null);
-        }
-      }
-      const restoredQueuedSource = restoredQueuedSourceProposedPlanRef.current;
-      if (
-        restoredQueuedSource?.threadId === threadId &&
-        !composerPromptStillMatchesRestoredQueuedDraft(
-          restoredQueuedSource.restoredPrompt,
-          nextPrompt,
-        )
-      ) {
-        setRestoredQueuedSourceProposedPlan(threadId, null);
-      }
-      promptRef.current = nextPrompt;
-      setPrompt(nextPrompt);
-      if (composerCommandPicker !== null && nextPrompt.trim().length > 0) {
-        setComposerCommandPicker(null);
-      }
-      if (!terminalContextIdListsEqual(composerTerminalContexts, terminalContextIds)) {
-        setComposerDraftTerminalContexts(
-          threadId,
-          syncTerminalContextsByIds(composerTerminalContexts, terminalContextIds),
-        );
-      }
-      setComposerCursor(nextCursor);
-      setComposerTrigger(
-        cursorAdjacentToMention ? null : detectComposerTrigger(nextPrompt, expandedCursor),
-      );
+  const {
+    onSelectComposerItem,
+    onComposerMenuItemHighlighted,
+    onPromptChange,
+    onComposerCommandKey,
+  } = useChatComposerCommands({
+    threadId,
+    composerSelectLockRef,
+    setComposerCommandPicker,
+    setComposerHighlightedItemId,
+    handleForkTargetSelection,
+    handleReviewTargetSelection,
+    resolveActiveComposerTrigger,
+    applyComposerTriggerReplacement,
+    handleNavigateLocalFolder,
+    localFolderBrowseRootPath,
+    handleSlashCommandSelection,
+    selectedProvider,
+    scheduleComposerFocus,
+    updateSelectedComposerSkills,
+    updateSelectedComposerMentions,
+    onProviderModelSelect,
+    composerMenuItems,
+    composerHighlightedItemId,
+    activePendingQuestion,
+    activePendingUserInput,
+    promptHistoryNavigationRef,
+    restoreComposerDraftPromptHistorySavedDraft,
+    promptRef,
+    setPrompt,
+    expectedPromptHistoryPromptRef,
+    onChangeActivePendingUserInputCustomAnswer,
+    setComposerDraftPromptHistorySavedDraft,
+    applyingPromptHistoryNavigationRef,
+    promptHistory,
+    promptHistoryAppliedPromptRef,
+    restoredQueuedSourceProposedPlanRef,
+    setRestoredQueuedSourceProposedPlan,
+    composerCommandPicker,
+    composerTerminalContexts,
+    setComposerDraftTerminalContexts,
+    setComposerCursor,
+    setComposerTrigger,
+    clearComposerSlashDraft,
+    composerMenuOpenRef,
+    onSend,
+    settings,
+    hasLiveTurn,
+    isAwaitingTurnStart,
+    isLocalFolderBrowserOpen,
+    localDirectoryMenuRef,
+    composerMenuItemsRef,
+    activeComposerMenuItemRef,
+    activePendingProgress,
+    isComposerApprovalState,
+    pendingUserInputs,
+    composerDraft,
+    composerEditorRef,
+    composerPrediction: composerPrediction.controller,
+  });
+  const onExpandTimelineImage = useCallback(
+    (preview: ExpandedImagePreview) => {
+      setExpandedImage(preview);
     },
-    [
-      activePendingQuestion,
-      activePendingUserInput,
-      composerTerminalContexts,
-      composerCommandPicker,
-      onChangeActivePendingUserInputCustomAnswer,
-      promptHistory,
-      restoreComposerDraftPromptHistorySavedDraft,
-      setPrompt,
-      setComposerDraftPromptHistorySavedDraft,
-      setComposerDraftTerminalContexts,
-      setComposerCommandPicker,
-      setRestoredQueuedSourceProposedPlan,
-      threadId,
-    ],
+    [setExpandedImage],
   );
 
-  const onComposerCommandKey = (
-    key: "ArrowDown" | "ArrowUp" | "Enter" | "Tab" | "Slash",
-    event: KeyboardEvent,
-  ) => {
-    if (key === "Slash" && !event.metaKey && !event.ctrlKey && !event.altKey) {
-      const { snapshot, trigger } = resolveActiveComposerTrigger();
-      const slashTriggerText =
-        trigger && (trigger.kind === "slash-command" || trigger.kind === "slash-model")
-          ? snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd)
-          : null;
-
-      if (slashTriggerText === "/" && snapshot.expandedCursor === trigger?.rangeEnd) {
-        // Pressing `/` again on a lone `/` dismisses the picker. Only wipe the
-        // draft when the slash IS the whole prompt; a mid-line slash (e.g. after
-        // an existing chip) must keep surrounding content, so let it type through.
-        if (trigger.rangeStart === 0 && trigger.rangeEnd === snapshot.value.length) {
-          clearComposerSlashDraft();
-          return true;
-        }
-        return false;
-      }
-      return false;
-    }
-
-    if (key === "Tab" && event.shiftKey) {
-      toggleInteractionMode();
-      return true;
-    }
-
-    const { snapshot, trigger } = resolveActiveComposerTrigger();
-    const menuIsActive = composerMenuOpenRef.current || trigger !== null;
-    if (
-      key === "Enter" &&
-      !event.shiftKey &&
-      !menuIsActive &&
-      extractChatAutomationInvocation(snapshot.value) !== null
-    ) {
-      void onSend(
-        undefined,
-        resolveFollowUpDispatchMode({
-          behavior: settings.followUpBehavior,
-          hasLiveTurn,
-          useOppositeBehavior: event.metaKey || event.ctrlKey,
-        }),
-      );
-      return true;
-    }
-
-    if (menuIsActive && isLocalFolderBrowserOpen) {
-      if (key === "ArrowDown") {
-        localDirectoryMenuRef.current?.moveHighlight("down");
-        return true;
-      }
-      if (key === "ArrowUp") {
-        localDirectoryMenuRef.current?.moveHighlight("up");
-        return true;
-      }
-      if (key === "Enter" || key === "Tab") {
-        localDirectoryMenuRef.current?.activateHighlighted();
-        return true;
-      }
-    }
-
-    if (menuIsActive) {
-      const currentItems = composerMenuItemsRef.current;
-      if (key === "ArrowDown" && currentItems.length > 0) {
-        nudgeComposerMenuHighlight("ArrowDown");
-        return true;
-      }
-      if (key === "ArrowUp" && currentItems.length > 0) {
-        nudgeComposerMenuHighlight("ArrowUp");
-        return true;
-      }
-      if (key === "Tab" || key === "Enter") {
-        const selectedItem = activeComposerMenuItemRef.current ?? currentItems[0];
-        if (selectedItem) {
-          onSelectComposerItem(selectedItem);
-          return true;
-        }
-      }
-    }
-
-    if (
-      shouldHandlePromptHistoryNavigationKey({
-        key,
-        metaKey: event.metaKey,
-        ctrlKey: event.ctrlKey,
-        altKey: event.altKey,
-        shiftKey: event.shiftKey,
-        menuIsActive,
-        hasActivePendingProgress: Boolean(activePendingProgress),
-        isComposerApprovalState,
-        pendingUserInputCount: pendingUserInputs.length,
-      })
-    ) {
-      const direction = key === "ArrowUp" ? "older" : "newer";
-      const previousNavigationState = promptHistoryNavigationRef.current;
-      const result = resolvePromptHistoryNavigation({
-        direction,
-        history: promptHistory,
-        currentPrompt: snapshot.value,
-        // Line-boundary math needs raw string offsets; the collapsed cursor
-        // undercounts inline token chips (mentions, links, slash commands).
-        currentExpandedCursor: snapshot.expandedCursor,
-        selectionCollapsed: snapshot.selectionCollapsed,
-        state: previousNavigationState,
-      });
-      if (result.handled) {
-        promptHistoryNavigationRef.current = result.state;
-        if (result.state === null) {
-          restoreComposerDraftPromptHistorySavedDraft(threadId);
-        } else if (previousNavigationState === null) {
-          setComposerDraftPromptHistorySavedDraft(
-            threadId,
-            captureComposerPromptHistorySavedDraft({
-              threadId,
-              draft: composerDraft,
-              prompt: result.state.draft,
-            }),
-          );
-        }
-        applyingPromptHistoryNavigationRef.current = true;
-        expectedPromptHistoryPromptRef.current = result.prompt;
-        promptHistoryAppliedPromptRef.current = result.prompt;
-        promptRef.current = result.prompt;
-        setPrompt(result.prompt);
-        setComposerCursor(collapseExpandedComposerCursor(result.prompt, result.expandedCursor));
-        // Recalled text replaces the whole prompt; suppress trigger detection
-        // so an entry ending in a mention/slash token cannot pop a menu that
-        // would capture the next arrow keypress.
-        setComposerTrigger(null);
-        window.requestAnimationFrame(() => {
-          applyingPromptHistoryNavigationRef.current = false;
-        });
-        return true;
-      }
-    }
-
-    if (key === "Enter" && !event.shiftKey) {
-      if (promptHistoryNavigationRef.current !== null) {
-        // Sending commits the recalled text as the prompt; drop the saved
-        // draft here (not just in the send path) so it cannot linger and
-        // resurrect a stale draft if the send is rejected.
-        promptHistoryNavigationRef.current = null;
-        setComposerDraftPromptHistorySavedDraft(threadId, null);
-      }
-      expectedPromptHistoryPromptRef.current = null;
-      void onSend(
-        undefined,
-        resolveFollowUpDispatchMode({
-          behavior: settings.followUpBehavior,
-          hasLiveTurn,
-          useOppositeBehavior: event.metaKey || event.ctrlKey,
-        }),
-      );
-      return true;
-    }
-    return false;
-  };
-  const onExpandTimelineImage = useCallback((preview: ExpandedImagePreview) => {
-    setExpandedImage(preview);
-  }, []);
-  const onScrollToBottom = useCallback(() => {
-    isAtEndRef.current = true;
-    showScrollDebouncer.current.cancel();
-    setShowScrollToBottom(false);
-    const target = legendListRef.current;
-    if (!target) {
-      return;
-    }
-
-    const requestId = settledScrollRequestRef.current + 1;
-    settledScrollRequestRef.current = requestId;
-    settledScrollInFlightRef.current = true;
-    programmaticScrollUntilRef.current = performance.now() + 200;
-    void scrollTranscriptToSettledEnd({
-      target,
-      isCurrent: () =>
-        settledScrollRequestRef.current === requestId && legendListRef.current === target,
-      beforeFinalScroll: () => {
-        programmaticScrollUntilRef.current = performance.now() + 200;
-      },
-    })
-      .then((settled) => {
-        if (settledScrollRequestRef.current !== requestId) {
-          return;
-        }
-        settledScrollInFlightRef.current = false;
-        if (!settled) {
-          return;
-        }
-        isAtEndRef.current = true;
-        showScrollDebouncer.current.cancel();
-        setShowScrollToBottom(false);
-      })
-      .catch(() => {
-        if (settledScrollRequestRef.current === requestId) {
-          settledScrollInFlightRef.current = false;
-        }
-      });
-  }, []);
   const onOpenTurnDiff = useCallback(
     (turnId: TurnId, filePath?: string) => {
       if (diffEnvironmentPending) {
@@ -10292,9 +5883,22 @@ export default function ChatView({
     }
     onOpenTurnDiff(activeTurnLiveDiffState.turnId);
   }, [activeTurnLiveDiffState.turnId, onOpenTurnDiff]);
+  // Every thread link in this chat (task cards, the fork source, subagent and workflow runs)
+  // opens through here. A Lattice frame shows only its own project's threads, so it refuses
+  // another project's thread here instead of navigating there.
   const onNavigateToThread = useCallback(
     (nextThreadId: ThreadId) => {
-      void navigate({
+      if (isForeignEmbeddedThread(useStore.getState(), readEmbedMode(), nextThreadId)) {
+        toastManager.add({
+          type: "info",
+          title: t("lattice:thisConversationBelongsToAnotherProject"),
+        });
+        return Promise.resolve();
+      }
+      if (onOpenLinkedThread) {
+        return Promise.resolve(onOpenLinkedThread(nextThreadId));
+      }
+      return navigate({
         to: "/$threadId",
         params: { threadId: nextThreadId },
         search: (previous) =>
@@ -10303,7 +5907,78 @@ export default function ChatView({
             : stripDiffSearchParams(previous),
       });
     },
-    [isEditorRail, navigate],
+    [isEditorRail, navigate, onOpenLinkedThread, t],
+  );
+  const activeThreadIdForSubagentRuns = activeThread?.id ?? null;
+  const onOpenSubagentThread = useOpenSubagentThread({
+    hostThreadId: activeThreadIdForSubagentRuns,
+    splitViewId: rawSearch.splitViewId ?? null,
+    onNavigate: onNavigateToThread,
+  });
+  const hubMembers = useMemo(() => new Set(hubApprovalThreadIds), [hubApprovalThreadIds]);
+  const openFullHubThread = useCallback(
+    (id: ThreadId) => {
+      storeOpenChatThreadPage(id);
+      return navigate({ to: "/$threadId", params: { threadId: id }, search: {} });
+    },
+    [navigate, storeOpenChatThreadPage],
+  );
+  const openHubDetail = useOpenSubagentThread({
+    hostThreadId: activeThreadIdForSubagentRuns,
+    splitViewId: rawSearch.splitViewId ?? null,
+    hubMemberIds: hubMembers,
+    onNavigate: onNavigateToThread,
+  });
+  const openHubThread = useCallback(
+    (id: ThreadId) => {
+      if (!isCoordinatorConversation || isMobileViewport || isMateChat || !hubMembers.has(id))
+        return onNavigateToThread(id);
+      openHubDetail(id);
+      return Promise.resolve();
+    },
+    [
+      isCoordinatorConversation,
+      isMobileViewport,
+      isMateChat,
+      hubMembers,
+      onNavigateToThread,
+      openHubDetail,
+    ],
+  );
+  const visibleHubThreads = useMemo(
+    () =>
+      activeSplitView
+        ? new Set(collectLeaves(activeSplitView.root).map((leaf) => leaf.threadId))
+        : undefined,
+    [activeSplitView],
+  );
+  const subagentRunContext = useMemo(
+    () =>
+      activeThreadIdForSubagentRuns
+        ? {
+            parentThreadId: runningSubagentRunParentId,
+            liveTurnId: subagentRunLiveTurnId,
+            threads: subagentRunThreads,
+            backgroundedProviderThreadIds: backgroundedSubagentToolUseIds,
+            taskEndByToolUseId: subagentTaskEnds,
+            runtimeRetired: subagentRuntimeRetired,
+            onOpenThread: onOpenSubagentThread,
+            onStop: onStopSubagentStripItem,
+            onBackground: onBackgroundSubagentStripItem,
+          }
+        : null,
+    [
+      activeThreadIdForSubagentRuns,
+      runningSubagentRunParentId,
+      subagentRunLiveTurnId,
+      subagentTaskEnds,
+      subagentRuntimeRetired,
+      backgroundedSubagentToolUseIds,
+      onBackgroundSubagentStripItem,
+      onOpenSubagentThread,
+      onStopSubagentStripItem,
+      subagentRunThreads,
+    ],
   );
   const onOpenAutomation = useCallback(
     (automationId: string) => {
@@ -10314,21 +5989,94 @@ export default function ChatView({
     },
     [navigate],
   );
+  const onOpenThreadSplit = useCallback(
+    (nextThreadId: ThreadId) => {
+      const ownerProjectId =
+        useStore.getState().sidebarThreadSummaryById[nextThreadId]?.projectId ?? activeProjectId;
+      if (!ownerProjectId) return;
+      const splitViewId = useSplitViewStore.getState().createFromThread({
+        sourceThreadId: nextThreadId,
+        ownerProjectId,
+      });
+      void navigate({
+        to: "/$threadId",
+        params: { threadId: nextThreadId },
+        replace: true,
+        search: () => ({ splitViewId }),
+      });
+    },
+    [activeProjectId, navigate],
+  );
   const activeProjectIdForNewChat = activeProject?.id ?? null;
   const onNewEditorChat = useCallback(() => {
     if (!activeProjectIdForNewChat) {
       return;
     }
-    // Keep the editor workspace view (and any open file) across the new-thread
-    // navigation; the default new-thread flow clears all search params.
     void handleNewThread(activeProjectIdForNewChat, undefined, {
       search: (previous) => ({ ...stripDiffSearchParams(previous), view: "editor" }),
     });
   }, [activeProjectIdForNewChat, handleNewThread]);
+  const onNewEmbedChat = useCallback(() => {
+    if (!activeProjectIdForNewChat) return;
+    void handleNewThread(
+      activeProjectIdForNewChat,
+      { fresh: true },
+      {
+        search: (previous) => stripDiffSearchParams(previous),
+      },
+    );
+  }, [activeProjectIdForNewChat, handleNewThread]);
+  const removeThreadFromSplitViews = useSplitViewStore((store) => store.removeThreadFromSplitViews);
+  const onDeleteEmbedChat = useCallback(
+    async (targetThreadId: ThreadId, targetThreadTitle: string) => {
+      if (!isEmbed) return;
+      const api = readNativeApi();
+      if (!api) return;
+      const confirmed = await api.dialogs.confirm(
+        [
+          t("automation:delete", { value0: targetThreadTitle }),
+          t("lattice:thisPermanentlyClearsThisConversationHistory"),
+          t("chat:checkpoint_revertConfirmWarning"),
+        ].join("\n"),
+      );
+      if (!confirmed) return;
+      try {
+        await deleteActiveThreadFromClient({
+          threadId: targetThreadId,
+          onDeleted: ({ thread }) => {
+            const draftStore = useComposerDraftStore.getState();
+            draftStore.clearDraftThread(thread.id);
+            draftStore.clearProjectDraftThreadById(thread.projectId, thread.id);
+            useTerminalStateStore.getState().clearTerminalState(thread.id);
+            removeThreadFromSplitViews(thread.id);
+            clearTemporaryThread(thread.id);
+            if (thread.id === activeThread?.id) onNewEmbedChat();
+          },
+          removeWorktree: (worktree) => api.git.removeWorktree(worktree),
+          unknownWorktreeErrorMessage: t("common:unknownError"),
+        });
+      } catch (error) {
+        toastManager.add({
+          type: "error",
+          title: t("settings:archived_couldNotDelete"),
+          description:
+            error instanceof Error ? error.message : t("lattice:theConversationCouldNotBeDeleted"),
+        });
+      }
+    },
+    [
+      activeThread?.id,
+      clearTemporaryThread,
+      t,
+      isEmbed,
+      onNewEmbedChat,
+      removeThreadFromSplitViews,
+    ],
+  );
   const onOpenEditorChat = useCallback(
     (nextThreadId: ThreadId) => {
       storeOpenChatThreadPage(nextThreadId);
-      onNavigateToThread(nextThreadId);
+      return onNavigateToThread(nextThreadId);
     },
     [onNavigateToThread, storeOpenChatThreadPage],
   );
@@ -10358,27 +6106,60 @@ export default function ChatView({
     },
     [onRevertToTurnCount, revertTurnCountByUserMessageId],
   );
-  const onRunProjectScriptFromHeader = useCallback(
-    (script: ProjectScript) => {
-      void runProjectScript(script);
-    },
-    [runProjectScript],
-  );
+  const onRunProjectScriptFromHeader = useStableCallback((script: ProjectScript) => {
+    void runProjectScript(script);
+  });
+  const onNewThreadFromHeader = useStableCallback(() => {
+    const state = useStore.getState();
+    if (!state.threadsHydrated) return;
+    const spaceId = useSpacesUiStore.getState().activeSpaceId;
+    const projects = state.projects.filter(
+      (project) =>
+        (project.spaceId ?? null) === spaceId &&
+        isOrdinarySpaceProject(project, useWorkspacePathsStore.getState()),
+    );
+    const currentProjectId = projects.find((project) => project.id === activeProject?.id)?.id;
+    const targetProjectId =
+      currentProjectId ??
+      resolveLatestProjectTargetIdWithFallback(
+        projects,
+        useLatestProjectStore.getState().latestProjectId,
+        createProjectLastActivityAtSelector()(state),
+      );
+    if (!targetProjectId) {
+      useCreateProjectDialogStore.getState().setOpen(true);
+      return;
+    }
+    void handleNewThread(targetProjectId);
+  });
   const dismissActiveThreadError = useCallback(() => {
     if (!activeThread) return;
     setThreadError(activeThread.id, null);
   }, [activeThread, setThreadError]);
+  const dismissThreadError = useCallback(
+    (errorThreadId: ThreadId) => {
+      setThreadError(errorThreadId, null);
+    },
+    [setThreadError],
+  );
   const clearThreadErrorAfterUnblock = useCallback(
     (unblockedThreadId: ThreadId) => {
       setThreadError(unblockedThreadId, null);
     },
     [setThreadError],
   );
-  const { unblockThread: unblockActiveThread, unblocking: unblockingActiveThread } =
-    useThreadUnblock({
-      threadId: activeThread?.id ?? null,
-      onUnblocked: clearThreadErrorAfterUnblock,
-    });
+  const { unblockThread, unblockingThreadId } = useThreadUnblock({
+    threadId: activeThread?.id ?? null,
+    onUnblocked: clearThreadErrorAfterUnblock,
+  });
+  const unblockingActiveThread =
+    activeThread !== undefined && unblockingThreadId === activeThread.id;
+  useThreadErrorToast({
+    threadId: activeThread?.id ?? null,
+    onDismiss: dismissThreadError,
+    onUnblock: unblockThread,
+    unblockingThreadId,
+  });
   const dismissActiveProviderHealthBanner = useCallback(() => {
     if (!activeProviderHealthBannerDismissalKey) return;
     setDismissedProviderHealthBannerKeys((current) => {
@@ -10394,28 +6175,130 @@ export default function ChatView({
   const dismissActiveRateLimitBanner = useCallback(() => {
     if (!activeRateLimitBannerDismissalKey) return;
     setDismissedRateLimitBannerKey(activeRateLimitBannerDismissalKey);
-  }, [activeRateLimitBannerDismissalKey]);
+  }, [setDismissedRateLimitBannerKey, activeRateLimitBannerDismissalKey]);
+  const previewSession = useComputerPreviewStore(selectThreadComputerPreviewSession(threadId));
+  const previewLayout = useComputerPreviewStore(selectThreadComputerPreviewLayout(threadId));
+  const projectPanelVisible = projectPanelEnabled && auxiliarySurface === "project";
+  const libraryPanelVisible = projectPanelEnabled && auxiliarySurface === "library";
+  const [hasOpenedLibrary, setHasOpenedLibrary] = useState(false);
+  if (libraryPanelVisible && !hasOpenedLibrary) setHasOpenedLibrary(true);
+  const environmentPanelVisibleEffective =
+    environmentPanelVisible && auxiliarySurface !== "project" && auxiliarySurface !== "library";
+  // The Lattice embed never insets the transcript and composer for a docked card.
+  const environmentAppliesContentInset =
+    !isEmbed &&
+    (environmentPanelVisibleEffective || projectPanelVisible || libraryPanelVisible) &&
+    !environmentUsesFloatingOverlay;
+  const environmentOverlayVariant = environmentUsesFloatingOverlay ? "floating" : "docked";
+  const environmentInsetPx = environmentAppliesContentInset
+    ? ENVIRONMENT_DOCKED_CONTENT_INSET_PX
+    : 0;
+  const previewBudgetPx = useComputerPreviewBudgetPx({
+    column: mainContentElement,
+    environmentInsetPx,
+    size: settings.computerPreviewSize === "large" ? "large" : "compact",
+  });
+  // The column element is kept in state for the preview budget and in a ref for the
+  // composer editor room, which reads it in a layout effect.
+  const mainContentRef = useRef<HTMLDivElement | null>(null);
+  const attachMainContentElement = useCallback((element: HTMLDivElement | null) => {
+    mainContentRef.current = element;
+    setMainContentElement(element);
+  }, []);
+  // The floating composer grows upward; its editor scrolls inside itself before the
+  // composer would leave this column (composerEditorRoom.ts).
+  useComposerEditorRoom({
+    enabled: shouldRenderChatPaneContent && !isCenteredEmptyLanding,
+    boundsRef: mainContentRef,
+    formRef: composerFormRef,
+  });
+  const composerEffortOptionId = composerTraitSelection.primarySelectDescriptor?.id ?? "effort";
+  const applyComputerControlEffortHint = useCallback(() => {
+    setComposerDraftProviderModelOptions(
+      threadId,
+      selectedProvider,
+      buildNextProviderOptions(selectedProvider, selectedProviderModelOptions, {
+        [composerEffortOptionId]: COMPUTER_CONTROL_HINT_EFFORT,
+      }),
+      { model: selectedModelForPickerWithCustomFallback, persistSticky: true },
+    );
+    updateSettings({ dismissedComputerControlEffortHint: true });
+    scheduleComposerFocus();
+  }, [
+    composerEffortOptionId,
+    scheduleComposerFocus,
+    selectedModelForPickerWithCustomFallback,
+    selectedProvider,
+    selectedProviderModelOptions,
+    setComposerDraftProviderModelOptions,
+    threadId,
+    updateSettings,
+  ]);
+  const dismissComputerControlEffortHint = useCallback(() => {
+    updateSettings({ dismissedComputerControlEffortHint: true });
+    scheduleComposerFocus();
+  }, [scheduleComposerFocus, updateSettings]);
 
-  // Empty state: no active thread
+  // Only built when the Group panel applies; no manual useMemo, the compiler owns this scope (see chatHotPath.compiler.test.ts).
+  const projectPanelGroup: GroupNeedsAttentionGroup | undefined =
+    projectPanelEnabled && activeProject
+      ? {
+          projectId: activeProject.id,
+          coordinatorThreadId:
+            summariesByProjectId.get(activeProject.id)?.coordinatorThreadId ?? null,
+          memberThreadIds: isCoordinatorConversation
+            ? hubMembers
+            : new Set(summariesByProjectId.get(activeProject.id)?.memberThreadIds ?? []),
+          needsYouThreadIds: new Set(
+            summariesByProjectId.get(activeProject.id)?.needsYouThreadIds ?? [],
+          ),
+        }
+      : undefined;
+  const attentionCount = useStore(createGroupAttentionCountSelector(projectPanelGroup));
+  const groupPanelDefaultModelSelection = useMemo<ModelSelection>(
+    () =>
+      resolveDraftFallbackModelSelection({
+        projectDefault: activeProject?.defaultModelSelection,
+        newChatDefault,
+      }),
+    [activeProject?.defaultModelSelection, newChatDefault],
+  );
+
+  const handlePromptChange = useStableCallback(onPromptChange);
+  const handleComposerCommandKey = useStableCallback(onComposerCommandKey);
+  const handleComposerPaste = useStableCallback(onComposerPaste);
+  const handleCollapsePastedText = useStableCallback(addPastedTextToDraft);
+  const handleEnvModeChange = useStableCallback(onEnvModeChange);
+  const handleHandoffToWorktree = useStableCallback(onHandoffToWorktree);
+  const handleHandoffToLocal = useStableCallback(onHandoffToLocal);
+  const handleConfirmWorktreeHandoff = useStableCallback(confirmWorktreeHandoff);
+  const handleResetInteractionMode = useStableCallback(resetInteractionMode);
+  const closeAgentActivityDetail = useStableCallback(() => setOpenAgentActivityId(null));
+  const onShowRunningAgents = useStableCallback(() => {
+    if (!activeThreadId) return;
+    openRightDockPane(activeThreadId, { kind: "subagents" });
+    closeEnvironmentPanelAfterAction();
+  });
+
   if (!activeThread) {
     return (
       <div
         className={cn(
-          "flex min-h-0 min-w-0 flex-1 flex-col text-[var(--color-text-foreground-secondary)]",
+          "flex min-h-0 min-w-0 flex-1 flex-col text-muted-foreground",
           CHAT_BACKGROUND_CLASS_NAME,
         )}
       >
-        {!isElectron && (
+        {!hideHeader && !isDesktopPresentation && (
           <header className={cn(CHAT_SURFACE_HEADER_DIVIDER_CLASS_NAME, "px-3 py-2 md:hidden")}>
             <div className="flex items-center gap-2">
               <SidebarHeaderTrigger className="size-7 shrink-0" />
-              <span className="text-sm font-medium text-[var(--color-text-foreground)]">
-                Threads
+              <span className="text-ui-lg font-medium text-[var(--color-text-foreground)]">
+                {t("chat:views_threads")}
               </span>
             </div>
           </header>
         )}
-        {isElectron && (
+        {!hideHeader && isDesktopPresentation && (
           <div
             className={cn(
               CHAT_SURFACE_HEADER_ROW_CLASS_NAME,
@@ -10425,20 +6308,41 @@ export default function ChatView({
             )}
           >
             <SidebarHeaderNavigationControls />
-            <span className="text-xs text-muted-foreground/50">No active thread</span>
+            <span className="text-ui leading-snug text-[var(--color-text-foreground-tertiary)]">
+              {t("chat:noActiveThread")}
+            </span>
           </div>
         )}
         <div className="flex flex-1 items-center justify-center">
           <div className="text-center">
-            <p className="text-sm">Select a thread or create a new one to get started.</p>
+            <p className="text-ui leading-snug">{t("chat:selectAThreadOrCreateANewOneTo")}</p>
           </div>
         </div>
       </div>
     );
   }
 
+  // Open-thread tabs belong to the single chat on desktop; split panes, the editor rail,
+  // phone-width headers, and users who turned tabs off keep the plain thread title.
+  // Lattice's embed keeps the title too: its chat history menu (`historyProjectId`) lives
+  // only in the title row, and the panel's width is the iframe's viewport, so tabs at
+  // 768px and wider hid every thread a closed tab left behind (lattice#1195).
+  const showOpenThreadTabs =
+    settings.showOpenThreadTabs &&
+    !isMobileViewport &&
+    surfaceMode === "single" &&
+    !isEditorRail &&
+    !isEmbed;
+
   const activeThreadDisplayTitle = resolveActiveThreadTitle({
-    title: activeThread.title,
+    title: isCoordinatorConversation
+      ? resolveGroupCoordinatorDisplayName({
+          coordinatorName: activeGroupSummary?.coordinatorName ?? null,
+          threadTitle: activeThread.title,
+          groupName: activeProjectDisplayName ?? activeProject?.name ?? activeThread.title,
+          remoteName: activeProject?.remoteName ?? null,
+        })
+      : activeThread.title,
     subagentTitle: activeThread.parentThreadId
       ? resolveSubagentPresentationForThread({
           thread: activeThread,
@@ -10447,34 +6351,31 @@ export default function ChatView({
       : null,
     isHomeChat: isChatProject,
     isEmpty: timelineEntries.length === 0,
+    genericChatTitle: t("lattice:newChat"),
+    genericThreadTitle: t("chat:sections_newThread"),
   });
 
-  const handleRenameActiveThread = async (newTitle: string) => {
+  const onRenameEmbedChat = (targetThreadId: ThreadId, targetThreadTitle: string) => {
+    setRenameTarget({ id: targetThreadId, title: targetThreadTitle });
+    setRenameDialogOpen(true);
+  };
+
+  const handleRenameThread = async (newTitle: string) => {
+    const target = renameTarget ?? { id: activeThread.id, title: activeThread.title };
     const outcome = await dispatchThreadRename({
-      threadId: activeThread.id,
+      threadId: target.id,
       newTitle,
-      unchangedTitles: [activeThread.title],
-      createIfMissing: isLocalDraftThread
-        ? {
-            projectId: activeThread.projectId,
-            modelSelection: activeThread.modelSelection,
-            runtimeMode: activeThread.runtimeMode,
-            interactionMode: activeThread.interactionMode,
-            envMode: activeThread.envMode ?? "local",
-            branch: activeThread.branch,
-            worktreePath: activeThread.worktreePath,
-            workingDirectory: activeThread.workingDirectory ?? null,
-            ...(activeThread.lastKnownPr !== undefined
-              ? { lastKnownPr: activeThread.lastKnownPr }
-              : {}),
-            createdAt: activeThread.createdAt,
-          }
-        : undefined,
+      unchangedTitles: [target.title],
+      // Draft promotion only applies to the active unsent draft; other rows are server threads.
+      createIfMissing:
+        isLocalDraftThread && target.id === activeThread.id
+          ? buildDraftThreadRenameCreateInput(activeThread)
+          : undefined,
     }).catch((error) => {
       toastManager.add({
         type: "error",
-        title: "Failed to rename thread",
-        description: error instanceof Error ? error.message : "An error occurred.",
+        title: t("chat:toast_failedToRenameThread"),
+        description: error instanceof Error ? error.message : t("common:proposedPlan_unknownError"),
       });
       throw error;
     });
@@ -10482,7 +6383,7 @@ export default function ChatView({
     if (outcome === "empty") {
       toastManager.add({
         type: "warning",
-        title: "Thread title cannot be empty",
+        title: t("chat:toast_threadTitleCannotBeEmpty"),
       });
       return;
     }
@@ -10496,28 +6397,63 @@ export default function ChatView({
     runtimeModel: selectedRuntimeModel,
     providerStatus: activeProviderStatus,
     runtimeMode,
+    activeRuntimeMode: activeThread?.session?.activeTurnId
+      ? activeThread.session.runtimeMode
+      : undefined,
     onRuntimeModeChange: handleRuntimeModeChange,
     contextWindow: runtimeUsageContextWindow,
     cumulativeCostUsd: activeCumulativeCostUsd,
     activeContextWindowLabel: contextWindowSelectionStatus.activeLabel,
     pendingContextWindowLabel: contextWindowSelectionStatus.pendingSelectedLabel,
   };
-  // The composer's leading controls (extras "+" menu, access-rules/runtime
-  // indicator). At the narrowest footer tier they relocate from the footer to
-  // the branch-toolbar row below the input instead of getting clipped; the
-  // relocated variant is icon-only since relocation means space is minimal.
   const relocateComposerLeadingControls = composerFooterControlsPlan.relocateLeadingControls;
+  const composerStatusBelow = !isCenteredEmptyLanding;
+  const composerExtrasTrigger = (
+    <ComposerExtrasTrigger
+      open={isComposerExtrasPanelOpen}
+      panelId={COMPOSER_EXTRAS_PANEL_ID}
+      onToggle={() => {
+        setIsComposerExtrasPanelOpen((open) => !open);
+        scheduleComposerFocus();
+      }}
+    />
+  );
+  const composerContextMeter =
+    (composerStatusBelow || (!isVoiceRecording && !isVoiceTranscribing)) &&
+    runtimeUsageContextWindow &&
+    composerFooterControlsPlan.showContextMeter ? (
+      <ContextWindowMeter
+        usage={runtimeUsageContextWindow}
+        showClaudeCache={activeThread?.session?.provider === "claudeAgent"}
+        onOpenChange={setIsContextWindowMeterOpen}
+        {...(selectedProvider === "claudeAgent" &&
+        activeThread?.session?.provider === "claudeAgent" &&
+        isServerThread
+          ? {
+              compactAction: {
+                disabledReason: standaloneClaudeCompactDisabledReason,
+                isSubmitting: isRequestingClaudeCompaction,
+                onCompact: onCompactClaudeContext,
+              },
+            }
+          : {})}
+        {...(activeCumulativeCostUsd != null ? { cumulativeCostUsd: activeCumulativeCostUsd } : {})}
+        {...(contextWindowSelectionStatus.activeLabel !== undefined
+          ? {
+              activeWindowLabel: contextWindowSelectionStatus.activeLabel,
+            }
+          : {})}
+        {...(contextWindowSelectionStatus.pendingSelectedLabel !== undefined
+          ? {
+              pendingWindowLabel: contextWindowSelectionStatus.pendingSelectedLabel,
+            }
+          : {})}
+      />
+    ) : null;
   const renderComposerLeadingControls = (options: { iconOnly: boolean }) => (
     <>
-      <ComposerExtrasMenu
-        interactionMode={interactionMode}
-        supportsFastMode={composerTraitSelection.caps.supportsFastMode}
-        fastModeEnabled={composerTraitSelection.fastModeEnabled}
-        onAddAttachments={addComposerAttachments}
-        onToggleFastMode={toggleFastMode}
-        onSetPlanMode={setPlanMode}
-      />
-      {!isVoiceRecording && !isVoiceTranscribing ? (
+      {composerExtrasTrigger}
+      {!isEmbed && !isVoiceRecording && !isVoiceTranscribing ? (
         <RuntimeUsageControls
           {...runtimeUsageControlsProps}
           className="shrink-0"
@@ -10528,21 +6464,34 @@ export default function ChatView({
   );
   const branchToolbarProps = {
     threadId: activeThread.id,
-    onEnvModeChange,
+    onEnvModeChange: handleEnvModeChange,
     envLocked,
-    onHandoffToWorktree,
-    onHandoffToLocal,
-    handoffBusy,
+    threadDetailReady: threadDetailHydration === "ready",
+    ...(handoffAvailability.workspaceHandoff
+      ? {
+          onHandoffToWorktree: handleHandoffToWorktree,
+          onHandoffToLocal: handleHandoffToLocal,
+          handoffBusy,
+        }
+      : {}),
     onComposerFocusRequest: scheduleComposerFocus,
-    ...(isStudioContainer ? { fixedLocalWorkspaceCwd: threadWorkspaceCwd } : {}),
+    ...(isGroupContainer ? { fixedLocalWorkspaceCwd: threadWorkspaceCwd } : {}),
     ...(canCheckoutPullRequestIntoThread
       ? { onCheckoutPullRequestRequest: openPullRequestDialog }
       : {}),
   };
+  const mateComposerStatusRow = composerStatusTarget ? (
+    <div
+      ref={composerStatusRowRef}
+      data-chat-composer-status-row=""
+      className="flex min-w-0 items-center gap-1 overflow-hidden"
+    >
+      <div className="flex shrink-0 items-center gap-2">{composerPickerControls}</div>
+      <RuntimeUsageControls {...runtimeUsageControlsProps} className="shrink-0" />
+    </div>
+  ) : null;
   const showEmptyLandingBranchToolbar =
     isCenteredEmptyLanding && activeProject?.kind === "project" && !isHomeChatContainer;
-  // Temporary is chosen while starting a chat. Draft metadata covers local reloads;
-  // the in-memory marker keeps the badge + auto-delete alive through promotion.
   const isThreadTemporary = draftThread?.isTemporary === true || hasTemporaryThreadMarker;
   const toggleDraftTemporary = () => {
     const next = !isThreadTemporary;
@@ -10556,13 +6505,18 @@ export default function ChatView({
   const showEmptyLandingProjectPicker =
     isCenteredEmptyLanding && isLocalDraftThread && activeProject?.kind === "project";
   const showContainerChatWorkspacePicker =
-    isEmptyChatLanding && (isHomeChatContainer || isStudioContainer);
+    isEmptyChatLanding && (isHomeChatContainer || isGroupContainer);
   const emptyLandingProjectChip =
     !showContainerChatWorkspacePicker &&
     !showEmptyLandingProjectPicker &&
     activeProjectDisplayName ? (
-      <span className="inline-flex min-w-0 max-w-56 shrink items-center gap-2 overflow-hidden rounded-md px-2 py-1 text-[length:var(--app-font-size-ui-sm,11px)] font-normal text-[var(--color-text-foreground-secondary)] sm:max-w-64">
-        <FolderClosed className="size-3.5 shrink-0" />
+      <span
+        className={cn(
+          "inline-flex min-w-0 max-w-56 shrink items-center gap-2 overflow-hidden rounded-full px-2 py-1 sm:max-w-64",
+          COMPOSER_TOOLBAR_TRIGGER_TEXT_CLASS_NAME,
+        )}
+      >
+        <FolderIcon className="size-3.5 shrink-0" />
         <span className="min-w-0 truncate">{activeProjectDisplayName}</span>
       </span>
     ) : null;
@@ -10574,31 +6528,25 @@ export default function ChatView({
       showEmptyLandingBranchToolbar);
   const emptyLandingControls = showEmptyLandingControls ? (
     <div
-      className={cn(
-        // Full-width tray under the composer that reads as UNITED but not fused: it carries extra
-        // top height (pt-6) and is pulled up by that amount (-mt-5 = 20px, just past the
-        // --composer-radius ~19px corner). That hidden top slice sits BEHIND the composer's rounded
-        // bottom corners (z-0), so its tint fills those corner notches and its straight full-width
-        // top edge stays covered by the composer's solid sides — no gap/poke at the sides. The
-        // composer keeps its own rounded shape; the tray keeps its tint + rounded bottom.
-        "chat-composer-shell relative z-0 -mt-5 flex min-h-8 min-w-0 flex-nowrap items-center gap-x-1.5 overflow-hidden !rounded-t-none !rounded-b-[var(--composer-radius)] bg-[color-mix(in_srgb,var(--color-background-elevated-secondary)_76%,var(--color-background-surface)_24%)] px-2 pb-1.5 pt-6 transition-colors duration-150 ease-out motion-reduce:transition-none sm:min-h-7",
-        COMPOSER_COLUMN_FRAME_CLASS_NAME,
-      )}
+      data-empty-landing-controls="true"
+      className="@container flex min-h-8 w-full min-w-0 flex-nowrap items-center gap-x-1.5 overflow-hidden px-1 pb-1 pt-0.5 sm:min-h-7"
     >
+      {isLocalDraftThread ? <NewChatComputerPicker /> : null}
       {showContainerChatWorkspacePicker ? (
         <ProjectPicker
           align="start"
           side="top"
-          triggerClassName="h-7 py-1"
+          triggerVariant="ghost"
+          triggerClassName={COMPOSER_TOOLBAR_CHIP_TRIGGER_CLASS_NAME}
           showResetToHome={Boolean(
-            isStudioContainer ? resolvedThreadWorkingDirectory : resolvedThreadWorktreePath,
+            isGroupContainer ? resolvedThreadWorkingDirectory : resolvedThreadWorktreePath,
           )}
           selectedWorkspaceRoot={
-            isStudioContainer ? resolvedThreadWorkingDirectory : resolvedThreadWorktreePath
+            isGroupContainer ? resolvedThreadWorkingDirectory : resolvedThreadWorktreePath
           }
           onSelectWorkspaceRoot={handleSelectWorkspaceRoot}
           onResetToHome={handleResetWorkspaceToHome}
-          {...(!isStudioContainer
+          {...(!isGroupContainer
             ? {
                 onSelectProject: handleSelectProjectForEmptyDraft,
                 onCreateProjectFromPath: handleCreateProjectFromPickerPath,
@@ -10609,7 +6557,8 @@ export default function ChatView({
         <ProjectPicker
           align="start"
           side="top"
-          triggerClassName="h-7 py-1"
+          triggerVariant="ghost"
+          triggerClassName={COMPOSER_TOOLBAR_CHIP_TRIGGER_CLASS_NAME}
           selectionMode="project"
           selectedProjectId={activeProject.id}
           selectedWorkspaceRoot={activeProject.cwd}
@@ -10621,7 +6570,6 @@ export default function ChatView({
       ) : (
         emptyLandingProjectChip
       )}
-      {/* Reserve the Local/branch slot so project selection fades controls in without resizing. */}
       <div
         aria-hidden={showEmptyLandingBranchToolbar ? undefined : true}
         className={cn(
@@ -10648,19 +6596,41 @@ export default function ChatView({
           onClick={toggleDraftTemporary}
           title={
             isThreadTemporary
-              ? "Temporary chat — deleted when you leave. Click to keep it."
-              : "Make this a temporary chat (deleted when you leave)"
+              ? t("chat:temporaryChat_tooltipKeep")
+              : t("chat:temporaryChat_tooltipMake")
           }
-          aria-label="Temporary chat"
+          aria-label={t("chat:temporaryChat_ariaLabel")}
           className={cn(
-            "ml-auto shrink-0 gap-1.5 whitespace-nowrap px-2 text-[length:var(--app-font-size-ui-sm,11px)] font-normal transition-colors sm:px-2.5",
-            isThreadTemporary
-              ? "text-[var(--color-text-accent)] hover:bg-[var(--color-background-button-secondary-hover)] hover:text-[var(--color-text-accent)]"
-              : "text-[var(--color-text-foreground-secondary)] hover:bg-[var(--color-background-button-secondary-hover)] hover:text-[var(--color-text-foreground)]",
+            "ml-auto shrink-0 gap-1.5 whitespace-nowrap px-2 sm:px-2.5",
+            COMPOSER_TOOLBAR_CAPSULE_HOVER_CLASS_NAME,
+            COMPOSER_TOOLBAR_TRIGGER_TEXT_CLASS_NAME,
+            isThreadTemporary && "!text-[var(--color-text-accent)]",
           )}
         >
           <TemporaryThreadIcon className="size-3.5" />
-          <span className="sr-only sm:not-sr-only">Temporary</span>
+          <span className="sr-only sm:not-sr-only">{t("chat:temporaryChat_label")}</span>
+        </Button>
+      ) : null}
+      {showEmptyLandingBranchToolbar && (isGitRepo || envMode === "worktree") ? (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          role="checkbox"
+          aria-checked={envMode === "worktree"}
+          data-slot="checkbox"
+          onClick={() => onEnvModeChange(envMode === "worktree" ? "local" : "worktree")}
+          className={cn(
+            "shrink-0 gap-1.5 whitespace-nowrap px-2 sm:px-2.5 [:hover,[data-pressed]]:bg-transparent data-pressed:bg-transparent",
+            COMPOSER_TOOLBAR_TRIGGER_TEXT_CLASS_NAME,
+          )}
+        >
+          {t("common:worktreeMode_worktree")}
+          {envMode === "worktree" ? (
+            <CheckboxCheckedIcon className="size-4" />
+          ) : (
+            <CheckboxUncheckedIcon className={cn("size-4", COMPOSER_PLACEHOLDER_TEXT_CLASS_NAME)} />
+          )}
         </Button>
       ) : null}
     </div>
@@ -10671,8 +6641,14 @@ export default function ChatView({
     activeThread.id,
   ).map((definition) => ({ definition }));
 
-  // Shared inputs for both Environment panel surfaces (the header Popover when the dock is
-  // open, and the docked right column when it is closed) so the two never drift.
+  // Read from the two inputs, not the thread object, so the list keeps its identity while the thread streams.
+  const environmentSidechats = activeThreadIsSidechat
+    ? null
+    : sourceThreadSidechats.map((sidechat) => ({
+        id: sidechat.id,
+        title: sidechat.title,
+        expiredAt: sidechat.sidechatExpiredAt ?? null,
+      }));
   const environmentPanelProps: Omit<EnvironmentPanelProps, "open" | "variant"> = {
     gitCwd: threadWorkspaceCwd,
     openInTarget: threadWorkspaceCwd,
@@ -10683,95 +6659,223 @@ export default function ChatView({
     availableEditors,
     activeThreadId: activeThread.id,
     activeProvider: activeThread.session?.provider ?? activeThread.modelSelection.provider,
-    isStudioChat: isStudioContainer,
-    studioFolderPath: isStudioContainer ? resolvedThreadWorkingDirectory : null,
+    activeProviderInstanceId: quotaInstanceId,
+    rateLimitStatus: enabledRateLimitStatus,
+    checkpointBaselineUnavailable:
+      environmentEnabled &&
+      Boolean(activeLatestTurnId) &&
+      (activeThread.turnDiffSummaries.some(
+        (summary) => summary.turnId === activeLatestTurnId && summary.status === "missing",
+      ) ||
+        threadActivities.some((activity) => {
+          if (!isMissingCheckpointBaselineActivity(activity)) return false;
+          if (activity.turnId === activeLatestTurnId) return true;
+          const payload = activity.payload;
+          return (
+            activity.turnId === null &&
+            payload !== null &&
+            typeof payload === "object" &&
+            "messageId" in payload &&
+            activeThread.messages.some(
+              (message) =>
+                message.id === payload.messageId && message.turnId === activeLatestTurnId,
+            )
+          );
+        })),
+    isGroupChat: isGroupContainer,
+    groupFolderPath: isGroupContainer ? resolvedThreadWorkingDirectory : null,
     showGitActions,
     diffOpen: resolvedDiffOpen,
     threadAutomations: threadAutomationItems,
+    sidechats: environmentSidechats,
+    subagentRoster,
     diffDisabledReason,
     diffTotals: repoDiffTotals,
-    branchToolbar: branchToolbarProps,
+    branchToolbar: activeThreadIsSidechat ? null : branchToolbarProps,
     recap: threadRecap,
     pinnedMessages,
-    threadMarkers,
     pinnedMessageTextById,
-    markerMessageTextById,
     notes: threadNotes,
     activeProjectId,
     projectInstructions,
     canCopyProjectInstructionsToNotes: !isLocalDraftThread,
-    onProjectInstructionsChange: setProjectInstructions,
+    onProjectInstructionsChange: serverProjectInstructions.serverBacked
+      ? serverProjectInstructions.onChange
+      : setProjectInstructions,
     onCopyProjectInstructionsToNotes: handleCopyProjectInstructionsToNotes,
     onToggleDiff,
-    onOpenAutomation: openAutomationEditDialog,
+    onOpenAutomation: (definition: AutomationDefinition) => onOpenAutomation(definition.id),
     onOpenGithubRepository: openBrowserUrl,
+    onOpenThread: openHubThread,
     onJumpToPinnedMessage: handleJumpToPinnedMessage,
     onTogglePinnedMessageDone: handleTogglePinnedMessageDone,
     onUnpinMessage: handleUnpinMessage,
     onRenamePinnedMessage: handleRenamePinnedMessage,
-    onJumpToThreadMarker: handleJumpToThreadMarker,
-    onToggleThreadMarkerDone: handleToggleThreadMarkerDone,
-    onRemoveThreadMarker: handleRemoveThreadMarker,
-    onRenameThreadMarker: handleRenameThreadMarker,
     onNotesChange: handleNotesChange,
     onOpenEditorView: viewModeAction?.onClick ?? null,
+    ...(activeProjectScripts !== undefined
+      ? {
+          projectActions: {
+            scripts: activeProjectScripts,
+            onRunScript: onRunProjectScriptFromHeader,
+            onAddScript: saveProjectScript,
+            onUpdateScript: updateProjectScript,
+            onDeleteScript: deleteProjectScript,
+          },
+        }
+      : {}),
     onClose: closeEnvironmentPanelAfterAction,
     onRegisterCommitAndPushTrigger,
   };
-  // Full-width single chat: overlay plus transcript/composer inset. Floating overlay when the
-  // column is already narrow — right dock open or a split pane (same as header compact mode).
-  // Terminal surfaces always float so opening Environment never resizes the terminal workspace.
-  const environmentAppliesContentInset = environmentPanelVisible && !environmentUsesFloatingOverlay;
-  const environmentOverlayVariant = environmentUsesFloatingOverlay ? "floating" : "docked";
-  const environmentHeaderState = environmentEnabled
-    ? {
-        open: environmentPanelVisible,
-        onOpenChange: setEnvironmentPanelOpenPreference,
-      }
-    : null;
-
+  const previewReservesInset =
+    !isEmbed &&
+    environmentOverlayVariant === "docked" &&
+    settings.autoOpenComputerPane &&
+    previewSession?.phase === "live" &&
+    (previewLayout?.hasFrame === true || previewLayout?.hasVisibleStatus === true) &&
+    previewLayout?.floating !== true;
+  const previewInsetPx = previewReservesInset
+    ? Math.min(previewLayout?.width ?? previewBudgetPx, previewBudgetPx) + 24
+    : 0;
+  const contentInsetRightPx =
+    environmentInsetPx + previewInsetPx > 0 ? environmentInsetPx + previewInsetPx : undefined;
+  const environmentHeaderState =
+    environmentEnabled && !isEmbed
+      ? {
+          open: environmentPanelVisibleEffective,
+          attention: enabledRateLimitStatus !== null,
+          onOpenChange: setEnvironmentFromAuxiliary,
+        }
+      : null;
+  const projectHeaderState =
+    projectPanelEnabled && !isEmbed
+      ? {
+          open: projectPanelVisible,
+          onOpenChange: (open: boolean) => {
+            libraryReturnHub.current = null;
+            if (open) setActivityVisit((visit) => visit + 1);
+            setProjectFromAuxiliary(open);
+          },
+          attention: attentionCount > 0,
+          attentionCount,
+        }
+      : null;
+  const libraryHeaderState =
+    projectPanelEnabled && !isEmbed
+      ? {
+          open: libraryPanelVisible,
+          onOpenChange: (open: boolean) => {
+            libraryReturnHub.current = null;
+            setLibraryFromAuxiliary(open);
+          },
+        }
+      : null;
   const showComposerLiveChangesHeader = latestTurnLive && activeTurnLiveDiffState.hasChanges;
   const showComposerActiveTaskListCard = Boolean(activeTaskList && !planSidebarOpen);
-  const showComposerWorkflowRunCard = workflowRunState !== null;
-  const showComposerSubagentStrip = composerSubagentStripItems.length > 0;
-  // The workflow card already lists its run and member agents, so the generic
-  // "N background agents" footer only counts tasks outside the workflow.
+  const activeThreadGoalText = activeThread?.goal?.trim() ?? "";
+  const showComposerComputerControlEffortHint = shouldShowComputerControlEffortHint({
+    enableComputerControl,
+    computerControlAvailable,
+    dismissed: settings.dismissedComputerControlEffortHint,
+    provider: selectedProvider,
+    traits: composerTraitSelection,
+  });
+  const startReplacementSidechat = () => {
+    if (!activeThread) return;
+    const standalone = isStandaloneSidechatThread(activeThread);
+    const creatorHostId = standalone ? activeThread.id : activeThread.sidechatSourceThreadId;
+    if (!creatorHostId) return;
+    void waitForSidechatCreator(creatorHostId)
+      .then((createSidechat) => {
+        if (!createSidechat) {
+          toastManager.add({
+            type: "warning",
+            title: t("chat:sideChatIsUnavailable"),
+            description: standalone
+              ? t("chat:openTheItemInCodeReviewBeforeStartingA")
+              : t("chat:openTheParentChatBeforeStartingAReplacementSide"),
+          });
+          return;
+        }
+        return createSidechat();
+      })
+      .catch((error) => {
+        toastManager.add({
+          type: "error",
+          title: t("chat:couldNotStartSideChat2"),
+          description:
+            error instanceof Error
+              ? error.message
+              : t("chat:anErrorOccurredWhileCreatingTheSideChat"),
+        });
+      });
+  };
   const composerBackgroundTaskCount = workflowRunState
-    ? (activeBackgroundTasks?.taskIds.filter((taskId) => !workflowRunState.taskIds.includes(taskId))
-        .length ?? 0)
+    ? countTaskIdsOutside(activeBackgroundTasks?.taskIds, workflowRunState.taskIds)
     : (activeBackgroundTasks?.activeCount ?? 0);
 
-  // Composer layout keeps the task list and footer actions in one render path so
-  // follow-up prompts and normal chat mode stay visually in sync.
-  const renderActiveTaskListCard = (attachedToPrevious: boolean) =>
-    activeTaskList && showComposerActiveTaskListCard ? (
-      <ComposerActiveTaskListCard
-        activeTaskList={activeTaskList}
-        backgroundTaskCount={composerBackgroundTaskCount}
-        compact={activeTaskListCompact}
-        onCompactChange={setActiveTaskListCompact}
-        onOpenSidebar={() => setPlanSidebarOpen(true)}
-        attachedToPrevious={attachedToPrevious}
-      />
+  const composerStatusRow =
+    composerStatusBelow && !composerStatusInBar ? (
+      <div
+        ref={composerStatusRowRef}
+        data-chat-composer-status-row=""
+        className="@container flex min-h-8 w-full min-w-0 flex-wrap items-center gap-1 px-0.5 pb-0.5 pt-1"
+      >
+        {/* Lattice sets the permission mode from its own Agent header. */}
+        {isEmbed ? null : (
+          <RuntimeUsageControls {...runtimeUsageControlsProps} className="shrink-0" />
+        )}
+        <div className="ml-auto flex min-w-0 shrink items-center gap-2 pr-0.5">
+          {composerPickerControls}
+          {composerContextMeter ? <span className="ms-1 flex">{composerContextMeter}</span> : null}
+        </div>
+      </div>
     ) : null;
 
-  const composerSection =
-    secondaryChromeReady && shouldRenderChatPaneContent ? (
-      <div
-        className={cn(isCenteredEmptyLanding ? "w-full overflow-visible" : "contents")}
-        data-empty-landing-composer-block={isCenteredEmptyLanding ? "true" : undefined}
+  const composerSection = shouldRenderChatPaneContent ? (
+    <div
+      className={cn(isCenteredEmptyLanding ? "w-full overflow-visible" : "contents")}
+      data-chat-composer-slot=""
+      data-empty-landing-composer-block={isCenteredEmptyLanding ? "true" : undefined}
+    >
+      <form
+        ref={composerFormRef}
+        onSubmit={onSend}
+        className="relative z-10 w-full overflow-visible"
+        data-chat-composer-form="true"
+        data-composer-tray-host={composerStatusInBar ? undefined : ""}
+        data-chat-pane-scope={paneScopeId}
       >
-        <form
-          ref={composerFormRef}
-          onSubmit={onSend}
-          className="relative z-10 w-full overflow-visible"
-          data-chat-composer-form="true"
-          data-chat-pane-scope={paneScopeId}
-        >
-          <ComposerColumnFrame>
-            {/* A bare wrapper keeps the normal-flow panels' -mb-px seam onto the input shell
-                via margin collapse. */}
-            <div>
+        <ComposerFileInput
+          ref={composerFileInputRef}
+          onAddAttachments={(files) => {
+            addComposerAttachments(files);
+            scheduleComposerFocus();
+          }}
+        />
+        <ComposerColumnFrame>
+          <div>
+            {isEmbed ? (
+              <ComposerLatticeContextBar
+                onClearSelection={clearLiveLatticeHostSelection}
+                onHeightChange={setLatticeContextBarHeightPx}
+                onLayerChange={setLatticeContextBarLayer}
+              />
+            ) : null}
+            {/* Activity above the input floats as capsules; only queued follow-ups keep
+                the stacked rail fused onto the input. */}
+            <ComposerCapsuleRow>
+              <ComposerTransportNotice />
+              <ComposerUsageLimitCapsules
+                {...usageLimitInputs}
+                // Environment → Usage carries the approaching-limit warning when it is shown.
+                // Lattice's embed has no Environment panel, so the warning stays here.
+                showWarning={!environmentPanelReachable && visibleActiveRateLimitStatus !== null}
+                cardOpen={usageLimitCardOpen}
+                onOpenCard={() => setCollapsedUsageLimitCardKey(null)}
+                onDismissWarning={dismissActiveRateLimitBanner}
+                onCancelRecovery={onInterruptFromStopControl}
+              />
               {showComposerLiveChangesHeader ? (
                 <ComposerLiveChangesHeader
                   fileCount={activeTurnLiveDiffState.fileCount}
@@ -10782,58 +6886,176 @@ export default function ChatView({
                   }
                 />
               ) : null}
-              {renderActiveTaskListCard(showComposerLiveChangesHeader)}
+              {activeTaskList && showComposerActiveTaskListCard ? (
+                <ComposerActiveTaskListCard
+                  activeTaskList={activeTaskList}
+                  backgroundTaskCount={composerBackgroundTaskCount}
+                  onOpenSidebar={() => setPlanSidebarOpen(true)}
+                />
+              ) : null}
               {workflowRunState ? (
-                <WorkflowRunCard
+                <WorkflowRunCapsule
                   workflowRun={workflowRunState}
-                  nowMs={workflowNowMs}
-                  compact={workflowRunCardCompact}
-                  onCompactChange={setWorkflowRunCardCompact}
-                  onOpenThread={onNavigateToThread}
+                  onOpenThread={openHubThread}
                   onStop={onStopWorkflowRun}
                   onPause={onPauseWorkflowRun}
                   onResume={onResumeWorkflowRun}
                   onDismiss={onDismissWorkflowRun}
-                  attachedToPrevious={
-                    showComposerLiveChangesHeader || showComposerActiveTaskListCard
-                  }
                 />
               ) : null}
-              {showComposerSubagentStrip ? (
-                <ComposerSubagentStrip
-                  items={composerSubagentStripItems}
-                  compact={subagentStripCompact}
-                  onCompactChange={setSubagentStripCompact}
-                  onOpenThread={onNavigateToThread}
-                  onBackgroundItem={onBackgroundSubagentStripItem}
-                  onStopItem={onStopSubagentStripItem}
-                  onStopAll={onStopAllSubagentStripItems}
-                  attachedToPrevious={
-                    showComposerLiveChangesHeader ||
-                    showComposerActiveTaskListCard ||
-                    showComposerWorkflowRunCard
-                  }
+              {activeThreadGoalText.length > 0 && activeThread ? (
+                <ComposerGoalHeader
+                  goal={activeThreadGoalText}
+                  goalStartedAt={activeThread.goalStartedAt}
+                  goalPausedAt={activeThread.goalPausedAt}
+                  canPause={isServerThread}
+                  onEdit={editThreadGoalInComposer}
+                  onSetPaused={async (paused) => {
+                    await setThreadGoalPaused(paused);
+                  }}
+                  onClear={clearThreadGoal}
                 />
               ) : null}
-              <ComposerQueuedHeader
-                queuedTurns={queuedComposerTurns}
-                onSteer={onSteerQueuedComposerTurn}
-                onRemove={removeQueuedComposerTurn}
-                onEdit={onEditQueuedComposerTurn}
-                cwd={threadWorkspaceCwd ?? undefined}
-                attachedToPrevious={
-                  showComposerLiveChangesHeader ||
-                  showComposerActiveTaskListCard ||
-                  showComposerWorkflowRunCard ||
-                  showComposerSubagentStrip
-                }
+              {runningAgents.count > 0 ? (
+                <ComposerRunningAgentsCapsule
+                  count={runningAgents.count}
+                  onShow={onShowRunningAgents}
+                />
+              ) : null}
+              {isServerThread ? (
+                <ComposerDelegatedThreadsCapsule
+                  creatorThreadId={activeThread.id}
+                  onOpenThread={openHubThread}
+                />
+              ) : null}
+              {showComposerComputerControlEffortHint ? (
+                <ComposerComputerControlEffortHint
+                  onApply={applyComputerControlEffortHint}
+                  onDismiss={dismissComputerControlEffortHint}
+                />
+              ) : null}
+              {showClaudeModelSwitchNote ? (
+                <ComposerTipRow
+                  icon={
+                    <RefreshCwIcon
+                      aria-hidden="true"
+                      className={COMPOSER_STACKED_PANEL_ICON_CLASS_NAME}
+                    />
+                  }
+                  message={
+                    selectedProvider !== "claudeAgent"
+                      ? t("chat:chatContextUsesTheNewProviderSAllowance")
+                      : switchesClaudeAccount
+                        ? t("lattice:chatContextUsesTheNewAccountSAllowance")
+                        : t("chat:nextReplyMayUseMoreClaudeAllowance")
+                  }
+                  onDismiss={() => setDismissedClaudeSwitchKey(claudeSwitchKey)}
+                  testId="composer-claude-model-switch-note"
+                />
+              ) : null}
+              <ComposerPullRequestAutoFixHint
+                threadId={threadId}
+                isServerThread={isServerThread}
+                pullRequest={branchPullRequestForBranch(
+                  branchPullRequestQuery.data,
+                  gitStatusQuery.data?.branch,
+                )}
+                isWorking={isWorking}
               />
-              {/* Pending approvals and AskUserQuestion prompts both render as a detached
-                  card floating just above the composer (padding gives the measured gap),
-                  instead of a banner fused into the composer surface. An approval takes
-                  precedence and suppresses the question card while one is active. */}
-              {activePendingApproval ? (
-                <div className="pb-2">
+              {!activePendingApproval &&
+              pendingUserInputs.length > 0 &&
+              activePendingUserInputKey !== null &&
+              !pendingQuestionOpen ? (
+                <ComposerCapsule
+                  icon={<CircleQuestionIcon aria-hidden="true" className="size-3.5 shrink-0" />}
+                  onClick={() => setCollapsedPendingUserInputKey(null)}
+                  ariaLabel={t("chat:composerPendingUserInputPanel_showQuestion")}
+                  title={activePendingQuestion?.question}
+                  contentDir="auto"
+                  testId="composer-pending-question-capsule"
+                >
+                  {activePendingQuestion?.question ??
+                    t("chat:composerPendingUserInputPanel_questionPending")}
+                </ComposerCapsule>
+              ) : null}
+            </ComposerCapsuleRow>
+            {visibleClaudeComposerNotice ? (
+              <ComposerClaudeNotice
+                notice={visibleClaudeComposerNotice}
+                onChangeModel={() => handleComposerModelEffortPickerOpenChange(true)}
+                onOpenProviderSettings={() => {
+                  // Inside Lattice the host opens Settings → Agent; in-frame routing would
+                  // replace the panel.
+                  if (!openEmbeddedProviderSettings()) openProviderAccountSettings();
+                }}
+                onSetPath={() => {
+                  if (!openEmbeddedProviderSettings(SETTINGS_TARGETS.providerBinaryPaths)) {
+                    openProviderAccountSettings();
+                  }
+                }}
+                onRecheck={() => refreshProviderStatuses({ explicit: true, silent: true })}
+                onDismiss={() => setDismissedClaudeNoticeKey(visibleClaudeComposerNotice.key)}
+              />
+            ) : null}
+            {isSidechatExpired ? (
+              <ExpiredSidechatNotice onStartNew={startReplacementSidechat} />
+            ) : null}
+            <ComposerQueuedHeader
+              queuedTurns={visibleQueuedComposerTurns}
+              onSteer={onSteerQueuedComposerTurn}
+              onRemove={removeQueuedComposerTurn}
+              onEdit={onEditQueuedComposerTurn}
+              pause={queuePause}
+              onResume={onResumeQueuedComposerTurns}
+              resumeDisabled={activeThread?.usageLimitRecovery != null}
+              onEditPaused={onEditPausedQueuedComposerTurn}
+              cwd={threadWorkspaceCwd ?? undefined}
+            />
+            {settledThreadBranchMismatch ? (
+              <div className="pb-2">
+                <ComposerBranchMismatchBanner {...settledThreadBranchMismatch} />
+              </div>
+            ) : null}
+            {composerReply ? (
+              <div className="pb-2">
+                <ComposerReplyNote reply={composerReply} />
+              </div>
+            ) : null}
+            {isCoordinatorConversation && activeThread ? (
+              renderHubApprovals ? (
+                renderHubApprovals({
+                  threadIds: hubApprovalThreadIds,
+                  hubProjectId: activeThread.projectId,
+                  coordinatorThreadId: activeThread.id,
+                  openWorkerThreadId: openHubWorkerThreadId ?? null,
+                  onOpenThread: openHubThread,
+                })
+              ) : (
+                <HubPendingApprovals
+                  visibleThreads={visibleHubThreads}
+                  threadIds={hubApprovalThreadIds}
+                  hubProjectId={activeThread.projectId}
+                  coordinatorThreadId={activeThread.id}
+                  openWorkerThreadId={openHubWorkerThreadId ?? null}
+                  onOpenThread={openHubThread}
+                />
+              )
+            ) : null}
+            {renderTranscript ? null : activePendingApproval ? (
+              <div className="pb-2">
+                {renderPendingApproval ? (
+                  renderPendingApproval({
+                    approval: activePendingApproval,
+                    pendingCount: pendingApprovals.length,
+                    isResponding: respondingRequestKeys.includes(
+                      pendingRequestInstanceKey(
+                        activePendingApproval.requestId,
+                        activePendingApproval.lifecycleGeneration,
+                      ),
+                    ),
+                    onRespond: onRespondToApproval,
+                  })
+                ) : (
                   <ComposerPendingApprovalPanel
                     approval={activePendingApproval}
                     pendingCount={pendingApprovals.length}
@@ -10844,453 +7066,383 @@ export default function ChatView({
                       ),
                     )}
                     onRespond={onRespondToApproval}
+                    ruleAction={approvalRuleAction}
                   />
-                </div>
-              ) : pendingUserInputs.length > 0 ? (
-                <div className="pb-2">
-                  <ComposerPendingUserInputPanel
-                    pendingUserInputs={pendingUserInputs}
-                    isResponding={activePendingIsResponding}
-                    answers={activePendingDraftAnswers}
-                    questionIndex={activePendingQuestionIndex}
-                    onToggleOption={onToggleActivePendingUserInputOption}
-                    onAdvance={onAdvanceActivePendingUserInput}
-                    onPrevious={onPreviousActivePendingUserInputQuestion}
-                    onCancel={onCancelActivePendingUserInput}
-                  />
-                </div>
-              ) : null}
-            </div>
+                )}
+              </div>
+            ) : pendingUserInputs.length > 0 && pendingQuestionOpen ? (
+              <div className="pb-2">
+                <ComposerPendingUserInputPanel
+                  pendingUserInputs={pendingUserInputs}
+                  submissionVersion={userInputSubmissionVersion}
+                  isResponding={activePendingIsResponding}
+                  answers={activePendingDraftAnswers}
+                  questionIndex={activePendingQuestionIndex}
+                  onToggleOption={onToggleActivePendingUserInputOption}
+                  onAdvance={onAdvanceActivePendingUserInput}
+                  onPrevious={onPreviousActivePendingUserInputQuestion}
+                  onCancel={onCancelActivePendingUserInput}
+                  onHide={() => setCollapsedPendingUserInputKey(activePendingUserInputKey)}
+                />
+              </div>
+            ) : null}
+            {usageLimitCardOpen ? (
+              <div className="pb-2">
+                <ComposerUsageLimitCard
+                  {...usageLimitInputs}
+                  provider={threadProvider}
+                  instanceId={quotaInstanceId}
+                  onCollapse={() => setCollapsedUsageLimitCardKey(activeUsageLimitCardKey)}
+                  onCancelRecovery={onInterruptFromStopControl}
+                  onChangeModel={() => handleModelPickerOpenChange(true)}
+                />
+              </div>
+            ) : null}
+            {activeThread?.claudeCacheReview &&
+            isClaudeCacheReviewPanelVisible(activeThread.claudeCacheReview) ? (
+              <div className="pb-2">
+                <ComposerClaudeCacheReviewPanel
+                  key={`${threadId}:${activeThread.claudeCacheReview.reviewId}`}
+                  review={activeThread.claudeCacheReview}
+                  compactDisabledReason={claudeCompactDisabledReason}
+                  isCompactionRequest={cacheReviewIsCompactionRequest}
+                  onRespond={onRespondToClaudeCacheReview}
+                />
+              </div>
+            ) : null}
+            {visibleBlockedProviderHandoff ? (
+              <ComposerBlockedHandoffNotice
+                key={visibleBlockedProviderHandoff.activityId}
+                blocked={visibleBlockedProviderHandoff}
+                onStopTasksAndSwitch={onStopTasksAndSwitchProvider}
+                onDismiss={() =>
+                  setDismissedBlockedHandoffId(visibleBlockedProviderHandoff.activityId)
+                }
+              />
+            ) : null}
+            {expiredQuestionDrafts[0] &&
+            pendingUserInputs.length === 0 &&
+            !activePendingApproval ? (
+              <ComposerExpiredUserInputNotice
+                threadId={threadId}
+                requestKey={expiredQuestionDrafts[0][0]}
+                draft={expiredQuestionDrafts[0][1]}
+                onRestore={(nextPrompt) => {
+                  promptRef.current = nextPrompt;
+                  setComposerCursor(collapseExpandedComposerCursor(nextPrompt, nextPrompt.length));
+                  scheduleComposerFocus();
+                }}
+              />
+            ) : null}
+          </div>
+          <div
+            className={cn(
+              COMPOSER_INPUT_SHELL_CLASS_NAME,
+              composerProviderState.composerFrameClassName,
+              composerOverlayOpen && !isComposerApprovalState && "overflow-visible",
+              isSidechatExpired && "pointer-events-none opacity-60",
+              isThreadDragOverComposer && "ring-1 ring-info/65",
+            )}
+            aria-disabled={isSidechatExpired}
+            data-composer-tray={composerStatusInBar ? undefined : ""}
+            data-composer-layout={composerSingleRow ? "row" : undefined}
+            {...threadMentionDropzoneProps}
+          >
+            {emptyLandingControls}
             <div
+              data-chat-composer-surface=""
               className={cn(
-                COMPOSER_INPUT_SHELL_CLASS_NAME,
-                composerProviderState.composerFrameClassName,
-                composerMenuOpen && !isComposerApprovalState && "overflow-visible",
+                COMPOSER_INPUT_SURFACE_CLASS_NAME,
+                composerProviderState.composerSurfaceClassName,
+                composerSingleRow && COMPOSER_SINGLE_ROW_SURFACE_CLASS_NAME,
+                composerOverlayOpen && !isComposerApprovalState && "overflow-visible",
               )}
             >
+              <ComposerInputBanners
+                roundedTopReset={false}
+                planFollowUp={
+                  !activePendingApproval &&
+                  pendingUserInputs.length === 0 &&
+                  showPlanFollowUpPrompt &&
+                  activeProposedPlan
+                    ? {
+                        id: activeProposedPlan.id,
+                        title: proposedPlanTitle(activeProposedPlan.planMarkdown) ?? null,
+                      }
+                    : null
+                }
+                automationSetup={
+                  !activePendingApproval &&
+                  pendingUserInputs.length === 0 &&
+                  pendingAutomationConversation &&
+                  pendingAutomationConversation.threadId === threadId
+                    ? { onCancel: cancelAutomationConversation }
+                    : null
+                }
+                snooze={
+                  serverThread?.snoozedUntil != null && serverThread.archivedAt == null
+                    ? {
+                        snoozedUntil: serverThread.snoozedUntil,
+                        onReturnNow: () => void dispatchThreadSnoozedUntil(serverThread.id, null),
+                        onReschedule: (duration) =>
+                          void dispatchThreadSnoozedUntil(
+                            serverThread.id,
+                            resolveSnoozeDeadline(duration, Date.now()).toISOString(),
+                          ),
+                      }
+                    : null
+                }
+              />
               <div
                 className={cn(
-                  COMPOSER_INPUT_SURFACE_CLASS_NAME,
-                  composerProviderState.composerSurfaceClassName,
-                  composerMenuOpen && !isComposerApprovalState && "overflow-visible",
+                  composerSingleRow
+                    ? COMPOSER_SINGLE_ROW_EDITOR_CLASS_NAME
+                    : COMPOSER_EDITOR_PADDING_CLASS_NAME,
+                  composerSingleRow && (isVoiceRecording || isVoiceTranscribing) && "hidden",
+                  composerOverlayOpen && !isComposerApprovalState && "overflow-visible",
                 )}
               >
-                <ComposerInputBanners
-                  roundedTopReset={false}
-                  planFollowUp={
-                    !activePendingApproval &&
-                    pendingUserInputs.length === 0 &&
-                    showPlanFollowUpPrompt &&
-                    activeProposedPlan
+                {composerOverlayOpen && !isComposerApprovalState ? (
+                  <div
+                    ref={setComposerMenuLayer}
+                    className={COMPOSER_COMMAND_MENU_FLOATING_WRAPPER_CLASS_NAME}
+                  >
+                    {composerExtrasPanelOpen ? (
+                      <ComposerExtrasPanel
+                        attachmentsOnly={isEmbed}
+                        panelId={COMPOSER_EXTRAS_PANEL_ID}
+                        interactionMode={interactionMode}
+                        supportsFastMode={composerTraitSelection.caps.supportsFastMode}
+                        fastModeEnabled={composerTraitSelection.fastModeEnabled}
+                        threadId={threadId}
+                        onChooseFiles={() => composerFileInputRef.current?.click()}
+                        onToggleFastMode={toggleFastMode}
+                        onInteractionModeChange={handleInteractionModeChange}
+                        onInsertGoal={insertGoalSlashCommandInComposer}
+                        onClose={() => {
+                          setIsComposerExtrasPanelOpen(false);
+                          scheduleComposerFocus();
+                        }}
+                      />
+                    ) : isLocalFolderBrowserOpen ? (
+                      <ComposerLocalDirectoryMenu
+                        mentionQuery={mentionTriggerQuery}
+                        rootLabel={
+                          localFolderBrowseRootPath ?? t("lattice:localFoldersUnavailable")
+                        }
+                        homeDir={serverConfigQuery.data?.homeDir ?? null}
+                        onSelectEntry={(absolutePath) =>
+                          handleSelectLocalDirectoryMention(absolutePath)
+                        }
+                        onNavigateFolder={handleNavigateLocalFolder}
+                        handleRef={localDirectoryMenuRef}
+                      />
+                    ) : (
+                      <ComposerCommandMenu
+                        items={composerMenuItems}
+                        resolvedTheme={resolvedTheme}
+                        isLoading={isComposerMenuLoading}
+                        triggerKind={
+                          composerCommandPicker !== null
+                            ? "slash-command"
+                            : effectiveComposerTriggerKind
+                        }
+                        activeItemId={activeComposerMenuItem?.id ?? null}
+                        onHighlightedItemChange={onComposerMenuItemHighlighted}
+                        onSelect={onSelectComposerItem}
+                      />
+                    )}
+                  </div>
+                ) : null}
+                {!isComposerApprovalState &&
+                  pendingUserInputs.length === 0 &&
+                  isPreparingComposerImages && (
+                    <div
+                      className="flex items-center gap-1.5 px-1 text-ui leading-snug text-muted-foreground"
+                      role="status"
+                    >
+                      <LoaderCircleIcon className="size-3.5 animate-spin" />
+                      {pendingComposerImageCount === 1
+                        ? t("lattice:optimizingImage")
+                        : t("lattice:optimizingImages")}
+                    </div>
+                  )}
+                {!isComposerApprovalState &&
+                  pendingUserInputs.length === 0 &&
+                  (canvasSelectionCard !== null ||
+                    composerAssistantSelections.length > 0 ||
+                    composerBrowserAnnotations.length > 0 ||
+                    composerFileComments.length > 0 ||
+                    composerPastedTexts.length > 0 ||
+                    composerPullRequestContexts.length > 0 ||
+                    composerFiles.length > 0 ||
+                    composerImages.length > 0 ||
+                    durablyPersistedComposerImageIds.length > 0) && (
+                    <ComposerReferenceAttachments
+                      leadingAttachment={
+                        canvasSelectionCard ? (
+                          <CanvasSelectionCard card={canvasSelectionCard} />
+                        ) : null
+                      }
+                      assistantSelections={composerAssistantSelections}
+                      browserAnnotations={composerBrowserAnnotations}
+                      fileComments={composerFileComments}
+                      pastedTexts={composerPastedTexts}
+                      pullRequestContexts={composerPullRequestContexts}
+                      files={composerFiles}
+                      images={composerImages}
+                      persistedImages={durablyPersistedComposerImageIds}
+                      nonPersistedImageIdSet={nonPersistedComposerImageIdSet}
+                      onExpandImage={setExpandedImage}
+                      onRemoveAssistantSelections={clearComposerAssistantSelectionsFromDraft}
+                      onRemoveBrowserAnnotation={removeComposerBrowserAnnotationFromDraft}
+                      onRemoveFileComments={clearComposerFileCommentsFromDraft}
+                      onRemovePastedText={removeComposerPastedTextFromDraft}
+                      onShowPastedTextInField={showComposerPastedTextInField}
+                      onRemovePullRequestContext={removeComposerPullRequestContextFromDraft}
+                      onRemoveFile={removeComposerFile}
+                      onRemoveImage={removeComposerImage}
+                    />
+                  )}
+                <ComposerPromptEditor
+                  key={threadId}
+                  ref={composerEditorRef}
+                  value={
+                    isComposerApprovalState
+                      ? ""
+                      : activePendingProgress
+                        ? activePendingProgress.customAnswer
+                        : prompt
+                  }
+                  cursor={composerCursor}
+                  terminalContexts={
+                    !isComposerApprovalState && pendingUserInputs.length === 0
+                      ? composerTerminalContexts
+                      : []
+                  }
+                  mentionReferences={selectedComposerMentions}
+                  onRemoveTerminalContext={removeComposerTerminalContextFromDraft}
+                  onChange={handlePromptChange}
+                  onCommandKeyDown={handleComposerCommandKey}
+                  onPaste={handleComposerPaste}
+                  {...(canCollapsePastedTextToDraft
+                    ? { onCollapsePastedText: handleCollapsePastedText }
+                    : {})}
+                  placeholder={
+                    isNativeSubagentMessagingUnavailable
+                      ? t("chat:subagentReadOnly")
+                      : shouldShowResolveApprovalPlaceholder({
+                            isComposerApprovalState,
+                            isMateChat,
+                          })
+                        ? t("chat:placeholder_resolveApproval")
+                        : activePendingProgress
+                          ? activePendingProgress.activeQuestion?.allowCustomAnswer === false
+                            ? ""
+                            : activePendingProgress.activeQuestion?.options.length === 0
+                              ? t("chat:placeholder_typeAnswer")
+                              : t("chat:orTypeYourOwnAnswer")
+                          : showPlanFollowUpPrompt && activeProposedPlan
+                            ? t("chat:placeholder_refinePlan")
+                            : activeThread?.parentThreadId
+                              ? t("chat:messageThisSubagent")
+                              : (hasLiveTurn || steerInFlight) && !isMateChat
+                                ? t("chat:placeholder_followUp")
+                                : standaloneSidechatContext
+                                  ? standaloneSidechatItemNoun === "issue"
+                                    ? t("lattice:askAboutThisIssue")
+                                    : t("lattice:askAboutThisPullRequest")
+                                  : isEmbed
+                                    ? t("lattice:doAnythingInLattice")
+                                    : (composerPlaceholder ?? t("chat:doAnythingInSynara"))
+                  }
+                  prediction={composerPrediction.ghost}
+                  disabled={
+                    isComposerEditorDisabled ||
+                    activePendingProgress?.activeQuestion?.allowCustomAnswer === false
+                  }
+                  singleLine={composerSingleRow}
+                />
+              </div>
+              {activePendingApproval && !renderTranscript ? null : (
+                <ChatComposerFooter
+                  layout={composerSingleRow ? "row" : "block"}
+                  isComposerFooterCompact={isComposerFooterCompact}
+                  leadingControls={
+                    composerStatusBelow
+                      ? composerExtrasTrigger
+                      : relocateComposerLeadingControls
+                        ? null
+                        : renderComposerLeadingControls({ iconOnly: false })
+                  }
+                  composerPickerControls={composerStatusBelow ? null : composerPickerControls}
+                  contextMeter={composerStatusBelow ? null : composerContextMeter}
+                  interactionMode={interactionMode}
+                  resetInteractionMode={handleResetInteractionMode}
+                  sidebarAction={
+                    activeTaskList || sidebarProposedPlan || planSidebarOpen
                       ? {
-                          id: activeProposedPlan.id,
-                          title: proposedPlanTitle(activeProposedPlan.planMarkdown) ?? null,
+                          title: planSidebarToggleTitle,
+                          label: planSidebarToggleLabel,
+                          onClick: togglePlanSidebar,
                         }
                       : null
                   }
-                  automationSetup={
-                    !activePendingApproval &&
-                    pendingUserInputs.length === 0 &&
-                    pendingAutomationConversation &&
-                    pendingAutomationConversation.threadId === threadId
-                      ? { onCancel: cancelAutomationConversation }
+                  voice={{
+                    enabled: showVoiceNotesControl,
+                    recording: isVoiceRecording,
+                    starting: isVoiceStarting,
+                    waitingForAudio: isVoiceWaitingForAudio,
+                    transcribing: isVoiceTranscribing,
+                    durationLabel: voiceRecordingDurationLabel,
+                    waveformLevels: voiceWaveformLevels,
+                    onCancel: cancelComposerVoiceRecording,
+                    onSubmit: submitComposerVoiceRecording,
+                    onToggle: toggleComposerVoiceRecording,
+                  }}
+                  pendingInput={
+                    activePendingProgress
+                      ? {
+                          progress: activePendingProgress,
+                          responding: activePendingIsResponding,
+                          answersComplete: Boolean(activePendingResolvedAnswers),
+                        }
                       : null
                   }
+                  submission={{
+                    phase,
+                    steerInFlight,
+                    recoveryStopAvailable: isProviderDeliveryBlockDetail(activeThread?.error),
+                    usageLimitStopAvailable:
+                      activeThread?.usageLimitRecovery != null && phase !== "running",
+                    busy: isSendBusy,
+                    connecting: isConnecting,
+                    expired: isSidechatExpired || isNativeSubagentMessagingUnavailable,
+                    hasPendingCacheReview: activeThread?.claudeCacheReview != null,
+                    preparingImages: isPreparingComposerImages,
+                    preparingWorktree: isPreparingWorktree,
+                    hasContent: composerSendState.hasSendableContent,
+                    hasPendingUserInputs: pendingUserInputs.length > 0,
+                    showPlanFollowUp: showPlanFollowUpPrompt,
+                    hasPrompt: prompt.trim().length > 0,
+                    onInterrupt: onInterruptFromStopControl,
+                    onImplementInNewThread: onImplementPlanInNewThread,
+                    ...(isMateChat ? { sendsWhileRunning: true } : {}),
+                    ...(showComposerResume && !isMateChat
+                      ? { onResume: onResumeFromComposer }
+                      : {}),
+                  }}
                 />
-                <div
-                  className={cn(
-                    COMPOSER_EDITOR_PADDING_CLASS_NAME,
-                    composerMenuOpen && !isComposerApprovalState && "overflow-visible",
-                  )}
-                >
-                  {composerMenuOpen && !isComposerApprovalState ? (
-                    <div className={COMPOSER_COMMAND_MENU_FLOATING_WRAPPER_CLASS_NAME}>
-                      {isLocalFolderBrowserOpen ? (
-                        <ComposerLocalDirectoryMenu
-                          mentionQuery={mentionTriggerQuery}
-                          rootLabel={localFolderBrowseRootPath ?? "Local folders unavailable"}
-                          homeDir={serverConfigQuery.data?.homeDir ?? null}
-                          onSelectEntry={(absolutePath) =>
-                            handleSelectLocalDirectoryMention(absolutePath)
-                          }
-                          onNavigateFolder={handleNavigateLocalFolder}
-                          handleRef={localDirectoryMenuRef}
-                        />
-                      ) : (
-                        <ComposerCommandMenu
-                          items={composerMenuItems}
-                          resolvedTheme={resolvedTheme}
-                          isLoading={isComposerMenuLoading}
-                          triggerKind={
-                            composerCommandPicker !== null
-                              ? "slash-command"
-                              : effectiveComposerTriggerKind
-                          }
-                          activeItemId={activeComposerMenuItem?.id ?? null}
-                          onHighlightedItemChange={onComposerMenuItemHighlighted}
-                          onSelect={onSelectComposerItem}
-                        />
-                      )}
-                    </div>
-                  ) : null}
-                  {!isComposerApprovalState &&
-                    pendingUserInputs.length === 0 &&
-                    isPreparingComposerImages && (
-                      <div
-                        className="flex items-center gap-1.5 px-1 text-xs text-muted-foreground"
-                        role="status"
-                      >
-                        <LoaderCircleIcon className="size-3.5 animate-spin" />
-                        Optimizing {pendingComposerImageCount === 1 ? "image" : "images"}…
-                      </div>
-                    )}
-                  {!isComposerApprovalState &&
-                    pendingUserInputs.length === 0 &&
-                    (composerAssistantSelections.length > 0 ||
-                      composerBrowserAnnotations.length > 0 ||
-                      composerFileComments.length > 0 ||
-                      composerPastedTexts.length > 0 ||
-                      composerFiles.length > 0 ||
-                      composerImages.length > 0) && (
-                      <ComposerReferenceAttachments
-                        assistantSelections={composerAssistantSelections}
-                        browserAnnotations={composerBrowserAnnotations}
-                        fileComments={composerFileComments}
-                        pastedTexts={composerPastedTexts}
-                        files={composerFiles}
-                        images={composerImages}
-                        nonPersistedImageIdSet={nonPersistedComposerImageIdSet}
-                        onExpandImage={setExpandedImage}
-                        onRemoveAssistantSelections={clearComposerAssistantSelectionsFromDraft}
-                        onRemoveBrowserAnnotation={removeComposerBrowserAnnotationFromDraft}
-                        onRemoveFileComments={clearComposerFileCommentsFromDraft}
-                        onRemovePastedText={removeComposerPastedTextFromDraft}
-                        onShowPastedTextInField={showComposerPastedTextInField}
-                        onRemoveFile={removeComposerFile}
-                        onRemoveImage={removeComposerImage}
-                      />
-                    )}
-                  <ComposerPromptEditor
-                    ref={composerEditorRef}
-                    value={
-                      isComposerApprovalState
-                        ? ""
-                        : activePendingProgress
-                          ? activePendingProgress.customAnswer
-                          : prompt
-                    }
-                    cursor={composerCursor}
-                    terminalContexts={
-                      !isComposerApprovalState && pendingUserInputs.length === 0
-                        ? composerTerminalContexts
-                        : []
-                    }
-                    mentionReferences={selectedComposerMentions}
-                    onRemoveTerminalContext={removeComposerTerminalContextFromDraft}
-                    onChange={onPromptChange}
-                    onCommandKeyDown={onComposerCommandKey}
-                    onPaste={onComposerPaste}
-                    {...(canCollapsePastedTextToDraft
-                      ? { onCollapsePastedText: addPastedTextToDraft }
-                      : {})}
-                    placeholder={
-                      isComposerApprovalState
-                        ? "Resolve this approval request to continue"
-                        : activePendingProgress
-                          ? activePendingProgress.activeQuestion?.options.length === 0
-                            ? "Type your answer to continue"
-                            : "Type your own answer, or leave this blank to use the selected option"
-                          : showPlanFollowUpPrompt && activeProposedPlan
-                            ? "Add feedback to refine the plan, or leave this blank to implement it"
-                            : activeThread?.parentThreadId
-                              ? "Message this subagent while it works"
-                              : hasLiveTurn
-                                ? "Ask for follow-up changes"
-                                : phase === "disconnected"
-                                  ? "Ask for follow-up changes or attach images"
-                                  : "Ask anything, @tag files/folders, or use / to show available commands"
-                    }
-                    disabled={isComposerEditorDisabled}
-                  />
-                </div>
-                {/* Bottom toolbar — hidden while an approval takes over the composer,
-                    since the approve/decline actions live in the detached approval card
-                    floating above (see ComposerPendingApprovalPanel). */}
-                {activePendingApproval ? null : (
-                  <div
-                    data-chat-composer-footer="true"
-                    className={cn(
-                      "@container",
-                      COMPOSER_FOOTER_ROW_CLASS_NAME,
-                      isComposerFooterCompact
-                        ? "gap-1.5"
-                        : "flex-wrap gap-1.5 sm:flex-nowrap sm:gap-0",
-                    )}
-                  >
-                    <div
-                      data-chat-composer-leading="true"
-                      className={cn(
-                        "flex items-center",
-                        isVoiceRecording || isVoiceTranscribing
-                          ? "min-w-0 shrink-0 gap-1"
-                          : isComposerFooterCompact
-                            ? "min-w-0 flex-1 gap-1 overflow-hidden"
-                            : "min-w-0 flex-1 gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:min-w-max sm:overflow-visible",
-                      )}
-                    >
-                      {relocateComposerLeadingControls
-                        ? null
-                        : renderComposerLeadingControls({ iconOnly: false })}
-
-                      {!isVoiceRecording && !isVoiceTranscribing ? (
-                        <>
-                          {interactionMode === "plan" ? (
-                            <Button
-                              variant="ghost"
-                              className="shrink-0 whitespace-nowrap px-2 text-[length:var(--app-font-size-ui-sm,11px)] sm:text-[length:var(--app-font-size-ui-sm,11px)] font-normal text-[var(--color-text-foreground-secondary)] hover:bg-[var(--color-background-button-secondary-hover)] hover:text-[var(--color-text-foreground)] sm:px-3"
-                              size="sm"
-                              type="button"
-                              onClick={toggleInteractionMode}
-                              title="Plan mode — click to return to normal build mode"
-                            >
-                              <GoTasklist className="size-3.5" />
-                              <span className="sr-only sm:not-sr-only">Plan</span>
-                            </Button>
-                          ) : null}
-
-                          {activeTaskList || sidebarProposedPlan || planSidebarOpen ? (
-                            <Button
-                              variant="ghost"
-                              className="shrink-0 whitespace-nowrap px-2 text-[length:var(--app-font-size-ui-sm,11px)] sm:text-[length:var(--app-font-size-ui-sm,11px)] font-normal sm:px-3"
-                              size="sm"
-                              type="button"
-                              onClick={togglePlanSidebar}
-                              title={planSidebarToggleTitle}
-                              aria-label={planSidebarToggleTitle}
-                            >
-                              <LayoutSidebarIcon className="size-3.5" />
-                              <span className="sr-only sm:not-sr-only">
-                                {planSidebarToggleLabel}
-                              </span>
-                            </Button>
-                          ) : null}
-                        </>
-                      ) : null}
-                    </div>
-
-                    <div
-                      data-chat-composer-actions="right"
-                      className={cn(
-                        "flex items-center gap-2",
-                        isVoiceRecording || isVoiceTranscribing ? "min-w-0 flex-1" : "shrink-0",
-                      )}
-                    >
-                      {!isVoiceRecording &&
-                      !isVoiceTranscribing &&
-                      runtimeUsageContextWindow &&
-                      composerFooterControlsPlan.showContextMeter ? (
-                        <ContextWindowMeter
-                          usage={runtimeUsageContextWindow}
-                          {...(activeCumulativeCostUsd != null
-                            ? { cumulativeCostUsd: activeCumulativeCostUsd }
-                            : {})}
-                          {...(contextWindowSelectionStatus.activeLabel !== undefined
-                            ? {
-                                activeWindowLabel: contextWindowSelectionStatus.activeLabel,
-                              }
-                            : {})}
-                          {...(contextWindowSelectionStatus.pendingSelectedLabel !== undefined
-                            ? {
-                                pendingWindowLabel:
-                                  contextWindowSelectionStatus.pendingSelectedLabel,
-                              }
-                            : {})}
-                        />
-                      ) : null}
-                      {!isVoiceRecording && !isVoiceTranscribing ? composerPickerControls : null}
-                      {showVoiceNotesControl && (isVoiceRecording || isVoiceTranscribing) ? (
-                        <ComposerVoiceRecorderBar
-                          disabled={isComposerApprovalState || isConnecting || isSendBusy}
-                          isRecording={isVoiceRecording}
-                          isTranscribing={isVoiceTranscribing}
-                          durationLabel={voiceRecordingDurationLabel}
-                          waveformLevels={voiceWaveformLevels}
-                          onDiscard={cancelComposerVoiceRecording}
-                          onStop={() => {
-                            void submitComposerVoiceRecording();
-                          }}
-                        />
-                      ) : null}
-                      {activePendingProgress ? (
-                        <Button
-                          type="submit"
-                          size="sm"
-                          className="rounded-full px-4"
-                          disabled={
-                            activePendingIsResponding ||
-                            (activePendingProgress.isLastQuestion
-                              ? !activePendingResolvedAnswers
-                              : !activePendingProgress.canAdvance)
-                          }
-                        >
-                          {activePendingIsResponding
-                            ? "Submitting..."
-                            : activePendingProgress.isLastQuestion
-                              ? "Submit answers"
-                              : "Next question"}
-                        </Button>
-                      ) : phase === "running" ? (
-                        <Button
-                          type="button"
-                          variant="prominent"
-                          size="icon-xs"
-                          className="sm:size-[26px]"
-                          onClick={onInterruptFromStopControl}
-                          aria-label="Stop generation"
-                          title="Stop the current response. On Mac, press Ctrl+C to interrupt."
-                        >
-                          <span
-                            aria-hidden="true"
-                            className="block size-2 rounded-[1px] bg-current"
-                          />
-                        </Button>
-                      ) : pendingUserInputs.length === 0 &&
-                        !isVoiceRecording &&
-                        !isVoiceTranscribing ? (
-                        showPlanFollowUpPrompt ? (
-                          prompt.trim().length > 0 ? (
-                            <Button
-                              type="submit"
-                              size="sm"
-                              className="h-9 rounded-full px-4 sm:h-8"
-                              disabled={isSendBusy || isConnecting}
-                            >
-                              {isConnecting || isSendBusy ? "Sending..." : "Refine"}
-                            </Button>
-                          ) : (
-                            <div className="flex items-center">
-                              <Button
-                                type="submit"
-                                size="sm"
-                                className="h-9 rounded-l-full rounded-r-none px-4 sm:h-8"
-                                disabled={isSendBusy || isConnecting}
-                              >
-                                {isConnecting || isSendBusy ? "Sending..." : "Implement"}
-                              </Button>
-                              <Menu>
-                                <MenuTrigger
-                                  render={
-                                    <Button
-                                      size="sm"
-                                      variant="default"
-                                      className="h-9 rounded-l-none rounded-r-full border-l-white/12 px-2 sm:h-8"
-                                      aria-label="Implementation actions"
-                                      disabled={isSendBusy || isConnecting}
-                                    />
-                                  }
-                                >
-                                  <ChevronDownIcon className="size-3.5" />
-                                </MenuTrigger>
-                                <ComposerPickerMenuPopup align="end" side="top">
-                                  <MenuItem
-                                    disabled={isSendBusy || isConnecting}
-                                    onClick={() => void onImplementPlanInNewThread()}
-                                  >
-                                    Implement in a new thread
-                                  </MenuItem>
-                                </ComposerPickerMenuPopup>
-                              </Menu>
-                            </div>
-                          )
-                        ) : (
-                          <>
-                            {showVoiceNotesControl ? (
-                              <ComposerVoiceButton
-                                disabled={isComposerApprovalState || isConnecting || isSendBusy}
-                                isRecording={isVoiceRecording}
-                                isTranscribing={isVoiceTranscribing}
-                                durationLabel={voiceRecordingDurationLabel}
-                                onClick={toggleComposerVoiceRecording}
-                              />
-                            ) : null}
-                            <Button
-                              type="submit"
-                              variant="prominent"
-                              size="icon-xs"
-                              className="size-7 rounded-full sm:size-7"
-                              disabled={
-                                isSendBusy ||
-                                isConnecting ||
-                                isVoiceTranscribing ||
-                                isPreparingComposerImages ||
-                                !composerSendState.hasSendableContent
-                              }
-                              aria-label={
-                                isConnecting
-                                  ? "Connecting"
-                                  : isVoiceTranscribing
-                                    ? "Transcribing voice note"
-                                    : isPreparingComposerImages
-                                      ? "Optimizing image"
-                                      : isPreparingWorktree
-                                        ? "Preparing worktree"
-                                        : isSendBusy
-                                          ? "Sending"
-                                          : "Send message"
-                              }
-                            >
-                              {isConnecting || isSendBusy || isPreparingComposerImages ? (
-                                <svg
-                                  width="12"
-                                  height="12"
-                                  viewBox="0 0 14 14"
-                                  fill="none"
-                                  className="animate-spin"
-                                  aria-hidden="true"
-                                >
-                                  <circle
-                                    cx="7"
-                                    cy="7"
-                                    r="5.5"
-                                    stroke="currentColor"
-                                    strokeWidth="1.5"
-                                    strokeLinecap="round"
-                                    strokeDasharray="20 12"
-                                  />
-                                </svg>
-                              ) : (
-                                <ComposerSendArrowIcon
-                                  aria-hidden="true"
-                                  className="size-5 shrink-0"
-                                />
-                              )}
-                            </Button>
-                          </>
-                        )
-                      ) : null}
-                    </div>
-                  </div>
-                )}
-              </div>
+              )}
             </div>
-          </ComposerColumnFrame>
-        </form>
-        {emptyLandingControls}
-      </div>
-    ) : (
-      <div
-        aria-hidden="true"
-        className="w-full overflow-visible"
-        data-chat-composer-form="deferred"
-      >
-        <div
-          className={cn(COMPOSER_INPUT_SURFACE_CLASS_NAME, COMPOSER_COLUMN_FRAME_CLASS_NAME)}
-          style={{ height: secondaryChromePlaceholderHeight }}
-        />
-      </div>
-    );
+            {composerStatusRow}
+          </div>
+        </ComposerColumnFrame>
+      </form>
+    </div>
+  ) : null;
 
-  return (
+  const chatView = (
     <div
       className={cn(
         "relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden",
@@ -11301,28 +7453,22 @@ export default function ChatView({
       onDragLeave={onComposerDragLeave}
       onDrop={onComposerDrop}
     >
-      {/* Subtle accent tint over the whole pane while a file is dragged anywhere over it,
-          signalling that dropping it will attach the file to the composer. */}
       <div
         aria-hidden
         className={cn(
-          "pointer-events-none absolute inset-0 z-50 transition-opacity duration-150",
-          "bg-info/8 ring-1 ring-inset ring-info/30",
+          FILE_DROP_HIGHLIGHT_CLASS_NAME,
+          "z-50",
           isDragOverComposer ? "opacity-100" : "opacity-0",
         )}
       />
-      {/* Top bar */}
-      <header
+      <ChatSurfaceHeader
+        hidden={hideHeader}
         className={cn(
           CHAT_SURFACE_HEADER_DIVIDER_CLASS_NAME,
           !isEditorRail && CHAT_SURFACE_HEADER_PADDING_X_CLASS,
           "flex items-center",
           isEditorRail ? "h-10" : CHAT_SURFACE_HEADER_HEIGHT_CLASS,
-          isElectron && "drag-region",
-          // The editor-rail chat header sits in the editor's second row (inside the
-          // right-side chat pane), not flush against the window edges — the editor's
-          // own top bar already reserves both desktop window-control gutters. Applying
-          // them here just leaves redundant empty space on the sides.
+          isDesktopPresentation && "drag-region",
           !isEditorRail && desktopTopBarTrafficLightGutterClassName,
           !isEditorRail && desktopTopBarWindowControlsGutterClassName,
         )}
@@ -11331,15 +7477,52 @@ export default function ChatView({
           activeThreadId={activeThread.id}
           activeThreadTitle={activeThreadDisplayTitle}
           activeThreadEntryPoint={terminalState.entryPoint}
-          activeProvider={activeThread.session?.provider ?? activeThread.modelSelection.provider}
+          // A draft follows the composer's model, so the usage chip names the provider it will send to.
+          activeProvider={activeThread.session?.provider ?? selectedProvider}
           activeProjectName={isEditorRail ? undefined : activeProjectDisplayName}
+          projectCrumb={
+            !showOpenThreadTabs &&
+            !isEditorRail &&
+            !isContainerLandingProject &&
+            activeProject?.kind === "project"
+              ? {
+                  name: resolveThreadProjectLabel(activeProject),
+                  cwd: activeProject.cwd,
+                  appearance: activeProject.appearance ?? null,
+                }
+              : null
+          }
           threadBreadcrumbs={threadBreadcrumbs}
           {...(isEditorRail
             ? { className: cn(CHAT_SURFACE_HEADER_PADDING_X_CLASS, "h-full") }
             : {})}
-          isSidechat={Boolean(activeThread.sidechatSourceThreadId)}
-          hideSidebarControls={isEditorRail}
+          {...(showOpenThreadTabs
+            ? {
+                threadTabs: (
+                  <OpenThreadTabStrip
+                    activeThreadId={activeThread.id}
+                    keybindings={keybindings}
+                    closeActiveTabRef={closeActiveThreadTabRef}
+                    onRenameActiveThread={() => setRenameDialogOpen(true)}
+                    onNewThread={
+                      activeProjectScripts !== undefined || isHomeChatContainer
+                        ? onNewThreadFromHeader
+                        : null
+                    }
+                  />
+                ),
+              }
+            : {})}
+          isSidechat={isSidechatThread(activeThread)}
+          hideSidebarControls={isEditorRail || isEmbed}
           hideHandoffControls={terminalWorkspaceTerminalTabActive || isEditorRail}
+          hideWorkspaceControls={isEmbed}
+          handoffIconOnly={isEmbed}
+          {...(isEmbed && activeProject ? { historyProjectId: activeProject.id } : {})}
+          {...(isEmbed ? { onNewChat: onNewEmbedChat } : {})}
+          {...(isEmbed ? { onDeleteChat: onDeleteEmbedChat } : {})}
+          {...(isEmbed ? { onRenameChat: onRenameEmbedChat } : {})}
+          minimalChrome={isCenteredEmptyLanding}
           isGitRepo={isGitRepo}
           openInTarget={threadWorkspaceCwd}
           activeProjectScripts={isEditorRail ? undefined : activeProjectScripts}
@@ -11349,39 +7532,23 @@ export default function ChatView({
           keybindings={keybindings}
           availableEditors={availableEditors}
           diffToggleShortcutLabel={diffPanelShortcutLabel}
-          handoffBadgeLabel={handoffBadgeLabel}
           handoffActionLabel={handoffActionLabel}
           handoffDisabled={handoffDisabled}
-          handoffActionTargetProviders={handoffTargetProviders}
-          handoffBadgeSourceProvider={handoffBadgeSourceProvider}
-          handoffBadgeTargetProvider={handoffBadgeTargetProvider}
+          handoffActionTargets={handoffTargets}
+          showHandoffAction={handoffAvailability.providerHandoff && settings.showHeaderHandoff}
+          showHeaderActions={settings.showHeaderActions}
           gitCwd={threadWorkspaceCwd}
           diffTotals={repoDiffTotals}
-          showGitActions={showGitActions && !isEditorRail}
-          showDiffToggle={!isEditorRail}
+          showGitActions={showGitActions && !isEditorRail && !isEmbed}
+          showDiffToggle={!isEditorRail && !isEmbed}
           diffOpen={resolvedDiffOpen}
           diffDisabledReason={diffDisabledReason}
           rightDockOpen={rightDockOpen}
           {...(onToggleRightDock ? { onToggleRightDock } : {})}
           environment={isEditorRail ? null : environmentHeaderState}
+          projectPanel={isEditorRail ? null : projectHeaderState}
+          libraryPanel={isEditorRail ? null : libraryHeaderState}
           surfaceMode={surfaceMode}
-          chatLayoutAction={
-            surfaceMode === "single" && onSplitSurface
-              ? {
-                  kind: "split",
-                  label: "Split chat",
-                  shortcutLabel: chatSplitShortcutLabel,
-                  onClick: onSplitSurface,
-                }
-              : surfaceMode === "split" && isFocusedPane && onMaximizeSurface
-                ? {
-                    kind: "maximize",
-                    label: "Expand this chat",
-                    shortcutLabel: null,
-                    onClick: onMaximizeSurface,
-                  }
-                : null
-          }
           editorChatControls={
             isEditorRail && activeProject
               ? {
@@ -11397,14 +7564,6 @@ export default function ChatView({
                 }
               : null
           }
-          changeThreadAction={
-            surfaceMode === "split" && isFocusedPane && onChangeThreadInSplitPane
-              ? {
-                  label: "Change thread",
-                  onClick: onChangeThreadInSplitPane,
-                }
-              : null
-          }
           onRunProjectScript={onRunProjectScriptFromHeader}
           onAddProjectScript={saveProjectScript}
           onUpdateProjectScript={updateProjectScript}
@@ -11412,24 +7571,50 @@ export default function ChatView({
           onToggleDiff={onToggleDiff}
           onRegisterCommitAndPushTrigger={onRegisterCommitAndPushTrigger}
           onCreateHandoff={onCreateHandoffThread}
+          onContinueHandoff={onContinueHandoffInThread}
           onNavigateToThread={onNavigateToThread}
           onRenameThread={() => setRenameDialogOpen(true)}
           {...(onCloseThreadPane ? { onCloseThreadPane } : {})}
         />
-      </header>
+      </ChatSurfaceHeader>
+
+      {shouldRenderChatPaneContent ? (
+        <ChatThreadFindHost
+          open={threadFindOpen}
+          focusNonce={threadFindFocusNonce}
+          timelineEntries={timelineEntries}
+          threadId={threadId}
+          className={cn(
+            terminalWorkspaceTerminalTabActive && "invisible",
+            !isEditorRail && desktopTopBarWindowControlsGutterClassName,
+          )}
+          onClose={() => setThreadFindOpen(false)}
+          onJump={handleThreadFindJump}
+          onHighlightChange={threadFindHighlightStore.set}
+          onActiveMatchChange={handleThreadFindActiveMatchChange}
+        />
+      ) : null}
 
       <RenameThreadDialog
         open={renameDialogOpen}
-        currentTitle={activeThread.title}
-        onOpenChange={setRenameDialogOpen}
-        onSave={handleRenameActiveThread}
+        currentTitle={
+          renameTarget
+            ? isGenericChatThreadTitle(renameTarget.title)
+              ? ""
+              : renameTarget.title
+            : activeThread.title
+        }
+        onOpenChange={(open) => {
+          setRenameDialogOpen(open);
+          if (!open) setRenameTarget(null);
+        }}
+        onSave={handleRenameThread}
       />
       {automationDraftForm ? (
         <AutomationDialog
           open={automationDraftOpen}
-          editing={automationEditingDefinition !== null}
           form={automationDraftForm}
-          projects={automationProjects}
+          projects={threadProjects}
           threads={automationThreads}
           warnings={automationDraftWarnings}
           acknowledgedWarningIds={acknowledgedAutomationWarnings}
@@ -11437,41 +7622,30 @@ export default function ChatView({
           onOpenChange={setAutomationDraftDialogOpen}
           onFormChange={updateAutomationDraftForm}
           onSubmit={submitAutomationDraft}
-          busy={isAutomationDraftSubmitting || automationUpdateMutation.isPending}
+          busy={isAutomationDraftSubmitting}
         />
       ) : null}
 
-      {/* Error banner */}
       <ProviderHealthBanner
-        status={shouldShowProviderHealthBanner ? visibleActiveProviderStatus : null}
+        status={
+          shouldShowProviderHealthBanner &&
+          claudeComposerNotice?.kind !== "provider-status" &&
+          claudeComposerNotice?.kind !== "agent-setup"
+            ? visibleActiveProviderStatus
+            : null
+        }
         onDismiss={dismissActiveProviderHealthBanner}
       />
-      <ThreadErrorBanner
-        error={activeThread.error}
-        onDismiss={dismissActiveThreadError}
-        onUnblock={unblockActiveThread}
-        unblocking={unblockingActiveThread}
-      />
-      <RateLimitBanner
-        rateLimitStatus={visibleActiveRateLimitStatus}
-        onDismiss={dismissActiveRateLimitBanner}
-      />
-      {terminalWorkspaceOpen && !isEditorRail ? (
-        <TerminalWorkspaceTabs
-          activeTab={terminalState.workspaceActiveTab}
-          isWorking={isWorking}
-          terminalHasRunningActivity={terminalState.runningTerminalIds.length > 0}
-          terminalCount={terminalState.terminalIds.length}
-          workspaceLayout={terminalState.workspaceLayout}
-          onSelectTab={setTerminalWorkspaceTab}
-        />
-      ) : null}
-      {/* Main content area with optional plan sidebar */}
-      <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
-        {/* Chat column */}
+      <div
+        ref={attachMainContentElement}
+        className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden"
+        data-chat-main-content=""
+      >
         <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
           <div
-            aria-hidden={terminalWorkspaceTerminalTabActive}
+            // `inert`, not aria-hidden: hiding a subtree that still holds focus (the composer
+            // or the terminal) is blocked by the browser; inert also releases that focus.
+            inert={terminalWorkspaceTerminalTabActive}
             className={cn(
               "flex min-h-0 min-w-0 flex-1 flex-col",
               terminalWorkspaceTerminalTabActive ? "pointer-events-none invisible" : "",
@@ -11480,76 +7654,99 @@ export default function ChatView({
             {shouldRenderChatPaneContent && isCenteredEmptyLanding ? (
               <div
                 className={cn(
-                  "chat-pane-enter flex flex-1 items-center justify-center",
+                  "chat-pane-enter relative flex min-h-0 flex-1 flex-col",
                   CHAT_COLUMN_GUTTER_CLASS_NAME,
                 )}
               >
-                {/* Center the heading, composer, and suggestion list together as a
-                    single group: the suggestions live in normal flow so the whole
-                    block (composer + suggestions) stays vertically centered in the
-                    view instead of the composer being centered with the list hanging
-                    below it. */}
-                <div className="flex w-full flex-col justify-center">
+                {settings.showAsciiBackground && !terminalWorkspaceTerminalTabActive ? (
+                  <EmptyChatBackdrop
+                    style={settings.emptyChatBackdropStyle}
+                    intensity={settings.emptyChatBackdropIntensity}
+                  />
+                ) : null}
+                <div className="relative flex min-h-0 flex-1 items-center justify-center">
                   <div
+                    data-empty-chat-backdrop-quiet=""
+                    className="absolute inset-x-0 top-4 flex justify-center px-6 [@media(max-height:620px)]:hidden"
+                  >
+                    <SponsorLandingBanner className="w-full max-w-[520px]" />
+                  </div>
+                  <div
+                    data-empty-chat-backdrop-quiet=""
                     className={cn(
-                      "flex flex-col items-center gap-4 px-6 pb-5 text-center select-none",
+                      "flex flex-col items-center gap-4 px-6 text-center select-none",
                       CHAT_COLUMN_FRAME_CLASS_NAME,
                     )}
                   >
-                    <SynaraLogo aria-label="Synara logo" className="size-10" />
+                    <SynaraLogo aria-label={t("chat:chat_synaraLogo")} className="size-10" />
                     <h2
                       data-testid="empty-landing-heading"
-                      className="text-[26px] font-normal leading-[1.15] tracking-[-0.015em] text-foreground/95 sm:text-[30px]"
+                      // A combobox contributes its (empty) value, not its text, to the heading's name, which read as "What should we do in ?".
+                      aria-label={
+                        isEmptyChatLanding
+                          ? undefined
+                          : t("chat:whatShouldWeDoIn", {
+                              value0: activeProjectDisplayName ?? t("chat:emptyState_thisFolder"),
+                            })
+                      }
+                      className="text-[26px] font-normal leading-[1.15] tracking-[-0.015em] text-foreground sm:text-[30px]"
                     >
                       {isEmptyChatLanding ? (
-                        "What should we work on?"
+                        t("chat:emptyState_whatToWorkOn")
                       ) : (
-                        <>
-                          What should we do in{" "}
-                          {showEmptyLandingProjectPicker ? (
-                            <ProjectPicker
-                              align="center"
-                              side="bottom"
-                              selectionMode="project"
-                              selectedProjectId={activeProject.id}
-                              selectedWorkspaceRoot={activeProject.cwd}
-                              showResetToHome
-                              onSelectProject={handleSelectProjectForEmptyDraft}
-                              onCreateProjectFromPath={handleCreateProjectFromPickerPath}
-                              onResetToHome={handleResetWorkspaceToHome}
-                              renderTrigger={
-                                <button
-                                  type="button"
-                                  data-testid="empty-landing-heading-project-trigger"
-                                  className="cursor-pointer rounded-sm text-inherit underline decoration-dotted decoration-[1.5px] underline-offset-[6px] transition-colors duration-150 ease-out hover:text-foreground/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 motion-reduce:transition-none"
-                                >
-                                  {activeProjectDisplayName ?? "this folder"}
-                                </button>
-                              }
-                            />
-                          ) : (
-                            <span className="text-inherit">
-                              {activeProjectDisplayName ?? "this folder"}
-                            </span>
-                          )}
-                          ?
-                        </>
+                        <Translation
+                          message="chat:emptyLandingProjectHeading"
+                          components={{
+                            project: showEmptyLandingProjectPicker ? (
+                              <ProjectPicker
+                                align="center"
+                                side="bottom"
+                                selectionMode="project"
+                                selectedProjectId={activeProject.id}
+                                selectedWorkspaceRoot={activeProject.cwd}
+                                showResetToHome
+                                onSelectProject={handleSelectProjectForEmptyDraft}
+                                onCreateProjectFromPath={handleCreateProjectFromPickerPath}
+                                onResetToHome={handleResetWorkspaceToHome}
+                                renderTrigger={
+                                  <button
+                                    type="button"
+                                    data-testid="empty-landing-heading-project-trigger"
+                                    className="cursor-pointer rounded-sm text-inherit underline decoration-dotted decoration-[1.5px] underline-offset-[6px] transition-colors duration-150 ease-out hover:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 motion-reduce:transition-none"
+                                  >
+                                    {activeProjectDisplayName ?? t("chat:emptyState_thisFolder")}
+                                  </button>
+                                }
+                              />
+                            ) : (
+                              <span className="text-inherit">
+                                {activeProjectDisplayName ?? t("chat:emptyState_thisFolder")}
+                              </span>
+                            ),
+                          }}
+                        />
                       )}
                     </h2>
                   </div>
+                </div>
+                <div className="relative w-full shrink-0 pb-3 sm:pb-4">
+                  {activeThread.error ? (
+                    <div className="flex shrink-0 justify-center px-3 pt-2">
+                      <ThreadErrorBanner
+                        error={activeThread.error}
+                        onDismiss={dismissActiveThreadError}
+                        onUnblock={unblockThread}
+                        unblocking={unblockingActiveThread}
+                      />
+                    </div>
+                  ) : null}
                   {composerSection}
-                  {(isGitRepo && !environmentEnabled && !isCenteredEmptyLanding) ||
-                  relocateComposerLeadingControls ? (
+                  {relocateComposerLeadingControls ? (
                     <div className={COMPOSER_COLUMN_FRAME_CLASS_NAME}>
                       <div className="flex w-full items-center gap-1">
-                        {relocateComposerLeadingControls ? (
-                          <div className="flex shrink-0 items-center gap-1 pl-1">
-                            {renderComposerLeadingControls({ iconOnly: true })}
-                          </div>
-                        ) : null}
-                        {isGitRepo && !environmentEnabled && !isCenteredEmptyLanding ? (
-                          <BranchToolbar {...branchToolbarProps} className="min-w-0 flex-1" />
-                        ) : null}
+                        <div className="flex shrink-0 items-center gap-1 pl-1">
+                          {renderComposerLeadingControls({ iconOnly: true })}
+                        </div>
                       </div>
                     </div>
                   ) : null}
@@ -11560,114 +7757,211 @@ export default function ChatView({
             {shouldRenderChatPaneContent && !isCenteredEmptyLanding ? (
               <div className="flex min-h-0 flex-1 flex-col">
                 <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-                  <ChatTranscriptPane
-                    activeThreadId={activeThread.id}
-                    activeTurnId={activeTurnIdForTranscript}
-                    agentActivityDetail={openAgentActivityDetail}
-                    hasMessages={timelineEntries.length > 0}
-                    isWorking={hasLiveTurn}
-                    worktreeSetup={activeWorktreeSetup}
-                    activeTurnInProgress={activeTurnInProgress}
-                    activeTurnStartedAt={activeWorkStartedAt}
-                    listRef={legendListRef}
-                    timelineControllerRef={timelineControllerRef}
-                    pinnedMessageIds={pinnedMessageIds}
-                    canPinMessage={canPinMessage}
-                    onTogglePinMessage={handleTogglePinMessageGuarded}
-                    threadMarkers={threadMarkers}
-                    enteringUserMessageIds={enteringUserMessageIds}
-                    tailAnchorMessageId={
-                      tailAnchor !== null && tailAnchor.threadId === activeThread.id
-                        ? tailAnchor.messageId
-                        : null
-                    }
-                    tailAnchorScrollInFlightRef={tailAnchorScrollInFlightRef}
-                    crossTaskOrigin={crossTaskOrigin}
-                    isTemporaryThread={isThreadTemporary}
-                    timelineEntries={timelineEntries}
-                    turnDiffSummaryByAssistantMessageId={turnDiffSummaryByAssistantMessageId}
-                    onOpenTurnDiff={onOpenTurnDiff}
-                    onOpenThread={onNavigateToThread}
-                    onOpenAutomation={onOpenAutomation}
-                    revertTurnCountByUserMessageId={revertTurnCountByUserMessageId}
-                    onRevertUserMessage={onRevertUserMessage}
-                    onUndoTurnFiles={onUndoTurnFiles}
-                    onEditUserMessage={onEditUserMessage}
-                    editableUserMessageId={editableUserMessageId}
-                    isRevertingCheckpoint={isRevertingCheckpoint}
-                    onExpandTimelineImage={onExpandTimelineImage}
-                    followLiveOutput={hasStreamingAssistantText}
-                    onIsAtEndChange={onIsAtEndChange}
-                    markdownCwd={threadWorkspaceCwd ?? undefined}
-                    resolvedTheme={resolvedTheme}
-                    chatFontSizePx={settings.chatFontSizePx}
-                    timestampFormat={timestampFormat}
-                    workspaceRoot={threadArtifactWorkspaceRoot ?? undefined}
-                    emptyStateContent={transcriptEmptyStateContent}
-                    emptyStateProjectName={activeProjectDisplayName}
-                    terminalWorkspaceTerminalTabActive={terminalWorkspaceTerminalTabActive}
-                    onMessagesScroll={onMessagesScroll}
-                    onMessagesClickCapture={onMessagesClickCapture}
-                    onMessagesMouseUp={onMessagesMouseUp}
-                    onMessagesWheel={onMessagesWheel}
-                    onMessagesPointerDown={onMessagesPointerDown}
-                    onMessagesPointerUp={onMessagesPointerUp}
-                    onMessagesPointerCancel={onMessagesPointerCancel}
-                    onMessagesTouchStart={onMessagesTouchStart}
-                    onMessagesTouchMove={onMessagesTouchMove}
-                    onMessagesTouchEnd={onMessagesTouchEnd}
-                    onOpenAgentActivity={setOpenAgentActivityId}
-                    onCloseAgentActivityDetail={() => setOpenAgentActivityId(null)}
-                    scrollButtonVisible={showScrollToBottom}
-                    onScrollToBottom={onScrollToBottom}
-                    contentInsetRightPx={
-                      environmentAppliesContentInset
-                        ? ENVIRONMENT_DOCKED_CONTENT_INSET_PX
-                        : undefined
-                    }
-                  />
+                  {renderTranscript ? (
+                    renderTranscript({
+                      hasPendingTurn:
+                        (hasPendingThreadWork || submittingMateThread === threadId) &&
+                        !isRevertingCheckpoint,
+                      contentInsetBottomPx: composerTranscriptInsetPx,
+                      threadDetailHydration,
+                      onRetryThreadDetailSync: handleRetryThreadDetailSync,
+                      threadError: activeThread?.error ?? null,
+                      onDismissThreadError: dismissActiveThreadError,
+                      onUnblockThread: unblockThread,
+                      unblockingThread: unblockingActiveThread,
+                      recoverableTurnId,
+                      turnRecoveryDisabled,
+                      onContinueFailedTurn: onResumeTurn,
+                      onChangeRecoveryModel: handleOpenRecoveryModelPicker,
+                      onExpandImage: onExpandTimelineImage,
+                      pendingApprovals,
+                      respondingRequestKeys,
+                      onRespondToApproval,
+                      pendingUserInput: {
+                        input: activePendingUserInput,
+                        progress: activePendingProgress,
+                        question: activePendingQuestion,
+                        isResponding: activePendingIsResponding,
+                        onToggleOption: onToggleActivePendingUserInputOption,
+                        onAdvance: onAdvanceActivePendingUserInput,
+                        onPrevious: onPreviousActivePendingUserInputQuestion,
+                        onCancel: onCancelActivePendingUserInput,
+                      },
+                    })
+                  ) : (
+                    <ChatTranscriptPane
+                      activeThreadId={activeThread.id}
+                      activeTurnId={activeTurnIdForTranscript}
+                      agentActivityDetail={openAgentActivityDetail}
+                      hasMessages={timelineEntries.length > 0}
+                      isWorking={isWorking}
+                      workingLabel={resolveWorkingLabel({
+                        isSettlingTurnDispatch,
+                        isSendBusy,
+                        turnTakenOver,
+                        isConnecting,
+                        providerName: providerDisplayName,
+                        awaitingApproval: activePendingApproval !== null,
+                        awaitingUserInput: pendingUserInputs.length > 0,
+                      })}
+                      worktreeSetup={activeWorktreeSetup}
+                      worktreeSetupPendingAction={worktreeSetupPendingAction}
+                      onResolveWorktreeSetup={onResolveWorktreeSetup}
+                      activeTurnInProgress={activeTurnInProgress}
+                      liveSubagentRunEntryIds={subagentCardScan.liveCardEntryIds}
+                      subagentRun={subagentRunContext}
+                      runningSubagentRun={runningAgents.count > 0 ? null : runningSubagentRun}
+                      subagentThread={subagentThread}
+                      collapseFinishedTurns={settings.collapseFinishedTurns}
+                      activeTurnStartedAt={activeWorkStartedAt}
+                      listRef={legendListRef}
+                      timelineControllerRef={timelineControllerRef}
+                      findHighlightStore={threadFindHighlightStore}
+                      pinnedMessageIds={pinnedMessageIds}
+                      canPinMessage={canPinMessage}
+                      onTogglePinMessage={handleTogglePinMessageGuarded}
+                      onForkFromMessage={handleForkFromMessage}
+                      goalAchievements={goalAchievements}
+                      enteringUserMessageIds={enteringUserMessageIds}
+                      tailAnchorMessageId={
+                        settings.anchorSentMessagesToTop &&
+                        tailAnchor !== null &&
+                        tailAnchor.threadId === activeThread.id
+                          ? tailAnchor.messageId
+                          : null
+                      }
+                      tailAnchorScrollInFlightRef={tailAnchorScrollInFlightRef}
+                      crossTaskOrigin={resolvedCrossTaskOrigin}
+                      forkSource={forkSource}
+                      isTemporaryThread={isThreadTemporary}
+                      isLocalDraft={isLocalDraftThread}
+                      isProjectImport={activeThread.isProjectImport === true}
+                      timelineEntries={timelineEntries}
+                      messageChangeSignal={timelineMessages}
+                      turnDiffSummaryByAssistantMessageId={turnDiffSummaryByAssistantMessageId}
+                      turnTimingByTurnId={turnTimingByTurnId}
+                      conversationOnly={isCoordinatorConversation}
+                      hubWorkItemsByMessageId={hubWorkItemsByMessageId}
+                      threadError={activeThread?.error ?? null}
+                      recoverableTurnId={recoverableTurnId}
+                      turnRecoveryDisabled={turnRecoveryDisabled}
+                      onContinueFailedTurn={onResumeTurn}
+                      onChangeRecoveryModel={handleOpenRecoveryModelPicker}
+                      unblockingThread={unblockingActiveThread}
+                      onDismissThreadError={dismissActiveThreadError}
+                      onUnblockThread={unblockThread}
+                      onOpenTurnDiff={onOpenTurnDiff}
+                      onOpenThread={openHubThread}
+                      onOpenAutomation={onOpenAutomation}
+                      computerControlEnabled={enableComputerControl}
+                      onEnableComputerControl={handleEnableComputerControlFromDenial}
+                      onSelectFollowUp={handleSelectFollowUp}
+                      revertTurnCountByUserMessageId={revertTurnCountByUserMessageId}
+                      onRevertUserMessage={onRevertUserMessage}
+                      onUndoTurnFiles={onUndoTurnFiles}
+                      onEditUserMessage={onEditUserMessage}
+                      onRespondToAsyncUserInput={onRespondToAsyncUserInput}
+                      editableUserMessageId={editableUserMessageId}
+                      isRevertingCheckpoint={isRevertingCheckpoint}
+                      onExpandTimelineImage={onExpandTimelineImage}
+                      followLiveOutput={!isUserScrollDetached}
+                      animateTailAnchorSlide={!hasStreamingAssistantText}
+                      onIsAtEndChange={onIsAtEndChange}
+                      onNavigate={onTranscriptNavigate}
+                      markdownCwd={threadWorkspaceCwd ?? undefined}
+                      resolvedTheme={resolvedTheme}
+                      chatFontSizePx={settings.chatFontSizePx}
+                      timestampFormat={timestampFormat}
+                      messageTrailAudioSource={settings.messageTrailAudioSource}
+                      messageTrailMicrophoneId={settings.messageTrailMicrophoneId}
+                      workspaceRoot={threadArtifactWorkspaceRoot ?? undefined}
+                      keybindings={keybindings}
+                      availableEditors={availableEditors}
+                      emptyStateContent={transcriptEmptyStateContent}
+                      emptyStateProjectName={activeProjectDisplayName}
+                      terminalWorkspaceTerminalTabActive={terminalWorkspaceTerminalTabActive}
+                      onMessagesScroll={onMessagesScroll}
+                      onMessagesClickCapture={onMessagesClickCapture}
+                      onMessagesMouseUp={onMessagesMouseUp}
+                      onMessagesWheel={onMessagesWheel}
+                      onEmbeddedScrollIntent={onEmbeddedScrollIntent}
+                      onSendVisualChoice={onSendVisualChoice}
+                      onMessagesPointerDown={onMessagesPointerDown}
+                      onMessagesPointerUp={onMessagesPointerUp}
+                      onMessagesPointerCancel={onMessagesPointerCancel}
+                      onMessagesTouchStart={onMessagesTouchStart}
+                      onMessagesTouchMove={onMessagesTouchMove}
+                      onMessagesTouchEnd={onMessagesTouchEnd}
+                      onOpenAgentActivity={setOpenAgentActivityId}
+                      onCloseAgentActivityDetail={closeAgentActivityDetail}
+                      scrollButtonVisible={showScrollToBottom}
+                      onScrollToBottom={onScrollToBottom}
+                      contentInsetRightPx={contentInsetRightPx}
+                      contentInsetBottomPx={composerTranscriptInsetPx}
+                      contentInsetBottomClearancePx={composerOverlayBottomClearancePx}
+                    />
+                  )}
+                  {isCoordinatorConversation && activeGroupSummary?.pausedAt ? (
+                    <div
+                      className={cn(
+                        CHAT_COLUMN_GUTTER_CLASS_NAME,
+                        showCoordinatorSuggestions ? "pb-2" : "pb-28",
+                      )}
+                    >
+                      <GroupPausedBanner
+                        projectId={activeThread!.projectId}
+                        onResume={async () => {
+                          const api = readNativeApi();
+                          if (!api?.projectAgent || !activeThread) return;
+                          const overview = await api.projectAgent
+                            .resumeGroup({
+                              requestId: crypto.randomUUID(),
+                              projectId: activeThread.projectId,
+                            })
+                            .catch(() => null);
+                          if (overview) {
+                            useProjectAgentSummariesStore.getState().applyOverview(overview);
+                          }
+                        }}
+                      />
+                    </div>
+                  ) : null}
+                  {showCoordinatorSuggestions ? (
+                    <CoordinatorSuggestions
+                      chips={coordinatorSuggestionChips}
+                      composerHeightPx={composerOverlayHeightPx}
+                      onOpenSettings={(section) => {
+                        setCoordinatorSettingsSection(section);
+                        setCoordinatorSettingsOpen(true);
+                      }}
+                    />
+                  ) : null}
                 </div>
 
-                <div
-                  className={cn(
-                    "relative z-10 -mt-5 w-full shrink-0 overflow-visible pt-0 sm:pt-0",
-                    ENVIRONMENT_CONTENT_INSET_MOTION_CLASS,
-                    CHAT_COLUMN_GUTTER_CLASS_NAME,
-                    // A trailing BranchToolbar only renders for legacy git threads; otherwise the
-                    // composer is the last element, so give it a comfortable bottom margin.
-                    isGitRepo && !environmentEnabled ? "pb-0.5" : "pb-3 sm:pb-4",
-                  )}
-                  // Match the transcript's right inset so the composer stays aligned with chat
-                  // content (and clear of the docked Environment overlay).
-                  style={
-                    environmentAppliesContentInset
-                      ? { paddingRight: ENVIRONMENT_DOCKED_CONTENT_INSET_PX }
-                      : undefined
-                  }
-                >
-                  {composerSection}
-                </div>
-                {secondaryChromeReady &&
-                ((isGitRepo && !environmentEnabled) || relocateComposerLeadingControls) ? (
-                  <div className={CHAT_COLUMN_GUTTER_CLASS_NAME}>
-                    <div className={COMPOSER_COLUMN_FRAME_CLASS_NAME}>
-                      <div className="flex w-full items-center gap-1">
-                        {relocateComposerLeadingControls ? (
-                          <div className="flex shrink-0 items-center gap-1 pl-1">
-                            {renderComposerLeadingControls({ iconOnly: true })}
-                          </div>
-                        ) : null}
-                        {isGitRepo && !environmentEnabled ? (
-                          <BranchToolbar {...branchToolbarProps} className="min-w-0 flex-1" />
-                        ) : null}
-                      </div>
-                    </div>
+                <div className="relative z-10 w-full shrink-0">
+                  <div
+                    ref={composerOverlayRef}
+                    className={cn(
+                      "pointer-events-none absolute inset-x-0 bottom-full w-full overflow-visible",
+                      ENVIRONMENT_CONTENT_INSET_MOTION_CLASS,
+                      CHAT_COLUMN_GUTTER_CLASS_NAME,
+                    )}
+                    style={contentInsetRightPx ? { paddingRight: contentInsetRightPx } : undefined}
+                  >
+                    <div className="pointer-events-auto">{composerSection}</div>
                   </div>
-                ) : null}
+                  <div
+                    data-chat-composer-bottom-gap=""
+                    className={composerStatusInBar ? "pt-3" : "pb-1.5"}
+                  />
+                  {composerStatusTarget
+                    ? createPortal(mateComposerStatusRow, composerStatusTarget)
+                    : null}
+                </div>
               </div>
             ) : null}
 
-            {shouldRenderChatPaneContent && secondaryChromeReady && pullRequestDialogState ? (
+            {shouldRenderChatPaneContent && pullRequestDialogState?.threadId === threadId ? (
               <PullRequestThreadDialog
                 key={pullRequestDialogState.key}
                 open
@@ -11685,7 +7979,7 @@ export default function ChatView({
 
           {terminalWorkspaceOpen ? (
             <div
-              aria-hidden={!terminalWorkspaceTerminalTabActive}
+              inert={!terminalWorkspaceTerminalTabActive}
               className={cn(
                 "absolute inset-0 min-h-0 min-w-0 transition-all duration-200 ease-out",
                 terminalWorkspaceTerminalTabActive
@@ -11697,70 +7991,109 @@ export default function ChatView({
                 <ThreadTerminalDrawer
                   key={`${activeThread.id}-workspace`}
                   {...terminalDrawerProps}
-                  presentationMode="workspace"
                   isVisible={terminalWorkspaceTerminalTabActive}
-                  onTogglePresentationMode={
-                    terminalState.workspaceLayout === "both" ? collapseTerminalWorkspace : undefined
-                  }
                 />
               </Suspense>
             </div>
           ) : null}
 
           {/* Environment overlay — always mounted so open/close can transition in lockstep with inset. */}
-          {environmentEnabled ? (
+          {environmentEnabled && !isEmbed ? (
             <EnvironmentPanel
               {...environmentPanelProps}
-              open={environmentPanelVisible}
+              open={environmentPanelVisibleEffective}
               variant={environmentOverlayVariant}
+              railBottom={
+                previewSession ? (
+                  <AmbientRailSlot envOpen={environmentPanelVisible}>
+                    <ComputerPreviewPopover
+                      key={threadId}
+                      threadId={threadId}
+                      maxWidthPx={previewBudgetPx}
+                      size={settings.computerPreviewSize === "large" ? "large" : "compact"}
+                    />
+                  </AmbientRailSlot>
+                ) : undefined
+              }
             />
           ) : null}
-        </div>
-        {/* end chat column */}
-
-        {/* Plan sidebar */}
-        {planSidebarOpen ? (
-          <PlanSidebar
-            activeTaskList={activeTaskList}
-            activeProposedPlan={sidebarProposedPlan}
-            markdownCwd={threadWorkspaceCwd ?? undefined}
-            workspaceRoot={threadArtifactWorkspaceRoot ?? undefined}
-            timestampFormat={timestampFormat}
-            onClose={() => {
-              setPlanSidebarOpen(false);
-              // Track that the user explicitly dismissed for this turn so auto-open won't fight them.
-              const turnKey = activeTaskList?.turnId ?? sidebarProposedPlan?.turnId ?? null;
-              if (turnKey) {
-                planSidebarDismissedForTurnRef.current = turnKey;
+          {projectPanelEnabled ? (
+            <ProjectPanel
+              key={String(activeProjectId) + ":" + activityVisit}
+              onOpenLibrary={() => {
+                libraryReturnHub.current = activeProjectId;
+                setLibraryFromAuxiliary(true);
+              }}
+              open={projectPanelVisible}
+              variant={environmentOverlayVariant}
+              projectId={activeProjectId}
+              projectName={
+                activeProjectDisplayName ?? activeProject?.name ?? t("chat:detail_project")
               }
-            }}
-          />
-        ) : null}
-      </div>
-      {/* end horizontal flex container */}
+              workspacePath={activeProject?.cwd ?? ""}
+              defaultModelSelection={groupPanelDefaultModelSelection}
+              importedInstructions={projectInstructions}
+              onOpenCoordinator={(threadId) => onNavigateToThread(threadId)}
+              onOpenThread={openHubThread}
+              onOpenFullThread={openFullHubThread}
+              onOpenThreadSplit={onOpenThreadSplit}
+              onOpenAutomation={onOpenAutomation}
+              onClose={() => setProjectFromAuxiliary(false)}
+              settingsDialogOpen={coordinatorSettingsOpen}
+              settingsInitialSection={coordinatorSettingsSection}
+              onSettingsDialogOpenChange={(open) => {
+                setCoordinatorSettingsOpen(open);
+                if (!open) setCoordinatorSettingsSection(undefined);
+              }}
+            />
+          ) : null}
+          {projectPanelEnabled && (libraryPanelVisible || hasOpenedLibrary) ? (
+            <Suspense fallback={null}>
+              <LibraryPanel
+                key={activeProjectId}
+                memberThreadIds={hubApprovalThreadIds}
+                open={libraryPanelVisible}
+                variant={environmentOverlayVariant}
+                projectId={activeProjectId}
+                onClose={() => {
+                  if (libraryReturnHub.current === activeProjectId) setProjectFromAuxiliary(true);
+                  else setLibraryFromAuxiliary(false);
+                  libraryReturnHub.current = null;
+                }}
+              />
+            </Suspense>
+          ) : null}
+        </div>
 
-      {(() => {
-        if (!terminalState.terminalOpen || terminalWorkspaceOpen) {
-          return null;
-        }
-        return (
+        {planSidebarOpen ? (
           <Suspense fallback={null}>
-            <ThreadTerminalDrawer
-              key={activeThread.id}
-              {...terminalDrawerProps}
-              presentationMode="drawer"
-              onTogglePresentationMode={expandTerminalWorkspace}
+            <PlanSidebar
+              activeTaskList={activeTaskList}
+              activeProposedPlan={sidebarProposedPlan}
+              markdownCwd={threadWorkspaceCwd ?? undefined}
+              workspaceRoot={threadArtifactWorkspaceRoot ?? undefined}
+              timestampFormat={timestampFormat}
+              onClose={() => {
+                setPlanSidebarOpen(false);
+                const turnKey = activeTaskList?.turnId ?? sidebarProposedPlan?.turnId ?? null;
+                if (turnKey) {
+                  planSidebarDismissedForTurnRef.current = turnKey;
+                }
+              }}
             />
           </Suspense>
-        );
-      })()}
+        ) : null}
+      </div>
 
       <ComposerSlashStatusDialog
         open={isSlashStatusDialogOpen}
         onOpenChange={setIsSlashStatusDialogOpen}
         selectedModel={selectedModel}
         fastModeEnabled={fastModeEnabled}
-        selectedPromptEffort={selectedPromptEffort}
+        selectedPromptEffort={
+          composerTraitSelection.effortLevels.find((level) => level.value === selectedPromptEffort)
+            ?.label ?? selectedPromptEffort
+        }
         interactionMode={interactionMode}
         envMode={envMode}
         envState={envState}
@@ -11771,27 +8104,72 @@ export default function ChatView({
         activeContextWindowLabel={contextWindowSelectionStatus.activeLabel}
         pendingContextWindowLabel={contextWindowSelectionStatus.pendingSelectedLabel}
       />
+      <ComposerMcpDialog
+        open={isMcpDialogOpen}
+        onOpenChange={setIsMcpDialogOpen}
+        provider={selectedProvider}
+        instanceId={selectedProviderInstanceId}
+        cwd={providerModelDiscoveryCwd}
+        threadId={threadId}
+      />
+
       <ThreadWorktreeHandoffDialog
         open={worktreeHandoffDialogOpen}
         worktreeName={worktreeHandoffName}
         busy={handoffBusy}
         onWorktreeNameChange={setWorktreeHandoffName}
         onOpenChange={setWorktreeHandoffDialogOpen}
-        onConfirm={confirmWorktreeHandoff}
+        onConfirm={handleConfirmWorktreeHandoff}
       />
-      {isInactiveSplitPane ? null : (
+      {!isInactiveSplitPane && activeProject && !isSidechatExpired ? (
         <TranscriptSelectionActionLayer
+          key={threadId}
           action={pendingTranscriptSelectionAction}
-          onHighlight={createHighlightFromPendingSelection}
-          onUnderline={createUnderlineFromPendingSelection}
+          defaultEnvMode={selectionChatEnvMode ?? settings.defaultThreadEnvMode}
+          canUseWorktree={isGitRepo && !isContainerLandingProject}
+          canAddToSide={isServerThread && !isSidechatThread(activeThread)}
+          onDismiss={dismissTranscriptSelectionAction}
           onAddToChat={commitTranscriptAssistantSelection}
+          onAddToSide={(selection) =>
+            addSelectionToSide({
+              selection,
+              project: activeProject,
+              sourceThread: activeThread,
+              selectedModelSelection,
+              runtimeMode,
+            })
+          }
+          onNewChat={(selection, prompt, envMode, intent) =>
+            startSelectionChat({
+              selection,
+              prompt,
+              envMode,
+              intent,
+              projectId: activeProject.id,
+              projectCwd: activeProject.cwd,
+              modelSelection: selectedModelSelection,
+              selectedPromptEffort,
+              providerOptionsForDispatch,
+              runtimeMode,
+              createThread: handleNewThread,
+            })
+          }
         />
-      )}
+      ) : null}
       <ExpandedImageOverlay
         expandedImage={expandedImage}
         onClose={closeExpandedImage}
         onNavigate={navigateExpandedImage}
       />
     </div>
+  );
+  return (
+    <ChatLinkActionsContext.Provider value={chatLinkActions}>
+      <BackgroundTaskStopContext.Provider
+        value={backgroundTaskStopThreadId ? stopBackgroundTask : null}
+      >
+        {chatView}
+      </BackgroundTaskStopContext.Provider>
+    </ChatLinkActionsContext.Provider>
   );
 }

@@ -1,0 +1,88 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ApiConfigError, loadApiConfig } from "../config";
+import { createDevIdentityProvider } from "./devProvider";
+
+const devEnv = {
+  IDENTITY_PROVIDER: "dev",
+  DATABASE_URL: "postgres://u:p@localhost:5432/db",
+  ACCOUNT_BASE_URL: "http://localhost:8788",
+  API_PUBLIC_URL: "http://localhost:8788/api/v1",
+};
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+describe("the dev identity safety gate", () => {
+  it("refuses to start with NODE_ENV=production", () => {
+    expect(() => loadApiConfig({ ...devEnv, NODE_ENV: "production" })).toThrow(ApiConfigError);
+    expect(() => loadApiConfig({ ...devEnv, NODE_ENV: "production" })).toThrow(/production/);
+  });
+
+  it("refuses to start while WORKOS_API_KEY is set", () => {
+    expect(() => loadApiConfig({ ...devEnv, WORKOS_API_KEY: "sk_live_real" })).toThrow(
+      ApiConfigError,
+    );
+    expect(() => loadApiConfig({ ...devEnv, WORKOS_API_KEY: "sk_live_real" })).toThrow(
+      /WORKOS_API_KEY/,
+    );
+  });
+
+  it("is enforced by the provider factory, not only by config loading", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    await expect(createDevIdentityProvider()).rejects.toThrow(ApiConfigError);
+  });
+
+  it("parses a dev config without any WorkOS variables", () => {
+    expect(loadApiConfig(devEnv)).toMatchObject({
+      identityProvider: "dev",
+      databaseUrl: devEnv.DATABASE_URL,
+      baseUrl: devEnv.ACCOUNT_BASE_URL,
+      apiPublicUrl: devEnv.API_PUBLIC_URL,
+    });
+  });
+
+  it("rejects an unknown IDENTITY_PROVIDER value", () => {
+    expect(() => loadApiConfig({ ...devEnv, IDENTITY_PROVIDER: "betterauth" })).toThrow(
+      /IDENTITY_PROVIDER/,
+    );
+  });
+});
+
+describe("createDevIdentityProvider", () => {
+  it("signs a user in with the OTP code it printed to stdout", async () => {
+    vi.stubEnv("WORKOS_API_KEY", "");
+    vi.stubEnv("NODE_ENV", "test");
+
+    const logged: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((line: unknown) => {
+      logged.push(String(line));
+    });
+    const provider = await createDevIdentityProvider();
+    try {
+      const email = "offline@example.com";
+      const challenge = await provider.verifier.createOtpChallenge({ email });
+      expect(challenge.email).toBe(email);
+
+      const line = logged.find((entry) => entry.includes(`[dev-identity] OTP for ${email}`));
+      expect(line).toBeTruthy();
+      const code = /(\d{6})$/.exec(line as string)?.[1] as string;
+      expect(code).toMatch(/^\d{6}$/);
+
+      const tokens = await provider.verifier.authenticateWithOtp({ email, code });
+      expect(tokens.user.email).toBe(email);
+
+      const session = await provider.verifier.verifyAccessToken(tokens.accessToken);
+      expect(session.userId).toBe(tokens.user.id);
+
+      const scope = await provider.grants.resolveEnvironmentScope(session, email);
+      expect(scope.kind).toBe("selection_required");
+      if (scope.kind === "selection_required") {
+        expect(scope.organizations).toHaveLength(1);
+      }
+    } finally {
+      spy.mockRestore();
+      await provider.close();
+    }
+  });
+});

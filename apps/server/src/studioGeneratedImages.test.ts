@@ -16,7 +16,6 @@ import type { OrchestrationEngineShape } from "./orchestration/Services/Orchestr
 import {
   copyAndAttributeStudioGeneratedImage,
   copyGeneratedImageToStudioWorkspace,
-  studioGeneratedImageFileName,
 } from "./studioGeneratedImages";
 
 const temporaryRoots: string[] = [];
@@ -43,38 +42,22 @@ function recordingEngine(
   };
 }
 
-/** Creates a trusted "codex home" images root plus one source image inside it. */
 async function trustedSourceImage(root: string, fileName: string, content: string) {
   const trustedRoot = path.join(root, "codex-home", "generated_images");
   const sourcePath = path.join(trustedRoot, fileName);
-  await mkdir(trustedRoot, { recursive: true });
+  await mkdir(path.dirname(sourcePath), { recursive: true });
   await writeFile(sourcePath, content);
   return { trustedRoot, sourcePath };
 }
 
-describe("studioGeneratedImageFileName", () => {
-  it("uses a readable UTC date and conventional numeric collision suffix", () => {
-    expect(
-      studioGeneratedImageFileName({
-        sourcePath: "/codex/generated_images/exec-opaque.webp",
-        createdAt: "2026-07-08T23:30:00+02:00",
-        collisionNumber: 1,
-      }),
-    ).toBe("2026-07-08_generated-image.webp");
-    expect(
-      studioGeneratedImageFileName({
-        sourcePath: "/codex/generated_images/exec-opaque.webp",
-        createdAt: "2026-07-08T23:30:00+02:00",
-        collisionNumber: 2,
-      }),
-    ).toBe("2026-07-08_generated-image-2.webp");
-  });
-});
-
 describe("copyGeneratedImageToStudioWorkspace", () => {
   it("copies without moving the original, creates Outbox/Images, and leaves no temp files", async () => {
     const root = await temporaryRoot();
-    const { trustedRoot, sourcePath } = await trustedSourceImage(root, "exec-1.png", "image bytes");
+    const { trustedRoot, sourcePath } = await trustedSourceImage(
+      root,
+      "..session/exec-1.png",
+      "image bytes",
+    );
     const workspaceRoot = path.join(root, "Studio");
 
     const copied = await Effect.runPromise(
@@ -129,7 +112,6 @@ describe("copyGeneratedImageToStudioWorkspace", () => {
         trustedSourceRoots: [trustedRoot],
       }),
     );
-    // A replayed completion (server restart, provider replay) copies the same bytes.
     const second = await Effect.runPromise(
       copyGeneratedImageToStudioWorkspace({
         sourcePath,
@@ -165,8 +147,6 @@ describe("copyGeneratedImageToStudioWorkspace", () => {
     const root = await temporaryRoot();
     const trustedRoot = path.join(root, "codex-home", "generated_images");
     await mkdir(trustedRoot, { recursive: true });
-    // A crafted provider payload pointing at an arbitrary local image must not be
-    // copied into the user-visible Studio folder.
     const outsideSource = path.join(root, "elsewhere", "private.png");
     await mkdir(path.dirname(outsideSource), { recursive: true });
     await writeFile(outsideSource, "outside bytes");

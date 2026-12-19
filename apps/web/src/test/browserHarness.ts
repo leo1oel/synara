@@ -1,4 +1,8 @@
-import type { ServerConfig } from "@synara/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS_VIEW,
+  type ServerConfig,
+  type ServerSettingsView,
+} from "@synara/contracts";
 
 export function createBrowserTestServerConfig(checkedAt: string): ServerConfig {
   return {
@@ -10,6 +14,8 @@ export function createBrowserTestServerConfig(checkedAt: string): ServerConfig {
     providers: [
       {
         provider: "codex",
+        instanceId: "codex",
+        driver: "codex",
         status: "ready",
         available: true,
         authStatus: "authenticated",
@@ -19,6 +25,10 @@ export function createBrowserTestServerConfig(checkedAt: string): ServerConfig {
     ],
     availableEditors: [],
   };
+}
+
+export function createBrowserTestServerSettings(completedAt: string): ServerSettingsView {
+  return { ...DEFAULT_SERVER_SETTINGS_VIEW, onboardingCompletedAt: completedAt };
 }
 
 export function createFullscreenTestHost(): HTMLDivElement {

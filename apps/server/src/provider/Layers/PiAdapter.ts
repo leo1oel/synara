@@ -1,10 +1,10 @@
+import { freshMappedRuntimeEvents } from "../providerRuntimeTextBatch.ts";
+import { providerProcessPriorityEnabled } from "../../providerProcessPriority";
+import { registerPiNativeCatalog } from "../piNativeCatalog.ts";
+import { refreshPiOpenCodeCatalog } from "../piOpenCodeCatalog";
 import crypto from "node:crypto";
 import path from "node:path";
-import {
-  spawn as spawnChildProcess,
-  type ChildProcess,
-  type SpawnOptions,
-} from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 
 import type {
   BashOperations,
@@ -15,6 +15,7 @@ import type {
   AgentSessionEvent,
   CreateAgentSessionRuntimeFactory,
   ExtensionUIContext,
+  InlineExtension,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { AgentToolResult, ThinkingLevel } from "@earendil-works/pi-agent-core";
@@ -23,6 +24,7 @@ import {
   ApprovalRequestId,
   type ChatAttachment,
   EventId,
+  type PiModelSelection,
   type ProviderComposerCapabilities,
   type ProviderListCommandsResult,
   type ProviderListModelsResult,
@@ -38,9 +40,19 @@ import {
   TurnId,
   type UserInputQuestion,
 } from "@synara/contracts";
+import {
+  execShellCommandSync,
+  spawnProcess as spawnPlatformProcess,
+  type RuntimeSpawnOptions,
+} from "@synara/shared/processRuntime";
+import { stripTerminalControlSequences } from "@synara/shared/text";
 import { Effect, FileSystem, Layer, Option, Queue, Stream } from "effect";
 
-import { takeSynaraHarnessPolicyForProviderSession } from "../../agentGateway/harnessPolicy.ts";
+import {
+  type SynaraHarnessPolicyDeliveryState,
+  takeSynaraHarnessPolicyForProviderSession,
+} from "../../agentGateway/harnessPolicy.ts";
+import { ACTIVE_AGENT_HOST_PROFILE } from "../../agentGateway/hostProfile.ts";
 import {
   callAgentGatewayMcpTool,
   listAgentGatewayMcpTools,
@@ -50,16 +62,20 @@ import {
   AgentGatewayCredentials,
   type AgentGatewayMcpConnection,
 } from "../../agentGateway/Services/AgentGatewayCredentials.ts";
+import { SYNARA_COMPUTER_TOOL_NAMES } from "../../agentGateway/computerToolPermission.ts";
 import {
   acquireAgentGatewaySessionLease,
   cancelAgentGatewayTurn,
+  captureAgentGatewayCapabilityInput,
   releaseAgentGatewaySessionLeaseOnInterrupt,
+  type AgentGatewayCapabilityInput,
   type AgentGatewaySessionLease,
   withAgentGatewayTurnCancellation,
 } from "../../agentGateway/sessionLease.ts";
 import { resolveProviderAttachmentPath } from "../providerAttachmentPaths.ts";
 import { ServerConfig } from "../../config.ts";
-import { lazyModule } from "../../lazyModule.ts";
+import { toolResultImagesRoot } from "../toolResultImages.ts";
+import type { PiPackageImporter } from "../piSdkImports.ts";
 import { buildProviderChildEnvironment } from "../../providerChildEnvironment.ts";
 import {
   ProviderAdapterRequestError,
@@ -70,17 +86,33 @@ import {
 import { PiAdapter, type PiAdapterShape } from "../Services/PiAdapter.ts";
 import {
   PROVIDER_ADAPTER_RUNTIME_EVENT_BUFFER_CAPACITY,
+  resolveProviderSessionInstanceId,
   type ProviderThreadSnapshot,
 } from "../Services/ProviderAdapter.ts";
 import { appendFileAttachmentsPromptBlock } from "../attachmentProjection.ts";
 import { makeBoundedCallbackIngress } from "../boundedCallbackIngress.ts";
+import { makeKeyedLock } from "../keyedLock.ts";
+import { settleConcurrentTeardowns } from "../settleConcurrentTeardowns.ts";
 import { classifyPiTurnFailure } from "../piTurnFailure.ts";
+import { fetchOpenRouterModels, OPENROUTER_BASE_URL } from "../OpenRouterDiscovery.ts";
+import {
+  buildProviderProcessEnv,
+  MODEL_PROVIDER_API_KEY_ENV_MAPPINGS,
+} from "../providerProcessEnv.ts";
+import { makePiStoragePaths } from "../piStoragePaths.ts";
+import {
+  makePiApprovalGate,
+  type PiApprovalGate,
+  type PiApprovalRequestOpened,
+  type PiApprovalRequestResolved,
+} from "../piApprovalGate.ts";
+import { loadProviderRuntimeModule, type ProviderRuntimeModules } from "../providerRuntimes.ts";
 import {
   compactProviderRuntimeEventForIngress,
   isTerminalProviderRuntimeEvent,
   PROVIDER_RUNTIME_CALLBACK_BUFFER_MAX_BYTES,
   PROVIDER_RUNTIME_CALLBACK_TERMINAL_RESERVE,
-  providerRuntimeEventBytes,
+  type SizedProviderRuntimeEvent,
 } from "../providerRuntimeEventIngress.ts";
 import { clampUsagePercent, nonNegativeFiniteNumber, positiveFiniteNumber } from "../tokenUsage.ts";
 import { type EventNdjsonLogger, makeEventNdjsonLogger } from "./EventNdjsonLogger.ts";
@@ -90,7 +122,21 @@ import {
 } from "../supervisedProcessTeardown.ts";
 
 const PROVIDER = "pi" as const;
-const DEFAULT_PI_THINKING_LEVEL: ThinkingLevel = "medium";
+
+export function buildPiTurnPrompt(
+  state: SynaraHarnessPolicyDeliveryState,
+  input: { readonly text: string; readonly gatewayControlAvailable: boolean },
+): string {
+  const harnessPolicy = takeSynaraHarnessPolicyForProviderSession(state, {
+    provider: PROVIDER,
+    scopedGatewayConnectionAvailable: input.gatewayControlAvailable,
+  });
+  return [harnessPolicy, input.text].filter(Boolean).join("\n\n");
+}
+
+export const resolvePiStartInstanceId = resolveProviderSessionInstanceId;
+
+export const DEFAULT_PI_THINKING_LEVEL: ThinkingLevel = "medium";
 const PI_THINKING_OPTIONS: ReadonlyArray<{
   readonly value: ThinkingLevel;
   readonly label: string;
@@ -102,7 +148,8 @@ const PI_THINKING_OPTIONS: ReadonlyArray<{
   { value: "low", label: "Low", description: "Faster reasoning" },
   { value: "medium", label: "Medium", description: "Balanced reasoning", isDefault: true },
   { value: "high", label: "High", description: "Deeper reasoning" },
-  { value: "xhigh", label: "Extra High", description: "Maximum reasoning" },
+  { value: "xhigh", label: "Extra High", description: "Extra-high reasoning" },
+  { value: "max", label: "Max", description: "Maximum reasoning" },
 ];
 const PI_DEFAULT_SUPPORTED_THINKING_LEVELS = new Set<ThinkingLevel>([
   "off",
@@ -111,12 +158,25 @@ const PI_DEFAULT_SUPPORTED_THINKING_LEVELS = new Set<ThinkingLevel>([
   "medium",
   "high",
 ]);
-const PI_ANTHROPIC_ENSURED_MODEL_IDS = ["claude-fable-5", "claude-opus-4-8"] as const;
+const PI_ANTHROPIC_ENSURED_MODEL_IDS = [
+  "claude-fable-5-2",
+  "claude-fable-5-1",
+  "claude-fable-5",
+  "claude-opus-4-8",
+  "claude-sonnet-5-5",
+  "claude-haiku-5-5",
+] as const;
 type PiAnthropicEnsuredModelId = (typeof PI_ANTHROPIC_ENSURED_MODEL_IDS)[number];
 
 /**
  * Metadata used when an OAuth/extension Anthropic catalog replaced Pi's built-ins
- * and omitted Fable / Opus 4.8. Values mirror `@earendil-works/pi-ai` Anthropic models.
+ * and omitted Fable 5.2 / Fable 5.1 / Fable 5 / Opus 4.8 / Sonnet 5.5 / Haiku 5.5. Values
+ * mirror `@earendil-works/pi-ai` Anthropic models; Fable 5.2 and 5.1 follow Anthropic's
+ * published pricing until pi-ai ships them (5.2: $8 / $40 per MTok, $10 5-minute cache
+ * write, $0.20 cache read). Sonnet 5.5 and Haiku 5.5 copy pi-ai 1.4.0's own entries, which
+ * match Anthropic's pricing page (Haiku 5.5 bills prompts over 100K tokens at the higher
+ * tier), except that Haiku 5.5 also maps `off` to null: Claude Code's docs say thinking
+ * cannot be turned off on it, as on Sonnet 5.5.
  */
 const PI_ANTHROPIC_ENSURED_MODEL_TEMPLATES: Record<
   PiAnthropicEnsuredModelId,
@@ -132,6 +192,28 @@ const PI_ANTHROPIC_ENSURED_MODEL_TEMPLATES: Record<
     readonly maxTokens: number;
   }
 > = {
+  "claude-fable-5-2": {
+    id: "claude-fable-5-2",
+    name: "Claude Fable 5.2",
+    reasoning: true,
+    thinkingLevelMap: { off: null, xhigh: "xhigh", max: "max" },
+    compat: { forceAdaptiveThinking: true },
+    input: ["text", "image"],
+    cost: { input: 8, output: 40, cacheRead: 0.2, cacheWrite: 10 },
+    contextWindow: 1_000_000,
+    maxTokens: 128_000,
+  },
+  "claude-fable-5-1": {
+    id: "claude-fable-5-1",
+    name: "Claude Fable 5.1",
+    reasoning: true,
+    thinkingLevelMap: { off: null, xhigh: "xhigh", max: "max" },
+    compat: { forceAdaptiveThinking: true },
+    input: ["text", "image"],
+    cost: { input: 10, output: 50, cacheRead: 0.25, cacheWrite: 12.5 },
+    contextWindow: 1_000_000,
+    maxTokens: 128_000,
+  },
   "claude-fable-5": {
     id: "claude-fable-5",
     name: "Claude Fable 5",
@@ -154,12 +236,89 @@ const PI_ANTHROPIC_ENSURED_MODEL_TEMPLATES: Record<
     contextWindow: 1_000_000,
     maxTokens: 128_000,
   },
+  "claude-sonnet-5-5": {
+    id: "claude-sonnet-5-5",
+    name: "Claude Sonnet 5.5",
+    reasoning: true,
+    thinkingLevelMap: {
+      off: null,
+      minimal: null,
+      low: "low",
+      medium: "medium",
+      high: "high",
+      xhigh: "xhigh",
+      max: "max",
+    },
+    compat: { forceAdaptiveThinking: true, supportsTemperature: false },
+    input: ["text", "image"],
+    cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
+    contextWindow: 1_000_000,
+    maxTokens: 128_000,
+  },
+  "claude-haiku-5-5": {
+    id: "claude-haiku-5-5",
+    name: "Claude Haiku 5.5",
+    reasoning: true,
+    thinkingLevelMap: {
+      off: null,
+      minimal: null,
+      low: "low",
+      medium: "medium",
+      high: "high",
+      xhigh: "xhigh",
+      max: "max",
+    },
+    compat: { forceAdaptiveThinking: true, supportsTemperature: false },
+    input: ["text", "image"],
+    cost: {
+      input: 0.1,
+      output: 0.5,
+      cacheRead: 0.01,
+      cacheWrite: 0.125,
+      tiers: [
+        { inputTokensAbove: 100_000, input: 0.5, output: 2.5, cacheRead: 0.05, cacheWrite: 0.625 },
+      ],
+    },
+    contextWindow: 1_000_000,
+    maxTokens: 128_000,
+  },
 };
 
-type PiModelRegistry = Pick<ModelRegistry, "find" | "getAll" | "getAvailable">;
+type PiModelRegistry = Pick<ModelRegistry, "find" | "getAll">;
 type PiCodingAgentModule = typeof import("@earendil-works/pi-coding-agent");
 type PiAgentRuntime = Awaited<ReturnType<PiCodingAgentModule["createAgentSessionRuntime"]>>;
-type PiShellConfig = ReturnType<PiCodingAgentModule["getShellConfig"]>;
+type PiShellConfig = Omit<ReturnType<PiCodingAgentModule["getShellConfig"]>, "commandTransport"> & {
+  readonly commandTransport?: "argv" | "stdin" | "env";
+};
+
+/** The Pi CLI supplies these as built-in extensions; wrapping them as built-ins preserves `noExtensions` and `-builtin:<name>` disabling. */
+export function makePiBuiltInExtensionFactories(
+  sdk: Pick<
+    PiCodingAgentModule,
+    "createCodemodeExtension" | "createToolSearchExtension" | "createMcpExtension"
+  >,
+): InlineExtension[] {
+  return [
+    {
+      name: "codemode",
+      factory: sdk.createCodemodeExtension(),
+      replaceable: true,
+      builtin: true,
+    },
+    {
+      name: "tool-search",
+      factory: sdk.createToolSearchExtension(),
+      replaceable: true,
+      builtin: true,
+    },
+    {
+      name: "mcp",
+      factory: sdk.createMcpExtension(),
+      replaceable: true,
+      builtin: true,
+    },
+  ];
+}
 
 interface PiActiveProcess {
   readonly child: ChildProcess;
@@ -175,11 +334,16 @@ export interface PiBashProcessSupervisor {
 }
 
 export interface PiBashProcessSupervisorOptions {
+  readonly lowerPriority?: boolean;
   readonly getShellConfig: (shellPath?: string) => PiShellConfig;
+  readonly environment?: Readonly<Record<string, string>>;
+  readonly instanceId?: string;
+  readonly homeDir?: string;
+  readonly isolationRootDir?: string;
   readonly spawnProcess?: (
     command: string,
     args: ReadonlyArray<string>,
-    options: SpawnOptions,
+    options: RuntimeSpawnOptions,
   ) => ChildProcess;
   readonly teardownProcessTree?: typeof teardownProviderProcessTree;
 }
@@ -187,7 +351,14 @@ export interface PiBashProcessSupervisorOptions {
 export function makePiBashProcessSupervisor(
   options: PiBashProcessSupervisorOptions,
 ): PiBashProcessSupervisor {
-  const spawnProcess = options.spawnProcess ?? spawnChildProcess;
+  const spawnProcess =
+    options.spawnProcess ??
+    ((command: string, args: ReadonlyArray<string>, spawnOptions: RuntimeSpawnOptions) =>
+      spawnPlatformProcess(command, args, {
+        ...spawnOptions,
+        requireExecutable: true,
+        ownProcessGroup: true,
+      }));
   const teardownProcessTree = options.teardownProcessTree ?? teardownProviderProcessTree;
   const activeProcesses = new Set<PiActiveProcess>();
   let configuredShellPath: string | undefined;
@@ -222,19 +393,29 @@ export function makePiBashProcessSupervisor(
         throw new Error(`Invalid timeout: maximum is ${String(2_147_483_647 / 1_000)} seconds`);
       }
       const shell = options.getShellConfig(configuredShellPath);
-      const commandFromStdin = shell.commandTransport === "stdin";
+      const commandTransport = shell.commandTransport ?? "argv";
+      const commandFromStdin = commandTransport === "stdin";
       const child = spawnProcess(
         shell.shell,
-        commandFromStdin ? shell.args : [...shell.args, command],
+        commandTransport === "argv" ? [...shell.args, command] : shell.args,
         {
           cwd,
-          detached: process.platform !== "win32",
+          lowerPriority: options.lowerPriority ?? true,
           env: buildProviderChildEnvironment({
             provider: "pi",
-            baseEnv: execution.env ?? process.env,
+            baseEnv: buildProviderProcessEnv({
+              driver: PROVIDER,
+              env: execution.env ?? process.env,
+              overlay: commandTransport === "env" ? { PI_BASH_COMMAND: command } : undefined,
+              ...(options.environment !== undefined ? { environment: options.environment } : {}),
+              ...(options.instanceId !== undefined ? { instanceId: options.instanceId } : {}),
+              ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+              ...(options.isolationRootDir !== undefined
+                ? { isolationRootDir: options.isolationRootDir }
+                : {}),
+            }),
           }),
           stdio: [commandFromStdin ? "pipe" : "ignore", "pipe", "pipe"],
-          windowsHide: true,
         },
       );
       const active: PiActiveProcess = {
@@ -318,16 +499,32 @@ export function makePiBashProcessSupervisor(
 
 // Loads the Pi SDK only when the Pi provider is actually used. The SDK brings in
 // a native clipboard module, so importing it during Synara startup can bloat the
-// desktop backend before any Pi session exists.
-const loadPiCodingAgentModule: () => Promise<PiCodingAgentModule> = lazyModule(
-  () => import("@earendil-works/pi-coding-agent"),
-);
+// desktop backend before any Pi session exists. A slim host installs Pi on demand
+// (providerRuntimes.ts); until then this rejects with ProviderRuntimeMissingError.
+export async function loadPiCodingAgentModule(): Promise<PiCodingAgentModule> {
+  const [sdk] = await Promise.all([
+    loadProviderRuntimeModule("@earendil-works/pi-coding-agent"),
+    loadProviderRuntimeModule("@earendil-works/pi-ai/compat"),
+  ]);
+  return sdk;
+}
+
+// Upstream loads the SDK behind the user's Pi CLI (piSdkImports.ts). Lattice never runs
+// a Pi CLI: Pi comes from the server's own install or the on-demand runtime above, and
+// every package the adapter imports goes through that same runtime.
+export const importPiRuntimePackage: PiPackageImporter = async <M>(specifier: string): Promise<M> =>
+  (await loadProviderRuntimeModule(specifier as keyof ProviderRuntimeModules)) as M;
 
 interface PiSessionContext {
   harnessPolicyDelivered?: boolean;
-  readonly gatewayControlAvailable: boolean;
+  readonly enableComputerControl?: boolean;
+  gatewayControlAvailable: boolean;
+  gatewayCapabilityInput: AgentGatewayCapabilityInput;
   gatewaySessionLease?: AgentGatewaySessionLease;
   gatewayConnection?: AgentGatewayMcpConnection;
+  /** The Pi SDK has no post-construction registration API, so rotation rebuilds the tool definitions in place. */
+  gatewayTools: ToolDefinition[];
+  readonly gatewayDefineTool: (tool: ToolDefinition) => ToolDefinition;
   readonly lifecycleGeneration?: string;
   runtime: PiAgentRuntime;
   readonly processSupervisor: PiBashProcessSupervisor;
@@ -335,19 +532,87 @@ interface PiSessionContext {
   session: ProviderSession;
   turns: PiStoredTurn[];
   activeTurnId: TurnId | undefined;
+  // The SDK's isStreaming flag flips only deep inside prompt()'s async preflight, so a concurrent send must treat a dispatched turn as live.
+  promptCommitting: TurnId | undefined;
+  promptCommit: Promise<void> | undefined;
+  // Set when an interrupt lands during prompt()'s async preflight, when abort() has nothing to reach; fired on agent_start.
+  pendingAbortTurnId: TurnId | undefined;
+  activeTurnErrorMessage?: string;
   activeAssistantItemId: RuntimeItemId | undefined;
   activeReasoningItemId: RuntimeItemId | undefined;
   activeToolItems: Map<string, PiTrackedToolCall>;
   pendingUserInputs: Map<ApprovalRequestId, PiPendingUserInput>;
+  /** Present only when the session is not full-access; see piApprovalGate.ts. */
+  readonly approvalGate: PiApprovalGate | undefined;
   stopped: boolean;
   lastKnownTokenUsage: ThreadTokenUsageSnapshot | undefined;
   unsubscribe: (() => void) | undefined;
+  readonly extensionsEnabled: boolean;
+}
+
+export function resolvePiExtensionMode(input: {
+  readonly isolatedAccount: boolean;
+  readonly hasExtensionEnabledDefault: boolean;
+  readonly hasIsolatedMode: boolean;
+}): { readonly noExtensions: boolean } {
+  if (input.isolatedAccount && input.hasExtensionEnabledDefault) {
+    throw new Error(
+      "Stop extension-enabled default Pi sessions before starting an isolated Pi account.",
+    );
+  }
+  return { noExtensions: input.isolatedAccount || input.hasIsolatedMode };
+}
+
+export function makePiExtensionModeCoordinator(
+  getActiveModes: () => {
+    readonly hasExtensionEnabledDefault: boolean;
+    readonly hasIsolatedMode: boolean;
+  },
+) {
+  let pendingExtensionEnabledOperations = 0;
+  let pendingIsolatedModeOperations = 0;
+  return {
+    reserve(
+      isolatedAccount: boolean,
+      activeOverride?: {
+        readonly hasExtensionEnabledDefault: boolean;
+        readonly hasIsolatedMode: boolean;
+      },
+    ) {
+      const active = activeOverride ?? getActiveModes();
+      const hasExtensionEnabledDefault =
+        pendingExtensionEnabledOperations > 0 || active.hasExtensionEnabledDefault;
+      const hasIsolatedMode = pendingIsolatedModeOperations > 0 || active.hasIsolatedMode;
+      if (!isolatedAccount && hasExtensionEnabledDefault && hasIsolatedMode) {
+        throw new Error(
+          "Wait for the Pi account-mode transition to finish before starting default work.",
+        );
+      }
+      const mode = resolvePiExtensionMode({
+        isolatedAccount,
+        hasExtensionEnabledDefault,
+        hasIsolatedMode,
+      });
+      if (mode.noExtensions) pendingIsolatedModeOperations += 1;
+      else pendingExtensionEnabledOperations += 1;
+      let released = false;
+      return {
+        noExtensions: mode.noExtensions,
+        release: () => {
+          if (released) return;
+          released = true;
+          if (mode.noExtensions) pendingIsolatedModeOperations -= 1;
+          else pendingExtensionEnabledOperations -= 1;
+        },
+      };
+    },
+  };
 }
 
 export function makePiRuntimeEventBase(
   context: {
     readonly lifecycleGeneration?: string;
-    readonly session: Pick<ProviderSession, "threadId">;
+    readonly session: Pick<ProviderSession, "threadId" | "providerInstanceId">;
     readonly activeTurnId: TurnId | undefined;
   },
   options?: { readonly includeTurnId?: boolean },
@@ -355,6 +620,9 @@ export function makePiRuntimeEventBase(
   return {
     eventId: EventId.makeUnsafe(crypto.randomUUID()),
     provider: PROVIDER,
+    ...(context.session.providerInstanceId !== undefined
+      ? { providerInstanceId: context.session.providerInstanceId }
+      : {}),
     threadId: context.session.threadId,
     createdAt: new Date().toISOString(),
     ...(context.lifecycleGeneration !== undefined
@@ -369,6 +637,7 @@ export function makePiRuntimeEventBase(
 interface PiStoredTurn {
   readonly id: TurnId;
   readonly items: unknown[];
+  readonly toolItemIndexes: Map<string, number>;
   leafId?: string | null;
 }
 
@@ -412,7 +681,7 @@ function piGatewayToolResult(result: unknown): AgentToolResult<unknown> {
           )
           .join("\n")
       : "";
-    throw new Error(message || "Synara gateway tool failed.");
+    throw new Error(message || `${ACTIVE_AGENT_HOST_PROFILE.displayName} gateway tool failed.`);
   }
   const content =
     isRecord(result) && Array.isArray(result.content)
@@ -440,14 +709,18 @@ function piGatewayToolResult(result: unknown): AgentToolResult<unknown> {
   };
 }
 
-/**
- * Project the canonical MCP catalog into Pi's native custom-tool API. Tool
- * schemas and execution both remain owned by the gateway; Pi only adapts the
- * provider boundary.
- */
+export function piInstalledGatewayToolNames(freshNames: Iterable<string>): Set<string> {
+  const installed = new Set(freshNames);
+  if (SYNARA_COMPUTER_TOOL_NAMES.some((name) => installed.has(name))) {
+    for (const name of SYNARA_COMPUTER_TOOL_NAMES) installed.add(name);
+  }
+  return installed;
+}
+
 export async function buildPiAgentGatewayCustomTools(input: {
   readonly connection: AgentGatewayMcpConnection;
   readonly defineTool: (tool: ToolDefinition) => ToolDefinition;
+  readonly enableComputerControl?: boolean;
   readonly fetch?: AgentGatewayMcpFetch;
 }): Promise<ReadonlyArray<ToolDefinition>> {
   const tools = await listAgentGatewayMcpTools({
@@ -455,26 +728,48 @@ export async function buildPiAgentGatewayCustomTools(input: {
     ...(input.fetch === undefined ? {} : { fetch: input.fetch }),
   });
   if (tools.length === 0) {
-    throw new Error("Synara MCP returned an empty tool catalog.");
+    throw new Error(`${ACTIVE_AGENT_HOST_PROFILE.displayName} MCP returned an empty tool catalog.`);
   }
-  return tools.map((tool) =>
-    input.defineTool({
-      name: tool.name,
-      label: tool.name,
-      description: tool.description,
-      parameters: tool.inputSchema as ToolDefinition["parameters"],
+  const catalog = new Map(tools.map((tool) => [tool.name, tool]));
+  if (input.enableComputerControl === true) {
+    const missing = [
+      "computer_get_state",
+      "computer_click",
+      "computer_press_key",
+      "computer_run",
+    ].filter((name) => !catalog.has(name));
+    if (missing.length > 0) {
+      throw new Error(
+        `Synara MCP catalog is missing required Computer tools: ${missing.join(", ")}.`,
+      );
+    }
+  }
+  return [...piInstalledGatewayToolNames(catalog.keys())].map((name) => {
+    const tool = catalog.get(name);
+    return input.defineTool({
+      name,
+      label: name,
+      description:
+        tool?.description ??
+        (name.startsWith("computer_browser_")
+          ? 'Read computer_help({topic:"browser"}) before calling. Gateway permissions apply.'
+          : `Read computer_help({tool:"${name}"}) for arguments. Gateway permissions apply.`),
+      parameters: (tool?.inputSchema ?? {
+        type: "object",
+        properties: {},
+      }) as ToolDefinition["parameters"],
       execute: async (_toolCallId, params, signal) =>
         piGatewayToolResult(
           await callAgentGatewayMcpTool({
             connection: input.connection,
-            name: tool.name,
+            name,
             arguments: params as Record<string, unknown>,
             ...(input.fetch === undefined ? {} : { fetch: input.fetch }),
             ...(signal === undefined ? {} : { signal }),
           }),
         ),
-    }),
-  );
+    });
+  });
 }
 
 function toMessage(cause: unknown, fallback: string): string {
@@ -489,6 +784,10 @@ function trimToUndefined(value: string | null | undefined): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function trimPiDisplayText(value: string | undefined): string | undefined {
+  return value === undefined ? undefined : trimToUndefined(stripTerminalControlSequences(value));
+}
+
 function isPiThinkingLevel(value: string | null | undefined): value is ThinkingLevel {
   return (
     value === "off" ||
@@ -496,11 +795,14 @@ function isPiThinkingLevel(value: string | null | undefined): value is ThinkingL
     value === "low" ||
     value === "medium" ||
     value === "high" ||
-    value === "xhigh"
+    value === "xhigh" ||
+    value === "max"
   );
 }
 
-function normalizePiThinkingLevel(value: string | null | undefined): ThinkingLevel | undefined {
+export function normalizePiThinkingLevel(
+  value: string | null | undefined,
+): ThinkingLevel | undefined {
   return isPiThinkingLevel(value) ? value : undefined;
 }
 
@@ -527,7 +829,6 @@ function getLocalSupportedThinkingLevels(
   return new Set(PI_DEFAULT_SUPPORTED_THINKING_LEVELS);
 }
 
-// Mirrors Pi SDK clamping so model discovery does not advertise levels that will be ignored.
 export function getPiSupportedThinkingOptions(
   model: Pick<Model<Api>, "reasoning" | "thinkingLevelMap">,
 ): ReadonlyArray<(typeof PI_THINKING_OPTIONS)[number]> {
@@ -539,8 +840,9 @@ export function getPiSupportedThinkingOptions(
 }
 
 /**
- * When Anthropic is already authenticated, ensure Fable 5 and Opus 4.8 appear even
- * if an older pi-anthropic-oauth extension replaced the built-in Anthropic catalog.
+ * When Anthropic is already authenticated, ensure the Fables, Opus 4.8, Sonnet 5.5 and
+ * Haiku 5.5 appear even if an older pi-anthropic-oauth extension replaced the built-in
+ * Anthropic catalog.
  */
 export function ensurePiAnthropicCatalogModels(
   available: ReadonlyArray<Model<Api>>,
@@ -581,17 +883,19 @@ export function ensurePiAnthropicCatalogModels(
   return result;
 }
 
-export function getPiDiscoverableModels(
-  registry: Pick<ModelRegistry, "getAvailable" | "getAll">,
-): ReadonlyArray<Model<Api>> {
-  return ensurePiAnthropicCatalogModels(registry.getAvailable(), registry.getAll());
+export async function getPiDiscoverableModels(
+  modelRuntime: Pick<ModelRuntime, "getAvailableOfType" | "getModels">,
+  signal?: AbortSignal,
+): Promise<ReadonlyArray<Model<Api>>> {
+  const available = await modelRuntime.getAvailableOfType(
+    "chat",
+    undefined,
+    signal ? { signal } : undefined,
+  );
+  return ensurePiAnthropicCatalogModels(available, modelRuntime.getModels());
 }
 
-/**
- * Pi extensions own their provider catalogs, so normalize their display metadata
- * before it crosses Synara's trimmed-string RPC contract. A single malformed
- * extension model must not make the complete Pi catalog unavailable.
- */
+/** A malformed Pi extension model must not make the whole Pi catalog unavailable. */
 export function toPiProviderModelDescriptor(
   model: Model<Api>,
   getProviderDisplayName: (provider: string) => string,
@@ -660,6 +964,13 @@ function createProviderModelFallback(
   if (!providerDefault) {
     return undefined;
   }
+  // Zen mixes four protocols. A missing model must not inherit an arbitrary API.
+  if (
+    parsed.provider === "opencode" &&
+    /^https:\/\/opencode\.ai\/(?:zen|inference)(?:\/|$)/u.test(providerDefault.baseUrl)
+  ) {
+    return undefined;
+  }
   if (parsed.provider === "anthropic" && isPiAnthropicEnsuredModelId(parsed.id)) {
     const template = PI_ANTHROPIC_ENSURED_MODEL_TEMPLATES[parsed.id];
     return {
@@ -687,7 +998,7 @@ function createProviderModelFallback(
   };
 }
 
-function findModelInRegistry(
+export function findModelInRegistry(
   registry: PiModelRegistry,
   modelId: string | null | undefined,
 ): Model<Api> | undefined {
@@ -727,15 +1038,21 @@ function getSessionFile(session: PiAgentSession): string | undefined {
   return session.sessionFile ?? session.sessionManager.getSessionFile();
 }
 
-function makeSessionSnapshot(context: PiSessionContext): ProviderSession {
+function makeSessionSnapshot(
+  context: PiSessionContext,
+  updatedAt = context.session.updatedAt,
+): ProviderSession {
   const resumeCursor = getSessionFile(context.runtime.session);
   return {
     provider: PROVIDER,
+    ...(context.session.providerInstanceId
+      ? { providerInstanceId: context.session.providerInstanceId }
+      : {}),
     status: context.stopped ? "closed" : context.activeTurnId ? "running" : "ready",
     runtimeMode: context.session.runtimeMode,
     threadId: context.session.threadId,
     createdAt: context.session.createdAt,
-    updatedAt: new Date().toISOString(),
+    updatedAt,
     ...(context.session.cwd ? { cwd: context.session.cwd } : {}),
     ...(context.session.model ? { model: context.session.model } : {}),
     ...(resumeCursor ? { resumeCursor } : {}),
@@ -744,12 +1061,16 @@ function makeSessionSnapshot(context: PiSessionContext): ProviderSession {
   };
 }
 
-function normalizeTokenUsage(
+export function normalizePiTokenUsage(
   stats: ReturnType<PiAgentSession["getSessionStats"]>,
   contextWindow?: number | null,
 ): ThreadTokenUsageSnapshot | undefined {
   const inputTokens = stats.tokens.input;
-  const cachedInputTokens = stats.tokens.cacheRead;
+  const cacheReadInputTokens = stats.tokens.cacheRead;
+  const cacheWriteInputTokens = stats.tokens.cacheWrite;
+  // Preserve the existing UI-facing cached-input meaning (cache reads).
+  // Cache writes are exposed separately for quality telemetry.
+  const cachedInputTokens = cacheReadInputTokens;
   const outputTokens = stats.tokens.output;
   const totalProcessedTokens = stats.tokens.total;
   const contextUsage = stats.contextUsage;
@@ -792,11 +1113,15 @@ function normalizeTokenUsage(
     ...(totalProcessedTokens > usedTokens ? { totalProcessedTokens } : {}),
     inputTokens,
     cachedInputTokens,
+    cacheReadInputTokens,
+    cacheWriteInputTokens,
     outputTokens,
     ...(maxTokens !== undefined ? { maxTokens } : {}),
     lastUsedTokens: usedTokens,
     lastInputTokens: inputTokens,
     lastCachedInputTokens: cachedInputTokens,
+    lastCacheReadInputTokens: cacheReadInputTokens,
+    lastCacheWriteInputTokens: cacheWriteInputTokens,
     lastOutputTokens: outputTokens,
   };
 }
@@ -1003,20 +1328,20 @@ function toolItemType(toolName: string): PiTrackedToolCall["itemType"] {
 }
 
 function toolTitle(toolName: string, args: unknown): string {
-  const command = toolName === "bash" ? toolCommand(args) : undefined;
+  const command = toolName === "bash" ? trimPiDisplayText(toolCommand(args)) : undefined;
   if (command) return command;
-  const filePath = toolPath(args);
+  const filePath = trimPiDisplayText(toolPath(args));
   if (
     filePath &&
     (toolName === "read" || toolName === "edit" || toolName === "write" || toolName === "ls")
   ) {
     return `${toolName} ${filePath}`;
   }
-  const query = toolSearchQuery(toolName, args);
+  const query = trimPiDisplayText(toolSearchQuery(toolName, args));
   if (query && (toolName === "find" || toolName === "grep")) {
     return `${toolName} ${query}`;
   }
-  return toolName;
+  return toolName.trim() || "Tool";
 }
 
 function toolLifecycleData(input: {
@@ -1194,22 +1519,462 @@ function mapMessageHistory(session: PiAgentSession): unknown[] {
   return items;
 }
 
-function makeAgentDir(
-  agentDir: string | undefined,
-  piSdk: Pick<PiCodingAgentModule, "getAgentDir">,
-): string {
-  return trimToUndefined(agentDir) ?? piSdk.getAgentDir();
+function readPiRuntimeApiKeyOverrides(
+  environment: Readonly<NodeJS.ProcessEnv> | undefined,
+): ReadonlyArray<readonly [provider: string, envKey: string, value: string]> {
+  if (!environment) {
+    return [];
+  }
+  return MODEL_PROVIDER_API_KEY_ENV_MAPPINGS.flatMap(({ provider, envKeys }) => {
+    const envKey = envKeys.find((key) => trimToUndefined(environment[key]) !== undefined);
+    if (!envKey) {
+      return [];
+    }
+    const value = trimToUndefined(environment[envKey]);
+    return value ? [[provider, envKey, value] as const] : [];
+  });
 }
 
-// Keep session runtimes isolated so project extension provider registrations
-// cannot leak between threads that share an agent directory.
+export async function applyPiRuntimeApiKeysFromEnvironment(
+  runtime: Pick<ModelRuntime, "setRuntimeApiKey">,
+  environment: Readonly<NodeJS.ProcessEnv> | undefined,
+): Promise<boolean> {
+  const overrides = readPiRuntimeApiKeyOverrides(environment);
+  for (const [provider, _envKey, value] of overrides) {
+    await runtime.setRuntimeApiKey(provider, value);
+  }
+  return overrides.length > 0;
+}
+
+interface PiModelRuntimeInternals {
+  readonly models?: {
+    authContext?: {
+      env(name: string): Promise<string | undefined>;
+      fileExists(path: string): Promise<boolean>;
+    };
+    refresh(options?: Record<string, unknown>): Promise<{
+      aborted: boolean;
+      errors: Map<string, Error>;
+    }>;
+  };
+  readonly credentials?: {
+    readonly store?: {
+      read(providerId: string, options?: unknown): Promise<unknown>;
+    };
+  };
+  readonly config?: {
+    readonly providers?: Map<string, PiRuntimeProviderConfig>;
+  };
+  readonly rebuildProviders?: () => void;
+  readonly recomposeProvider?: (providerId: string) => void;
+  readonly updateModelSnapshot?: () => void;
+  readonly queueAvailabilityRefresh?: (signal?: AbortSignal) => Promise<void>;
+  readonly refreshProviderAvailability?: (providerId: string, signal: AbortSignal) => Promise<void>;
+}
+
+interface PiRuntimeProviderConfig {
+  readonly apiKey?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly models?: ReadonlyArray<
+    Readonly<Record<string, unknown>> & {
+      readonly headers?: Readonly<Record<string, string>>;
+    }
+  >;
+  readonly modelOverrides?: Readonly<
+    Record<
+      string,
+      Readonly<Record<string, unknown>> & {
+        readonly headers?: Readonly<Record<string, string>>;
+      }
+    >
+  >;
+  readonly [key: string]: unknown;
+}
+
+const PI_CONFIG_COMMAND_INHERITED_ENV_KEYS = new Set([
+  "ALL_PROXY",
+  "APPDATA",
+  "COMSPEC",
+  "HOME",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "LANG",
+  "LOCALAPPDATA",
+  "LOGNAME",
+  "NODE_EXTRA_CA_CERTS",
+  "NO_PROXY",
+  "PATH",
+  "PATHEXT",
+  "SHELL",
+  "SSL_CERT_DIR",
+  "SSL_CERT_FILE",
+  "SYSTEMROOT",
+  "TEMP",
+  "TMP",
+  "TMPDIR",
+  "USER",
+  "USERPROFILE",
+  "WINDIR",
+]);
+
+function piConfigCommandEnvironment(
+  selectedEnvironment: Readonly<NodeJS.ProcessEnv>,
+): NodeJS.ProcessEnv {
+  const inherited = Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([name]) =>
+        PI_CONFIG_COMMAND_INHERITED_ENV_KEYS.has(name.toUpperCase()) ||
+        name.toUpperCase().startsWith("LC_") ||
+        name.toUpperCase().startsWith("XDG_"),
+    ),
+  );
+  return buildProviderProcessEnv({
+    driver: PROVIDER,
+    env: inherited,
+    environment: Object.fromEntries(
+      Object.entries(selectedEnvironment).filter(
+        (entry): entry is [string, string] => entry[1] !== undefined,
+      ),
+    ),
+  });
+}
+
+function makePiConfigValueResolver(selectedEnvironment: Readonly<NodeJS.ProcessEnv>) {
+  const commandEnvironment = piConfigCommandEnvironment(selectedEnvironment);
+  const commandCache = new Map<string, string | undefined>();
+  return (config: string): string | undefined => {
+    if (config.startsWith("!")) {
+      if (!commandCache.has(config)) {
+        try {
+          const value = execShellCommandSync(config.slice(1), {
+            encoding: "utf8",
+            env: commandEnvironment,
+            stdio: ["ignore", "pipe", "ignore"],
+            timeout: 10_000,
+          }).trim();
+          commandCache.set(
+            config,
+            value && value !== "undefined" && value !== "null" ? value : undefined,
+          );
+        } catch {
+          commandCache.set(config, undefined);
+        }
+      }
+      return commandCache.get(config);
+    }
+
+    let missing = false;
+    const resolved = config.replace(
+      /\$\$|\$!|\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/gu,
+      (match, bracedName: string | undefined, plainName: string | undefined) => {
+        if (match === "$$") return "$";
+        if (match === "$!") return "!";
+        const value = selectedEnvironment[bracedName ?? plainName ?? ""];
+        if (value === undefined) {
+          missing = true;
+          return "";
+        }
+        return value;
+      },
+    );
+    return missing ? undefined : resolved;
+  };
+}
+
+function resolvePiConfigHeaders(
+  headers: Readonly<Record<string, string>> | undefined,
+  resolveValue: (config: string) => string | undefined,
+): Record<string, string> | undefined {
+  if (!headers) return undefined;
+  const resolved = Object.entries(headers).flatMap(([name, config]) => {
+    const value = resolveValue(config);
+    return value === undefined ? [] : [[name, value] as const];
+  });
+  return resolved.length > 0 ? Object.fromEntries(resolved) : undefined;
+}
+
+function isolatePiRuntimeConfig(
+  runtime: ModelRuntime,
+  selectedEnvironment: Readonly<NodeJS.ProcessEnv>,
+): void {
+  const internals = runtime as unknown as PiModelRuntimeInternals;
+  const providers = internals.config?.providers;
+  if (!providers) {
+    throw new Error("Pi ModelRuntime config is unavailable for account isolation.");
+  }
+  const resolveValue = makePiConfigValueResolver(selectedEnvironment);
+  for (const [providerId, provider] of providers) {
+    const apiKey = provider.apiKey === undefined ? undefined : resolveValue(provider.apiKey);
+    const headers = resolvePiConfigHeaders(provider.headers, resolveValue);
+    const models = provider.models?.map((model) => {
+      const resolvedHeaders = resolvePiConfigHeaders(model.headers, resolveValue);
+      const { headers: _modelHeaders, ...modelBase } = model;
+      return {
+        ...modelBase,
+        ...(resolvedHeaders !== undefined ? { headers: resolvedHeaders } : {}),
+      };
+    });
+    const modelOverrides = provider.modelOverrides
+      ? Object.fromEntries(
+          Object.entries(provider.modelOverrides).map(([modelId, model]) => {
+            const resolvedHeaders = resolvePiConfigHeaders(model.headers, resolveValue);
+            const { headers: _modelHeaders, ...modelBase } = model;
+            return [
+              modelId,
+              {
+                ...modelBase,
+                ...(resolvedHeaders !== undefined ? { headers: resolvedHeaders } : {}),
+              },
+            ];
+          }),
+        )
+      : undefined;
+    const {
+      apiKey: _apiKey,
+      headers: _headers,
+      models: _models,
+      modelOverrides: _modelOverrides,
+      ...providerBase
+    } = provider;
+    providers.set(providerId, {
+      ...providerBase,
+      ...(apiKey !== undefined ? { apiKey } : {}),
+      ...(headers !== undefined ? { headers } : {}),
+      ...(models !== undefined ? { models } : {}),
+      ...(modelOverrides !== undefined ? { modelOverrides } : {}),
+    });
+  }
+  internals.rebuildProviders?.();
+
+  const store = internals.credentials?.store;
+  if (store) {
+    const read = store.read.bind(store);
+    store.read = async (providerId, options) => {
+      const credential = await read(providerId, options);
+      if (
+        typeof credential !== "object" ||
+        credential === null ||
+        !("type" in credential) ||
+        credential.type !== "api_key" ||
+        !("key" in credential) ||
+        typeof credential.key !== "string" ||
+        !credential.key.startsWith("!")
+      ) {
+        return credential;
+      }
+      const key = resolveValue(credential.key);
+      return key === undefined ? undefined : { ...credential, key };
+    };
+  }
+
+  const models = internals.models;
+  if (
+    !models ||
+    !internals.rebuildProviders ||
+    !internals.recomposeProvider ||
+    !internals.updateModelSnapshot ||
+    !internals.queueAvailabilityRefresh ||
+    !internals.refreshProviderAvailability
+  ) {
+    throw new Error("Pi ModelRuntime refresh internals are unavailable for account isolation.");
+  }
+  runtime.refresh = async (options = {}) => {
+    if (options.providers) {
+      for (const providerId of new Set(options.providers)) internals.recomposeProvider!(providerId);
+      internals.updateModelSnapshot!();
+    } else {
+      internals.rebuildProviders!();
+    }
+    const result = await models.refresh({
+      ...options,
+      allowNetwork: options.allowNetwork ?? false,
+    });
+    internals.updateModelSnapshot!();
+    if (options.providers) {
+      await Promise.all(
+        [...new Set(options.providers)].map((providerId) =>
+          internals.refreshProviderAvailability!(
+            providerId,
+            options.signal ?? new AbortController().signal,
+          ),
+        ),
+      );
+    } else {
+      await internals.queueAvailabilityRefresh!(options.signal);
+    }
+    return result;
+  };
+}
+
+function isolatePiModelRuntimeFromAmbientEnvironment(
+  runtime: ModelRuntime,
+  environment: Readonly<NodeJS.ProcessEnv>,
+): void {
+  const models = (runtime as unknown as PiModelRuntimeInternals).models;
+  const authContext = models?.authContext;
+  if (!models || !authContext) {
+    throw new Error("Pi ModelRuntime auth context is unavailable for account isolation.");
+  }
+  models.authContext = {
+    ...authContext,
+    env: async (name) => trimToUndefined(environment[name]),
+    // Vertex is the only built-in provider that probes a credential file.
+    // An isolated account must not discover ADC under the real user home.
+    fileExists: async () => false,
+  };
+  isolatePiRuntimeConfig(runtime, environment);
+
+  const getAuth = runtime.getAuth.bind(runtime);
+  runtime.getAuth = (async (
+    providerOrModel: string | Model<Api>,
+    overrides?: Parameters<ModelRuntime["getAuth"]>[1],
+  ) => {
+    const provider =
+      typeof providerOrModel === "string" ? providerOrModel : providerOrModel.provider;
+    if (provider === "amazon-bedrock") {
+      throw new Error(
+        "Amazon Bedrock is disabled for isolated Pi accounts because the SDK falls back to the ambient AWS credential chain.",
+      );
+    }
+    if (provider === "azure" || provider === "azure-openai-responses") {
+      throw new Error(
+        "Azure OpenAI is disabled for isolated Pi accounts because the SDK reads process-level Azure routing.",
+      );
+    }
+    const result = await getAuth(providerOrModel as Model<Api>, overrides);
+    if (
+      provider === "google-vertex" &&
+      result &&
+      (!trimToUndefined(result.auth.apiKey) || result.auth.apiKey === "gcp-vertex-credentials")
+    ) {
+      throw new Error(
+        "Vertex ADC is disabled for isolated Pi accounts; configure a real instance-scoped API key.",
+      );
+    }
+    return result;
+  }) as ModelRuntime["getAuth"];
+}
+
 export async function createPiModelRuntime(
   agentDir: string,
   piSdk: Pick<PiCodingAgentModule, "ModelRuntime">,
+  importPackage: PiPackageImporter,
+  signal?: AbortSignal,
+  environment?: Readonly<Record<string, string>>,
+  instanceId?: string,
+  paths?: { readonly stateDir: string; readonly homeDir: string },
 ): Promise<ModelRuntime> {
-  return piSdk.ModelRuntime.create({
+  const hasAccountBoundary =
+    environment !== undefined || (instanceId !== undefined && instanceId !== PROVIDER);
+  const runtimeEnvironment = hasAccountBoundary
+    ? buildProviderProcessEnv({
+        driver: PROVIDER,
+        env: {},
+        environment: environment ?? {},
+        ...(instanceId !== undefined ? { instanceId } : {}),
+        ...(paths ? { isolationRootDir: paths.stateDir, homeDir: paths.homeDir } : {}),
+      })
+    : environment;
+  const runtime = await piSdk.ModelRuntime.create({
     authPath: path.join(agentDir, "auth.json"),
     modelsPath: path.join(agentDir, "models.json"),
+    ...(hasAccountBoundary ? { refreshOnCreate: false } : {}),
+  });
+  if (hasAccountBoundary) {
+    isolatePiModelRuntimeFromAmbientEnvironment(runtime, runtimeEnvironment ?? {});
+  }
+  // Pi 1.3 switched Kimi's native protocol. Route legacy official endpoints at
+  // request time so config reloads retain the repair without rewriting profiles.
+  const getAuth = runtime.getAuth.bind(runtime);
+  runtime.getAuth = (async (
+    providerOrModel: string | Model<Api>,
+    overrides?: Parameters<ModelRuntime["getAuth"]>[1],
+  ) => {
+    const resolution = await getAuth(providerOrModel as Model<Api>, overrides);
+    if (
+      !resolution ||
+      typeof providerOrModel === "string" ||
+      providerOrModel.provider !== "kimi-coding" ||
+      providerOrModel.api !== "openai-completions" ||
+      !/^https:\/\/api\.kimi\.com\/coding\/?$/u.test(
+        resolution.auth.baseUrl ?? providerOrModel.baseUrl,
+      )
+    )
+      return resolution;
+    return {
+      ...resolution,
+      auth: { ...resolution.auth, baseUrl: "https://api.kimi.com/coding/v1" },
+    };
+  }) as ModelRuntime["getAuth"];
+
+  // Pi renamed Azure in 1.0.3. Keep saved profiles, credentials and session model IDs
+  // working under their original key; models.json and extensions still compose on top.
+  const { azureProvider } = await importPackage<
+    typeof import("@earendil-works/pi-ai/providers/azure")
+  >("@earendil-works/pi-ai/providers/azure");
+  const azure = azureProvider();
+  const legacyAzureModels = azure
+    .getModels()
+    .filter((model) => model.api === "azure-openai-responses")
+    .map((model) => Object.assign({}, model, { provider: "azure-openai-responses" }));
+  await registerPiNativeCatalog(runtime, {
+    ...azure,
+    id: "azure-openai-responses",
+    name: "Azure OpenAI",
+    getModels: () => legacyAzureModels,
+    getAllModels: () => legacyAzureModels,
+  });
+  if (await applyPiRuntimeApiKeysFromEnvironment(runtime, runtimeEnvironment)) {
+    await runtime.refresh({ allowNetwork: false });
+  }
+  await refreshPiOpenCodeCatalog(runtime, importPackage, {
+    signal,
+    environment: runtimeEnvironment,
+  });
+  return runtime;
+}
+
+export async function refreshPiOpenRouterModels(
+  runtime: ModelRuntime,
+  importPackage: PiPackageImporter,
+  options: {
+    readonly environment?: Readonly<NodeJS.ProcessEnv> | undefined;
+    readonly instanceId?: string | undefined;
+  } = {},
+): Promise<void> {
+  const environment =
+    options.environment ??
+    (options.instanceId !== undefined && options.instanceId !== PROVIDER ? {} : process.env);
+  if (
+    environment.PI_OFFLINE !== undefined ||
+    runtime.getRegisteredProviderIds().includes("openrouter") ||
+    !runtime.hasConfiguredAuth("openrouter") ||
+    runtime.getProvider("openrouter")?.baseUrl !== OPENROUTER_BASE_URL
+  )
+    return;
+  const live = await fetchOpenRouterModels();
+  if (live.length === 0) return;
+  const [{ openrouterProvider }, { isModelType }] = await Promise.all([
+    importPackage<typeof import("@earendil-works/pi-ai/providers/openrouter")>(
+      "@earendil-works/pi-ai/providers/openrouter",
+    ),
+    importPackage<typeof import("@earendil-works/pi-ai/utils/model-operations")>(
+      "@earendil-works/pi-ai/utils/model-operations",
+    ),
+  ]);
+  const base = openrouterProvider();
+  const models = new Map(base.getModels().map((model) => [model.id, model]));
+  for (const model of live) models.set(model.id, model);
+  const otherModels = base.getAllModels?.().filter((model) => !isModelType(model, "chat")) ?? [];
+  await registerPiNativeCatalog(runtime, {
+    ...base,
+    getModels: () => [...models.values()],
+    getAllModels: () => [...models.values(), ...otherModels],
+    refreshModels: async ({ publish }) => {
+      await publish({
+        persist: { models: live, lastModified: Date.now(), checkedAt: Date.now() },
+      });
+    },
   });
 }
 
@@ -1218,6 +1983,38 @@ function modelRegistryFacade(
   piSdk: Pick<PiCodingAgentModule, "ModelRegistry">,
 ): ModelRegistry {
   return new piSdk.ModelRegistry(modelRuntime);
+}
+
+/**
+ * Resolves the model a Pi session will run. Chat sessions and Pi text
+ * generation share it so a model id names the same model in both places,
+ * including OpenRouter models discovered on demand and provider-qualified
+ * custom slugs. Returns undefined only when no model id was requested, so the
+ * SDK picks its default.
+ */
+export async function resolvePiSessionModel(input: {
+  readonly modelRuntime: ModelRuntime;
+  readonly piSdk: Pick<PiCodingAgentModule, "ModelRegistry">;
+  readonly importPackage: PiPackageImporter;
+  readonly modelId: string | undefined;
+  readonly environment?: Readonly<Record<string, string>> | undefined;
+  readonly instanceId?: string | undefined;
+}): Promise<Model<Api> | undefined> {
+  const registry = modelRegistryFacade(input.modelRuntime, input.piSdk);
+  const requested = parseModelReference(input.modelId);
+  if (requested?.provider === "openrouter" && !registry.find(requested.provider, requested.id)) {
+    await refreshPiOpenRouterModels(input.modelRuntime, input.importPackage, {
+      environment: input.environment,
+      instanceId: input.instanceId,
+    });
+  }
+  const model = findModelInRegistry(registry, input.modelId);
+  if (input.modelId && !model) {
+    throw new Error(
+      `Pi model '${input.modelId}' is not available. Use a discovered model or a provider-qualified custom model slug like 'openai/gpt-5.5'.`,
+    );
+  }
+  return model;
 }
 
 function extensionDisplayName(extension: {
@@ -1231,7 +2028,7 @@ function extensionDisplayName(extension: {
 }
 
 function makePiUserInputOption(label: string): UserInputQuestion["options"][number] {
-  const normalizedLabel = trimToUndefined(label) ?? "Option";
+  const normalizedLabel = trimPiDisplayText(label) ?? "Option";
   return { label: normalizedLabel, description: normalizedLabel };
 }
 
@@ -1240,7 +2037,7 @@ export function makePiUserInputOptions(
 ): ReadonlyArray<PiUserInputOptionMapping> {
   const labelCounts = new Map<string, number>();
   return labels.map((label, index) => {
-    const baseLabel = trimToUndefined(label) ?? `Option ${index + 1}`;
+    const baseLabel = trimPiDisplayText(label) ?? `Option ${index + 1}`;
     const count = (labelCounts.get(baseLabel) ?? 0) + 1;
     labelCounts.set(baseLabel, count);
     const displayLabel = count === 1 ? baseLabel : `${baseLabel} (${count})`;
@@ -1265,7 +2062,7 @@ function firstPiUserInputAnswer(
   return undefined;
 }
 
-export const PLAIN_PI_EXTENSION_THEME = {
+const PLAIN_PI_EXTENSION_THEME = {
   fg(_color: string, text: string) {
     return text;
   },
@@ -1307,6 +2104,7 @@ export const PLAIN_PI_EXTENSION_THEME = {
 const makePiAdapter = (options?: PiAdapterLiveOptions) =>
   Effect.gen(function* () {
     const serverConfig = yield* ServerConfig;
+    const toolImagesRoot = toolResultImagesRoot(serverConfig.stateDir);
     const fileSystem = yield* FileSystem.FileSystem;
     const agentGatewayCredentials = Option.getOrUndefined(
       yield* Effect.serviceOption(AgentGatewayCredentials),
@@ -1315,6 +2113,62 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
       PROVIDER_ADAPTER_RUNTIME_EVENT_BUFFER_CAPACITY,
     );
     const sessions = new Map<ThreadId, PiSessionContext>();
+    const piExtensionModeCoordinator = makePiExtensionModeCoordinator(() => ({
+      hasExtensionEnabledDefault: [...sessions.values()].some(
+        (context) => context.extensionsEnabled,
+      ),
+      hasIsolatedMode: [...sessions.values()].some((context) => !context.extensionsEnabled),
+    }));
+    const reservePiExtensionMode = (isolatedAccount: boolean, replacingThreadId?: ThreadId) =>
+      piExtensionModeCoordinator.reserve(
+        isolatedAccount,
+        replacingThreadId === undefined
+          ? undefined
+          : {
+              hasExtensionEnabledDefault: [...sessions.entries()].some(
+                ([threadId, context]) =>
+                  threadId !== replacingThreadId && context.extensionsEnabled,
+              ),
+              hasIsolatedMode: [...sessions.entries()].some(
+                ([threadId, context]) =>
+                  threadId !== replacingThreadId && !context.extensionsEnabled,
+              ),
+            },
+      );
+    // The selected Pi CLI path (binaryPath) is not used: see importPiRuntimePackage.
+    const resolvePiSdk = async (_input: {
+      readonly binaryPath?: string | undefined;
+      readonly environment?: Readonly<Record<string, string>> | undefined;
+      readonly instanceId?: string | undefined;
+    }) => ({
+      codingAgent: await loadPiCodingAgentModule(),
+      importPackage: importPiRuntimePackage,
+    });
+    const resetPiApiProviders = async (importPackage: PiPackageImporter) => {
+      const { resetApiProviders } = await importPackage<
+        typeof import("@earendil-works/pi-ai/compat")
+      >("@earendil-works/pi-ai/compat");
+      resetApiProviders();
+    };
+    const withPiDiscoveryReservation = async <A>(
+      input: Parameters<typeof resolvePiSdk>[0],
+      run: (noExtensions: boolean, loadSdk: () => ReturnType<typeof resolvePiSdk>) => Promise<A>,
+    ): Promise<A> => {
+      const { environment, instanceId } = input;
+      const isolatedAccount =
+        environment !== undefined || (instanceId !== undefined && instanceId !== PROVIDER);
+      const reservation = reservePiExtensionMode(isolatedAccount);
+      try {
+        return await run(reservation.noExtensions, async () => {
+          const sdk = await resolvePiSdk(input);
+          if (isolatedAccount) await resetPiApiProviders(sdk.importPackage);
+          return sdk;
+        });
+      } finally {
+        reservation.release();
+      }
+    };
+    const dispatchLock = makeKeyedLock<ThreadId>();
     const ownsNativeEventLogger = options?.nativeEventLogger === undefined;
     const nativeEventLogger =
       options?.nativeEventLogger ??
@@ -1322,40 +2176,28 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
         ? yield* makeEventNdjsonLogger(options.nativeEventLogPath, { stream: "native" })
         : undefined);
     const runtimeEventIngress = yield* makeBoundedCallbackIngress<
-      ProviderRuntimeEvent,
+      SizedProviderRuntimeEvent,
       never,
       never
     >(
-      (event) =>
-        (nativeEventLogger && event.raw
-          ? nativeEventLogger.write(event.raw, event.threadId).pipe(Effect.ignore)
+      (item) =>
+        (nativeEventLogger && item.event.raw
+          ? nativeEventLogger.write(item.event.raw, item.event.threadId).pipe(Effect.ignore)
           : Effect.void
-        ).pipe(Effect.andThen(Queue.offer(runtimeEventQueue, event)), Effect.asVoid),
+        ).pipe(Effect.andThen(Queue.offer(runtimeEventQueue, item.event)), Effect.asVoid),
       {
         capacity: PROVIDER_ADAPTER_RUNTIME_EVENT_BUFFER_CAPACITY,
         maxBufferedBytes: PROVIDER_RUNTIME_CALLBACK_BUFFER_MAX_BYTES,
         terminalReserve: PROVIDER_RUNTIME_CALLBACK_TERMINAL_RESERVE,
-        isTerminal: isTerminalProviderRuntimeEvent,
-        sizeOf: providerRuntimeEventBytes,
+        isTerminal: (item) => isTerminalProviderRuntimeEvent(item.event),
+        sizeOf: (item) => item.bytes,
       },
     );
-
-    const loadPiSdk = (method: string) =>
-      Effect.tryPromise({
-        try: () => loadPiCodingAgentModule(),
-        catch: (cause) =>
-          new ProviderAdapterRequestError({
-            provider: PROVIDER,
-            method,
-            detail: toMessage(cause, "Failed to load Pi SDK."),
-            cause,
-          }),
-      });
 
     const makeEventBase = makePiRuntimeEventBase;
 
     const offerRuntimeEvent = (event: ProviderRuntimeEvent) => {
-      runtimeEventIngress.offer(compactProviderRuntimeEventForIngress(event));
+      runtimeEventIngress.offer(compactProviderRuntimeEventForIngress(event, { toolImagesRoot }));
     };
 
     const offerRuntimeError = (
@@ -1383,6 +2225,73 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
         },
       } satisfies ProviderRuntimeEvent);
     };
+
+    const offerPiRetryWarning = (
+      context: PiSessionContext,
+      input: {
+        readonly message: string;
+        readonly method: string;
+        readonly messageType?: string;
+        readonly detail?: unknown;
+      },
+    ) => {
+      offerRuntimeEvent({
+        ...makeEventBase(context),
+        type: "runtime.warning",
+        payload: {
+          message: input.message,
+          detail: input.detail ?? { method: input.method },
+        },
+        raw: {
+          source: "pi.sdk.event",
+          method: input.method,
+          ...(input.messageType ? { messageType: input.messageType } : {}),
+          payload: input.detail ?? { message: input.message },
+        },
+      } satisfies ProviderRuntimeEvent);
+    };
+
+    // Projects approval-gate requests onto Synara's approval events. The item id
+    // matches the tool item tool_execution_start already opened for this call.
+    const makePiApprovalGateSink = (context: PiSessionContext) => ({
+      opened: (request: PiApprovalRequestOpened) => {
+        offerRuntimeEvent({
+          ...makeEventBase(context),
+          type: "request.opened",
+          requestId: RuntimeRequestId.makeUnsafe(request.requestId),
+          itemId: RuntimeItemId.makeUnsafe(`pi-tool-${request.toolCallId}`),
+          providerRefs: { providerItemId: ProviderItemId.makeUnsafe(request.toolCallId) },
+          payload: {
+            requestType: request.requestType,
+            ...(request.detail ? { detail: request.detail } : {}),
+            args: {
+              toolName: request.toolName,
+              input: request.input,
+              sessionApprovalAvailable: true,
+            },
+          },
+          raw: {
+            source: "pi.sdk.event",
+            method: "tool_call/approval-requested",
+            payload: { requestId: request.requestId, toolCallId: request.toolCallId },
+          },
+        } satisfies ProviderRuntimeEvent);
+      },
+      resolved: (request: PiApprovalRequestResolved) => {
+        offerRuntimeEvent({
+          ...makeEventBase(context),
+          type: "request.resolved",
+          requestId: RuntimeRequestId.makeUnsafe(request.requestId),
+          itemId: RuntimeItemId.makeUnsafe(`pi-tool-${request.toolCallId}`),
+          payload: { requestType: request.requestType, decision: request.decision },
+          raw: {
+            source: "pi.sdk.event",
+            method: "tool_call/approval-resolved",
+            payload: { requestId: request.requestId, decision: request.decision },
+          },
+        } satisfies ProviderRuntimeEvent);
+      },
+    });
 
     const resolvePiExtensionUserInput = (
       context: PiSessionContext,
@@ -1463,44 +2372,18 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
       });
     };
 
-    // Bridges the common Pi extension UI primitives onto Synara's existing
-    // pending user-input flow; terminal/TUI-only APIs remain no-op by design.
     const makePiExtensionUIContext = (context: PiSessionContext): ExtensionUIContext => {
       const unsupportedWarnings = new Set<string>();
-      const statusTexts = new Map<string, string>();
-      let workingMessage: string | undefined;
       const warnUnsupported = (method: string) => {
         if (unsupportedWarnings.has(method)) return;
         unsupportedWarnings.add(method);
-        offerRuntimeEvent({
-          ...makeEventBase(context, { includeTurnId: false }),
-          type: "runtime.warning",
-          payload: {
-            message: `Pi extension UI API '${method}' is not supported in Synara yet.`,
-            detail: { method },
-          },
-          raw: {
-            source: "pi.sdk.event",
-            method: "extension/ui-unsupported",
-            payload: { method },
-          },
-        } satisfies ProviderRuntimeEvent);
+        Effect.runFork(
+          Effect.logDebug("pi.extension_ui_unsupported", {
+            threadId: context.session.threadId,
+            method,
+          }),
+        );
       };
-      const emitPluginProgress = (summary: string) => {
-        const normalized = trimToUndefined(summary);
-        if (!normalized) return;
-        offerRuntimeEvent({
-          ...makeEventBase(context),
-          type: "tool.progress",
-          payload: { toolName: "Pi plugin", summary: normalized },
-          raw: {
-            source: "pi.sdk.event",
-            method: "extension/ui-progress",
-            payload: { summary: normalized },
-          },
-        } satisfies ProviderRuntimeEvent);
-      };
-
       const uiContext: ExtensionUIContext = {
         async select(title, options, opts) {
           const questionId = "selection";
@@ -1510,8 +2393,8 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
             opts,
             question: {
               id: questionId,
-              header: trimToUndefined(title) ?? "Pi plugin",
-              question: trimToUndefined(title) ?? "Choose an option.",
+              header: trimPiDisplayText(title) ?? "Pi plugin",
+              question: trimPiDisplayText(title) ?? "Choose an option.",
               options: optionMappings.map((mapping) => mapping.option),
             },
             rawPayload: { title, options },
@@ -1526,9 +2409,9 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
             opts,
             question: {
               id: questionId,
-              header: trimToUndefined(title) ?? "Pi plugin",
+              header: trimPiDisplayText(title) ?? "Pi plugin",
               question:
-                trimToUndefined(message) ?? trimToUndefined(title) ?? "Confirm this action?",
+                trimPiDisplayText(message) ?? trimPiDisplayText(title) ?? "Confirm this action?",
               options: [makePiUserInputOption("Yes"), makePiUserInputOption("No")],
             },
             rawPayload: { title, message },
@@ -1542,54 +2425,35 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
             opts,
             question: {
               id: questionId,
-              header: trimToUndefined(title) ?? "Pi plugin",
+              header: trimPiDisplayText(title) ?? "Pi plugin",
               question:
-                trimToUndefined(placeholder) ?? trimToUndefined(title) ?? "Type a response.",
+                trimPiDisplayText(placeholder) ?? trimPiDisplayText(title) ?? "Type a response.",
               options: [],
             },
             rawPayload: { title, placeholder },
           });
           return firstPiUserInputAnswer(answers, questionId);
         },
-        notify(message, type) {
-          const normalized = trimToUndefined(message);
+        notify(message, type = "info") {
+          const normalized = trimPiDisplayText(message);
           if (!normalized) return;
-          if (type === "warning" || type === "error") {
-            offerRuntimeEvent({
-              ...makeEventBase(context),
-              type: "runtime.warning",
-              payload: { message: normalized, detail: { type: type ?? "info" } },
-              raw: {
-                source: "pi.sdk.event",
-                method: "extension/ui/notify",
-                payload: { message: normalized, type },
-              },
-            } satisfies ProviderRuntimeEvent);
-            return;
-          }
-          emitPluginProgress(normalized);
+          offerRuntimeEvent({
+            ...makeEventBase(context),
+            type: "runtime.warning",
+            payload: { message: normalized, detail: { type } },
+            raw: {
+              source: "pi.sdk.event",
+              method: "extension/ui/notify",
+              payload: { message: normalized, type },
+            },
+          } satisfies ProviderRuntimeEvent);
         },
         onTerminalInput() {
           warnUnsupported("onTerminalInput");
           return () => undefined;
         },
-        setStatus(key, text) {
-          const normalizedKey = trimToUndefined(key) ?? "status";
-          const normalizedText = trimToUndefined(text);
-          if (!normalizedText) {
-            statusTexts.delete(normalizedKey);
-            return;
-          }
-          if (statusTexts.get(normalizedKey) === normalizedText) return;
-          statusTexts.set(normalizedKey, normalizedText);
-          emitPluginProgress(`${normalizedKey}: ${normalizedText}`);
-        },
-        setWorkingMessage(message) {
-          const normalizedMessage = trimToUndefined(message);
-          if (!normalizedMessage || normalizedMessage === workingMessage) return;
-          workingMessage = normalizedMessage;
-          emitPluginProgress(normalizedMessage);
-        },
+        setStatus() {},
+        setWorkingMessage() {},
         setWorkingVisible() {},
         setWorkingIndicator() {},
         setHiddenThinkingLabel() {},
@@ -1602,9 +2466,7 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
         setHeader() {
           warnUnsupported("setHeader");
         },
-        setTitle(title) {
-          if (title) emitPluginProgress(title);
-        },
+        setTitle() {},
         async custom() {
           warnUnsupported("custom");
           return undefined as never;
@@ -1648,40 +2510,476 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
       return uiContext;
     };
 
-    const completePromptRejection = (context: PiSessionContext, turnId: TurnId, cause: unknown) => {
-      if (context.activeTurnId !== turnId) {
-        return;
-      }
+    const reinstallPiGatewayTools = (context: PiSessionContext): void => {
+      const lease = context.gatewaySessionLease;
+      const connection = context.gatewayConnection;
+      if (!lease || !connection) return;
+      const threadId = context.session.threadId;
+      Effect.runFork(
+        Effect.promise(async () => {
+          if (context.stopped || sessions.get(threadId) !== context) return;
+          if (context.gatewaySessionLease !== lease || context.gatewayConnection !== connection) {
+            return;
+          }
+          const fetchOptions =
+            options?.agentGatewayFetch === undefined ? {} : { fetch: options.agentGatewayFetch };
+          let freshNames: string[];
+          try {
+            const catalog = await listAgentGatewayMcpTools({ connection, ...fetchOptions });
+            freshNames = catalog.map((tool) => tool.name);
+          } catch {
+            return;
+          }
+          const installedNames = new Set(context.gatewayTools.map((tool) => tool.name));
+          const freshNameSet = piInstalledGatewayToolNames(freshNames);
+          const sameCatalog =
+            installedNames.size === freshNameSet.size &&
+            [...freshNameSet].every((name) => installedNames.has(name));
+          if (sameCatalog) return;
+          let rebuilt: ReadonlyArray<ToolDefinition>;
+          try {
+            rebuilt = await buildPiAgentGatewayCustomTools({
+              connection,
+              defineTool: context.gatewayDefineTool,
+              enableComputerControl: context.enableComputerControl === true,
+              ...fetchOptions,
+            });
+          } catch (cause) {
+            // Rotation must not drop computer:*; installed definitions stay valid via the rotated bearer, so keep them instead of clearing.
+            offerRuntimeEvent({
+              ...makeEventBase(context, { includeTurnId: false }),
+              type: "runtime.warning",
+              payload: {
+                message:
+                  "Pi could not refresh the Synara gateway tool catalog after rotation; keeping the previous tools.",
+                detail: { method: "gateway/rotate", cause: toMessage(cause, "refresh failed") },
+              },
+              raw: {
+                source: "pi.sdk.event",
+                method: "gateway/rotate",
+                payload: { cause: cause ?? null },
+              },
+            } satisfies ProviderRuntimeEvent);
+            return;
+          }
+          if (context.stopped || sessions.get(threadId) !== context) return;
+          if (context.gatewaySessionLease !== lease || context.gatewayConnection !== connection) {
+            return;
+          }
+          const rebuiltByName = new Map(rebuilt.map((tool) => [tool.name, tool]));
+          const nextInstalled: ToolDefinition[] = [];
+          for (const installed of context.gatewayTools) {
+            const fresh = rebuiltByName.get(installed.name);
+            if (!fresh) continue;
+            // Mutate in place: the Pi SDK holds these same definition objects
+            // and exposes no post-construction registration API.
+            for (const key of Object.keys(installed)) {
+              delete (installed as unknown as Record<string, unknown>)[key];
+            }
+            Object.assign(installed, fresh);
+            nextInstalled.push(installed);
+            rebuiltByName.delete(installed.name);
+          }
+          const addedNames = [...rebuiltByName.keys()];
+          for (const added of rebuiltByName.values()) nextInstalled.push(added);
+          context.gatewayTools = nextInstalled;
+          context.gatewayControlAvailable = nextInstalled.length > 0;
+          const removed = [...installedNames].filter((name) => !freshNameSet.has(name));
+          const droppedComputer = removed.filter((name) => name.startsWith("computer"));
+          const addedComputer = addedNames.filter((name) => name.startsWith("computer"));
+          if (addedNames.length > 0 || droppedComputer.length > 0) {
+            offerRuntimeEvent({
+              ...makeEventBase(context, { includeTurnId: false }),
+              type: "runtime.warning",
+              payload: {
+                message:
+                  "Pi gateway tool catalog changed after rotation; added tools need a session restart before the model can call them.",
+                detail: {
+                  method: "gateway/rotate",
+                  ...(addedNames.length > 0 ? { added: addedNames } : {}),
+                  ...(removed.length > 0 ? { removed } : {}),
+                  ...(addedComputer.length > 0 ? { addedComputer } : {}),
+                  ...(droppedComputer.length > 0 ? { droppedComputer } : {}),
+                },
+              },
+              raw: {
+                source: "pi.sdk.event",
+                method: "gateway/rotate",
+                payload: { added: addedNames, removed },
+              },
+            } satisfies ProviderRuntimeEvent);
+          }
+          if (removed.length > 0) {
+            try {
+              context.runtime.session.setActiveToolsByName(
+                context.runtime.session
+                  .getActiveToolNames()
+                  .filter((name) => !removed.includes(name)),
+              );
+            } catch {}
+          }
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("pi.agent_gateway.tool_reinstall_failed", { threadId, cause }),
+          ),
+        ),
+      );
+    };
 
-      const message = toMessage(cause, "Pi turn failed.");
-      const failure = classifyPiTurnFailure(message);
-      const completionBase = makeEventBase(context);
-      if (failure.state === "failed") {
-        offerRuntimeError(context, { message, method: "prompt", cause });
+    const completeMessageItems = (
+      context: PiSessionContext,
+      failed: boolean,
+      raw: ProviderRuntimeEvent["raw"],
+    ) => {
+      if (context.activeAssistantItemId) {
+        offerRuntimeEvent({
+          ...makeEventBase(context),
+          itemId: context.activeAssistantItemId,
+          type: "item.completed",
+          payload: {
+            itemType: "assistant_message",
+            status: failed ? "failed" : "completed",
+            title: "Assistant",
+          },
+          raw,
+        } satisfies ProviderRuntimeEvent);
       }
-      Effect.runFork(cancelAgentGatewayTurn(context.gatewaySessionLease, turnId));
+      if (context.activeReasoningItemId) {
+        offerRuntimeEvent({
+          ...makeEventBase(context),
+          itemId: context.activeReasoningItemId,
+          type: "item.completed",
+          payload: {
+            itemType: "reasoning",
+            status: failed ? "failed" : "completed",
+            title: "Reasoning",
+          },
+          raw,
+        } satisfies ProviderRuntimeEvent);
+      }
+      context.activeAssistantItemId = undefined;
+      context.activeReasoningItemId = undefined;
+    };
+
+    const completePrompt = (
+      context: PiSessionContext,
+      turnId: TurnId,
+      errorMessage: string | undefined,
+      cause?: unknown,
+    ) => {
+      if (context.stopped || context.activeTurnId !== turnId) return;
+      if (context.pendingAbortTurnId === turnId) context.pendingAbortTurnId = undefined;
+      const raw = {
+        source: "pi.sdk.event" as const,
+        method: "prompt",
+        payload: cause ?? {},
+      };
+      const stats = context.runtime.session.getSessionStats();
+      const usage = normalizePiTokenUsage(stats, context.runtime.session.model?.contextWindow);
+      context.lastKnownTokenUsage = usage;
+      const failure = errorMessage ? classifyPiTurnFailure(errorMessage) : undefined;
+      const leafId = context.runtime.session.sessionManager.getLeafId();
+      const turn = context.turns.find((candidate) => candidate.id === turnId);
+      if (turn) turn.leafId = leafId;
+      completeMessageItems(context, Boolean(errorMessage), raw);
+      if (usage) {
+        offerRuntimeEvent({
+          ...makeEventBase(context),
+          type: "thread.token-usage.updated",
+          payload: { usage },
+          raw,
+        } satisfies ProviderRuntimeEvent);
+      }
+      if (errorMessage && failure?.state === "failed") {
+        offerRuntimeError(context, {
+          message: errorMessage,
+          method: "prompt",
+          cause,
+        });
+      }
+      const completionBase = makeEventBase(context);
+      if (context.gatewaySessionLease && context.gatewayConnection) {
+        const outgoingLease = context.gatewaySessionLease;
+        const drainage = outgoingLease.retireTurn(turnId);
+        outgoingLease.release();
+        const replacementLease = acquireAgentGatewaySessionLease(
+          agentGatewayCredentials,
+          context.session.threadId,
+          PROVIDER,
+          context.gatewayCapabilityInput,
+        );
+        if (replacementLease) {
+          context.gatewaySessionLease = replacementLease;
+          // Installed gateway tools close over this object, so mutating it in
+          // place keeps their bearer current without re-registration.
+          Object.assign(context.gatewayConnection, replacementLease.connection);
+          context.gatewayControlAvailable = true;
+          reinstallPiGatewayTools(context);
+        } else {
+          delete context.gatewaySessionLease;
+          delete context.gatewayConnection;
+          context.gatewayControlAvailable = false;
+          const rotationTurnId = TurnId.makeUnsafe(crypto.randomUUID());
+          offerRuntimeEvent({
+            ...makeEventBase(context, { includeTurnId: false }),
+            turnId: rotationTurnId,
+            type: "runtime.error",
+            payload: {
+              message:
+                "Pi could not rotate the Synara gateway credential after the turn; Synara tools are unavailable until the session restarts.",
+              class: classifyPiRuntimeError("gateway credential rotation failed"),
+            },
+            raw: {
+              source: "pi.sdk.event",
+              method: "gateway/rotate",
+              payload: { turnId },
+            },
+          } satisfies ProviderRuntimeEvent);
+        }
+        Effect.runFork(
+          Effect.promise(() => drainage).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("pi.agent_gateway.turn_retirement_failed", { turnId, cause }),
+            ),
+          ),
+        );
+      }
       context.activeTurnId = undefined;
+      delete context.activeTurnErrorMessage;
       context.activeAssistantItemId = undefined;
       context.activeReasoningItemId = undefined;
       context.activeToolItems.clear();
-      context.session = makeSessionSnapshot(context);
+      context.session = makeSessionSnapshot(context, new Date().toISOString());
       offerRuntimeEvent({
         ...completionBase,
         type: "turn.completed",
-        payload: {
-          state: failure.state,
-          stopReason: failure.stopReason,
-          errorMessage: message,
-        },
-        raw: { source: "pi.sdk.event", method: "prompt", payload: cause },
+        payload:
+          errorMessage && failure
+            ? {
+                state: failure.state,
+                stopReason: failure.stopReason,
+                errorMessage,
+                usage: stats,
+              }
+            : { state: "completed", stopReason: null, usage: stats },
+        raw,
       } satisfies ProviderRuntimeEvent);
     };
 
-    const recordItem = (context: PiSessionContext, item: unknown) => {
+    const startPrompt = (
+      context: PiSessionContext,
+      turnId: TurnId,
+      text: string,
+      images: ImageContent[],
+    ) => {
+      delete context.activeTurnErrorMessage;
+      // The SDK's isStreaming flips only deep inside prompt() preflight; a concurrent send must not read that gap as settled.
+      context.promptCommitting = turnId;
+      let resolveCommit!: () => void;
+      const committed = new Promise<void>((resolve) => {
+        resolveCommit = resolve;
+      });
+      context.promptCommit = committed;
+      let commitSettled = false;
+      const settled = () => {
+        if (commitSettled) return;
+        commitSettled = true;
+        if (context.promptCommitting === turnId) context.promptCommitting = undefined;
+        if (context.promptCommit === committed) context.promptCommit = undefined;
+        resolveCommit();
+      };
+      // A prompt owns all SDK retries, compaction and queued continuations.
+      // agent_end is per attempt; agent_settled also fires before a rejection.
+      void context.runtime.session
+        .prompt(text, {
+          ...(images.length > 0 ? { images } : {}),
+          preflightResult: (success) => {
+            if (success) settled();
+          },
+        })
+        .then(
+          () => {
+            settled();
+            completePrompt(context, turnId, context.activeTurnErrorMessage);
+          },
+          (cause) => {
+            settled();
+            completePrompt(context, turnId, toMessage(cause, "Pi turn failed."), cause);
+          },
+        );
+    };
+
+    const awaitPromptCommit = (context: PiSessionContext) => {
+      const pending = context.promptCommit;
+      return pending === undefined
+        ? Effect.void
+        : Effect.promise(() => pending).pipe(Effect.uninterruptible);
+    };
+
+    const closeSettledActiveTurn = (context: PiSessionContext) => {
+      const turnId = context.activeTurnId;
+      if (
+        turnId === undefined ||
+        context.runtime.session.isStreaming ||
+        context.promptCommitting === turnId
+      ) {
+        return;
+      }
+      completePrompt(context, turnId, context.activeTurnErrorMessage);
+    };
+
+    const buildProviderText = (context: PiSessionContext, text: string) =>
+      buildPiTurnPrompt(context, {
+        text,
+        gatewayControlAvailable: context.gatewayControlAvailable,
+      });
+
+    const sendTurnBusyError = () =>
+      new ProviderAdapterValidationError({
+        provider: PROVIDER,
+        operation: "sendTurn",
+        issue: "A Pi turn is already active for this thread.",
+      });
+
+    const applyPiModelSelection = (context: PiSessionContext, selection: PiModelSelection) =>
+      Effect.gen(function* () {
+        const model = findModelInRegistry(context.modelRegistry, selection.model);
+        if (!model) {
+          return yield* new ProviderAdapterValidationError({
+            provider: PROVIDER,
+            operation: "model/set",
+            issue: `Pi model '${selection.model}' is not available. Use a discovered model or a provider-qualified custom model slug like 'openai/gpt-5.5'.`,
+          });
+        }
+        yield* Effect.tryPromise({
+          try: () => context.runtime.session.setModel(model),
+          catch: (cause) =>
+            new ProviderAdapterRequestError({
+              provider: PROVIDER,
+              method: "model/set",
+              detail: toMessage(cause, "Failed to set Pi model."),
+              cause,
+            }),
+        });
+        const thinkingLevel = normalizePiThinkingLevel(selection.options?.thinkingLevel);
+        if (thinkingLevel) {
+          context.runtime.session.setThinkingLevel(thinkingLevel);
+        }
+      });
+
+    const isPiReloadPayload = (payload: { text: string; images: ImageContent[] }) =>
+      payload.images.length === 0 && isPiReloadCommand(payload.text);
+
+    const queuePiFollowUp = (
+      context: PiSessionContext,
+      payload: { text: string; images: ImageContent[] },
+    ) =>
+      Effect.tryPromise({
+        try: () =>
+          context.runtime.session.followUp(
+            buildProviderText(context, payload.text),
+            payload.images,
+          ),
+        catch: (cause) =>
+          new ProviderAdapterRequestError({
+            provider: PROVIDER,
+            method: "turn/followUp",
+            detail: toMessage(cause, "Failed to queue Pi follow-up."),
+            cause,
+          }),
+      });
+
+    const steerPiTurn = (context: PiSessionContext, text: string, images: ImageContent[]) =>
+      Effect.tryPromise({
+        try: () => context.runtime.session.steer(text, images),
+        catch: (cause) =>
+          new ProviderAdapterRequestError({
+            provider: PROVIDER,
+            method: "turn/steer",
+            detail: toMessage(cause, "Failed to steer Pi turn."),
+            cause,
+          }),
+      });
+
+    const runPiReload = (context: PiSessionContext, command: string) =>
+      Effect.gen(function* () {
+        offerRuntimeEvent({
+          ...makeEventBase(context),
+          type: "turn.started",
+          payload: {
+            ...(context.runtime.session.model
+              ? {
+                  model: `${context.runtime.session.model.provider}/${context.runtime.session.model.id}`,
+                }
+              : {}),
+            effort: context.runtime.session.thinkingLevel,
+          },
+          raw: { source: "pi.sdk.event", method: "reload", payload: { command } },
+        } satisfies ProviderRuntimeEvent);
+        yield* Effect.tryPromise({
+          try: () => context.runtime.session.reload(),
+          catch: (cause) =>
+            new ProviderAdapterRequestError({
+              provider: PROVIDER,
+              method: "session/reload",
+              detail: toMessage(cause, "Failed to reload Pi resources."),
+              cause,
+            }),
+        }).pipe(
+          Effect.catch((error) =>
+            Effect.gen(function* () {
+              const message = error.message;
+              offerRuntimeEvent({
+                ...makeEventBase(context),
+                type: "turn.completed",
+                payload: { state: "failed", stopReason: "error", errorMessage: message },
+                raw: { source: "pi.sdk.event", method: "reload", payload: error },
+              } satisfies ProviderRuntimeEvent);
+              offerRuntimeError(context, {
+                message,
+                method: "session/reload",
+                cause: error,
+              });
+              yield* cancelAgentGatewayTurn(context.gatewaySessionLease, context.activeTurnId);
+              context.activeTurnId = undefined;
+              context.session = makeSessionSnapshot(context, new Date().toISOString());
+              return yield* Effect.fail(error);
+            }),
+          ),
+        );
+        offerRuntimeEvent({
+          ...makeEventBase(context),
+          type: "turn.completed",
+          payload: { state: "completed", stopReason: "reload" },
+          raw: { source: "pi.sdk.event", method: "reload", payload: { command } },
+        } satisfies ProviderRuntimeEvent);
+        yield* cancelAgentGatewayTurn(context.gatewaySessionLease, context.activeTurnId);
+        context.activeTurnId = undefined;
+        context.session = makeSessionSnapshot(context, new Date().toISOString());
+      });
+
+    const dispatchResult = (context: PiSessionContext, turnId: TurnId) => ({
+      threadId: context.session.threadId,
+      turnId,
+      resumeCursor: getSessionFile(context.runtime.session),
+    });
+
+    const recordItem = (context: PiSessionContext, item: unknown, toolCallId?: string) => {
       const turn = context.activeTurnId
         ? context.turns.find((candidate) => candidate.id === context.activeTurnId)
         : context.turns.at(-1);
-      turn?.items.push(item);
+      if (!turn) return;
+      if (toolCallId !== undefined) {
+        const index = turn.toolItemIndexes.get(toolCallId);
+        if (index !== undefined) {
+          const previous = turn.items[index];
+          turn.items[index] =
+            isRecord(previous) && isRecord(item) ? { ...previous, ...item } : item;
+          return;
+        }
+        turn.toolItemIndexes.set(toolCallId, turn.items.length);
+      }
+      turn.items.push(item);
     };
 
     const requireSession = Effect.fn("PiAdapter.requireSession")(function* (threadId: ThreadId) {
@@ -1695,8 +2993,30 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
       return context;
     });
 
+    const abortSessionTurn = (context: PiSessionContext) => {
+      // Otherwise the SDK can start a queued continuation after aborting backoff.
+      context.runtime.session.clearQueue();
+      return context.runtime.session.abort();
+    };
+
+    // prompt() preflight leaves no run for abort() to reach, so defer the abort until agent_start.
+    const interruptActiveTurn = (context: PiSessionContext) => {
+      const turnId = context.activeTurnId;
+      if (
+        turnId !== undefined &&
+        context.promptCommitting === turnId &&
+        !context.runtime.session.isStreaming
+      ) {
+        context.pendingAbortTurnId = turnId;
+        return abortSessionTurn(context);
+      }
+      return abortSessionTurn(context);
+    };
+
     const disposeSessionContext = async (context: PiSessionContext) => {
       try {
+        context.runtime.session.clearQueue();
+        context.runtime.session.abortRetry();
         await Effect.runPromise(
           cancelAgentGatewayTurn(context.gatewaySessionLease, context.activeTurnId),
         );
@@ -1706,6 +3026,7 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
           pending.resolve({});
         }
         context.pendingUserInputs.clear();
+        context.approvalGate?.cancelAll();
         context.stopped = true;
         let runtimeFailure: unknown;
         try {
@@ -1797,6 +3118,18 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
     const handleSessionEvent = (context: PiSessionContext, event: AgentSessionEvent) => {
       switch (event.type) {
         case "agent_start":
+          if (
+            context.pendingAbortTurnId !== undefined &&
+            context.pendingAbortTurnId === context.activeTurnId
+          ) {
+            void abortSessionTurn(context).catch((cause) => {
+              offerRuntimeError(context, {
+                message: toMessage(cause, "Failed to interrupt Pi turn."),
+                method: "turn/interrupt",
+                cause,
+              });
+            });
+          }
           offerRuntimeEvent({
             ...makeEventBase(context),
             type: "thread.state.changed",
@@ -1819,6 +3152,15 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
             raw: { source: "pi.sdk.event", messageType: event.type, payload: event },
           } satisfies ProviderRuntimeEvent);
           return;
+        case "message_end":
+          if (event.message.role === "assistant") {
+            completeMessageItems(
+              context,
+              event.message.stopReason === "error" || event.message.stopReason === "aborted",
+              { source: "pi.sdk.event", messageType: event.type, payload: event },
+            );
+          }
+          return;
         case "message_update":
           handleMessageUpdate(context, event);
           return;
@@ -1833,12 +3175,17 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
           };
           context.activeToolItems.set(event.toolCallId, tracked);
           const title = toolTitle(event.toolName, event.args);
-          recordItem(context, {
-            type: "tool_call",
-            status: "started",
-            toolName: event.toolName,
-            args: event.args,
-          });
+          recordItem(
+            context,
+            {
+              type: "tool_call",
+              callId: event.toolCallId,
+              status: "started",
+              toolName: event.toolName,
+              args: event.args,
+            },
+            event.toolCallId,
+          );
           offerRuntimeEvent({
             ...makeEventBase(context),
             itemId,
@@ -1862,12 +3209,18 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
           const tracked = context.activeToolItems.get(event.toolCallId);
           if (!tracked) return;
           const detail = textFromToolResult(event.partialResult);
-          recordItem(context, {
-            type: "tool_call",
-            status: "updated",
-            toolName: event.toolName,
-            output: detail,
-          });
+          recordItem(
+            context,
+            {
+              type: "tool_call",
+              callId: event.toolCallId,
+              status: "updated",
+              toolName: event.toolName,
+              args: tracked.args,
+              output: detail,
+            },
+            event.toolCallId,
+          );
           offerRuntimeEvent({
             ...makeEventBase(context),
             itemId: tracked.itemId,
@@ -1899,13 +3252,19 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
           };
           context.activeToolItems.delete(event.toolCallId);
           const detail = textFromToolResult(event.result);
-          recordItem(context, {
-            type: "tool_call",
-            status: event.isError ? "failed" : "completed",
-            toolName: event.toolName,
-            output: detail,
-            result: event.result,
-          });
+          recordItem(
+            context,
+            {
+              type: "tool_call",
+              callId: event.toolCallId,
+              status: event.isError ? "failed" : "completed",
+              toolName: event.toolName,
+              ...(tracked.args !== undefined ? { args: tracked.args } : {}),
+              output: detail,
+              result: event.result,
+            },
+            event.toolCallId,
+          );
           offerRuntimeEvent({
             ...makeEventBase(context),
             itemId: tracked.itemId,
@@ -1960,102 +3319,29 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
           return;
         }
         case "agent_end": {
-          const stats = context.runtime.session.getSessionStats();
-          const usage = normalizeTokenUsage(stats, context.runtime.session.model?.contextWindow);
-          context.lastKnownTokenUsage = usage;
-          const turnId = context.activeTurnId;
+          // Capture this run's outcome without settling its retries/continuations.
+          // A handled extension command may resolve without running the agent.
           const errorMessage = context.runtime.session.agent.state.errorMessage;
-          const failure = errorMessage ? classifyPiTurnFailure(errorMessage) : undefined;
-          const leafId = context.runtime.session.sessionManager.getLeafId();
-          const turn = turnId
-            ? context.turns.find((candidate) => candidate.id === turnId)
-            : undefined;
-          if (turn) turn.leafId = leafId;
-          if (context.activeAssistantItemId) {
-            offerRuntimeEvent({
-              ...makeEventBase(context),
-              itemId: context.activeAssistantItemId,
-              type: "item.completed",
-              payload: {
-                itemType: "assistant_message",
-                status: errorMessage ? "failed" : "completed",
-                title: "Assistant",
-              },
-              raw: { source: "pi.sdk.event", messageType: event.type, payload: event },
-            } satisfies ProviderRuntimeEvent);
+          if (errorMessage) context.activeTurnErrorMessage = errorMessage;
+          else delete context.activeTurnErrorMessage;
+          return;
+        }
+        case "auto_retry_start": {
+          const delaySecs = event.delayMs / 1000;
+          offerPiRetryWarning(context, {
+            message: `Pi retrying after provider error (attempt ${event.attempt}/${event.maxAttempts}, retrying in ${delaySecs.toFixed(delaySecs < 10 ? 1 : 0)}s): ${event.errorMessage}`,
+            method: "prompt/retry",
+            messageType: event.type,
+            detail: event,
+          });
+          return;
+        }
+        case "auto_retry_end": {
+          // Cancelling backoff resolves prompt() without another agent_end,
+          // while agent.state.errorMessage still contains the provider error.
+          if (!event.success && event.finalError === "Retry cancelled") {
+            context.activeTurnErrorMessage = event.finalError;
           }
-          if (context.activeReasoningItemId) {
-            offerRuntimeEvent({
-              ...makeEventBase(context),
-              itemId: context.activeReasoningItemId,
-              type: "item.completed",
-              payload: {
-                itemType: "reasoning",
-                status: errorMessage ? "failed" : "completed",
-                title: "Reasoning",
-              },
-              raw: { source: "pi.sdk.event", messageType: event.type, payload: event },
-            } satisfies ProviderRuntimeEvent);
-          }
-          if (usage) {
-            offerRuntimeEvent({
-              ...makeEventBase(context),
-              type: "thread.token-usage.updated",
-              payload: { usage },
-              raw: { source: "pi.sdk.event", messageType: event.type, payload: event },
-            } satisfies ProviderRuntimeEvent);
-          }
-          if (errorMessage && failure?.state === "failed") {
-            offerRuntimeError(context, {
-              message: errorMessage,
-              method: "prompt",
-              messageType: event.type,
-              cause: event,
-            });
-          }
-          const completionBase = makeEventBase(context);
-          if (turnId && context.gatewaySessionLease && context.gatewayConnection) {
-            const outgoingLease = context.gatewaySessionLease;
-            const drainage = outgoingLease.retireTurn(turnId);
-            outgoingLease.release();
-            const replacementLease = acquireAgentGatewaySessionLease(
-              agentGatewayCredentials,
-              context.session.threadId,
-              PROVIDER,
-            );
-            if (replacementLease) {
-              context.gatewaySessionLease = replacementLease;
-              Object.assign(context.gatewayConnection, replacementLease.connection);
-            } else {
-              delete context.gatewaySessionLease;
-            }
-            Effect.runFork(
-              Effect.promise(() => drainage).pipe(
-                Effect.catchCause((cause) =>
-                  Effect.logWarning("pi.agent_gateway.turn_retirement_failed", { turnId, cause }),
-                ),
-              ),
-            );
-          }
-          context.activeTurnId = undefined;
-          context.activeAssistantItemId = undefined;
-          context.activeReasoningItemId = undefined;
-          context.activeToolItems.clear();
-          context.session = makeSessionSnapshot(context);
-          offerRuntimeEvent({
-            ...completionBase,
-            type: "turn.completed",
-            payload:
-              errorMessage && failure
-                ? {
-                    state: failure.state,
-                    stopReason: failure.stopReason,
-                    errorMessage,
-                    usage: stats,
-                  }
-                : { state: "completed", stopReason: null, usage: stats },
-            raw: { source: "pi.sdk.event", messageType: event.type, payload: event },
-          } satisfies ProviderRuntimeEvent);
           return;
         }
         default:
@@ -2065,15 +3351,30 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
 
     const createSdkRuntime = async (input: {
       sdk: PiCodingAgentModule;
+      importPackage: PiPackageImporter;
       cwd: string;
       agentDir: string;
+      environment?: Readonly<Record<string, string>>;
+      instanceId?: string;
       sessionManager: SessionManager;
       modelId?: string;
       thinkingLevel?: ThinkingLevel;
       processSupervisor: PiBashProcessSupervisor;
       gatewayTools?: ReadonlyArray<ToolDefinition>;
+      signal?: AbortSignal;
+      noExtensions?: boolean;
+      extensionFactories?: ReadonlyArray<InlineExtension>;
     }) => {
-      const modelRuntime = await createPiModelRuntime(input.agentDir, input.sdk);
+      const modelRuntime = await createPiModelRuntime(
+        input.agentDir,
+        input.sdk,
+        input.importPackage,
+        input.signal,
+        input.environment,
+        input.instanceId,
+        { stateDir: serverConfig.stateDir, homeDir: serverConfig.homeDir },
+      );
+      input.signal?.throwIfAborted();
       const createRuntime: CreateAgentSessionRuntimeFactory = async ({
         cwd,
         agentDir,
@@ -2084,14 +3385,24 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
           cwd,
           agentDir,
           modelRuntime,
+          // Inline factories load even with noExtensions, so the approval gate
+          // also guards isolated sessions.
+          resourceLoaderOptions: {
+            extensionFactories: [
+              ...makePiBuiltInExtensionFactories(input.sdk),
+              ...(input.extensionFactories ?? []),
+            ],
+            ...(input.noExtensions ? { noExtensions: true } : {}),
+          },
         });
-        const registry = modelRegistryFacade(services.modelRuntime, input.sdk);
-        const model = findModelInRegistry(registry, input.modelId);
-        if (input.modelId && !model) {
-          throw new Error(
-            `Pi model '${input.modelId}' is not available. Use a discovered model or a provider-qualified custom model slug like 'openai/gpt-5.5'.`,
-          );
-        }
+        const model = await resolvePiSessionModel({
+          modelRuntime: services.modelRuntime,
+          piSdk: input.sdk,
+          importPackage: input.importPackage,
+          modelId: input.modelId,
+          environment: input.environment,
+          instanceId: input.instanceId,
+        });
         const shellPath = services.settingsManager.getShellPath();
         const commandPrefix = services.settingsManager.getShellCommandPrefix();
         input.processSupervisor.setShellPath(shellPath);
@@ -2128,22 +3439,19 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
       };
     };
 
-    const startSession: PiAdapterShape["startSession"] = (input) =>
+    const startSessionUnlocked = (
+      input: Parameters<PiAdapterShape["startSession"]>[0],
+      noExtensions: boolean,
+      providerInstanceId: ProviderSession["providerInstanceId"],
+    ) =>
       Effect.gen(function* () {
         const cwd = trimToUndefined(input.cwd) ?? serverConfig.cwd;
-        const piSdk = yield* loadPiSdk("session/start");
-        const processSupervisor = makePiBashProcessSupervisor({
-          getShellConfig: () => piSdk.getShellConfig(),
-          ...(options?.spawnProcess ? { spawnProcess: options.spawnProcess } : {}),
-          ...(options?.teardownProcessTree
-            ? { teardownProcessTree: options.teardownProcessTree }
-            : {}),
-        });
-        const agentDir = makeAgentDir(input.providerOptions?.pi?.agentDir, piSdk);
+        const piOptions = input.providerOptions?.pi;
+        const piEnvironment = piOptions?.environment;
+        const isolatedAccount =
+          piEnvironment !== undefined ||
+          (providerInstanceId !== undefined && providerInstanceId !== PROVIDER);
         const sessionFile = extractResumeSessionFile(input.resumeCursor);
-        const sessionManager = sessionFile
-          ? piSdk.SessionManager.open(sessionFile, undefined, cwd)
-          : piSdk.SessionManager.create(cwd);
         const modelId =
           input.modelSelection?.provider === "pi" ? input.modelSelection.model : undefined;
         const thinkingLevel =
@@ -2166,12 +3474,63 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
             sessions.delete(input.threadId);
           }
         }
+        const { codingAgent: piSdk, importPackage } = yield* Effect.tryPromise({
+          try: async () => {
+            const sdk = await resolvePiSdk({
+              binaryPath: piOptions?.binaryPath,
+              environment: piEnvironment,
+              instanceId: providerInstanceId,
+            });
+            if (isolatedAccount) await resetPiApiProviders(sdk.importPackage);
+            return sdk;
+          },
+          catch: (cause) =>
+            new ProviderAdapterRequestError({
+              provider: PROVIDER,
+              method: "session/start",
+              detail: toMessage(cause, "Failed to load Pi SDK."),
+              cause,
+            }),
+        });
+        const processSupervisor = makePiBashProcessSupervisor({
+          lowerPriority: yield* providerProcessPriorityEnabled,
+          getShellConfig: () => piSdk.getShellConfig(),
+          ...(piEnvironment !== undefined ? { environment: piEnvironment } : {}),
+          ...(providerInstanceId !== undefined ? { instanceId: providerInstanceId } : {}),
+          homeDir: serverConfig.homeDir,
+          isolationRootDir: serverConfig.stateDir,
+          ...(options?.spawnProcess ? { spawnProcess: options.spawnProcess } : {}),
+          ...(options?.teardownProcessTree
+            ? { teardownProcessTree: options.teardownProcessTree }
+            : {}),
+        });
+        const storagePaths = makePiStoragePaths({
+          agentDir: piOptions?.agentDir,
+          environment: piEnvironment,
+          instanceId: providerInstanceId,
+          stateDir: serverConfig.stateDir,
+          homeDir: serverConfig.homeDir,
+          sdkAgentDir: piSdk.getAgentDir(),
+        });
+        const agentDir = storagePaths.agentDir;
+        const sessionManager = sessionFile
+          ? piSdk.SessionManager.open(sessionFile, undefined, cwd)
+          : piSdk.SessionManager.create(cwd, storagePaths.sessionDir);
         const agentGatewaySessionLease = acquireAgentGatewaySessionLease(
           agentGatewayCredentials,
           input.threadId,
           PROVIDER,
+          input,
         );
         const agentGatewayConnection = agentGatewaySessionLease?.connection;
+        if (input.enableComputerControl === true && !agentGatewayConnection) {
+          return yield* new ProviderAdapterRequestError({
+            provider: PROVIDER,
+            method: "session/start",
+            detail:
+              "Computer Use could not start because Pi did not receive a thread-scoped Synara gateway connection.",
+          });
+        }
         const gatewayTools = agentGatewayConnection
           ? yield* releaseAgentGatewaySessionLeaseOnInterrupt(
               agentGatewaySessionLease,
@@ -2180,6 +3539,7 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
                   buildPiAgentGatewayCustomTools({
                     connection: agentGatewayConnection,
                     defineTool: (tool) => piSdk.defineTool(tool),
+                    enableComputerControl: input.enableComputerControl === true,
                     ...(options?.agentGatewayFetch === undefined
                       ? {}
                       : { fetch: options.agentGatewayFetch }),
@@ -2190,10 +3550,19 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
               Effect.catch((cause) =>
                 Effect.sync(() => agentGatewaySessionLease?.release()).pipe(
                   Effect.andThen(
-                    Effect.logWarning(
-                      "Pi could not install thread-scoped Synara gateway tools",
-                      cause,
-                    ),
+                    input.enableComputerControl === true
+                      ? Effect.fail(
+                          new ProviderAdapterRequestError({
+                            provider: PROVIDER,
+                            method: "session/start",
+                            detail: `Computer Use could not start because Pi could not install Synara gateway tools: ${toMessage(cause, "Gateway setup failed.")}`,
+                            cause,
+                          }),
+                        )
+                      : Effect.logWarning(
+                          "Pi could not install thread-scoped Synara gateway tools",
+                          cause,
+                        ),
                   ),
                   Effect.as([] as ReadonlyArray<ToolDefinition>),
                 ),
@@ -2204,15 +3573,22 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
         if (!gatewayControlAvailable) {
           agentGatewaySessionLease?.release();
         }
+        const approvalGate = input.runtimeMode === "full-access" ? undefined : makePiApprovalGate();
         const { runtime, modelRegistry } = yield* releaseAgentGatewaySessionLeaseOnInterrupt(
           agentGatewaySessionLease,
           Effect.tryPromise({
-            try: () =>
+            try: (signal) =>
               createSdkRuntime({
+                signal,
                 sdk: piSdk,
+                importPackage,
                 cwd,
                 agentDir,
+                ...(piEnvironment !== undefined ? { environment: piEnvironment } : {}),
+                ...(providerInstanceId !== undefined ? { instanceId: providerInstanceId } : {}),
                 sessionManager,
+                ...(noExtensions ? { noExtensions: true } : {}),
+                ...(approvalGate ? { extensionFactories: [approvalGate.extension] } : {}),
                 ...(modelId ? { modelId } : {}),
                 ...(thinkingLevel ? { thinkingLevel } : {}),
                 processSupervisor,
@@ -2240,6 +3616,7 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
         const resumeCursor = getSessionFile(runtime.session);
         const session: ProviderSession = {
           provider: PROVIDER,
+          ...(providerInstanceId !== undefined ? { providerInstanceId } : {}),
           status: "ready",
           runtimeMode: input.runtimeMode,
           cwd,
@@ -2250,6 +3627,8 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
           ...(resumeCursor ? { resumeCursor } : {}),
         };
         const context: PiSessionContext = {
+          enableComputerControl: input.enableComputerControl === true,
+          gatewayCapabilityInput: captureAgentGatewayCapabilityInput(input),
           ...(input.lifecycleGeneration !== undefined
             ? { lifecycleGeneration: input.lifecycleGeneration }
             : {}),
@@ -2261,26 +3640,45 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
                 gatewayConnection: agentGatewayConnection!,
               }
             : {}),
+          gatewayTools: [...gatewayTools],
+          gatewayDefineTool: (tool) => piSdk.defineTool(tool),
           processSupervisor,
           modelRegistry,
           session,
           turns: [],
           activeTurnId: undefined,
+          promptCommitting: undefined,
+          promptCommit: undefined,
+          pendingAbortTurnId: undefined,
           activeAssistantItemId: undefined,
           activeReasoningItemId: undefined,
           activeToolItems: new Map(),
           pendingUserInputs: new Map(),
+          approvalGate,
           stopped: false,
           lastKnownTokenUsage: undefined,
           unsubscribe: undefined,
+          extensionsEnabled: !noExtensions,
         };
         context.unsubscribe = runtime.session.subscribe((event) =>
           handleSessionEvent(context, event),
         );
+        approvalGate?.bind(makePiApprovalGateSink(context));
         sessions.set(input.threadId, context);
         yield* Effect.tryPromise({
           try: () =>
-            runtime.session.bindExtensions({ uiContext: makePiExtensionUIContext(context) }),
+            runtime.session.bindExtensions({
+              uiContext: makePiExtensionUIContext(context),
+              abortHandler: () => {
+                void interruptActiveTurn(context).catch((cause) => {
+                  offerRuntimeError(context, {
+                    message: toMessage(cause, "Failed to interrupt Pi turn."),
+                    method: "turn/interrupt",
+                    cause,
+                  });
+                });
+              },
+            }),
           catch: (cause) =>
             new ProviderAdapterRequestError({
               provider: PROVIDER,
@@ -2316,7 +3714,7 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
             type: "runtime.warning",
             payload: {
               message:
-                "Pi extensions are loaded with Synara's limited UI bridge. select/confirm/input/notify/status are supported; TUI-only widgets and editor hooks are ignored.",
+                "Pi extensions are loaded with Synara's limited UI bridge. select/confirm/input and notifications are supported; terminal status, widgets, and editor hooks are ignored.",
               detail: {
                 extensionCount: loadedExtensions.length,
                 extensions: extensionNames,
@@ -2339,7 +3737,7 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
           type: "thread.started",
           payload: { providerThreadId: runtime.session.sessionId },
         } satisfies ProviderRuntimeEvent);
-        const initialUsage = normalizeTokenUsage(
+        const initialUsage = normalizePiTokenUsage(
           runtime.session.getSessionStats(),
           runtime.session.model?.contextWindow,
         );
@@ -2353,6 +3751,32 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
         }
         return session;
       });
+
+    const startSession: PiAdapterShape["startSession"] = (input) => {
+      const piEnvironment = input.providerOptions?.pi?.environment;
+      const providerInstanceId = resolvePiStartInstanceId(input);
+      const isolatedAccount =
+        piEnvironment !== undefined ||
+        (providerInstanceId !== undefined && providerInstanceId !== PROVIDER);
+      return Effect.acquireUseRelease(
+        Effect.try({
+          try: () => reservePiExtensionMode(isolatedAccount, input.threadId),
+          catch: (cause) =>
+            new ProviderAdapterRequestError({
+              provider: PROVIDER,
+              method: "session/start",
+              detail: cause instanceof Error ? cause.message : String(cause),
+              cause,
+            }),
+        }),
+        (reservation) =>
+          dispatchLock.withLock(
+            input.threadId,
+            startSessionUnlocked(input, reservation.noExtensions, providerInstanceId),
+          ),
+        (reservation) => Effect.sync(reservation.release),
+      );
+    };
 
     const buildPromptPayload = (input: {
       readonly input?: string | undefined;
@@ -2408,164 +3832,125 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
       });
 
     const sendTurn: PiAdapterShape["sendTurn"] = (input) =>
-      Effect.gen(function* () {
-        const context = yield* requireSession(input.threadId);
-        if (context.activeTurnId) {
-          return yield* new ProviderAdapterValidationError({
-            provider: PROVIDER,
-            operation: "sendTurn",
-            issue: "A Pi turn is already active for this thread.",
+      dispatchLock.withLock(
+        input.threadId,
+        Effect.gen(function* () {
+          const context = yield* requireSession(input.threadId);
+          context.gatewayCapabilityInput = captureAgentGatewayCapabilityInput({
+            enableComputerControl: context.enableComputerControl === true,
           });
-        }
-        if (input.modelSelection?.provider === "pi") {
-          const model = findModelInRegistry(context.modelRegistry, input.modelSelection.model);
-          if (!model) {
+          if (
+            context.pendingAbortTurnId !== undefined &&
+            context.pendingAbortTurnId === context.activeTurnId
+          ) {
+            return yield* sendTurnBusyError();
+          }
+          yield* awaitPromptCommit(context);
+          if (input.modelSelection?.provider === "pi") {
+            yield* applyPiModelSelection(context, input.modelSelection);
+          }
+          const payload = yield* buildPromptPayload(input);
+          if (context.stopped) {
+            return yield* new ProviderAdapterSessionClosedError({
+              provider: PROVIDER,
+              threadId: input.threadId,
+            });
+          }
+          closeSettledActiveTurn(context);
+          const liveTurnId = context.activeTurnId;
+          if (liveTurnId !== undefined) {
+            // prompt() would throw the raw "Agent is already processing" error mid-run, so route through the follow-up queue.
+            if (context.pendingAbortTurnId === liveTurnId || isPiReloadPayload(payload)) {
+              return yield* sendTurnBusyError();
+            }
+            yield* queuePiFollowUp(context, payload);
+            return dispatchResult(context, liveTurnId);
+          }
+          if (context.runtime.session.isStreaming) {
+            return yield* sendTurnBusyError();
+          }
+          const turnId = TurnId.makeUnsafe(crypto.randomUUID());
+          context.activeTurnId = turnId;
+          context.turns.push({ id: turnId, items: [], toolItemIndexes: new Map() });
+          context.session = makeSessionSnapshot(context, new Date().toISOString());
+          if (isPiReloadPayload(payload)) {
+            yield* runPiReload(context, payload.text);
+            return dispatchResult(context, turnId);
+          }
+          startPrompt(context, turnId, buildProviderText(context, payload.text), payload.images);
+          return dispatchResult(context, turnId);
+        }),
+      );
+
+    const steerTurn: NonNullable<PiAdapterShape["steerTurn"]> = (input, options) =>
+      dispatchLock.withLock(
+        input.threadId,
+        Effect.gen(function* () {
+          const context = yield* requireSession(input.threadId);
+          context.gatewayCapabilityInput = captureAgentGatewayCapabilityInput({
+            enableComputerControl: context.enableComputerControl === true,
+          });
+          if (
+            context.pendingAbortTurnId !== undefined &&
+            context.pendingAbortTurnId === context.activeTurnId
+          ) {
             return yield* new ProviderAdapterValidationError({
               provider: PROVIDER,
-              operation: "model/set",
-              issue: `Pi model '${input.modelSelection.model}' is not available. Use a discovered model or a provider-qualified custom model slug like 'openai/gpt-5.5'.`,
+              operation: "steerTurn",
+              issue: "A Pi turn is already active for this thread.",
             });
           }
-          yield* Effect.tryPromise({
-            try: () => context.runtime.session.setModel(model),
-            catch: (cause) =>
-              new ProviderAdapterRequestError({
-                provider: PROVIDER,
-                method: "model/set",
-                detail: toMessage(cause, "Failed to set Pi model."),
-                cause,
-              }),
-          });
-          const thinkingLevel = normalizePiThinkingLevel(
-            input.modelSelection.options?.thinkingLevel,
-          );
-          if (thinkingLevel) {
-            context.runtime.session.setThinkingLevel(thinkingLevel);
-          }
-        }
-        const payload = yield* buildPromptPayload(input);
-        const turnId = TurnId.makeUnsafe(crypto.randomUUID());
-        context.activeTurnId = turnId;
-        context.turns.push({ id: turnId, items: [] });
-        context.session = makeSessionSnapshot(context);
-        if (payload.images.length === 0 && isPiReloadCommand(payload.text)) {
-          offerRuntimeEvent({
-            ...makeEventBase(context),
-            type: "turn.started",
-            payload: {
-              ...(context.runtime.session.model
-                ? {
-                    model: `${context.runtime.session.model.provider}/${context.runtime.session.model.id}`,
-                  }
-                : {}),
-              effort: context.runtime.session.thinkingLevel,
-            },
-            raw: { source: "pi.sdk.event", method: "reload", payload: { command: payload.text } },
-          } satisfies ProviderRuntimeEvent);
-          yield* Effect.tryPromise({
-            try: () => context.runtime.session.reload(),
-            catch: (cause) =>
-              new ProviderAdapterRequestError({
-                provider: PROVIDER,
-                method: "session/reload",
-                detail: toMessage(cause, "Failed to reload Pi resources."),
-                cause,
-              }),
-          }).pipe(
-            Effect.catch((error) =>
-              Effect.gen(function* () {
-                const message = error.message;
-                offerRuntimeEvent({
-                  ...makeEventBase(context),
-                  type: "turn.completed",
-                  payload: { state: "failed", stopReason: "error", errorMessage: message },
-                  raw: { source: "pi.sdk.event", method: "reload", payload: error },
-                } satisfies ProviderRuntimeEvent);
-                offerRuntimeError(context, {
-                  message,
-                  method: "session/reload",
-                  cause: error,
-                });
-                yield* cancelAgentGatewayTurn(context.gatewaySessionLease, context.activeTurnId);
-                context.activeTurnId = undefined;
-                context.session = makeSessionSnapshot(context);
-                return yield* Effect.fail(error);
-              }),
-            ),
-          );
-          offerRuntimeEvent({
-            ...makeEventBase(context),
-            type: "turn.completed",
-            payload: { state: "completed", stopReason: "reload" },
-            raw: { source: "pi.sdk.event", method: "reload", payload: { command: payload.text } },
-          } satisfies ProviderRuntimeEvent);
-          yield* cancelAgentGatewayTurn(context.gatewaySessionLease, context.activeTurnId);
-          context.activeTurnId = undefined;
-          context.session = makeSessionSnapshot(context);
-          return {
-            threadId: input.threadId,
-            turnId,
-            resumeCursor: getSessionFile(context.runtime.session),
-          };
-        }
-        const harnessPolicy = takeSynaraHarnessPolicyForProviderSession(context, {
-          provider: PROVIDER,
-          scopedGatewayConnectionAvailable: context.gatewayControlAvailable,
-        });
-        const providerText = [harnessPolicy, payload.text].filter(Boolean).join("\n\n");
-        void context.runtime.session
-          .prompt(providerText, payload.images.length > 0 ? { images: payload.images } : undefined)
-          .catch((cause) => {
-            completePromptRejection(context, turnId, cause);
-          });
-        return {
-          threadId: input.threadId,
-          turnId,
-          resumeCursor: getSessionFile(context.runtime.session),
-        };
-      });
-
-    const steerTurn: NonNullable<PiAdapterShape["steerTurn"]> = (input) =>
-      Effect.gen(function* () {
-        const context = yield* requireSession(input.threadId);
-        const payload = yield* buildPromptPayload(input);
-        const harnessPolicy = takeSynaraHarnessPolicyForProviderSession(context, {
-          provider: PROVIDER,
-          scopedGatewayConnectionAvailable: context.gatewayControlAvailable,
-        });
-        const providerText = [harnessPolicy, payload.text].filter(Boolean).join("\n\n");
-        const turnId = context.activeTurnId ?? TurnId.makeUnsafe(crypto.randomUUID());
-        if (!context.activeTurnId) {
-          context.activeTurnId = turnId;
-          context.turns.push({ id: turnId, items: [] });
-        }
-        if (context.runtime.session.isStreaming) {
-          yield* Effect.tryPromise({
-            try: () => context.runtime.session.steer(providerText, payload.images),
-            catch: (cause) =>
-              new ProviderAdapterRequestError({
-                provider: PROVIDER,
-                method: "turn/steer",
-                detail: toMessage(cause, "Failed to steer Pi turn."),
-                cause,
-              }),
-          });
-        } else {
-          void context.runtime.session
-            .prompt(
-              providerText,
-              payload.images.length > 0 ? { images: payload.images } : undefined,
-            )
-            .catch((cause) => {
-              completePromptRejection(context, turnId, cause);
+          yield* awaitPromptCommit(context);
+          const payload = yield* buildPromptPayload(input);
+          if (context.stopped) {
+            return yield* new ProviderAdapterSessionClosedError({
+              provider: PROVIDER,
+              threadId: input.threadId,
             });
-        }
-        return {
-          threadId: input.threadId,
-          turnId,
-          resumeCursor: getSessionFile(context.runtime.session),
-        };
-      });
+          }
+          closeSettledActiveTurn(context);
+          if (
+            context.pendingAbortTurnId !== undefined &&
+            context.pendingAbortTurnId === context.activeTurnId
+          ) {
+            return yield* new ProviderAdapterValidationError({
+              provider: PROVIDER,
+              operation: "steerTurn",
+              issue: "A Pi turn is already active for this thread.",
+            });
+          }
+          const joinedTurnId = context.activeTurnId;
+          if (options?.expectedTurnId !== undefined && joinedTurnId !== options.expectedTurnId) {
+            return yield* new ProviderAdapterValidationError({
+              provider: PROVIDER,
+              operation: "turn/steer.stale",
+              issue: "The requested steering turn has already ended or changed.",
+            });
+          }
+          if (joinedTurnId === undefined && context.runtime.session.isStreaming) {
+            return yield* new ProviderAdapterValidationError({
+              provider: PROVIDER,
+              operation: "steerTurn",
+              issue: "A Pi turn is already active for this thread.",
+            });
+          }
+          const providerText = buildProviderText(context, payload.text);
+          const turnId = joinedTurnId ?? TurnId.makeUnsafe(crypto.randomUUID());
+          if (joinedTurnId === undefined) {
+            context.activeTurnId = turnId;
+            context.turns.push({ id: turnId, items: [], toolItemIndexes: new Map() });
+          }
+          if (
+            joinedTurnId !== undefined &&
+            (context.runtime.session.isStreaming || context.promptCommitting === joinedTurnId)
+          ) {
+            yield* steerPiTurn(context, providerText, payload.images);
+          } else {
+            startPrompt(context, turnId, providerText, payload.images);
+          }
+          return dispatchResult(context, turnId);
+        }),
+      );
 
     const interruptTurn: PiAdapterShape["interruptTurn"] = (threadId, turnId) =>
       Effect.gen(function* () {
@@ -2583,7 +3968,7 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
           context.gatewaySessionLease,
           activeTurnId,
           Effect.tryPromise({
-            try: () => context.runtime.session.abort(),
+            try: () => interruptActiveTurn(context),
             catch: (cause) =>
               new ProviderAdapterRequestError({
                 provider: PROVIDER,
@@ -2595,14 +3980,17 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
         );
       });
 
-    const respondUnsupported = (threadId: ThreadId, method: string) =>
-      Effect.fail(
-        new ProviderAdapterRequestError({
-          provider: PROVIDER,
-          method,
-          detail: `Pi does not expose Synara approval/user-input requests for thread ${threadId}.`,
-        }),
-      );
+    const respondToRequest: PiAdapterShape["respondToRequest"] = (threadId, requestId, decision) =>
+      Effect.gen(function* () {
+        const context = yield* requireSession(threadId);
+        if (!context.approvalGate?.respond(requestId, decision)) {
+          return yield* new ProviderAdapterRequestError({
+            provider: PROVIDER,
+            method: "request/respond",
+            detail: `Unknown pending Pi approval request: ${requestId}`,
+          });
+        }
+      });
 
     const respondToUserInput: PiAdapterShape["respondToUserInput"] = (
       threadId,
@@ -2621,39 +4009,47 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
       });
 
     const stopSession: PiAdapterShape["stopSession"] = (threadId) =>
-      Effect.gen(function* () {
-        const context = sessions.get(threadId);
-        if (!context) return;
-        yield* Effect.tryPromise({
-          try: () => disposeSessionContext(context),
-          catch: (cause) =>
-            new ProviderAdapterRequestError({
-              provider: PROVIDER,
-              method: "session/stop",
-              detail: toMessage(cause, "Failed to stop Pi session."),
-              cause,
-            }),
-        });
-        if (sessions.get(threadId) === context) {
-          sessions.delete(threadId);
-        }
-        offerRuntimeEvent({
-          ...makeEventBase(context),
-          type: "thread.state.changed",
-          payload: { state: "closed", detail: { reason: "stopped" } },
-        } satisfies ProviderRuntimeEvent);
-        offerRuntimeEvent({
-          ...makeEventBase(context),
-          type: "session.exited",
-          payload: { reason: "stopped", exitKind: "graceful" },
-        } satisfies ProviderRuntimeEvent);
-      });
+      dispatchLock.withLock(
+        threadId,
+        Effect.gen(function* () {
+          const context = sessions.get(threadId);
+          if (!context) return;
+          yield* Effect.tryPromise({
+            try: () => disposeSessionContext(context),
+            catch: (cause) =>
+              new ProviderAdapterRequestError({
+                provider: PROVIDER,
+                method: "session/stop",
+                detail: toMessage(cause, "Failed to stop Pi session."),
+                cause,
+              }),
+          });
+          if (sessions.get(threadId) === context) {
+            sessions.delete(threadId);
+          }
+          offerRuntimeEvent({
+            ...makeEventBase(context),
+            type: "thread.state.changed",
+            payload: { state: "closed", detail: { reason: "stopped" } },
+          } satisfies ProviderRuntimeEvent);
+          offerRuntimeEvent({
+            ...makeEventBase(context),
+            type: "session.exited",
+            payload: { reason: "stopped", exitKind: "graceful" },
+          } satisfies ProviderRuntimeEvent);
+        }),
+      );
 
     const listSessions: PiAdapterShape["listSessions"] = () =>
-      Effect.sync(() => Array.from(sessions.values()).map(makeSessionSnapshot));
+      Effect.sync(() =>
+        Array.from(sessions.values()).map((context) => makeSessionSnapshot(context)),
+      );
 
     const hasSession: PiAdapterShape["hasSession"] = (threadId) =>
-      Effect.sync(() => sessions.has(threadId));
+      Effect.sync(() => {
+        const context = sessions.get(threadId);
+        return context !== undefined && !context.stopped;
+      });
 
     const snapshotThread = (context: PiSessionContext): ProviderThreadSnapshot => {
       const historyItems = mapMessageHistory(context.runtime.session);
@@ -2716,38 +4112,59 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
       );
 
     const stopAll: PiAdapterShape["stopAll"] = () =>
-      Effect.forEach(Array.from(sessions.keys()), (threadId) => stopSession(threadId), {
-        concurrency: "unbounded",
-        discard: true,
-      }).pipe(Effect.asVoid);
+      settleConcurrentTeardowns(sessions.keys(), stopSession);
 
     const listModels: NonNullable<PiAdapterShape["listModels"]> = (input) =>
       Effect.tryPromise({
-        try: async () => {
-          const piSdk = await loadPiCodingAgentModule();
-          const agentDir = makeAgentDir(input.agentDir, piSdk);
-          const cwd = trimToUndefined(input.cwd) ?? serverConfig.cwd;
-          const modelRuntime = await createPiModelRuntime(agentDir, piSdk);
-          const services = await piSdk.createAgentSessionServices({
-            cwd,
-            agentDir,
-            modelRuntime,
-          });
-          const registry = modelRegistryFacade(services.modelRuntime, piSdk);
-          const extensionCount = services.resourceLoader.getExtensions().extensions.length;
-          const models = getPiDiscoverableModels(registry).flatMap((model) => {
-            const descriptor = toPiProviderModelDescriptor(
-              model,
-              registry.getProviderDisplayName.bind(registry),
+        try: (signal) =>
+          withPiDiscoveryReservation(input, async (noExtensions, loadSdk) => {
+            const { codingAgent: piSdk, importPackage } = await loadSdk();
+            const { agentDir } = makePiStoragePaths({
+              agentDir: input.agentDir,
+              environment: input.environment,
+              instanceId: input.instanceId,
+              stateDir: serverConfig.stateDir,
+              homeDir: serverConfig.homeDir,
+              sdkAgentDir: piSdk.getAgentDir(),
+            });
+            const cwd = trimToUndefined(input.cwd) ?? serverConfig.cwd;
+            const modelRuntime = await createPiModelRuntime(
+              agentDir,
+              piSdk,
+              importPackage,
+              signal,
+              input.environment,
+              input.instanceId,
+              { stateDir: serverConfig.stateDir, homeDir: serverConfig.homeDir },
             );
-            return descriptor ? [descriptor] : [];
-          });
-          return {
-            models,
-            source: extensionCount > 0 ? "pi.sdk+extensions" : "pi.sdk",
-            cached: false,
-          } satisfies ProviderListModelsResult;
-        },
+            const services = await piSdk.createAgentSessionServices({
+              cwd,
+              agentDir,
+              modelRuntime,
+              ...(noExtensions ? { resourceLoaderOptions: { noExtensions: true } } : {}),
+            });
+            await refreshPiOpenRouterModels(services.modelRuntime, importPackage, {
+              environment: input.environment,
+              instanceId: input.instanceId,
+            });
+            const registry = modelRegistryFacade(services.modelRuntime, piSdk);
+            const extensionCount = services.resourceLoader.getExtensions().extensions.length;
+            const models = (await getPiDiscoverableModels(services.modelRuntime, signal)).flatMap(
+              (model) => {
+                const descriptor = toPiProviderModelDescriptor(
+                  model,
+                  registry.getProviderDisplayName.bind(registry),
+                );
+                return descriptor ? [descriptor] : [];
+              },
+            );
+
+            return {
+              models,
+              source: extensionCount > 0 ? "pi.sdk+extensions" : "pi.sdk",
+              cached: false,
+            } satisfies ProviderListModelsResult;
+          }),
         catch: (cause) =>
           new ProviderAdapterRequestError({
             provider: PROVIDER,
@@ -2759,48 +4176,68 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
 
     const listSkills: NonNullable<PiAdapterShape["listSkills"]> = (input) =>
       Effect.tryPromise({
-        try: async () => {
-          const active = input.threadId
-            ? sessions.get(ThreadId.makeUnsafe(input.threadId))
-            : undefined;
-          const loader = active?.runtime.session.resourceLoader;
-          if (active && input.forceReload) {
-            await active.runtime.session.reload();
-          }
-          let services:
-            | Awaited<ReturnType<PiCodingAgentModule["createAgentSessionServices"]>>
-            | undefined;
-          if (!loader) {
-            const piSdk = await loadPiCodingAgentModule();
-            services = await piSdk.createAgentSessionServices({
-              cwd: input.cwd,
-              agentDir: makeAgentDir(input.agentDir, piSdk),
-            });
-          }
-          if (services && input.forceReload) {
-            await services.resourceLoader.reload();
-          }
-          const resourceLoader = loader ?? services?.resourceLoader;
-          if (!resourceLoader) {
-            throw new Error("Failed to create Pi resource loader.");
-          }
-          const result = resourceLoader.getSkills();
-          return {
-            skills: result.skills.map((skill) => {
-              const description = trimToUndefined(skill.description);
-              const scope = trimToUndefined(skill.sourceInfo.source);
-              return {
-                name: skill.name,
-                ...(description ? { description } : {}),
-                path: skill.filePath,
-                enabled: !skill.disableModelInvocation,
-                ...(scope ? { scope } : {}),
-              };
-            }),
-            source: "pi.sdk",
-            cached: false,
-          } satisfies ProviderListSkillsResult;
-        },
+        try: (signal) =>
+          withPiDiscoveryReservation(input, async (noExtensions, loadSdk) => {
+            const active = input.threadId
+              ? sessions.get(ThreadId.makeUnsafe(input.threadId))
+              : undefined;
+            const loader = active?.runtime.session.resourceLoader;
+            if (active && input.forceReload) {
+              await active.runtime.session.reload();
+            }
+            let services:
+              | Awaited<ReturnType<PiCodingAgentModule["createAgentSessionServices"]>>
+              | undefined;
+            if (!loader) {
+              const { codingAgent: piSdk, importPackage } = await loadSdk();
+              const { agentDir } = makePiStoragePaths({
+                agentDir: input.agentDir,
+                environment: input.environment,
+                instanceId: input.instanceId,
+                stateDir: serverConfig.stateDir,
+                homeDir: serverConfig.homeDir,
+                sdkAgentDir: piSdk.getAgentDir(),
+              });
+              const modelRuntime = await createPiModelRuntime(
+                agentDir,
+                piSdk,
+                importPackage,
+                signal,
+                input.environment,
+                input.instanceId,
+                { stateDir: serverConfig.stateDir, homeDir: serverConfig.homeDir },
+              );
+              services = await piSdk.createAgentSessionServices({
+                cwd: input.cwd,
+                agentDir,
+                modelRuntime,
+                ...(noExtensions ? { resourceLoaderOptions: { noExtensions: true } } : {}),
+              });
+            }
+            if (services && input.forceReload) {
+              await services.resourceLoader.reload();
+            }
+            const resourceLoader = loader ?? services?.resourceLoader;
+            if (!resourceLoader) {
+              throw new Error("Failed to create Pi resource loader.");
+            }
+            const result = resourceLoader.getSkills();
+            return {
+              skills: result.skills.map((skill) => {
+                const description = trimToUndefined(skill.description);
+                const scope = trimToUndefined(skill.sourceInfo.source);
+                return {
+                  name: skill.name,
+                  ...(description ? { description } : {}),
+                  path: skill.filePath,
+                  enabled: !skill.disableModelInvocation,
+                  ...(scope ? { scope } : {}),
+                };
+              }),
+              source: "pi.sdk",
+              cached: false,
+            } satisfies ProviderListSkillsResult;
+          }),
         catch: (cause) =>
           new ProviderAdapterRequestError({
             provider: PROVIDER,
@@ -2812,61 +4249,86 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
 
     const listCommands: NonNullable<PiAdapterShape["listCommands"]> = (input) =>
       Effect.tryPromise({
-        try: async () => {
-          const active = input.threadId
-            ? sessions.get(ThreadId.makeUnsafe(input.threadId))
-            : undefined;
-          const session = active?.runtime.session;
-          const reloadCommand = {
-            name: "reload",
-            description: "Reload Pi extensions, skills, prompts, themes, tools, and settings",
-          };
-          if (session) {
-            if (input.forceReload) {
-              await session.reload();
-            }
-            const extensionCommands = session.extensionRunner
-              .getRegisteredCommands()
-              .map((command) => ({
-                name: command.invocationName,
-                description: trimToUndefined(command.description) ?? "Extension command",
+        try: (signal) =>
+          withPiDiscoveryReservation(input, async (noExtensions, loadSdk) => {
+            const active = input.threadId
+              ? sessions.get(ThreadId.makeUnsafe(input.threadId))
+              : undefined;
+            const session = active?.runtime.session;
+            const reloadCommand = {
+              name: "reload",
+              description: "Reload Pi extensions, skills, prompts, themes, tools, and settings",
+            };
+            if (session) {
+              if (input.forceReload) {
+                await session.reload();
+              }
+              const extensionCommands = session.extensionRunner
+                .getRegisteredCommands()
+                .map((command) => ({
+                  name: command.invocationName,
+                  description: trimToUndefined(command.description) ?? "Extension command",
+                }));
+              const promptCommands = session.promptTemplates.map((template) => ({
+                name: template.name,
+                description: trimToUndefined(template.description) ?? "Prompt template",
               }));
-            const promptCommands = session.promptTemplates.map((template) => ({
+              const skillCommands = session.resourceLoader.getSkills().skills.map((skill) => ({
+                name: `skill:${skill.name}`,
+                description: trimToUndefined(skill.description) ?? "Skill",
+              }));
+              return {
+                commands: [
+                  reloadCommand,
+                  ...extensionCommands,
+                  ...promptCommands,
+                  ...skillCommands,
+                ],
+                source: "pi.sdk",
+                cached: false,
+              } satisfies ProviderListCommandsResult;
+            }
+            const { codingAgent: piSdk, importPackage } = await loadSdk();
+            const { agentDir } = makePiStoragePaths({
+              agentDir: input.agentDir,
+              environment: input.environment,
+              instanceId: input.instanceId,
+              stateDir: serverConfig.stateDir,
+              homeDir: serverConfig.homeDir,
+              sdkAgentDir: piSdk.getAgentDir(),
+            });
+            const modelRuntime = await createPiModelRuntime(
+              agentDir,
+              piSdk,
+              importPackage,
+              signal,
+              input.environment,
+              input.instanceId,
+              { stateDir: serverConfig.stateDir, homeDir: serverConfig.homeDir },
+            );
+            const services = await piSdk.createAgentSessionServices({
+              cwd: input.cwd,
+              agentDir,
+              modelRuntime,
+              ...(noExtensions ? { resourceLoaderOptions: { noExtensions: true } } : {}),
+            });
+            if (input.forceReload) {
+              await services.resourceLoader.reload();
+            }
+            const promptCommands = services.resourceLoader.getPrompts().prompts.map((template) => ({
               name: template.name,
               description: trimToUndefined(template.description) ?? "Prompt template",
             }));
-            const skillCommands = session.resourceLoader.getSkills().skills.map((skill) => ({
+            const skillCommands = services.resourceLoader.getSkills().skills.map((skill) => ({
               name: `skill:${skill.name}`,
               description: trimToUndefined(skill.description) ?? "Skill",
             }));
             return {
-              commands: [reloadCommand, ...extensionCommands, ...promptCommands, ...skillCommands],
+              commands: [reloadCommand, ...promptCommands, ...skillCommands],
               source: "pi.sdk",
               cached: false,
             } satisfies ProviderListCommandsResult;
-          }
-          const piSdk = await loadPiCodingAgentModule();
-          const services = await piSdk.createAgentSessionServices({
-            cwd: input.cwd,
-            agentDir: makeAgentDir(input.agentDir, piSdk),
-          });
-          if (input.forceReload) {
-            await services.resourceLoader.reload();
-          }
-          const promptCommands = services.resourceLoader.getPrompts().prompts.map((template) => ({
-            name: template.name,
-            description: trimToUndefined(template.description) ?? "Prompt template",
-          }));
-          const skillCommands = services.resourceLoader.getSkills().skills.map((skill) => ({
-            name: `skill:${skill.name}`,
-            description: trimToUndefined(skill.description) ?? "Skill",
-          }));
-          return {
-            commands: [reloadCommand, ...promptCommands, ...skillCommands],
-            source: "pi.sdk",
-            cached: false,
-          } satisfies ProviderListCommandsResult;
-        },
+          }),
         catch: (cause) =>
           new ProviderAdapterRequestError({
             provider: PROVIDER,
@@ -2918,11 +4380,12 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
       sendTurn,
       steerTurn,
       interruptTurn,
-      respondToRequest: (threadId) => respondUnsupported(threadId, "request/respond"),
+      respondToRequest,
       respondToUserInput,
       stopSession,
       listSessions,
       hasSession,
+      hasRetainedSession: (threadId) => Effect.sync(() => sessions.has(threadId)),
       readThread,
       rollbackThread,
       compactThread,
@@ -2931,13 +4394,9 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
       listSkills,
       listCommands,
       getComposerCapabilities,
-      get streamEvents() {
-        return Stream.fromQueue(runtimeEventQueue);
-      },
+      ...freshMappedRuntimeEvents(Stream.fromQueue(runtimeEventQueue), "pi.sdk.event"),
     } satisfies PiAdapterShape;
   });
-
-export const PiAdapterLive = Layer.effect(PiAdapter, makePiAdapter());
 
 export function makePiAdapterLive(options?: PiAdapterLiveOptions) {
   return Layer.effect(PiAdapter, makePiAdapter(options));

@@ -1,15 +1,7 @@
-// FILE: WhatsNewDialog.tsx
-// Purpose: Render the one-time "What's new" release-notes dialog shown after
-// an update. Two views: a default "What's new?" card stack anchored on the
-// installed release, and a secondary "Complete changelog" accordion spanning
-// every curated release. Open/close state and the underlying data are owned
-// by `useWhatsNew`; this component is pure presentation.
-// Layer: Chat shell overlay (mounted once from the root route).
-
 import { useState } from "react";
 
 import { ArrowLeftIcon, ArrowRightIcon } from "~/lib/icons";
-import { SynaraLogo } from "~/components/SynaraLogo";
+import { SynaraLogo } from "@synara/profile-ui/logo";
 
 import { ChangelogAccordion } from "../whatsNew/ChangelogAccordion";
 import { FeatureSection } from "../whatsNew/FeatureSection";
@@ -24,20 +16,14 @@ import {
   DialogPopup,
   DialogTitle,
 } from "./ui/dialog";
+import { useTranslation, t } from "~/i18n";
 
 type View = "current" | "changelog";
 
 export interface WhatsNewDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
-  /**
-   * The entry matching the installed build. `null` means "nothing to show" —
-   * the hook only flips `open=true` when we have an entry, so normally this is
-   * non-null while the dialog is visible. We still guard against the null
-   * case to keep the UI tolerant of mid-transition re-renders.
-   */
   readonly currentEntry: WhatsNewEntry | null;
-  /** Full curated history, newest-first, for the changelog accordion. */
   readonly allEntries: readonly WhatsNewEntry[];
   readonly currentVersion: string;
 }
@@ -49,9 +35,7 @@ export default function WhatsNewDialog({
   allEntries,
   currentVersion,
 }: WhatsNewDialogProps) {
-  // Guard against a race where the hook has already reset but base-ui is
-  // still transitioning — rendering an empty card would briefly flash a
-  // confusing empty state.
+  // Guards a race where the hook has reset but base-ui is still transitioning, which would flash an empty card.
   if (!currentEntry) {
     return (
       <Dialog open={open} onOpenChange={onOpenChange}>
@@ -63,9 +47,7 @@ export default function WhatsNewDialog({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogPopup className="max-w-lg gap-0 p-0" showCloseButton={false}>
-        {/* The view state lives below DialogPopup, which unmounts its children
-            on close — every open boots into the primary view without a reset
-            effect, even if the user left the changelog open last time. */}
+        {/* View state lives below DialogPopup, which unmounts children on close, so every open boots into the primary view without a reset effect. */}
         <WhatsNewDialogContent
           currentEntry={currentEntry}
           allEntries={allEntries}
@@ -88,6 +70,8 @@ function WhatsNewDialogContent({
   readonly currentVersion: string;
   readonly onOpenChange: (open: boolean) => void;
 }) {
+  const { t } = useTranslation();
+
   const [view, setView] = useState<View>("current");
 
   return (
@@ -120,11 +104,11 @@ function WhatsNewDialogContent({
             className="gap-1 text-muted-foreground"
             onClick={() => setView("changelog")}
           >
-            View changelog
+            {t("common:viewChangelog")}
             <ArrowRightIcon className="size-3" />
           </Button>
           <Button size="sm" onClick={() => onOpenChange(false)}>
-            Got it
+            {t("common:whatsNew_gotIt")}
           </Button>
         </DialogFooter>
       )}
@@ -139,13 +123,16 @@ function CurrentHeader({
   readonly entry: WhatsNewEntry;
   readonly currentVersion: string;
 }) {
+  const { t } = useTranslation();
+
   return (
     <div className="flex items-center gap-3">
       <SynaraLogo aria-hidden className="size-8 shrink-0 text-foreground" />
       <div className="flex min-w-0 flex-col">
-        <DialogTitle className="text-base">What&rsquo;s new?</DialogTitle>
-        <DialogDescription className="text-xs">
-          v{currentVersion}
+        <DialogTitle className="text-ui-lg">{t("common:whatSNew")}</DialogTitle>
+        <DialogDescription className="text-ui leading-snug">
+          {t("common:v")}
+          {currentVersion}
           <span aria-hidden="true"> · </span>
           {entry.date}
         </DialogDescription>
@@ -155,15 +142,22 @@ function CurrentHeader({
 }
 
 function ChangelogHeader({ onBack }: { readonly onBack: () => void }) {
+  const { t } = useTranslation();
+
   return (
     <div className="flex items-center gap-3">
-      <Button size="icon-sm" variant="ghost" aria-label="Back to What's new" onClick={onBack}>
+      <Button
+        size="icon-sm"
+        variant="ghost"
+        aria-label={t("common:backToWhatSNew")}
+        onClick={onBack}
+      >
         <ArrowLeftIcon className="size-4" />
       </Button>
       <div className="flex min-w-0 flex-col">
-        <DialogTitle className="text-base">Complete changelog</DialogTitle>
-        <DialogDescription className="text-xs">
-          Every curated release, newest first.
+        <DialogTitle className="text-ui-lg">{t("common:whatsNew_completeChangelog")}</DialogTitle>
+        <DialogDescription className="text-ui leading-snug">
+          {t("common:everyCuratedReleaseNewestFirst")}
         </DialogDescription>
       </div>
     </div>

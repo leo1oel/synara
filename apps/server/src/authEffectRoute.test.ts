@@ -8,26 +8,49 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { AuthSessionId } from "@synara/contracts";
 import {
   ATTACHMENT_CANCEL_ROUTE_PATH,
+  ATTACHMENT_THUMBNAIL_ROUTE_PATH,
   ATTACHMENT_UPLOAD_ROUTE_PATH,
+  LIBRARY_UPLOAD_ROUTE_PATH,
+  VOICE_TRANSCRIPTION_UPLOAD_ROUTE_PATH,
 } from "@synara/shared/binaryTransfer";
-import { DateTime, Effect, Exit, Layer, Scope } from "effect";
+import { DateTime, Effect, Exit, Layer, Option, Scope } from "effect";
 import { HttpRouter } from "effect/unstable/http";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { AuthError, ServerAuth, type ServerAuthShape } from "./auth/Services/ServerAuth";
 import {
+  RemoteSessionRegistry,
+  RemoteSessionRegistryService,
+} from "./remoteSessions/sessionRegistry";
+import { ProjectId } from "@synara/contracts";
+import {
+  SessionCredentialError,
   SessionCredentialService,
   type SessionCredentialServiceShape,
+  type VerifiedSession,
 } from "./auth/Services/SessionCredentialService";
 import { ServerConfig, type ServerConfigShape } from "./config";
+import { GitCore, type GitCoreShape } from "./git/Services/GitCore";
+import {
+  ProjectionSnapshotQuery,
+  type ProjectionSnapshotQueryShape,
+} from "./orchestration/Services/ProjectionSnapshotQuery";
 import { ManagedAttachmentRepositoryLive } from "./persistence/Layers/ManagedAttachments";
 import { SqlitePersistenceMemory } from "./persistence/Layers/Sqlite";
+import {
+  ProjectAgentRepository,
+  type ProjectAgentRepositoryShape,
+} from "./persistence/Services/ProjectAgentRepository";
 import {
   AUTH_JSON_BODY_MAX_BYTES,
   authEffectRouteLayer,
   binaryUploadEffectRouteLayer,
 } from "./http";
-import { ProviderAdapterRegistry } from "./provider/Services/ProviderAdapterRegistry";
+import {
+  ProviderAdapterRegistry,
+  type ProviderAdapterRegistryShape,
+} from "./provider/Services/ProviderAdapterRegistry";
+import { ServerSettingsService } from "./serverSettings";
 
 const currentSessionId = AuthSessionId.makeUnsafe("11111111-1111-4111-8111-111111111111");
 const otherSessionId = AuthSessionId.makeUnsafe("22222222-2222-4222-8222-222222222222");
@@ -110,6 +133,14 @@ async function withAuthEffectServer(
   routeLayer:
     | typeof authEffectRouteLayer
     | typeof binaryUploadEffectRouteLayer = authEffectRouteLayer,
+  overrides?: {
+    readonly remoteSessions?: RemoteSessionRegistry;
+    readonly sessionCredentials?: SessionCredentialServiceShape;
+    readonly providerAdapterRegistry?: ProviderAdapterRegistryShape;
+    readonly serverSettingsLayer?: Layer.Layer<ServerSettingsService, unknown>;
+    readonly projectAgentRepository?: ProjectAgentRepositoryShape;
+    readonly snapshotQuery?: ProjectionSnapshotQueryShape;
+  },
 ): Promise<void> {
   const scope = await Effect.runPromise(Scope.make("sequential"));
   let nodeServer: http.Server | null = null;
@@ -119,11 +150,40 @@ async function withAuthEffectServer(
         Layer.mergeAll(
           Layer.succeed(ServerConfig, config),
           Layer.succeed(ServerAuth, serverAuth),
-          Layer.succeed(SessionCredentialService, makeSessionCredentialService()),
-          Layer.succeed(ProviderAdapterRegistry, {
-            getByProvider: () => Effect.die("voice adapter not used in this test"),
-            listProviders: () => Effect.succeed([]),
-          }),
+          Layer.succeed(
+            RemoteSessionRegistryService,
+            overrides?.remoteSessions ?? new RemoteSessionRegistry(),
+          ),
+          Layer.succeed(
+            SessionCredentialService,
+            overrides?.sessionCredentials ?? makeSessionCredentialService(),
+          ),
+          Layer.succeed(
+            ProviderAdapterRegistry,
+            overrides?.providerAdapterRegistry ?? {
+              getByProvider: () => Effect.die("voice adapter not used in this test"),
+              listProviders: () => Effect.succeed([]),
+            },
+          ),
+          overrides?.serverSettingsLayer ?? ServerSettingsService.layerTest(),
+          Layer.succeed(GitCore, {
+            execute: () => Effect.die("git is not used in this test"),
+          } as unknown as GitCoreShape),
+          Layer.succeed(
+            ProjectAgentRepository,
+            overrides?.projectAgentRepository ??
+              ({
+                getConfig: () => Effect.die("project agent repository is not used in this test"),
+              } as unknown as ProjectAgentRepositoryShape),
+          ),
+          Layer.succeed(
+            ProjectionSnapshotQuery,
+            overrides?.snapshotQuery ??
+              ({
+                getProjectShellById: () =>
+                  Effect.die("projection snapshot query is not used in this test"),
+              } as unknown as ProjectionSnapshotQueryShape),
+          ),
           ManagedAttachmentRepositoryLive.pipe(Layer.provideMerge(SqlitePersistenceMemory)),
           NodeServices.layer,
         ),
@@ -153,6 +213,8 @@ async function withAuthEffectServer(
     if (!address || typeof address !== "object") throw new Error("Expected server address");
     await run(`http://127.0.0.1:${address.port}`);
   } finally {
+    // Close waits for fetch's keep-alive sockets (~4 s) otherwise.
+    (nodeServer as http.Server | null)?.closeAllConnections();
     await Effect.runPromise(Scope.close(scope, Exit.void));
   }
 }
@@ -185,6 +247,44 @@ function mutationRequest(input: {
 }
 
 describe("authEffectRouteLayer", () => {
+  it.each([false, true])(
+    "preserves positive local upload-token precedence only when paid policy is enabled: %s",
+    async (enforced) => {
+      const remoteSessions = new RemoteSessionRegistry();
+      remoteSessions.setRemoteBillingEnforced(enforced);
+      const authenticateHttpRequest = vi.fn(() =>
+        Effect.fail(new AuthError({ message: "Remote authorization unavailable.", status: 503 })),
+      );
+      const config = {
+        host: "127.0.0.1",
+        authToken: "private-startup-token",
+        publicUrl: undefined,
+      } as ServerConfigShape;
+      await withAuthEffectServer(
+        config,
+        { ...makeServerAuth({ count: 0 }), authenticateHttpRequest },
+        async (serverOrigin) => {
+          const response = await fetch(
+            `${serverOrigin}${ATTACHMENT_UPLOAD_ROUTE_PATH}?token=private-startup-token`,
+            {
+              method: "POST",
+              headers: { Authorization: "Bearer stale-renderer-session" },
+            },
+          );
+          expect(response.status).toBe(enforced ? 400 : 503);
+          expect(await response.json()).toEqual({
+            error: enforced
+              ? "Attachment upload metadata is invalid."
+              : "Remote authorization unavailable.",
+          });
+          expect(authenticateHttpRequest).toHaveBeenCalledTimes(enforced ? 0 : 1);
+        },
+        binaryUploadEffectRouteLayer,
+        { remoteSessions },
+      );
+    },
+  );
+
   it("rejects declared and chunked oversized bootstrap JSON before auth exchange", async () => {
     const sideEffects = { count: 0 };
     const config = { host: "127.0.0.1", publicUrl: undefined } as ServerConfigShape;
@@ -241,6 +341,58 @@ describe("authEffectRouteLayer", () => {
       expect(validResponse.status).toBe(200);
       expect(sideEffects.count).toBe(1);
     });
+  });
+
+  it("expires only legacy desktop cookies authenticated by this install", async () => {
+    const sideEffects = { count: 0 };
+    const config = {
+      mode: "desktop",
+      host: "127.0.0.1",
+      publicUrl: undefined,
+    } as ServerConfigShape;
+    const verify = vi.fn((token: string) =>
+      token === "own-legacy"
+        ? Effect.succeed({ method: "browser-session-cookie" } as VerifiedSession)
+        : Effect.fail(new SessionCredentialError({ message: "Invalid signer" })),
+    );
+    await withAuthEffectServer(
+      config,
+      makeServerAuth(sideEffects),
+      async (serverOrigin) => {
+        const response = await fetch(`${serverOrigin}/api/auth/bootstrap`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            cookie: [
+              "synara_session_51423=own-legacy",
+              "synara_session_52354=other-legacy",
+              "synara_session_beta=beta",
+              "synara_session=web",
+            ].join("; "),
+          },
+          body: JSON.stringify({ credential: "PAIRINGTOKEN" }),
+        });
+
+        expect(response.status).toBe(200);
+        const setCookies = response.headers.getSetCookie();
+        expect(setCookies).toHaveLength(2);
+        const expired = setCookies.filter((value) => value.includes("Max-Age=0"));
+        expect(expired.map((value) => value.split("=")[0])).toEqual(["synara_session_51423"]);
+        expect(setCookies.find((value) => value.startsWith("synara_session_synara="))).toContain(
+          "cookie-token",
+        );
+        expect(verify.mock.calls).toEqual([["own-legacy"], ["other-legacy"]]);
+        expect(sideEffects.count).toBe(1);
+      },
+      authEffectRouteLayer,
+      {
+        sessionCredentials: {
+          ...makeSessionCredentialService(),
+          cookieName: "synara_session_synara",
+          verify,
+        },
+      },
+    );
   });
 
   it("rejects every cookie-authenticated mutation without a trusted origin", async () => {
@@ -342,6 +494,165 @@ describe("authEffectRouteLayer", () => {
 });
 
 describe("binaryUploadEffectRouteLayer", () => {
+  it.each([
+    { origin: "synara-remote://app", authorized: true, status: 500 },
+    { origin: "synara-remote://app", authorized: false, status: 401 },
+    { origin: "https://untrusted.example.test", authorized: true, status: 403 },
+  ])(
+    "preserves trusted CORS on failed uploads: $origin / $status",
+    async ({ origin, authorized, status }) => {
+      const transcribeVoice = vi.fn(() => Effect.fail(new Error("Transcription unavailable.")));
+      await withAuthEffectServer(
+        {
+          host: "0.0.0.0",
+          publicUrl: new URL("https://synara.example.test/"),
+        } as ServerConfigShape,
+        makeServerAuth({ count: 0 }),
+        async (serverOrigin) => {
+          const params = new URLSearchParams({
+            provider: "codex",
+            cwd: "/tmp/project",
+            mimeType: "audio/wav",
+            sampleRateHz: "16000",
+            durationMs: "250",
+          });
+          const response = await fetch(
+            `${serverOrigin}${VOICE_TRANSCRIPTION_UPLOAD_ROUTE_PATH}?${params}`,
+            {
+              method: "POST",
+              headers: {
+                Origin: origin,
+                ...(authorized ? { Authorization: "Bearer bearer-token" } : {}),
+              },
+              body: Uint8Array.from([1]),
+            },
+          );
+          expect(response.status).toBe(status);
+          expect(response.headers.get("access-control-allow-origin")).toBe(
+            status === 403 ? null : origin,
+          );
+          expect(response.headers.get("access-control-allow-credentials")).toBe(
+            status === 403 ? null : "true",
+          );
+          if (status === 500) {
+            await expect(response.json()).resolves.toEqual({ error: "Transcription unavailable." });
+            expect(transcribeVoice).toHaveBeenCalledOnce();
+          } else {
+            expect(transcribeVoice).not.toHaveBeenCalled();
+          }
+        },
+        binaryUploadEffectRouteLayer,
+        {
+          providerAdapterRegistry: {
+            getByProvider: () => Effect.succeed({ provider: "codex", transcribeVoice } as never),
+            listProviders: () => Effect.succeed(["codex"]),
+          },
+        },
+      );
+    },
+  );
+
+  it("routes voice uploads through the requested provider instance", async () => {
+    const transcribeVoice = vi.fn(() => Effect.succeed({ text: "hello from work" }));
+    await withAuthEffectServer(
+      { host: "127.0.0.1", publicUrl: undefined } as ServerConfigShape,
+      makeServerAuth({ count: 0 }),
+      async (serverOrigin) => {
+        const params = new URLSearchParams({
+          provider: "codex",
+          providerInstanceId: "codex_work",
+          cwd: "/tmp/project",
+          mimeType: "audio/wav",
+          sampleRateHz: "16000",
+          durationMs: "250",
+        });
+        const response = await fetch(
+          `${serverOrigin}${VOICE_TRANSCRIPTION_UPLOAD_ROUTE_PATH}?${params.toString()}`,
+          {
+            method: "POST",
+            headers: { Authorization: "Bearer bearer-token" },
+            body: Uint8Array.from([1]),
+          },
+        );
+
+        expect(response.status).toBe(200);
+        await expect(response.json()).resolves.toEqual({ text: "hello from work" });
+        expect(transcribeVoice).toHaveBeenCalledWith(
+          expect.objectContaining({
+            provider: "codex",
+            providerInstanceId: "codex_work",
+            providerOptions: {
+              codex: {
+                accountId: "codex_work",
+                homePath: "/tmp/codex-work",
+                environment: { OPENAI_API_KEY: "work-secret" },
+              },
+            },
+          }),
+        );
+      },
+      binaryUploadEffectRouteLayer,
+      {
+        providerAdapterRegistry: {
+          getByProvider: () => Effect.succeed({ provider: "codex", transcribeVoice } as never),
+          listProviders: () => Effect.succeed(["codex"]),
+        },
+        serverSettingsLayer: ServerSettingsService.layerTest({
+          providerInstances: {
+            codex_work: {
+              driver: "codex",
+              enabled: true,
+              environment: [{ name: "OPENAI_API_KEY", value: "work-secret", sensitive: true }],
+              config: { homePath: "/tmp/codex-work" },
+            },
+          },
+        }),
+      },
+    );
+  });
+
+  it("rejects voice uploads before transcription when the provider is disabled", async () => {
+    const transcribeVoice = vi.fn(() => Effect.succeed({ text: "unexpected" }));
+    await withAuthEffectServer(
+      { host: "127.0.0.1", publicUrl: undefined } as ServerConfigShape,
+      makeServerAuth({ count: 0 }),
+      async (serverOrigin) => {
+        const params = new URLSearchParams({
+          provider: "codex",
+          cwd: "/tmp/project",
+          mimeType: "audio/wav",
+          sampleRateHz: "16000",
+          durationMs: "250",
+        });
+        const response = await fetch(
+          `${serverOrigin}${VOICE_TRANSCRIPTION_UPLOAD_ROUTE_PATH}?${params.toString()}`,
+          {
+            method: "POST",
+            headers: { Authorization: "Bearer bearer-token" },
+            body: Uint8Array.from([1]),
+          },
+        );
+
+        expect(response.status).toBe(409);
+        await expect(response.json()).resolves.toEqual({
+          error: "Voice transcription provider instance 'codex' is unavailable.",
+        });
+        expect(transcribeVoice).not.toHaveBeenCalled();
+      },
+      binaryUploadEffectRouteLayer,
+      {
+        providerAdapterRegistry: {
+          getByProvider: () => Effect.succeed({ provider: "codex", transcribeVoice } as never),
+          listProviders: () => Effect.succeed(["codex"]),
+        },
+        // The default Codex account, disabled as a provider instance.
+        serverSettingsLayer: ServerSettingsService.layerTest({
+          providerInstances: { codex: { driver: "codex", enabled: false } },
+        }),
+      },
+    );
+  });
+
   it("allows credentialed Canary attachment upload preflights", async () => {
     const config = {
       host: "127.0.0.1",
@@ -461,6 +772,190 @@ describe("binaryUploadEffectRouteLayer", () => {
       );
     } finally {
       fs.rmSync(attachmentsDir, { recursive: true, force: true });
+    }
+  });
+
+  it("stores an uploaded image's thumbnail beside it and rejects non-image bytes", async () => {
+    const attachmentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "synara-thumbnail-route-"));
+    const config = {
+      host: "0.0.0.0",
+      publicUrl: new URL("https://synara.example.test/"),
+      attachmentsDir,
+    } as ServerConfigShape;
+    try {
+      await withAuthEffectServer(
+        config,
+        makeServerAuth({ count: 0 }),
+        async (serverOrigin) => {
+          const authorization = { Authorization: "Bearer bearer-token" };
+          const uploadParams = new URLSearchParams({
+            type: "image",
+            threadId: "thread-1",
+            name: "screen.png",
+            mimeType: "image/png",
+          });
+          const upload = await fetch(
+            `${serverOrigin}${ATTACHMENT_UPLOAD_ROUTE_PATH}?${uploadParams}`,
+            { method: "POST", headers: authorization, body: Uint8Array.from([1, 2, 3]) },
+          );
+          const { id } = (await upload.json()) as { readonly id: string };
+          const thumbnailUrl = `${serverOrigin}${ATTACHMENT_THUMBNAIL_ROUTE_PATH}?${new URLSearchParams(
+            { threadId: "thread-1", attachmentId: id },
+          )}`;
+
+          const rejected = await fetch(thumbnailUrl, {
+            method: "POST",
+            headers: authorization,
+            body: Buffer.from("<svg/>"),
+          });
+          expect(rejected.status).toBe(415);
+
+          const stored = await fetch(thumbnailUrl, {
+            method: "POST",
+            headers: authorization,
+            body: Buffer.from("UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA", "base64"),
+          });
+          expect(stored.status).toBe(204);
+          const objectFiles = fs
+            .readdirSync(path.join(attachmentsDir, "objects"), { recursive: true })
+            .map(String);
+          expect(objectFiles.some((entry) => entry.endsWith(`${id}.png.thumb`))).toBe(true);
+          expect(fs.readdirSync(path.join(attachmentsDir, ".staging"))).toEqual([]);
+        },
+        binaryUploadEffectRouteLayer,
+      );
+    } finally {
+      fs.rmSync(attachmentsDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects unauthenticated library uploads and oversized declared bodies", async () => {
+    const config = {
+      host: "0.0.0.0",
+      publicUrl: new URL("https://synara.example.test/"),
+      stateDir: fs.mkdtempSync(path.join(os.tmpdir(), "synara-library-upload-")),
+    } as ServerConfigShape;
+    try {
+      await withAuthEffectServer(
+        config,
+        makeServerAuth({ count: 0 }),
+        async (serverOrigin) => {
+          const params = new URLSearchParams({
+            projectId: "group-1",
+            name: "note.md",
+            mimeType: "text/markdown",
+          });
+          const url = `${serverOrigin}${LIBRARY_UPLOAD_ROUTE_PATH}?${params.toString()}`;
+
+          const unauthenticatedResponse = await fetch(url, {
+            method: "POST",
+            body: Uint8Array.from([1]),
+          });
+          expect(unauthenticatedResponse.status).toBe(401);
+
+          const cookieResponse = await fetch(url, {
+            method: "POST",
+            headers: { Cookie: "synara_session=cookie-token" },
+            body: Uint8Array.from([1]),
+          });
+          expect(cookieResponse.status).toBe(403);
+
+          const oversizedStatus = await new Promise<number>((resolve, reject) => {
+            const target = new URL(url);
+            const request = http.request(
+              {
+                hostname: target.hostname,
+                port: target.port,
+                path: `${target.pathname}${target.search}`,
+                method: "POST",
+                headers: {
+                  Authorization: "Bearer bearer-token",
+                  "Content-Length": String(25 * 1024 * 1024 + 1),
+                },
+              },
+              (response) => {
+                response.resume();
+                response.once("end", () => resolve(response.statusCode ?? 0));
+              },
+            );
+            request.once("error", reject);
+            request.end();
+          });
+          expect(oversizedStatus).toBe(413);
+
+          const missingMetadata = await fetch(`${serverOrigin}${LIBRARY_UPLOAD_ROUTE_PATH}`, {
+            method: "POST",
+            headers: { Authorization: "Bearer bearer-token" },
+            body: Uint8Array.from([1]),
+          });
+          expect(missingMetadata.status).toBe(400);
+        },
+        binaryUploadEffectRouteLayer,
+      );
+    } finally {
+      fs.rmSync(config.stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a name containing a slash and keeps CORS headers on error responses", async () => {
+    const groupsRoot = fs.mkdtempSync(path.join(os.tmpdir(), "synara-library-groups-"));
+    const config = {
+      host: "0.0.0.0",
+      publicUrl: new URL("https://synara.example.test/"),
+      stateDir: fs.mkdtempSync(path.join(os.tmpdir(), "synara-library-upload-")),
+      groupsWorkspaceRoot: groupsRoot,
+      studioWorkspaceRoot: groupsRoot,
+    } as ServerConfigShape;
+    const projectId = ProjectId.makeUnsafe("group-1");
+    const shell = {
+      id: projectId,
+      kind: "group" as const,
+      title: "Alpha",
+      workspaceRoot: `${groupsRoot}/alpha`,
+      defaultModelSelection: null,
+      scripts: [],
+      isPinned: false,
+      spaceId: null,
+      createdAt: "2026-09-20T00:00:00.000Z",
+      updatedAt: "2026-09-20T00:00:00.000Z",
+      deletedAt: null,
+    };
+    try {
+      await withAuthEffectServer(
+        config,
+        makeServerAuth({ count: 0 }),
+        async (serverOrigin) => {
+          const params = new URLSearchParams({ projectId, name: "nested/note.md" });
+          const response = await fetch(
+            `${serverOrigin}${LIBRARY_UPLOAD_ROUTE_PATH}?${params.toString()}`,
+            {
+              method: "POST",
+              headers: {
+                Authorization: "Bearer bearer-token",
+                Origin: "https://synara.example.test",
+              },
+              body: Uint8Array.from([1]),
+            },
+          );
+          expect(response.status).toBe(400);
+          expect(response.headers.get("access-control-allow-origin")).toBe(
+            "https://synara.example.test",
+          );
+        },
+        binaryUploadEffectRouteLayer,
+        {
+          projectAgentRepository: {
+            getConfig: () => Effect.succeed(Option.none()),
+          } as unknown as ProjectAgentRepositoryShape,
+          snapshotQuery: {
+            getProjectShellById: (id: ProjectId) =>
+              Effect.succeed(id === projectId ? Option.some(shell) : Option.none()),
+          } as unknown as ProjectionSnapshotQueryShape,
+        },
+      );
+    } finally {
+      fs.rmSync(config.stateDir, { recursive: true, force: true });
+      fs.rmSync(groupsRoot, { recursive: true, force: true });
     }
   });
 });

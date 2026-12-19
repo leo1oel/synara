@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import { Effect, Schema, SchemaTransformation } from "effect";
 import {
   IsoDateTime,
   NonNegativeInt,
@@ -6,16 +6,67 @@ import {
   ProjectId,
   ThreadId,
   TrimmedNonEmptyString,
+  TurnId,
 } from "./baseSchemas";
-import { KeybindingRule, ResolvedKeybindingsConfig } from "./keybindings";
+import { KeybindingCommand, KeybindingRule, ResolvedKeybindingsConfig } from "./keybindings";
 import { EditorId } from "./editor";
 import { ModelSelection, ProviderKind, ProviderStartOptions } from "./orchestration";
-import { ServerSettingsPatch, ServerSettingsView } from "./settings";
+import {
+  ProviderDriverKind,
+  ProviderInstanceConfigMap,
+  ProviderInstanceId,
+} from "./providerInstance";
+import { KeepAwakeMode, ServerSettingsPatch, ServerSettingsView } from "./settings";
 import { ExecutionEnvironmentDescriptor } from "./environment";
 import { AutomationCompletionPolicy, AutomationMode, AutomationSchedule } from "./automation";
 
+export const SERVER_VOICE_TRANSCRIPTION_MAX_CLIP_DURATION_MS = 120_000;
 export const SERVER_VOICE_TRANSCRIPTION_MAX_AUDIO_BYTES = 10 * 1024 * 1024;
 const SERVER_VOICE_TRANSCRIPTION_MAX_AUDIO_BASE64_CHARS = 14_000_000;
+
+export const ServerReadThreadDiagnosticsInput = Schema.Struct({
+  source: Schema.Literals(["events", "runtime"]),
+  threadId: ThreadId.check(Schema.isMaxLength(256)),
+  cursor: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(4_096))),
+  limit: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 200 }))),
+  eventTypes: Schema.optional(
+    Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(128))).check(
+      Schema.isMaxLength(64),
+    ),
+  ),
+  turnId: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),
+  payloadMode: Schema.optional(Schema.Literals(["none", "summary", "full"])),
+  includeDetails: Schema.optional(Schema.Boolean),
+});
+export type ServerReadThreadDiagnosticsInput = typeof ServerReadThreadDiagnosticsInput.Type;
+
+/** Schema.Unknown has no JSON representation and encodes successful pages as null, so declare JSON explicitly. */
+export const ServerReadThreadDiagnosticsResult = Schema.Struct({
+  threadId: ThreadId.check(Schema.isMaxLength(256)),
+  events: Schema.Array(Schema.Json).check(Schema.isMaxLength(200)),
+  coverage: Schema.Union([
+    Schema.Struct({
+      source: Schema.Literal("orchestration_events"),
+      highWaterSequence: NonNegativeInt,
+      durableSourceComplete: Schema.Literal(true),
+      pageHasOlder: Schema.Boolean,
+      coalescingScanTruncated: Schema.optional(Schema.Boolean),
+    }),
+    Schema.Struct({
+      source: Schema.Literal("provider_runtime_events"),
+      highWaterSequence: NonNegativeInt,
+      oldestRetainedSequence: Schema.NullOr(NonNegativeInt),
+      retainedForThread: NonNegativeInt,
+      globalAcceptedEventCap: PositiveInt,
+      sourceComplete: Schema.Literal(false),
+      pageHasOlder: Schema.Boolean,
+    }),
+  ]),
+  nextCursor: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(4_096))),
+  requestedLimit: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 200 }))),
+  appliedLimit: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 200 }))),
+});
+export type ServerReadThreadDiagnosticsResult = typeof ServerReadThreadDiagnosticsResult.Type;
 
 const KeybindingsMalformedConfigIssue = Schema.Struct({
   kind: Schema.Literal("keybindings.malformed-config"),
@@ -46,13 +97,46 @@ export const ServerProviderAuthStatus = Schema.Literals([
 ]);
 export type ServerProviderAuthStatus = typeof ServerProviderAuthStatus.Type;
 
-export const ServerProviderStatus = Schema.Struct({
-  provider: ProviderKind,
+// Set while a provider's runtime packages are not on this machine: a slim host installs
+// Pi and OpenCode on demand. "missing" offers the install; absent means installed.
+export const ServerProviderRuntimeInstall = Schema.Struct({
+  status: Schema.Literals(["missing", "installing", "failed"]),
+  completedPackages: Schema.optional(Schema.Number),
+  totalPackages: Schema.optional(Schema.Number),
+  failure: Schema.optional(Schema.Literals(["offline", "download", "integrity", "disk", "verify"])),
+  message: Schema.optional(TrimmedNonEmptyString),
+});
+export type ServerProviderRuntimeInstall = typeof ServerProviderRuntimeInstall.Type;
+
+// A model the account refused at run time (Claude's model_not_found, or Claude Code's
+// "There's an issue with the selected model" on stderr), learned from a failed turn
+// rather than probed. The picker greys it out and the composer leaves it. The entry
+// clears on a successful turn with that model, the user's own recheck (the sign-in
+// window), a refresh that finds the account changed, or a server restart; automatic
+// refreshes (startup, window focus, hourly) keep it.
+export const ServerProviderUnavailableModel = Schema.Struct({
+  model: TrimmedNonEmptyString,
+  reason: TrimmedNonEmptyString,
+  recordedAt: IsoDateTime,
+});
+export type ServerProviderUnavailableModel = typeof ServerProviderUnavailableModel.Type;
+
+const ServerProviderStatusWire = Schema.Struct({
+  provider: ProviderDriverKind,
+  instanceId: ProviderInstanceId,
+  driver: ProviderDriverKind,
+  displayName: Schema.optional(TrimmedNonEmptyString),
+  enabled: Schema.optional(Schema.Boolean),
   status: ServerProviderStatusState,
   available: Schema.Boolean,
+  installed: Schema.optional(Schema.Boolean),
+  availability: Schema.optional(Schema.Literals(["available", "unavailable"])),
+  unavailableReason: Schema.optional(TrimmedNonEmptyString),
   authStatus: ServerProviderAuthStatus,
   authType: Schema.optional(TrimmedNonEmptyString),
   authLabel: Schema.optional(TrimmedNonEmptyString),
+  accountEmail: Schema.optional(TrimmedNonEmptyString),
+  accountOrganization: Schema.optional(TrimmedNonEmptyString),
   voiceTranscriptionAvailable: Schema.optional(Schema.Boolean),
   supportsAutoRuntimeMode: Schema.optional(Schema.Boolean),
   autoRuntimeModeBinaryPath: Schema.optional(TrimmedNonEmptyString),
@@ -64,10 +148,6 @@ export const ServerProviderStatus = Schema.Struct({
       status: Schema.Literals(["unknown", "current", "behind_latest"]),
       currentVersion: Schema.NullOr(TrimmedNonEmptyString),
       latestVersion: Schema.NullOr(TrimmedNonEmptyString),
-      // False when Synara has no registry to learn the latest version from (a
-      // self-updating CLI like `cursor-agent`), so `status` can never leave
-      // "unknown" no matter how current the install is. Absent on older servers,
-      // where callers must assume a source exists and keep the legacy behavior.
       latestVersionKnowable: Schema.optional(Schema.Boolean),
       updateCommand: Schema.NullOr(TrimmedNonEmptyString),
       canUpdate: Schema.Boolean,
@@ -75,6 +155,8 @@ export const ServerProviderStatus = Schema.Struct({
       message: Schema.NullOr(TrimmedNonEmptyString),
     }),
   ),
+  runtimeInstall: Schema.optionalKey(ServerProviderRuntimeInstall),
+  unavailableModels: Schema.optionalKey(Schema.Array(ServerProviderUnavailableModel)),
   updateState: Schema.optionalKey(
     Schema.Struct({
       status: Schema.Literals(["idle", "queued", "running", "succeeded", "failed", "unchanged"]),
@@ -85,6 +167,72 @@ export const ServerProviderStatus = Schema.Struct({
     }),
   ),
 });
+
+const ServerProviderStatusSource = Schema.Struct({
+  provider: Schema.optionalKey(ProviderDriverKind),
+  instanceId: Schema.optionalKey(ProviderInstanceId),
+  driver: Schema.optionalKey(ProviderDriverKind),
+  displayName: Schema.optional(TrimmedNonEmptyString),
+  enabled: Schema.optional(Schema.Boolean),
+  status: ServerProviderStatusState,
+  available: Schema.Boolean,
+  installed: Schema.optional(Schema.Boolean),
+  availability: Schema.optional(Schema.Literals(["available", "unavailable"])),
+  unavailableReason: Schema.optional(TrimmedNonEmptyString),
+  authStatus: ServerProviderAuthStatus,
+  authType: Schema.optional(TrimmedNonEmptyString),
+  authLabel: Schema.optional(TrimmedNonEmptyString),
+  accountEmail: Schema.optional(TrimmedNonEmptyString),
+  accountOrganization: Schema.optional(TrimmedNonEmptyString),
+  voiceTranscriptionAvailable: Schema.optional(Schema.Boolean),
+  supportsAutoRuntimeMode: Schema.optional(Schema.Boolean),
+  autoRuntimeModeBinaryPath: Schema.optional(TrimmedNonEmptyString),
+  version: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+  checkedAt: IsoDateTime,
+  message: Schema.optional(TrimmedNonEmptyString),
+  versionAdvisory: Schema.optionalKey(
+    Schema.Struct({
+      status: Schema.Literals(["unknown", "current", "behind_latest"]),
+      currentVersion: Schema.NullOr(TrimmedNonEmptyString),
+      latestVersion: Schema.NullOr(TrimmedNonEmptyString),
+      latestVersionKnowable: Schema.optional(Schema.Boolean),
+      updateCommand: Schema.NullOr(TrimmedNonEmptyString),
+      canUpdate: Schema.Boolean,
+      checkedAt: Schema.NullOr(IsoDateTime),
+      message: Schema.NullOr(TrimmedNonEmptyString),
+    }),
+  ),
+  runtimeInstall: Schema.optionalKey(ServerProviderRuntimeInstall),
+  unavailableModels: Schema.optionalKey(Schema.Array(ServerProviderUnavailableModel)),
+  updateState: Schema.optionalKey(
+    Schema.Struct({
+      status: Schema.Literals(["idle", "queued", "running", "succeeded", "failed", "unchanged"]),
+      startedAt: Schema.NullOr(IsoDateTime),
+      finishedAt: Schema.NullOr(IsoDateTime),
+      message: Schema.NullOr(TrimmedNonEmptyString),
+      output: Schema.NullOr(Schema.String.check(Schema.isMaxLength(10_000))),
+    }),
+  ),
+});
+
+export const ServerProviderStatus = ServerProviderStatusSource.pipe(
+  Schema.decodeTo(
+    ServerProviderStatusWire,
+    SchemaTransformation.transformOrFail({
+      decode: (raw) => {
+        const driver = raw.driver ?? raw.provider;
+        const instanceId = raw.instanceId ?? driver;
+        return Effect.succeed({
+          ...raw,
+          provider: driver,
+          driver,
+          instanceId,
+        } as typeof ServerProviderStatusWire.Encoded);
+      },
+      encode: (value) => Effect.succeed(value as typeof ServerProviderStatusSource.Encoded),
+    }),
+  ),
+);
 export type ServerProviderStatus = typeof ServerProviderStatus.Type;
 
 export type ServerProviderVersionAdvisory = NonNullable<ServerProviderStatus["versionAdvisory"]>;
@@ -92,17 +240,35 @@ export type ServerProviderUpdateState = NonNullable<ServerProviderStatus["update
 
 const ServerProviderStatuses = Schema.Array(ServerProviderStatus);
 
+export const ServerDesignCanvasAccess = Schema.Struct({
+  access: Schema.Literals(["granted", "locked"]),
+});
+export type ServerDesignCanvasAccess = typeof ServerDesignCanvasAccess.Type;
+
+export const ServerArtifactAccess = Schema.Struct({
+  ownerScope: Schema.optional(Schema.String),
+  canManage: Schema.optional(Schema.Boolean),
+  signedIn: Schema.optional(Schema.Boolean),
+  access: Schema.Literals(["granted", "locked"]),
+  scope: Schema.String,
+});
+export type ServerArtifactAccess = typeof ServerArtifactAccess.Type;
+
 export const ServerConfig = Schema.Struct({
   cwd: TrimmedNonEmptyString,
   homeDir: Schema.optional(TrimmedNonEmptyString),
   chatWorkspaceRoot: Schema.optional(TrimmedNonEmptyString),
   studioWorkspaceRoot: Schema.optional(TrimmedNonEmptyString),
+  groupsWorkspaceRoot: Schema.optional(TrimmedNonEmptyString),
   worktreesDir: TrimmedNonEmptyString,
   keybindingsConfigPath: TrimmedNonEmptyString,
   keybindings: ResolvedKeybindingsConfig,
+  defaultKeybindings: Schema.optional(ResolvedKeybindingsConfig),
   issues: ServerConfigIssues,
   providers: ServerProviderStatuses,
   availableEditors: Schema.Array(EditorId),
+  designCanvas: Schema.optional(ServerDesignCanvasAccess),
+  artifacts: Schema.optional(ServerArtifactAccess),
 });
 export type ServerConfig = typeof ServerConfig.Type;
 
@@ -134,17 +300,58 @@ export const ServerProviderUsageLine = Schema.Struct({
 });
 export type ServerProviderUsageLine = typeof ServerProviderUsageLine.Type;
 
-// Lifecycle of a live provider usage fetch. Absent status is treated as "ok" so
-// existing local-archive snapshots stay valid without setting it.
-//   ok          – fetched fresh usage from the provider backend
-//   needs-auth  – no/expired credential, or the backend rejected the token (read-only mode never refreshes)
-//   unsupported – the provider has no fetchable usage source for the current auth (e.g. API-key-only)
-//   error       – the fetch failed unexpectedly (network/parse); detail carries the reason
 export const ProviderUsageStatus = Schema.Literals(["ok", "needs-auth", "unsupported", "error"]);
 export type ProviderUsageStatus = typeof ProviderUsageStatus.Type;
 
+export const ServerCodexResetCreditStatus = Schema.Literals([
+  "available",
+  "redeeming",
+  "redeemed",
+  "unknown",
+]);
+export type ServerCodexResetCreditStatus = typeof ServerCodexResetCreditStatus.Type;
+
+export const ServerCodexResetCredit = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  status: Schema.optional(ServerCodexResetCreditStatus),
+  grantedAt: Schema.optional(IsoDateTime),
+  expiresAt: Schema.optional(IsoDateTime),
+  title: Schema.optional(TrimmedNonEmptyString),
+  description: Schema.optional(TrimmedNonEmptyString),
+});
+export type ServerCodexResetCredit = typeof ServerCodexResetCredit.Type;
+
+export const ServerCodexResetCredits = Schema.Struct({
+  accountId: Schema.optional(TrimmedNonEmptyString),
+  canUse: Schema.optional(Schema.Boolean),
+  availableCount: NonNegativeInt,
+  credits: Schema.optional(Schema.Array(ServerCodexResetCredit)),
+});
+export type ServerCodexResetCredits = typeof ServerCodexResetCredits.Type;
+
+export const CodexResetCreditOutcome = Schema.Literals([
+  "reset",
+  "nothingToReset",
+  "noCredit",
+  "alreadyRedeemed",
+]);
+export type CodexResetCreditOutcome = typeof CodexResetCreditOutcome.Type;
+
+export const ServerConsumeCodexResetCreditInput = Schema.Struct({
+  accountId: TrimmedNonEmptyString,
+  idempotencyKey: TrimmedNonEmptyString,
+  creditId: Schema.optional(TrimmedNonEmptyString),
+});
+export type ServerConsumeCodexResetCreditInput = typeof ServerConsumeCodexResetCreditInput.Type;
+
+export const ServerConsumeCodexResetCreditResult = Schema.Struct({
+  outcome: CodexResetCreditOutcome,
+});
+export type ServerConsumeCodexResetCreditResult = typeof ServerConsumeCodexResetCreditResult.Type;
+
 export const ServerProviderUsageSnapshot = Schema.Struct({
   provider: ProviderKind,
+  instanceId: Schema.optional(ProviderInstanceId),
   updatedAt: IsoDateTime,
   limits: Schema.Array(ServerProviderUsageLimit),
   usageLines: Schema.Array(ServerProviderUsageLine),
@@ -152,6 +359,11 @@ export const ServerProviderUsageSnapshot = Schema.Struct({
   status: Schema.optional(ProviderUsageStatus),
   planName: Schema.optional(TrimmedNonEmptyString),
   detail: Schema.optional(TrimmedNonEmptyString),
+  resetCredits: Schema.optional(ServerCodexResetCredits),
+  stale: Schema.optional(Schema.Boolean),
+  // True when macOS Keychain access was refused or timed out while reading credentials for
+  // this snapshot, so the UI can explain why access is needed and offer a provider-only retry.
+  keychainAccessDenied: Schema.optional(Schema.Boolean),
 });
 export type ServerProviderUsageSnapshot = typeof ServerProviderUsageSnapshot.Type;
 
@@ -164,12 +376,19 @@ export type ServerGetProviderUsageSnapshotInput = typeof ServerGetProviderUsageS
 export const ServerGetProviderUsageSnapshotResult = Schema.NullOr(ServerProviderUsageSnapshot);
 export type ServerGetProviderUsageSnapshotResult = typeof ServerGetProviderUsageSnapshotResult.Type;
 
-// Batch live-usage fetch for supported providers, powering the Settings → Usage section and
-// provider-scoped usage chips. Unfiltered requests return one entry per supported provider
-// (including needs-auth/error) so the UI can render a row each.
 export const ServerListProviderUsageInput = Schema.Struct({
   forceRefresh: Schema.optional(Schema.Boolean),
   provider: Schema.optional(ProviderKind),
+  // Leaves one provider out, as the scoped rail batch does for Antigravity.
+  excludeProvider: Schema.optional(ProviderKind),
+  // Providers the client hides from its provider picker. Both exclusions apply; an excluded
+  // provider's usage is not read at all, so its credentials (Keychain items included) stay
+  // untouched.
+  excludeProviders: Schema.optional(Schema.Array(ProviderKind)),
+  // When true alongside an explicit `provider`, clears remembered Keychain refusals for that
+  // provider before fetching. Ignored when `provider` is omitted so global refreshes never
+  // re-prompt refused items.
+  retryKeychainAccess: Schema.optional(Schema.Boolean),
 });
 export type ServerListProviderUsageInput = typeof ServerListProviderUsageInput.Type;
 
@@ -191,8 +410,6 @@ export const ServerLocalServerProcess = Schema.Struct({
   command: TrimmedNonEmptyString,
   displayName: TrimmedNonEmptyString,
   pageTitle: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(200))),
-  // Working directory of the listening process, when resolvable. Surfaced in the
-  // UI and used to attribute manually-started dev servers to a project by folder.
   cwd: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(4_096))),
   args: Schema.String.check(Schema.isMaxLength(1_000)),
   ports: Schema.Array(PositiveInt),
@@ -201,6 +418,28 @@ export const ServerLocalServerProcess = Schema.Struct({
   stopDisabledReason: Schema.optional(Schema.String.check(Schema.isMaxLength(500))),
 });
 export type ServerLocalServerProcess = typeof ServerLocalServerProcess.Type;
+
+// Read-only paired preview that accepts only paths on a project-owned development listener.
+export const ServerPreviewWebsiteInput = Schema.Struct({
+  threadId: ThreadId,
+  resource: Schema.optional(
+    Schema.Struct({
+      pid: PositiveInt,
+      port: PositiveInt.check(Schema.isLessThanOrEqualTo(65535)),
+      path: Schema.String.check(Schema.isMaxLength(8192)),
+    }),
+  ),
+});
+export type ServerPreviewWebsiteInput = typeof ServerPreviewWebsiteInput.Type;
+export const ServerPreviewWebsiteResult = Schema.Struct({
+  servers: Schema.optional(
+    Schema.Array(Schema.Struct({ pid: PositiveInt, port: PositiveInt, name: Schema.String })),
+  ),
+  response: Schema.optional(
+    Schema.Struct({ status: PositiveInt, contentType: Schema.String, base64: Schema.String }),
+  ),
+});
+export type ServerPreviewWebsiteResult = typeof ServerPreviewWebsiteResult.Type;
 
 export const ServerListLocalServersResult = Schema.Struct({
   generatedAt: IsoDateTime,
@@ -259,6 +498,8 @@ export type ServerDiagnosticsResult = typeof ServerDiagnosticsResult.Type;
 
 export const ServerVoicePrewarmInput = Schema.Struct({
   provider: ProviderKind,
+  providerInstanceId: Schema.optional(ProviderInstanceId),
+  providerOptions: Schema.optional(ProviderStartOptions),
   cwd: TrimmedNonEmptyString,
   threadId: Schema.optional(ThreadId),
 });
@@ -271,6 +512,8 @@ export type ServerVoicePrewarmResult = typeof ServerVoicePrewarmResult.Type;
 
 export const ServerVoiceTranscriptionInput = Schema.Struct({
   provider: ProviderKind,
+  providerInstanceId: Schema.optional(ProviderInstanceId),
+  providerOptions: Schema.optional(ProviderStartOptions),
   cwd: TrimmedNonEmptyString,
   threadId: Schema.optional(ThreadId),
   mimeType: TrimmedNonEmptyString.check(Schema.isMaxLength(100)),
@@ -287,8 +530,6 @@ export const ServerVoiceTranscriptionResult = Schema.Struct({
 });
 export type ServerVoiceTranscriptionResult = typeof ServerVoiceTranscriptionResult.Type;
 
-// Compact, stateless recap generation. The caller owns debounce/cache policy so
-// this endpoint never participates in the hot transcript projection path.
 export const ServerGenerateThreadRecapInput = Schema.Struct({
   cwd: TrimmedNonEmptyString,
   previousRecap: Schema.optional(Schema.String.check(Schema.isMaxLength(1_000))),
@@ -306,8 +547,32 @@ export const ServerGenerateThreadRecapResult = Schema.Struct({
 });
 export type ServerGenerateThreadRecapResult = typeof ServerGenerateThreadRecapResult.Type;
 
-// Schema-validated automation intent extraction for composer-triggered creation.
-// The UI still owns confirmation/error copy; this result only describes what the model understood.
+export const COMPOSER_PREDICTION_MAX_CHARS = 320;
+
+export const ServerGenerateComposerPredictionInput = Schema.Struct({
+  threadId: ThreadId.check(Schema.isMaxLength(256)),
+  expectedTurnId: TurnId.check(Schema.isMaxLength(256)),
+});
+export type ServerGenerateComposerPredictionInput =
+  typeof ServerGenerateComposerPredictionInput.Type;
+
+export const ComposerPredictionOutcome = Schema.Literals([
+  "suggested",
+  "none",
+  "unavailable",
+  "generation-unavailable",
+]);
+export type ComposerPredictionOutcome = typeof ComposerPredictionOutcome.Type;
+
+export const ServerGenerateComposerPredictionResult = Schema.Struct({
+  suggestion: Schema.NullOr(
+    TrimmedNonEmptyString.check(Schema.isMaxLength(COMPOSER_PREDICTION_MAX_CHARS)),
+  ),
+  outcome: Schema.optional(ComposerPredictionOutcome),
+});
+export type ServerGenerateComposerPredictionResult =
+  typeof ServerGenerateComposerPredictionResult.Type;
+
 export const ServerAutomationIntentMissingField = Schema.Literals([
   "schedule",
   "taskPrompt",
@@ -350,7 +615,10 @@ export const ServerGenerateAutomationIntentResult = Schema.Struct({
 });
 export type ServerGenerateAutomationIntentResult = typeof ServerGenerateAutomationIntentResult.Type;
 
-export const ServerUpsertKeybindingInput = KeybindingRule;
+export const ServerUpsertKeybindingInput = Schema.Struct({
+  rule: KeybindingRule,
+  replacing: Schema.optional(KeybindingRule),
+});
 export type ServerUpsertKeybindingInput = typeof ServerUpsertKeybindingInput.Type;
 
 export const ServerUpsertKeybindingResult = Schema.Struct({
@@ -359,9 +627,35 @@ export const ServerUpsertKeybindingResult = Schema.Struct({
 });
 export type ServerUpsertKeybindingResult = typeof ServerUpsertKeybindingResult.Type;
 
+export const MAX_KEYBINDING_EDITS = 64;
+
+export const ServerKeybindingEdit = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("set"),
+    rule: KeybindingRule,
+    replacing: Schema.optional(KeybindingRule),
+  }),
+  Schema.Struct({ type: Schema.Literal("remove"), rule: KeybindingRule }),
+  Schema.Struct({ type: Schema.Literal("reset"), command: Schema.optional(KeybindingCommand) }),
+]);
+export type ServerKeybindingEdit = typeof ServerKeybindingEdit.Type;
+
+export const ServerEditKeybindingsInput = Schema.Struct({
+  edits: Schema.Array(ServerKeybindingEdit).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(MAX_KEYBINDING_EDITS),
+  ),
+});
+export type ServerEditKeybindingsInput = typeof ServerEditKeybindingsInput.Type;
+
+export const ServerEditKeybindingsResult = ServerUpsertKeybindingResult;
+export type ServerEditKeybindingsResult = typeof ServerEditKeybindingsResult.Type;
+
 export const ServerConfigUpdatedPayload = Schema.Struct({
   issues: ServerConfigIssues,
   providers: ServerProviderStatuses,
+  designCanvas: Schema.optional(ServerDesignCanvasAccess),
+  artifacts: Schema.optional(ServerArtifactAccess),
 });
 export type ServerConfigUpdatedPayload = typeof ServerConfigUpdatedPayload.Type;
 
@@ -375,11 +669,25 @@ export const ServerSettingsUpdatedPayload = Schema.Struct({
 });
 export type ServerSettingsUpdatedPayload = typeof ServerSettingsUpdatedPayload.Type;
 
+export const ServerKeepAwakeState = Schema.Struct({
+  available: Schema.Boolean,
+  mode: KeepAwakeMode,
+  active: Schema.Boolean,
+  error: Schema.NullOr(Schema.String),
+});
+export type ServerKeepAwakeState = typeof ServerKeepAwakeState.Type;
+
+export const ServerKeepAwakeUpdatedPayload = Schema.Struct({
+  keepAwake: ServerKeepAwakeState,
+});
+export type ServerKeepAwakeUpdatedPayload = typeof ServerKeepAwakeUpdatedPayload.Type;
+
 export const ServerLifecycleWelcomePayload = Schema.Struct({
   cwd: TrimmedNonEmptyString,
   homeDir: Schema.optional(TrimmedNonEmptyString),
   chatWorkspaceRoot: Schema.optional(TrimmedNonEmptyString),
   studioWorkspaceRoot: Schema.optional(TrimmedNonEmptyString),
+  groupsWorkspaceRoot: Schema.optional(TrimmedNonEmptyString),
   projectName: TrimmedNonEmptyString,
   bootstrapProjectId: Schema.optional(ProjectId),
   bootstrapThreadId: Schema.optional(ThreadId),
@@ -403,6 +711,7 @@ export const ServerLifecycleStreamEvent = Schema.Union([
       task: Schema.Literal("thread-retention"),
       state: Schema.Literals(["started", "progress", "completed", "failed"]),
       at: IsoDateTime,
+      // Legacy wire name retained so older clients can read retention progress.
       deletedCount: Schema.optional(Schema.Number),
       totalCount: Schema.optional(Schema.Number),
       error: Schema.optional(Schema.String),
@@ -431,11 +740,20 @@ export const ServerConfigStreamEvent = Schema.Union([
 ]);
 export type ServerConfigStreamEvent = typeof ServerConfigStreamEvent.Type;
 
+// `explicit` marks the user's own recheck (the sign-in window's status check and its
+// close), which also forgets the models an account refused; automatic refreshes
+// (startup, window focus, hourly) leave those in place.
+export const ServerRefreshProvidersInput = Schema.Struct({
+  explicit: Schema.optional(Schema.Boolean),
+});
+export type ServerRefreshProvidersInput = typeof ServerRefreshProvidersInput.Type;
+
 export const ServerRefreshProvidersResult = ServerProviderStatusesUpdatedPayload;
 export type ServerRefreshProvidersResult = typeof ServerRefreshProvidersResult.Type;
 
 export const ServerProviderUpdateInput = Schema.Struct({
   provider: ProviderKind,
+  instanceId: Schema.optional(ProviderInstanceId),
 });
 export type ServerProviderUpdateInput = typeof ServerProviderUpdateInput.Type;
 
@@ -443,15 +761,22 @@ export class ServerProviderUpdateError extends Schema.TaggedErrorClass<ServerPro
   "ServerProviderUpdateError",
   {
     provider: ProviderKind,
+    instanceId: Schema.optional(ProviderInstanceId),
     reason: TrimmedNonEmptyString,
   },
 ) {
   override get message(): string {
-    return `Provider update failed for ${this.provider}: ${this.reason}`;
+    const target = this.instanceId ? `${this.provider}/${this.instanceId}` : this.provider;
+    return `Provider update failed for ${target}: ${this.reason}`;
   }
 }
 
 export const ServerProviderUpdateResult = ServerProviderStatusesUpdatedPayload;
+
+export const ServerInstallProviderRuntimeInput = Schema.Struct({
+  provider: Schema.Literals(["pi", "opencode"]),
+});
+export type ServerInstallProviderRuntimeInput = typeof ServerInstallProviderRuntimeInput.Type;
 export type ServerProviderUpdateResult = typeof ServerProviderUpdateResult.Type;
 
 export const ServerGetSettingsResult = ServerSettingsView;
@@ -460,8 +785,34 @@ export type ServerGetSettingsResult = typeof ServerGetSettingsResult.Type;
 export const ServerGetEnvironmentResult = ExecutionEnvironmentDescriptor;
 export type ServerGetEnvironmentResult = typeof ServerGetEnvironmentResult.Type;
 
-export const ServerUpdateSettingsInput = ServerSettingsPatch;
+export const ServerUpdateSettingsInput = Schema.Struct({
+  ...ServerSettingsPatch.fields,
+  legacyProviders: ServerSettingsPatch.fields.providers,
+  legacyProviderInstances: Schema.optionalKey(ProviderInstanceConfigMap),
+});
 export type ServerUpdateSettingsInput = typeof ServerUpdateSettingsInput.Type;
 
-export const ServerUpdateSettingsResult = ServerSettingsView;
+export const ServerUpdateSettingsResult = Schema.Struct({
+  ...ServerSettingsView.fields,
+  legacyProviderImportAcknowledged: Schema.optionalKey(Schema.Literal(true)),
+});
 export type ServerUpdateSettingsResult = typeof ServerUpdateSettingsResult.Type;
+
+const RuntimeMilliseconds = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
+export const ServerRuntimeStatus = Schema.Struct({
+  available: Schema.Boolean,
+  sampleWindowMs: RuntimeMilliseconds,
+  sampleCount: NonNegativeInt,
+  delayP50Ms: RuntimeMilliseconds,
+  delayP99Ms: RuntimeMilliseconds,
+  delayMaxMs: RuntimeMilliseconds,
+  utilization: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 })),
+  stallWindowCount: NonNegativeInt,
+  maxStallMs: RuntimeMilliseconds,
+  discardedIdleGapCount: Schema.optional(NonNegativeInt),
+  discardedIdleGapMs: Schema.optional(RuntimeMilliseconds),
+  lastStall: Schema.NullOr(
+    Schema.Struct({ durationMs: RuntimeMilliseconds, ageMs: RuntimeMilliseconds }),
+  ),
+});
+export type ServerRuntimeStatus = typeof ServerRuntimeStatus.Type;

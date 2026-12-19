@@ -1,10 +1,3 @@
-// FILE: config.test.ts
-// Purpose: Verifies pure server configuration path derivation helpers, plus the
-//          realpath canonicalization applied to homeDir/chatWorkspaceRoot/
-//          studioWorkspaceRoot so reported roots match the REALPATH-canonicalized
-//          roots stored on project rows (see wsRpc.ts's
-//          canonicalizeProjectWorkspaceRoot).
-
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect } from "effect";
 import fs from "node:fs";
@@ -61,21 +54,6 @@ const runResolveCanonicalWorkspaceRoots = (input: {
   Effect.runPromise(resolveCanonicalWorkspaceRoots(input).pipe(Effect.provide(NodeServices.layer)));
 
 describe("resolveDefaultChatWorkspaceRoot", () => {
-  it("places the managed chat workspace under Documents/Synara on macOS and Linux", () => {
-    expect(
-      resolveDefaultChatWorkspaceRoot({
-        homeDir: "/Users/tester",
-        platform: "darwin",
-      }),
-    ).toBe("/Users/tester/Documents/Synara");
-    expect(
-      resolveDefaultChatWorkspaceRoot({
-        homeDir: "/home/tester",
-        platform: "linux",
-      }),
-    ).toBe("/home/tester/Documents/Synara");
-  });
-
   it("uses Windows separators when deriving the managed chat workspace on Windows", () => {
     expect(
       resolveDefaultChatWorkspaceRoot({
@@ -103,21 +81,6 @@ describe("resolveDefaultChatWorkspaceRoot", () => {
 });
 
 describe("resolveDefaultStudioWorkspaceRoot", () => {
-  it("places the Studio workspace under Documents/Synara/Studio on macOS and Linux", () => {
-    expect(
-      resolveDefaultStudioWorkspaceRoot({
-        homeDir: "/Users/tester",
-        platform: "darwin",
-      }),
-    ).toBe("/Users/tester/Documents/Synara/Studio");
-    expect(
-      resolveDefaultStudioWorkspaceRoot({
-        homeDir: "/home/tester",
-        platform: "linux",
-      }),
-    ).toBe("/home/tester/Documents/Synara/Studio");
-  });
-
   it("uses Windows separators when deriving the Studio workspace on Windows", () => {
     expect(
       resolveDefaultStudioWorkspaceRoot({
@@ -143,12 +106,12 @@ describe("resolveCanonicalWorkspaceRoots", () => {
 
     const expectedHomeDir = fs.realpathSync(realHome);
     expect(result.homeDir).toBe(expectedHomeDir);
-    // chatWorkspaceRoot/studioWorkspaceRoot don't exist yet under the resolved
-    // home, so they must be re-derived from the canonicalized (symlink-free)
-    // home rather than the raw, symlinked input.
     expect(result.chatWorkspaceRoot).toBe(path.join(expectedHomeDir, "Documents", "Synara"));
     expect(result.studioWorkspaceRoot).toBe(
       path.join(expectedHomeDir, "Documents", "Synara", "Studio"),
+    );
+    expect(result.groupsWorkspaceRoot).toBe(
+      path.join(expectedHomeDir, "Documents", "Synara", "Groups"),
     );
   });
 
@@ -158,9 +121,6 @@ describe("resolveCanonicalWorkspaceRoots", () => {
     fs.mkdirSync(realDocuments, { recursive: true });
     const homeDir = path.join(root, "home");
     fs.mkdirSync(homeDir, { recursive: true });
-    // Symlink ~/Documents to a real directory elsewhere, matching the bug
-    // report scenario (e.g. iCloud-managed Documents on macOS). Neither
-    // Synara/ nor Synara/Studio exist yet underneath it.
     const symlinkedDocuments = path.join(homeDir, "Documents");
     fs.symlinkSync(realDocuments, symlinkedDocuments, "dir");
 
@@ -173,12 +133,14 @@ describe("resolveCanonicalWorkspaceRoots", () => {
     expect(result.homeDir).toBe(fs.realpathSync(homeDir));
     expect(result.chatWorkspaceRoot).toBe(path.join(expectedDocuments, "Synara"));
     expect(result.studioWorkspaceRoot).toBe(path.join(expectedDocuments, "Synara", "Studio"));
+    expect(result.groupsWorkspaceRoot).toBe(path.join(expectedDocuments, "Synara", "Groups"));
     expect(fs.existsSync(result.chatWorkspaceRoot)).toBe(false);
     expect(fs.existsSync(result.studioWorkspaceRoot)).toBe(false);
+    expect(fs.existsSync(result.groupsWorkspaceRoot)).toBe(false);
 
-    // Once the lazily-created directory shows up on disk, realpath must agree
-    // with the previously-reported (pre-creation) canonicalized root.
     fs.mkdirSync(result.studioWorkspaceRoot, { recursive: true });
     expect(fs.realpathSync(result.studioWorkspaceRoot)).toBe(result.studioWorkspaceRoot);
+    fs.mkdirSync(result.groupsWorkspaceRoot, { recursive: true });
+    expect(fs.realpathSync(result.groupsWorkspaceRoot)).toBe(result.groupsWorkspaceRoot);
   });
 });

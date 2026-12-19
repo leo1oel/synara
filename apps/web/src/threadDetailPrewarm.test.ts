@@ -1,7 +1,3 @@
-// FILE: threadDetailPrewarm.test.ts
-// Purpose: Verifies short-lived prewarming for fast thread-detail navigation.
-// Layer: Web subscription utility test
-
 import { ThreadId } from "@synara/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createThreadDetailPrewarmController } from "./threadDetailPrewarm";
@@ -124,8 +120,6 @@ describe("thread detail prewarm", () => {
 
     controller.prewarmThreadDetails([coldThread, cachedThread]);
 
-    // Cold threads would pay a full-history snapshot stream, so only the
-    // cursor-resumable thread is retained.
     expect(retain.retainedThreadIds).toEqual([cachedThread]);
 
     controller.prewarmThreadDetail(coldThread);
@@ -163,12 +157,55 @@ describe("thread detail prewarm", () => {
       releaseMs: 1000,
     });
 
-    // More cold threads than the limit precede the one cached thread. The
-    // limit must apply after eligibility filtering, or the cold prefix would
-    // consume every slot and the cached thread would never prewarm.
     controller.prewarmThreadDetails([...coldThreadIds, cachedThread]);
 
     expect(retain.retainedThreadIds).toEqual([cachedThread]);
     controller.dispose();
+  });
+  it("subscribes a cold thread on activation but keeps a single cold retain", () => {
+    vi.useFakeTimers();
+    const retain = makeRetainSpy();
+    const first = threadId("cold-1");
+    const second = threadId("cold-2");
+    const controller = createThreadDetailPrewarmController({
+      retainThreadDetailSubscription: retain.retainThreadDetailSubscription,
+      canPrewarmThreadDetail: () => false,
+      releaseMs: 1000,
+    });
+
+    controller.prewarmThreadDetail(first);
+    expect(retain.retainedThreadIds).toEqual([]);
+
+    controller.prewarmThreadDetailForActivation(first);
+    expect(retain.retainedThreadIds).toEqual([first]);
+
+    controller.prewarmThreadDetailForActivation(second);
+    expect(retain.retainedThreadIds).toEqual([first, second]);
+    expect(retain.releasedThreadIds).toEqual([first]);
+
+    vi.advanceTimersByTime(1000);
+    expect(retain.releasedThreadIds).toEqual([first, second]);
+  });
+
+  it("treats activation of a cached thread like intent and leaves other cold retains", () => {
+    vi.useFakeTimers();
+    const retain = makeRetainSpy();
+    const cold = threadId("cold-3");
+    const cached = threadId("cached-1");
+    const controller = createThreadDetailPrewarmController({
+      retainThreadDetailSubscription: retain.retainThreadDetailSubscription,
+      canPrewarmThreadDetail: (id) => id === cached,
+      releaseMs: 1000,
+    });
+
+    controller.prewarmThreadDetailForActivation(cold);
+    controller.prewarmThreadDetailForActivation(cached);
+    controller.prewarmThreadDetailForActivation(cached);
+
+    expect(retain.retainedThreadIds).toEqual([cold, cached]);
+    expect(retain.releasedThreadIds).toEqual([]);
+
+    controller.dispose();
+    expect(retain.releasedThreadIds.toSorted()).toEqual([cached, cold].toSorted());
   });
 });

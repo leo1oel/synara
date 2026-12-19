@@ -1,3 +1,6 @@
+import { inlineVisualFilePath } from "../../inlineVisualStore.ts";
+import { ProjectionThreadMessageRepository } from "../../persistence/Services/ProjectionThreadMessages.ts";
+import { ProjectionThreadMessageRepositoryLive } from "../../persistence/Layers/ProjectionThreadMessages.ts";
 import {
   ApprovalRequestId,
   CheckpointRef,
@@ -5,15 +8,20 @@ import {
   CorrelationId,
   EventId,
   MessageId,
+  type ModelSelection,
+  type OrchestrationEvent,
+  type OrchestrationMessageRole,
+  type OrchestrationSession,
   ProjectId,
   ThreadId,
   TurnId,
 } from "@synara/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { Effect, FileSystem, Layer, Path, Stream } from "effect";
+import { Effect, Exit, FileSystem, Layer, Option, Path, Stream } from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
+import { PersistenceSqlError } from "../../persistence/Errors.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../../persistence/Layers/OrchestrationCommandReceipts.ts";
 import { OrchestrationEventStoreLive } from "../../persistence/Layers/OrchestrationEventStore.ts";
 import {
@@ -22,6 +30,7 @@ import {
 } from "../../persistence/Layers/Sqlite.ts";
 import {
   OrchestrationEventStore,
+  type OrchestrationEventReplayFilter,
   type OrchestrationEventStoreShape,
 } from "../../persistence/Services/OrchestrationEventStore.ts";
 import { ManagedAttachmentRepository } from "../../persistence/Services/ManagedAttachments.ts";
@@ -31,6 +40,7 @@ import {
   OrchestrationProjectionPipelineLive,
 } from "./ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./ProjectionSnapshotQuery.ts";
+import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import {
   OrchestrationProjectionPipeline,
@@ -38,25 +48,82 @@ import {
 } from "../Services/ProjectionPipeline.ts";
 import { ServerConfig } from "../../config.ts";
 import { runManagedAttachmentCleanupBatch } from "../../managedAttachmentCleanup.ts";
+import { ServerSettingsService } from "../../serverSettings.ts";
+import { createEmptyReadModel, projectEvent } from "../projector.ts";
+
+const readProjectedMessage = (threadId: ThreadId, messageId: MessageId) =>
+  Effect.gen(function* () {
+    const repository = yield* ProjectionThreadMessageRepository;
+    return Option.getOrThrow(yield* repository.getByThreadAndMessageId({ threadId, messageId }));
+  }).pipe(Effect.provide(ProjectionThreadMessageRepositoryLive));
 
 const makeProjectionPipelinePrefixedTestLayer = (prefix: string) =>
   OrchestrationProjectionPipelineLive.pipe(
     Layer.provideMerge(OrchestrationEventStoreLive),
     Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix })),
+    Layer.provideMerge(ServerSettingsService.layerTest()),
     Layer.provideMerge(SqlitePersistenceMemory),
     Layer.provideMerge(NodeServices.layer),
   );
 
-const makeObservedEventStoreLayer = (readCursors: Array<number>) =>
+const makeObservedEventStoreLayer = (
+  readCursors: Array<number>,
+  readFilters: Array<OrchestrationEventReplayFilter> = [],
+) =>
   Layer.effect(
     OrchestrationEventStore,
     Effect.gen(function* () {
       const eventStore = yield* OrchestrationEventStore;
       return {
         ...eventStore,
-        readFromSequence(sequenceExclusive, limit, throughSequenceInclusive) {
+        readFromSequence(sequenceExclusive, limit, throughSequenceInclusive, filter) {
           readCursors.push(sequenceExclusive);
-          return eventStore.readFromSequence(sequenceExclusive, limit, throughSequenceInclusive);
+          if (filter) readFilters.push(filter);
+          return eventStore.readFromSequence(
+            sequenceExclusive,
+            limit,
+            throughSequenceInclusive,
+            filter,
+          );
+        },
+      } satisfies OrchestrationEventStoreShape;
+    }),
+  ).pipe(Layer.provide(OrchestrationEventStoreLive));
+
+const makeReplayInterruptingEventStoreLayer = (
+  eventType: OrchestrationEvent["type"],
+  committedEventsInFirstBatch: number,
+) =>
+  Layer.effect(
+    OrchestrationEventStore,
+    Effect.gen(function* () {
+      const eventStore = yield* OrchestrationEventStore;
+      return {
+        ...eventStore,
+        readFromSequence(sequenceExclusive, limit, throughSequenceInclusive, filter) {
+          const events = eventStore.readFromSequence(
+            sequenceExclusive,
+            limit,
+            throughSequenceInclusive,
+            filter,
+          );
+          if (filter?.includeBoundaryEvent !== true || !filter.eventTypes.includes(eventType)) {
+            return events;
+          }
+          let consumed = 0;
+          return events.pipe(
+            Stream.tap(() => {
+              consumed += 1;
+              return consumed > committedEventsInFirstBatch
+                ? Effect.fail(
+                    new PersistenceSqlError({
+                      operation: "test.replayInterrupted",
+                      detail: "simulated quit during the bootstrap replay",
+                    }),
+                  )
+                : Effect.void;
+            }),
+          );
         },
       } satisfies OrchestrationEventStoreShape;
     }),
@@ -72,6 +139,29 @@ const makeAppendAndProject =
       .append(event)
       .pipe(Effect.flatMap((savedEvent) => projectionPipeline.projectEvent(savedEvent)));
 
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+
+const makeScenarioAppender = (
+  appendAndProject: ReturnType<typeof makeAppendAndProject>,
+  prefix: string,
+) => {
+  let scenarioSequence = 0;
+  return (
+    event: DistributiveOmit<
+      Parameters<typeof appendAndProject>[0],
+      "eventId" | "commandId" | "correlationId" | "causationEventId" | "metadata"
+    >,
+  ) =>
+    appendAndProject({
+      ...event,
+      eventId: EventId.makeUnsafe(`evt-${prefix}-${++scenarioSequence}`),
+      commandId: CommandId.makeUnsafe(`cmd-${prefix}-${scenarioSequence}`),
+      correlationId: CommandId.makeUnsafe(`cmd-${prefix}-${scenarioSequence}`),
+      causationEventId: null,
+      metadata: {},
+    });
+};
+
 const exists = (filePath: string) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
@@ -79,7 +169,175 @@ const exists = (filePath: string) =>
     return fileInfo._tag === "Success";
   });
 
+const envelope = (eventId: string, commandId: string) => ({
+  eventId: EventId.makeUnsafe(eventId),
+  commandId: CommandId.makeUnsafe(commandId),
+  causationEventId: null,
+  correlationId: CommandId.makeUnsafe(commandId),
+  metadata: {},
+});
+
+const projectCreated = (
+  projectId: ProjectId,
+  title: string,
+  workspaceRoot: string,
+  createdAt: string,
+) => ({
+  aggregateKind: "project" as const,
+  aggregateId: projectId,
+  occurredAt: createdAt,
+  payload: {
+    projectId,
+    title,
+    workspaceRoot,
+    defaultModelSelection: null,
+    scripts: [],
+    createdAt,
+    updatedAt: createdAt,
+  },
+});
+
+const threadCreated = (
+  threadId: ThreadId,
+  projectId: ProjectId,
+  title: string,
+  modelSelection: ModelSelection,
+  createdAt: string,
+) => ({
+  aggregateKind: "thread" as const,
+  aggregateId: threadId,
+  occurredAt: createdAt,
+  payload: {
+    threadId,
+    projectId,
+    title,
+    modelSelection,
+    runtimeMode: "full-access" as const,
+    branch: null,
+    worktreePath: null,
+    createdAt,
+    updatedAt: createdAt,
+  },
+});
+
+const codexSession = (
+  threadId: ThreadId,
+  status: OrchestrationSession["status"],
+  activeTurnId: TurnId | null,
+  updatedAt: string,
+  lastError: string | null = null,
+) => ({
+  threadId,
+  status,
+  providerName: "codex",
+  providerInstanceId: "codex",
+  runtimeMode: "full-access" as const,
+  activeTurnId,
+  lastError,
+  updatedAt,
+});
+
+const messagePayload = (
+  threadId: ThreadId,
+  messageId: MessageId,
+  role: OrchestrationMessageRole,
+  text: string,
+  createdAt: string,
+  overrides: {
+    readonly turnId?: TurnId;
+    readonly streaming?: boolean;
+    readonly updatedAt?: string;
+  } = {},
+) => ({
+  threadId,
+  messageId,
+  role,
+  text,
+  turnId: overrides.turnId ?? null,
+  streaming: overrides.streaming ?? false,
+  createdAt,
+  updatedAt: overrides.updatedAt ?? createdAt,
+});
+
 const BaseTestLayer = makeProjectionPipelinePrefixedTestLayer("synara-projection-pipeline-test-");
+
+it.layer(makeProjectionPipelinePrefixedTestLayer("synara-latest-turn-test-"))(
+  "idle session latest turn",
+  (it) => {
+    it.effect("preserves the latest completed turn across idle session events and replay", () =>
+      Effect.gen(function* () {
+        const eventStore = yield* OrchestrationEventStore;
+        const projectionPipeline = yield* OrchestrationProjectionPipeline;
+        const sql = yield* SqlClient.SqlClient;
+        const threadId = ThreadId.makeUnsafe("thread-idle-latest-turn");
+        const createdAt = "2026-10-09T00:00:00.000Z";
+        let readModel = createEmptyReadModel(createdAt);
+        const append = makeScenarioAppender(
+          (event) =>
+            Effect.gen(function* () {
+              const savedEvent = yield* eventStore.append(event);
+              readModel = yield* projectEvent(readModel, savedEvent).pipe(Effect.orDie);
+              yield* projectionPipeline.projectEvent(savedEvent);
+            }),
+          "idle-latest-turn",
+        );
+        yield* append({
+          type: "thread.created",
+          ...threadCreated(
+            threadId,
+            ProjectId.makeUnsafe("project-idle-latest-turn"),
+            "Idle latest turn",
+            { provider: "codex", model: "gpt-5-codex" },
+            createdAt,
+          ),
+        });
+        for (const turnNumber of [1, 2]) {
+          const turnId = TurnId.makeUnsafe(`turn-idle-latest-${turnNumber}`);
+          for (const [index, status] of ["running", "ready", "ready", "ready"].entries()) {
+            const updatedAt = `2026-10-09T00:0${turnNumber}:0${index}.000Z`;
+            yield* append({
+              type: "thread.session-set",
+              aggregateKind: "thread",
+              aggregateId: threadId,
+              occurredAt: updatedAt,
+              payload: {
+                threadId,
+                session: codexSession(
+                  threadId,
+                  status === "running" ? "running" : "ready",
+                  status === "running" ? turnId : null,
+                  updatedAt,
+                ),
+              },
+            });
+          }
+          const expectedTurn = readModel.threads.find(
+            (thread) => thread.id === threadId,
+          )?.latestTurn;
+          assert.equal(expectedTurn?.turnId, turnId);
+          assert.equal(expectedTurn?.state, "completed");
+          const readLatestTurn = () => sql<{ readonly turnId: string; readonly state: string }>`
+          SELECT threads.latest_turn_id AS "turnId", turns.state
+          FROM projection_threads AS threads
+          LEFT JOIN projection_turns AS turns
+            ON turns.thread_id = threads.thread_id AND turns.turn_id = threads.latest_turn_id
+          WHERE threads.thread_id = ${threadId}
+        `;
+          assert.deepEqual(yield* readLatestTurn(), [{ turnId, state: "completed" }]);
+          yield* sql`
+          DELETE FROM projection_state
+          WHERE projector IN (
+            ${ORCHESTRATION_PROJECTOR_NAMES.threads},
+            ${ORCHESTRATION_PROJECTOR_NAMES.threadShellSummaries}
+          )
+        `;
+          yield* projectionPipeline.bootstrap;
+          assert.deepEqual(yield* readLatestTurn(), [{ turnId, state: "completed" }]);
+        }
+      }),
+    );
+  },
+);
 
 it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
   it.effect("bootstraps all projection states and writes projection rows", () =>
@@ -91,71 +349,35 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
 
       yield* eventStore.append({
         type: "project.created",
-        eventId: EventId.makeUnsafe("evt-1"),
-        aggregateKind: "project",
-        aggregateId: ProjectId.makeUnsafe("project-1"),
-        occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-1"),
-        causationEventId: null,
-        correlationId: CommandId.makeUnsafe("cmd-1"),
-        metadata: {},
-        payload: {
-          projectId: ProjectId.makeUnsafe("project-1"),
-          title: "Project 1",
-          workspaceRoot: "/tmp/project-1",
-          defaultModelSelection: null,
-          scripts: [],
-          createdAt: now,
-          updatedAt: now,
-        },
+        ...envelope("evt-1", "cmd-1"),
+        ...projectCreated(ProjectId.makeUnsafe("project-1"), "Project 1", "/tmp/project-1", now),
       });
 
       yield* eventStore.append({
         type: "thread.created",
-        eventId: EventId.makeUnsafe("evt-2"),
-        aggregateKind: "thread",
-        aggregateId: ThreadId.makeUnsafe("thread-1"),
-        occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-2"),
-        causationEventId: null,
-        correlationId: CommandId.makeUnsafe("cmd-2"),
-        metadata: {},
-        payload: {
-          threadId: ThreadId.makeUnsafe("thread-1"),
-          projectId: ProjectId.makeUnsafe("project-1"),
-          title: "Thread 1",
-          modelSelection: {
-            provider: "codex",
-            model: "gpt-5-codex",
-          },
-          runtimeMode: "full-access",
-          branch: null,
-          worktreePath: null,
-          createdAt: now,
-          updatedAt: now,
-        },
+        ...envelope("evt-2", "cmd-2"),
+        ...threadCreated(
+          ThreadId.makeUnsafe("thread-1"),
+          ProjectId.makeUnsafe("project-1"),
+          "Thread 1",
+          { provider: "codex", model: "gpt-5-codex" },
+          now,
+        ),
       });
 
       yield* eventStore.append({
         type: "thread.message-sent",
-        eventId: EventId.makeUnsafe("evt-3"),
+        ...envelope("evt-3", "cmd-3"),
         aggregateKind: "thread",
         aggregateId: ThreadId.makeUnsafe("thread-1"),
         occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-3"),
-        causationEventId: null,
-        correlationId: CommandId.makeUnsafe("cmd-3"),
-        metadata: {},
-        payload: {
-          threadId: ThreadId.makeUnsafe("thread-1"),
-          messageId: MessageId.makeUnsafe("message-1"),
-          role: "assistant",
-          text: "hello",
-          turnId: null,
-          streaming: false,
-          createdAt: now,
-          updatedAt: now,
-        },
+        payload: messagePayload(
+          ThreadId.makeUnsafe("thread-1"),
+          MessageId.makeUnsafe("message-1"),
+          "assistant",
+          "hello",
+          now,
+        ),
       });
 
       yield* projectionPipeline.bootstrap;
@@ -203,6 +425,96 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
     }),
   );
 
+  it.effect("projects PR links and replays legacy lastKnownPr events as a single legacy link", () =>
+    Effect.gen(function* () {
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const eventStore = yield* OrchestrationEventStore;
+      const sql = yield* SqlClient.SqlClient;
+      const now = "2026-11-13T10:00:00.000Z";
+      const threadId = ThreadId.makeUnsafe("thread-pr-links");
+      const pullRequest = (number: number) => ({
+        number,
+        title: `PR ${number}`,
+        url: `https://github.com/acme/app/pull/${number}`,
+        baseBranch: "main",
+        headBranch: `feat/${number}`,
+        state: "open" as const,
+      });
+      const base = (id: string) => ({
+        ...envelope(id, `cmd-${id}`),
+        aggregateKind: "thread" as const,
+        aggregateId: threadId,
+        occurredAt: now,
+      });
+
+      yield* eventStore.append({
+        type: "project.created",
+        ...envelope("evt-pr-project", "cmd-pr-project"),
+        ...projectCreated(ProjectId.makeUnsafe("project-pr"), "Project", "/tmp/project-pr", now),
+      });
+      yield* eventStore.append({
+        ...base("evt-pr-thread"),
+        type: "thread.created",
+        payload: {
+          threadId,
+          projectId: ProjectId.makeUnsafe("project-pr"),
+          title: "Thread",
+          modelSelection: { provider: "codex", model: "gpt-5-codex" },
+          runtimeMode: "full-access",
+          branch: null,
+          worktreePath: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+      yield* eventStore.append({
+        ...base("evt-pr-legacy"),
+        type: "thread.meta-updated",
+        payload: { threadId, lastKnownPr: pullRequest(1), updatedAt: "2026-11-13T10:01:00.000Z" },
+      });
+
+      yield* projectionPipeline.bootstrap;
+      const readLinks = () =>
+        sql<{ readonly pullRequestsJson: string | null; readonly lastKnownPrJson: string | null }>`
+          SELECT
+            pull_requests_json AS "pullRequestsJson",
+            last_known_pr_json AS "lastKnownPrJson"
+          FROM projection_threads
+          WHERE thread_id = ${threadId}
+        `.pipe(Effect.map((rows) => rows[0]!));
+
+      const legacy = yield* readLinks();
+      assert.deepEqual(JSON.parse(legacy.pullRequestsJson ?? "null"), [
+        { pullRequest: pullRequest(1), source: "legacy", linkedAt: "2026-11-13T10:01:00.000Z" },
+      ]);
+
+      const links = [
+        { pullRequest: pullRequest(2), source: "agent", linkedAt: "2026-11-13T10:02:00.000Z" },
+        { pullRequest: pullRequest(3), source: "created", linkedAt: "2026-11-13T10:03:00.000Z" },
+      ] as const;
+      yield* eventStore.append({
+        ...base("evt-pr-links"),
+        type: "thread.meta-updated",
+        payload: {
+          threadId,
+          pullRequests: links,
+          lastKnownPr: pullRequest(3),
+          updatedAt: "2026-11-13T10:03:00.000Z",
+        },
+      });
+      yield* eventStore.append({
+        ...base("evt-pr-title"),
+        type: "thread.meta-updated",
+        payload: { threadId, title: "Renamed", updatedAt: "2026-11-13T10:04:00.000Z" },
+      });
+      yield* projectionPipeline.bootstrap;
+
+      const linked = yield* readLinks();
+      assert.deepEqual(JSON.parse(linked.pullRequestsJson ?? "null"), links);
+      assert.deepEqual(JSON.parse(linked.lastKnownPrJson ?? "null"), pullRequest(3));
+    }),
+  );
+
   it.effect("persists turn-start thread settings into projection rows", () =>
     Effect.gen(function* () {
       const projectionPipeline = yield* OrchestrationProjectionPipeline;
@@ -213,61 +525,33 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
 
       yield* eventStore.append({
         type: "project.created",
-        eventId: EventId.makeUnsafe("evt-turn-settings-project"),
-        aggregateKind: "project",
-        aggregateId: ProjectId.makeUnsafe("project-turn-settings"),
-        occurredAt: createdAt,
-        commandId: CommandId.makeUnsafe("cmd-turn-settings-project"),
-        causationEventId: null,
-        correlationId: CommandId.makeUnsafe("cmd-turn-settings-project"),
-        metadata: {},
-        payload: {
-          projectId: ProjectId.makeUnsafe("project-turn-settings"),
-          title: "Project",
-          workspaceRoot: "/tmp/project-turn-settings",
-          defaultModelSelection: null,
-          scripts: [],
+        ...envelope("evt-turn-settings-project", "cmd-turn-settings-project"),
+        ...projectCreated(
+          ProjectId.makeUnsafe("project-turn-settings"),
+          "Project",
+          "/tmp/project-turn-settings",
           createdAt,
-          updatedAt: createdAt,
-        },
+        ),
       });
 
       yield* eventStore.append({
         type: "thread.created",
-        eventId: EventId.makeUnsafe("evt-turn-settings-thread"),
-        aggregateKind: "thread",
-        aggregateId: ThreadId.makeUnsafe("thread-turn-settings"),
-        occurredAt: createdAt,
-        commandId: CommandId.makeUnsafe("cmd-turn-settings-thread"),
-        causationEventId: null,
-        correlationId: CommandId.makeUnsafe("cmd-turn-settings-thread"),
-        metadata: {},
-        payload: {
-          threadId: ThreadId.makeUnsafe("thread-turn-settings"),
-          projectId: ProjectId.makeUnsafe("project-turn-settings"),
-          title: "Thread",
-          modelSelection: {
-            provider: "pi",
-            model: "openai/gpt-5.1",
-          },
-          runtimeMode: "full-access",
-          branch: null,
-          worktreePath: null,
+        ...envelope("evt-turn-settings-thread", "cmd-turn-settings-thread"),
+        ...threadCreated(
+          ThreadId.makeUnsafe("thread-turn-settings"),
+          ProjectId.makeUnsafe("project-turn-settings"),
+          "Thread",
+          { provider: "pi", model: "openai/gpt-5.1" },
           createdAt,
-          updatedAt: createdAt,
-        },
+        ),
       });
 
       yield* eventStore.append({
         type: "thread.turn-start-requested",
-        eventId: EventId.makeUnsafe("evt-turn-settings-start"),
+        ...envelope("evt-turn-settings-start", "cmd-turn-settings-start"),
         aggregateKind: "thread",
         aggregateId: ThreadId.makeUnsafe("thread-turn-settings"),
         occurredAt: turnRequestedAt,
-        commandId: CommandId.makeUnsafe("cmd-turn-settings-start"),
-        causationEventId: null,
-        correlationId: CommandId.makeUnsafe("cmd-turn-settings-start"),
-        metadata: {},
         payload: {
           threadId: ThreadId.makeUnsafe("thread-turn-settings"),
           messageId: MessageId.makeUnsafe("message-turn-settings"),
@@ -276,7 +560,7 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
             model: "openai/gpt-5.5",
           },
           runtimeMode: "approval-required",
-          interactionMode: "default",
+          interactionMode: "debug",
           createdAt: turnRequestedAt,
         },
       });
@@ -301,10 +585,11 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
       assert.equal(rows.length, 1);
       assert.deepEqual(JSON.parse(rows[0]!.modelSelectionJson), {
         provider: "pi",
+        instanceId: "pi",
         model: "openai/gpt-5.5",
       });
       assert.equal(rows[0]!.runtimeMode, "approval-required");
-      assert.equal(rows[0]!.interactionMode, "default");
+      assert.equal(rows[0]!.interactionMode, "debug");
       assert.equal(rows[0]!.updatedAt, turnRequestedAt);
 
       const sessionRows = yield* sql<{
@@ -336,20 +621,17 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
       const turnCompletedAt = "2026-02-26T13:00:10.000Z";
       yield* eventStore.append({
         type: "thread.session-set",
-        eventId: EventId.makeUnsafe("evt-turn-settings-ready"),
+        ...envelope("evt-turn-settings-ready", "cmd-turn-settings-ready"),
         aggregateKind: "thread",
         aggregateId: ThreadId.makeUnsafe("thread-turn-settings"),
         occurredAt: turnCompletedAt,
-        commandId: CommandId.makeUnsafe("cmd-turn-settings-ready"),
-        causationEventId: null,
-        correlationId: CommandId.makeUnsafe("cmd-turn-settings-ready"),
-        metadata: {},
         payload: {
           threadId: ThreadId.makeUnsafe("thread-turn-settings"),
           session: {
             threadId: ThreadId.makeUnsafe("thread-turn-settings"),
             status: "ready",
             providerName: "pi",
+            providerInstanceId: "pi",
             runtimeMode: "approval-required",
             activeTurnId: null,
             lastError: null,
@@ -389,20 +671,16 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
       const crossProviderRequestedAt = "2026-02-26T13:00:15.000Z";
       const crossProviderEvent = yield* eventStore.append({
         type: "thread.turn-start-requested",
-        eventId: EventId.makeUnsafe("evt-turn-settings-cross-provider"),
+        ...envelope("evt-turn-settings-cross-provider", "cmd-turn-settings-cross-provider"),
         aggregateKind: "thread",
         aggregateId: ThreadId.makeUnsafe("thread-turn-settings"),
         occurredAt: crossProviderRequestedAt,
-        commandId: CommandId.makeUnsafe("cmd-turn-settings-cross-provider"),
-        causationEventId: null,
-        correlationId: CommandId.makeUnsafe("cmd-turn-settings-cross-provider"),
-        metadata: {},
         payload: {
           threadId: ThreadId.makeUnsafe("thread-turn-settings"),
           messageId: MessageId.makeUnsafe("message-turn-settings-cross-provider"),
           modelSelection: { provider: "codex", model: "gpt-5-codex" },
           runtimeMode: "full-access",
-          interactionMode: "default",
+          interactionMode: "debug",
           createdAt: crossProviderRequestedAt,
         },
       });
@@ -422,23 +700,18 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
       `;
       assert.deepEqual(JSON.parse(providerRows[0]!.modelSelectionJson), {
         provider: "pi",
+        instanceId: "pi",
         model: "openai/gpt-5.5",
       });
       assert.equal(providerRows[0]!.providerName, "pi");
 
-      // Automation-dispatched turns run with the automation's modes but must not
-      // repaint the thread's persisted runtime/interaction modes.
       const automationRequestedAt = "2026-02-26T13:00:20.000Z";
       const automationEvent = yield* eventStore.append({
         type: "thread.turn-start-requested",
-        eventId: EventId.makeUnsafe("evt-turn-settings-automation"),
+        ...envelope("evt-turn-settings-automation", "cmd-turn-settings-automation"),
         aggregateKind: "thread",
         aggregateId: ThreadId.makeUnsafe("thread-turn-settings"),
         occurredAt: automationRequestedAt,
-        commandId: CommandId.makeUnsafe("cmd-turn-settings-automation"),
-        causationEventId: null,
-        correlationId: CommandId.makeUnsafe("cmd-turn-settings-automation"),
-        metadata: {},
         payload: {
           threadId: ThreadId.makeUnsafe("thread-turn-settings"),
           messageId: MessageId.makeUnsafe("message-turn-settings-automation"),
@@ -461,7 +734,7 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
         WHERE thread_id = 'thread-turn-settings'
       `;
       assert.equal(automationRows[0]!.runtimeMode, "full-access");
-      assert.equal(automationRows[0]!.interactionMode, "default");
+      assert.equal(automationRows[0]!.interactionMode, "debug");
     }),
   );
 
@@ -480,56 +753,31 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
 
       yield* appendAndProject({
         type: "project.created",
-        eventId: EventId.makeUnsafe("evt-retained-error-project"),
-        aggregateKind: "project",
-        aggregateId: ProjectId.makeUnsafe("project-retained-error"),
-        occurredAt: createdAt,
-        commandId: CommandId.makeUnsafe("cmd-retained-error-project"),
-        causationEventId: null,
-        correlationId: CommandId.makeUnsafe("cmd-retained-error-project"),
-        metadata: {},
-        payload: {
-          projectId: ProjectId.makeUnsafe("project-retained-error"),
-          title: "Retained error project",
-          workspaceRoot: "/tmp/project-retained-error",
-          defaultModelSelection: null,
-          scripts: [],
+        ...envelope("evt-retained-error-project", "cmd-retained-error-project"),
+        ...projectCreated(
+          ProjectId.makeUnsafe("project-retained-error"),
+          "Retained error project",
+          "/tmp/project-retained-error",
           createdAt,
-          updatedAt: createdAt,
-        },
+        ),
       });
       yield* appendAndProject({
         type: "thread.created",
-        eventId: EventId.makeUnsafe("evt-retained-error-thread"),
-        aggregateKind: "thread",
-        aggregateId: threadId,
-        occurredAt: createdAt,
-        commandId: CommandId.makeUnsafe("cmd-retained-error-thread"),
-        causationEventId: null,
-        correlationId: CommandId.makeUnsafe("cmd-retained-error-thread"),
-        metadata: {},
-        payload: {
+        ...envelope("evt-retained-error-thread", "cmd-retained-error-thread"),
+        ...threadCreated(
           threadId,
-          projectId: ProjectId.makeUnsafe("project-retained-error"),
-          title: "Retained error thread",
-          modelSelection: { provider: "codex", model: "gpt-5.6-sol" },
-          runtimeMode: "full-access",
-          branch: null,
-          worktreePath: null,
+          ProjectId.makeUnsafe("project-retained-error"),
+          "Retained error thread",
+          { provider: "codex", model: "gpt-5.6-sol" },
           createdAt,
-          updatedAt: createdAt,
-        },
+        ),
       });
       yield* appendAndProject({
         type: "thread.turn-start-requested",
-        eventId: EventId.makeUnsafe("evt-retained-error-start"),
+        ...envelope("evt-retained-error-start", "cmd-retained-error-start"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: requestedAt,
-        commandId: CommandId.makeUnsafe("cmd-retained-error-start"),
-        causationEventId: null,
-        correlationId: CommandId.makeUnsafe("cmd-retained-error-start"),
-        metadata: {},
         payload: {
           threadId,
           messageId: MessageId.makeUnsafe("message-retained-error"),
@@ -542,48 +790,21 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
       });
       yield* appendAndProject({
         type: "thread.session-set",
-        eventId: EventId.makeUnsafe("evt-retained-error-running"),
+        ...envelope("evt-retained-error-running", "cmd-retained-error-running"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: startedAt,
-        commandId: CommandId.makeUnsafe("cmd-retained-error-running"),
-        causationEventId: null,
-        correlationId: CommandId.makeUnsafe("cmd-retained-error-running"),
-        metadata: {},
-        payload: {
-          threadId,
-          session: {
-            threadId,
-            status: "running",
-            providerName: "codex",
-            runtimeMode: "full-access",
-            activeTurnId: turnId,
-            lastError: null,
-            updatedAt: startedAt,
-          },
-        },
+        payload: { threadId, session: codexSession(threadId, "running", turnId, startedAt) },
       });
       yield* appendAndProject({
         type: "thread.session-set",
-        eventId: EventId.makeUnsafe("evt-retained-error-terminal"),
+        ...envelope("evt-retained-error-terminal", "cmd-retained-error-terminal"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: failedAt,
-        commandId: CommandId.makeUnsafe("cmd-retained-error-terminal"),
-        causationEventId: null,
-        correlationId: CommandId.makeUnsafe("cmd-retained-error-terminal"),
-        metadata: {},
         payload: {
           threadId,
-          session: {
-            threadId,
-            status: "error",
-            providerName: "codex",
-            runtimeMode: "full-access",
-            activeTurnId: turnId,
-            lastError: "provider failed",
-            updatedAt: failedAt,
-          },
+          session: codexSession(threadId, "error", turnId, failedAt, "provider failed"),
         },
       });
 
@@ -627,6 +848,257 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
       assert.deepEqual(yield* readTerminalRows(), liveRows);
     }),
   );
+
+  it.effect("keeps thread updatedAt monotonic across stale session events and replay", () =>
+    Effect.gen(function* () {
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const eventStore = yield* OrchestrationEventStore;
+      const sql = yield* SqlClient.SqlClient;
+      const appendAndProject = makeAppendAndProject(eventStore, projectionPipeline);
+      const appendScenarioEvent = makeScenarioAppender(appendAndProject, "stale-session");
+      const threadId = ThreadId.makeUnsafe("thread-stale-session-updated-at");
+      const turnId = TurnId.makeUnsafe("turn-stale-session-updated-at");
+      const projectId = ProjectId.makeUnsafe("project-stale-session-updated");
+      const modelSelection = {
+        provider: "codex",
+        model: "gpt-5.6-sol",
+      } as const;
+      const createdAt = "2026-09-01T00:00:00.000Z";
+      const requestedAt = "2026-09-01T00:00:01.000Z";
+      const startedAt = "2026-09-01T00:00:02.000Z";
+      const completedAt = "2026-09-01T00:00:03.000Z";
+
+      const session = (
+        status: "running" | "ready",
+        activeTurnId: TurnId | null,
+        updatedAt: string,
+      ) => ({
+        threadId,
+        status,
+        providerName: "codex",
+        providerInstanceId: "codex",
+        runtimeMode: "full-access" as const,
+        activeTurnId,
+        lastError: null,
+        updatedAt,
+      });
+
+      yield* appendScenarioEvent({
+        type: "project.created",
+        ...projectCreated(
+          projectId,
+          "Stale session project",
+          "/tmp/project-stale-session",
+          createdAt,
+        ),
+      });
+      yield* appendScenarioEvent({
+        type: "thread.created",
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        occurredAt: createdAt,
+        payload: {
+          threadId,
+          projectId,
+          title: "Stale session thread",
+          modelSelection,
+          runtimeMode: "full-access",
+          branch: null,
+          worktreePath: null,
+          createdAt,
+          updatedAt: createdAt,
+        },
+      });
+      yield* appendScenarioEvent({
+        type: "thread.turn-start-requested",
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        occurredAt: requestedAt,
+        payload: {
+          threadId,
+          messageId: MessageId.makeUnsafe("message-stale-session"),
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          dispatchMode: "queue",
+          createdAt: requestedAt,
+        },
+      });
+      yield* appendScenarioEvent({
+        type: "thread.session-set",
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        occurredAt: startedAt,
+        payload: { threadId, session: session("running", turnId, startedAt) },
+      });
+      yield* appendScenarioEvent({
+        type: "thread.session-set",
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        occurredAt: completedAt,
+        payload: { threadId, session: session("ready", null, completedAt) },
+      });
+      yield* appendScenarioEvent({
+        type: "thread.session-set",
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        occurredAt: startedAt,
+        payload: { threadId, session: session("running", turnId, startedAt) },
+      });
+
+      const readThreadUpdatedAt = sql<{ readonly updatedAt: string }>`
+        SELECT updated_at AS "updatedAt"
+        FROM projection_threads
+        WHERE thread_id = ${threadId}
+      `;
+      const readTurn = sql<{
+        readonly state: string;
+        readonly completedAt: string | null;
+      }>`
+        SELECT state, completed_at AS "completedAt"
+        FROM projection_turns
+        WHERE thread_id = ${threadId} AND turn_id = ${turnId}
+      `;
+
+      assert.equal((yield* readThreadUpdatedAt)[0]!.updatedAt, completedAt);
+
+      yield* sql`
+        DELETE FROM projection_state
+        WHERE projector = ${ORCHESTRATION_PROJECTOR_NAMES.threads}
+      `;
+      yield* projectionPipeline.bootstrap;
+
+      assert.equal((yield* readThreadUpdatedAt)[0]!.updatedAt, completedAt);
+      assert.deepEqual(yield* readTurn, [{ state: "completed", completedAt }]);
+    }),
+  );
+
+  it.effect("lets terminal sessions adopt a different provider instance", () =>
+    Effect.gen(function* () {
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const eventStore = yield* OrchestrationEventStore;
+      const sql = yield* SqlClient.SqlClient;
+      const createdAt = "2026-07-08T10:00:00.000Z";
+      const sessionUpdatedAt = "2026-07-08T10:00:01.000Z";
+      const turnRequestedAt = "2026-07-08T10:00:02.000Z";
+
+      yield* eventStore.append({
+        type: "project.created",
+        ...envelope("evt-terminal-account-project", "cmd-terminal-account-project"),
+        ...projectCreated(
+          ProjectId.makeUnsafe("project-terminal-account"),
+          "Project",
+          "/tmp/project-terminal-account",
+          createdAt,
+        ),
+      });
+
+      for (const status of ["stopped", "error"] as const) {
+        const threadId = ThreadId.makeUnsafe(`thread-terminal-account-${status}`);
+
+        yield* eventStore.append({
+          type: "thread.created",
+          ...envelope(
+            `evt-terminal-account-${status}-thread`,
+            `cmd-terminal-account-${status}-thread`,
+          ),
+          ...threadCreated(
+            threadId,
+            ProjectId.makeUnsafe("project-terminal-account"),
+            `Thread ${status}`,
+            { provider: "codex", instanceId: "codex_personal", model: "gpt-5.4" },
+            createdAt,
+          ),
+        });
+
+        yield* eventStore.append({
+          type: "thread.session-set",
+          ...envelope(
+            `evt-terminal-account-${status}-session`,
+            `cmd-terminal-account-${status}-session`,
+          ),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: sessionUpdatedAt,
+          payload: {
+            threadId,
+            session: {
+              threadId,
+              status,
+              providerName: "codex",
+              providerInstanceId: "codex_personal",
+              runtimeMode: "full-access",
+              activeTurnId: null,
+              lastError: status === "error" ? "provider failed" : null,
+              updatedAt: sessionUpdatedAt,
+            },
+          },
+        });
+
+        yield* eventStore.append({
+          type: "thread.turn-start-requested",
+          ...envelope(
+            `evt-terminal-account-${status}-start`,
+            `cmd-terminal-account-${status}-start`,
+          ),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: turnRequestedAt,
+          payload: {
+            threadId,
+            messageId: MessageId.makeUnsafe(`message-terminal-account-${status}`),
+            modelSelection: {
+              provider: "codex",
+              instanceId: "codex_work",
+              model: "gpt-5.4",
+            },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            createdAt: turnRequestedAt,
+          },
+        });
+      }
+
+      yield* projectionPipeline.bootstrap;
+
+      const rows = yield* sql<{
+        readonly threadId: string;
+        readonly modelSelectionJson: string;
+      }>`
+        SELECT
+          thread_id AS "threadId",
+          model_selection_json AS "modelSelectionJson"
+        FROM projection_threads
+        WHERE thread_id LIKE 'thread-terminal-account-%'
+        ORDER BY thread_id ASC
+      `;
+
+      assert.deepEqual(
+        rows.map((row) => ({
+          threadId: row.threadId,
+          modelSelection: JSON.parse(row.modelSelectionJson),
+        })),
+        [
+          {
+            threadId: "thread-terminal-account-error",
+            modelSelection: {
+              provider: "codex",
+              instanceId: "codex_work",
+              model: "gpt-5.4",
+            },
+          },
+          {
+            threadId: "thread-terminal-account-stopped",
+            modelSelection: {
+              provider: "codex",
+              instanceId: "codex_work",
+              model: "gpt-5.4",
+            },
+          },
+        ],
+      );
+    }),
+  );
 });
 
 it.layer(Layer.fresh(makeProjectionPipelinePrefixedTestLayer("synara-message-identity-scope-")))(
@@ -652,14 +1124,10 @@ it.layer(Layer.fresh(makeProjectionPipelinePrefixedTestLayer("synara-message-ide
         }) =>
           eventStore.append({
             type: "thread.message-sent",
-            eventId: EventId.makeUnsafe(input.eventId),
+            ...envelope(input.eventId, input.commandId),
             aggregateKind: "thread",
             aggregateId: input.threadId,
             occurredAt: input.occurredAt,
-            commandId: CommandId.makeUnsafe(input.commandId),
-            causationEventId: null,
-            correlationId: CorrelationId.makeUnsafe(input.commandId),
-            metadata: {},
             payload: {
               threadId: input.threadId,
               messageId,
@@ -713,7 +1181,11 @@ it.layer(Layer.fresh(makeProjectionPipelinePrefixedTestLayer("synara-message-ide
         });
 
         const readRows = () =>
-          sql<{ readonly threadId: string; readonly text: string; readonly attachments: string }>`
+          sql<{
+            readonly threadId: string;
+            readonly text: string;
+            readonly attachments: string;
+          }>`
           SELECT
             thread_id AS "threadId",
             text,
@@ -721,7 +1193,15 @@ it.layer(Layer.fresh(makeProjectionPipelinePrefixedTestLayer("synara-message-ide
           FROM projection_thread_messages
           WHERE message_id = ${messageId}
           ORDER BY thread_id ASC
-        `;
+        `.pipe(
+            Effect.flatMap((rows) =>
+              Effect.forEach(rows, (row) =>
+                readProjectedMessage(ThreadId.makeUnsafe(row.threadId), messageId).pipe(
+                  Effect.map((message) => ({ ...row, text: message.text })),
+                ),
+              ),
+            ),
+          );
         const expectedRows = [
           {
             threadId: firstThreadId,
@@ -766,6 +1246,154 @@ it.layer(Layer.fresh(makeProjectionPipelinePrefixedTestLayer("synara-message-ide
   },
 );
 
+it.layer(Layer.fresh(makeProjectionPipelinePrefixedTestLayer("synara-text-segment-scope-")))(
+  "OrchestrationProjectionPipeline",
+  (it) => {
+    it.effect(
+      "keeps interleaved assistant text segments through streaming deltas and completion",
+      () =>
+        Effect.gen(function* () {
+          const eventStore = yield* OrchestrationEventStore;
+          const projectionPipeline = yield* OrchestrationProjectionPipeline;
+          const sql = yield* SqlClient.SqlClient;
+          const projectId = ProjectId.makeUnsafe("project-text-segments");
+          const threadId = ThreadId.makeUnsafe("thread-text-segments");
+          const messageId = MessageId.makeUnsafe("assistant-text-segment-message");
+
+          const append = (input: {
+            readonly eventId: string;
+            readonly commandId: string;
+            readonly occurredAt: string;
+            readonly text: string;
+            readonly streaming: boolean;
+            readonly segmentStartedAt?: string;
+          }) =>
+            eventStore.append({
+              type: "thread.message-sent",
+              ...envelope(input.eventId, input.commandId),
+              aggregateKind: "thread",
+              aggregateId: threadId,
+              occurredAt: input.occurredAt,
+              payload: {
+                threadId,
+                messageId,
+                role: "assistant" as const,
+                text: input.text,
+                ...(input.segmentStartedAt ? { segmentStartedAt: input.segmentStartedAt } : {}),
+                turnId: null,
+                streaming: input.streaming,
+                createdAt: input.occurredAt,
+                updatedAt: input.occurredAt,
+              },
+            });
+
+          yield* eventStore.append({
+            type: "project.created",
+            ...envelope("evt-text-segments-project", "cmd-text-segments-project"),
+            ...projectCreated(
+              projectId,
+              "Text Segments",
+              "/tmp/text-segments",
+              "2026-07-14T10:00:00.000Z",
+            ),
+          });
+          yield* eventStore.append({
+            type: "thread.created",
+            ...envelope("evt-text-segments-thread", "cmd-text-segments-thread"),
+            ...threadCreated(
+              threadId,
+              projectId,
+              "Text Segments Thread",
+              { provider: "codex", model: "gpt-5-codex" },
+              "2026-07-14T10:00:01.000Z",
+            ),
+          });
+          yield* append({
+            eventId: "evt-text-segments-delta-1",
+            commandId: "cmd-text-segments-delta-1",
+            occurredAt: "2026-07-14T10:00:02.000Z",
+            text: "Plan: ",
+            streaming: true,
+            segmentStartedAt: "2026-07-14T10:00:02.000Z",
+          });
+          yield* append({
+            eventId: "evt-text-segments-delta-2",
+            commandId: "cmd-text-segments-delta-2",
+            occurredAt: "2026-07-14T10:00:03.000Z",
+            text: "scan files.",
+            streaming: true,
+          });
+          yield* append({
+            eventId: "evt-text-segments-delta-3",
+            commandId: "cmd-text-segments-delta-3",
+            occurredAt: "2026-07-14T10:00:02.000Z",
+            text: "Found the largest test file: ",
+            streaming: true,
+            segmentStartedAt: "2026-07-14T10:00:02.000Z",
+          });
+          yield* append({
+            eventId: "evt-text-segments-delta-4",
+            commandId: "cmd-text-segments-delta-4",
+            occurredAt: "2026-07-14T10:00:21.000Z",
+            text: "ClaudeAdapter.test.ts (~357KB).",
+            streaming: true,
+          });
+          yield* append({
+            eventId: "evt-text-segments-complete",
+            commandId: "cmd-text-segments-complete",
+            occurredAt: "2026-07-14T10:00:25.000Z",
+            text: "Plan: scan files.Found the largest test file: ClaudeAdapter.test.ts (~357KB).",
+            streaming: false,
+          });
+
+          yield* projectionPipeline.bootstrap;
+
+          const segmentRows = yield* sql<{
+            readonly messageId: string;
+            readonly startedAt: string;
+            readonly endedAt: string;
+            readonly text: string;
+          }>`
+          SELECT
+            message_id AS "messageId",
+            started_at AS "startedAt",
+            ended_at AS "endedAt",
+            text
+          FROM message_text_segments
+          WHERE thread_id = ${threadId}
+          ORDER BY sequence ASC
+        `;
+          assert.deepEqual(segmentRows, [
+            {
+              messageId,
+              startedAt: "2026-07-14T10:00:02.000Z",
+              endedAt: "2026-07-14T10:00:03.000Z",
+              text: "Plan: scan files.",
+            },
+            {
+              messageId,
+              startedAt: "2026-07-14T10:00:02.000Z",
+              endedAt: "2026-07-14T10:00:25.000Z",
+              text: "Found the largest test file: ClaudeAdapter.test.ts (~357KB).",
+            },
+          ]);
+
+          const messageRow = yield* sql<{ readonly text: string }>`
+          SELECT text
+          FROM projection_thread_messages
+          WHERE thread_id = ${threadId}
+            AND message_id = ${messageId}
+        `;
+          assert.deepEqual(messageRow, [
+            {
+              text: "Plan: scan files.Found the largest test file: ClaudeAdapter.test.ts (~357KB).",
+            },
+          ]);
+        }),
+    );
+  },
+);
+
 it.layer(Layer.fresh(makeProjectionPipelinePrefixedTestLayer("synara-approval-identity-scope-")))(
   "OrchestrationProjectionPipeline",
   (it) => {
@@ -787,14 +1415,10 @@ it.layer(Layer.fresh(makeProjectionPipelinePrefixedTestLayer("synara-approval-id
         }) =>
           eventStore.append({
             type: "thread.activity-appended",
-            eventId: EventId.makeUnsafe(input.eventId),
+            ...envelope(input.eventId, input.commandId),
             aggregateKind: "thread",
             aggregateId: input.threadId,
             occurredAt: input.occurredAt,
-            commandId: CommandId.makeUnsafe(input.commandId),
-            causationEventId: null,
-            correlationId: CorrelationId.makeUnsafe(input.commandId),
-            metadata: {},
             payload: {
               threadId: input.threadId,
               activity: {
@@ -825,14 +1449,13 @@ it.layer(Layer.fresh(makeProjectionPipelinePrefixedTestLayer("synara-approval-id
         });
         yield* eventStore.append({
           type: "thread.approval-response-requested",
-          eventId: EventId.makeUnsafe("evt-shared-provider-request-a-response"),
+          ...envelope(
+            "evt-shared-provider-request-a-response",
+            "cmd-shared-provider-request-a-response",
+          ),
           aggregateKind: "thread",
           aggregateId: firstThreadId,
           occurredAt: "2026-07-14T12:30:02.000Z",
-          commandId: CommandId.makeUnsafe("cmd-shared-provider-request-a-response"),
-          causationEventId: null,
-          correlationId: CorrelationId.makeUnsafe("cmd-shared-provider-request-a-response"),
-          metadata: {},
           payload: {
             threadId: firstThreadId,
             requestId,
@@ -896,7 +1519,11 @@ it.layer(Layer.fresh(makeProjectionPipelinePrefixedTestLayer("synara-approval-id
                 tone: "approval" as const,
                 kind: "approval.requested" as const,
                 summary: "Approval requested",
-                payload: { requestId, requestKind: "command", lifecycleGeneration: generation },
+                payload: {
+                  requestId,
+                  requestKind: "command",
+                  lifecycleGeneration: generation,
+                },
                 turnId: null,
                 createdAt: occurredAt,
               },
@@ -943,13 +1570,21 @@ it.layer(Layer.fresh(makeProjectionPipelinePrefixedTestLayer("synara-approval-id
         yield* appendResponse("generation-a", "stale-a", "2026-07-14T13:00:02.000Z");
         yield* projectionPipeline.bootstrap;
         assert.deepEqual(yield* readRow(), [
-          { lifecycleGeneration: "generation-b", status: "pending", decision: null },
+          {
+            lifecycleGeneration: "generation-b",
+            status: "pending",
+            decision: null,
+          },
         ]);
 
         yield* appendResponse("generation-b", "current-b", "2026-07-14T13:00:03.000Z");
         yield* projectionPipeline.bootstrap;
         assert.deepEqual(yield* readRow(), [
-          { lifecycleGeneration: "generation-b", status: "responding", decision: "accept" },
+          {
+            lifecycleGeneration: "generation-b",
+            status: "responding",
+            decision: "accept",
+          },
         ]);
 
         yield* eventStore.append({
@@ -981,11 +1616,138 @@ it.layer(Layer.fresh(makeProjectionPipelinePrefixedTestLayer("synara-approval-id
         });
         yield* projectionPipeline.bootstrap;
         assert.deepEqual(yield* readRow(), [
-          { lifecycleGeneration: "generation-b", status: "confirmed", decision: "accept" },
+          {
+            lifecycleGeneration: "generation-b",
+            status: "confirmed",
+            decision: "accept",
+          },
         ]);
       }),
     );
   },
+);
+
+it.effect("restores a sessionless imported thread's routed model selection after restart", () =>
+  Effect.gen(function* () {
+    const { dbPath } = yield* ServerConfig;
+    const persistenceLayer = makeSqlitePersistenceLive(dbPath);
+    const makeProjectionReadLayer = () =>
+      Layer.mergeAll(
+        OrchestrationProjectionPipelineLive,
+        OrchestrationProjectionSnapshotQueryLive,
+      ).pipe(
+        Layer.provideMerge(OrchestrationEventStoreLive),
+        Layer.provideMerge(persistenceLayer),
+        Layer.provideMerge(ServerSettingsService.layerTest()),
+        Layer.provideMerge(NodeServices.layer),
+      );
+    const projectId = ProjectId.makeUnsafe("project-sessionless-import-restart");
+    const threadId = ThreadId.makeUnsafe("thread-sessionless-import-restart");
+    const createdAt = "2026-07-11T08:00:00.000Z";
+    const routedAt = "2026-07-11T08:00:05.000Z";
+    const expectedModelSelection = {
+      provider: "claudeAgent",
+      instanceId: "claude_work",
+      model: "claude-sonnet-4-6",
+    } as const;
+
+    const firstSnapshot = yield* Effect.gen(function* () {
+      const eventStore = yield* OrchestrationEventStore;
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const snapshotQuery = yield* ProjectionSnapshotQuery;
+
+      yield* eventStore.append({
+        type: "project.created",
+        ...envelope("evt-sessionless-import-project", "cmd-sessionless-import-project"),
+        ...projectCreated(
+          projectId,
+          "Imported project",
+          "/tmp/project-sessionless-import-restart",
+          createdAt,
+        ),
+      });
+      yield* eventStore.append({
+        type: "thread.created",
+        ...envelope("evt-sessionless-import-thread", "cmd-sessionless-import-thread"),
+        ...threadCreated(
+          threadId,
+          projectId,
+          "Imported thread",
+          { provider: "codex", instanceId: "codex", model: "gpt-5-codex" },
+          createdAt,
+        ),
+      });
+      for (const [index, role, text] of [
+        [1, "user", "Imported request"],
+        [2, "assistant", "Imported response"],
+        [3, "user", "Imported follow-up"],
+      ] as const) {
+        yield* eventStore.append({
+          type: "thread.message-sent",
+          ...envelope(
+            `evt-sessionless-import-message-${index}`,
+            `cmd-sessionless-import-message-${index}`,
+          ),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: createdAt,
+          payload: {
+            threadId,
+            messageId: MessageId.makeUnsafe(`message-sessionless-import-${index}`),
+            role,
+            text,
+            turnId: null,
+            streaming: false,
+            source: "handoff-import",
+            createdAt,
+            updatedAt: createdAt,
+          },
+        });
+      }
+      yield* eventStore.append({
+        type: "thread.turn-start-requested",
+        ...envelope("evt-sessionless-import-start", "cmd-sessionless-import-start"),
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        occurredAt: routedAt,
+        payload: {
+          threadId,
+          messageId: MessageId.makeUnsafe("message-sessionless-import-turn"),
+          modelSelection: expectedModelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdAt: routedAt,
+        },
+      });
+
+      yield* projectionPipeline.bootstrap;
+      return yield* snapshotQuery.getSnapshot();
+    }).pipe(Effect.provide(makeProjectionReadLayer()));
+
+    const firstThread = firstSnapshot.threads.find((thread) => thread.id === threadId);
+    assert.equal(firstThread?.messages.length, 3);
+    assert.deepEqual(firstThread?.modelSelection, expectedModelSelection);
+
+    const restartedSnapshot = yield* Effect.gen(function* () {
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const snapshotQuery = yield* ProjectionSnapshotQuery;
+      yield* projectionPipeline.bootstrap;
+      return yield* snapshotQuery.getSnapshot();
+    }).pipe(Effect.provide(makeProjectionReadLayer()));
+
+    const restartedThread = restartedSnapshot.threads.find((thread) => thread.id === threadId);
+    assert.equal(restartedThread?.messages.length, 3);
+    assert.deepEqual(restartedThread?.modelSelection, expectedModelSelection);
+  }).pipe(
+    Effect.provide(
+      Layer.provideMerge(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "synara-projection-sessionless-import-restart-",
+        }),
+        NodeServices.layer,
+      ),
+    ),
+  ),
 );
 
 it.effect("fast-forwards lagging hot projector cursors before restart replay", () =>
@@ -997,8 +1759,9 @@ it.effect("fast-forwards lagging hot projector cursors before restart replay", (
       Layer.provideMerge(persistenceLayer),
     );
     const readCursors: Array<number> = [];
+    const readFilters: Array<OrchestrationEventReplayFilter> = [];
     const secondProjectionLayer = OrchestrationProjectionPipelineLive.pipe(
-      Layer.provideMerge(makeObservedEventStoreLayer(readCursors)),
+      Layer.provideMerge(makeObservedEventStoreLayer(readCursors, readFilters)),
       Layer.provideMerge(persistenceLayer),
     );
     const projectId = ProjectId.makeUnsafe("project-bootstrap-fast-forward");
@@ -1011,48 +1774,24 @@ it.effect("fast-forwards lagging hot projector cursors before restart replay", (
 
       yield* eventStore.append({
         type: "project.created",
-        eventId: EventId.makeUnsafe("evt-bootstrap-fast-forward-project"),
-        aggregateKind: "project",
-        aggregateId: projectId,
-        occurredAt: createdAt,
-        commandId: CommandId.makeUnsafe("cmd-bootstrap-fast-forward-project"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-bootstrap-fast-forward-project"),
-        metadata: {},
-        payload: {
+        ...envelope("evt-bootstrap-fast-forward-project", "cmd-bootstrap-fast-forward-project"),
+        ...projectCreated(
           projectId,
-          title: "Bootstrap fast-forward project",
-          workspaceRoot: "/tmp/project-bootstrap-fast-forward",
-          defaultModelSelection: null,
-          scripts: [],
+          "Bootstrap fast-forward project",
+          "/tmp/project-bootstrap-fast-forward",
           createdAt,
-          updatedAt: createdAt,
-        },
+        ),
       });
       yield* eventStore.append({
         type: "thread.created",
-        eventId: EventId.makeUnsafe("evt-bootstrap-fast-forward-thread"),
-        aggregateKind: "thread",
-        aggregateId: threadId,
-        occurredAt: createdAt,
-        commandId: CommandId.makeUnsafe("cmd-bootstrap-fast-forward-thread"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-bootstrap-fast-forward-thread"),
-        metadata: {},
-        payload: {
+        ...envelope("evt-bootstrap-fast-forward-thread", "cmd-bootstrap-fast-forward-thread"),
+        ...threadCreated(
           threadId,
           projectId,
-          title: "Bootstrap fast-forward thread",
-          modelSelection: {
-            provider: "claudeAgent",
-            model: "claude-sonnet-4-5-20250929",
-          },
-          runtimeMode: "full-access",
-          branch: null,
-          worktreePath: null,
+          "Bootstrap fast-forward thread",
+          { provider: "claudeAgent", model: "claude-sonnet-4-5-20250929" },
           createdAt,
-          updatedAt: createdAt,
-        },
+        ),
       });
       yield* projectionPipeline.bootstrap;
 
@@ -1092,7 +1831,10 @@ it.effect("fast-forwards lagging hot projector cursors before restart replay", (
       const projectionPipeline = yield* OrchestrationProjectionPipeline;
       const sql = yield* SqlClient.SqlClient;
       yield* projectionPipeline.bootstrap;
-      return yield* sql<{ readonly projector: string; readonly lastAppliedSequence: number }>`
+      return yield* sql<{
+        readonly projector: string;
+        readonly lastAppliedSequence: number;
+      }>`
         SELECT
           projector,
           last_applied_sequence AS "lastAppliedSequence"
@@ -1102,8 +1844,28 @@ it.effect("fast-forwards lagging hot projector cursors before restart replay", (
       `;
     }).pipe(Effect.provide(secondProjectionLayer));
 
-    assert.equal(readCursors.length, projectorStates.length);
-    assert.deepEqual([...new Set(readCursors)], [latestSequence]);
+    const replayReads = readCursors
+      .map((cursor, index) => ({ cursor, filter: readFilters[index] }))
+      .filter((read) => read.filter?.includeBoundaryEvent === true);
+    assert.equal(replayReads.length, projectorStates.length);
+    for (const read of replayReads) {
+      assert.equal(read.cursor, latestSequence);
+    }
+    assert.isTrue(
+      readFilters.some(
+        (filter) =>
+          filter.includeBoundaryEvent !== true &&
+          filter.eventTypes.includes("thread.activity-appended"),
+      ),
+    );
+    assert.isTrue(
+      readFilters.some(
+        (filter) =>
+          filter.includeBoundaryEvent === true &&
+          filter.eventTypes.includes("thread.activity-appended") &&
+          filter.activityKinds?.includes("approval.requested") === true,
+      ),
+    );
     for (const row of projectorStates) {
       assert.equal(row.lastAppliedSequence, latestSequence);
     }
@@ -1112,6 +1874,349 @@ it.effect("fast-forwards lagging hot projector cursors before restart replay", (
       Layer.provideMerge(
         ServerConfig.layerTest(process.cwd(), {
           prefix: "synara-projection-pipeline-fast-forward-",
+        }),
+        NodeServices.layer,
+      ),
+    ),
+  ),
+);
+
+it.effect("resumes an interrupted bootstrap replay instead of skipping its remaining events", () =>
+  Effect.gen(function* () {
+    const { dbPath } = yield* ServerConfig;
+    const persistenceLayer = makeSqlitePersistenceLive(dbPath);
+    const livePipelineLayer = OrchestrationProjectionPipelineLive.pipe(
+      Layer.provideMerge(OrchestrationEventStoreLive),
+      Layer.provideMerge(persistenceLayer),
+    );
+    const interruptedPipelineLayer = OrchestrationProjectionPipelineLive.pipe(
+      Layer.provideMerge(makeReplayInterruptingEventStoreLayer("thread.activity-appended", 500)),
+      Layer.provideMerge(persistenceLayer),
+    );
+    const restartedPipelineLayer = OrchestrationProjectionPipelineLive.pipe(
+      Layer.provideMerge(OrchestrationEventStoreLive),
+      Layer.provideMerge(persistenceLayer),
+    );
+    const projectId = ProjectId.makeUnsafe("project-interrupted-replay");
+    const threadId = ThreadId.makeUnsafe("thread-interrupted-replay");
+    const createdAt = "2026-09-02T10:00:00.000Z";
+    const interactionCount = 1_200;
+
+    const headSequence = yield* Effect.gen(function* () {
+      const eventStore = yield* OrchestrationEventStore;
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+
+      yield* eventStore.append({
+        type: "project.created",
+        ...envelope("evt-interrupted-replay-project", "cmd-interrupted-replay-project"),
+        ...projectCreated(
+          projectId,
+          "Interrupted replay project",
+          "/tmp/project-interrupted-replay",
+          createdAt,
+        ),
+      });
+      yield* eventStore.append({
+        type: "thread.created",
+        ...envelope("evt-interrupted-replay-thread", "cmd-interrupted-replay-thread"),
+        ...threadCreated(
+          threadId,
+          projectId,
+          "Interrupted replay thread",
+          { provider: "claudeAgent", model: "claude-sonnet-4-5-20250929" },
+          createdAt,
+        ),
+      });
+      yield* projectionPipeline.bootstrap;
+
+      for (let index = 1; index <= interactionCount; index += 1) {
+        const occurredAt = `2026-09-02T10:${String(Math.floor(index / 60)).padStart(2, "0")}:${String(index % 60).padStart(2, "0")}.000Z`;
+        const savedEvent = yield* eventStore.append({
+          type: "thread.activity-appended",
+          eventId: EventId.makeUnsafe(`evt-interrupted-replay-approval-${index}`),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt,
+          commandId: CommandId.makeUnsafe(`cmd-interrupted-replay-approval-${index}`),
+          causationEventId: null,
+          correlationId: CorrelationId.makeUnsafe(`cmd-interrupted-replay-approval-${index}`),
+          metadata: {},
+          payload: {
+            threadId,
+            activity: {
+              id: EventId.makeUnsafe(`activity-interrupted-replay-${index}`),
+              tone: "approval",
+              kind: "approval.requested",
+              summary: "Command approval requested",
+              payload: {
+                requestId: ApprovalRequestId.makeUnsafe(`approval-interrupted-replay-${index}`),
+                requestKind: "command",
+              },
+              turnId: null,
+              createdAt: occurredAt,
+            },
+          },
+        });
+        yield* projectionPipeline.projectEvent(savedEvent);
+      }
+      return yield* eventStore.getHighWaterSequence();
+    }).pipe(Effect.provide(livePipelineLayer));
+
+    const interruptedCursor = yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      yield* sql`DELETE FROM projection_pending_interactions`;
+      yield* sql`
+        DELETE FROM projection_state
+        WHERE projector = ${ORCHESTRATION_PROJECTOR_NAMES.pendingInteractions}
+      `;
+      const interruption = yield* Effect.exit(projectionPipeline.bootstrap);
+      assert.isTrue(Exit.isFailure(interruption));
+      const rows = yield* sql<{ readonly lastAppliedSequence: number }>`
+        SELECT last_applied_sequence AS "lastAppliedSequence"
+        FROM projection_state
+        WHERE projector = ${ORCHESTRATION_PROJECTOR_NAMES.pendingInteractions}
+      `;
+      return rows[0]?.lastAppliedSequence;
+    }).pipe(Effect.provide(interruptedPipelineLayer));
+
+    assert.isDefined(interruptedCursor);
+    assert.isBelow(interruptedCursor, headSequence);
+
+    const replayedInteractions = yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      yield* projectionPipeline.bootstrap;
+      const rows = yield* sql<{ readonly interactions: number }>`
+        SELECT COUNT(*) AS "interactions"
+        FROM projection_pending_interactions
+        WHERE thread_id = ${threadId}
+      `;
+      return rows[0]?.interactions;
+    }).pipe(Effect.provide(restartedPipelineLayer));
+
+    assert.equal(replayedInteractions, interactionCount);
+  }).pipe(
+    Effect.provide(
+      Layer.provideMerge(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "synara-projection-pipeline-interrupted-replay-",
+        }),
+        NodeServices.layer,
+      ),
+    ),
+  ),
+);
+
+it.effect("rebuilds a deleted hot cursor and advances a stalled projector on bootstrap", () =>
+  Effect.gen(function* () {
+    const { dbPath } = yield* ServerConfig;
+    const persistenceLayer = makeSqlitePersistenceLive(dbPath);
+    const projectionLayer = OrchestrationProjectionPipelineLive.pipe(
+      Layer.provideMerge(OrchestrationEventStoreLive),
+      Layer.provideMerge(persistenceLayer),
+    );
+    const projectId = ProjectId.makeUnsafe("project-hot-cursor-repair");
+    const threadId = ThreadId.makeUnsafe("thread-hot-cursor-repair");
+    const createdAt = "2026-08-11T10:00:00.000Z";
+
+    const latestSequence = yield* Effect.gen(function* () {
+      const eventStore = yield* OrchestrationEventStore;
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const sql = yield* SqlClient.SqlClient;
+
+      yield* eventStore.append({
+        type: "project.created",
+        ...envelope("evt-hot-cursor-repair-project", "cmd-hot-cursor-repair-project"),
+        ...projectCreated(
+          projectId,
+          "Hot cursor repair project",
+          "/tmp/project-hot-cursor-repair",
+          createdAt,
+        ),
+      });
+      yield* eventStore.append({
+        type: "thread.created",
+        ...envelope("evt-hot-cursor-repair-thread", "cmd-hot-cursor-repair-thread"),
+        ...threadCreated(
+          threadId,
+          projectId,
+          "Hot cursor repair thread",
+          { provider: "claudeAgent", model: "claude-sonnet-4-5-20250929" },
+          createdAt,
+        ),
+      });
+      yield* projectionPipeline.bootstrap;
+
+      let latestSequence = 0;
+      for (let index = 0; index < 5; index += 1) {
+        const occurredAt = `2026-08-11T10:00:${String(index + 1).padStart(2, "0")}.000Z`;
+        const savedEvent = yield* eventStore.append({
+          type: "thread.message-sent",
+          eventId: EventId.makeUnsafe(`evt-hot-cursor-repair-message-${index}`),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt,
+          commandId: CommandId.makeUnsafe(`cmd-hot-cursor-repair-message-${index}`),
+          causationEventId: null,
+          correlationId: CorrelationId.makeUnsafe(`cmd-hot-cursor-repair-message-${index}`),
+          metadata: {},
+          payload: messagePayload(
+            threadId,
+            MessageId.makeUnsafe(`message-hot-cursor-repair-${index}`),
+            "user",
+            `message ${index}`,
+            occurredAt,
+          ),
+        });
+        latestSequence = savedEvent.sequence;
+        yield* projectionPipeline.projectEvent(savedEvent);
+      }
+
+      yield* sql`
+        DELETE FROM projection_state
+        WHERE projector = ${ORCHESTRATION_PROJECTOR_NAMES.hot}
+      `;
+      yield* sql`
+        UPDATE projection_state
+        SET last_applied_sequence = 2
+        WHERE projector = ${ORCHESTRATION_PROJECTOR_NAMES.threadMessages}
+      `;
+      yield* sql`DELETE FROM projection_thread_messages`;
+      return latestSequence;
+    }).pipe(Effect.provide(projectionLayer));
+
+    const { stateRows, messageCount } = yield* Effect.gen(function* () {
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const sql = yield* SqlClient.SqlClient;
+      yield* projectionPipeline.bootstrap;
+      const stateRows = yield* sql<{
+        readonly projector: string;
+        readonly lastAppliedSequence: number;
+      }>`
+        SELECT projector, last_applied_sequence AS "lastAppliedSequence"
+        FROM projection_state
+        ORDER BY projector ASC
+      `;
+      const [countRow] = yield* sql<{ readonly messageCount: number }>`
+        SELECT COUNT(*) AS "messageCount" FROM projection_thread_messages
+      `;
+      return { stateRows, messageCount: countRow?.messageCount ?? 0 };
+    }).pipe(Effect.provide(projectionLayer));
+
+    const cursorByProjector = new Map(
+      stateRows.map((row) => [row.projector, row.lastAppliedSequence] as const),
+    );
+    assert.equal(cursorByProjector.get(ORCHESTRATION_PROJECTOR_NAMES.hot), latestSequence);
+    assert.equal(
+      cursorByProjector.get(ORCHESTRATION_PROJECTOR_NAMES.threadMessages),
+      latestSequence,
+    );
+    assert.equal(messageCount, 5);
+  }).pipe(
+    Effect.provide(
+      Layer.provideMerge(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "synara-projection-pipeline-hot-cursor-repair-",
+        }),
+        NodeServices.layer,
+      ),
+    ),
+  ),
+);
+
+it.effect("replays a backlog larger than one commit batch without losing rows or cursors", () =>
+  Effect.gen(function* () {
+    const { dbPath } = yield* ServerConfig;
+    const persistenceLayer = makeSqlitePersistenceLive(dbPath);
+    const projectionLayer = OrchestrationProjectionPipelineLive.pipe(
+      Layer.provideMerge(OrchestrationEventStoreLive),
+      Layer.provideMerge(persistenceLayer),
+    );
+    const projectId = ProjectId.makeUnsafe("project-batched-replay");
+    const threadId = ThreadId.makeUnsafe("thread-batched-replay");
+    const createdAt = "2026-08-12T08:00:00.000Z";
+    const messageCount = 1_200;
+
+    yield* Effect.gen(function* () {
+      const eventStore = yield* OrchestrationEventStore;
+      const sql = yield* SqlClient.SqlClient;
+
+      yield* eventStore.append({
+        type: "project.created",
+        ...envelope("evt-batched-replay-project", "cmd-batched-replay-project"),
+        ...projectCreated(
+          projectId,
+          "Batched replay project",
+          "/tmp/project-batched-replay",
+          createdAt,
+        ),
+      });
+      yield* eventStore.append({
+        type: "thread.created",
+        ...envelope("evt-batched-replay-thread", "cmd-batched-replay-thread"),
+        ...threadCreated(
+          threadId,
+          projectId,
+          "Batched replay thread",
+          { provider: "claudeAgent", model: "claude-sonnet-4-5-20250929" },
+          createdAt,
+        ),
+      });
+      for (let index = 0; index < messageCount; index += 1) {
+        yield* eventStore.append({
+          type: "thread.message-sent",
+          ...envelope(`evt-batched-replay-message-${index}`, `cmd-batched-replay-message-${index}`),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: createdAt,
+          payload: messagePayload(
+            threadId,
+            MessageId.makeUnsafe(`message-batched-replay-${index}`),
+            "user",
+            `message ${index}`,
+            createdAt,
+          ),
+        });
+      }
+      yield* sql`DELETE FROM projection_state`;
+      yield* sql`DELETE FROM projection_thread_messages`;
+    }).pipe(Effect.provide(projectionLayer));
+
+    const { stateRows, projectedCount, highWater } = yield* Effect.gen(function* () {
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const eventStore = yield* OrchestrationEventStore;
+      const sql = yield* SqlClient.SqlClient;
+      yield* projectionPipeline.bootstrap;
+      const stateRows = yield* sql<{
+        readonly projector: string;
+        readonly lastAppliedSequence: number;
+      }>`
+        SELECT projector, last_applied_sequence AS "lastAppliedSequence"
+        FROM projection_state
+      `;
+      const [countRow] = yield* sql<{ readonly projectedCount: number }>`
+        SELECT COUNT(*) AS "projectedCount" FROM projection_thread_messages
+      `;
+      const highWater = yield* eventStore.getHighWaterSequence();
+      return {
+        stateRows,
+        projectedCount: countRow?.projectedCount ?? 0,
+        highWater,
+      };
+    }).pipe(Effect.provide(projectionLayer));
+
+    assert.equal(projectedCount, messageCount);
+    const cursorByProjector = new Map(
+      stateRows.map((row) => [row.projector, row.lastAppliedSequence] as const),
+    );
+    assert.equal(cursorByProjector.get(ORCHESTRATION_PROJECTOR_NAMES.threadMessages), highWater);
+    assert.equal(cursorByProjector.get(ORCHESTRATION_PROJECTOR_NAMES.hot), highWater);
+  }).pipe(
+    Effect.provide(
+      Layer.provideMerge(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "synara-projection-pipeline-batched-replay-",
         }),
         NodeServices.layer,
       ),
@@ -1202,7 +2307,7 @@ it.effect("drains 2,501 file-backed events to a captured high-water fence", () =
         const eventStore = yield* OrchestrationEventStore;
         return {
           ...eventStore,
-          readFromSequence(sequenceExclusive, limit, throughSequenceInclusive) {
+          readFromSequence(sequenceExclusive, limit, throughSequenceInclusive, filter) {
             return Stream.unwrap(
               Effect.gen(function* () {
                 if (!appendedAfterFence) {
@@ -1228,6 +2333,7 @@ it.effect("drains 2,501 file-backed events to a captured high-water fence", () =
                   sequenceExclusive,
                   limit,
                   throughSequenceInclusive,
+                  filter,
                 );
               }),
             );
@@ -1274,72 +2380,6 @@ it.effect("drains 2,501 file-backed events to a captured high-water fence", () =
   ),
 );
 
-it.layer(Layer.fresh(makeProjectionPipelinePrefixedTestLayer("synara-base-")))(
-  "OrchestrationProjectionPipeline",
-  (it) => {
-    it.effect("stores message attachment references without mutating payloads", () =>
-      Effect.gen(function* () {
-        const projectionPipeline = yield* OrchestrationProjectionPipeline;
-        const eventStore = yield* OrchestrationEventStore;
-        const sql = yield* SqlClient.SqlClient;
-        const now = new Date().toISOString();
-
-        yield* eventStore.append({
-          type: "thread.message-sent",
-          eventId: EventId.makeUnsafe("evt-attachments"),
-          aggregateKind: "thread",
-          aggregateId: ThreadId.makeUnsafe("thread-attachments"),
-          occurredAt: now,
-          commandId: CommandId.makeUnsafe("cmd-attachments"),
-          causationEventId: null,
-          correlationId: CommandId.makeUnsafe("cmd-attachments"),
-          metadata: {},
-          payload: {
-            threadId: ThreadId.makeUnsafe("thread-attachments"),
-            messageId: MessageId.makeUnsafe("message-attachments"),
-            role: "user",
-            text: "Inspect this",
-            attachments: [
-              {
-                type: "image",
-                id: "thread-attachments-att-1",
-                name: "example.png",
-                mimeType: "image/png",
-                sizeBytes: 5,
-              },
-            ],
-            turnId: null,
-            streaming: false,
-            createdAt: now,
-            updatedAt: now,
-          },
-        });
-
-        yield* projectionPipeline.bootstrap;
-
-        const rows = yield* sql<{
-          readonly attachmentsJson: string | null;
-        }>`
-            SELECT
-              attachments_json AS "attachmentsJson"
-            FROM projection_thread_messages
-            WHERE message_id = 'message-attachments'
-          `;
-        assert.equal(rows.length, 1);
-        assert.deepEqual(JSON.parse(rows[0]?.attachmentsJson ?? "null"), [
-          {
-            type: "image",
-            id: "thread-attachments-att-1",
-            name: "example.png",
-            mimeType: "image/png",
-            sizeBytes: 5,
-          },
-        ]);
-      }),
-    );
-  },
-);
-
 it.layer(
   Layer.fresh(makeProjectionPipelinePrefixedTestLayer("synara-projection-pipeline-approvals-")),
 )("OrchestrationProjectionPipeline", (it) => {
@@ -1357,61 +2397,28 @@ it.layer(
 
       yield* eventStore.append({
         type: "project.created",
-        eventId: EventId.makeUnsafe("evt-approvals-project"),
-        aggregateKind: "project",
-        aggregateId: projectId,
-        occurredAt: createdAt,
-        commandId: CommandId.makeUnsafe("cmd-approvals-project"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-approvals-project"),
-        metadata: {},
-        payload: {
-          projectId,
-          title: "Approvals Project",
-          workspaceRoot: "/tmp/project-approvals",
-          defaultModelSelection: null,
-          scripts: [],
-          createdAt,
-          updatedAt: createdAt,
-        },
+        ...envelope("evt-approvals-project", "cmd-approvals-project"),
+        ...projectCreated(projectId, "Approvals Project", "/tmp/project-approvals", createdAt),
       });
 
       yield* eventStore.append({
         type: "thread.created",
-        eventId: EventId.makeUnsafe("evt-approvals-thread"),
-        aggregateKind: "thread",
-        aggregateId: threadId,
-        occurredAt: createdAt,
-        commandId: CommandId.makeUnsafe("cmd-approvals-thread"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-approvals-thread"),
-        metadata: {},
-        payload: {
+        ...envelope("evt-approvals-thread", "cmd-approvals-thread"),
+        ...threadCreated(
           threadId,
           projectId,
-          title: "Approvals Thread",
-          modelSelection: {
-            provider: "codex",
-            model: "gpt-5-codex",
-          },
-          runtimeMode: "full-access",
-          branch: null,
-          worktreePath: null,
+          "Approvals Thread",
+          { provider: "codex", model: "gpt-5-codex" },
           createdAt,
-          updatedAt: createdAt,
-        },
+        ),
       });
 
       yield* eventStore.append({
         type: "thread.activity-appended",
-        eventId: EventId.makeUnsafe("evt-approvals-requested"),
+        ...envelope("evt-approvals-requested", "cmd-approvals-requested"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: requestedAt,
-        commandId: CommandId.makeUnsafe("cmd-approvals-requested"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-approvals-requested"),
-        metadata: {},
         payload: {
           threadId,
           activity: {
@@ -1443,14 +2450,10 @@ it.layer(
 
       yield* eventStore.append({
         type: "thread.approval-response-requested",
-        eventId: EventId.makeUnsafe("evt-approvals-resolved"),
+        ...envelope("evt-approvals-resolved", "cmd-approvals-resolved"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: resolvedAt,
-        commandId: CommandId.makeUnsafe("cmd-approvals-resolved"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-approvals-resolved"),
-        metadata: {},
         payload: {
           threadId,
           requestId,
@@ -1492,71 +2495,41 @@ it.layer(
 
       yield* eventStore.append({
         type: "project.created",
-        eventId: EventId.makeUnsafe("evt-streaming-shell-project"),
-        aggregateKind: "project",
-        aggregateId: projectId,
-        occurredAt: createdAt,
-        commandId: CommandId.makeUnsafe("cmd-streaming-shell-project"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-streaming-shell-project"),
-        metadata: {},
-        payload: {
+        ...envelope("evt-streaming-shell-project", "cmd-streaming-shell-project"),
+        ...projectCreated(
           projectId,
-          title: "Streaming Shell Project",
-          workspaceRoot: "/tmp/project-streaming-shell",
-          defaultModelSelection: null,
-          scripts: [],
+          "Streaming Shell Project",
+          "/tmp/project-streaming-shell",
           createdAt,
-          updatedAt: createdAt,
-        },
+        ),
       });
 
       yield* eventStore.append({
         type: "thread.created",
-        eventId: EventId.makeUnsafe("evt-streaming-shell-thread"),
-        aggregateKind: "thread",
-        aggregateId: threadId,
-        occurredAt: createdAt,
-        commandId: CommandId.makeUnsafe("cmd-streaming-shell-thread"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-streaming-shell-thread"),
-        metadata: {},
-        payload: {
+        ...envelope("evt-streaming-shell-thread", "cmd-streaming-shell-thread"),
+        ...threadCreated(
           threadId,
           projectId,
-          title: "Streaming Shell Thread",
-          modelSelection: {
-            provider: "codex",
-            model: "gpt-5-codex",
-          },
-          runtimeMode: "full-access",
-          branch: null,
-          worktreePath: null,
+          "Streaming Shell Thread",
+          { provider: "codex", model: "gpt-5-codex" },
           createdAt,
-          updatedAt: createdAt,
-        },
+        ),
       });
 
       yield* eventStore.append({
         type: "thread.message-sent",
-        eventId: EventId.makeUnsafe("evt-streaming-shell-assistant-delta"),
+        ...envelope("evt-streaming-shell-assistant-delta", "cmd-streaming-shell-assistant-delta"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: deltaAt,
-        commandId: CommandId.makeUnsafe("cmd-streaming-shell-assistant-delta"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-streaming-shell-assistant-delta"),
-        metadata: {},
-        payload: {
+        payload: messagePayload(
           threadId,
-          messageId: MessageId.makeUnsafe("message-streaming-shell-assistant"),
-          role: "assistant",
-          text: "hello",
-          turnId: null,
-          streaming: true,
-          createdAt: deltaAt,
-          updatedAt: deltaAt,
-        },
+          MessageId.makeUnsafe("message-streaming-shell-assistant"),
+          "assistant",
+          "hello",
+          deltaAt,
+          { streaming: true },
+        ),
       });
 
       yield* projectionPipeline.bootstrap;
@@ -1594,61 +2567,28 @@ it.layer(
 
       yield* eventStore.append({
         type: "project.created",
-        eventId: EventId.makeUnsafe("evt-user-input-project"),
-        aggregateKind: "project",
-        aggregateId: projectId,
-        occurredAt: createdAt,
-        commandId: CommandId.makeUnsafe("cmd-user-input-project"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-user-input-project"),
-        metadata: {},
-        payload: {
-          projectId,
-          title: "User Input Project",
-          workspaceRoot: "/tmp/project-user-input",
-          defaultModelSelection: null,
-          scripts: [],
-          createdAt,
-          updatedAt: createdAt,
-        },
+        ...envelope("evt-user-input-project", "cmd-user-input-project"),
+        ...projectCreated(projectId, "User Input Project", "/tmp/project-user-input", createdAt),
       });
 
       yield* eventStore.append({
         type: "thread.created",
-        eventId: EventId.makeUnsafe("evt-user-input-thread"),
-        aggregateKind: "thread",
-        aggregateId: threadId,
-        occurredAt: createdAt,
-        commandId: CommandId.makeUnsafe("cmd-user-input-thread"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-user-input-thread"),
-        metadata: {},
-        payload: {
+        ...envelope("evt-user-input-thread", "cmd-user-input-thread"),
+        ...threadCreated(
           threadId,
           projectId,
-          title: "User Input Thread",
-          modelSelection: {
-            provider: "codex",
-            model: "gpt-5-codex",
-          },
-          runtimeMode: "full-access",
-          branch: null,
-          worktreePath: null,
+          "User Input Thread",
+          { provider: "codex", model: "gpt-5-codex" },
           createdAt,
-          updatedAt: createdAt,
-        },
+        ),
       });
 
       yield* eventStore.append({
         type: "thread.activity-appended",
-        eventId: EventId.makeUnsafe("evt-user-input-requested"),
+        ...envelope("evt-user-input-requested", "cmd-user-input-requested"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: requestedAt,
-        commandId: CommandId.makeUnsafe("cmd-user-input-requested"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-user-input-requested"),
-        metadata: {},
         payload: {
           threadId,
           activity: {
@@ -1692,7 +2632,6 @@ it.layer(
         `;
       assert.deepEqual(rowsAfterRequest, [{ pendingApprovalCount: 0, pendingUserInputCount: 1 }]);
 
-      // Simulate rows written by older projectors that treated user-input requests as approvals.
       yield* sql`
             INSERT INTO projection_pending_interactions (
               interaction_kind,
@@ -1718,14 +2657,10 @@ it.layer(
 
       yield* eventStore.append({
         type: "thread.user-input-response-requested",
-        eventId: EventId.makeUnsafe("evt-user-input-responded"),
+        ...envelope("evt-user-input-responded", "cmd-user-input-responded"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: respondedAt,
-        commandId: CommandId.makeUnsafe("cmd-user-input-responded"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-user-input-responded"),
-        metadata: {},
         payload: {
           threadId,
           requestId,
@@ -1772,7 +2707,11 @@ it.layer(
         ORDER BY interaction_kind
       `;
       assert.deepEqual(interactionRowsAfterRespond, [
-        { interactionKind: "approval", status: "pending", responseCommandId: null },
+        {
+          interactionKind: "approval",
+          status: "pending",
+          responseCommandId: null,
+        },
         {
           interactionKind: "userInput",
           status: "responding",
@@ -1783,14 +2722,10 @@ it.layer(
       const failedAt = "2026-03-05T11:00:03.000Z";
       yield* eventStore.append({
         type: "thread.activity-appended",
-        eventId: EventId.makeUnsafe("evt-user-input-response-failed"),
+        ...envelope("evt-user-input-response-failed", "cmd-user-input-response-failed"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: failedAt,
-        commandId: CommandId.makeUnsafe("cmd-user-input-response-failed"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-user-input-response-failed"),
-        metadata: {},
         payload: {
           threadId,
           activity: {
@@ -1830,14 +2765,10 @@ it.layer(
       const retryAt = "2026-03-05T11:00:04.000Z";
       yield* eventStore.append({
         type: "thread.user-input-response-requested",
-        eventId: EventId.makeUnsafe("evt-user-input-retried"),
+        ...envelope("evt-user-input-retried", "cmd-user-input-retried"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: retryAt,
-        commandId: CommandId.makeUnsafe("cmd-user-input-retried"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-user-input-retried"),
-        metadata: {},
         payload: {
           threadId,
           requestId,
@@ -1850,14 +2781,10 @@ it.layer(
       const confirmedAt = "2026-03-05T11:00:05.000Z";
       yield* eventStore.append({
         type: "thread.activity-appended",
-        eventId: EventId.makeUnsafe("evt-user-input-confirmed"),
+        ...envelope("evt-user-input-confirmed", "cmd-user-input-confirmed"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: confirmedAt,
-        commandId: CommandId.makeUnsafe("cmd-user-input-confirmed"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-user-input-confirmed"),
-        metadata: {},
         payload: {
           threadId,
           activity: {
@@ -1911,61 +2838,33 @@ it.layer(
 
       yield* eventStore.append({
         type: "project.created",
-        eventId: EventId.makeUnsafe("evt-stale-reconcile-project"),
-        aggregateKind: "project",
-        aggregateId: projectId,
-        occurredAt: createdAt,
-        commandId: CommandId.makeUnsafe("cmd-stale-reconcile-project"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-stale-reconcile-project"),
-        metadata: {},
-        payload: {
+        ...envelope("evt-stale-reconcile-project", "cmd-stale-reconcile-project"),
+        ...projectCreated(
           projectId,
-          title: "Stale Reconcile Project",
-          workspaceRoot: "/tmp/project-stale-reconcile",
-          defaultModelSelection: null,
-          scripts: [],
+          "Stale Reconcile Project",
+          "/tmp/project-stale-reconcile",
           createdAt,
-          updatedAt: createdAt,
-        },
+        ),
       });
 
       yield* eventStore.append({
         type: "thread.created",
-        eventId: EventId.makeUnsafe("evt-stale-reconcile-thread"),
-        aggregateKind: "thread",
-        aggregateId: threadId,
-        occurredAt: createdAt,
-        commandId: CommandId.makeUnsafe("cmd-stale-reconcile-thread"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-stale-reconcile-thread"),
-        metadata: {},
-        payload: {
+        ...envelope("evt-stale-reconcile-thread", "cmd-stale-reconcile-thread"),
+        ...threadCreated(
           threadId,
           projectId,
-          title: "Stale Reconcile Thread",
-          modelSelection: {
-            provider: "claudeAgent",
-            model: "claude-sonnet-5",
-          },
-          runtimeMode: "full-access",
-          branch: null,
-          worktreePath: null,
+          "Stale Reconcile Thread",
+          { provider: "claudeAgent", model: "claude-sonnet-5" },
           createdAt,
-          updatedAt: createdAt,
-        },
+        ),
       });
 
       yield* eventStore.append({
         type: "thread.activity-appended",
-        eventId: EventId.makeUnsafe("evt-stale-reconcile-requested"),
+        ...envelope("evt-stale-reconcile-requested", "cmd-stale-reconcile-requested"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: requestedAt,
-        commandId: CommandId.makeUnsafe("cmd-stale-reconcile-requested"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-stale-reconcile-requested"),
-        metadata: {},
         payload: {
           threadId,
           activity: {
@@ -1984,19 +2883,12 @@ it.layer(
         },
       });
 
-      // Restart/session reconciliation reports the request as stale without a
-      // responseCommandId: nothing ever claimed the row, but the provider
-      // callback that could consume it is gone. The row must not stay pending.
       yield* eventStore.append({
         type: "thread.activity-appended",
-        eventId: EventId.makeUnsafe("evt-stale-reconcile-failed"),
+        ...envelope("evt-stale-reconcile-failed", "cmd-stale-reconcile-failed"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: reconciledAt,
-        commandId: CommandId.makeUnsafe("cmd-stale-reconcile-failed"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-stale-reconcile-failed"),
-        metadata: {},
         payload: {
           threadId,
           activity: {
@@ -2018,10 +2910,12 @@ it.layer(
 
       const settledRows = yield* sql<{
         readonly status: string;
+        readonly resolvedAt: string;
         readonly pendingUserInputCount: number;
       }>`
         SELECT
           interactions.status,
+          interactions.resolved_at AS "resolvedAt",
           threads.pending_user_input_count AS "pendingUserInputCount"
         FROM projection_pending_interactions AS interactions
         INNER JOIN projection_threads AS threads
@@ -2030,215 +2924,10 @@ it.layer(
           AND interactions.interaction_kind = 'userInput'
           AND interactions.request_id = ${requestId}
       `;
-      assert.deepEqual(settledRows, [{ status: "uncertain", pendingUserInputCount: 0 }]);
-    }),
-  );
-});
-
-it.layer(
-  Layer.fresh(makeProjectionPipelinePrefixedTestLayer("synara-projection-attachments-safe-")),
-)("OrchestrationProjectionPipeline", (it) => {
-  it.effect("preserves mixed image attachment metadata as-is", () =>
-    Effect.gen(function* () {
-      const projectionPipeline = yield* OrchestrationProjectionPipeline;
-      const eventStore = yield* OrchestrationEventStore;
-      const sql = yield* SqlClient.SqlClient;
-      const now = new Date().toISOString();
-
-      yield* eventStore.append({
-        type: "thread.message-sent",
-        eventId: EventId.makeUnsafe("evt-attachments-safe"),
-        aggregateKind: "thread",
-        aggregateId: ThreadId.makeUnsafe("thread-attachments-safe"),
-        occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-attachments-safe"),
-        causationEventId: null,
-        correlationId: CommandId.makeUnsafe("cmd-attachments-safe"),
-        metadata: {},
-        payload: {
-          threadId: ThreadId.makeUnsafe("thread-attachments-safe"),
-          messageId: MessageId.makeUnsafe("message-attachments-safe"),
-          role: "user",
-          text: "Inspect this",
-          attachments: [
-            {
-              type: "image",
-              id: "thread-attachments-safe-att-1",
-              name: "untrusted.exe",
-              mimeType: "image/x-unknown",
-              sizeBytes: 5,
-            },
-            {
-              type: "image",
-              id: "thread-attachments-safe-att-2",
-              name: "not-image.png",
-              mimeType: "image/png",
-              sizeBytes: 5,
-            },
-          ],
-          turnId: null,
-          streaming: false,
-          createdAt: now,
-          updatedAt: now,
-        },
-      });
-
-      yield* projectionPipeline.bootstrap;
-
-      const rows = yield* sql<{
-        readonly attachmentsJson: string | null;
-      }>`
-            SELECT
-              attachments_json AS "attachmentsJson"
-            FROM projection_thread_messages
-            WHERE message_id = 'message-attachments-safe'
-          `;
-      assert.equal(rows.length, 1);
-      assert.deepEqual(JSON.parse(rows[0]?.attachmentsJson ?? "null"), [
-        {
-          type: "image",
-          id: "thread-attachments-safe-att-1",
-          name: "untrusted.exe",
-          mimeType: "image/x-unknown",
-          sizeBytes: 5,
-        },
-        {
-          type: "image",
-          id: "thread-attachments-safe-att-2",
-          name: "not-image.png",
-          mimeType: "image/png",
-          sizeBytes: 5,
-        },
+      assert.deepEqual(settledRows, [
+        { status: "confirmed", resolvedAt: reconciledAt, pendingUserInputCount: 0 },
       ]);
     }),
-  );
-});
-
-it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
-  it.effect(
-    "passes explicit empty attachment arrays through the projection pipeline to clear attachments",
-    () =>
-      Effect.gen(function* () {
-        const projectionPipeline = yield* OrchestrationProjectionPipeline;
-        const eventStore = yield* OrchestrationEventStore;
-        const sql = yield* SqlClient.SqlClient;
-        const now = new Date().toISOString();
-        const later = new Date(Date.now() + 1_000).toISOString();
-
-        yield* eventStore.append({
-          type: "project.created",
-          eventId: EventId.makeUnsafe("evt-clear-attachments-1"),
-          aggregateKind: "project",
-          aggregateId: ProjectId.makeUnsafe("project-clear-attachments"),
-          occurredAt: now,
-          commandId: CommandId.makeUnsafe("cmd-clear-attachments-1"),
-          causationEventId: null,
-          correlationId: CommandId.makeUnsafe("cmd-clear-attachments-1"),
-          metadata: {},
-          payload: {
-            projectId: ProjectId.makeUnsafe("project-clear-attachments"),
-            title: "Project Clear Attachments",
-            workspaceRoot: "/tmp/project-clear-attachments",
-            defaultModelSelection: null,
-            scripts: [],
-            createdAt: now,
-            updatedAt: now,
-          },
-        });
-
-        yield* eventStore.append({
-          type: "thread.created",
-          eventId: EventId.makeUnsafe("evt-clear-attachments-2"),
-          aggregateKind: "thread",
-          aggregateId: ThreadId.makeUnsafe("thread-clear-attachments"),
-          occurredAt: now,
-          commandId: CommandId.makeUnsafe("cmd-clear-attachments-2"),
-          causationEventId: null,
-          correlationId: CommandId.makeUnsafe("cmd-clear-attachments-2"),
-          metadata: {},
-          payload: {
-            threadId: ThreadId.makeUnsafe("thread-clear-attachments"),
-            projectId: ProjectId.makeUnsafe("project-clear-attachments"),
-            title: "Thread Clear Attachments",
-            modelSelection: {
-              provider: "codex",
-              model: "gpt-5-codex",
-            },
-            runtimeMode: "full-access",
-            branch: null,
-            worktreePath: null,
-            createdAt: now,
-            updatedAt: now,
-          },
-        });
-
-        yield* eventStore.append({
-          type: "thread.message-sent",
-          eventId: EventId.makeUnsafe("evt-clear-attachments-3"),
-          aggregateKind: "thread",
-          aggregateId: ThreadId.makeUnsafe("thread-clear-attachments"),
-          occurredAt: now,
-          commandId: CommandId.makeUnsafe("cmd-clear-attachments-3"),
-          causationEventId: null,
-          correlationId: CommandId.makeUnsafe("cmd-clear-attachments-3"),
-          metadata: {},
-          payload: {
-            threadId: ThreadId.makeUnsafe("thread-clear-attachments"),
-            messageId: MessageId.makeUnsafe("message-clear-attachments"),
-            role: "user",
-            text: "Has attachments",
-            attachments: [
-              {
-                type: "image",
-                id: "thread-clear-attachments-att-1",
-                name: "clear.png",
-                mimeType: "image/png",
-                sizeBytes: 5,
-              },
-            ],
-            turnId: null,
-            streaming: false,
-            createdAt: now,
-            updatedAt: now,
-          },
-        });
-
-        yield* eventStore.append({
-          type: "thread.message-sent",
-          eventId: EventId.makeUnsafe("evt-clear-attachments-4"),
-          aggregateKind: "thread",
-          aggregateId: ThreadId.makeUnsafe("thread-clear-attachments"),
-          occurredAt: later,
-          commandId: CommandId.makeUnsafe("cmd-clear-attachments-4"),
-          causationEventId: null,
-          correlationId: CommandId.makeUnsafe("cmd-clear-attachments-4"),
-          metadata: {},
-          payload: {
-            threadId: ThreadId.makeUnsafe("thread-clear-attachments"),
-            messageId: MessageId.makeUnsafe("message-clear-attachments"),
-            role: "user",
-            text: "",
-            attachments: [],
-            turnId: null,
-            streaming: false,
-            createdAt: now,
-            updatedAt: later,
-          },
-        });
-
-        yield* projectionPipeline.bootstrap;
-
-        const rows = yield* sql<{
-          readonly attachmentsJson: string | null;
-        }>`
-          SELECT
-            attachments_json AS "attachmentsJson"
-          FROM projection_thread_messages
-          WHERE message_id = 'message-clear-attachments'
-        `;
-        assert.equal(rows.length, 1);
-        assert.deepEqual(JSON.parse(rows[0]?.attachmentsJson ?? "null"), []);
-      }),
   );
 });
 
@@ -2255,61 +2944,33 @@ it.layer(
 
       yield* eventStore.append({
         type: "project.created",
-        eventId: EventId.makeUnsafe("evt-overwrite-1"),
-        aggregateKind: "project",
-        aggregateId: ProjectId.makeUnsafe("project-overwrite"),
-        occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-overwrite-1"),
-        causationEventId: null,
-        correlationId: CommandId.makeUnsafe("cmd-overwrite-1"),
-        metadata: {},
-        payload: {
-          projectId: ProjectId.makeUnsafe("project-overwrite"),
-          title: "Project Overwrite",
-          workspaceRoot: "/tmp/project-overwrite",
-          defaultModelSelection: null,
-          scripts: [],
-          createdAt: now,
-          updatedAt: now,
-        },
+        ...envelope("evt-overwrite-1", "cmd-overwrite-1"),
+        ...projectCreated(
+          ProjectId.makeUnsafe("project-overwrite"),
+          "Project Overwrite",
+          "/tmp/project-overwrite",
+          now,
+        ),
       });
 
       yield* eventStore.append({
         type: "thread.created",
-        eventId: EventId.makeUnsafe("evt-overwrite-2"),
-        aggregateKind: "thread",
-        aggregateId: ThreadId.makeUnsafe("thread-overwrite"),
-        occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-overwrite-2"),
-        causationEventId: null,
-        correlationId: CommandId.makeUnsafe("cmd-overwrite-2"),
-        metadata: {},
-        payload: {
-          threadId: ThreadId.makeUnsafe("thread-overwrite"),
-          projectId: ProjectId.makeUnsafe("project-overwrite"),
-          title: "Thread Overwrite",
-          modelSelection: {
-            provider: "codex",
-            model: "gpt-5-codex",
-          },
-          runtimeMode: "full-access",
-          branch: null,
-          worktreePath: null,
-          createdAt: now,
-          updatedAt: now,
-        },
+        ...envelope("evt-overwrite-2", "cmd-overwrite-2"),
+        ...threadCreated(
+          ThreadId.makeUnsafe("thread-overwrite"),
+          ProjectId.makeUnsafe("project-overwrite"),
+          "Thread Overwrite",
+          { provider: "codex", model: "gpt-5-codex" },
+          now,
+        ),
       });
 
       yield* eventStore.append({
         type: "thread.message-sent",
-        eventId: EventId.makeUnsafe("evt-overwrite-3"),
+        ...envelope("evt-overwrite-3", "cmd-overwrite-3"),
         aggregateKind: "thread",
         aggregateId: ThreadId.makeUnsafe("thread-overwrite"),
         occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-overwrite-3"),
-        causationEventId: null,
-        correlationId: CommandId.makeUnsafe("cmd-overwrite-3"),
-        metadata: {},
         payload: {
           threadId: ThreadId.makeUnsafe("thread-overwrite"),
           messageId: MessageId.makeUnsafe("message-overwrite"),
@@ -2333,14 +2994,10 @@ it.layer(
 
       yield* eventStore.append({
         type: "thread.message-sent",
-        eventId: EventId.makeUnsafe("evt-overwrite-4"),
+        ...envelope("evt-overwrite-4", "cmd-overwrite-4"),
         aggregateKind: "thread",
         aggregateId: ThreadId.makeUnsafe("thread-overwrite"),
         occurredAt: later,
-        commandId: CommandId.makeUnsafe("cmd-overwrite-4"),
-        causationEventId: null,
-        correlationId: CommandId.makeUnsafe("cmd-overwrite-4"),
-        metadata: {},
         payload: {
           threadId: ThreadId.makeUnsafe("thread-overwrite"),
           messageId: MessageId.makeUnsafe("message-overwrite"),
@@ -2383,6 +3040,85 @@ it.layer(
       ]);
     }),
   );
+
+  it.effect(
+    "passes explicit empty attachment arrays through the projection pipeline to clear attachments",
+    () =>
+      Effect.gen(function* () {
+        const projectionPipeline = yield* OrchestrationProjectionPipeline;
+        const eventStore = yield* OrchestrationEventStore;
+        const sql = yield* SqlClient.SqlClient;
+        const now = new Date().toISOString();
+        const later = new Date(Date.now() + 1_000).toISOString();
+        const projectId = ProjectId.makeUnsafe("project-clear-attachments");
+        const threadId = ThreadId.makeUnsafe("thread-clear-attachments");
+        const messageId = MessageId.makeUnsafe("message-clear-attachments");
+
+        yield* eventStore.append({
+          type: "project.created",
+          ...envelope("evt-clear-attachments-1", "cmd-clear-attachments-1"),
+          ...projectCreated(
+            projectId,
+            "Project Clear Attachments",
+            "/tmp/project-clear-attachments",
+            now,
+          ),
+        });
+        yield* eventStore.append({
+          type: "thread.created",
+          ...envelope("evt-clear-attachments-2", "cmd-clear-attachments-2"),
+          ...threadCreated(
+            threadId,
+            projectId,
+            "Thread Clear Attachments",
+            { provider: "codex", model: "gpt-5-codex" },
+            now,
+          ),
+        });
+        yield* eventStore.append({
+          type: "thread.message-sent",
+          ...envelope("evt-clear-attachments-3", "cmd-clear-attachments-3"),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: now,
+          payload: {
+            ...messagePayload(threadId, messageId, "user", "Has attachments", now),
+            attachments: [
+              {
+                type: "image",
+                id: "thread-clear-attachments-att-1",
+                name: "clear.png",
+                mimeType: "image/png",
+                sizeBytes: 5,
+              },
+            ],
+          },
+        });
+        yield* eventStore.append({
+          type: "thread.message-sent",
+          ...envelope("evt-clear-attachments-4", "cmd-clear-attachments-4"),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: later,
+          payload: {
+            ...messagePayload(threadId, messageId, "user", "", now, { updatedAt: later }),
+            attachments: [],
+          },
+        });
+
+        yield* projectionPipeline.bootstrap;
+
+        const rows = yield* sql<{
+          readonly attachmentsJson: string | null;
+        }>`
+          SELECT attachments_json AS "attachmentsJson"
+          FROM projection_thread_messages
+          WHERE message_id = 'message-clear-attachments'
+        `;
+        assert.equal(rows.length, 1);
+        assert.deepEqual(JSON.parse(rows[0]?.attachmentsJson ?? "null"), []);
+      }),
+  );
 });
 
 it.layer(
@@ -2400,49 +3136,25 @@ it.layer(
 
       yield* appendAndProject({
         type: "project.created",
-        eventId: EventId.makeUnsafe("evt-rollback-1"),
-        aggregateKind: "project",
-        aggregateId: ProjectId.makeUnsafe("project-rollback"),
-        occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-rollback-1"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-rollback-1"),
-        metadata: {},
-        payload: {
-          projectId: ProjectId.makeUnsafe("project-rollback"),
-          title: "Project Rollback",
-          workspaceRoot: "/tmp/project-rollback",
-          defaultModelSelection: null,
-          scripts: [],
-          createdAt: now,
-          updatedAt: now,
-        },
+        ...envelope("evt-rollback-1", "cmd-rollback-1"),
+        ...projectCreated(
+          ProjectId.makeUnsafe("project-rollback"),
+          "Project Rollback",
+          "/tmp/project-rollback",
+          now,
+        ),
       });
 
       yield* appendAndProject({
         type: "thread.created",
-        eventId: EventId.makeUnsafe("evt-rollback-2"),
-        aggregateKind: "thread",
-        aggregateId: ThreadId.makeUnsafe("thread-rollback"),
-        occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-rollback-2"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-rollback-2"),
-        metadata: {},
-        payload: {
-          threadId: ThreadId.makeUnsafe("thread-rollback"),
-          projectId: ProjectId.makeUnsafe("project-rollback"),
-          title: "Thread Rollback",
-          modelSelection: {
-            provider: "codex",
-            model: "gpt-5-codex",
-          },
-          runtimeMode: "full-access",
-          branch: null,
-          worktreePath: null,
-          createdAt: now,
-          updatedAt: now,
-        },
+        ...envelope("evt-rollback-2", "cmd-rollback-2"),
+        ...threadCreated(
+          ThreadId.makeUnsafe("thread-rollback"),
+          ProjectId.makeUnsafe("project-rollback"),
+          "Thread Rollback",
+          { provider: "codex", model: "gpt-5-codex" },
+          now,
+        ),
       });
 
       yield* sql`
@@ -2457,14 +3169,10 @@ it.layer(
       const result = yield* Effect.result(
         appendAndProject({
           type: "thread.message-sent",
-          eventId: EventId.makeUnsafe("evt-rollback-3"),
+          ...envelope("evt-rollback-3", "cmd-rollback-3"),
           aggregateKind: "thread",
           aggregateId: ThreadId.makeUnsafe("thread-rollback"),
           occurredAt: now,
-          commandId: CommandId.makeUnsafe("cmd-rollback-3"),
-          causationEventId: null,
-          correlationId: CorrelationId.makeUnsafe("cmd-rollback-3"),
-          metadata: {},
           payload: {
             threadId: ThreadId.makeUnsafe("thread-rollback"),
             messageId: MessageId.makeUnsafe("message-rollback"),
@@ -2521,50 +3229,27 @@ it.layer(
 
       yield* appendAndProject({
         type: "project.created",
-        eventId: EventId.makeUnsafe("evt-stream-append-project"),
-        aggregateKind: "project",
-        aggregateId: projectId,
-        occurredAt: createdAt,
-        commandId: CommandId.makeUnsafe("cmd-stream-append-project"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-stream-append-project"),
-        metadata: {},
-        payload: {
+        ...envelope("evt-stream-append-project", "cmd-stream-append-project"),
+        ...projectCreated(
           projectId,
-          title: "Stream Append Project",
-          workspaceRoot: "/tmp/project-stream-append",
-          defaultModelSelection: null,
-          scripts: [],
+          "Stream Append Project",
+          "/tmp/project-stream-append",
           createdAt,
-          updatedAt: createdAt,
-        },
+        ),
       });
 
       yield* appendAndProject({
         type: "thread.created",
-        eventId: EventId.makeUnsafe("evt-stream-append-thread"),
-        aggregateKind: "thread",
-        aggregateId: threadId,
-        occurredAt: createdAt,
-        commandId: CommandId.makeUnsafe("cmd-stream-append-thread"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-stream-append-thread"),
-        metadata: {},
-        payload: {
+        ...envelope("evt-stream-append-thread", "cmd-stream-append-thread"),
+        ...threadCreated(
           threadId,
           projectId,
-          title: "Stream Append Thread",
-          modelSelection: { provider: "codex", model: "gpt-5-codex" },
-          runtimeMode: "full-access",
-          branch: null,
-          worktreePath: null,
+          "Stream Append Thread",
+          { provider: "codex", model: "gpt-5-codex" },
           createdAt,
-          updatedAt: createdAt,
-        },
+        ),
       });
 
-      // Deltas deliberately include multi-byte characters, empty chunks and
-      // trailing whitespace: the appended text must match a plain JS join.
       const deltas = Array.from({ length: 64 }, (_, index) =>
         index % 8 === 3 ? "" : `δ${index}-${"x".repeat(index % 5)}${index % 4 === 0 ? "\n" : " "}`,
       );
@@ -2572,28 +3257,29 @@ it.layer(
       for (const [index, delta] of deltas.entries()) {
         yield* appendAndProject({
           type: "thread.message-sent",
-          eventId: EventId.makeUnsafe(`evt-stream-append-delta-${index}`),
+          ...envelope(`evt-stream-append-delta-${index}`, `cmd-stream-append-delta-${index}`),
           aggregateKind: "thread",
           aggregateId: threadId,
           occurredAt: iso(index + 1),
-          commandId: CommandId.makeUnsafe(`cmd-stream-append-delta-${index}`),
-          causationEventId: null,
-          correlationId: CorrelationId.makeUnsafe(`cmd-stream-append-delta-${index}`),
-          metadata: {},
           payload: {
             threadId,
             messageId,
             role: "assistant",
             text: delta,
-            // The first delta creates the row without a turn; the next one binds
-            // it, and a later conflicting turn must not steal the binding.
-            turnId: index === 0 ? null : index === 40 ? otherTurnId : turnId,
+            turnId: index === 0 ? null : index === deltas.length - 1 ? otherTurnId : turnId,
             streaming: true,
             ...(index === 1 ? { dispatchOrigin: "agent" as const } : {}),
             createdAt: iso(index + 1),
             updatedAt: iso(index + 1),
           },
         });
+        if (index === 0) {
+          const rows = yield* sql<{ readonly turnId: string | null }>`
+            SELECT turn_id AS "turnId" FROM projection_thread_messages
+            WHERE thread_id = ${threadId} AND message_id = ${messageId}
+          `;
+          assert.strictEqual(rows[0]?.turnId, null);
+        }
       }
 
       const streamedRows = yield* sql<{
@@ -2618,7 +3304,7 @@ it.layer(
       `;
       const streamed = streamedRows[0];
       assert.lengthOf(streamedRows, 1);
-      assert.equal(streamed?.text, deltas.join(""));
+      assert.equal((yield* readProjectedMessage(threadId, messageId)).text, deltas.join(""));
       assert.equal(streamed?.turnId, turnId);
       assert.equal(streamed?.dispatchOrigin, "agent");
       assert.isTrue(Boolean(streamed?.isStreaming));
@@ -2631,31 +3317,25 @@ it.layer(
       `;
       assert.equal(streamed?.sequence, firstDeltaSequence[0]?.sequence);
 
-      // Every phase cursor must stay exactly at the last projected event: the
-      // client snapshot sequence is their minimum, and a lagging cursor makes
-      // clients replay deltas they already applied.
       const lastDeltaSequence = yield* sql<{ readonly sequence: number }>`
         SELECT sequence FROM orchestration_events
         WHERE event_id = ${`evt-stream-append-delta-${deltas.length - 1}`}
       `;
-      const shellCursor = yield* sql<{ readonly lastAppliedSequence: number }>`
+      const shellCursor = yield* sql<{
+        readonly lastAppliedSequence: number;
+      }>`
         SELECT last_applied_sequence AS "lastAppliedSequence"
         FROM projection_state
         WHERE projector = ${ORCHESTRATION_PROJECTOR_NAMES.threadShellSummaries}
       `;
       assert.equal(shellCursor[0]?.lastAppliedSequence, lastDeltaSequence[0]?.sequence);
 
-      // Non-streaming writes replace the accumulated text instead of appending.
       yield* appendAndProject({
         type: "thread.message-sent",
-        eventId: EventId.makeUnsafe("evt-stream-append-final"),
+        ...envelope("evt-stream-append-final", "cmd-stream-append-final"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: iso(500),
-        commandId: CommandId.makeUnsafe("cmd-stream-append-final"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-stream-append-final"),
-        metadata: {},
         payload: {
           threadId,
           messageId,
@@ -2668,17 +3348,12 @@ it.layer(
         },
       });
 
-      // An empty non-streaming write keeps the stored text.
       yield* appendAndProject({
         type: "thread.message-sent",
-        eventId: EventId.makeUnsafe("evt-stream-append-complete"),
+        ...envelope("evt-stream-append-complete", "cmd-stream-append-complete"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: iso(501),
-        commandId: CommandId.makeUnsafe("cmd-stream-append-complete"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-stream-append-complete"),
-        metadata: {},
         payload: {
           threadId,
           messageId,
@@ -2721,74 +3396,40 @@ it.layer(
 
       yield* appendAndProject({
         type: "project.created",
-        eventId: EventId.makeUnsafe("evt-stream-restart-project"),
-        aggregateKind: "project",
-        aggregateId: projectId,
-        occurredAt: createdAt,
-        commandId: CommandId.makeUnsafe("cmd-stream-restart-project"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-stream-restart-project"),
-        metadata: {},
-        payload: {
+        ...envelope("evt-stream-restart-project", "cmd-stream-restart-project"),
+        ...projectCreated(
           projectId,
-          title: "Stream Restart Project",
-          workspaceRoot: "/tmp/project-stream-restart",
-          defaultModelSelection: null,
-          scripts: [],
+          "Stream Restart Project",
+          "/tmp/project-stream-restart",
           createdAt,
-          updatedAt: createdAt,
-        },
+        ),
       });
 
       yield* appendAndProject({
         type: "thread.created",
-        eventId: EventId.makeUnsafe("evt-stream-restart-thread"),
-        aggregateKind: "thread",
-        aggregateId: threadId,
-        occurredAt: createdAt,
-        commandId: CommandId.makeUnsafe("cmd-stream-restart-thread"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-stream-restart-thread"),
-        metadata: {},
-        payload: {
+        ...envelope("evt-stream-restart-thread", "cmd-stream-restart-thread"),
+        ...threadCreated(
           threadId,
           projectId,
-          title: "Stream Restart Thread",
-          modelSelection: { provider: "codex", model: "gpt-5-codex" },
-          runtimeMode: "full-access",
-          branch: null,
-          worktreePath: null,
+          "Stream Restart Thread",
+          { provider: "codex", model: "gpt-5-codex" },
           createdAt,
-          updatedAt: createdAt,
-        },
+        ),
       });
 
       for (const [index, delta] of ["first ", "second ", "third"].entries()) {
         yield* appendAndProject({
           type: "thread.message-sent",
-          eventId: EventId.makeUnsafe(`evt-stream-restart-delta-${index}`),
+          ...envelope(`evt-stream-restart-delta-${index}`, `cmd-stream-restart-delta-${index}`),
           aggregateKind: "thread",
           aggregateId: threadId,
           occurredAt: createdAt,
-          commandId: CommandId.makeUnsafe(`cmd-stream-restart-delta-${index}`),
-          causationEventId: null,
-          correlationId: CorrelationId.makeUnsafe(`cmd-stream-restart-delta-${index}`),
-          metadata: {},
-          payload: {
-            threadId,
-            messageId,
-            role: "assistant",
-            text: delta,
-            turnId: null,
+          payload: messagePayload(threadId, messageId, "assistant", delta, createdAt, {
             streaming: true,
-            createdAt,
-            updatedAt: createdAt,
-          },
+          }),
         });
       }
 
-      // Replaying the journal from scratch must land on the same text: the
-      // append path is only correct if it is driven by the event log alone.
       yield* sql`DELETE FROM projection_thread_messages WHERE thread_id = ${threadId}`;
       yield* sql`DELETE FROM projection_state`;
       yield* projectionPipeline.bootstrap;
@@ -2798,7 +3439,7 @@ it.layer(
         WHERE thread_id = ${threadId} AND message_id = ${messageId}
       `;
       assert.lengthOf(rows, 1);
-      assert.equal(rows[0]?.text, "first second third");
+      assert.equal((yield* readProjectedMessage(threadId, messageId)).text, "first second third");
     }),
   );
 });
@@ -2887,61 +3528,33 @@ it.layer(
 
       yield* appendAndProject({
         type: "project.created",
-        eventId: EventId.makeUnsafe("evt-revert-files-1"),
-        aggregateKind: "project",
-        aggregateId: ProjectId.makeUnsafe("project-revert-files"),
-        occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-revert-files-1"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-revert-files-1"),
-        metadata: {},
-        payload: {
-          projectId: ProjectId.makeUnsafe("project-revert-files"),
-          title: "Project Revert Files",
-          workspaceRoot: "/tmp/project-revert-files",
-          defaultModelSelection: null,
-          scripts: [],
-          createdAt: now,
-          updatedAt: now,
-        },
+        ...envelope("evt-revert-files-1", "cmd-revert-files-1"),
+        ...projectCreated(
+          ProjectId.makeUnsafe("project-revert-files"),
+          "Project Revert Files",
+          "/tmp/project-revert-files",
+          now,
+        ),
       });
 
       yield* appendAndProject({
         type: "thread.created",
-        eventId: EventId.makeUnsafe("evt-revert-files-2"),
-        aggregateKind: "thread",
-        aggregateId: threadId,
-        occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-revert-files-2"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-revert-files-2"),
-        metadata: {},
-        payload: {
+        ...envelope("evt-revert-files-2", "cmd-revert-files-2"),
+        ...threadCreated(
           threadId,
-          projectId: ProjectId.makeUnsafe("project-revert-files"),
-          title: "Thread Revert Files",
-          modelSelection: {
-            provider: "codex",
-            model: "gpt-5-codex",
-          },
-          runtimeMode: "full-access",
-          branch: null,
-          worktreePath: null,
-          createdAt: now,
-          updatedAt: now,
-        },
+          ProjectId.makeUnsafe("project-revert-files"),
+          "Thread Revert Files",
+          { provider: "codex", model: "gpt-5-codex" },
+          now,
+        ),
       });
 
       yield* appendAndProject({
         type: "thread.turn-diff-completed",
-        eventId: EventId.makeUnsafe("evt-revert-files-3"),
+        ...envelope("evt-revert-files-3", "cmd-revert-files-3"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-revert-files-3"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-revert-files-3"),
-        metadata: {},
         payload: {
           threadId,
           turnId: TurnId.makeUnsafe("turn-keep"),
@@ -2958,14 +3571,10 @@ it.layer(
 
       yield* appendAndProject({
         type: "thread.message-sent",
-        eventId: EventId.makeUnsafe("evt-revert-files-4"),
+        ...envelope("evt-revert-files-4", "cmd-revert-files-4"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-revert-files-4"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-revert-files-4"),
-        metadata: {},
         payload: {
           threadId,
           messageId: MessageId.makeUnsafe("message-keep"),
@@ -2996,14 +3605,10 @@ it.layer(
 
       yield* appendAndProject({
         type: "thread.turn-diff-completed",
-        eventId: EventId.makeUnsafe("evt-revert-files-5"),
+        ...envelope("evt-revert-files-5", "cmd-revert-files-5"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-revert-files-5"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-revert-files-5"),
-        metadata: {},
         payload: {
           threadId,
           turnId: TurnId.makeUnsafe("turn-remove"),
@@ -3020,14 +3625,10 @@ it.layer(
 
       yield* appendAndProject({
         type: "thread.message-sent",
-        eventId: EventId.makeUnsafe("evt-revert-files-6"),
+        ...envelope("evt-revert-files-6", "cmd-revert-files-6"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-revert-files-6"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-revert-files-6"),
-        metadata: {},
         payload: {
           threadId,
           messageId: MessageId.makeUnsafe("message-remove"),
@@ -3069,8 +3670,12 @@ it.layer(
       const keepManagedPath = path.join(attachmentsDir, keepManagedRelativePath);
       const removeManagedPath = path.join(attachmentsDir, removeManagedRelativePath);
       yield* fileSystem.makeDirectory(attachmentsDir, { recursive: true });
-      yield* fileSystem.makeDirectory(path.dirname(keepManagedPath), { recursive: true });
-      yield* fileSystem.makeDirectory(path.dirname(removeManagedPath), { recursive: true });
+      yield* fileSystem.makeDirectory(path.dirname(keepManagedPath), {
+        recursive: true,
+      });
+      yield* fileSystem.makeDirectory(path.dirname(removeManagedPath), {
+        recursive: true,
+      });
       yield* fileSystem.writeFileString(keepPath, "keep");
       yield* fileSystem.writeFileString(removePath, "remove");
       yield* fileSystem.writeFileString(removeFilePath, "remove-file");
@@ -3087,14 +3692,10 @@ it.layer(
 
       yield* appendAndProject({
         type: "thread.reverted",
-        eventId: EventId.makeUnsafe("evt-revert-files-7"),
+        ...envelope("evt-revert-files-7", "cmd-revert-files-7"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-revert-files-7"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-revert-files-7"),
-        metadata: {},
         payload: {
           threadId,
           turnCount: 1,
@@ -3163,61 +3764,33 @@ it.layer(
 
       yield* appendAndProject({
         type: "project.created",
-        eventId: EventId.makeUnsafe("evt-delete-files-1"),
-        aggregateKind: "project",
-        aggregateId: ProjectId.makeUnsafe("project-delete-files"),
-        occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-delete-files-1"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-delete-files-1"),
-        metadata: {},
-        payload: {
-          projectId: ProjectId.makeUnsafe("project-delete-files"),
-          title: "Project Delete Files",
-          workspaceRoot: "/tmp/project-delete-files",
-          defaultModelSelection: null,
-          scripts: [],
-          createdAt: now,
-          updatedAt: now,
-        },
+        ...envelope("evt-delete-files-1", "cmd-delete-files-1"),
+        ...projectCreated(
+          ProjectId.makeUnsafe("project-delete-files"),
+          "Project Delete Files",
+          "/tmp/project-delete-files",
+          now,
+        ),
       });
 
       yield* appendAndProject({
         type: "thread.created",
-        eventId: EventId.makeUnsafe("evt-delete-files-2"),
-        aggregateKind: "thread",
-        aggregateId: threadId,
-        occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-delete-files-2"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-delete-files-2"),
-        metadata: {},
-        payload: {
+        ...envelope("evt-delete-files-2", "cmd-delete-files-2"),
+        ...threadCreated(
           threadId,
-          projectId: ProjectId.makeUnsafe("project-delete-files"),
-          title: "Thread Delete Files",
-          modelSelection: {
-            provider: "codex",
-            model: "gpt-5-codex",
-          },
-          runtimeMode: "full-access",
-          branch: null,
-          worktreePath: null,
-          createdAt: now,
-          updatedAt: now,
-        },
+          ProjectId.makeUnsafe("project-delete-files"),
+          "Thread Delete Files",
+          { provider: "codex", model: "gpt-5-codex" },
+          now,
+        ),
       });
 
       yield* appendAndProject({
         type: "thread.message-sent",
-        eventId: EventId.makeUnsafe("evt-delete-files-3"),
+        ...envelope("evt-delete-files-3", "cmd-delete-files-3"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-delete-files-3"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-delete-files-3"),
-        metadata: {},
         payload: {
           threadId,
           messageId: MessageId.makeUnsafe("message-delete-files"),
@@ -3246,17 +3819,27 @@ it.layer(
       yield* fileSystem.writeFileString(otherThreadAttachmentPath, "other-thread");
       assert.isTrue(yield* exists(threadAttachmentPath));
       assert.isTrue(yield* exists(otherThreadAttachmentPath));
+      const threadVisualPath = inlineVisualFilePath({
+        attachmentsDir,
+        threadId,
+        visualId: `vis_${"a".repeat(32)}`,
+      })!;
+      const otherThreadVisualPath = inlineVisualFilePath({
+        attachmentsDir,
+        threadId: "thread-delete-files-extra",
+        visualId: `vis_${"b".repeat(32)}`,
+      })!;
+      for (const visualPath of [threadVisualPath, otherThreadVisualPath]) {
+        yield* fileSystem.makeDirectory(path.dirname(visualPath), { recursive: true });
+        yield* fileSystem.writeFileString(visualPath, "<svg></svg>");
+      }
 
       yield* appendAndProject({
         type: "thread.deleted",
-        eventId: EventId.makeUnsafe("evt-delete-files-4"),
+        ...envelope("evt-delete-files-4", "cmd-delete-files-4"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-delete-files-4"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-delete-files-4"),
-        metadata: {},
         payload: {
           threadId,
           deletedAt: now,
@@ -3265,6 +3848,8 @@ it.layer(
 
       assert.isFalse(yield* exists(threadAttachmentPath));
       assert.isTrue(yield* exists(otherThreadAttachmentPath));
+      assert.isFalse(yield* exists(path.dirname(threadVisualPath)));
+      assert.isTrue(yield* exists(otherThreadVisualPath));
     }),
   );
 });
@@ -3288,14 +3873,10 @@ it.layer(
 
       yield* eventStore.append({
         type: "thread.deleted",
-        eventId: EventId.makeUnsafe("evt-unsafe-thread-delete"),
+        ...envelope("evt-unsafe-thread-delete", "cmd-unsafe-thread-delete"),
         aggregateKind: "thread",
         aggregateId: ThreadId.makeUnsafe(".."),
         occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-unsafe-thread-delete"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-unsafe-thread-delete"),
-        metadata: {},
         payload: {
           threadId: ThreadId.makeUnsafe(".."),
           deletedAt: now,
@@ -3321,95 +3902,53 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
 
       yield* eventStore.append({
         type: "project.created",
-        eventId: EventId.makeUnsafe("evt-a1"),
-        aggregateKind: "project",
-        aggregateId: ProjectId.makeUnsafe("project-a"),
-        occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-a1"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-a1"),
-        metadata: {},
-        payload: {
-          projectId: ProjectId.makeUnsafe("project-a"),
-          title: "Project A",
-          workspaceRoot: "/tmp/project-a",
-          defaultModelSelection: null,
-          scripts: [],
-          createdAt: now,
-          updatedAt: now,
-        },
+        ...envelope("evt-a1", "cmd-a1"),
+        ...projectCreated(ProjectId.makeUnsafe("project-a"), "Project A", "/tmp/project-a", now),
       });
 
       yield* eventStore.append({
         type: "thread.created",
-        eventId: EventId.makeUnsafe("evt-a2"),
-        aggregateKind: "thread",
-        aggregateId: ThreadId.makeUnsafe("thread-a"),
-        occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-a2"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-a2"),
-        metadata: {},
-        payload: {
-          threadId: ThreadId.makeUnsafe("thread-a"),
-          projectId: ProjectId.makeUnsafe("project-a"),
-          title: "Thread A",
-          modelSelection: {
-            provider: "codex",
-            model: "gpt-5-codex",
-          },
-          runtimeMode: "full-access",
-          branch: null,
-          worktreePath: null,
-          createdAt: now,
-          updatedAt: now,
-        },
+        ...envelope("evt-a2", "cmd-a2"),
+        ...threadCreated(
+          ThreadId.makeUnsafe("thread-a"),
+          ProjectId.makeUnsafe("project-a"),
+          "Thread A",
+          { provider: "codex", model: "gpt-5-codex" },
+          now,
+        ),
       });
 
       yield* eventStore.append({
         type: "thread.message-sent",
-        eventId: EventId.makeUnsafe("evt-a3"),
+        ...envelope("evt-a3", "cmd-a3"),
         aggregateKind: "thread",
         aggregateId: ThreadId.makeUnsafe("thread-a"),
         occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-a3"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-a3"),
-        metadata: {},
-        payload: {
-          threadId: ThreadId.makeUnsafe("thread-a"),
-          messageId: MessageId.makeUnsafe("message-a"),
-          role: "assistant",
-          text: "hello",
-          turnId: null,
-          streaming: false,
-          createdAt: now,
-          updatedAt: now,
-        },
+        payload: messagePayload(
+          ThreadId.makeUnsafe("thread-a"),
+          MessageId.makeUnsafe("message-a"),
+          "assistant",
+          "hello",
+          now,
+        ),
       });
 
       yield* projectionPipeline.bootstrap;
 
       yield* eventStore.append({
         type: "thread.message-sent",
-        eventId: EventId.makeUnsafe("evt-a4"),
+        ...envelope("evt-a4", "cmd-a4"),
         aggregateKind: "thread",
         aggregateId: ThreadId.makeUnsafe("thread-a"),
         occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-a4"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-a4"),
-        metadata: {},
-        payload: {
-          threadId: ThreadId.makeUnsafe("thread-a"),
-          messageId: MessageId.makeUnsafe("message-a"),
-          role: "assistant",
-          text: " world",
-          turnId: null,
-          streaming: true,
-          createdAt: now,
-          updatedAt: now,
-        },
+        payload: messagePayload(
+          ThreadId.makeUnsafe("thread-a"),
+          MessageId.makeUnsafe("message-a"),
+          "assistant",
+          " world",
+          now,
+          { streaming: true },
+        ),
       });
 
       yield* projectionPipeline.bootstrap;
@@ -3418,7 +3957,14 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
       const messageRows = yield* sql<{ readonly text: string }>`
         SELECT text FROM projection_thread_messages WHERE message_id = 'message-a'
       `;
-      assert.deepEqual(messageRows, [{ text: "hello world" }]);
+      assert.lengthOf(messageRows, 1);
+      assert.equal(
+        (yield* readProjectedMessage(
+          ThreadId.makeUnsafe("thread-a"),
+          MessageId.makeUnsafe("message-a"),
+        )).text,
+        "hello world",
+      );
 
       const stateRows = yield* sql<{
         readonly projector: string;
@@ -3439,138 +3985,74 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
     }),
   );
 
-  it.effect("keeps accumulated assistant text when completion payload text is empty", () =>
+  it.effect("keeps projector cursors monotonic when an older event is projected again", () =>
     Effect.gen(function* () {
       const projectionPipeline = yield* OrchestrationProjectionPipeline;
       const eventStore = yield* OrchestrationEventStore;
       const sql = yield* SqlClient.SqlClient;
-      const now = new Date().toISOString();
+      const projectId = ProjectId.makeUnsafe("project-monotonic-cursor");
+      const threadId = ThreadId.makeUnsafe("thread-monotonic-cursor");
+      const now = "2026-04-01T10:00:00.000Z";
+      const readCursors = sql<{
+        readonly projector: string;
+        readonly lastAppliedSequence: number;
+      }>`
+        SELECT projector, last_applied_sequence AS "lastAppliedSequence"
+        FROM projection_state
+        ORDER BY projector
+      `;
 
       yield* eventStore.append({
         type: "project.created",
-        eventId: EventId.makeUnsafe("evt-empty-1"),
-        aggregateKind: "project",
-        aggregateId: ProjectId.makeUnsafe("project-empty"),
-        occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-empty-1"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-empty-1"),
-        metadata: {},
-        payload: {
-          projectId: ProjectId.makeUnsafe("project-empty"),
-          title: "Project Empty",
-          workspaceRoot: "/tmp/project-empty",
-          defaultModelSelection: null,
-          scripts: [],
-          createdAt: now,
-          updatedAt: now,
-        },
+        ...envelope("evt-monotonic-project", "cmd-monotonic-project"),
+        ...projectCreated(projectId, "Monotonic", "/tmp/project-monotonic-cursor", now),
       });
-
       yield* eventStore.append({
         type: "thread.created",
-        eventId: EventId.makeUnsafe("evt-empty-2"),
-        aggregateKind: "thread",
-        aggregateId: ThreadId.makeUnsafe("thread-empty"),
-        occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-empty-2"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-empty-2"),
-        metadata: {},
-        payload: {
-          threadId: ThreadId.makeUnsafe("thread-empty"),
-          projectId: ProjectId.makeUnsafe("project-empty"),
-          title: "Thread Empty",
-          modelSelection: {
-            provider: "codex",
-            model: "gpt-5-codex",
-          },
-          runtimeMode: "full-access",
-          branch: null,
-          worktreePath: null,
-          createdAt: now,
-          updatedAt: now,
-        },
+        ...envelope("evt-monotonic-thread", "cmd-monotonic-thread"),
+        ...threadCreated(
+          threadId,
+          projectId,
+          "Monotonic",
+          { provider: "codex", model: "gpt-5-codex" },
+          now,
+        ),
       });
-
+      const olderEvent = yield* eventStore.append({
+        type: "thread.message-sent",
+        ...envelope("evt-monotonic-message-1", "cmd-monotonic-message-1"),
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        occurredAt: now,
+        payload: messagePayload(
+          threadId,
+          MessageId.makeUnsafe("message-monotonic-1"),
+          "assistant",
+          "first",
+          now,
+        ),
+      });
       yield* eventStore.append({
         type: "thread.message-sent",
-        eventId: EventId.makeUnsafe("evt-empty-3"),
+        ...envelope("evt-monotonic-message-2", "cmd-monotonic-message-2"),
         aggregateKind: "thread",
-        aggregateId: ThreadId.makeUnsafe("thread-empty"),
+        aggregateId: threadId,
         occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-empty-3"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-empty-3"),
-        metadata: {},
-        payload: {
-          threadId: ThreadId.makeUnsafe("thread-empty"),
-          messageId: MessageId.makeUnsafe("assistant-empty"),
-          role: "assistant",
-          text: "Hello",
-          turnId: null,
-          streaming: true,
-          createdAt: now,
-          updatedAt: now,
-        },
+        payload: messagePayload(
+          threadId,
+          MessageId.makeUnsafe("message-monotonic-2"),
+          "assistant",
+          "second",
+          now,
+        ),
       });
-
-      yield* eventStore.append({
-        type: "thread.message-sent",
-        eventId: EventId.makeUnsafe("evt-empty-4"),
-        aggregateKind: "thread",
-        aggregateId: ThreadId.makeUnsafe("thread-empty"),
-        occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-empty-4"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-empty-4"),
-        metadata: {},
-        payload: {
-          threadId: ThreadId.makeUnsafe("thread-empty"),
-          messageId: MessageId.makeUnsafe("assistant-empty"),
-          role: "assistant",
-          text: " world",
-          turnId: null,
-          streaming: true,
-          createdAt: now,
-          updatedAt: now,
-        },
-      });
-
-      yield* eventStore.append({
-        type: "thread.message-sent",
-        eventId: EventId.makeUnsafe("evt-empty-5"),
-        aggregateKind: "thread",
-        aggregateId: ThreadId.makeUnsafe("thread-empty"),
-        occurredAt: now,
-        commandId: CommandId.makeUnsafe("cmd-empty-5"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-empty-5"),
-        metadata: {},
-        payload: {
-          threadId: ThreadId.makeUnsafe("thread-empty"),
-          messageId: MessageId.makeUnsafe("assistant-empty"),
-          role: "assistant",
-          text: "",
-          turnId: null,
-          streaming: false,
-          createdAt: now,
-          updatedAt: now,
-        },
-      });
-
       yield* projectionPipeline.bootstrap;
+      const cursorsBefore = yield* readCursors;
+      assert.isAbove(cursorsBefore.length, 1);
 
-      const messageRows = yield* sql<{ readonly text: string; readonly isStreaming: unknown }>`
-        SELECT
-          text,
-          is_streaming AS "isStreaming"
-        FROM projection_thread_messages
-        WHERE message_id = 'assistant-empty'
-      `;
-      assert.equal(messageRows.length, 1);
-      assert.equal(messageRows[0]?.text, "Hello world");
-      assert.isFalse(Boolean(messageRows[0]?.isStreaming));
+      yield* projectionPipeline.projectEvent(olderEvent);
+
+      assert.deepEqual(yield* readCursors, cursorsBefore);
     }),
   );
 
@@ -3585,100 +4067,109 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
 
         yield* appendAndProject({
           type: "project.created",
-          eventId: EventId.makeUnsafe("evt-conflict-1"),
-          aggregateKind: "project",
-          aggregateId: ProjectId.makeUnsafe("project-conflict"),
-          occurredAt: "2026-02-26T13:00:00.000Z",
-          commandId: CommandId.makeUnsafe("cmd-conflict-1"),
-          causationEventId: null,
-          correlationId: CorrelationId.makeUnsafe("cmd-conflict-1"),
-          metadata: {},
-          payload: {
-            projectId: ProjectId.makeUnsafe("project-conflict"),
-            title: "Project Conflict",
-            workspaceRoot: "/tmp/project-conflict",
-            defaultModelSelection: null,
-            scripts: [],
-            createdAt: "2026-02-26T13:00:00.000Z",
-            updatedAt: "2026-02-26T13:00:00.000Z",
-          },
+          ...envelope("evt-conflict-1", "cmd-conflict-1"),
+          ...projectCreated(
+            ProjectId.makeUnsafe("project-conflict"),
+            "Project Conflict",
+            "/tmp/project-conflict",
+            "2026-02-26T13:00:00.000Z",
+          ),
         });
 
         yield* appendAndProject({
           type: "thread.created",
-          eventId: EventId.makeUnsafe("evt-conflict-2"),
-          aggregateKind: "thread",
-          aggregateId: ThreadId.makeUnsafe("thread-conflict"),
-          occurredAt: "2026-02-26T13:00:01.000Z",
-          commandId: CommandId.makeUnsafe("cmd-conflict-2"),
-          causationEventId: null,
-          correlationId: CorrelationId.makeUnsafe("cmd-conflict-2"),
-          metadata: {},
-          payload: {
-            threadId: ThreadId.makeUnsafe("thread-conflict"),
-            projectId: ProjectId.makeUnsafe("project-conflict"),
-            title: "Thread Conflict",
-            modelSelection: {
-              provider: "codex",
-              model: "gpt-5-codex",
-            },
-            runtimeMode: "full-access",
-            branch: null,
-            worktreePath: null,
-            createdAt: "2026-02-26T13:00:01.000Z",
-            updatedAt: "2026-02-26T13:00:01.000Z",
-          },
+          ...envelope("evt-conflict-2", "cmd-conflict-2"),
+          ...threadCreated(
+            ThreadId.makeUnsafe("thread-conflict"),
+            ProjectId.makeUnsafe("project-conflict"),
+            "Thread Conflict",
+            { provider: "codex", model: "gpt-5-codex" },
+            "2026-02-26T13:00:01.000Z",
+          ),
         });
+
+        for (const commandId of [
+          "agent:probe:interrupt",
+          "agent-recovery:probe",
+          "unknown-interrupt",
+        ]) {
+          yield* appendAndProject({
+            type: "thread.turn-interrupt-requested",
+            ...envelope(`evt-neutral-${commandId}`, commandId),
+            aggregateKind: "thread",
+            aggregateId: ThreadId.makeUnsafe("thread-conflict"),
+            occurredAt: "2026-02-26T13:00:02.000Z",
+            payload: {
+              threadId: ThreadId.makeUnsafe("thread-conflict"),
+              turnId: TurnId.makeUnsafe("turn-interrupted"),
+              createdAt: "2026-02-26T13:00:02.000Z",
+            },
+          });
+        }
+        assert.deepEqual(
+          yield* sql`SELECT kind FROM projection_thread_activities WHERE thread_id = 'thread-conflict'`,
+          [],
+        );
 
         yield* appendAndProject({
           type: "thread.turn-interrupt-requested",
-          eventId: EventId.makeUnsafe("evt-conflict-3"),
+          ...envelope("evt-conflict-3", "cmd-conflict-3"),
           aggregateKind: "thread",
           aggregateId: ThreadId.makeUnsafe("thread-conflict"),
           occurredAt: "2026-02-26T13:00:02.000Z",
-          commandId: CommandId.makeUnsafe("cmd-conflict-3"),
-          causationEventId: null,
-          correlationId: CorrelationId.makeUnsafe("cmd-conflict-3"),
-          metadata: {},
           payload: {
             threadId: ThreadId.makeUnsafe("thread-conflict"),
             turnId: TurnId.makeUnsafe("turn-interrupted"),
+            requestedBy: "user",
             createdAt: "2026-02-26T13:00:02.000Z",
           },
         });
 
+        const stopRows = yield* sql<{
+          readonly turnId: string;
+          readonly kind: string;
+          readonly payload: string;
+        }>`
+          SELECT turn_id AS "turnId", kind, payload_json AS payload FROM projection_thread_activities
+          WHERE thread_id = 'thread-conflict'
+        `;
+        assert.deepEqual(
+          stopRows.map(({ turnId, kind, payload }) => ({
+            turnId,
+            kind,
+            payload: JSON.parse(payload),
+          })),
+          [
+            {
+              turnId: "turn-interrupted",
+              kind: "turn.stop-requested",
+              payload: { requestedBy: "user" },
+            },
+          ],
+        );
+
         yield* appendAndProject({
           type: "thread.message-sent",
-          eventId: EventId.makeUnsafe("evt-conflict-4"),
+          ...envelope("evt-conflict-4", "cmd-conflict-4"),
           aggregateKind: "thread",
           aggregateId: ThreadId.makeUnsafe("thread-conflict"),
           occurredAt: "2026-02-26T13:00:03.000Z",
-          commandId: CommandId.makeUnsafe("cmd-conflict-4"),
-          causationEventId: null,
-          correlationId: CorrelationId.makeUnsafe("cmd-conflict-4"),
-          metadata: {},
-          payload: {
-            threadId: ThreadId.makeUnsafe("thread-conflict"),
-            messageId: MessageId.makeUnsafe("assistant-conflict"),
-            role: "assistant",
-            text: "done",
-            turnId: TurnId.makeUnsafe("turn-completed"),
-            streaming: false,
-            createdAt: "2026-02-26T13:00:03.000Z",
-            updatedAt: "2026-02-26T13:00:03.000Z",
-          },
+          payload: messagePayload(
+            ThreadId.makeUnsafe("thread-conflict"),
+            MessageId.makeUnsafe("assistant-conflict"),
+            "assistant",
+            "done",
+            "2026-02-26T13:00:03.000Z",
+            { turnId: TurnId.makeUnsafe("turn-completed") },
+          ),
         });
 
         yield* appendAndProject({
           type: "thread.turn-diff-completed",
-          eventId: EventId.makeUnsafe("evt-conflict-5"),
+          ...envelope("evt-conflict-5", "cmd-conflict-5"),
           aggregateKind: "thread",
           aggregateId: ThreadId.makeUnsafe("thread-conflict"),
           occurredAt: "2026-02-26T13:00:04.000Z",
-          commandId: CommandId.makeUnsafe("cmd-conflict-5"),
-          causationEventId: null,
-          correlationId: CorrelationId.makeUnsafe("cmd-conflict-5"),
-          metadata: {},
           payload: {
             threadId: ThreadId.makeUnsafe("thread-conflict"),
             turnId: TurnId.makeUnsafe("turn-completed"),
@@ -3713,7 +4204,11 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
           requested_at ASC
       `;
         assert.deepEqual(turnRows, [
-          { turnId: "turn-completed", checkpointTurnCount: 1, status: "completed" },
+          {
+            turnId: "turn-completed",
+            checkpointTurnCount: 1,
+            status: "completed",
+          },
         ]);
       }),
   );
@@ -3727,61 +4222,33 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
 
       yield* appendAndProject({
         type: "project.created",
-        eventId: EventId.makeUnsafe("evt-revert-1"),
-        aggregateKind: "project",
-        aggregateId: ProjectId.makeUnsafe("project-revert"),
-        occurredAt: "2026-02-26T12:00:00.000Z",
-        commandId: CommandId.makeUnsafe("cmd-revert-1"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-revert-1"),
-        metadata: {},
-        payload: {
-          projectId: ProjectId.makeUnsafe("project-revert"),
-          title: "Project Revert",
-          workspaceRoot: "/tmp/project-revert",
-          defaultModelSelection: null,
-          scripts: [],
-          createdAt: "2026-02-26T12:00:00.000Z",
-          updatedAt: "2026-02-26T12:00:00.000Z",
-        },
+        ...envelope("evt-revert-1", "cmd-revert-1"),
+        ...projectCreated(
+          ProjectId.makeUnsafe("project-revert"),
+          "Project Revert",
+          "/tmp/project-revert",
+          "2026-02-26T12:00:00.000Z",
+        ),
       });
 
       yield* appendAndProject({
         type: "thread.created",
-        eventId: EventId.makeUnsafe("evt-revert-2"),
-        aggregateKind: "thread",
-        aggregateId: ThreadId.makeUnsafe("thread-revert"),
-        occurredAt: "2026-02-26T12:00:01.000Z",
-        commandId: CommandId.makeUnsafe("cmd-revert-2"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-revert-2"),
-        metadata: {},
-        payload: {
-          threadId: ThreadId.makeUnsafe("thread-revert"),
-          projectId: ProjectId.makeUnsafe("project-revert"),
-          title: "Thread Revert",
-          modelSelection: {
-            provider: "codex",
-            model: "gpt-5-codex",
-          },
-          runtimeMode: "full-access",
-          branch: null,
-          worktreePath: null,
-          createdAt: "2026-02-26T12:00:01.000Z",
-          updatedAt: "2026-02-26T12:00:01.000Z",
-        },
+        ...envelope("evt-revert-2", "cmd-revert-2"),
+        ...threadCreated(
+          ThreadId.makeUnsafe("thread-revert"),
+          ProjectId.makeUnsafe("project-revert"),
+          "Thread Revert",
+          { provider: "codex", model: "gpt-5-codex" },
+          "2026-02-26T12:00:01.000Z",
+        ),
       });
 
       yield* appendAndProject({
         type: "thread.turn-diff-completed",
-        eventId: EventId.makeUnsafe("evt-revert-3"),
+        ...envelope("evt-revert-3", "cmd-revert-3"),
         aggregateKind: "thread",
         aggregateId: ThreadId.makeUnsafe("thread-revert"),
         occurredAt: "2026-02-26T12:00:02.000Z",
-        commandId: CommandId.makeUnsafe("cmd-revert-3"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-revert-3"),
-        metadata: {},
         payload: {
           threadId: ThreadId.makeUnsafe("thread-revert"),
           turnId: TurnId.makeUnsafe("turn-1"),
@@ -3798,36 +4265,26 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
 
       yield* appendAndProject({
         type: "thread.message-sent",
-        eventId: EventId.makeUnsafe("evt-revert-4"),
+        ...envelope("evt-revert-4", "cmd-revert-4"),
         aggregateKind: "thread",
         aggregateId: ThreadId.makeUnsafe("thread-revert"),
         occurredAt: "2026-02-26T12:00:02.100Z",
-        commandId: CommandId.makeUnsafe("cmd-revert-4"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-revert-4"),
-        metadata: {},
-        payload: {
-          threadId: ThreadId.makeUnsafe("thread-revert"),
-          messageId: MessageId.makeUnsafe("assistant-keep"),
-          role: "assistant",
-          text: "kept",
-          turnId: TurnId.makeUnsafe("turn-1"),
-          streaming: false,
-          createdAt: "2026-02-26T12:00:02.100Z",
-          updatedAt: "2026-02-26T12:00:02.100Z",
-        },
+        payload: messagePayload(
+          ThreadId.makeUnsafe("thread-revert"),
+          MessageId.makeUnsafe("assistant-keep"),
+          "assistant",
+          "kept",
+          "2026-02-26T12:00:02.100Z",
+          { turnId: TurnId.makeUnsafe("turn-1") },
+        ),
       });
 
       yield* appendAndProject({
         type: "thread.turn-diff-completed",
-        eventId: EventId.makeUnsafe("evt-revert-5"),
+        ...envelope("evt-revert-5", "cmd-revert-5"),
         aggregateKind: "thread",
         aggregateId: ThreadId.makeUnsafe("thread-revert"),
         occurredAt: "2026-02-26T12:00:03.000Z",
-        commandId: CommandId.makeUnsafe("cmd-revert-5"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-revert-5"),
-        metadata: {},
         payload: {
           threadId: ThreadId.makeUnsafe("thread-revert"),
           turnId: TurnId.makeUnsafe("turn-2"),
@@ -3844,58 +4301,42 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
 
       yield* appendAndProject({
         type: "thread.message-sent",
-        eventId: EventId.makeUnsafe("evt-revert-6"),
+        ...envelope("evt-revert-6", "cmd-revert-6"),
         aggregateKind: "thread",
         aggregateId: ThreadId.makeUnsafe("thread-revert"),
         occurredAt: "2026-02-26T12:00:03.050Z",
-        commandId: CommandId.makeUnsafe("cmd-revert-6"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-revert-6"),
-        metadata: {},
-        payload: {
-          threadId: ThreadId.makeUnsafe("thread-revert"),
-          messageId: MessageId.makeUnsafe("user-remove"),
-          role: "user",
-          text: "removed",
-          turnId: TurnId.makeUnsafe("turn-2"),
-          streaming: false,
-          createdAt: "2026-02-26T12:00:03.050Z",
-          updatedAt: "2026-02-26T12:00:03.050Z",
-        },
+        payload: messagePayload(
+          ThreadId.makeUnsafe("thread-revert"),
+          MessageId.makeUnsafe("user-remove"),
+          "user",
+          "removed",
+          "2026-02-26T12:00:03.050Z",
+          { turnId: TurnId.makeUnsafe("turn-2") },
+        ),
       });
 
       yield* appendAndProject({
         type: "thread.message-sent",
-        eventId: EventId.makeUnsafe("evt-revert-7"),
+        ...envelope("evt-revert-7", "cmd-revert-7"),
         aggregateKind: "thread",
         aggregateId: ThreadId.makeUnsafe("thread-revert"),
         occurredAt: "2026-02-26T12:00:03.100Z",
-        commandId: CommandId.makeUnsafe("cmd-revert-7"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-revert-7"),
-        metadata: {},
-        payload: {
-          threadId: ThreadId.makeUnsafe("thread-revert"),
-          messageId: MessageId.makeUnsafe("assistant-remove"),
-          role: "assistant",
-          text: "removed",
-          turnId: TurnId.makeUnsafe("turn-2"),
-          streaming: false,
-          createdAt: "2026-02-26T12:00:03.100Z",
-          updatedAt: "2026-02-26T12:00:03.100Z",
-        },
+        payload: messagePayload(
+          ThreadId.makeUnsafe("thread-revert"),
+          MessageId.makeUnsafe("assistant-remove"),
+          "assistant",
+          "removed",
+          "2026-02-26T12:00:03.100Z",
+          { turnId: TurnId.makeUnsafe("turn-2") },
+        ),
       });
 
       yield* appendAndProject({
         type: "thread.reverted",
-        eventId: EventId.makeUnsafe("evt-revert-8"),
+        ...envelope("evt-revert-8", "cmd-revert-8"),
         aggregateKind: "thread",
         aggregateId: ThreadId.makeUnsafe("thread-revert"),
         occurredAt: "2026-02-26T12:00:04.000Z",
-        commandId: CommandId.makeUnsafe("cmd-revert-8"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-revert-8"),
-        metadata: {},
         payload: {
           threadId: ThreadId.makeUnsafe("thread-revert"),
           turnCount: 1,
@@ -3953,14 +4394,10 @@ it.effect("restores pending turn-start metadata across projection pipeline resta
 
       yield* eventStore.append({
         type: "thread.turn-start-requested",
-        eventId: EventId.makeUnsafe("evt-restart-1"),
+        ...envelope("evt-restart-1", "cmd-restart-1"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: turnStartedAt,
-        commandId: CommandId.makeUnsafe("cmd-restart-1"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-restart-1"),
-        metadata: {},
         payload: {
           threadId,
           messageId,
@@ -3983,20 +4420,17 @@ it.effect("restores pending turn-start metadata across projection pipeline resta
 
       yield* eventStore.append({
         type: "thread.session-set",
-        eventId: EventId.makeUnsafe("evt-restart-2"),
+        ...envelope("evt-restart-2", "cmd-restart-2"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: sessionSetAt,
-        commandId: CommandId.makeUnsafe("cmd-restart-2"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-restart-2"),
-        metadata: {},
         payload: {
           threadId,
           session: {
             threadId,
             status: "running",
             providerName: "codex",
+            providerInstanceId: "codex",
             runtimeMode: "approval-required",
             activeTurnId: turnId,
             lastError: null,
@@ -4070,6 +4504,7 @@ const engineLayer = it.layer(
         prefix: "synara-projection-pipeline-engine-dispatch-",
       }),
     ),
+    Layer.provideMerge(ServerSettingsService.layerTest()),
     Layer.provideMerge(NodeServices.layer),
   ),
 );
@@ -4094,7 +4529,10 @@ engineLayer("OrchestrationProjectionPipeline via engine dispatch", (it) => {
         createdAt,
       });
 
-      const projectRows = yield* sql<{ readonly title: string; readonly scriptsJson: string }>`
+      const projectRows = yield* sql<{
+        readonly title: string;
+        readonly scriptsJson: string;
+      }>`
         SELECT
           title,
           scripts_json AS "scriptsJson"
@@ -4103,7 +4541,9 @@ engineLayer("OrchestrationProjectionPipeline via engine dispatch", (it) => {
       `;
       assert.deepEqual(projectRows, [{ title: "Live Project", scriptsJson: "[]" }]);
 
-      const projectorRows = yield* sql<{ readonly lastAppliedSequence: number }>`
+      const projectorRows = yield* sql<{
+        readonly lastAppliedSequence: number;
+      }>`
         SELECT
           last_applied_sequence AS "lastAppliedSequence"
         FROM projection_state
@@ -4135,7 +4575,10 @@ engineLayer("OrchestrationProjectionPipeline via engine dispatch", (it) => {
         { projector: "projection.projects", lastAppliedSequence: 1 },
         { projector: "projection.thread-activities", lastAppliedSequence: 1 },
         { projector: "projection.thread-messages", lastAppliedSequence: 1 },
-        { projector: "projection.thread-proposed-plans", lastAppliedSequence: 1 },
+        {
+          projector: "projection.thread-proposed-plans",
+          lastAppliedSequence: 1,
+        },
         { projector: "projection.thread-sessions", lastAppliedSequence: 1 },
         { projector: "projection.threads", lastAppliedSequence: 1 },
       ]);
@@ -4197,7 +4640,7 @@ engineLayer("OrchestrationProjectionPipeline via engine dispatch", (it) => {
         {
           scriptsJson:
             '[{"id":"script-1","name":"Build","command":"bun run build","icon":"build","runOnWorktreeCreate":false}]',
-          defaultModelSelection: '{"provider":"codex","model":"gpt-5"}',
+          defaultModelSelection: '{"provider":"codex","instanceId":"codex","model":"gpt-5"}',
           isPinned: 1,
         },
       ]);
@@ -4218,7 +4661,11 @@ engineLayer("OrchestrationProjectionPipeline via engine dispatch", (it) => {
         projectId,
         title: "Routed telemetry",
         workspaceRoot: "/tmp/project-routed-telemetry",
-        defaultModelSelection: { provider: "codex", model: "gpt-5-codex" },
+        defaultModelSelection: {
+          provider: "codex",
+          instanceId: "codex",
+          model: "gpt-5-codex",
+        },
         createdAt,
       });
       yield* engine.dispatch({
@@ -4297,14 +4744,10 @@ it.layer(
 
       yield* eventStore.append({
         type: "thread.turn-start-requested",
-        eventId: EventId.makeUnsafe("evt-turn-finish-1"),
+        ...envelope("evt-turn-finish-1", "cmd-turn-finish-1"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: startedAt,
-        commandId: CommandId.makeUnsafe("cmd-turn-finish-1"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-turn-finish-1"),
-        metadata: {},
         payload: {
           threadId,
           messageId: MessageId.makeUnsafe("message-turn-finish"),
@@ -4315,38 +4758,19 @@ it.layer(
 
       yield* eventStore.append({
         type: "thread.session-set",
-        eventId: EventId.makeUnsafe("evt-turn-finish-2"),
+        ...envelope("evt-turn-finish-2", "cmd-turn-finish-2"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: startedAt,
-        commandId: CommandId.makeUnsafe("cmd-turn-finish-2"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-turn-finish-2"),
-        metadata: {},
-        payload: {
-          threadId,
-          session: {
-            threadId,
-            status: "running",
-            providerName: "codex",
-            runtimeMode: "full-access",
-            activeTurnId: turnId,
-            lastError: null,
-            updatedAt: startedAt,
-          },
-        },
+        payload: { threadId, session: codexSession(threadId, "running", turnId, startedAt) },
       });
 
       yield* eventStore.append({
         type: "thread.message-sent",
-        eventId: EventId.makeUnsafe("evt-turn-finish-3"),
+        ...envelope("evt-turn-finish-3", "cmd-turn-finish-3"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: assistantCompletedAt,
-        commandId: CommandId.makeUnsafe("cmd-turn-finish-3"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-turn-finish-3"),
-        metadata: {},
         payload: {
           threadId,
           messageId: MessageId.makeUnsafe("assistant-turn-finish"),
@@ -4384,26 +4808,11 @@ it.layer(
 
       yield* eventStore.append({
         type: "thread.session-set",
-        eventId: EventId.makeUnsafe("evt-turn-finish-4"),
+        ...envelope("evt-turn-finish-4", "cmd-turn-finish-4"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: turnFinishedAt,
-        commandId: CommandId.makeUnsafe("cmd-turn-finish-4"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-turn-finish-4"),
-        metadata: {},
-        payload: {
-          threadId,
-          session: {
-            threadId,
-            status: "ready",
-            providerName: "codex",
-            runtimeMode: "full-access",
-            activeTurnId: null,
-            lastError: null,
-            updatedAt: turnFinishedAt,
-          },
-        },
+        payload: { threadId, session: codexSession(threadId, "ready", null, turnFinishedAt) },
       });
 
       yield* projectionPipeline.bootstrap;
@@ -4486,26 +4895,14 @@ it.layer(
 
         yield* eventStore.append({
           type: "thread.session-set",
-          eventId: EventId.makeUnsafe(`evt-session-settlement-${scenario.key}-running`),
+          ...envelope(
+            `evt-session-settlement-${scenario.key}-running`,
+            `cmd-session-settlement-${scenario.key}-running`,
+          ),
           aggregateKind: "thread",
           aggregateId: threadId,
           occurredAt: startedAt,
-          commandId: CommandId.makeUnsafe(`cmd-session-settlement-${scenario.key}-running`),
-          causationEventId: null,
-          correlationId: CorrelationId.makeUnsafe(`cmd-session-settlement-${scenario.key}-running`),
-          metadata: {},
-          payload: {
-            threadId,
-            session: {
-              threadId,
-              status: "running",
-              providerName: "codex",
-              runtimeMode: "full-access",
-              activeTurnId: turnId,
-              lastError: null,
-              updatedAt: startedAt,
-            },
-          },
+          payload: { threadId, session: codexSession(threadId, "running", turnId, startedAt) },
         });
 
         yield* eventStore.append({
@@ -4522,15 +4919,13 @@ it.layer(
           metadata: {},
           payload: {
             threadId,
-            session: {
+            session: codexSession(
               threadId,
-              status: scenario.status,
-              providerName: "codex",
-              runtimeMode: "full-access",
-              activeTurnId: scenario.retainsActiveTurn ? turnId : null,
-              lastError: scenario.status === "error" ? "provider crashed" : null,
-              updatedAt: settledAt,
-            },
+              scenario.status,
+              scenario.retainsActiveTurn ? turnId : null,
+              settledAt,
+              scenario.status === "error" ? "provider crashed" : null,
+            ),
           },
         });
       }
@@ -4561,6 +4956,131 @@ it.layer(
     }),
   );
 
+  it.effect("keeps an interrupted turn interrupted when its checkpoint lands afterwards", () =>
+    Effect.gen(function* () {
+      const eventStore = yield* OrchestrationEventStore;
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.makeUnsafe("thread-interrupted-checkpoint");
+      const turnId = TurnId.makeUnsafe("turn-interrupted-checkpoint");
+      const session = (status: "running" | "interrupted", updatedAt: string) => ({
+        threadId,
+        session: {
+          threadId,
+          status,
+          providerName: "claudeAgent",
+          providerInstanceId: "claudeAgent",
+          runtimeMode: "full-access" as const,
+          activeTurnId: status === "running" ? turnId : null,
+          lastError: null,
+          updatedAt,
+        },
+      });
+      const base = (key: string, occurredAt: string) => ({
+        eventId: EventId.makeUnsafe(`evt-interrupted-checkpoint-${key}`),
+        aggregateKind: "thread" as const,
+        aggregateId: threadId,
+        occurredAt,
+        commandId: CommandId.makeUnsafe(`cmd-interrupted-checkpoint-${key}`),
+        causationEventId: null,
+        correlationId: CorrelationId.makeUnsafe(`cmd-interrupted-checkpoint-${key}`),
+        metadata: {},
+      });
+
+      yield* eventStore.append({
+        ...base("running", "2026-10-09T19:55:36.172Z"),
+        type: "thread.session-set",
+        payload: session("running", "2026-10-09T19:55:36.172Z"),
+      });
+      yield* eventStore.append({
+        ...base("interrupted", "2026-10-09T19:55:51.826Z"),
+        type: "thread.session-set",
+        payload: session("interrupted", "2026-10-09T19:55:51.826Z"),
+      });
+      yield* eventStore.append({
+        ...base("diff", "2026-10-09T19:55:51.826Z"),
+        type: "thread.turn-diff-completed",
+        payload: {
+          threadId,
+          turnId,
+          checkpointTurnCount: 1,
+          checkpointRef: CheckpointRef.makeUnsafe("refs/synara/checkpoints/interrupted/turn/1"),
+          status: "missing",
+          files: [],
+          assistantMessageId: null,
+          completedAt: "2026-10-09T19:55:51.826Z",
+        },
+      });
+
+      yield* projectionPipeline.bootstrap;
+
+      const rows = yield* sql<{
+        readonly state: string;
+        readonly startedAt: string | null;
+        readonly completedAt: string | null;
+        readonly checkpointTurnCount: number | null;
+      }>`
+        SELECT
+          state,
+          started_at AS "startedAt",
+          completed_at AS "completedAt",
+          checkpoint_turn_count AS "checkpointTurnCount"
+        FROM projection_turns
+        WHERE thread_id = ${threadId}
+          AND turn_id = ${turnId}
+      `;
+      assert.deepEqual(rows, [
+        {
+          state: "interrupted",
+          startedAt: "2026-10-09T19:55:36.172Z",
+          completedAt: "2026-10-09T19:55:51.826Z",
+          checkpointTurnCount: 1,
+        },
+      ]);
+    }),
+  );
+
+  it.effect(
+    "reopens an interrupted turn's completion timestamp when live ownership is restored",
+    () =>
+      Effect.gen(function* () {
+        const eventStore = yield* OrchestrationEventStore;
+        const projectionPipeline = yield* OrchestrationProjectionPipeline;
+        const sql = yield* SqlClient.SqlClient;
+        const threadId = ThreadId.makeUnsafe("thread-live-realignment");
+        const turnId = TurnId.makeUnsafe("turn-live-realignment");
+        const append = makeScenarioAppender(
+          makeAppendAndProject(eventStore, projectionPipeline),
+          "live-realignment",
+        );
+        for (const [index, status] of (["running", "interrupted", "running"] as const).entries()) {
+          const updatedAt = `2026-09-11T20:0${index}:00.000Z`;
+          yield* append({
+            type: "thread.session-set",
+            aggregateKind: "thread",
+            aggregateId: threadId,
+            occurredAt: updatedAt,
+            payload: {
+              threadId,
+              session: {
+                threadId,
+                status,
+                providerName: "codex",
+                runtimeMode: "full-access",
+                activeTurnId: status === "running" ? turnId : null,
+                lastError: null,
+                updatedAt,
+              },
+            },
+          });
+        }
+        assert.deepEqual(
+          yield* sql`SELECT state, completed_at AS "completedAt", started_at AS "startedAt" FROM projection_turns WHERE thread_id = ${threadId}`,
+          [{ state: "running", completedAt: null, startedAt: "2026-09-11T20:00:00.000Z" }],
+        );
+      }),
+  );
+
   it.effect("projects steer dispatch mode onto the triggering user message", () =>
     Effect.gen(function* () {
       const eventStore = yield* OrchestrationEventStore;
@@ -4572,14 +5092,10 @@ it.layer(
 
       yield* eventStore.append({
         type: "thread.message-sent",
-        eventId: EventId.makeUnsafe("evt-steer-chip-1"),
+        ...envelope("evt-steer-chip-1", "cmd-steer-chip-1"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: createdAt,
-        commandId: CommandId.makeUnsafe("cmd-steer-chip-1"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-steer-chip-1"),
-        metadata: {},
         payload: {
           threadId,
           messageId,
@@ -4602,94 +5118,6 @@ it.layer(
       `;
 
       assert.deepEqual(rows, [{ dispatchMode: "steer" }]);
-    }),
-  );
-
-  it.effect("projects the automation dispatch origin onto the triggering user message", () =>
-    Effect.gen(function* () {
-      const eventStore = yield* OrchestrationEventStore;
-      const projectionPipeline = yield* OrchestrationProjectionPipeline;
-      const sql = yield* SqlClient.SqlClient;
-      const threadId = ThreadId.makeUnsafe("thread-automation-chip");
-      const messageId = MessageId.makeUnsafe("message-automation-chip");
-      const createdAt = "2026-02-27T11:05:00.000Z";
-
-      yield* eventStore.append({
-        type: "thread.message-sent",
-        eventId: EventId.makeUnsafe("evt-automation-chip-1"),
-        aggregateKind: "thread",
-        aggregateId: threadId,
-        occurredAt: createdAt,
-        commandId: CommandId.makeUnsafe("cmd-automation-chip-1"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-automation-chip-1"),
-        metadata: {},
-        payload: {
-          threadId,
-          messageId,
-          role: "user",
-          text: "run the nightly review",
-          dispatchOrigin: "automation",
-          turnId: null,
-          streaming: false,
-          createdAt,
-          updatedAt: createdAt,
-        },
-      });
-
-      yield* projectionPipeline.bootstrap;
-
-      const rows = yield* sql<{ readonly dispatchOrigin: string | null }>`
-        SELECT dispatch_origin AS "dispatchOrigin"
-        FROM projection_thread_messages
-        WHERE message_id = ${messageId}
-      `;
-
-      assert.deepEqual(rows, [{ dispatchOrigin: "automation" }]);
-    }),
-  );
-
-  it.effect("projects the agent dispatch origin onto the triggering user message", () =>
-    Effect.gen(function* () {
-      const eventStore = yield* OrchestrationEventStore;
-      const projectionPipeline = yield* OrchestrationProjectionPipeline;
-      const sql = yield* SqlClient.SqlClient;
-      const threadId = ThreadId.makeUnsafe("thread-agent-chip");
-      const messageId = MessageId.makeUnsafe("message-agent-chip");
-      const createdAt = "2026-02-27T11:06:00.000Z";
-
-      yield* eventStore.append({
-        type: "thread.message-sent",
-        eventId: EventId.makeUnsafe("evt-agent-chip-1"),
-        aggregateKind: "thread",
-        aggregateId: threadId,
-        occurredAt: createdAt,
-        commandId: CommandId.makeUnsafe("cmd-agent-chip-1"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-agent-chip-1"),
-        metadata: {},
-        payload: {
-          threadId,
-          messageId,
-          role: "user",
-          text: "status check from the coordinating agent",
-          dispatchOrigin: "agent",
-          turnId: null,
-          streaming: false,
-          createdAt,
-          updatedAt: createdAt,
-        },
-      });
-
-      yield* projectionPipeline.bootstrap;
-
-      const rows = yield* sql<{ readonly dispatchOrigin: string | null }>`
-        SELECT dispatch_origin AS "dispatchOrigin"
-        FROM projection_thread_messages
-        WHERE message_id = ${messageId}
-      `;
-
-      assert.deepEqual(rows, [{ dispatchOrigin: "agent" }]);
     }),
   );
 
@@ -4810,14 +5238,10 @@ it.layer(
 
       yield* eventStore.append({
         type: "thread.conversation-rolled-back",
-        eventId: EventId.makeUnsafe("evt-managed-rebuild-rollback"),
+        ...envelope("evt-managed-rebuild-rollback", "cmd-managed-rebuild-rollback"),
         aggregateKind: "thread",
         aggregateId: threadId,
         occurredAt: "2020-07-14T14:00:05.000Z",
-        commandId: CommandId.makeUnsafe("cmd-managed-rebuild-rollback"),
-        causationEventId: null,
-        correlationId: CorrelationId.makeUnsafe("cmd-managed-rebuild-rollback"),
-        metadata: {},
         payload: {
           threadId,
           messageId: prunedMessageId,
@@ -4839,7 +5263,9 @@ it.layer(
         retainedLegacyPath,
         prunedLegacyPath,
       ]) {
-        yield* fileSystem.makeDirectory(path.dirname(filePath), { recursive: true });
+        yield* fileSystem.makeDirectory(path.dirname(filePath), {
+          recursive: true,
+        });
         yield* fileSystem.writeFileString(filePath, "data");
       }
 
@@ -4860,7 +5286,10 @@ it.layer(
       `;
       assert.deepStrictEqual(messages, [{ messageId: retainedMessageId }]);
 
-      const blobs = yield* sql<{ readonly attachmentId: string; readonly state: string }>`
+      const blobs = yield* sql<{
+        readonly attachmentId: string;
+        readonly state: string;
+      }>`
         SELECT attachment_id AS "attachmentId", state
         FROM managed_attachment_blobs
         WHERE owner_thread_id = ${threadId}
@@ -4884,7 +5313,9 @@ it.layer(
         { attachmentId: prunedAttachmentId, reason: "projection-pruned" },
       ]);
 
-      const projectorState = yield* sql<{ readonly lastAppliedSequence: number }>`
+      const projectorState = yield* sql<{
+        readonly lastAppliedSequence: number;
+      }>`
         SELECT last_applied_sequence AS "lastAppliedSequence"
         FROM projection_state
         WHERE projector = ${ORCHESTRATION_PROJECTOR_NAMES.threadMessages}
@@ -4911,3 +5342,416 @@ it.layer(
     }),
   );
 });
+
+it.layer(makeProjectionPipelinePrefixedTestLayer("synara-projection-interleaved-summary-"))(
+  "hot shell summaries and legacy replay",
+  (it) => {
+    it.effect(
+      "commits shell recency and actionable plans before publication and replays legacy summary lag",
+      () =>
+        Effect.gen(function* () {
+          const pipeline = yield* OrchestrationProjectionPipeline;
+          const eventStore = yield* OrchestrationEventStore;
+          const sql = yield* SqlClient.SqlClient;
+          const projectId = ProjectId.makeUnsafe("committed-summary-project");
+          const threadId = ThreadId.makeUnsafe("committed-summary-thread");
+          const at = "2026-10-01T11:00:00.000Z";
+          const append = makeScenarioAppender(
+            makeAppendAndProject(eventStore, pipeline),
+            "committed-summary-seed",
+          );
+          yield* append({
+            type: "project.created",
+            ...projectCreated(projectId, "Committed summary", "/tmp/committed-summary", at),
+          });
+          yield* append({
+            type: "thread.created",
+            ...threadCreated(
+              threadId,
+              projectId,
+              "Summary",
+              { provider: "codex", model: "gpt-5" },
+              at,
+            ),
+          });
+          const seedSequence = yield* eventStore.getHighWaterSequence();
+          const message = yield* eventStore.append({
+            type: "thread.message-sent",
+            eventId: EventId.makeUnsafe("committed-summary-message"),
+            commandId: CommandId.makeUnsafe("committed-summary-message"),
+            correlationId: null,
+            causationEventId: null,
+            metadata: {},
+            aggregateKind: "thread",
+            aggregateId: threadId,
+            occurredAt: at,
+            payload: {
+              threadId,
+              messageId: MessageId.makeUnsafe("committed-summary-message"),
+              role: "user",
+              dispatchOrigin: "user",
+              text: "Human request",
+              turnId: null,
+              streaming: false,
+              createdAt: at,
+              updatedAt: at,
+            },
+          });
+          const plan = yield* eventStore.append({
+            type: "thread.proposed-plan-upserted",
+            eventId: EventId.makeUnsafe("committed-summary-plan"),
+            commandId: CommandId.makeUnsafe("committed-summary-plan"),
+            correlationId: null,
+            causationEventId: null,
+            metadata: {},
+            aggregateKind: "thread",
+            aggregateId: threadId,
+            occurredAt: at,
+            payload: {
+              threadId,
+              proposedPlan: {
+                id: "committed-summary-plan",
+                turnId: null,
+                planMarkdown: "Implement the request",
+                implementedAt: null,
+                implementationThreadId: null,
+                createdAt: at,
+                updatedAt: at,
+              },
+            },
+          });
+          for (const event of [message, plan])
+            yield* sql.withTransaction(pipeline.projectHotEventInCurrentTransaction(event));
+          const summary = () => sql<{
+            userAt: string | null;
+            humanAt: string | null;
+            actionable: number;
+          }>`
+          SELECT latest_user_message_at AS "userAt", latest_human_message_at AS "humanAt",
+            has_actionable_proposed_plan AS actionable FROM projection_threads WHERE thread_id = ${threadId}
+        `;
+          const expected = [{ userAt: at, humanAt: at, actionable: 1 }];
+          assert.deepStrictEqual(yield* summary(), expected);
+          yield* sql`UPDATE projection_threads SET latest_user_message_at = NULL,
+          latest_human_message_at = NULL, has_actionable_proposed_plan = 0 WHERE thread_id = ${threadId}`;
+          yield* sql`UPDATE projection_state SET last_applied_sequence = ${seedSequence}
+          WHERE projector = ${ORCHESTRATION_PROJECTOR_NAMES.threadShellSummaries}`;
+          yield* pipeline.bootstrap;
+          assert.deepStrictEqual(yield* summary(), expected);
+        }),
+    );
+    it.effect("preserves newer hot timestamps when legacy summary replay resumes", () =>
+      Effect.gen(function* () {
+        const pipeline = yield* OrchestrationProjectionPipeline;
+        const eventStore = yield* OrchestrationEventStore;
+        const sql = yield* SqlClient.SqlClient;
+        const projectId = ProjectId.makeUnsafe("interleaved-summary-project");
+        const threadId = ThreadId.makeUnsafe("interleaved-summary-thread");
+        const at = (minute: number) => `2026-10-01T10:${String(minute).padStart(2, "0")}:00.000Z`;
+        const append = makeScenarioAppender(
+          makeAppendAndProject(eventStore, pipeline),
+          "interleaved-summary-seed",
+        );
+        yield* append({
+          type: "project.created",
+          ...projectCreated(projectId, "Interleaved", "/tmp/interleaved-summary", at(0)),
+        });
+        yield* append({
+          type: "thread.created",
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: at(0),
+          payload: {
+            threadId,
+            projectId,
+            title: "Sidechat",
+            modelSelection: { provider: "codex", model: "gpt-5" },
+            runtimeMode: "full-access",
+            branch: null,
+            worktreePath: null,
+            sidechatSourceThreadId: ThreadId.makeUnsafe("interleaved-summary-source"),
+            createdAt: at(0),
+            updatedAt: at(0),
+          },
+        });
+        const session = yield* eventStore.append({
+          type: "thread.session-set",
+          eventId: EventId.makeUnsafe("interleaved-summary-session"),
+          commandId: CommandId.makeUnsafe("interleaved-summary-session"),
+          correlationId: null,
+          causationEventId: null,
+          metadata: {},
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: at(1),
+          payload: { threadId, session: codexSession(threadId, "ready", null, at(1)) },
+        });
+        const message = yield* eventStore.append({
+          type: "thread.message-sent",
+          eventId: EventId.makeUnsafe("interleaved-summary-message"),
+          commandId: CommandId.makeUnsafe("interleaved-summary-message"),
+          correlationId: null,
+          causationEventId: null,
+          metadata: {},
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: at(2),
+          payload: messagePayload(
+            threadId,
+            MessageId.makeUnsafe("interleaved-summary-message"),
+            "user",
+            "Older user send",
+            at(2),
+          ),
+        });
+        const newer = yield* eventStore.append({
+          type: "thread.sidechat-activity-recorded",
+          eventId: EventId.makeUnsafe("interleaved-summary-newer"),
+          commandId: CommandId.makeUnsafe("interleaved-summary-newer"),
+          correlationId: null,
+          causationEventId: null,
+          metadata: {},
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: at(3),
+          payload: { threadId, lastActivityAt: at(3) },
+        });
+        for (const event of [session, message, newer])
+          yield* sql.withTransaction(pipeline.projectHotEventInCurrentTransaction(event));
+        yield* sql`UPDATE projection_state SET last_applied_sequence = ${session.sequence - 1}
+          WHERE projector = ${ORCHESTRATION_PROJECTOR_NAMES.threadShellSummaries}`;
+        yield* pipeline.bootstrap;
+        const rows = yield* sql<{
+          updatedAt: string;
+          sidechatLastActivityAt: string;
+          latestUserMessageAt: string;
+        }>`
+          SELECT updated_at AS "updatedAt", sidechat_last_activity_at AS "sidechatLastActivityAt",
+            latest_user_message_at AS "latestUserMessageAt"
+          FROM projection_threads WHERE thread_id = ${threadId}
+        `;
+        assert.deepStrictEqual(rows, [
+          { updatedAt: at(3), sidechatLastActivityAt: at(3), latestUserMessageAt: at(2) },
+        ]);
+      }),
+    );
+  },
+);
+
+it.layer(makeProjectionPipelinePrefixedTestLayer("synara-projection-pipeline-deferred-"))(
+  "OrchestrationProjectionPipeline shell cursor",
+  (it) => {
+    it.effect(
+      "advances the shell cursor in hot transactions without skipping pending legacy summary replay",
+      () =>
+        Effect.gen(function* () {
+          const projectionPipeline = yield* OrchestrationProjectionPipeline;
+          const eventStore = yield* OrchestrationEventStore;
+          const sql = yield* SqlClient.SqlClient;
+          const now = new Date().toISOString();
+          const threadId = ThreadId.makeUnsafe("thread-deferred-settle");
+          const cursorOf = (projector: string) =>
+            Effect.map(
+              sql<{ readonly sequence: number }>`
+            SELECT last_applied_sequence AS sequence FROM projection_state WHERE projector = ${projector}
+          `,
+              (rows) => rows[0]?.sequence ?? null,
+            );
+          const streamedDelta = (index: number, text: string) =>
+            eventStore.append({
+              type: "thread.message-sent",
+              ...envelope(`evt-deferred-settle-${index}`, `cmd-deferred-settle-${index}`),
+              aggregateKind: "thread",
+              aggregateId: threadId,
+              occurredAt: now,
+              payload: messagePayload(
+                threadId,
+                MessageId.makeUnsafe("message-deferred-settle"),
+                "assistant",
+                text,
+                now,
+                { streaming: true },
+              ),
+            });
+
+          yield* projectionPipeline.bootstrap;
+          const first = yield* streamedDelta(1, "one ");
+          yield* projectionPipeline.projectEvent(first);
+          assert.strictEqual(yield* cursorOf(ORCHESTRATION_PROJECTOR_NAMES.hot), first.sequence);
+          assert.strictEqual(
+            yield* cursorOf(ORCHESTRATION_PROJECTOR_NAMES.threadShellSummaries),
+            first.sequence,
+          );
+
+          const second = yield* streamedDelta(2, "two ");
+          yield* sql.withTransaction(
+            projectionPipeline.projectHotEventInCurrentTransaction(second),
+          );
+          assert.strictEqual(yield* cursorOf(ORCHESTRATION_PROJECTOR_NAMES.hot), second.sequence);
+          assert.strictEqual(
+            yield* cursorOf(ORCHESTRATION_PROJECTOR_NAMES.threadShellSummaries),
+            second.sequence,
+          );
+
+          yield* sql`
+        UPDATE projection_state SET last_applied_sequence = ${first.sequence}
+        WHERE projector = ${ORCHESTRATION_PROJECTOR_NAMES.threadShellSummaries}
+      `;
+          const third = yield* streamedDelta(3, "three");
+          yield* sql.withTransaction(projectionPipeline.projectHotEventInCurrentTransaction(third));
+          assert.strictEqual(yield* cursorOf(ORCHESTRATION_PROJECTOR_NAMES.hot), third.sequence);
+          assert.strictEqual(
+            yield* cursorOf(ORCHESTRATION_PROJECTOR_NAMES.threadShellSummaries),
+            first.sequence,
+          );
+          yield* projectionPipeline.bootstrap;
+          assert.strictEqual(
+            yield* cursorOf(ORCHESTRATION_PROJECTOR_NAMES.threadShellSummaries),
+            third.sequence,
+          );
+        }),
+    );
+  },
+);
+
+it.layer(Layer.fresh(makeProjectionPipelinePrefixedTestLayer("synara-human-recency-test-")))(
+  "human message recency",
+  (it) => {
+    it.effect(
+      "projects human sends separately and restores their timestamp after rollback and replay",
+      () =>
+        Effect.gen(function* () {
+          const pipeline = yield* OrchestrationProjectionPipeline;
+          const eventStore = yield* OrchestrationEventStore;
+          const sql = yield* SqlClient.SqlClient;
+          const append = makeScenarioAppender(
+            makeAppendAndProject(eventStore, pipeline),
+            "human-recency",
+          );
+          const threadId = ThreadId.makeUnsafe("human-recency");
+          const projectId = ProjectId.makeUnsafe("human-recency-project");
+          const at = (minute: number) => `2026-09-17T10:${String(minute).padStart(2, "0")}:00.000Z`;
+          yield* append({
+            type: "project.created",
+            ...projectCreated(projectId, "Recency", "/tmp/human-recency", at(0)),
+          });
+          yield* append({
+            type: "thread.created",
+            ...threadCreated(
+              threadId,
+              projectId,
+              "Recency",
+              { provider: "codex", model: "gpt-5" },
+              at(0),
+            ),
+          });
+          for (const [index, dispatchOrigin] of (
+            [undefined, "agent", "automation", "user"] as const
+          ).entries()) {
+            yield* append({
+              type: "thread.message-sent",
+              aggregateKind: "thread",
+              aggregateId: threadId,
+              occurredAt: at(index + 1),
+              payload: {
+                threadId,
+                messageId: MessageId.makeUnsafe(`human-recency-${index}`),
+                role: "user",
+                ...(dispatchOrigin ? { dispatchOrigin } : {}),
+                text: "Follow-up",
+                turnId: null,
+                streaming: false,
+                createdAt: at(index + 1),
+                updatedAt: at(index + 1),
+              },
+            });
+            const [row] =
+              yield* sql`SELECT latest_user_message_at, latest_human_message_at FROM projection_threads WHERE thread_id = ${threadId}`;
+            assert.deepStrictEqual(row, {
+              latest_user_message_at: at(index + 1),
+              latest_human_message_at: index === 3 ? at(4) : at(1),
+            });
+          }
+          const resendAt = at(6);
+          for (const [index, createdAt] of [resendAt, at(4)].entries()) {
+            yield* append({
+              type: "thread.message-sent",
+              aggregateKind: "thread",
+              aggregateId: threadId,
+              occurredAt: at(6 + index),
+              payload: {
+                threadId,
+                messageId: MessageId.makeUnsafe("human-recency-3"),
+                role: "user",
+                dispatchOrigin: "user",
+                text: "Edited and resent",
+                turnId: null,
+                streaming: false,
+                createdAt,
+                updatedAt: resendAt,
+              },
+            });
+          }
+          yield* append({
+            type: "thread.message-sent",
+            aggregateKind: "thread",
+            aggregateId: threadId,
+            occurredAt: at(8),
+            payload: {
+              threadId,
+              messageId: MessageId.makeUnsafe("human-recency-next"),
+              role: "user",
+              dispatchOrigin: "user",
+              text: "Later prompt",
+              turnId: null,
+              streaming: false,
+              createdAt: at(8),
+              updatedAt: at(8),
+            },
+          });
+          yield* append({
+            type: "thread.conversation-rolled-back",
+            aggregateKind: "thread",
+            aggregateId: threadId,
+            occurredAt: at(9),
+            payload: {
+              threadId,
+              messageId: MessageId.makeUnsafe("human-recency-next"),
+              numTurns: 1,
+            },
+          });
+          const assertResendSummary = Effect.gen(function* () {
+            const [row] =
+              yield* sql`SELECT latest_human_message_at FROM projection_threads WHERE thread_id = ${threadId}`;
+            assert.strictEqual(row?.latest_human_message_at, resendAt);
+            const [message] =
+              yield* sql`SELECT created_at, updated_at FROM projection_thread_messages WHERE thread_id = ${threadId} AND message_id = 'human-recency-3'`;
+            assert.deepStrictEqual(message, { created_at: at(4), updated_at: resendAt });
+          });
+          yield* assertResendSummary;
+          yield* sql`DELETE FROM projection_state`;
+          yield* pipeline.bootstrap;
+          yield* assertResendSummary;
+          yield* append({
+            type: "thread.conversation-rolled-back",
+            aggregateKind: "thread",
+            aggregateId: threadId,
+            occurredAt: at(10),
+            payload: { threadId, messageId: MessageId.makeUnsafe("human-recency-3"), numTurns: 1 },
+          });
+          const readSummary = Effect.gen(function* () {
+            const query = yield* ProjectionSnapshotQuery;
+            const shell = Option.getOrThrow(yield* query.getThreadShellById(threadId));
+            const detail = Option.getOrThrow(yield* query.getThreadDetailById(threadId));
+            assert.strictEqual(shell.latestHumanMessageAt, at(1));
+            assert.strictEqual(detail.latestHumanMessageAt, at(1));
+            assert.strictEqual(shell.latestUserMessageAt, at(3));
+          }).pipe(Effect.provide(OrchestrationProjectionSnapshotQueryLive));
+          yield* readSummary;
+          yield* sql`DELETE FROM projection_state`;
+          yield* pipeline.bootstrap;
+          yield* readSummary;
+        }),
+    );
+  },
+);

@@ -3,17 +3,17 @@
 // Layer: Chat picker UI
 // Depends on: shared input styling plus caller-provided content slots.
 
+import { t, useTranslation } from "~/i18n";
 import { useEffect, useRef, type ReactNode } from "react";
 import { cn } from "~/lib/utils";
-import { Input } from "../ui/input";
+import { SearchInput } from "../ui/search-input";
 import {
   COMPOSER_PICKER_MODEL_LIST_SCROLL_CLASS_NAME,
   COMPOSER_PICKER_RADIUS_CLASS_NAME,
   COMPOSER_PICKER_SEARCH_HEADER_CLASS_NAME,
-  COMPOSER_PICKER_SEARCH_INPUT_CLASS_NAME,
 } from "./composerPickerStyles";
 
-const MENU_NAVIGATION_KEYS = new Set([
+export const MENU_NAVIGATION_KEYS = new Set([
   "ArrowDown",
   "ArrowUp",
   "Home",
@@ -25,6 +25,8 @@ const MENU_NAVIGATION_KEYS = new Set([
 ]);
 
 export function PickerPanelShell(props: {
+  variant?: "default" | "plain";
+  searchInput?: ReactNode;
   searchPlaceholder?: string;
   query?: string;
   onQueryChange?: (query: string) => void;
@@ -36,7 +38,11 @@ export function PickerPanelShell(props: {
   bleedParentPadding?: boolean;
   listMaxHeightClassName?: string;
 }) {
+  const { t } = useTranslation();
+
   const {
+    variant: variantProp,
+    searchInput,
     searchPlaceholder: searchPlaceholderProp,
     query: queryProp,
     onQueryChange,
@@ -48,7 +54,8 @@ export function PickerPanelShell(props: {
     bleedParentPadding: bleedParentPaddingProp,
     listMaxHeightClassName,
   } = props;
-  const searchPlaceholder = searchPlaceholderProp ?? "Search";
+  const variant = variantProp ?? "default";
+  const searchPlaceholder = searchPlaceholderProp ?? t("workspace:primaryActions_search");
   const query = queryProp ?? "";
   const stopSearchKeyPropagation = stopSearchKeyPropagationProp ?? false;
   const autoFocusSearch = autoFocusSearchProp ?? false;
@@ -78,36 +85,35 @@ export function PickerPanelShell(props: {
         bleedParentPadding ? cn("-m-1 overflow-clip", COMPOSER_PICKER_RADIUS_CLASS_NAME) : null,
       )}
     >
-      {onQueryChange ? (
+      {searchInput || onQueryChange ? (
         <div
           className={cn(
-            bleedParentPadding
-              ? cn(COMPOSER_PICKER_SEARCH_HEADER_CLASS_NAME, "-top-1 pt-2")
-              : "sticky top-0 z-20 shrink-0 border-b border-border bg-[var(--composer-surface)] p-1",
+            variant === "plain"
+              ? "shrink-0 border-b border-border"
+              : bleedParentPadding
+                ? cn(COMPOSER_PICKER_SEARCH_HEADER_CLASS_NAME, "-top-1 pt-2")
+                : "sticky top-0 z-20 shrink-0 border-b border-border bg-[var(--composer-surface)] p-1",
           )}
         >
-          <Input
-            className={cn(
-              "rounded-md border-border/60 shadow-none before:hidden has-focus-visible:border-neutral-500/15 has-focus-visible:ring-0 [&_input]:font-sans",
-              bleedParentPadding ? COMPOSER_PICKER_SEARCH_INPUT_CLASS_NAME : "bg-background",
-            )}
-            nativeInput
-            ref={searchInputRef}
-            size="sm"
-            type="search"
-            placeholder={searchPlaceholder}
-            value={query}
-            onChange={(event) => onQueryChange(event.target.value)}
-            onKeyDownCapture={
-              stopSearchKeyPropagation
-                ? (event) => {
-                    if (!MENU_NAVIGATION_KEYS.has(event.key)) {
-                      event.stopPropagation();
+          {searchInput ?? (
+            <SearchInput
+              className="before:hidden [&_input]:font-sans"
+              nativeInput
+              ref={searchInputRef}
+              placeholder={searchPlaceholder}
+              value={query}
+              onChange={(event) => onQueryChange?.(event.target.value)}
+              onKeyDownCapture={
+                stopSearchKeyPropagation
+                  ? (event) => {
+                      if (!MENU_NAVIGATION_KEYS.has(event.key)) {
+                        event.stopPropagation();
+                      }
                     }
-                  }
-                : undefined
-            }
-          />
+                  : undefined
+              }
+            />
+          )}
         </div>
       ) : null}
       <div
@@ -118,7 +124,9 @@ export function PickerPanelShell(props: {
       >
         {children}
       </div>
-      {footer ? <div className="border-t p-1">{footer}</div> : null}
+      {footer ? (
+        <div className={cn("border-t", variant === "plain" ? "p-1" : "p-1")}>{footer}</div>
+      ) : null}
     </div>
   );
 }

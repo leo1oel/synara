@@ -1,10 +1,16 @@
 import type { DesktopRuntimeInfo, DesktopUpdateState } from "@synara/contracts";
 
-import { getCanRetryAfterDownloadFailure, nextStatusAfterDownloadFailure } from "./updateState";
+import {
+  getCanRetryAfterDownloadFailure,
+  isUpdateVersionAllowedForFlavor,
+  isUpdateVersionNewer,
+  nextStatusAfterDownloadFailure,
+} from "./updateState";
 
 export function createInitialDesktopUpdateState(
   currentVersion: string,
   runtimeInfo: DesktopRuntimeInfo,
+  flavor: DesktopUpdateState["flavor"] = "production",
 ): DesktopUpdateState {
   return {
     enabled: false,
@@ -21,6 +27,7 @@ export function createInitialDesktopUpdateState(
     errorContext: null,
     canRetry: false,
     installFailureCount: 0,
+    flavor,
     releaseUrl: null,
   };
 }
@@ -47,10 +54,10 @@ export function reduceDesktopUpdateStateOnCheckFailure(
 ): DesktopUpdateState {
   return {
     ...state,
-    status: "error",
+    status: state.downloadedVersion === null ? "error" : "downloaded",
     message,
     checkedAt,
-    downloadPercent: null,
+    downloadPercent: state.downloadedVersion === null ? null : 100,
     errorContext: "check",
     canRetry: true,
   };
@@ -61,6 +68,15 @@ export function reduceDesktopUpdateStateOnUpdateAvailable(
   version: string,
   checkedAt: string,
 ): DesktopUpdateState {
+  if (state.downloadedVersion !== null && !isUpdateVersionNewer(state.downloadedVersion, version)) {
+    return {
+      ...state,
+      status: "downloaded",
+      checkedAt,
+      downloadPercent: 100,
+      canRetry: true,
+    };
+  }
   const installFailureCount = state.availableVersion === version ? state.installFailureCount : 0;
   return {
     ...state,
@@ -80,6 +96,21 @@ export function reduceDesktopUpdateStateOnNoUpdate(
   state: DesktopUpdateState,
   checkedAt: string,
 ): DesktopUpdateState {
+  if (
+    state.downloadedVersion !== null &&
+    isUpdateVersionNewer(state.currentVersion, state.downloadedVersion) &&
+    isUpdateVersionAllowedForFlavor(state.downloadedVersion, state.flavor)
+  ) {
+    return {
+      ...state,
+      status: "downloaded",
+      downloadPercent: 100,
+      checkedAt,
+      message: null,
+      errorContext: null,
+      canRetry: true,
+    };
+  }
   return {
     ...state,
     status: "up-to-date",
@@ -114,6 +145,7 @@ export function reduceDesktopUpdateStateOnDownloadFailure(
   return {
     ...state,
     status: nextStatusAfterDownloadFailure(state),
+    downloadedVersion: null,
     message,
     downloadPercent: null,
     errorContext: "download",
@@ -139,6 +171,7 @@ export function reduceDesktopUpdateStateOnDownloadComplete(
   state: DesktopUpdateState,
   version: string,
 ): DesktopUpdateState {
+  if (state.status !== "downloading" || state.availableVersion !== version) return state;
   return {
     ...state,
     status: "downloaded",
@@ -150,6 +183,12 @@ export function reduceDesktopUpdateStateOnDownloadComplete(
     canRetry: true,
     installFailureCount: state.availableVersion === version ? state.installFailureCount : 0,
   };
+}
+
+export function reduceDesktopUpdateStateOnInstallStart(
+  state: DesktopUpdateState,
+): DesktopUpdateState {
+  return { ...state, message: null, errorContext: null, canRetry: false };
 }
 
 export function reduceDesktopUpdateStateOnInstallFailure(

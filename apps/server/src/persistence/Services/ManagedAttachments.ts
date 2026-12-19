@@ -1,9 +1,30 @@
+import {
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+} from "@synara/contracts";
 import { Option, ServiceMap } from "effect";
 import type { Effect } from "effect";
 
 import type { PersistenceSqlError } from "../Errors.ts";
 
-export type ManagedAttachmentState = "uploading" | "staged" | "claimed" | "deleting" | "deleted";
+export const MANAGED_ATTACHMENT_TRANSITIONS = {
+  uploading: ["staged", "deleting"],
+  staged: ["claimed", "deleting"],
+  claimed: ["deleting"],
+  deleting: ["deleted"],
+  deleted: [],
+} as const;
+
+export type ManagedAttachmentState = keyof typeof MANAGED_ATTACHMENT_TRANSITIONS;
+
+export function canTransitionManagedAttachment(
+  from: ManagedAttachmentState,
+  to: ManagedAttachmentState,
+): boolean {
+  return (MANAGED_ATTACHMENT_TRANSITIONS[from] as ReadonlyArray<ManagedAttachmentState>).includes(
+    to,
+  );
+}
 
 export interface ManagedAttachmentBlob {
   readonly attachmentId: string;
@@ -15,6 +36,7 @@ export interface ManagedAttachmentBlob {
   readonly mimeType: string;
   readonly reservedBytes: number;
   readonly sizeBytes: number | null;
+  readonly thumbnailBytes: number;
   readonly sha256: string | null;
   readonly relativePath: string;
   readonly state: ManagedAttachmentState;
@@ -54,8 +76,11 @@ export interface ManagedAttachmentLimits {
 export const DEFAULT_MANAGED_ATTACHMENT_LIMITS: ManagedAttachmentLimits = {
   homeBytes: 5 * 1024 * 1024 * 1024,
   homeCount: 20_000,
-  principalStagingBytes: 256 * 1024 * 1024,
-  principalStagingCount: 16,
+  principalStagingBytes: Math.max(
+    256 * 1024 * 1024,
+    PROVIDER_SEND_TURN_MAX_ATTACHMENTS * PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+  ),
+  principalStagingCount: 2 * PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
 };
 
 export type ReserveManagedAttachmentResult =
@@ -121,6 +146,14 @@ export interface ManagedAttachmentRepositoryShape {
     readonly ownerId: string;
     readonly now: string;
   }) => Effect.Effect<Option.Option<ManagedAttachmentBlob>, PersistenceSqlError>;
+  readonly setThumbnailBytes: (input: {
+    readonly attachmentId: string;
+    readonly ownerThreadId: string;
+    readonly ownerKind: string;
+    readonly ownerId: string;
+    readonly now: string;
+    readonly bytes: number;
+  }) => Effect.Effect<boolean, PersistenceSqlError>;
   readonly findClaimedById: (input: {
     readonly attachmentId: string;
   }) => Effect.Effect<Option.Option<ManagedAttachmentBlob>, PersistenceSqlError>;
@@ -143,20 +176,17 @@ export interface ManagedAttachmentRepositoryShape {
     readonly messageId: string;
     readonly now: string;
   }) => Effect.Effect<ClaimManagedAttachmentsResult, PersistenceSqlError>;
-  /** Compose this operation inside the transaction that removes the durable reference. */
   readonly markCleanupByIds: (input: {
     readonly attachmentIds: ReadonlyArray<string>;
     readonly ownerThreadId: string;
     readonly reason: string;
     readonly requestedAt: string;
   }) => Effect.Effect<ReadonlyArray<string>, PersistenceSqlError>;
-  /** Compose this operation inside the transaction that hard-deletes the thread. */
   readonly markCleanupByThread: (input: {
     readonly ownerThreadId: string;
     readonly reason: string;
     readonly requestedAt: string;
   }) => Effect.Effect<ReadonlyArray<string>, PersistenceSqlError>;
-  /** Compose inside the projection transaction after computing exact retained managed IDs. */
   readonly markUnreferencedClaimedForCleanup: (input: {
     readonly ownerThreadId: string;
     readonly retainedAttachmentIds: ReadonlyArray<string>;
@@ -174,11 +204,9 @@ export interface ManagedAttachmentRepositoryShape {
     readonly leaseExpiresAt: string;
     readonly limit: number;
   }) => Effect.Effect<ReadonlyArray<ManagedAttachmentCleanupJob>, PersistenceSqlError>;
-  /** Jobs at the retry ceiling remain durable and require operator intervention. */
   readonly listFailedCleanup: (input: {
     readonly limit: number;
   }) => Effect.Effect<ReadonlyArray<ManagedAttachmentCleanupJob>, PersistenceSqlError>;
-  /** Purge only completed tombstones older than the caller-owned retention cutoff. */
   readonly compactDeleted: (input: {
     readonly deletedBefore: string;
     readonly limit: number;
@@ -190,7 +218,6 @@ export interface ManagedAttachmentRepositoryShape {
     readonly nextAttemptAt: string;
     readonly updatedAt: string;
   }) => Effect.Effect<boolean, PersistenceSqlError>;
-  /** `already-missing` (ENOENT) and a physical delete have identical durable completion. */
   readonly completeCleanup: (input: {
     readonly attachmentId: string;
     readonly expectedLeaseOwner: string;

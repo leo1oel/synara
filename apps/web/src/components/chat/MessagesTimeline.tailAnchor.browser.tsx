@@ -1,16 +1,8 @@
-// FILE: MessagesTimeline.tailAnchor.browser.tsx
-// Purpose: Browser regression for send-time anchoring — a just-sent user message
-//          aligns just below the viewport top (matching the container's own top
-//          padding), stays pinned while the response streams below it, keeps its
-//          reserve when the turn ends, hands off to follow-the-tail once the
-//          response overflows, and only collapses when the anchor is cleared.
-// Layer: Vitest browser tests
-
 import "../../index.css";
 
 import { MessageId } from "@synara/contracts";
 import { type LegendListRef } from "@legendapp/list/react";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { afterEach, describe, expect, it } from "vitest";
 import { render } from "vitest-browser-react";
 
@@ -20,7 +12,7 @@ import type { deriveTimelineEntries } from "../../session-logic";
 type TimelineEntries = ReturnType<typeof deriveTimelineEntries>;
 
 const VIEWPORT_HEIGHT_PX = 420;
-const BASE_BOTTOM_INSET_PX = 64;
+const BASE_BOTTOM_INSET_PX = 44;
 // maintainScrollAtEnd re-sticks within its threshold rather than to the exact
 // pixel bottom; anything within this tolerance counts as following the tail.
 const AUTO_FOLLOW_TOLERANCE_PX = 96;
@@ -74,7 +66,13 @@ interface HarnessHandle {
   listRef: React.RefObject<LegendListRef | null>;
 }
 
-function TailAnchorTimeline({ handleRef }: { handleRef: { current: HarnessHandle | null } }) {
+function TailAnchorTimeline({
+  handleRef,
+  bottomInsetPx,
+}: {
+  handleRef: { current: HarnessHandle | null };
+  bottomInsetPx?: number;
+}) {
   const listRef = useRef<LegendListRef | null>(null);
   const [entries, setEntries] = useState<TimelineEntries>(seedEntries);
   const [tailAnchorMessageId, setTailAnchorMessageId] = useState<MessageId | null>(null);
@@ -82,50 +80,50 @@ function TailAnchorTimeline({ handleRef }: { handleRef: { current: HarnessHandle
   const [isWorking, setIsWorking] = useState(false);
   const [activeTurnStartedAt, setActiveTurnStartedAt] = useState<string | null>(null);
 
-  handleRef.current = {
-    listRef,
-    send: (messageId: string) => {
-      setEntries((current) => [
-        ...current,
-        messageEntry(messageId, "user", "Freshly sent question."),
-      ]);
-      setTailAnchorMessageId(MessageId.makeUnsafe(messageId));
-    },
-    growStream: (streamMessageId: string, lines: number) => {
-      setFollowLiveOutput(true);
-      setEntries((current) => {
-        const streamingIndex = current.findIndex(
-          (entry) => entry.kind === "message" && entry.message.id === streamMessageId,
-        );
-        const existingText =
-          streamingIndex >= 0 && current[streamingIndex]?.kind === "message"
-            ? current[streamingIndex].message.text
-            : "";
-        const grownText = `${existingText}${"Streamed line of response text.\n\n".repeat(lines)}`;
-        const grown = messageEntry(streamMessageId, "assistant", grownText, true);
-        if (streamingIndex < 0) {
-          return [...current, grown];
-        }
-        return current.map((entry, index) => (index === streamingIndex ? grown : entry));
-      });
-    },
-    showThinking: () => {
-      setIsWorking(true);
-      setActiveTurnStartedAt(null);
-    },
-    showWorkingHeader: () => {
-      setIsWorking(true);
-      setActiveTurnStartedAt("2026-03-17T19:12:29.000Z");
-    },
-    // Turn end keeps the anchor: the reserve must persist so the settled
-    // transcript does not jump back to its true bottom.
-    finishTurn: () => {
-      setFollowLiveOutput(false);
-    },
-    clearAnchor: () => {
-      setTailAnchorMessageId(null);
-    },
-  };
+  useLayoutEffect(() => {
+    handleRef.current = {
+      listRef,
+      send: (messageId: string) => {
+        setEntries((current) => [
+          ...current,
+          messageEntry(messageId, "user", "Freshly sent question."),
+        ]);
+        setTailAnchorMessageId(MessageId.makeUnsafe(messageId));
+      },
+      growStream: (streamMessageId: string, lines: number) => {
+        setFollowLiveOutput(true);
+        setEntries((current) => {
+          const streamingIndex = current.findIndex(
+            (entry) => entry.kind === "message" && entry.message.id === streamMessageId,
+          );
+          const existingText =
+            streamingIndex >= 0 && current[streamingIndex]?.kind === "message"
+              ? current[streamingIndex].message.text
+              : "";
+          const grownText = `${existingText}${"Streamed line of response text.\n\n".repeat(lines)}`;
+          const grown = messageEntry(streamMessageId, "assistant", grownText, true);
+          if (streamingIndex < 0) {
+            return [...current, grown];
+          }
+          return current.map((entry, index) => (index === streamingIndex ? grown : entry));
+        });
+      },
+      showThinking: () => {
+        setIsWorking(true);
+        setActiveTurnStartedAt(null);
+      },
+      showWorkingHeader: () => {
+        setIsWorking(true);
+        setActiveTurnStartedAt("2026-03-17T19:12:29.000Z");
+      },
+      finishTurn: () => {
+        setFollowLiveOutput(false);
+      },
+      clearAnchor: () => {
+        setTailAnchorMessageId(null);
+      },
+    };
+  });
 
   return (
     <div style={{ height: VIEWPORT_HEIGHT_PX }}>
@@ -135,6 +133,7 @@ function TailAnchorTimeline({ handleRef }: { handleRef: { current: HarnessHandle
         activeTurnInProgress={false}
         activeTurnStartedAt={activeTurnStartedAt}
         listRef={listRef}
+        contentInsetBottomPx={bottomInsetPx}
         tailAnchorMessageId={tailAnchorMessageId}
         followLiveOutput={followLiveOutput}
         timelineEntries={entries}
@@ -172,7 +171,6 @@ function getSpacer(): HTMLElement {
   return spacer;
 }
 
-/** Live size of LegendList's native anchored end space (see MessagesTimeline). */
 function reservePx(): number {
   const root = document.querySelector<HTMLElement>('[data-messages-timeline-root="true"]');
   const value = root?.getAttribute("data-anchored-end-space");
@@ -206,6 +204,69 @@ describe("MessagesTimeline tail anchor", () => {
     document.body.innerHTML = "";
   });
 
+  it.each([2, 30])(
+    "anchors consecutive sends after a %s-paragraph answer without clearing the old anchor",
+    async (paragraphs) => {
+      const handleRef: { current: HarnessHandle | null } = { current: null };
+      const screen = await render(<TailAnchorTimeline handleRef={handleRef} bottomInsetPx={82} />);
+      try {
+        await settleFrames(5);
+        const handle = handleRef.current!;
+        const topGap = Number.parseFloat(getComputedStyle(getScrollContainer(handle)).paddingTop);
+        handle.send(FIRST_SENT_MESSAGE_ID);
+        await expect
+          .poll(
+            () => {
+              const offset = anchorTopOffsetPx(handle, FIRST_SENT_MESSAGE_ID);
+              return offset === null ? Infinity : Math.abs(offset - topGap);
+            },
+            { timeout: 5_000 },
+          )
+          .toBeLessThanOrEqual(8);
+        handle.growStream(FIRST_STREAMING_MESSAGE_ID, paragraphs);
+        await settleFrames(40);
+        handle.finishTurn();
+        await settleFrames(40);
+        handle.send(SECOND_SENT_MESSAGE_ID);
+        await expect
+          .poll(
+            () => {
+              const offset = anchorTopOffsetPx(handle, SECOND_SENT_MESSAGE_ID);
+              return offset === null ? Infinity : Math.abs(offset - topGap);
+            },
+            { timeout: 5_000 },
+          )
+          .toBeLessThanOrEqual(8);
+      } finally {
+        await screen.unmount();
+      }
+    },
+  );
+
+  it("anchors with a floating composer that shrinks after sending", async () => {
+    const handleRef: { current: HarnessHandle | null } = { current: null };
+    const screen = await render(<TailAnchorTimeline handleRef={handleRef} bottomInsetPx={178} />);
+    try {
+      await settleFrames(5);
+      const handle = handleRef.current!;
+      handle.send(FIRST_SENT_MESSAGE_ID);
+      await settleFrames(2);
+      await screen.rerender(<TailAnchorTimeline handleRef={handleRef} bottomInsetPx={82} />);
+      const topGap = Number.parseFloat(getComputedStyle(getScrollContainer(handle)).paddingTop);
+      await expect
+        .poll(
+          () => {
+            const offset = anchorTopOffsetPx(handle, FIRST_SENT_MESSAGE_ID);
+            return offset === null ? Infinity : Math.abs(offset - topGap);
+          },
+          { timeout: 5_000 },
+        )
+        .toBeLessThanOrEqual(8);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
   it("anchors a sent message below the top inset, pins it while streaming, keeps the reserve at turn end, follows overflow, and collapses only when cleared", async () => {
     const handleRef: { current: HarnessHandle | null } = { current: null };
     const screen = await render(<TailAnchorTimeline handleRef={handleRef} />);
@@ -216,7 +277,6 @@ describe("MessagesTimeline tail anchor", () => {
         return handleRef.current;
       };
 
-      // Let the list mount, then settle at the bottom like a real open conversation.
       await expect.poll(() => handle().listRef.current?.getScrollableNode?.() != null).toBe(true);
       await settleFrames(3);
       void handle().listRef.current?.scrollToEnd?.({ animated: false });
@@ -224,8 +284,6 @@ describe("MessagesTimeline tail anchor", () => {
         .poll(() => distanceFromBottomPx(handle()), { timeout: 5_000 })
         .toBeLessThanOrEqual(AUTO_FOLLOW_TOLERANCE_PX);
 
-      // The anchored message keeps the same top gap a chat's first message gets:
-      // the scroll container's own top padding.
       const topGapPx =
         Number.parseFloat(getComputedStyle(getScrollContainer(handle())).paddingTop) || 0;
       const expectAnchoredAtTopGap = (messageId: string) =>
@@ -239,9 +297,6 @@ describe("MessagesTimeline tail anchor", () => {
           )
           .toBe(true);
 
-      // 1) Send: the native end space reserves room and the new message slides
-      // directly to its anchored coordinate. It must never pass that coordinate
-      // and then spring back while the virtualized tail finishes measuring.
       handle().send(FIRST_SENT_MESSAGE_ID);
 
       const initialSlideOffsets: number[] = [];
@@ -259,16 +314,7 @@ describe("MessagesTimeline tail anchor", () => {
       expect(getSpacer().getBoundingClientRect().height).toBe(BASE_BOTTOM_INSET_PX);
       await expectAnchoredAtTopGap(FIRST_SENT_MESSAGE_ID);
 
-      // 2) Short streaming: response grows into the reserve; the message stays
-      // pinned. Sampled every frame, because the regression this guards is a
-      // single-frame hop: LegendList positions a freshly appended row from
-      // `estimatedItemSize`, and sizing the reserve from that frame moves the
-      // scroll max, which jerks the anchored message and springs it back.
       const container = getScrollContainer(handle());
-      // The baseline has to be taken once the slide has actually come to rest:
-      // the message eases into its coordinate, so a scroll position sampled
-      // while it is still arriving would charge the last pixels of the slide to
-      // the streaming phase below.
       await expect
         .poll(
           () => {
@@ -300,7 +346,6 @@ describe("MessagesTimeline tail anchor", () => {
       expect(Math.abs(container.scrollTop - scrollTopBeforeStream)).toBeLessThanOrEqual(1);
       await expectAnchoredAtTopGap(FIRST_SENT_MESSAGE_ID);
 
-      // 3) Turn end: the reserve persists — no jump back to the true bottom.
       const reserveBeforeTurnEnd = reservePx();
       const scrollTopBeforeTurnEnd = container.scrollTop;
       handle().finishTurn();
@@ -309,19 +354,13 @@ describe("MessagesTimeline tail anchor", () => {
       expect(Math.abs(container.scrollTop - scrollTopBeforeTurnEnd)).toBeLessThanOrEqual(1);
       await expectAnchoredAtTopGap(FIRST_SENT_MESSAGE_ID);
 
-      // 4) Clearing the anchor (fallback path) collapses the reserve.
       handle().clearAnchor();
       await expect.poll(() => reservePx(), { timeout: 5_000 }).toBe(0);
 
-      // 5) A new send re-anchors, and an overflowing response hands off to
-      // follow-the-tail with the reserve back at zero.
       handle().send(SECOND_SENT_MESSAGE_ID);
       void handle().listRef.current?.scrollToEnd?.({ animated: true });
       await expectAnchoredAtTopGap(SECOND_SENT_MESSAGE_ID);
 
-      // Streamed in chunks, the way a real turn arrives: the transcript has to
-      // stay at the live edge as it grows past the reserve, rather than being
-      // yanked to the bottom in one jump.
       for (let chunk = 0; chunk < 10; chunk += 1) {
         handle().growStream(SECOND_STREAMING_MESSAGE_ID, 4);
         await settleFrames(2);
@@ -330,7 +369,6 @@ describe("MessagesTimeline tail anchor", () => {
       await expect
         .poll(() => distanceFromBottomPx(handle()), { timeout: 5_000 })
         .toBeLessThanOrEqual(AUTO_FOLLOW_TOLERANCE_PX);
-      // The anchored message has scrolled up and out of the way of the live tail.
       const overflowOffset = anchorTopOffsetPx(handle(), SECOND_SENT_MESSAGE_ID);
       expect(overflowOffset === null || overflowOffset < 0).toBe(true);
     } finally {
@@ -371,6 +409,7 @@ describe("MessagesTimeline tail anchor", () => {
           handle().finishTurn();
         }
         await settleFrames(1);
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
         const offset = anchorTopOffsetPx(handle(), FIRST_SENT_MESSAGE_ID);
         if (offset !== null) {
           offsets.push(offset);
@@ -394,11 +433,6 @@ describe("MessagesTimeline tail anchor", () => {
     }
   });
 
-  // Regression: visible-content preservation must stay disabled for the full
-  // lifetime of a send anchor. Thinking and the "Working for" header are rows
-  // inserted below that anchor; letting the list start a second preservation
-  // cycle for those inserts resets scrollTop after the sent row has reached the
-  // top and visibly juggles it through the pre-turn phases.
   it("keeps the sent message stable while pre-turn status rows land mid-slide", async () => {
     const handleRef: { current: HarnessHandle | null } = { current: null };
     const screen = await render(<TailAnchorTimeline handleRef={handleRef} />);
@@ -421,9 +455,6 @@ describe("MessagesTimeline tail anchor", () => {
 
       handle().send(FIRST_SENT_MESSAGE_ID);
 
-      // The pre-turn status rows land while the anchored slide is still in
-      // flight, exactly like a real send: Thinking appears on the server ack,
-      // the "Working for" header once the turn starts, then text streams.
       const samples: Array<number | null> = [];
       for (let frame = 0; frame < 90; frame += 1) {
         if (frame === 3) handle().showThinking();
@@ -434,7 +465,6 @@ describe("MessagesTimeline tail anchor", () => {
         samples.push(offset);
       }
 
-      // The message must move only toward its anchor, then never move again.
       const visibleSamples = samples.flatMap((offset) => (offset === null ? [] : [offset]));
       const largestDownwardJumpPx = visibleSamples.slice(1).reduce((largest, offset, index) => {
         return Math.max(largest, offset - visibleSamples[index]!);

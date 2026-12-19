@@ -1,0 +1,163 @@
+import type { HubWorkState } from "@synara/contracts";
+
+/** After the target's tasks finish its Hub wakes it once to roll them up; this wait lets that wake start before reporting. */
+export const DELEGATION_SETTLE_GRACE_MS = 60_000;
+
+export interface SettleTurn {
+  readonly turnId: string | null;
+  readonly pendingMessageId: string | null;
+  readonly state: "pending" | "running" | "interrupted" | "completed" | "error";
+  readonly requestedAt: string;
+  readonly completedAt: string | null;
+  readonly assistantMessageId: string | null;
+}
+
+export interface SettleItem {
+  readonly id: string;
+  readonly state: HubWorkState;
+  readonly delegationTurnId: string | null;
+  readonly updatedAt: string;
+}
+
+export interface SettleOnward {
+  readonly fromTurnId: string | null;
+  readonly reportMessageId: string | null;
+  readonly reportedAt: string | null;
+}
+
+export interface SettleResult {
+  readonly state: "sent" | "working" | "waiting" | "settled";
+  readonly outcome: "completed" | "failed" | null;
+  readonly turnIds: readonly string[];
+  readonly itemIds: readonly string[];
+  readonly lastAssistantMessageId: string | null;
+}
+
+export const ACTIVE_ITEM_STATES: ReadonlySet<HubWorkState> = new Set([
+  "queued",
+  "starting",
+  "working",
+]);
+const FAILED_ITEM_STATES: ReadonlySet<HubWorkState> = new Set(["failed", "cancelled"]);
+
+const time = (iso: string | null) => (iso ? Date.parse(iso) || 0 : 0);
+
+export function evaluateDelegationSettlement(input: {
+  readonly messageId: string;
+  readonly turns: readonly SettleTurn[];
+  readonly attributableMessageIds: ReadonlySet<string>;
+  readonly items: readonly SettleItem[];
+  readonly onward?: readonly SettleOnward[];
+  readonly sessionActiveTurnId: string | null;
+  readonly nowMs: number;
+  readonly graceMs?: number;
+}): SettleResult {
+  const graceMs = input.graceMs ?? DELEGATION_SETTLE_GRACE_MS;
+  const own = input.turns
+    .filter((turn) => turn.pendingMessageId === input.messageId)
+    .toSorted((left, right) => time(left.requestedAt) - time(right.requestedAt));
+  if (own.length === 0) {
+    return { state: "sent", outcome: null, turnIds: [], itemIds: [], lastAssistantMessageId: null };
+  }
+  const startedAt = time(own[0]!.requestedAt);
+  const reportIds = new Set<string>();
+  const belongs = (turn: SettleTurn) =>
+    turn.pendingMessageId === input.messageId ||
+    (turn.pendingMessageId !== null &&
+      (input.attributableMessageIds.has(turn.pendingMessageId) ||
+        reportIds.has(turn.pendingMessageId)) &&
+      time(turn.requestedAt) >= startedAt);
+  let delegated = input.turns.filter(belongs);
+  let turnIdSet = new Set(delegated.flatMap((turn) => (turn.turnId ? [turn.turnId] : [])));
+  let onward: readonly SettleOnward[] = [];
+  for (;;) {
+    onward = (input.onward ?? []).filter(
+      (child) => child.fromTurnId !== null && turnIdSet.has(child.fromTurnId),
+    );
+    const before = reportIds.size;
+    for (const child of onward) {
+      if (child.reportMessageId !== null) reportIds.add(child.reportMessageId);
+    }
+    if (reportIds.size === before) break;
+    delegated = input.turns.filter(belongs);
+    turnIdSet = new Set(delegated.flatMap((turn) => (turn.turnId ? [turn.turnId] : [])));
+  }
+  const turnIds = [...turnIdSet];
+  const woken = new Set(delegated.map((turn) => turn.pendingMessageId));
+  // The target is busy only with a turn that is really running: a session can keep naming a turn
+  // that already ended, and that must not hold a report open forever.
+  const targetBusy =
+    input.sessionActiveTurnId !== null &&
+    input.turns.some(
+      (turn) =>
+        turn.turnId === input.sessionActiveTurnId &&
+        (turn.state === "running" || turn.state === "pending"),
+    );
+  const onwardOpen = onward.some(
+    (child) =>
+      child.reportedAt === null ||
+      (child.reportMessageId !== null &&
+        !woken.has(child.reportMessageId) &&
+        (targetBusy || input.nowMs - time(child.reportedAt) < graceMs)),
+  );
+  const items = input.items.filter(
+    (item) => item.delegationTurnId !== null && turnIdSet.has(item.delegationTurnId),
+  );
+  const itemIds = items.map((item) => item.id);
+  const running =
+    delegated.some((turn) => turn.state === "pending" || turn.state === "running") ||
+    (input.sessionActiveTurnId !== null && turnIdSet.has(input.sessionActiveTurnId));
+  const lastAssistantMessageId =
+    delegated
+      .filter((turn) => turn.assistantMessageId !== null)
+      .toSorted((left, right) => time(left.completedAt) - time(right.completedAt))
+      .at(-1)?.assistantMessageId ?? null;
+  const base = { turnIds, itemIds, lastAssistantMessageId };
+  if (running || onwardOpen || items.some((item) => ACTIVE_ITEM_STATES.has(item.state))) {
+    return { state: "working", outcome: null, ...base };
+  }
+  if (items.some((item) => item.state === "waiting")) {
+    return { state: "waiting", outcome: null, ...base };
+  }
+  if (items.length > 0) {
+    const lastItemUpdatedAt = Math.max(...items.map((item) => time(item.updatedAt)));
+    const rolledUpAfterTasks = delegated.some(
+      (turn) =>
+        turn.pendingMessageId !== null &&
+        input.attributableMessageIds.has(turn.pendingMessageId) &&
+        !reportIds.has(turn.pendingMessageId) &&
+        turn.state === "completed" &&
+        time(turn.completedAt) >= lastItemUpdatedAt,
+    );
+    if (!rolledUpAfterTasks) {
+      const lastActivity = Math.max(
+        lastItemUpdatedAt,
+        ...delegated.map((turn) => time(turn.completedAt)),
+      );
+      if (input.nowMs - lastActivity < graceMs) {
+        return { state: "working", outcome: null, ...base };
+      }
+    }
+  }
+  const latestOnwardWake = delegated
+    .filter((turn) => turn.pendingMessageId !== null && reportIds.has(turn.pendingMessageId))
+    .toSorted((left, right) => time(left.requestedAt) - time(right.requestedAt))
+    .at(-1);
+  const onwardWakeFailed =
+    latestOnwardWake !== undefined &&
+    (latestOnwardWake.state === "error" || latestOnwardWake.state === "interrupted") &&
+    !delegated.some(
+      (turn) =>
+        turn.state === "completed" && time(turn.requestedAt) > time(latestOnwardWake.requestedAt),
+    );
+  const turnsFailed =
+    (delegated.every((turn) => turn.state === "error" || turn.state === "interrupted") &&
+      items.length === 0) ||
+    onwardWakeFailed;
+  const itemsFailed = items.length > 0 && items.every((item) => FAILED_ITEM_STATES.has(item.state));
+  return {
+    state: "settled",
+    outcome: turnsFailed || itemsFailed ? "failed" : "completed",
+    ...base,
+  };
+}

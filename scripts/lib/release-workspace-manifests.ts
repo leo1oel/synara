@@ -1,7 +1,3 @@
-// FILE: release-workspace-manifests.ts
-// Purpose: Single source for workspace importers copied into release verification/staging roots.
-// Layer: Release/build helper
-
 export const RELEASE_WORKSPACE_MANIFEST_PATHS = [
   "package.json",
   "apps/server/package.json",
@@ -9,6 +5,7 @@ export const RELEASE_WORKSPACE_MANIFEST_PATHS = [
   "apps/web/package.json",
   "apps/marketing/package.json",
   "packages/contracts/package.json",
+  "packages/profile-ui/package.json",
   "packages/shared/package.json",
   "scripts/package.json",
 ] as const;

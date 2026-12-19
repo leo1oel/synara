@@ -1,7 +1,3 @@
-// FILE: useChatTerminalController.test.ts
-// Purpose: Characterizes terminal split limits, focus requests, and final-tab close behavior.
-// Layer: Chat terminal controller tests
-
 import { ThreadId } from "@synara/contracts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -31,6 +27,7 @@ const reactHarness = vi.hoisted(() => {
       cursor = 0;
     },
     reset() {
+      for (const slot of slots) slot.cleanup?.();
       slots = [];
       cursor = 0;
     },
@@ -145,6 +142,8 @@ vi.mock("../../nativeApi", () => ({
   readNativeApi: () => ({ dialogs: { confirm: nativeApi.confirm } }),
 }));
 
+vi.mock("../ui/toast", () => ({ toastManager: { add: vi.fn() } }));
+
 vi.mock("../ChatView.logic", () => ({
   shouldAutoDeleteTerminalThreadOnLastClose: terminalLogic.shouldAutoDelete,
 }));
@@ -158,13 +157,14 @@ vi.mock("../terminal/terminalIds", () => ({
 }));
 
 import { useChatTerminalController } from "./useChatTerminalController";
+import { openWorkspaceTerminal } from "../../lib/hosts/workspaceCommands";
 
 const THREAD_ID = ThreadId.makeUnsafe("thread-a");
 
 describe("useChatTerminalController", () => {
   const onDeletePlaceholderThread = vi.fn();
 
-  const render = () => {
+  const render = (isFocusedPane = false) => {
     reactHarness.beginRender();
     return useChatTerminalController({
       threadId: THREAD_ID,
@@ -178,7 +178,7 @@ describe("useChatTerminalController", () => {
         proposedPlans: [],
       },
       activeProjectPresent: true,
-      isFocusedPane: false,
+      isFocusedPane,
       isServerThread: true,
       confirmTerminalClose: true,
       onDeletePlaceholderThread,
@@ -196,28 +196,33 @@ describe("useChatTerminalController", () => {
     onDeletePlaceholderThread.mockReset();
   });
 
-  it("bumps focus after a split and refuses splits at the group limit", () => {
+  it("focuses the existing terminal when requested again", () => {
     let result = render();
-
-    result.splitTerminalRight();
+    result.createTerminalFromShortcut();
     result = render();
-
-    expect(terminalHarness.actions.splitTerminalRight).toHaveBeenCalledWith(
+    expect(result.terminalFocusRequestId).toBe(1);
+    expect(terminalHarness.actions.setTerminalPresentationMode).toHaveBeenCalledWith(
       THREAD_ID,
-      "terminal-new",
+      "workspace",
     );
-    expect(result.terminalFocusRequestId).toBe(1);
+    expect(terminalHarness.actions.setTerminalOpen).toHaveBeenCalledWith(THREAD_ID, true);
+    expect(terminalHarness.actions.newTerminal).not.toHaveBeenCalled();
+  });
 
-    terminalHarness.terminalState = terminalHarness.makeTerminalState(
-      Array.from({ length: 6 }, (_, index) => `terminal-${index + 1}`),
+  it("delivers controller terminal actions only to the focused execution pane", () => {
+    render(true);
+    openWorkspaceTerminal();
+    const result = render(true);
+    expect(result.terminalFocusRequestId).toBe(1);
+    expect(terminalHarness.actions.setTerminalOpen).toHaveBeenCalledWith(THREAD_ID, true);
+    expect(terminalHarness.actions.setTerminalWorkspaceTab).toHaveBeenCalledWith(
+      THREAD_ID,
+      "terminal",
     );
-    result = render();
-    result.splitTerminalRight();
-    result = render();
 
-    expect(result.hasReachedSplitLimit).toBe(true);
-    expect(terminalHarness.actions.splitTerminalRight).toHaveBeenCalledTimes(1);
-    expect(result.terminalFocusRequestId).toBe(1);
+    render(false);
+    expect(() => openWorkspaceTerminal()).toThrow("Open a chat");
+    expect(terminalHarness.actions.setTerminalOpen).toHaveBeenCalledTimes(1);
   });
 
   it("honors close confirmation before deleting a final placeholder terminal thread", async () => {
@@ -245,11 +250,29 @@ describe("useChatTerminalController", () => {
       api: expect.any(Object),
       threadId: THREAD_ID,
       terminalId: "terminal-1",
-      clearHistoryBeforeClose: true,
+      requireStructuredClose: true,
     });
     expect(terminalHarness.actions.closeTerminal).toHaveBeenCalledWith(THREAD_ID, "terminal-1");
     expect(onDeletePlaceholderThread).toHaveBeenCalledWith(THREAD_ID);
     expect(result.terminalFocusRequestId).toBe(1);
+  });
+
+  it("keeps the terminal and its thread until structured close succeeds", async () => {
+    terminalLogic.shouldAutoDelete.mockReturnValue(true);
+    let rejectClose!: (error: Error) => void;
+    terminalSession.disposeAndClose.mockReturnValueOnce(
+      new Promise<void>((_, reject) => {
+        rejectClose = reject;
+      }),
+    );
+    const closing = render().closeTerminal("terminal-1");
+    await Promise.resolve();
+    expect(terminalHarness.actions.closeTerminal).not.toHaveBeenCalled();
+    expect(onDeletePlaceholderThread).not.toHaveBeenCalled();
+    rejectClose(new Error("Connection lost"));
+    await closing;
+    expect(terminalHarness.actions.closeTerminal).not.toHaveBeenCalled();
+    expect(onDeletePlaceholderThread).not.toHaveBeenCalled();
   });
 
   it("finalizes a naturally exited terminal without confirmation or placeholder deletion", () => {

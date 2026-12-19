@@ -1,6 +1,7 @@
 import * as React from "react";
 
 import { toastManager } from "../components/ui/toast";
+import { t, useTranslation } from "~/i18n";
 
 function fallbackCopyTextToClipboard(value: string): boolean {
   if (typeof document === "undefined" || typeof document.execCommand !== "function") {
@@ -50,7 +51,7 @@ function fallbackCopyTextToClipboard(value: string): boolean {
 
 export async function copyTextToClipboard(value: string): Promise<void> {
   if (typeof window === "undefined") {
-    throw new Error("Clipboard API unavailable.");
+    throw new Error(t("common:clipboardAPIUnavailable"));
   }
 
   if (!value) {
@@ -73,7 +74,7 @@ export async function copyTextToClipboard(value: string): Promise<void> {
     return;
   }
 
-  throw new Error("Clipboard API unavailable.");
+  throw new Error(t("common:clipboardAPIUnavailable"));
 }
 
 export function useCopyToClipboard<TContext = void>({
@@ -92,8 +93,7 @@ export function useCopyToClipboard<TContext = void>({
   const onErrorRef = React.useRef(onError);
   const timeoutRef = React.useRef(timeout);
 
-  // Mirrored in an effect (not during render) so the hook stays eligible for
-  // React Compiler; copyToClipboard only runs from post-commit user events.
+  // Mirrored in an effect, not during render, so the hook stays eligible for React Compiler.
   React.useEffect(() => {
     onCopyRef.current = onCopy;
     onErrorRef.current = onError;
@@ -127,7 +127,6 @@ export function useCopyToClipboard<TContext = void>({
     );
   }, []);
 
-  // Cleanup timeout on unmount
   React.useEffect(() => {
     return (): void => {
       if (timeoutIdRef.current) {
@@ -139,35 +138,99 @@ export function useCopyToClipboard<TContext = void>({
   return { copyToClipboard, isCopied };
 }
 
-/**
- * Copy a filesystem path and surface the shared success/error toast. Single source
- * of truth for the "Path copied" affordance used by the sidebar and the kanban board.
- */
-export function useCopyPathToClipboard(): (path: string) => void {
-  const { copyToClipboard } = useCopyToClipboard<{ path: string }>({
-    onCopy: (ctx) =>
-      toastManager.add({ type: "success", title: "Path copied", description: ctx.path }),
-    onError: (error) =>
-      toastManager.add({
-        type: "error",
-        title: "Failed to copy path",
-        description: error instanceof Error ? error.message : "An error occurred.",
-      }),
-  });
-  return (path: string) => copyToClipboard(path, { path });
+interface CopyToastLabels {
+  successTitle: string;
+  successDescription: string;
+  errorTitle: string;
 }
 
-/** Copy a thread id and surface the shared "Thread ID copied" toast. */
-export function useCopyThreadIdToClipboard(): (threadId: string) => void {
-  const { copyToClipboard } = useCopyToClipboard<{ threadId: string }>({
-    onCopy: (ctx) =>
-      toastManager.add({ type: "success", title: "Thread ID copied", description: ctx.threadId }),
-    onError: (error) =>
+function useCopyWithToasts(): (value: string, labels: CopyToastLabels) => void {
+  const { t } = useTranslation();
+
+  const { copyToClipboard } = useCopyToClipboard<CopyToastLabels>({
+    onCopy: (labels) =>
+      toastManager.add({
+        type: "success",
+        title: labels.successTitle,
+        description: labels.successDescription,
+      }),
+    onError: (error, labels) =>
       toastManager.add({
         type: "error",
-        title: "Failed to copy thread ID",
-        description: error instanceof Error ? error.message : "An error occurred.",
+        title: labels.errorTitle,
+        description: error instanceof Error ? error.message : t("common:proposedPlan_unknownError"),
       }),
   });
-  return (threadId: string) => copyToClipboard(threadId, { threadId });
+  return copyToClipboard;
+}
+
+export function useCopyPathToClipboard(): (path: string) => void {
+  const { t } = useTranslation();
+
+  const copy = useCopyWithToasts();
+  return (path: string) =>
+    copy(path, {
+      successTitle: t("common:pathCopied"),
+      successDescription: path,
+      errorTitle: t("common:failedToCopyPath"),
+    });
+}
+
+export function useCopyFileContentsToClipboard(): (
+  contents: string,
+  fileName: string,
+  options?: { partial?: boolean },
+) => void {
+  const { t } = useTranslation();
+
+  const copy = useCopyWithToasts();
+  return (contents: string, fileName: string, options?: { partial?: boolean }) => {
+    if (contents.length === 0) {
+      toastManager.add({
+        type: "info",
+        title: t("common:nothingToCopy"),
+        description: t("common:fileIsEmpty"),
+      });
+      return;
+    }
+    copy(
+      contents,
+      options?.partial
+        ? {
+            successTitle: t("common:partialContentsCopied"),
+            successDescription: t("common:largeFileOnlyTheLoadedPartWasCopied"),
+            errorTitle: t("common:failedToCopyContents"),
+          }
+        : {
+            successTitle: t("common:contentsCopied"),
+            successDescription: fileName,
+            errorTitle: t("common:failedToCopyContents"),
+          },
+    );
+  };
+}
+
+export function useCopyThreadIdToClipboard(): (threadId: string) => void {
+  const { t } = useTranslation();
+
+  const copy = useCopyWithToasts();
+  return (threadId: string) =>
+    copy(threadId, {
+      successTitle: t("common:threadIDCopied"),
+      successDescription: threadId,
+      errorTitle: t("common:failedToCopyThreadID"),
+    });
+}
+
+/** Copy a shell command to paste into a terminal, with the shared copy toasts. */
+export function useCopyTerminalCommandToClipboard(): (command: string) => void {
+  const { t } = useTranslation();
+
+  const copy = useCopyWithToasts();
+  return (command: string) =>
+    copy(command, {
+      successTitle: t("lattice:terminalCommandCopied"),
+      successDescription: command,
+      errorTitle: t("lattice:couldNotCopyTerminalCommand"),
+    });
 }

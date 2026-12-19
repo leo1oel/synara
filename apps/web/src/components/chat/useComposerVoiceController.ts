@@ -1,9 +1,9 @@
-// FILE: useComposerVoiceController.ts
-// Purpose: Own the composer voice-note state machine for recording, cancellation, and transcription.
-// Layer: Chat composer hook
-// Depends on: useVoiceRecorder, ChatView voice helper logic, and the native API voice endpoint.
-
-import { type ProviderKind, type ServerProviderStatus, type ThreadId } from "@synara/contracts";
+import {
+  type ProviderInstanceId,
+  type ProviderKind,
+  type ServerProviderStatus,
+  type ThreadId,
+} from "@synara/contracts";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import type { Project } from "../../types";
@@ -14,7 +14,8 @@ import {
 } from "../../lib/voiceRecorder";
 import { readNativeApi } from "../../nativeApi";
 import type { RefreshProviderStatusesNow } from "../../hooks/useProviderStatusRefresh";
-import { toastManager } from "../ui/toast";
+import { toastManager, reportToastIssue } from "../ui/toast";
+import { diagnosticIssueReason } from "../../lib/rendererErrorDiagnostics";
 import {
   deriveComposerVoiceState,
   describeVoiceRecordingStartError,
@@ -39,6 +40,8 @@ export interface UseComposerVoiceControllerOptions {
   activeThreadId: ThreadId | null;
   threadId: ThreadId;
   selectedProvider: ProviderKind;
+  selectedProviderInstanceId: ProviderInstanceId;
+  voiceProviderInstanceId: ProviderInstanceId;
   activeProviderStatus: ServerProviderStatus | null;
   pendingUserInputCount: number;
   onTranscriptReady: (transcript: string) => void;
@@ -50,12 +53,14 @@ export interface UseComposerVoiceControllerOptions {
 
 export interface UseComposerVoiceControllerResult {
   isVoiceRecording: boolean;
+  isVoiceStarting: boolean;
+  isVoiceWaitingForAudio: boolean;
   isVoiceTranscribing: boolean;
   voiceWaveformLevels: readonly number[];
   voiceRecordingDurationLabel: string;
   showVoiceNotesControl: boolean;
   startComposerVoiceRecording: () => Promise<void>;
-  submitComposerVoiceRecording: () => Promise<void>;
+  submitComposerVoiceRecording: () => Promise<boolean>;
   cancelComposerVoiceRecording: () => void;
 }
 
@@ -68,7 +73,6 @@ const DEFAULT_FAILURE_COPY: ComposerVoiceFailureCopy = {
   refreshActionLabel: "Refresh status",
 };
 
-// Keeps the async transcription lifecycle out of ChatView so the component can stay UI-focused.
 export function useComposerVoiceController(
   options: UseComposerVoiceControllerOptions,
 ): UseComposerVoiceControllerResult {
@@ -77,6 +81,8 @@ export function useComposerVoiceController(
     activeThreadId,
     threadId,
     selectedProvider,
+    selectedProviderInstanceId,
+    voiceProviderInstanceId,
     activeProviderStatus,
     pendingUserInputCount,
     onTranscriptReady,
@@ -88,6 +94,8 @@ export function useComposerVoiceController(
   const actionArmDelayMs = actionArmDelayMsProp ?? 0;
   const {
     isRecording: isVoiceRecording,
+    isStarting: isVoiceStarting,
+    hasAudioSignal: hasVoiceAudioSignal,
     durationMs: voiceRecordingDurationMs,
     waveformLevels: voiceWaveformLevels,
     startRecording: startVoiceRecording,
@@ -98,20 +106,24 @@ export function useComposerVoiceController(
   const voiceTranscriptionRequestIdRef = useRef(0);
   const voiceThreadIdRef = useRef(threadId);
   const voiceProviderRef = useRef<ProviderKind>(selectedProvider);
+  const composerProviderInstanceRef = useRef<ProviderInstanceId>(selectedProviderInstanceId);
+  const voiceProviderInstanceRef = useRef<ProviderInstanceId>(voiceProviderInstanceId);
   const voiceRecordingStartedAtRef = useRef<number | null>(null);
   const failureCopy = {
     ...DEFAULT_FAILURE_COPY,
     ...failureCopyOverrides,
   };
-  // A transcription can resolve immediately after navigation commits, so stamp
-  // its identity before passive effects and browser events can observe it.
   useLayoutEffect(() => {
     voiceThreadIdRef.current = threadId;
     voiceProviderRef.current = selectedProvider;
-  }, [threadId, selectedProvider]);
+    composerProviderInstanceRef.current = selectedProviderInstanceId;
+    voiceProviderInstanceRef.current = voiceProviderInstanceId;
+  }, [threadId, selectedProvider, selectedProviderInstanceId, voiceProviderInstanceId]);
 
   const voiceRecordingDurationLabel = formatVoiceRecordingDuration(voiceRecordingDurationMs);
   const { canStartVoiceNotes, showVoiceNotesControl } = deriveComposerVoiceState({
+    enabled: activeProviderStatus?.enabled,
+    available: activeProviderStatus?.available === true,
     authStatus: activeProviderStatus?.authStatus,
     voiceTranscriptionAvailable: activeProviderStatus?.voiceTranscriptionAvailable,
     isRecording: isVoiceRecording,
@@ -122,14 +134,19 @@ export function useComposerVoiceController(
     const invalidatedRequestId = voiceTranscriptionRequestIdRef.current + 1;
     voiceTranscriptionRequestIdRef.current = invalidatedRequestId;
     voiceRecordingStartedAtRef.current = null;
-    // The spinner reset rides the cancel promise so no state is written
-    // synchronously inside the effect (keeps the hook compiler-eligible).
+    // The spinner reset rides the cancel promise so no state is written synchronously in the effect (keeps the hook compiler-eligible).
     void cancelVoiceRecording().finally(() => {
       if (voiceTranscriptionRequestIdRef.current === invalidatedRequestId) {
         setIsVoiceTranscribing(false);
       }
     });
-  }, [cancelVoiceRecording, selectedProvider, threadId]);
+  }, [
+    cancelVoiceRecording,
+    selectedProvider,
+    selectedProviderInstanceId,
+    threadId,
+    voiceProviderInstanceId,
+  ]);
 
   useEffect(
     () => () => {
@@ -212,6 +229,7 @@ export function useComposerVoiceController(
       void api?.server
         .prewarmVoice?.({
           provider: "codex",
+          providerInstanceId: voiceProviderInstanceId,
           cwd: activeProject.cwd,
           ...(activeThreadId ? { threadId: activeThreadId } : {}),
         })
@@ -220,20 +238,24 @@ export function useComposerVoiceController(
       if (isVoiceRecordingCancelledError(error)) {
         return;
       }
-      toastManager.add({
+      const toastId = toastManager.add({
         type: "error",
         title: "Could not start recording",
         description: describeVoiceRecordingStartError(error),
       });
+      reportToastIssue(toastId, {
+        code: "voice.record.failed",
+        reason: diagnosticIssueReason(error),
+      });
     }
   };
 
-  const submitComposerVoiceRecording = (): Promise<void> => {
+  const submitComposerVoiceRecording = (): Promise<boolean> => {
     if (!activeProject || !isVoiceRecording) {
-      return Promise.resolve();
+      return Promise.resolve(false);
     }
     if (!isVoiceActionArmed()) {
-      return Promise.resolve();
+      return Promise.resolve(false);
     }
 
     const api = readNativeApi();
@@ -243,50 +265,64 @@ export function useComposerVoiceController(
         title: "Voice transcription is unavailable right now.",
       });
       void cancelVoiceRecording();
-      return Promise.resolve();
+      return Promise.resolve(false);
     }
 
     setIsVoiceTranscribing(true);
+    const startedAt = performance.now();
+    let transcriptionStarted = false;
     const requestId = voiceTranscriptionRequestIdRef.current + 1;
     voiceTranscriptionRequestIdRef.current = requestId;
     const requestThreadId = threadId;
     const requestProvider = selectedProvider;
+    const requestProviderInstanceId = selectedProviderInstanceId;
+    const requestVoiceProviderInstanceId = voiceProviderInstanceId;
     const isCurrentVoiceRequest = () =>
       voiceTranscriptionRequestIdRef.current === requestId &&
       voiceThreadIdRef.current === requestThreadId &&
-      voiceProviderRef.current === requestProvider;
+      voiceProviderRef.current === requestProvider &&
+      composerProviderInstanceRef.current === requestProviderInstanceId &&
+      voiceProviderInstanceRef.current === requestVoiceProviderInstanceId;
 
-    // Promise chain instead of async/try-catch-finally: React Compiler does
-    // not yet support try/finally, and it would skip optimizing this hook.
     return stopVoiceRecording()
-      .then((payload) => {
+      .then(async (clips) => {
         if (!isCurrentVoiceRequest()) {
-          return;
+          return false;
         }
-        if (!payload) {
+        if (!clips) {
           toastManager.add({
             type: "warning",
             title: "No audio was captured.",
           });
-          return;
+          return false;
         }
-        return api.server
-          .transcribeVoice({
+        const transcript: string[] = [];
+        for await (const clip of clips) {
+          if (!isCurrentVoiceRequest()) {
+            return false;
+          }
+          transcriptionStarted = true;
+          const result = await api.server.transcribeVoice({
             provider: "codex",
+            providerInstanceId: requestVoiceProviderInstanceId,
             cwd: activeProject.cwd,
             ...(activeThreadId ? { threadId: activeThreadId } : {}),
-            ...payload,
-          })
-          .then((result) => {
-            if (!isCurrentVoiceRequest()) {
-              return;
-            }
-            onTranscriptReady(result.text);
+            ...clip,
           });
+          if (!isCurrentVoiceRequest()) {
+            return false;
+          }
+          transcript.push(result.text);
+        }
+        if (!isCurrentVoiceRequest()) {
+          return false;
+        }
+        onTranscriptReady(transcript.join(" "));
+        return true;
       })
       .catch((error: unknown) => {
         if (!isCurrentVoiceRequest()) {
-          return;
+          return false;
         }
 
         const description =
@@ -297,7 +333,7 @@ export function useComposerVoiceController(
         if (authExpired) {
           void refreshVoiceStatus();
         }
-        toastManager.add({
+        const toastId = toastManager.add({
           type: "error",
           title: authExpired ? failureCopy.authExpiredTitle : failureCopy.transcriptionFailedTitle,
           description: authExpired ? failureCopy.authExpiredDescription : description,
@@ -312,14 +348,19 @@ export function useComposerVoiceController(
               }
             : {}),
         });
+        reportToastIssue(toastId, {
+          code: transcriptionStarted ? "voice.transcribe.failed" : "voice.record.failed",
+          reason: authExpired ? "auth" : diagnosticIssueReason(error),
+          durationMs: performance.now() - startedAt,
+        });
+        return false;
       })
       .finally(() => {
         if (isCurrentVoiceRequest()) {
           voiceRecordingStartedAtRef.current = null;
           setIsVoiceTranscribing(false);
         }
-      })
-      .then(() => undefined);
+      });
   };
 
   const cancelComposerVoiceRecording = () => {
@@ -334,6 +375,8 @@ export function useComposerVoiceController(
 
   return {
     isVoiceRecording,
+    isVoiceStarting,
+    isVoiceWaitingForAudio: isVoiceRecording && !hasVoiceAudioSignal,
     isVoiceTranscribing,
     voiceWaveformLevels,
     voiceRecordingDurationLabel,

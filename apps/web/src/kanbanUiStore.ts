@@ -1,35 +1,31 @@
-// FILE: kanbanUiStore.ts
-// Purpose: Persists kanban control-center UI state (manual draft-card order per project)
-//          plus the ephemeral optimistic-dispatch overlay for drag-to-In-Progress drops.
-// Layer: UI state store
-// Exports: useKanbanUiStore
+import { executionStorage } from "./lib/hosts/executionStorage";
 
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 
 import type { KanbanOptimisticDispatchSnapshot } from "./components/kanban/kanban.logic";
 
+export type KanbanViewMode = "classic" | "v2";
+
 interface KanbanUiStoreState {
-  /** Manual order of draft-column card ids per project, captured after a drag. */
   draftOrderByProjectId: Record<string, string[]>;
   setDraftOrder: (projectId: string, order: readonly string[]) => void;
   clearDraftOrder: (projectId: string) => void;
-  /**
-   * Ephemeral (never persisted): dispatched drops still waiting for their first
-   * runtime signal. The board renders these In Progress; reconciliation clears them
-   * when runtime state settles, expiry reverts them when it never does.
-   */
+  kanbanViewMode: KanbanViewMode;
+  setKanbanViewMode: (mode: KanbanViewMode) => void;
+  kanbanNeedsReviewFilter: boolean;
+  setKanbanNeedsReviewFilter: (enabled: boolean) => void;
+  hasRevealedReviewFold: boolean;
+  setHasRevealedReviewFold: (revealed: boolean) => void;
   optimisticDispatchByThreadId: Record<string, KanbanOptimisticDispatchSnapshot>;
   markOptimisticDispatch: (threadId: string, entry: KanbanOptimisticDispatchSnapshot) => void;
   clearOptimisticDispatch: (threadId: string) => void;
-  /** Removes entries dropped at or before cutoffMs; returns them for revert toasts. */
   expireOptimisticDispatches: (
     cutoffMs: number,
   ) => Array<[string, KanbanOptimisticDispatchSnapshot]>;
 }
 
 const KANBAN_UI_STORAGE_KEY = "synara:kanban-ui:v1";
-// Stale card ids are harmless (ordering ignores unknown ids) but should not grow unbounded.
 const MAX_DRAFT_ORDER_LENGTH = 200;
 
 function sanitizeDraftOrder(value: unknown): string[] {
@@ -65,6 +61,18 @@ function sanitizeDraftOrderByProjectId(value: unknown): Record<string, string[]>
   return result;
 }
 
+function sanitizeViewMode(value: unknown): KanbanViewMode {
+  return value === "classic" ? "classic" : "v2";
+}
+
+function sanitizeNeedsReviewFilter(value: unknown): boolean {
+  return value === true;
+}
+
+function sanitizeHasRevealedReviewFold(value: unknown): boolean {
+  return value === true;
+}
+
 export const useKanbanUiStore = create<KanbanUiStoreState>()(
   persist(
     (set) => ({
@@ -98,6 +106,27 @@ export const useKanbanUiStore = create<KanbanUiStoreState>()(
           delete next[projectId];
           return { draftOrderByProjectId: next };
         });
+      },
+      kanbanViewMode: "v2",
+      setKanbanViewMode: (mode) => {
+        set((state) => (state.kanbanViewMode === mode ? state : { kanbanViewMode: mode }));
+      },
+      kanbanNeedsReviewFilter: false,
+      setKanbanNeedsReviewFilter: (enabled) => {
+        set((state) => {
+          if (state.kanbanNeedsReviewFilter === enabled) {
+            return state;
+          }
+          return enabled
+            ? { kanbanNeedsReviewFilter: true }
+            : { kanbanNeedsReviewFilter: false, hasRevealedReviewFold: false };
+        });
+      },
+      hasRevealedReviewFold: false,
+      setHasRevealedReviewFold: (revealed) => {
+        set((state) =>
+          state.hasRevealedReviewFold === revealed ? state : { hasRevealedReviewFold: revealed },
+        );
       },
       optimisticDispatchByThreadId: {},
       markOptimisticDispatch: (threadId, entry) => {
@@ -137,17 +166,31 @@ export const useKanbanUiStore = create<KanbanUiStoreState>()(
     }),
     {
       name: KANBAN_UI_STORAGE_KEY,
-      storage: createJSONStorage(() => localStorage),
+      storage: createJSONStorage(() => executionStorage),
       partialize: (state) => ({
         draftOrderByProjectId: state.draftOrderByProjectId,
+        kanbanViewMode: state.kanbanViewMode,
+        kanbanNeedsReviewFilter: state.kanbanNeedsReviewFilter,
+        hasRevealedReviewFold: state.hasRevealedReviewFold,
       }),
-      merge: (persistedState, currentState) => ({
-        ...currentState,
-        draftOrderByProjectId: sanitizeDraftOrderByProjectId(
-          (persistedState as Partial<Pick<KanbanUiStoreState, "draftOrderByProjectId">> | undefined)
-            ?.draftOrderByProjectId,
-        ),
-      }),
+      merge: (persistedState, currentState) => {
+        const persisted = persistedState as Partial<
+          Pick<
+            KanbanUiStoreState,
+            | "draftOrderByProjectId"
+            | "kanbanViewMode"
+            | "kanbanNeedsReviewFilter"
+            | "hasRevealedReviewFold"
+          >
+        > | null;
+        return {
+          ...currentState,
+          draftOrderByProjectId: sanitizeDraftOrderByProjectId(persisted?.draftOrderByProjectId),
+          kanbanViewMode: sanitizeViewMode(persisted?.kanbanViewMode),
+          kanbanNeedsReviewFilter: sanitizeNeedsReviewFilter(persisted?.kanbanNeedsReviewFilter),
+          hasRevealedReviewFold: sanitizeHasRevealedReviewFold(persisted?.hasRevealedReviewFold),
+        };
+      },
     },
   ),
 );

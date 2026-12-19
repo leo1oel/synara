@@ -8,8 +8,12 @@ import {
   type SpaceJumpKeybindingCommand,
   THREAD_JUMP_KEYBINDING_COMMANDS,
   type ThreadJumpKeybindingCommand,
+  THREAD_TAB_JUMP_KEYBINDING_COMMANDS,
+  type ThreadTabJumpKeybindingCommand,
 } from "@synara/contracts";
 import { isKeyboardShortcutsHelpChord } from "@synara/shared/browserShortcuts";
+import { isUnassignedKeybindingShortcut } from "@synara/shared/keybindingRules";
+import { trackShortcutCommand } from "./lib/productAnalytics";
 import { isMacPlatform, isWindowsPlatform } from "./lib/utils";
 
 export interface ShortcutEventLike {
@@ -70,23 +74,49 @@ function whenOr(left: KeybindingWhenNode, right: KeybindingWhenNode): Keybinding
 }
 
 const whenNotTerminalFocus = whenNot(whenIdentifier("terminalFocus"));
-const whenThreadJumpAvailable = whenAnd(
-  whenNotTerminalFocus,
-  whenNot(whenIdentifier("terminalWorkspaceOpen")),
+// Cmd+1..9 is app navigation on macOS even from a terminal; on Linux/Windows mod is Ctrl, so the chord yields to the shell and terminal tabs.
+const whenThreadJumpAvailable = whenOr(
+  whenAnd(whenNotTerminalFocus, whenNot(whenIdentifier("terminalWorkspaceOpen"))),
+  whenIdentifier("isMac"),
 );
-// New-surface creation chords (new chat/terminal/provider chat/split) bind to `mod`,
-// which is Cmd on macOS. xterm never forwards a Cmd-chord to the PTY, so a bare
-// `!terminalFocus` guard silently dropped these chords whenever the terminal had focus
-// — the chord did nothing instead of creating anything. `|| isMac` lets them fire from
-// the terminal on macOS while still yielding the chord to the shell on Linux/Windows,
-// where `mod` is Ctrl and keys like Ctrl+N are real shell input that must pass through.
-const whenCreationAllowed = whenOr(whenNotTerminalFocus, whenIdentifier("isMac"));
+// xterm never sends a Cmd-chord to the PTY, so !terminalFocus dropped mod chords on macOS; isMac fires them, Ctrl chords still yield.
+const whenModChordAllowed = whenOr(whenNotTerminalFocus, whenIdentifier("isMac"));
 
 export const DEFAULT_SHORTCUT_FALLBACKS: ResolvedKeybindingsConfig = [
   {
+    command: "thread.archive",
+    shortcut: commandShortcut("a", { altKey: true, shiftKey: true }),
+    whenAst: whenModChordAllowed,
+  },
+  {
+    command: "thread.snooze",
+    shortcut: commandShortcut("s", { altKey: true, shiftKey: true }),
+    whenAst: whenModChordAllowed,
+  },
+  {
+    command: "thread.markUnread",
+    shortcut: commandShortcut("u", { altKey: true, shiftKey: true }),
+    whenAst: whenModChordAllowed,
+  },
+  {
+    command: "sidechat.toggle",
+    shortcut: commandShortcut("s", { altKey: true }),
+    whenAst: whenModChordAllowed,
+  },
+  {
+    command: "rightDock.terminal",
+    shortcut: commandShortcut("j", { altKey: true }),
+    whenAst: whenModChordAllowed,
+  },
+  {
     command: "sidebar.activity",
     shortcut: commandShortcut("u", { altKey: true }),
-    whenAst: whenCreationAllowed,
+    whenAst: whenModChordAllowed,
+  },
+  {
+    command: "chat.attention.next",
+    shortcut: commandShortcut("a", { altKey: true }),
+    whenAst: whenModChordAllowed,
   },
   {
     command: "sidebar.addProject",
@@ -101,49 +131,44 @@ export const DEFAULT_SHORTCUT_FALLBACKS: ResolvedKeybindingsConfig = [
   {
     command: "chat.new",
     shortcut: commandShortcut("n"),
-    whenAst: whenCreationAllowed,
+    whenAst: whenModChordAllowed,
   },
   {
     command: "chat.newLatestProject",
     shortcut: commandShortcut("n", { shiftKey: true }),
-    whenAst: whenCreationAllowed,
+    whenAst: whenModChordAllowed,
   },
   {
     command: "chat.newClaude",
     shortcut: commandShortcut("c", { altKey: true }),
-    whenAst: whenCreationAllowed,
+    whenAst: whenModChordAllowed,
   },
   {
     command: "chat.newChat",
     shortcut: commandShortcut("n", { altKey: true }),
-    whenAst: whenCreationAllowed,
+    whenAst: whenModChordAllowed,
   },
   {
     command: "chat.newTerminal",
     shortcut: commandShortcut("t", { shiftKey: true }),
-    whenAst: whenCreationAllowed,
+    whenAst: whenModChordAllowed,
   },
   {
     command: "chat.newCodex",
     shortcut: commandShortcut("x", { altKey: true }),
-    whenAst: whenCreationAllowed,
+    whenAst: whenModChordAllowed,
   },
   {
     command: "chat.newCursor",
     shortcut: commandShortcut("r", { altKey: true }),
-    whenAst: whenCreationAllowed,
+    whenAst: whenModChordAllowed,
   },
   {
     command: "chat.split",
     shortcut: commandShortcut("\\"),
-    whenAst: whenCreationAllowed,
+    whenAst: whenModChordAllowed,
   },
-  // Installed-app only (Electron / standalone PWA). Browsers reserve Ctrl+Tab and
-  // Ctrl+Shift+Tab for tab switching and won't deliver them to the page, so the
-  // recent-view switcher does not open in a normal browser tab. Uses literal Ctrl
-  // (not mod) on purpose so it stays Ctrl+Tab on macOS too, matching Arc/Helium.
-  // This intentionally ignores terminal focus; the chat route captures the chord
-  // before xterm can pass it through to the shell.
+  // Installed-app only: browsers reserve Ctrl+Tab. Literal Ctrl (not mod) keeps it Ctrl+Tab on macOS; terminal focus is ignored on purpose.
   {
     command: "view.recent.next",
     shortcut: commandShortcut("tab", { ctrlKey: true, modKey: false }),
@@ -168,8 +193,28 @@ export const DEFAULT_SHORTCUT_FALLBACKS: ResolvedKeybindingsConfig = [
     whenAst: whenNotTerminalFocus,
   },
   {
+    command: "model.effort.next",
+    shortcut: commandShortcut("tab", { shiftKey: true, modKey: false }),
+    whenAst: whenIdentifier("composerFocus"),
+  },
+  {
     command: "traitsPicker.toggle",
     shortcut: commandShortcut("e", { shiftKey: true }),
+    whenAst: whenNotTerminalFocus,
+  },
+  {
+    command: "diff.change.next",
+    shortcut: commandShortcut("arrowdown", { altKey: true, modKey: false }),
+    whenAst: whenNotTerminalFocus,
+  },
+  {
+    command: "diff.change.previous",
+    shortcut: commandShortcut("arrowup", { altKey: true, modKey: false }),
+    whenAst: whenNotTerminalFocus,
+  },
+  {
+    command: "diff.wordWrap.toggle",
+    shortcut: commandShortcut("z", { altKey: true, modKey: false }),
     whenAst: whenNotTerminalFocus,
   },
   // Cmd-only instead of mod so Ctrl+L remains available to shells on non-macOS.
@@ -179,13 +224,26 @@ export const DEFAULT_SHORTCUT_FALLBACKS: ResolvedKeybindingsConfig = [
     whenAst: whenNotTerminalFocus,
   },
   {
+    command: "chat.find",
+    shortcut: commandShortcut("f"),
+    whenAst: whenNotTerminalFocus,
+  },
+  {
+    command: "search.files",
+    shortcut: commandShortcut("p"),
+    whenAst: whenNotTerminalFocus,
+  },
+  {
+    command: "search.content",
+    shortcut: commandShortcut("f", { shiftKey: true }),
+    whenAst: whenNotTerminalFocus,
+  },
+  {
     command: "settings.usage",
     shortcut: commandShortcut("u", { shiftKey: true }),
     whenAst: whenNotTerminalFocus,
   },
-  // Cmd+Ctrl+P on macOS. On Windows/Linux the literal chord would require the
-  // Super/Windows key, which window managers routinely swallow before it reaches
-  // the app, so those platforms get Ctrl+Alt+P instead (see the sibling entry below).
+  // Cmd+Ctrl+P on macOS; on Windows/Linux the literal chord needs Super, which window managers swallow, so they get Ctrl+Alt+P.
   {
     command: "git.commitAndPush",
     shortcut: commandShortcut("p", { metaKey: true, ctrlKey: true, modKey: false }),
@@ -196,13 +254,36 @@ export const DEFAULT_SHORTCUT_FALLBACKS: ResolvedKeybindingsConfig = [
     shortcut: commandShortcut("p", { ctrlKey: true, altKey: true, modKey: false }),
     whenAst: whenAnd(whenNotTerminalFocus, whenNot(whenIdentifier("isMac"))),
   },
-  // Numbered space jumps target the switcher's visual tab order (mod+alt+1 = Void).
-  // Same guard as the creation chords: Cmd+Alt never reaches the PTY on macOS, while
-  // Ctrl+Alt+digit doubles as AltGr input on Linux/Windows and must yield to terminals.
+  {
+    command: "threadTab.next",
+    shortcut: commandShortcut("arrowright", { ctrlKey: true }),
+    whenAst: whenIdentifier("isMac"),
+  },
+  {
+    command: "threadTab.previous",
+    shortcut: commandShortcut("arrowleft", { ctrlKey: true }),
+    whenAst: whenIdentifier("isMac"),
+  },
+  {
+    command: "threadTab.next",
+    shortcut: commandShortcut("pagedown", { ctrlKey: true, modKey: false }),
+    whenAst: whenAnd(whenNotTerminalFocus, whenNot(whenIdentifier("isMac"))),
+  },
+  {
+    command: "threadTab.previous",
+    shortcut: commandShortcut("pageup", { ctrlKey: true, modKey: false }),
+    whenAst: whenAnd(whenNotTerminalFocus, whenNot(whenIdentifier("isMac"))),
+  },
+  {
+    command: "threadTab.close",
+    shortcut: commandShortcut("w"),
+    whenAst: whenAnd(whenNotTerminalFocus, whenNot(whenIdentifier("terminalWorkspaceOpen"))),
+  },
+  // Ctrl+Alt+digit doubles as AltGr input on Linux/Windows and must yield to terminals; Cmd+Alt never reaches the PTY on macOS.
   ...SPACE_JUMP_KEYBINDING_COMMANDS.map((command, index) => ({
     command,
     shortcut: commandShortcut(String(index + 1), { altKey: true }),
-    whenAst: whenCreationAllowed,
+    whenAst: whenModChordAllowed,
   })),
   {
     command: "thread.jump.1",
@@ -250,6 +331,11 @@ export const DEFAULT_SHORTCUT_FALLBACKS: ResolvedKeybindingsConfig = [
     whenAst: whenThreadJumpAvailable,
   },
   {
+    command: "thread.copyId",
+    shortcut: commandShortcut("c", { shiftKey: true }),
+    whenAst: whenModChordAllowed,
+  },
+  {
     command: "terminal.workspace.newFullWidth",
     shortcut: commandShortcut("j", { shiftKey: true }),
   },
@@ -260,13 +346,55 @@ export const DEFAULT_SHORTCUT_FALLBACKS: ResolvedKeybindingsConfig = [
   },
   {
     command: "terminal.workspace.terminal",
-    shortcut: commandShortcut("1"),
+    shortcut: commandShortcut("1", { ctrlKey: true, modKey: false }),
     whenAst: whenIdentifier("terminalWorkspaceOpen"),
   },
   {
     command: "terminal.workspace.chat",
-    shortcut: commandShortcut("2"),
+    shortcut: commandShortcut("2", { ctrlKey: true, modKey: false }),
     whenAst: whenIdentifier("terminalWorkspaceOpen"),
+  },
+  // Mod+S toggles the sidebar except in the code editor (save) and in a terminal on Windows/Linux (Ctrl+S is shell input).
+  {
+    command: "sidebar.toggle",
+    shortcut: commandShortcut("b"),
+    whenAst: whenNotTerminalFocus,
+  },
+  {
+    command: "sidebar.toggle",
+    shortcut: commandShortcut("s"),
+    whenAst: whenAnd(
+      whenNot(whenIdentifier("editorFocus")),
+      whenOr(whenNotTerminalFocus, whenIdentifier("isMac")),
+    ),
+  },
+  {
+    command: "editor.file.save",
+    shortcut: commandShortcut("s"),
+    whenAst: whenIdentifier("editorFocus"),
+  },
+  ...(
+    [
+      ["editor.commands", "f1", false],
+      ["editor.rename", "f2", false],
+      ["editor.goToDefinition", "f12", false],
+      ["editor.findReferences", "f12", true],
+      ["editor.debug.start", "f5", false],
+      ["editor.debug.stop", "f5", true],
+      ["editor.debug.toggleBreakpoint", "f9", false],
+      ["editor.debug.stepOver", "f10", false],
+      ["editor.debug.stepInto", "f11", false],
+      ["editor.debug.stepOut", "f11", true],
+    ] as const
+  ).map(([command, key, shiftKey]) => ({
+    command,
+    shortcut: commandShortcut(key, { shiftKey, modKey: false }),
+    whenAst: whenNotTerminalFocus,
+  })),
+  {
+    command: "editor.quickFix",
+    shortcut: commandShortcut("."),
+    whenAst: whenNotTerminalFocus,
   },
 ];
 
@@ -275,6 +403,8 @@ const TERMINAL_WORD_FORWARD = "\u001bf";
 const TERMINAL_LINE_START = "\u0001";
 const TERMINAL_LINE_END = "\u0005";
 const EVENT_CODE_KEY_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  // Option+Space reports a non-breaking space on macOS, so match it by physical key.
+  Space: [" "],
   BracketLeft: ["["],
   BracketRight: ["]"],
   Digit0: ["0"],
@@ -315,6 +445,47 @@ const EVENT_CODE_KEY_ALIASES: Readonly<Record<string, readonly string[]>> = {
   KeyZ: ["z"],
 };
 
+export function shortcutKeyFromEventCode(code: string | undefined): string | null {
+  return (code ? EVENT_CODE_KEY_ALIASES[code]?.[0] : undefined) ?? null;
+}
+
+export function isUnassignedKeybinding(binding: Pick<ResolvedKeybindingRule, "shortcut">): boolean {
+  return isUnassignedKeybindingShortcut(binding.shortcut);
+}
+
+let dispatchSuspensions = 0;
+
+export function suspendShortcutDispatch(): () => void {
+  dispatchSuspensions += 1;
+  let resumed = false;
+  return () => {
+    if (resumed) return;
+    resumed = true;
+    dispatchSuspensions -= 1;
+  };
+}
+
+export function isShortcutDispatchSuspended(): boolean {
+  return dispatchSuspensions > 0;
+}
+
+export type ShortcutClaim = (event: KeyboardEvent) => boolean;
+const shortcutClaims = new Set<ShortcutClaim>();
+
+export function claimShortcuts(claim: ShortcutClaim): () => void {
+  shortcutClaims.add(claim);
+  return () => {
+    shortcutClaims.delete(claim);
+  };
+}
+
+export function isShortcutClaimed(event: ShortcutEventLike): boolean {
+  if (shortcutClaims.size === 0 || typeof KeyboardEvent === "undefined") return false;
+  if (!(event instanceof KeyboardEvent)) return false;
+  for (const claim of shortcutClaims) if (claim(event)) return true;
+  return false;
+}
+
 function normalizeEventKey(key: string): string {
   const normalized = key.toLowerCase();
   if (normalized === "esc") return "escape";
@@ -323,8 +494,11 @@ function normalizeEventKey(key: string): string {
   return normalized;
 }
 
+/** A typed letter matches only as itself (its physical key too would double-fire on AZERTY); other keys (ß, !) also match physically. */
 function resolveEventKeys(event: ShortcutEventLike): Set<string> {
-  const keys = new Set([normalizeEventKey(event.key)]);
+  const typed = normalizeEventKey(event.key);
+  const keys = new Set([typed]);
+  if (/^[a-z0-9]$/.test(typed)) return keys;
   const aliases = event.code ? EVENT_CODE_KEY_ALIASES[event.code] : undefined;
   if (!aliases) return keys;
 
@@ -334,9 +508,14 @@ function resolveEventKeys(event: ShortcutEventLike): Set<string> {
   return keys;
 }
 
-function matchesShortcutModifiers(
-  event: ShortcutEventLike,
-  shortcut: KeybindingShortcut,
+/**
+ * Whether a press holds exactly the shortcut's modifiers. `modKey` is ⌘ on a
+ * Mac and Ctrl elsewhere, and ⌘ and Ctrl are never each other's stand-in: on a
+ * Mac, Ctrl+K and Ctrl+H are the text field's own keys, not ⌘K and ⌘H.
+ */
+export function matchesShortcutModifiers(
+  event: Pick<ShortcutEventLike, "metaKey" | "ctrlKey" | "shiftKey" | "altKey">,
+  shortcut: Omit<KeybindingShortcut, "key">,
   platform = navigator.platform,
 ): boolean {
   const useMetaForMod = isMacPlatform(platform);
@@ -350,7 +529,7 @@ function matchesShortcutModifiers(
   );
 }
 
-function matchesShortcut(
+export function matchesShortcut(
   event: ShortcutEventLike,
   shortcut: KeybindingShortcut,
   platform = navigator.platform,
@@ -364,9 +543,6 @@ function resolvePlatform(options: ShortcutMatchOptions | undefined): string {
 }
 
 function resolveContext(options: ShortcutMatchOptions | undefined): ShortcutMatchContext {
-  // `isMac` is derived from the resolved platform so `when` clauses can gate on it
-  // (e.g. `whenCreationAllowed`) without every dispatch site having to thread the flag
-  // through `context`. An explicit `context.isMac` still wins via the spread below.
   return {
     terminalFocus: false,
     terminalOpen: false,
@@ -375,7 +551,10 @@ function resolveContext(options: ShortcutMatchOptions | undefined): ShortcutMatc
   };
 }
 
-function evaluateWhenNode(node: KeybindingWhenNode, context: ShortcutMatchContext): boolean {
+export function evaluateWhenNode(
+  node: KeybindingWhenNode,
+  context: Readonly<Record<string, boolean>>,
+): boolean {
   switch (node.type) {
     case "identifier":
       if (node.name === "true") return true;
@@ -398,7 +577,10 @@ function matchesWhenClause(
   return evaluateWhenNode(whenAst, context);
 }
 
-function shortcutConflictKey(shortcut: KeybindingShortcut, platform = navigator.platform): string {
+export function shortcutConflictKey(
+  shortcut: KeybindingShortcut,
+  platform = navigator.platform,
+): string {
   const useMetaForMod = isMacPlatform(platform);
   const metaKey = shortcut.metaKey || (shortcut.modKey && useMetaForMod);
   const ctrlKey = shortcut.ctrlKey || (shortcut.modKey && !useMetaForMod);
@@ -417,13 +599,23 @@ function findEffectiveShortcutForCommand(
   command: KeybindingCommand,
   options?: ShortcutMatchOptions,
 ): KeybindingShortcut | null {
+  return findEffectiveKeybindingForCommand(keybindings, command, options)?.shortcut ?? null;
+}
+
+export function findEffectiveKeybindingForCommand(
+  keybindings: ResolvedKeybindingsConfig,
+  command: KeybindingCommand,
+  options?: ShortcutMatchOptions,
+): ResolvedKeybindingRule | null {
   const platform = resolvePlatform(options);
   const context = resolveContext(options);
   const claimedShortcuts = new Set<string>();
 
   for (let index = keybindings.length - 1; index >= 0; index -= 1) {
     const binding = keybindings[index];
-    if (!binding) continue;
+    // Retired split bindings must not consume shell shortcuts from older configs.
+    if (!binding || isUnassignedKeybinding(binding) || binding.command.startsWith("terminal.split"))
+      continue;
     if (!matchesWhenClause(binding.whenAst, context)) continue;
 
     const conflictKey = shortcutConflictKey(binding.shortcut, platform);
@@ -433,11 +625,36 @@ function findEffectiveShortcutForCommand(
 
     claimedShortcuts.add(conflictKey);
     if (binding.command === command) {
-      return binding.shortcut;
+      return binding;
     }
   }
 
   return null;
+}
+
+export function resolveKeybindingForCommand(
+  keybindings: ResolvedKeybindingsConfig,
+  command: KeybindingCommand,
+  options?: ShortcutMatchOptions,
+): ResolvedKeybindingRule | null {
+  return (
+    findEffectiveKeybindingForCommand(keybindings, command, options) ??
+    findEffectiveKeybindingForCommand(getFallbackBindings(keybindings), command, options)
+  );
+}
+
+export function formatKeybindingWhenExpression(node: KeybindingWhenNode | undefined): string {
+  if (!node) return "";
+  switch (node.type) {
+    case "identifier":
+      return node.name;
+    case "not":
+      return `!(${formatKeybindingWhenExpression(node.node)})`;
+    case "and":
+      return `(${formatKeybindingWhenExpression(node.left)} && ${formatKeybindingWhenExpression(node.right)})`;
+    case "or":
+      return `(${formatKeybindingWhenExpression(node.left)} || ${formatKeybindingWhenExpression(node.right)})`;
+  }
 }
 
 function matchesCommandShortcut(
@@ -446,7 +663,10 @@ function matchesCommandShortcut(
   command: KeybindingCommand,
   options?: ShortcutMatchOptions,
 ): boolean {
-  return resolveShortcutCommand(event, keybindings, options) === command;
+  return (
+    dispatchSuspensions === 0 &&
+    resolveShortcutCommandUntracked(event, keybindings, options) === command
+  );
 }
 
 function resolveShortcutCommandFromBindings(
@@ -459,7 +679,9 @@ function resolveShortcutCommandFromBindings(
 
   for (let index = keybindings.length - 1; index >= 0; index -= 1) {
     const binding = keybindings[index];
-    if (!binding) continue;
+    // Retired split bindings must not consume shell shortcuts from older configs.
+    if (!binding || isUnassignedKeybinding(binding) || binding.command.startsWith("terminal.split"))
+      continue;
     if (!matchesWhenClause(binding.whenAst, context)) continue;
     if (!matchesShortcut(event, binding.shortcut, platform)) continue;
     return binding.command;
@@ -476,6 +698,19 @@ function getFallbackBindings(
 }
 
 export function resolveShortcutCommand(
+  event: ShortcutEventLike,
+  keybindings: ResolvedKeybindingsConfig,
+  options?: ShortcutMatchOptions,
+): string | null {
+  if (dispatchSuspensions > 0 || isShortcutClaimed(event)) return null;
+  const command = resolveShortcutCommandUntracked(event, keybindings, options);
+  if (command !== null && typeof event === "object" && event !== null) {
+    trackShortcutCommand(event, command);
+  }
+  return command;
+}
+
+function resolveShortcutCommandUntracked(
   event: ShortcutEventLike,
   keybindings: ResolvedKeybindingsConfig,
   options?: ShortcutMatchOptions,
@@ -501,6 +736,8 @@ function formatShortcutKeyLabel(key: string): string {
   if (key === "arrowdown") return "Down";
   if (key === "arrowleft") return "Left";
   if (key === "arrowright") return "Right";
+  if (key === "pageup") return "PgUp";
+  if (key === "pagedown") return "PgDn";
   return key.slice(0, 1).toUpperCase() + key.slice(1);
 }
 
@@ -531,11 +768,16 @@ export function formatShortcutLabel(
 const MODIFIER_SYMBOLS = new Set(["⌘", "⌥", "⌃", "⇧"]);
 
 export function splitShortcutLabel(shortcutLabel: string): string[] {
-  if (shortcutLabel.includes("+")) {
-    return shortcutLabel
+  if (
+    ![...shortcutLabel].some((char) => MODIFIER_SYMBOLS.has(char)) &&
+    shortcutLabel.includes("+")
+  ) {
+    const plusKey = shortcutLabel === "+" || shortcutLabel.endsWith("++");
+    const parts = (plusKey ? shortcutLabel.slice(0, -1) : shortcutLabel)
       .split("+")
       .map((part) => part.trim())
       .filter((part) => part.length > 0);
+    return plusKey ? [...parts, "+"] : parts;
   }
 
   if ([...shortcutLabel].some((char) => MODIFIER_SYMBOLS.has(char))) {
@@ -564,17 +806,13 @@ export function shortcutLabelForCommand(
   const contextProvided = resolvedOptions?.context !== undefined;
 
   if (!contextProvided) {
-    // Honor platform-gated `when` clauses (e.g. `isMac` / `!isMac`) using default
-    // focus flags so labels stay correct without a full UI context.
     const platformAware = findEffectiveShortcutForCommand(keybindings, command, { platform });
     if (platformAware) {
       return formatShortcutLabel(platformAware, platform);
     }
-    // Fall back to the last binding ignoring `when` so focus-gated chords
-    // (e.g. terminal-only) still surface a label in chrome affordances.
     for (let index = keybindings.length - 1; index >= 0; index -= 1) {
       const binding = keybindings[index];
-      if (!binding || binding.command !== command) continue;
+      if (!binding || binding.command !== command || isUnassignedKeybinding(binding)) continue;
       return formatShortcutLabel(binding.shortcut, platform);
     }
     for (const binding of getFallbackBindings(keybindings)) {
@@ -615,11 +853,19 @@ export function spaceJumpIndexFromCommand(command: string): number | null {
   return index === -1 ? null : index;
 }
 
+export function threadTabJumpIndexFromCommand(command: string): number | null {
+  const index = THREAD_TAB_JUMP_KEYBINDING_COMMANDS.indexOf(
+    command as ThreadTabJumpKeybindingCommand,
+  );
+  return index === -1 ? null : index;
+}
+
 export function shouldShowThreadJumpHints(
   event: ShortcutEventLike,
   keybindings: ResolvedKeybindingsConfig,
   options?: ShortcutMatchOptions,
 ): boolean {
+  if (dispatchSuspensions > 0) return false;
   const platform = resolvePlatform(options);
   const fallbackBindings = getFallbackBindings(keybindings);
 
@@ -636,87 +882,56 @@ export function shouldShowThreadJumpHints(
   return false;
 }
 
-export function isTerminalToggleShortcut(
-  event: ShortcutEventLike,
-  keybindings: ResolvedKeybindingsConfig,
-  options?: ShortcutMatchOptions,
-): boolean {
-  return matchesCommandShortcut(event, keybindings, "terminal.toggle", options);
-}
-
-export function isTerminalSplitShortcut(
-  event: ShortcutEventLike,
-  keybindings: ResolvedKeybindingsConfig,
-  options?: ShortcutMatchOptions,
-): boolean {
-  return matchesCommandShortcut(event, keybindings, "terminal.split", options);
-}
-
-export function isTerminalNewShortcut(
-  event: ShortcutEventLike,
-  keybindings: ResolvedKeybindingsConfig,
-  options?: ShortcutMatchOptions,
-): boolean {
-  return matchesCommandShortcut(event, keybindings, "terminal.new", options);
-}
-
-export function isTerminalCloseShortcut(
-  event: ShortcutEventLike,
-  keybindings: ResolvedKeybindingsConfig,
-  options?: ShortcutMatchOptions,
-): boolean {
-  return matchesCommandShortcut(event, keybindings, "terminal.close", options);
-}
-
-export function isSidebarToggleShortcut(
-  event: ShortcutEventLike,
-  keybindings: ResolvedKeybindingsConfig,
-  options?: ShortcutMatchOptions,
-): boolean {
-  return matchesCommandShortcut(event, keybindings, "sidebar.toggle", options);
-}
-
-export function isDiffToggleShortcut(
-  event: ShortcutEventLike,
-  keybindings: ResolvedKeybindingsConfig,
-  options?: ShortcutMatchOptions,
-): boolean {
-  return matchesCommandShortcut(event, keybindings, "diff.toggle", options);
-}
-
-export function isBrowserToggleShortcut(
-  event: ShortcutEventLike,
-  keybindings: ResolvedKeybindingsConfig,
-  options?: ShortcutMatchOptions,
-): boolean {
-  return matchesCommandShortcut(event, keybindings, "browser.toggle", options);
-}
-
-export function isChatNewShortcut(
-  event: ShortcutEventLike,
-  keybindings: ResolvedKeybindingsConfig,
-  options?: ShortcutMatchOptions,
-): boolean {
-  return matchesCommandShortcut(event, keybindings, "chat.new", options);
-}
-
-export function isChatNewChatShortcut(
-  event: ShortcutEventLike,
-  keybindings: ResolvedKeybindingsConfig,
-  options?: ShortcutMatchOptions,
-): boolean {
-  return (
-    matchesCommandShortcut(event, keybindings, "chat.newChat", options) ||
-    matchesCommandShortcut(event, keybindings, "chat.newLocal", options)
-  );
-}
-
 export function isOpenFavoriteEditorShortcut(
   event: ShortcutEventLike,
   keybindings: ResolvedKeybindingsConfig,
   options?: ShortcutMatchOptions,
 ): boolean {
   return matchesCommandShortcut(event, keybindings, "editor.openFavorite", options);
+}
+
+export function isEditorFileSaveShortcut(
+  event: ShortcutEventLike,
+  keybindings: ResolvedKeybindingsConfig,
+  options?: ShortcutMatchOptions,
+): boolean {
+  return matchesCommandShortcut(event, keybindings, "editor.file.save", options);
+}
+
+/** The editor resolves the save chord from its own capture handler, so it names the focused surface instead of implying editorFocus. */
+export const CODE_EDITOR_SHORTCUT_CONTEXT: ShortcutMatchOptions = {
+  context: { editorFocus: true, terminalFocus: false },
+};
+
+export const EDITOR_SHORTCUT_COMMANDS = [
+  "editor.commands",
+  "editor.rename",
+  "editor.goToDefinition",
+  "editor.findReferences",
+  "editor.goToSymbol",
+  "editor.goToLine",
+  "editor.problems",
+  "editor.quickFix",
+  "editor.debug.start",
+  "editor.debug.stop",
+  "editor.debug.toggleBreakpoint",
+  "editor.debug.stepOver",
+  "editor.debug.stepInto",
+  "editor.debug.stepOut",
+] as const satisfies readonly KeybindingCommand[];
+export type EditorShortcutCommand = (typeof EDITOR_SHORTCUT_COMMANDS)[number];
+
+const EDITOR_SHORTCUT_COMMAND_SET: ReadonlySet<string> = new Set(EDITOR_SHORTCUT_COMMANDS);
+
+export function resolveEditorShortcutCommand(
+  event: ShortcutEventLike,
+  keybindings: ResolvedKeybindingsConfig,
+  options?: ShortcutMatchOptions,
+): EditorShortcutCommand | null {
+  const command = resolveShortcutCommand(event, keybindings, options);
+  return command !== null && EDITOR_SHORTCUT_COMMAND_SET.has(command)
+    ? (command as EditorShortcutCommand)
+    : null;
 }
 
 export function isTerminalClearShortcut(event: ShortcutEventLike): boolean {
@@ -733,6 +948,7 @@ export function isKeyboardShortcutsHelpShortcut(
   event: ShortcutEventLike,
   platform = navigator.platform,
 ): boolean {
+  if (dispatchSuspensions > 0) return false;
   return isKeyboardShortcutsHelpChord(
     {
       key: event.key,

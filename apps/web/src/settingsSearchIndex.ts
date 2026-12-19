@@ -1,438 +1,493 @@
-// FILE: settingsSearchIndex.ts
-// Purpose: Declarative, searchable index of settings rows/sections so the sidebar can
-//          surface matches by title/description the same way the editor file search does.
-// Layer: Route/UI support
-// Exports: entry type, the index, section label lookup, and the ranking helper
-
+import { inboxChatOpens } from "~/chatRecaps/chatRecapsStore";
+import { isElectron } from "~/env";
+import { isNotchIslandAvailable } from "~/hooks/useDesktopNotchIsland";
 import { rankProviderDiscoveryItems } from "~/lib/providerDiscovery";
+import { isSynaraEmbedMode } from "./embedMode";
+import { providerAccountQualifiedLabel } from "~/lib/providerInstancePresentation";
+import { getNavigatorPlatform, isLinuxPlatform, isWindowsPlatform } from "~/lib/utils";
+import { i18n, t } from "./i18n";
 import {
-  settingRowAnchorId,
+  GENERATED_SETTINGS_SEARCH_ROWS,
+  type GeneratedSettingsSearchRow,
+} from "./settingsSearchRows.generated";
+import {
+  isSettingsSectionAvailable,
+  providerAccountAnchorId,
   SETTINGS_NAV_ITEMS,
+  SETTINGS_TARGETS,
   type SettingsSectionId,
 } from "./settingsNavigation";
 
-/**
- * One searchable settings result. `title` usually matches a string SettingsRow heading so
- * the default anchor can be derived; `target: null` marks panel-only or conditional rows.
- */
 export interface SettingsSearchEntry {
   id: string;
   section: SettingsSectionId;
   title: string;
-  keywords: string;
+  keywords: readonly string[];
+  description?: string;
   target?: string | null;
+  applies?: (context: SettingsSearchContext) => boolean;
+  literal?: boolean;
 }
 
-/** DOM id a result deep-links to, or null for panel-level entries with no anchored row. */
+export interface SettingsSearchAccount {
+  readonly instanceId: string;
+  readonly label: string;
+  readonly providerLabel: string;
+  readonly identity: string | null;
+}
+
+export interface SettingsSearchContext {
+  readonly accounts?: ReadonlyArray<SettingsSearchAccount> | undefined;
+  readonly keepAwakeAvailable?: boolean;
+}
+
+const DEFAULT_SETTINGS_SEARCH_CONTEXT: SettingsSearchContext = {};
+
 export function settingsSearchEntryTarget(entry: SettingsSearchEntry): string | null {
-  return entry.target === undefined ? settingRowAnchorId(entry.title) : entry.target;
+  return entry.target ?? null;
 }
 
-// Mirrors row titles/descriptions rendered in settings panels. Panels stay mounted but render
-// null while inactive, so the sidebar cannot read every row at runtime; keep this list in sync
-// when rows are added, renamed, hidden conditionally, or represented as panel-level results.
-export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
-  // ── General ────────────────────────────────────────────────────────────────
-  {
-    id: "general:default-provider",
-    section: "general",
-    title: "Default provider",
-    keywords: "Choose the provider used for new chats. agent codex claude",
-  },
-  {
-    id: "general:new-threads",
-    section: "general",
-    title: "New threads",
-    keywords:
-      "Pick the default workspace mode for newly created draft threads. local worktree environment",
-  },
-  {
-    id: "general:project-order",
-    section: "general",
-    title: "Project order",
-    keywords: "Controls how projects are arranged in the main sidebar. sort updated created manual",
-  },
-  {
-    id: "general:thread-order",
-    section: "general",
-    title: "Thread order",
-    keywords:
-      "Controls how threads are arranged inside each project in the main sidebar. sort updated created",
-  },
-  {
-    id: "general:chats-section",
-    section: "general",
-    title: "Chats",
-    keywords:
-      "Show the standalone Chats list in the sidebar footer chats not tied to a project. sidebar section",
-  },
-  {
-    id: "general:studio-section",
-    section: "general",
-    title: "Studio",
-    keywords: "Show the Studio tab in the sidebar switcher. sidebar section content outbox",
-  },
-  {
-    id: "general:environment-default-open",
-    section: "general",
-    title: "Open by default",
-    keywords:
-      "Open the chat Environment panel automatically on normal threads. default closed open environment panel preference",
-  },
-  {
-    id: "general:environment-usage",
-    section: "general",
-    title: "Usage",
-    keywords: "Show the provider usage row in the chat Environment panel.",
-  },
-  {
-    id: "general:environment-repository",
-    section: "general",
-    title: "Repository",
-    keywords: "Show the GitHub repository link in the chat Environment panel. git changes worktree",
-  },
-  {
-    id: "general:environment-pull-request",
-    section: "general",
-    title: "Pull request",
-    keywords:
-      "Show the open pull request CI checks and review comments in the chat Environment panel. pr fix github",
-  },
-  {
-    id: "general:environment-editor",
-    section: "general",
-    title: "Editor",
-    keywords:
-      "Show the Editor section in-app editor view and Open in editor picker in the chat Environment panel.",
-  },
-  {
-    id: "general:environment-recap",
-    section: "general",
-    title: "Recap",
-    keywords: "Show the auto-generated chat recap in the Environment panel.",
-  },
-  {
-    id: "general:environment-pinned",
-    section: "general",
-    title: "Pinned messages",
-    keywords: "Show the pinned-messages checklist in the Environment panel.",
-  },
-  {
-    id: "general:environment-markers",
-    section: "general",
-    title: "Text markers",
-    keywords: "Show highlighted and underlined transcript text in the Environment panel.",
-  },
-  {
-    id: "general:environment-instructions",
-    section: "general",
-    title: "Project instructions",
-    keywords: "Show project-level instructions in the Environment panel.",
-  },
-  {
-    id: "general:environment-notepad",
-    section: "general",
-    title: "Notepad",
-    keywords: "Show the per-thread notepad in the Environment panel.",
-  },
+function entryText(entry: SettingsSearchEntry, value: string, lng?: string): string {
+  if (entry.literal) return value;
+  return lng ? i18n.t(value, { lng }) : t(value);
+}
 
-  // ── Appearance ───────────────────────────────────────────────────────────────
-  {
-    id: "appearance:theme",
-    section: "appearance",
-    title: "Theme",
-    keywords: "Choose how Synara looks across the app. dark light system color",
+export function settingsSearchEntryDescription(entry: SettingsSearchEntry): string {
+  if (entry.literal) return entry.keywords.join(" ");
+  return t(entry.description ?? entry.keywords.at(-1) ?? "");
+}
+
+export function settingsSearchEntryTitle(entry: SettingsSearchEntry): string {
+  return entryText(entry, entry.title);
+}
+
+function accountSearchEntries(
+  accounts: ReadonlyArray<SettingsSearchAccount>,
+): SettingsSearchEntry[] {
+  return accounts.map((account) => ({
+    id: `accounts:account:${account.instanceId}`,
+    section: "accounts",
+    title: providerAccountQualifiedLabel(account.providerLabel, account.label),
+    keywords: [account.identity ?? "", account.providerLabel].filter(Boolean),
+    target: providerAccountAnchorId(account.instanceId),
+    literal: true,
+  }));
+}
+
+export const ROW_EXTRA_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
+  "setting-default-provider": [
+    "settings:chooseTheProviderUsedForNewChatsAgentCodex",
+    "default provider default agent default account",
+  ],
+  "setting-new-threads": ["settings:pickTheDefaultWorkspaceModeForNewlyCreatedDraft2"],
+  "setting-fetch-before-creating-worktree": ["pull update sync origin main base branch upstream"],
+  "setting-delete-worktree-on-archive": ["settings:afterArchiveSUndoPeriodRemoveACleanWorktree2"],
+  "setting-move-sent-messages-to-top": ["settings:moveEachSentMessageToTheTopOfThe2"],
+  "setting-thread-tabs": ["settings:showOpenThreadsAsTabsInTheChatHeader3"],
+  "setting-welcome-tour": ["settings:replayTheFirstRunSetupFeatureTourProviderSelection2"],
+  "setting-project-order": ["settings:controlsHowProjectsAreArrangedInTheMainSidebar2"],
+  "setting-thread-order": ["settings:controlsHowThreadsAreArrangedInsideEachProjectIn2"],
+  "setting-working-and-unread-on-top": [
+    "settings:withRecentlyActiveOrderMoveWorkingAndUnreadThreads",
+  ],
+  "setting-chats": ["settings:showTheStandaloneChatsListInTheSidebarFooter2"],
+  "setting-hubs": ["settings:showTheHubsTabInTheSidebarSwitcherSidebar"],
+  "setting-automation-runs": ["settings:showTheThreadEachStandaloneAutomationRunCreatesIn"],
+  "setting-open-by-default": ["settings:openTheChatEnvironmentPanelAutomaticallyOnNormalThreads"],
+  "setting-subagents": ["settings:showACompactSummaryOfTheChatSSubagents2"],
+  "setting-repository": ["settings:showTheGitHubRepositoryLinkInTheChatEnvironment"],
+  "setting-pull-request": ["settings:showTheOpenPullRequestCIChecksAndReview"],
+  "setting-editor": ["settings:showTheEditorSectionInAppEditorViewAnd"],
+  "setting-ascii-background": ["settings:asciiBackgroundSearch"],
+  "setting-app-icon": ["settings:chooseTheIconSynaraUsesInTheDockOr2"],
+  "setting-use-custom-title-bar": [
+    "settings:framelessWindowSystemTitleBarWindowsLinuxCaptionControls",
+  ],
+  "setting-rounded-window-corners": ["settings:roundedWindowCornersSearch"],
+  "setting-use-system-ui-font": ["settings:useTheOperatingSystemInterfaceFontThroughoutSynara"],
+  "setting-ui-density": ["settings:controlSpacingInTheSidebarComposerChatGuttersAnd2"],
+  "setting-chat-width": ["settings:controlHowWideTheChatColumnGrowsSoTables"],
+  "setting-base-font-size": ["settings:adjustTheAppTextBaseInPixelsChatAnd"],
+  "setting-terminal-font": ["settings:typeAnyMonospaceFontInstalledOnThisDeviceE"],
+  "setting-time-format": ["settings:systemDefaultFollowsYourBrowserOrOSClockPreference2"],
+  "setting-activity-toasts": ["settings:showAnInAppToastWhenAChatOr2"],
+  "setting-desktop-notifications": ["settings:showAnOSNotificationWhenAChatOrManaged2"],
+  "setting-wait-for-subagents": ["settings:alertOnceTheAgentAndAllOfItsBackground2"],
+  "setting-notch-island": ["settings:notchIslandKeywords", "settings:notchIslandDescription"],
+  "setting-enable-appsnap": ["settings:captureTheFrontmostMacOSAppWindowWithAConfigurable"],
+  "setting-shortcut": ["settings:pressTheLeftAndRightOptionKeysAtThe"],
+  "setting-destination": ["settings:snapsJoinTheTaskYouInteractedWithInThe"],
+  "setting-capture-sound": ["settings:playAShortShutterCueWhenAWindowIs2"],
+  "setting-preview": ["settings:showTheInChatComputerPreviewTheFirstTime"],
+  "setting-cursor-colors": ["settings:theAgentPointerSColorsYourThemeAccentByDefault"],
+  "setting-side-chat-expiry": ["settings:expireASideChatAfterItSitsIdleFor"],
+  "setting-thread-title-max-words": ["settings:autoGeneratedThreadTitlesUseAtMostThisMany2"],
+  "setting-follow-up-behavior": ["settings:chooseWhetherMessagesSentDuringAnActiveTurnWait"],
+  "setting-enter-while-dictating": ["settings:chooseWhatEnterDoesWhileAVoiceNoteIs2"],
+  "setting-assistant-output": ["settings:showTokenByTokenOutputWhileAResponseIs2"],
+  "setting-fold-finished-turns": ["settings:hideAFinishedTurnSToolCallsAndIntermediate"],
+  "setting-effort-slider": ["settings:showReasoningEffortAsASliderInTheComposer"],
+  "setting-effort-bars": ["settings:effortBarsSearchKeywords"],
+  "setting-composer-suggestions": ["settings:showAPredictedNextMessageInTheEmptyComposerAfter"],
+  "setting-automatically-open-simulator": [
+    "settings:disableAutomaticIOSSimulatorDevicePaneOpeningUseSimulator",
+  ],
+  "setting-open-pull-requests-and-issues": ["settings:chooseWhereGitHubLinksInChatsOpenBuiltIn"],
+  "setting-pull-request-diff-colors": ["settings:showAdditionsInGreenAndDeletionsInRedIn2"],
+  "setting-include-fork-upstreams": ["settings:alsoListPullRequestsAndIssuesFromEachProject2"],
+  "setting-diff-layout": ["settings:defaultStackedSplitReviewPanelSideBySideUnified"],
+  "setting-diff-line-wrapping": ["settings:setTheDefaultWrapStateWhenTheDiffPanel"],
+  "setting-delete-confirmation": ["settings:askBeforeDeletingAThreadAndItsChatHistory2"],
+  "setting-archive-confirmation": ["settings:askBeforeArchivingAThreadSafetyConfirm"],
+  "setting-terminal-close-confirmation": ["settings:askBeforeClosingATerminalTabAndClearingIts2"],
+  "setting-keybindings": ["settings:openThePersistedKeybindingsJsonFileToEditAdvanced2"],
+  "setting-source-control-writing-style": [
+    "settings:repositoryConventionsConventionalCommitsCustomInstructionsCommitMessagesPR",
+  ],
+  "setting-synara-attribution": ["settings:addsCreatedWithSynaraToTheEndOfPullRequests2"],
+  "setting-saved-model-slugs": ["settings:addCustomModelSlugsForSupportedProvidersCustomModel"],
+  "setting-keep-synara-responsive": [
+    "settings:lowerAgentCPUSchedulingPriorityPerformanceLoadNiceResponsiveness",
+  ],
+  "setting-automatic-cli-update-checks": ["settings:checkCodexClaudeAndOtherProviderCLIsForNewer2"],
+  "setting-provider-updates": ["settings:updateInstalledProviderToolsThatSynaraCanSafelyUpdate"],
+  "setting-version": ["settings:currentApplicationVersionAbout"],
+  "setting-app-tour": ["settings:appTourKeywords"],
+  "setting-release-history": ["settings:aRunningLogOfEveryUpdateNewestFirstChangelog"],
+  "setting-keep-computer-awake": ["settings:caffeinateSleepMacOSPreventSleepKeepAwakeAgentWorking"],
+  "setting-stay-awake-for-remote-access": [
+    "Keep the Mac awake while plugged in and remote access is on. prevent sleep power battery",
+  ],
+};
+
+export const ROW_APPLIES: Readonly<Record<string, (context: SettingsSearchContext) => boolean>> = {
+  "setting-app-icon": () => isElectron,
+  "setting-notch-island": () => isNotchIslandAvailable(),
+  "setting-use-custom-title-bar": () => {
+    const platform = getNavigatorPlatform();
+    return isElectron && (isWindowsPlatform(platform) || isLinuxPlatform(platform));
   },
+  "setting-keep-computer-awake": ({ keepAwakeAvailable }) => keepAwakeAvailable === true,
+  "setting-ask-before-quitting": () =>
+    typeof window !== "undefined" && Boolean(window.desktopBridge),
+  // Only the desktop app can keep the machine awake for remote access.
+  "setting-stay-awake-for-remote-access": () =>
+    typeof window !== "undefined" && Boolean(window.desktopBridge?.keepAwake),
+  // The embedded Agent page hides this row: Lattice's server never predicts.
+  "setting-composer-suggestions": () => !isSynaraEmbedMode(),
+  // The embed has no Chats page: its Providers page carries this switch instead.
+  "setting-background-compaction": () => !isSynaraEmbedMode(),
+  // Inbox chat recaps: off on hosts without them; Stable without Synara Alto hides them too.
+  // The Lattice embed never shows them.
+  "setting-inbox-chat-recaps": () => !isSynaraEmbedMode() && inboxChatOpens(),
+};
+
+function generatedRowEntry(row: GeneratedSettingsSearchRow): SettingsSearchEntry {
+  const applies = ROW_APPLIES[row.target];
+  return {
+    id: `${row.section}:${row.target.replace(/^setting-/, "")}`,
+    section: row.section,
+    title: row.title,
+    keywords: [...(ROW_EXTRA_KEYWORDS[row.target] ?? []), row.description].filter(
+      (value) => value.length > 0,
+    ),
+    ...(row.description ? { description: row.description } : {}),
+    target: row.target,
+    ...(applies ? { applies } : {}),
+  };
+}
+
+export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   {
-    id: "appearance:system-ui-font",
-    section: "appearance",
-    title: "Use system UI font",
-    keywords: "Use the operating system interface font throughout Synara.",
-  },
-  {
-    id: "appearance:ui-density",
-    section: "appearance",
-    title: "UI density",
-    keywords:
-      "Control spacing in the sidebar, composer, chat gutters, and settings rows without changing font size. compact comfortable",
-  },
-  {
-    id: "appearance:base-font-size",
-    section: "appearance",
-    title: "Base font size",
-    keywords:
-      "Adjust the app text base in pixels. Chat and UI typography scale proportionally. font",
-  },
-  {
-    id: "appearance:terminal-font-size",
-    section: "appearance",
-    title: "Terminal font size",
-    keywords: "Adjust terminal text independently from the app and chat font size.",
-  },
-  {
-    id: "appearance:terminal-font",
-    section: "appearance",
-    title: "Terminal font",
-    keywords:
-      "Type any monospace font installed on this device e.g. Fira Code. system monospace family",
-  },
-  {
-    id: "appearance:font-smoothing",
-    section: "appearance",
-    title: "Font smoothing",
-    keywords: "Use macOS-style antialiasing for lighter, crisper text rendering.",
+    id: "accounts:accounts",
+    section: "accounts",
+    title: "settings:nav_accounts",
+    keywords: ["settings:accounts_searchKeywords"],
     target: null,
   },
   {
-    id: "appearance:time-format",
+    id: "accounts:add-account",
+    section: "accounts",
+    title: "settings:addAccount",
+    keywords: ["settings:accounts_addAccountKeywords"],
+    target: null,
+  },
+
+  ...GENERATED_SETTINGS_SEARCH_ROWS.map(generatedRowEntry),
+
+  {
+    id: "shortcuts:shortcuts",
+    section: "shortcuts",
+    title: "settings:nav_keyboardShortcuts",
+    keywords: ["common:advanced_keybindings"],
+    target: null,
+  },
+  {
+    target: "setting-providers",
+    id: "providers:agents",
+    section: "providers",
+    title: "settings:providers_agentsList",
+    description: "settings:chooseVisibleCodingAgentsAndManageTheirInstalledCLI",
+    keywords: [
+      "settings:allowBackgroundChecksAndNewTurnsEnablingAProvider",
+      "settings:showOrHideInstalledProvidersInThePickerAnd",
+      "settings:reviewProviderVersionsAndUpdateToolsBinaryOverridesPath",
+      "enabled providers available CLIs installed CLIs picker order",
+    ],
+  },
+  {
+    id: "privacy:share-product-analytics",
+    section: "privacy",
+    title: "Share product analytics",
+    keywords: ["Privacy consent anonymous statistics collection tracking performance Cloudflare"],
+  },
+  {
+    target: "setting-theme",
+    id: "appearance:theme",
     section: "appearance",
-    title: "Time format",
-    keywords:
-      "System default follows your browser or OS clock preference. timestamp 12-hour 24-hour locale",
-  },
-
-  // ── Notifications ─────────────────────────────────────────────────────────────
-  {
-    id: "notifications:activity-toasts",
-    section: "notifications",
-    title: "Activity toasts",
-    keywords:
-      "Show an in-app toast when a chat or managed terminal agent finishes or needs input. alerts",
-  },
-  {
-    id: "notifications:desktop-notifications",
-    section: "notifications",
-    title: "Desktop notifications",
-    keywords:
-      "Show an OS notification when a chat or managed terminal agent finishes or needs input while the app is in the background. alerts toast",
-  },
-
-  // ── AppSnap ───────────────────────────────────────────────────────────────────
-  {
-    id: "appsnap:enable",
-    section: "appsnap",
-    title: "Enable AppSnap",
-    keywords:
-      "Capture the frontmost macOS app window with a configurable two-key shortcut and add it to a recent task. appshot screenshot snap window capture hotkey",
-  },
-  {
-    id: "appsnap:shortcut",
-    section: "appsnap",
-    title: "Shortcut",
-    keywords: "Press the left and right Option keys at the same time. hotkey chord alt keys",
-  },
-  {
-    id: "appsnap:destination",
-    section: "appsnap",
-    title: "Destination",
-    keywords:
-      "Snaps join the task you interacted with in the last minute, otherwise a fresh task opens. automatic target composer",
-  },
-  {
-    id: "appsnap:capture-sound",
-    section: "appsnap",
-    title: "Capture sound",
-    keywords: "Play a short shutter cue when a window is captured. sound effect audio mute",
+    title: "onboarding:changed_theme",
+    keywords: ["settings:chooseHowSynaraLooksAcrossTheAppDarkLight"],
   },
   {
     id: "appsnap:permissions",
     section: "appsnap",
-    title: "Permission status",
-    keywords:
-      "Input Monitoring and Screen Recording permissions for AppSnap in macOS System Settings. privacy security recheck grant",
-    // Renders only in the macOS desktop app, so no stable anchor on other platforms.
+    title: "settings:permissionStatus",
+    keywords: ["settings:inputMonitoringAndScreenRecordingPermissionsForAppSnapIn"],
     target: null,
   },
-
-  // ── Behavior ──────────────────────────────────────────────────────────────────
   {
-    id: "behavior:follow-up-behavior",
-    section: "behavior",
-    title: "Follow-up behavior",
-    keywords:
-      "Choose whether messages sent during an active turn wait in the queue or steer the current run. Ctrl Cmd Enter opposite send",
-  },
-  {
-    id: "behavior:assistant-output",
-    section: "behavior",
-    title: "Assistant output",
-    keywords: "Show token-by-token output while a response is in progress. streaming",
-  },
-  {
-    id: "behavior:diff-line-wrapping",
-    section: "behavior",
-    title: "Diff line wrapping",
-    keywords: "Set the default wrap state when the diff panel opens. word wrap",
-  },
-  {
-    id: "behavior:delete-confirmation",
-    section: "behavior",
-    title: "Delete confirmation",
-    keywords: "Ask before deleting a thread and its chat history. safety confirm",
-  },
-  {
-    id: "behavior:archive-confirmation",
-    section: "behavior",
-    title: "Archive confirmation",
-    keywords: "Ask before archiving a thread. safety confirm",
-  },
-  {
-    id: "behavior:terminal-close-confirmation",
-    section: "behavior",
-    title: "Terminal close confirmation",
-    keywords: "Ask before closing a terminal tab and clearing its history. safety confirm",
-  },
-
-  // ── Keyboard Shortcuts ────────────────────────────────────────────────────────
-  {
-    id: "shortcuts:keyboard-shortcuts",
-    section: "shortcuts",
-    title: "Keyboard Shortcuts",
-    keywords:
-      "Every keyboard shortcut available in Synara, grouped by context. keybindings hotkeys key combo cmd ctrl reference",
+    id: "computer:status",
+    section: "computer",
+    title: "settings:computerStatus",
+    keywords: ["settings:whetherAgentsCanSeeAndControlThisComputerS"],
     target: null,
   },
-
-  // ── Worktrees ─────────────────────────────────────────────────────────────────
+  {
+    target: "setting-computer-control",
+    id: "computer:how-agents-use-the-desktop",
+    section: "computer",
+    title: "settings:computerControl",
+    keywords: ["settings:letTheAgentUseTheDesktopInAnyChat2"],
+  },
+  {
+    id: "computer:always-allowed",
+    section: "computer",
+    title: "settings:alwaysAllowed",
+    keywords: ["settings:durablePerAppAlwaysAllowGrantsFromComputerApprovals"],
+    target: null,
+  },
   {
     id: "worktrees:managed-worktrees",
     section: "worktrees",
-    title: "Managed worktrees",
-    keywords: "Review and clean up the worktrees created by Synara. git branch remove",
+    title: "onboarding:managedWorktrees",
+    keywords: ["settings:reviewAndCleanUpTheWorktreesCreatedBySynara"],
     target: null,
   },
-
-  // ── Archived ──────────────────────────────────────────────────────────────────
   {
     id: "archived:archived-threads",
     section: "archived",
-    title: "Archived threads",
-    keywords: "View and restore archived threads. unarchive history",
+    title: "settings:archivedThreads",
+    keywords: ["settings:viewAndRestoreArchivedThreadsUnarchiveHistory"],
     target: null,
   },
 
-  // ── Models ────────────────────────────────────────────────────────────────────
+  // ── Lattice rows the generated index cannot see ───────────────────────────────
+  // Lattice's model rows (Models are folded into Agent providers) and its Claude MCP
+  // toggle, which only the embedded Agent page renders.
   {
-    id: "models:git-writing-model",
-    section: "models",
-    title: "Git writing model",
-    keywords: "Used for generated commit messages, PR titles, and branch names.",
-  },
-  {
-    id: "models:saved-model-slugs",
-    section: "models",
-    title: "Saved model slugs",
-    keywords: "Add custom model slugs for supported providers. custom model",
-  },
-
-  // ── Providers ─────────────────────────────────────────────────────────────────
-  {
-    id: "providers:automatic-cli-update-checks",
+    id: "models:compile-repair-model",
     section: "providers",
-    title: "Automatic CLI update checks",
-    keywords:
-      "Check Codex Claude and other provider CLIs for newer versions in the background. updates upgrade disable nags",
+    title: "lattice:compileRepairModel",
+    keywords: ["lattice:compileRepairModelKeywords"],
+    target: null,
   },
   {
-    id: "providers:visible-providers",
+    id: "models:proofreading-model",
     section: "providers",
-    title: "Visible providers",
-    keywords:
-      "Drag providers into your preferred picker order and hide the ones you don't use. visibility order",
+    title: "lattice:proofreadingModel",
+    keywords: ["lattice:proofreadingModelKeywords"],
+    target: null,
   },
   {
-    id: "providers:provider-updates",
+    id: "providers:claude-user-mcp-servers",
     section: "providers",
-    title: "Provider updates",
-    keywords: "Update installed provider tools that Synara can safely update. upgrade cli",
+    title: "lattice:loadMyMCPServersInClaude",
+    keywords: ["lattice:loadMyMCPServersInClaudeKeywords"],
+    target: "setting-claude-user-mcp-servers",
+    applies: () => isSynaraEmbedMode(),
   },
   {
-    id: "providers:installed-clis",
+    id: "providers:background-compaction",
     section: "providers",
-    title: "Installed CLIs",
-    keywords: "Review provider versions and update tools. binary overrides path install",
+    title: "settings:backgroundCompaction",
+    keywords: ["settings:backgroundCompactionDescription"],
+    target: "setting-background-compaction",
+    applies: () => isSynaraEmbedMode(),
   },
-
-  // ── Skills ────────────────────────────────────────────────────────────────────
+  {
+    id: "providers:turn-idle-timeout",
+    section: "providers",
+    title: "settings:turnIdleTimeout",
+    keywords: ["settings:turnIdleTimeoutHelp"],
+    target: "setting-turn-idle-timeout",
+    applies: () => isSynaraEmbedMode(),
+  },
   {
     id: "skills:skills",
     section: "skills",
-    title: "Skills",
-    keywords: "Every skill found across providers, with toggles to control availability. agent",
+    title: "common:plugin_skillsSection",
+    keywords: ["settings:everySkillFoundAcrossProvidersWithTogglesToControl"],
     target: null,
   },
+  {
+    target: SETTINGS_TARGETS.matesRecap,
+    id: "mates:recap",
+    section: "mates",
+    title: "matesEditor:recap",
+    keywords: ["matesEditor:recapKeywords"],
+    applies: () => isSettingsSectionAvailable("mates"),
+  },
+  {
+    target: SETTINGS_TARGETS.matesControlChats,
+    id: "mates:control-chats",
+    section: "mates",
+    title: "matesEditor:controlChats",
+    keywords: ["matesEditor:controlChatsKeywords"],
+    applies: () => isSettingsSectionAvailable("mates"),
+  },
+  {
+    target: SETTINGS_TARGETS.matesMergeProof,
+    id: "mates:merge-proof",
+    section: "mates",
+    title: "matesEditor:mergeProof",
+    keywords: ["matesEditor:mergeProofKeywords"],
+    applies: () => isSettingsSectionAvailable("mates"),
+  },
+  {
+    target: SETTINGS_TARGETS.matesParallelTasks,
+    id: "mates:parallel-tasks",
+    section: "mates",
+    title: "matesEditor:parallelTasks",
+    keywords: ["matesEditor:parallelTasksKeywords"],
+    applies: () => isSettingsSectionAvailable("mates"),
+  },
 
-  // ── Usage ─────────────────────────────────────────────────────────────────────
   {
     id: "usage:usage",
     section: "usage",
-    title: "Usage and billing",
-    keywords: "Remaining quota and credits for each signed-in provider. limits credits",
+    title: "settings:usageAndBilling",
+    keywords: ["settings:remainingQuotaAndCreditsForEachSignedInProvider"],
     target: null,
   },
-
-  // ── Advanced ──────────────────────────────────────────────────────────────────
   {
-    id: "advanced:keybindings",
-    section: "advanced",
-    title: "Keybindings",
-    keywords:
-      "Open the persisted keybindings.json file to edit advanced bindings directly. shortcuts",
+    id: "usage:sidebar-rings",
+    section: "usage",
+    title: "settings:sidebarUsageRings",
+    keywords: ["settings:chooseUpToFourProviderAccountsForUsageRings"],
+    target: null,
   },
   {
-    id: "advanced:recovery-tools",
-    section: "advanced",
-    title: "Recovery tools",
-    keywords:
-      "Rebuild local project indexes without clearing existing chats when the local state gets out of sync.",
+    id: "connectors:catalog",
+    section: "connectors",
+    title: "settings:connectors",
+    keywords: ["settings:connectorsSearch"],
+    target: null,
+    applies: () => isSettingsSectionAvailable("connectors"),
   },
   {
+    target: "setting-external-mcp-integrations",
     id: "integrations:external-mcp",
     section: "integrations",
-    title: "External MCP integrations",
-    keywords:
-      "Pair Codex Claude and other local MCP clients with scoped project access. revoke credential task create wait read worktree approval",
+    title: "settings:externalMCPIntegrations",
+    keywords: ["settings:pairCodexClaudeAndOtherLocalMCPClientsWith"],
   },
   {
-    id: "advanced:version",
-    section: "advanced",
-    title: "Version",
-    keywords: "Current application version. about",
+    id: "connections:this-computer",
+    section: "connections",
+    title: "Control this computer",
+    keywords: [
+      "Devices that can control this Mac or computer. allow connections add iphone ipad qr code pairing approve revoke access trusted devices",
+    ],
+    target: null,
   },
   {
-    id: "advanced:release-history",
-    section: "advanced",
-    title: "Release history",
-    keywords:
-      "A running log of every update, newest first. changelog what's new about release notes",
+    id: "connections:other-computers",
+    section: "connections",
+    title: "Control other devices",
+    keywords: [
+      "Computers you can control from this one. host server laptop connect open remote relay back to this computer disconnect forget pairing code share workspace discoverable",
+    ],
+    target: null,
   },
-] as const;
+  {
+    id: "connections:ssh",
+    section: "connections",
+    title: "SSH",
+    keywords: [
+      "Link a headless machine with a short code, or forward the SSH port. device code link approve vps cli browserless",
+    ],
+    target: null,
+  },
+  {
+    id: "connections:advanced",
+    section: "connections",
+    title: "Account devices and sessions",
+    keywords: [
+      "Advanced: devices signed in to your account, active sessions, and unlinking this machine. revoke sign out lost stolen last used end session unlink",
+    ],
+    target: null,
+  },
+];
 
 const SETTINGS_SECTION_LABEL_BY_ID = new Map<SettingsSectionId, string>(
   SETTINGS_NAV_ITEMS.map((item) => [item.id, item.label]),
 );
 
 export function settingsSectionLabel(section: SettingsSectionId): string {
-  return SETTINGS_SECTION_LABEL_BY_ID.get(section) ?? section;
+  const label = SETTINGS_SECTION_LABEL_BY_ID.get(section);
+  return label === undefined ? section : t(label);
 }
 
-/**
- * Fuzzy-rank settings rows for the sidebar search. Title carries the strongest intent;
- * the description/synonym keywords and the owning section label match more loosely so a
- * query like "appearance" or "wrap" still surfaces the right rows.
- */
 export function rankSettingsSearchEntries(
   query: string,
   limit: number,
+  context: SettingsSearchContext | undefined = DEFAULT_SETTINGS_SEARCH_CONTEXT,
 ): readonly SettingsSearchEntry[] {
   const trimmed = query.trim();
   if (trimmed.length === 0) {
     return [];
   }
-  const ranked = rankProviderDiscoveryItems(SETTINGS_SEARCH_ENTRIES, trimmed, (entry) => [
-    { value: entry.title },
-    { value: entry.keywords, weight: 200 },
-    { value: settingsSectionLabel(entry.section), weight: 400 },
-  ]);
+  const resolvedContext = context ?? DEFAULT_SETTINGS_SEARCH_CONTEXT;
+  const available = [
+    ...SETTINGS_SEARCH_ENTRIES.filter((entry) => entry.applies?.(resolvedContext) ?? true),
+    ...(isSettingsSectionAvailable("accounts")
+      ? accountSearchEntries(resolvedContext.accounts ?? [])
+      : []),
+  ];
+  const ranked = rankProviderDiscoveryItems(available, trimmed, searchHaystack);
   return ranked.slice(0, limit);
+}
+
+type SearchHaystack = ReadonlyArray<{ readonly value: string; readonly weight?: number }>;
+
+const HAYSTACK_BY_ENTRY = new WeakMap<SettingsSearchEntry, SearchHaystack>();
+
+function searchHaystack(entry: SettingsSearchEntry): SearchHaystack {
+  const cached = HAYSTACK_BY_ENTRY.get(entry);
+  if (cached) return cached;
+  const haystack: SearchHaystack = [
+    { value: entryText(entry, entry.title, "en") },
+    {
+      value: entry.keywords.map((keyword) => entryText(entry, keyword, "en")).join(" "),
+      weight: 200,
+    },
+    {
+      value: i18n.t(SETTINGS_SECTION_LABEL_BY_ID.get(entry.section) ?? entry.section, {
+        lng: "en",
+      }),
+      weight: 400,
+    },
+  ];
+  HAYSTACK_BY_ENTRY.set(entry, haystack);
+  return haystack;
 }

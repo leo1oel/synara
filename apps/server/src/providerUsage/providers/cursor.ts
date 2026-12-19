@@ -1,15 +1,10 @@
-// FILE: providerUsage/providers/cursor.ts
-// Purpose: Live Cursor usage fetcher. Reads the Cursor access token from its VS Code-style
-// state.vscdb (key cursorAuth/accessToken) or the macOS keychain ("cursor-access-token")
-// read-only, then calls the Cursor DashboardService (Connect RPC) for the current billing
-// period usage + credit grants. Reference: openusage plugins/cursor/plugin.js.
-
 import nodePath from "node:path";
 
 import type { ServerProviderUsageLimit, ServerProviderUsageLine } from "@synara/contracts";
 
-import { decodeJwtExpMs, readKeychainPassword } from "../credentials";
+import { credentialFingerprint, decodeJwtExpMs, readKeychainPassword } from "../credentials";
 import { fetchJson, isAuthFailureStatus } from "../http";
+import { isKeychainItemRefused } from "../keychainReads";
 import {
   asFiniteNumber,
   asRecord,
@@ -25,45 +20,95 @@ import {
 import { readItemTableValues } from "../sqlite";
 import type { ProviderUsageContext, ProviderUsageFetcher } from "../types";
 
+import {
+  CURSOR_SAFE_STORAGE_SERVICE,
+  isCursorSafeStorageKeychainRefused,
+  isCursorSafeStorageValue,
+  unsealCursorSafeStorageValue,
+} from "./cursorSafeStorage";
+
 const SOURCE = "cursor-dashboard";
 const USAGE_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage";
 const CREDITS_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCreditGrantsBalance";
 const KEYCHAIN_SERVICE = "cursor-access-token";
+export const CURSOR_KEYCHAIN_SERVICES = [CURSOR_SAFE_STORAGE_SERVICE, KEYCHAIN_SERVICE] as const;
+export const CURSOR_KEYCHAIN_ACCESS_DENIED_DETAIL =
+  'Allow macOS Keychain access to "Cursor Safe Storage" to decrypt your local Cursor session token and read usage.';
 const ACCESS_TOKEN_KEY = "cursorAuth/accessToken";
 const PLAN_KEY = "cursorAuth/stripeMembershipType";
 
 interface CursorAuth {
   accessToken: string;
   plan?: string;
+  fromKeychain?: true;
 }
 
-function stateDbPaths(ctx: ProviderUsageContext): string[] {
+export function cursorStateDbPaths(
+  ctx: Pick<ProviderUsageContext, "homeDir" | "env" | "platform">,
+): string[] {
   const segments = ["Cursor", "User", "globalStorage", "state.vscdb"];
   if (ctx.platform === "darwin") {
     return [nodePath.join(ctx.homeDir, "Library", "Application Support", ...segments)];
   }
-  if (ctx.platform === "win32" && ctx.env.APPDATA) {
-    return [nodePath.join(ctx.env.APPDATA, ...segments)];
+  if (ctx.platform === "win32") {
+    const roaming = ctx.env.APPDATA?.trim() || nodePath.join(ctx.homeDir, "AppData", "Roaming");
+    return [nodePath.join(roaming, ...segments)];
   }
-  return [nodePath.join(ctx.homeDir, ".config", ...segments)];
+  const configHome = ctx.env.XDG_CONFIG_HOME?.trim() || nodePath.join(ctx.homeDir, ".config");
+  return [nodePath.join(configHome, ...segments)];
 }
 
-async function resolveCursorAuth(ctx: ProviderUsageContext): Promise<CursorAuth | null> {
-  for (const dbPath of stateDbPaths(ctx)) {
+// Cache identity comes from the stored cell, without prompting for its decryption key.
+async function readCursorStoredAuth(ctx: ProviderUsageContext): Promise<CursorAuth | null> {
+  for (const dbPath of cursorStateDbPaths(ctx)) {
     const values = await readItemTableValues({ dbPath, keys: [ACCESS_TOKEN_KEY, PLAN_KEY] });
     const accessToken = asString(values[ACCESS_TOKEN_KEY]);
-    if (accessToken) {
-      const plan = asString(values[PLAN_KEY]);
-      return { accessToken, ...(plan ? { plan } : {}) };
+    if (!accessToken) {
+      continue;
     }
+    const plan = asString(values[PLAN_KEY]);
+    return { accessToken, ...(plan ? { plan } : {}) };
   }
+  return readCursorKeychainAuth(ctx);
+}
 
+// A sealed or absent cell must not shadow the legacy credential; isolated accounts never use it.
+async function readCursorKeychainAuth(
+  ctx: ProviderUsageContext,
+  reread = false,
+): Promise<CursorAuth | null> {
+  if (ctx.isolateCredentials) {
+    return null;
+  }
   const keychain = await readKeychainPassword({
     service: KEYCHAIN_SERVICE,
     platform: ctx.platform,
+    reread,
+    refresh: ctx,
   });
   const token = keychain ? asString(keychain) : undefined;
-  return token ? { accessToken: token } : null;
+  return token ? { accessToken: token, fromKeychain: true } : null;
+}
+
+function isCursorTokenExpired(accessToken: string, nowMs: number): boolean {
+  const expMs = decodeJwtExpMs(accessToken);
+  return expMs !== null && expMs <= nowMs;
+}
+
+// The legacy Keychain token expired or was rejected: re-read the item once for a newer token.
+async function rereadCursorKeychainAuth(
+  ctx: ProviderUsageContext,
+  stale: CursorAuth,
+): Promise<CursorAuth | null> {
+  if (!stale.fromKeychain) {
+    return null;
+  }
+  const next = await readCursorKeychainAuth(ctx, true);
+  return next &&
+    next.accessToken !== stale.accessToken &&
+    !isCursorTokenExpired(next.accessToken, ctx.nowMs)
+    ? next
+    : null;
 }
 
 function cursorHeaders(accessToken: string): Record<string, string> {
@@ -73,6 +118,10 @@ function cursorHeaders(accessToken: string): Record<string, string> {
     Accept: "application/json",
     "Connect-Protocol-Version": "1",
   };
+}
+
+function cursorAuthCacheKey(ctx: ProviderUsageContext, auth: CursorAuth | null): string {
+  return auth ? `${ctx.homeDir}:${credentialFingerprint(auth.accessToken)}` : `${ctx.homeDir}:none`;
 }
 
 export function parseCursorUsage(input: {
@@ -139,25 +188,65 @@ export function parseCursorUsage(input: {
 
 export const cursorUsageFetcher: ProviderUsageFetcher = {
   provider: "cursor",
+  async cacheKey(ctx) {
+    return cursorAuthCacheKey(ctx, await readCursorStoredAuth(ctx));
+  },
   async fetch(ctx) {
-    const auth = await resolveCursorAuth(ctx);
-    if (!auth) {
-      return needsAuthSnapshot("cursor", ctx.nowMs, SOURCE);
+    let auth = await readCursorStoredAuth(ctx);
+    let keychainAccessDenied = false;
+    if (auth && isCursorSafeStorageValue(auth.accessToken)) {
+      const unsealed = await unsealCursorSafeStorageValue(ctx, auth.accessToken);
+      if (unsealed) {
+        auth = { ...auth, accessToken: unsealed };
+      } else {
+        keychainAccessDenied = !ctx.isolateCredentials && isCursorSafeStorageKeychainRefused(ctx);
+        auth = await readCursorKeychainAuth(ctx);
+      }
     }
-    const expMs = decodeJwtExpMs(auth.accessToken);
-    if (expMs !== null && expMs <= ctx.nowMs) {
+    if (
+      !auth &&
+      !ctx.isolateCredentials &&
+      ctx.platform === "darwin" &&
+      isKeychainItemRefused({ service: KEYCHAIN_SERVICE })
+    ) {
+      keychainAccessDenied = true;
+    }
+    if (auth && isCursorTokenExpired(auth.accessToken, ctx.nowMs)) {
+      auth = await rereadCursorKeychainAuth(ctx, auth);
+    }
+    if (!auth) {
+      if (keychainAccessDenied) {
+        return buildSnapshot({
+          provider: "cursor",
+          nowMs: ctx.nowMs,
+          status: "needs-auth",
+          source: SOURCE,
+          detail: CURSOR_KEYCHAIN_ACCESS_DENIED_DETAIL,
+          keychainAccessDenied: true,
+        });
+      }
       return needsAuthSnapshot("cursor", ctx.nowMs, SOURCE);
     }
 
     try {
-      const usageResult = await fetchJson({
-        service: "provider-usage-cursor",
-        url: USAGE_URL,
-        allowedOrigins: [new URL(USAGE_URL).origin],
-        method: "POST",
-        headers: cursorHeaders(auth.accessToken),
-        body: {},
-      });
+      const requestUsage = (accessToken: string) =>
+        fetchJson({
+          service: "provider-usage-cursor",
+          url: USAGE_URL,
+          allowedOrigins: [new URL(USAGE_URL).origin],
+          method: "POST",
+          readOnly: true,
+          headers: cursorHeaders(accessToken),
+          body: {},
+        });
+      let usageResult = await requestUsage(auth.accessToken);
+      if (isAuthFailureStatus(usageResult.status)) {
+        const reread = await rereadCursorKeychainAuth(ctx, auth);
+        if (reread) {
+          auth = reread;
+          usageResult = await requestUsage(auth.accessToken);
+        }
+      }
       if (isAuthFailureStatus(usageResult.status)) {
         return needsAuthSnapshot("cursor", ctx.nowMs, SOURCE);
       }
@@ -170,7 +259,6 @@ export const cursorUsageFetcher: ProviderUsageFetcher = {
         );
       }
 
-      // Credit grants are best-effort — absence shouldn't fail the snapshot.
       let creditsJson: unknown;
       try {
         const creditsResult = await fetchJson({
@@ -178,6 +266,7 @@ export const cursorUsageFetcher: ProviderUsageFetcher = {
           url: CREDITS_URL,
           allowedOrigins: [new URL(CREDITS_URL).origin],
           method: "POST",
+          readOnly: true,
           headers: cursorHeaders(auth.accessToken),
           body: {},
         });

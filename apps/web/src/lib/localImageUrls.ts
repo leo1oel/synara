@@ -1,23 +1,16 @@
-// FILE: localImageUrls.ts
-// Purpose: Builds authenticated local-image URLs for markdown image previews and downloads.
-// Layer: Web utility
-// Exports: local image URL detection and builders
-// Depends on: wsHttpUrl (so desktop requests carry the legacy startup token used by attachments)
-//             and @synara/shared/localPreviewFiles for the canonical route + extension allowlist.
-
 import {
-  LOCAL_IMAGE_ROUTE_PATH,
   SUPPORTED_LOCAL_IMAGE_EXTENSION_REGEX,
+  SUPPORTED_LOCAL_VIDEO_EXTENSION_REGEX,
 } from "@synara/shared/localPreviewFiles";
-import { isWindowsAbsolutePath } from "@synara/shared/path";
+import { isWindowsAbsolutePath, stripFileUrlDriveSlash } from "@synara/shared/path";
 
-import { resolveWsHttpUrl } from "./wsHttpUrl";
+import { resolveExecutionResource } from "./wsHttpUrl";
 
-function normalizeMarkdownImagePath(src: string): string {
+export function normalizeMarkdownImagePath(src: string): string {
   const trimmed = src.trim();
   if (trimmed.startsWith("file://")) {
     try {
-      return decodeURIComponent(new URL(trimmed).pathname);
+      return stripFileUrlDriveSlash(decodeURIComponent(new URL(trimmed).pathname));
     } catch {
       return trimmed;
     }
@@ -29,16 +22,15 @@ function normalizeMarkdownImagePath(src: string): string {
   }
 }
 
-export function isLocalImageMarkdownSrc(src: string | undefined): src is string {
+function isLocalMarkdownMediaSrc(src: string | undefined, extensionRegex: RegExp): src is string {
   if (!src) {
     return false;
   }
   const normalized = normalizeMarkdownImagePath(src);
-  if (!SUPPORTED_LOCAL_IMAGE_EXTENSION_REGEX.test(normalized)) {
+  if (!extensionRegex.test(normalized)) {
     return false;
   }
-  // Treat Windows-style absolute paths (e.g. `C:\foo\bar.png`) as local images even though
-  // their drive prefix would otherwise look like a URI scheme.
+  // A Windows drive prefix such as C:\ would otherwise look like a URI scheme, so treat these as local paths.
   if (isWindowsAbsolutePath(normalized)) {
     return true;
   }
@@ -50,29 +42,32 @@ export function isLocalImageMarkdownSrc(src: string | undefined): src is string 
   );
 }
 
+export function isLocalImageMarkdownSrc(src: string | undefined): src is string {
+  return isLocalMarkdownMediaSrc(src, SUPPORTED_LOCAL_IMAGE_EXTENSION_REGEX);
+}
+
+export function isLocalVideoMarkdownSrc(src: string | undefined): src is string {
+  return isLocalMarkdownMediaSrc(src, SUPPORTED_LOCAL_VIDEO_EXTENSION_REGEX);
+}
+
 export function buildLocalImageUrl(input: {
   readonly src: string;
   readonly cwd: string | undefined;
+  /** Raw canonical host path has already been decoded; never interpret percent escapes twice. */
+  readonly canonicalPath?: string | undefined;
   readonly download?: boolean;
-  // Accept an explicit `undefined` (not just absent) so callers can forward an
-  // optional `previewGrant: string | null | undefined` straight through under
-  // exactOptionalPropertyTypes. Internally falsy grants are simply omitted below.
+  // Accept an explicit undefined so callers can forward string, null or undefined under exactOptionalPropertyTypes.
   readonly grant?: string | null | undefined;
+  readonly cacheKey?: string | number | undefined;
 }): string {
-  const params = new URLSearchParams({ path: normalizeMarkdownImagePath(input.src) });
-  if (input.cwd) {
-    params.set("cwd", input.cwd);
-  }
-  if (input.grant) {
-    params.set("grant", input.grant);
-  }
-  if (input.download) {
-    params.set("download", "1");
-  }
-  // Always route through the WS-derived HTTP origin so desktop builds (custom protocol)
-  // include the same legacy startup token attachments already use; in web/dev (where
-  // the page and server share an origin) this falls back to the same relative path.
-  return resolveWsHttpUrl(`${LOCAL_IMAGE_ROUTE_PATH}?${params.toString()}`);
+  return resolveExecutionResource({
+    kind: "workspace-preview",
+    path: input.canonicalPath ?? normalizeMarkdownImagePath(input.src),
+    ...(input.cwd ? { cwd: input.cwd } : {}),
+    ...(input.grant ? { grant: input.grant } : {}),
+    ...(input.cacheKey !== undefined ? { revision: String(input.cacheKey) } : {}),
+    ...(input.download ? { download: true } : {}),
+  });
 }
 
 export function localImageFileName(src: string): string {

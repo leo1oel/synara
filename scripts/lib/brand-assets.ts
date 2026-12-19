@@ -1,6 +1,11 @@
+import type { SynaraPackagedDesktopFlavor } from "@synara/shared/desktopIdentity";
+
 export const BRAND_ASSET_PATHS = {
   productionMacIconPng: "assets/prod/black-macos-1024.png",
+  // Only a layered ".icon" asset gets the macOS 26 Liquid Glass material; a flat ICNS/PNG never does.
+  productionMacIconComposer: "assets/prod/Synara.icon",
   productionMacLegacyIconPng: "assets/prod/black-macos-legacy-1024.png",
+  productionMacBundleLegacyIconPng: "assets/prod/dark-macos-legacy-1024.png",
   productionLinuxIconPng: "assets/prod/black-universal-1024.png",
   productionWindowsIconIco: "assets/prod/synara-black-windows.ico",
   productionWebFaviconIco: "assets/prod/synara-black-web-favicon.ico",
@@ -13,6 +18,28 @@ export const BRAND_ASSET_PATHS = {
   developmentWebFavicon32Png: "assets/dev/blueprint-web-favicon-32x32.png",
   developmentWebAppleTouchIconPng: "assets/dev/blueprint-web-apple-touch-180.png",
 } as const;
+
+export type DesktopBuildFlavor = SynaraPackagedDesktopFlavor;
+
+export interface DesktopIconAssetPaths {
+  readonly macIconPng: string;
+  readonly macIconComposer: string;
+  readonly macLegacyIconPng: string;
+  readonly macBundleLegacyIconPng: string;
+  readonly linuxIconPng: string;
+  readonly windowsIconIco: string;
+}
+
+export function desktopIconAssetPaths(_flavor: DesktopBuildFlavor): DesktopIconAssetPaths {
+  return {
+    macIconPng: BRAND_ASSET_PATHS.productionMacIconPng,
+    macIconComposer: BRAND_ASSET_PATHS.productionMacIconComposer,
+    macLegacyIconPng: BRAND_ASSET_PATHS.productionMacLegacyIconPng,
+    macBundleLegacyIconPng: BRAND_ASSET_PATHS.productionMacBundleLegacyIconPng,
+    linuxIconPng: BRAND_ASSET_PATHS.productionLinuxIconPng,
+    windowsIconIco: BRAND_ASSET_PATHS.productionWindowsIconIco,
+  };
+}
 
 export interface IconOverride {
   readonly sourceRelativePath: string;

@@ -1,23 +1,23 @@
-// FILE: skillsCatalog.test.ts
-// Purpose: Verifies the unified cross-provider skills catalog discovery, dedup
-//          precedence, merge with provider-native results, and toggle filtering.
-// Layer: Server provider tests
-
 import { mkdtempSync, rmSync } from "node:fs";
-import { mkdir, realpath, symlink, writeFile } from "node:fs/promises";
-import { access } from "node:fs/promises";
+import { access, mkdir, readFile, realpath, symlink, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
 import type { ProviderSkillDescriptor } from "@synara/contracts";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   clearSkillsCatalogCacheForTests,
   discoverSkillsCatalog,
+  duplicateManagedSkill,
   filterDisabledSkills,
+  importSynaraSkill,
   mergeSkillsIntoCatalog,
   parseSkillFrontmatter,
+  readManagedSkill,
+  removeManagedSkill,
+  restoreManagedSkill,
+  saveManagedSkill,
 } from "./skillsCatalog.ts";
 import { pathIsWithin } from "./claudePluginSkills.ts";
 
@@ -59,6 +59,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -77,6 +78,363 @@ disable-model-invocation: true
       name: "check-code",
       description: "Review recent code changes",
       "disable-model-invocation": true,
+    });
+  });
+
+  it("unescapes editor-generated quoted metadata", () => {
+    expect(
+      parseSkillFrontmatter(`---
+name: "quote-check"
+description: "Use when the user says \\"check this\\"."
+---
+`),
+    ).toMatchObject({
+      name: "quote-check",
+      description: 'Use when the user says "check this".',
+    });
+  });
+
+  it("parses folded and literal block descriptions", () => {
+    expect(
+      parseSkillFrontmatter(`---
+name: create-skill
+description: >-
+  Create Cursor Agent Skills. Use when authoring a new skill or asking about
+  SKILL.md structure.
+notes: |-
+  First line.
+  Second line.
+enabled: true
+---
+`),
+    ).toMatchObject({
+      name: "create-skill",
+      description:
+        "Create Cursor Agent Skills. Use when authoring a new skill or asking about SKILL.md structure.",
+      notes: "First line.\nSecond line.",
+      enabled: true,
+    });
+  });
+
+  it("omits empty block descriptions instead of exposing the YAML marker", () => {
+    expect(
+      parseSkillFrontmatter(`---
+name: no-description
+description: >-
+enabled: true
+---
+`),
+    ).toEqual({ name: "no-description", enabled: true });
+  });
+
+  it("reads block scalars and keeps nested keys from overriding top-level ones", () => {
+    expect(
+      parseSkillFrontmatter(`---
+name: check-code
+description: >-
+  Review recent code changes
+  before they are merged.
+
+  Use it after every edit.
+summary: |
+  First line
+    indented line
+metadata:
+  env:
+    - name: API_KEY
+      description: Service key
+license: MIT
+---
+`),
+    ).toEqual({
+      name: "check-code",
+      description: "Review recent code changes before they are merged.\nUse it after every edit.",
+      summary: "First line\n  indented line",
+      license: "MIT",
+    });
+  });
+
+  it("reads a short description kept under metadata", () => {
+    expect(
+      parseSkillFrontmatter(`---
+name: codex-style
+description: Long description
+metadata:
+  short-description: Short text
+---
+`),
+    ).toEqual({
+      name: "codex-style",
+      description: "Long description",
+      "short-description": "Short text",
+    });
+  });
+
+  it("parses frontmatter with many keys without a quadratic slowdown", () => {
+    const keys = Array.from({ length: 40_000 }, (_, index) => `key${index}: value`).join("\n");
+    const startedAt = performance.now();
+    expect(parseSkillFrontmatter(`---\nname: wide\n${keys}\n---\n`).name).toBe("wide");
+    expect(performance.now() - startedAt).toBeLessThan(3_000);
+  });
+
+  it("falls back to the line reader for frontmatter that is not valid YAML", () => {
+    expect(
+      parseSkillFrontmatter(`---
+name: loose
+description: Use when: the user asks for it
+---
+`),
+    ).toEqual({ name: "loose", description: "Use when: the user asks for it" });
+  });
+});
+
+describe("importSynaraSkill", () => {
+  const encoded = (value: string) => Buffer.from(value).toString("base64");
+
+  it("installs a complete skill folder and invalidates cached discovery", async () => {
+    await discoverSkillsCatalog({ homeDir, synaraBaseDir });
+
+    const result = await importSynaraSkill(synaraBaseDir, {
+      folderName: "paper-review",
+      files: [
+        {
+          relativePath: "SKILL.md",
+          contentBase64: encoded(`---
+name: paper-review
+description: Review a research paper
+---
+
+# Paper review
+`),
+        },
+        {
+          relativePath: "references/checklist.md",
+          contentBase64: encoded("# Checklist"),
+        },
+      ],
+    });
+
+    expect(result.status).toBe("imported");
+    expect(result.skill?.name).toBe("paper-review");
+    await expect(
+      readFile(
+        path.join(synaraBaseDir, "skills", "paper-review", "references", "checklist.md"),
+        "utf8",
+      ),
+    ).resolves.toBe("# Checklist");
+
+    const refreshed = await discoverSkillsCatalog({ homeDir, synaraBaseDir });
+    expect(refreshed.find((skill) => skill.name === "paper-review")?.scope).toBe("synara");
+  });
+
+  it("requires confirmation before replacing an existing shared skill", async () => {
+    await writeSkill(
+      path.join(synaraBaseDir, "skills", "paper-review"),
+      "paper-review",
+      "Original",
+    );
+    const files = [
+      {
+        relativePath: "SKILL.md",
+        contentBase64: encoded(`---
+name: paper-review
+description: Updated
+---
+`),
+      },
+    ];
+
+    const conflict = await importSynaraSkill(synaraBaseDir, {
+      folderName: "paper-review",
+      files,
+    });
+    expect(conflict.status).toBe("conflict");
+    await expect(
+      readFile(path.join(synaraBaseDir, "skills", "paper-review", "SKILL.md"), "utf8"),
+    ).resolves.toContain("Original");
+
+    const replaced = await importSynaraSkill(synaraBaseDir, {
+      folderName: "paper-review",
+      files,
+      overwrite: true,
+    });
+    expect(replaced.status).toBe("replaced");
+    await expect(
+      readFile(path.join(synaraBaseDir, "skills", "paper-review", "SKILL.md"), "utf8"),
+    ).resolves.toContain("Updated");
+  });
+
+  it("rejects paths that escape the selected skill folder", async () => {
+    await expect(
+      importSynaraSkill(synaraBaseDir, {
+        folderName: "unsafe",
+        files: [
+          { relativePath: "SKILL.md", contentBase64: encoded("# Unsafe") },
+          { relativePath: "../outside.txt", contentBase64: encoded("outside") },
+        ],
+      }),
+    ).rejects.toThrow("invalid path");
+    await expect(access(path.join(synaraBaseDir, "outside.txt"))).rejects.toThrow();
+  });
+
+  it("protects skills that are included with Lattice from replacement", async () => {
+    const bundledRoot = path.join(root, "bundled-skills");
+    await writeSkill(
+      path.join(bundledRoot, "humanize-writing"),
+      "humanize-writing",
+      "Included with Lattice",
+    );
+    vi.stubEnv("SYNARA_BUNDLED_SKILLS_DIR", bundledRoot);
+
+    await expect(
+      importSynaraSkill(synaraBaseDir, {
+        folderName: "humanize-writing-copy",
+        files: [
+          {
+            relativePath: "SKILL.md",
+            contentBase64: encoded(`---
+name: humanize-writing
+description: User copy
+---
+`),
+          },
+        ],
+      }),
+    ).rejects.toThrow("included with Lattice");
+    await expect(
+      access(path.join(synaraBaseDir, "skills", "humanize-writing-copy")),
+    ).rejects.toThrow();
+  });
+});
+
+describe("managed skills", () => {
+  it("creates and edits a skill without requiring an external Markdown editor", async () => {
+    const created = await saveManagedSkill(synaraBaseDir, {
+      mode: "create",
+      id: "literature-review",
+      displayName: "Literature Review",
+      description: "Review papers and check claims against primary sources.",
+      instructions: "# Workflow\n\nRead the paper before summarizing it.",
+    });
+
+    expect(created.status).toBe("created");
+    expect(created.detail.skill.interface?.displayName).toBe("Literature Review");
+    expect(created.detail.markdown).toContain('name: "literature-review"');
+    expect(created.detail.markdown).toContain("# Workflow");
+
+    const skillDir = path.join(synaraBaseDir, "skills", "literature-review");
+    await mkdir(path.join(skillDir, "references"), { recursive: true });
+    await writeFile(path.join(skillDir, "references", "checks.md"), "# Checks");
+    await writeFile(
+      path.join(skillDir, "SKILL.md"),
+      created.detail.markdown.replace(
+        "---\n\n# Workflow",
+        "disable-model-invocation: false\n---\n\n# Workflow",
+      ),
+    );
+
+    const updated = await saveManagedSkill(synaraBaseDir, {
+      mode: "update",
+      id: "literature-review",
+      displayName: "Evidence Review",
+      description: "Review evidence and identify unsupported claims.",
+      instructions: "# Updated workflow\n\nCheck every citation.",
+    });
+
+    expect(updated.status).toBe("updated");
+    expect(updated.detail.skill.name).toBe("literature-review");
+    expect(updated.detail.skill.interface?.displayName).toBe("Evidence Review");
+    expect(updated.detail.files).toContain("references/checks.md");
+    expect(updated.detail.markdown).toContain("disable-model-invocation: false");
+    expect(updated.detail.markdown).toContain("# Updated workflow");
+  });
+
+  it("duplicates a bundled skill and all of its resources into the user folder", async () => {
+    const bundledRoot = path.join(root, "bundled-skills");
+    const bundledSkillDir = path.join(bundledRoot, "research-taste");
+    await writeSkill(bundledSkillDir, "research-taste", "Choose worthwhile research.");
+    await mkdir(path.join(bundledSkillDir, "references"), { recursive: true });
+    await writeFile(path.join(bundledSkillDir, "references", "taste.md"), "# Taste");
+    vi.stubEnv("SYNARA_BUNDLED_SKILLS_DIR", bundledRoot);
+
+    const copied = await duplicateManagedSkill(synaraBaseDir, {
+      kind: "bundled",
+      id: "research-taste",
+    });
+
+    expect(copied.detail.skill.management).toMatchObject({
+      kind: "installed",
+      id: "research-taste-custom",
+      canDelete: true,
+    });
+    expect(copied.detail.skill.name).toBe("research-taste-custom");
+    expect(copied.detail.files).toContain("references/taste.md");
+    await expect(
+      readFile(
+        path.join(synaraBaseDir, "skills", "research-taste-custom", "references", "taste.md"),
+        "utf8",
+      ),
+    ).resolves.toBe("# Taste");
+    await expect(readFile(path.join(bundledSkillDir, "SKILL.md"), "utf8")).resolves.toContain(
+      "name: research-taste",
+    );
+  });
+
+  it("reads installed skill details, removes them recoverably, and restores them", async () => {
+    const skillDir = path.join(synaraBaseDir, "skills", "paper-review");
+    await writeSkill(skillDir, "paper-review", "Review a paper");
+    await mkdir(path.join(skillDir, "references"), { recursive: true });
+    await writeFile(path.join(skillDir, "references", "checklist.md"), "# Checklist");
+    await symlink(path.join(root, "outside.md"), path.join(skillDir, "references", "outside.md"));
+
+    const detail = await readManagedSkill(synaraBaseDir, {
+      kind: "installed",
+      id: "paper-review",
+    });
+    expect(detail.skill.management).toEqual({
+      kind: "installed",
+      id: "paper-review",
+      canDelete: true,
+    });
+    expect(detail.files).toEqual(["SKILL.md", "references/checklist.md"]);
+    expect(detail.markdown).toContain("# paper-review");
+
+    const removed = await removeManagedSkill(synaraBaseDir, { id: "paper-review" });
+    await expect(access(skillDir)).rejects.toThrow();
+    await expect(
+      access(path.join(synaraBaseDir, "skill-trash", removed.trashId, "SKILL.md")),
+    ).resolves.toBeUndefined();
+
+    const restored = await restoreManagedSkill(synaraBaseDir, {
+      id: removed.id,
+      trashId: removed.trashId,
+    });
+    expect(restored.skill.management?.kind).toBe("installed");
+    await expect(access(path.join(skillDir, "SKILL.md"))).resolves.toBeUndefined();
+  });
+
+  it("discovers bundled skills ahead of user and provider copies", async () => {
+    const bundledRoot = path.join(root, "bundled-skills");
+    await writeSkill(path.join(bundledRoot, "research-taste"), "research-taste", "Bundled copy");
+    await writeSkill(
+      path.join(synaraBaseDir, "skills", "research-taste"),
+      "research-taste",
+      "User copy",
+    );
+    await writeSkill(
+      path.join(homeDir, ".codex", "skills", "research-taste"),
+      "research-taste",
+      "Provider copy",
+    );
+    vi.stubEnv("SYNARA_BUNDLED_SKILLS_DIR", bundledRoot);
+
+    const skills = await discoverSkillsCatalog({ homeDir, synaraBaseDir });
+    const researchTaste = skills.find((skill) => skill.name === "research-taste");
+    expect(researchTaste?.scope).toBe("bundled");
+    expect(researchTaste?.management).toEqual({
+      kind: "bundled",
+      id: "research-taste",
+      canDelete: false,
     });
   });
 });
@@ -110,7 +468,21 @@ describe("discoverSkillsCatalog", () => {
       "Cursor",
     );
     await writeSkill(path.join(homeDir, ".grok", "skills", "grok-only"), "grok-only", "Grok");
-    await writeSkill(path.join(homeDir, ".kilo", "skills", "kilo-only"), "kilo-only", "Kilo");
+    await writeSkill(
+      path.join(homeDir, ".config", "devin", "skills", "devin-only"),
+      "devin-only",
+      "Devin",
+    );
+    await writeSkill(
+      path.join(homeDir, ".config", "cognition", "skills", "cognition-only"),
+      "cognition-only",
+      "Cognition",
+    );
+    await writeSkill(
+      path.join(homeDir, ".codeium", "windsurf", "skills", "windsurf-only"),
+      "windsurf-only",
+      "Windsurf",
+    );
     await writeSkill(
       path.join(homeDir, ".config", "opencode", "skills", "opencode-only"),
       "opencode-only",
@@ -126,9 +498,91 @@ describe("discoverSkillsCatalog", () => {
     expect(byName.get("claude-only")?.scope).toBe("claude");
     expect(byName.get("cursor-only")?.scope).toBe("cursor");
     expect(byName.get("grok-only")?.scope).toBe("grok");
-    expect(byName.get("kilo-only")?.scope).toBe("kilo");
+    expect(byName.get("devin-only")?.scope).toBe("devin");
+    expect(byName.get("cognition-only")?.scope).toBe("devin");
+    expect(byName.get("windsurf-only")?.scope).toBe("devin");
     expect(byName.get("opencode-only")?.scope).toBe("opencode");
     expect(byName.get("pi-only")?.scope).toBe("pi");
+  });
+
+  it("hides provider-owned built-in skills while preserving user and project skills", async () => {
+    await writeSkill(
+      path.join(homeDir, ".codex", "skills", ".system", "skill-creator"),
+      "codex-built-in",
+      "Codex built-in",
+    );
+    await writeSkill(
+      path.join(homeDir, ".codex", "skills", "user-review"),
+      "codex-user",
+      "Codex user skill",
+    );
+    await writeSkill(
+      path.join(homeDir, ".cursor", "skills-cursor", "create-skill"),
+      "cursor-built-in",
+      "Cursor built-in",
+    );
+    await writeSkill(
+      path.join(homeDir, ".cursor", "skills", "user-review"),
+      "cursor-user",
+      "Cursor user skill",
+    );
+    await writeSkill(
+      path.join(homeDir, ".claude", "skills", ".system", "agent-guide"),
+      "claude-built-in",
+      "Claude built-in",
+    );
+    await writeSkill(
+      path.join(homeDir, ".claude", "skills", "user-review"),
+      "claude-user",
+      "Claude user skill",
+    );
+    const cwd = path.join(root, "repo");
+    await writeSkill(
+      path.join(cwd, ".codex", "skills", ".system", "project-helper"),
+      "project-system-name",
+      "Project skill",
+    );
+
+    const skills = await discoverSkillsCatalog({ cwd, homeDir, synaraBaseDir });
+    const names = skills.map((skill) => skill.name);
+
+    expect(names).not.toContain("codex-built-in");
+    expect(names).not.toContain("cursor-built-in");
+    expect(names).not.toContain("claude-built-in");
+    expect(names).toEqual(
+      expect.arrayContaining(["codex-user", "cursor-user", "claude-user", "project-system-name"]),
+    );
+  });
+
+  it("discovers Devin's project-local native skill roots", async () => {
+    const cwd = path.join(root, "repo", "packages", "web");
+    await mkdir(cwd, { recursive: true });
+    await writeSkill(
+      path.join(root, "repo", ".devin", "skills", "devin-project"),
+      "devin-project",
+      "Project Devin skill",
+    );
+    await writeSkill(
+      path.join(root, "repo", ".cognition", "skills", "cognition-project"),
+      "cognition-project",
+      "Project Cognition skill",
+    );
+    await writeSkill(
+      path.join(root, "repo", ".windsurf", "skills", "windsurf-project"),
+      "windsurf-project",
+      "Project Windsurf skill",
+    );
+
+    const skills = await discoverSkillsCatalog({
+      cwd,
+      homeDir,
+      synaraBaseDir,
+      provider: "devin",
+    });
+
+    for (const name of ["devin-project", "cognition-project", "windsurf-project"]) {
+      expect(skills.find((skill) => skill.name === name)).toMatchObject({ scope: "project" });
+    }
   });
 
   it("discovers only the registered Claude plugin version for Grok with its native namespace", async () => {
@@ -353,7 +807,6 @@ describe("discoverSkillsCatalog", () => {
     expect(codexShared?.path).toContain(path.join(".codex", "skills"));
     expect(codexView.some((skill) => skill.name === "only-synara")).toBe(true);
 
-    // A provider without its own copy resolves the Synara fallback.
     const claudeView = await discoverSkillsCatalog({
       homeDir,
       synaraBaseDir,
@@ -423,12 +876,10 @@ description: Direct Pi markdown skill
     const initial = await discoverSkillsCatalog({ homeDir, synaraBaseDir });
     expect(initial.map((skill) => skill.name)).toEqual(["first"]);
 
-    // A skill added after the first scan is invisible to the cached entry...
     await writeSkill(path.join(synaraBaseDir, "skills", "second"), "second", "Second skill");
     const cached = await discoverSkillsCatalog({ homeDir, synaraBaseDir });
     expect(cached.map((skill) => skill.name)).toEqual(["first"]);
 
-    // ...but forceReload bypasses the cache and refreshes it.
     const reloaded = await discoverSkillsCatalog({ homeDir, synaraBaseDir, forceReload: true });
     expect(reloaded.map((skill) => skill.name).sort()).toEqual(["first", "second"]);
   });
@@ -447,8 +898,6 @@ description: Direct Pi markdown skill
   });
 
   it("keeps home origins when the cwd lives under the home dir", async () => {
-    // The home dir is an ancestor of the cwd here, so home skill folders are
-    // reachable as "project" roots too; they must keep their true origin.
     const cwd = path.join(homeDir, "projects", "app");
     await mkdir(cwd, { recursive: true });
     await writeSkill(path.join(homeDir, ".codex", "skills", "from-codex"), "from-codex", "Codex");

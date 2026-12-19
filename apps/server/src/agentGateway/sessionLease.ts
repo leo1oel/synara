@@ -5,6 +5,49 @@ import type {
   AgentGatewayCredentialsShape,
   AgentGatewayMcpConnection,
 } from "./Services/AgentGatewayCredentials.ts";
+import type { AgentGatewayCapability } from "./Services/AgentGatewaySessionRegistry.ts";
+import { TURN_PLAN_CAPABILITY } from "./turnPlanTools.ts";
+
+export interface AgentGatewaySessionLeaseOptions {
+  readonly additionalCapabilities?: readonly AgentGatewayCapability[];
+}
+
+export interface AgentGatewayCapabilityInput {
+  readonly enableComputerControl?: boolean | undefined;
+}
+
+export const AGENT_GATEWAY_NO_CAPABILITIES: AgentGatewayCapabilityInput = {};
+
+export function agentGatewayCapabilitiesFor(
+  input: AgentGatewayCapabilityInput,
+): readonly AgentGatewayCapability[] {
+  const capabilities: AgentGatewayCapability[] = [];
+  if (input.enableComputerControl === true) capabilities.push("computer:control");
+  return capabilities;
+}
+
+export function agentGatewayProviderCapabilitiesFor(
+  provider: ProviderKind,
+): readonly AgentGatewayCapability[] {
+  return provider === "claudeAgent" ? [TURN_PLAN_CAPABILITY] : [];
+}
+
+export function agentGatewaySessionLeaseOptionsFor(
+  input: AgentGatewayCapabilityInput,
+  provider?: ProviderKind,
+): AgentGatewaySessionLeaseOptions | undefined {
+  const additionalCapabilities = [
+    ...agentGatewayCapabilitiesFor(input),
+    ...(provider === undefined ? [] : agentGatewayProviderCapabilitiesFor(provider)),
+  ];
+  return additionalCapabilities.length === 0 ? undefined : { additionalCapabilities };
+}
+
+export function captureAgentGatewayCapabilityInput(
+  input: AgentGatewayCapabilityInput,
+): AgentGatewayCapabilityInput {
+  return { enableComputerControl: input.enableComputerControl === true };
+}
 
 type AgentGatewaySessionLeaseCredentials = Pick<
   AgentGatewayCredentialsShape,
@@ -20,24 +63,10 @@ type AgentGatewaySessionLeaseCredentials = Pick<
 export const AGENT_GATEWAY_CREDENTIAL_ROTATION_REQUIRED = "agentGatewayCredentialRotationRequired";
 export const AGENT_GATEWAY_TURN_AUTHORITY_RETIRED = "synaraGatewayTurnAuthorityRetired";
 
-/**
- * One provider runtime's ownership of one gateway credential.
- *
- * Release is intentionally idempotent. Provider startup and teardown have
- * overlapping cleanup paths (scope finalizers, process exits, explicit stops,
- * and replacement sessions); whichever path wins revokes the credential once
- * and every later path becomes a no-op.
- */
 export interface AgentGatewaySessionLease {
   readonly connection: AgentGatewayMcpConnection;
-  /** Mint a fresh one-shot proxy credential for a provider turn. */
   readonly issueStdioBootstrapToken?: () => string | null;
   readonly cancelTurn: (turnId: string) => Promise<void>;
-  /**
-   * Permanently retire write authority for a terminal turn while leaving the
-   * provider runtime available to drain background work. The admission fence
-   * is synchronous; the promise represents only request drainage.
-   */
   readonly retireTurn: (turnId: string) => Promise<void>;
   readonly release: () => void;
 }
@@ -83,11 +112,6 @@ function startAgentGatewayTurnCancellation(
   );
 }
 
-/**
- * Tombstone one exact gateway turn and wait for every matching MCP request to
- * observe its AbortSignal. Cleanup failures are deliberately logged instead
- * of replacing the provider-native interrupt result.
- */
 export function cancelAgentGatewayTurn(
   lease: AgentGatewaySessionLease | undefined,
   turnId: string | undefined,
@@ -99,11 +123,6 @@ export function cancelAgentGatewayTurn(
   );
 }
 
-/**
- * Run the provider-native stop and gateway stop concurrently, but do not let
- * an early provider failure interrupt the gateway cleanup. The caller gets the
- * original provider result only after the gateway cancellation barrier settles.
- */
 export function withAgentGatewayTurnCancellation<A, E, R>(
   lease: AgentGatewaySessionLease | undefined,
   turnId: string | undefined,
@@ -112,16 +131,9 @@ export function withAgentGatewayTurnCancellation<A, E, R>(
   if (lease === undefined) return providerInterrupt;
 
   return Effect.gen(function* () {
-    // Tombstone synchronously before the provider side can release the lease;
-    // the returned promise then drains concurrently with the native interrupt.
     const cancellation =
       turnId === undefined ? undefined : yield* startAgentGatewayTurnCancellation(lease, turnId);
-    // The bearer is session-scoped and cannot prove whether a late MCP call
-    // originated in this interrupted turn or a later one. Revoke it before
-    // the native interrupt starts; ProviderService retires this runtime and
-    // lazily resumes it with a fresh lease before the next main turn. A
-    // background child may outlive its parent turn; without an exact turn id,
-    // session revocation is still required and drains every in-flight request.
+    // A session bearer cannot show which turn a late MCP call came from, so revoke it before the native interrupt.
     const releaseExit = yield* Effect.exit(Effect.sync(lease.release));
     const [providerExit] = yield* Effect.all(
       [
@@ -142,14 +154,20 @@ export function withAgentGatewayTurnCancellation<A, E, R>(
   });
 }
 
+/** Required on purpose: a lease that forgets it fails silently (credential issued, tools missing), so the type checker refuses the omission. */
 export function acquireAgentGatewaySessionLease(
   credentials: AgentGatewaySessionLeaseCredentials | undefined,
   threadId: ThreadId,
   provider: ProviderKind,
+  capabilityInput: AgentGatewayCapabilityInput,
 ): AgentGatewaySessionLease | undefined {
   if (credentials === undefined) return undefined;
 
-  const connection = credentials.connectionForThread(threadId, provider);
+  const options = agentGatewaySessionLeaseOptionsFor(capabilityInput, provider);
+  const connection =
+    options === undefined
+      ? credentials.connectionForThread(threadId, provider)
+      : credentials.connectionForThread(threadId, provider, options);
   let released = false;
 
   return {
@@ -180,12 +198,6 @@ export function acquireAgentGatewaySessionLease(
   };
 }
 
-/**
- * Revoke a lease when a provider process exits even if its adapter receives no
- * final protocol event. The watcher is detached because adapter-owned scopes
- * are themselves closed by normal teardown; the idempotent lease reconciles
- * whichever signal (explicit stop or process exit) arrives first.
- */
 export function startAgentGatewaySessionLeaseExitWatcher(
   lease: AgentGatewaySessionLease | undefined,
   awaitProviderExit: Effect.Effect<void>,
@@ -198,7 +210,6 @@ export function startAgentGatewaySessionLeaseExitWatcher(
   );
 }
 
-/** Guard provider startup awaits until the lease has an installed session owner. */
 export function releaseAgentGatewaySessionLeaseOnInterrupt<A, E, R>(
   lease: AgentGatewaySessionLease | undefined,
   startup: Effect.Effect<A, E, R>,

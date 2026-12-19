@@ -1,8 +1,3 @@
-// FILE: mac-update-zip.ts
-// Purpose: Validates and patches macOS update zip metadata before release publish.
-// Layer: Release/build helper
-// Exports: macOS zip symlink checks and latest-mac.yml update helpers.
-
 export const MAC_UPDATE_ZIP_FRAMEWORK_SYMLINK_SUFFIXES = [
   "Contents/Frameworks/Electron Framework.framework/Electron Framework",
   "Contents/Frameworks/Electron Framework.framework/Helpers",
@@ -14,6 +9,7 @@ export const MAC_UPDATE_ZIP_FRAMEWORK_SYMLINK_SUFFIXES = [
 export interface MacUpdateZipMetadata {
   readonly sha512: string;
   readonly size: number;
+  readonly minimumSystemVersion?: string;
 }
 
 export interface MacUpdateManifestZipValidation {
@@ -36,9 +32,12 @@ export function resolveSingleMacUpdateZipFileName(entries: ReadonlyArray<string>
   return zipFileNames[0];
 }
 
-export function resolveMacUpdateManifestFileNames(entries: ReadonlyArray<string>): string[] {
+export function resolveMacUpdateManifestFileNames(
+  entries: ReadonlyArray<string>,
+  options: { readonly required?: boolean } = {},
+): string[] {
   const manifestFileNames = entries.filter((entry) => entry.endsWith("-mac.yml"));
-  if (manifestFileNames.length === 0) {
+  if (manifestFileNames.length === 0 && options.required !== false) {
     throw new Error("Expected at least one macOS update manifest, found 0.");
   }
   return manifestFileNames;
@@ -104,6 +103,7 @@ export function updateMacUpdateManifestZipEntry(
   let topLevelPathMatches = false;
   let matchingTopLevelPathFound = false;
   let topLevelShaUpdated = false;
+  let minimumSystemVersionUpdated = false;
 
   const nextLines = lines.flatMap((line) => {
     const fileUrlMatch = line.match(/^  - url:\s*(.+)$/);
@@ -125,10 +125,14 @@ export function updateMacUpdateManifestZipEntry(
       return [`    size: ${metadata.size}`];
     }
 
-    // Drop the repacked zip's stale blockMapSize: finalize removes the matching
-    // .zip.blockmap after repack, so the manifest must not keep advertising it.
+    // Drop the stale blockMapSize: finalize removes the .zip.blockmap after repack, so the manifest must not advertise it.
     if (inTargetFile && line.match(/^    blockMapSize:\s*\d+$/)) {
       return [];
+    }
+
+    if (metadata.minimumSystemVersion !== undefined && /^minimumSystemVersion:/.test(line)) {
+      minimumSystemVersionUpdated = true;
+      return [`minimumSystemVersion: '${metadata.minimumSystemVersion}'`];
     }
 
     const topLevelPath = parseYamlScalarFromLine(line, "path");
@@ -157,6 +161,10 @@ export function updateMacUpdateManifestZipEntry(
     throw new Error(
       `Could not update top-level sha512 for ${zipFileName} in macOS update manifest.`,
     );
+  }
+
+  if (metadata.minimumSystemVersion !== undefined && !minimumSystemVersionUpdated) {
+    nextLines.push(`minimumSystemVersion: '${metadata.minimumSystemVersion}'`, "");
   }
 
   return nextLines.join("\n");

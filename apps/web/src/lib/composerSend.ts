@@ -1,8 +1,3 @@
-// FILE: composerSend.ts
-// Purpose: Shared composer send helpers for attachment intake, prompt formatting, and upload payloads.
-// Layer: Web composer utility
-// Depends on: provider/model contracts plus composer draft attachment shapes.
-
 import {
   type ChatFileAttachment,
   type ChatImageAttachment,
@@ -14,11 +9,8 @@ import {
   type ProviderKind,
   type UploadChatAttachment,
 } from "@synara/contracts";
-import {
-  ATTACHMENT_CANCEL_ROUTE_PATH,
-  ATTACHMENT_UPLOAD_ROUTE_PATH,
-} from "@synara/shared/binaryTransfer";
 import { applyClaudePromptEffortPrefix, getModelCapabilities } from "@synara/shared/model";
+import { parseComputerInvocation } from "@synara/shared/computerInvocation";
 
 import {
   cloneComposerImageAttachment,
@@ -27,14 +19,21 @@ import {
   type ComposerImageAttachment,
   type PersistedComposerImageAttachment,
 } from "../composerDraftDomain";
+import {
+  ATTACHMENT_THUMBNAIL_DISPATCH_WAIT_MS,
+  createAttachmentThumbnailUploader,
+} from "./attachmentThumbnailUploads";
 import { readComposerImageBlob } from "./composerImageBlobStore";
 import {
   ComposerImagePreparationError,
   prepareComposerImageFile,
+  prepareModelScreenImage,
 } from "./composerImagePreparation";
-import { normalizeComposerImageSource } from "./composerImageSource";
+import { appSnapUploadName, normalizeComposerImageSource } from "./composerImageSource";
+import { isRequestOutcomeUnknown } from "./requestOutcome";
 import { randomUUID } from "./utils";
-import { resolveWsHttpUrl } from "./wsHttpUrl";
+import { captureExecutionResourceRequester } from "./wsHttpUrl";
+import type { WorkspaceResourceRequester } from "./hosts/workspaceResources";
 
 const ATTACHMENT_CANCEL_CONCURRENCY = 2;
 const ATTACHMENT_CANCEL_BODY_MAX_BYTES = 512;
@@ -68,7 +67,6 @@ function composerImageAttachmentFromFile(file: File): ComposerImageAttachment {
   };
 }
 
-// Centralizes the shared file/count/size guard while each attachment type maps its own draft shape.
 function collectComposerAttachmentFiles(input: {
   files: readonly File[];
   existingAttachmentCount: number;
@@ -102,11 +100,6 @@ function collectComposerAttachmentFiles(input: {
   return { files, error };
 }
 
-/**
- * Asynchronous image intake for every user-facing composer entry point. Count
- * checks happen before decoding, and accepted files are optimized one at a time
- * to avoid concurrent full-resolution canvas allocations.
- */
 export async function prepareComposerImageAttachmentsFromFiles(input: {
   files: readonly File[];
   existingAttachmentCount: number;
@@ -136,7 +129,6 @@ export async function prepareComposerImageAttachmentsFromFiles(input: {
   return { images, error };
 }
 
-// Converts non-image File objects into in-memory file attachment drafts.
 export function buildComposerFileAttachmentsFromFiles(input: {
   files: readonly File[];
   existingAttachmentCount: number;
@@ -161,8 +153,7 @@ export function buildComposerFileAttachmentsFromFiles(input: {
   return { files, error: result.error };
 }
 
-// Draft persistence and previews still need a local data URL. Network sends use
-// the bounded binary upload path below and never place this value on RPC.
+// Draft persistence and previews need a local data URL; network sends use the bounded binary upload path and never put it on RPC.
 export function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -181,7 +172,7 @@ export function readFileAsDataUrl(file: File): Promise<string> {
       ) {
         reject(
           new Error(
-            `Could not read '${file.name || "item"}'. Paths with spaces or special characters may need a path mention (@\"…\") instead of a file attachment.`,
+            `Could not read '${file.name || "item"}'. Paths with spaces or special characters may need a path mention (@"…") instead of a file attachment.`,
           ),
         );
         return;
@@ -192,8 +183,6 @@ export function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
-// Provider-specific prompt massaging. Claude prompt-injected efforts must be
-// applied before filtering skill/mention references and before dispatch.
 export function formatOutgoingComposerPrompt(params: {
   provider: ProviderKind;
   model: string | null;
@@ -202,6 +191,14 @@ export function formatOutgoingComposerPrompt(params: {
 }): string {
   const caps = getModelCapabilities(params.provider, params.model);
   if (params.effort && caps.promptInjectedEffortLevels.includes(params.effort)) {
+    const computerInvocation = parseComputerInvocation(params.text);
+    if (computerInvocation) {
+      const prompt = applyClaudePromptEffortPrefix(
+        computerInvocation.prompt,
+        params.effort as ClaudeCodeEffort | null,
+      );
+      return `/computer-use ${prompt}`;
+    }
     return applyClaudePromptEffortPrefix(params.text, params.effort as ClaudeCodeEffort | null);
   }
   return params.text;
@@ -223,8 +220,13 @@ export function resolvePromptEffortFromModelSelection(
     case "droid":
       return modelSelection.options?.reasoningEffort ?? null;
     case "pi":
+    case "omp":
       return modelSelection.options?.thinkingLevel ?? null;
-    case "kilo":
+    case "devin":
+      return (
+        modelSelection.options?.reasoningEffort ??
+        (modelSelection.options?.fastMode === true ? "fast" : null)
+      );
     case "opencode":
       return null;
   }
@@ -232,11 +234,8 @@ export function resolvePromptEffortFromModelSelection(
 
 export interface StagedComposerAttachments {
   readonly attachments: UploadChatAttachment[];
-  /** Marks an accepted dispatch as authoritative. Cleanup becomes a no-op. */
   readonly commit: () => void;
-  /** Best-effort compensation for a rejected/abandoned dispatch. Never rejects. */
   readonly cleanup: () => Promise<void>;
-  /** Runs dispatch with commit-on-success and cleanup-on-failure semantics. */
   readonly runWithDispatch: <A>(
     dispatch: (attachments: UploadChatAttachment[]) => Promise<A>,
   ) => Promise<A>;
@@ -251,7 +250,10 @@ function isManagedAttachmentId(value: unknown): value is string {
   );
 }
 
-async function cancelManagedAttachments(attachmentIds: readonly string[]): Promise<void> {
+async function cancelManagedAttachments(
+  attachmentIds: readonly string[],
+  requestResource: WorkspaceResourceRequester,
+): Promise<void> {
   let nextIndex = 0;
   const worker = async () => {
     while (nextIndex < attachmentIds.length) {
@@ -261,15 +263,14 @@ async function cancelManagedAttachments(attachmentIds: readonly string[]): Promi
       const body = JSON.stringify({ attachmentId });
       if (new TextEncoder().encode(body).byteLength > ATTACHMENT_CANCEL_BODY_MAX_BYTES) continue;
       try {
-        await fetch(resolveWsHttpUrl(ATTACHMENT_CANCEL_ROUTE_PATH), {
-          method: "POST",
-          credentials: "include",
-          headers: { "Content-Type": "application/json" },
-          body,
-        });
+        await requestResource(
+          { kind: "attachment-cancel" },
+          {
+            body,
+          },
+        );
       } catch {
-        // Staged attachments also have a server-owned expiry. Compensation is
-        // deliberately best-effort and must never replace the dispatch/upload error.
+        // Staged attachments have a server-owned expiry, so compensation is best-effort and must never replace the dispatch/upload error.
       }
     }
   };
@@ -287,29 +288,33 @@ export async function stageUploadComposerAttachments(input: {
   files?: ReadonlyArray<ComposerFileAttachment>;
   assistantSelections: ReadonlyArray<ComposerAssistantSelectionAttachment>;
 }): Promise<StagedComposerAttachments> {
+  const requestResource = captureExecutionResourceRequester();
   const attachments: UploadChatAttachment[] = input.assistantSelections.map((selection) => ({
     type: "assistant-selection" as const,
     assistantMessageId: MessageId.makeUnsafe(selection.assistantMessageId),
     text: selection.text,
   }));
 
-  // Upload sequentially so selecting several maximum-size files never creates a
-  // burst of concurrent body buffers. The RPC turn then carries only short ids.
+  // Upload sequentially so several maximum-size files never create a burst of concurrent body buffers; the RPC turn carries only short ids.
   const managedAttachmentIds: string[] = [];
+  const thumbnailsToUpload: { readonly file: File; readonly attachmentId: string }[] = [];
   try {
     for (const attachment of [...input.images, ...(input.files ?? [])]) {
-      const params = new URLSearchParams({
-        threadId: input.threadId,
-        type: attachment.type,
-        name: attachment.name,
-        mimeType: attachment.mimeType,
-      });
-      const response = await fetch(
-        resolveWsHttpUrl(`${ATTACHMENT_UPLOAD_ROUTE_PATH}?${params.toString()}`),
+      const appSnapSource =
+        attachment.type === "image" ? normalizeComposerImageSource(attachment.source) : null;
+      const uploadFile = appSnapSource
+        ? await prepareModelScreenImage(attachment.file)
+        : attachment.file;
+      const response = await requestResource(
         {
-          method: "POST",
-          credentials: "include",
-          body: attachment.file,
+          kind: "attachment-upload",
+          threadId: input.threadId,
+          type: attachment.type,
+          name: appSnapSource ? appSnapUploadName(appSnapSource, uploadFile.name) : attachment.name,
+          mimeType: appSnapSource ? uploadFile.type : attachment.mimeType,
+        },
+        {
+          body: uploadFile,
         },
       );
       const payload = (await response.json().catch(() => null)) as
@@ -317,26 +322,49 @@ export async function stageUploadComposerAttachments(input: {
         | ChatFileAttachment
         | { readonly error?: unknown }
         | null;
-      if (!response.ok || !payload || !("id" in payload) || !isManagedAttachmentId(payload.id)) {
+      if (
+        !response.ok ||
+        !payload ||
+        typeof payload !== "object" ||
+        !("id" in payload) ||
+        !isManagedAttachmentId(payload.id)
+      ) {
+        // HTTP success alone is not an upload receipt (a static fallback can be 200 HTML).
         const message =
-          payload && "error" in payload && typeof payload.error === "string"
+          payload &&
+          typeof payload === "object" &&
+          "error" in payload &&
+          typeof payload.error === "string"
             ? payload.error
-            : `Attachment upload failed with status ${response.status}.`;
+            : response.ok
+              ? "Your computer returned an invalid attachment upload response. Reconnect and try again."
+              : `Attachment upload failed with status ${response.status}.`;
         throw new Error(message);
       }
       managedAttachmentIds.push(payload.id);
       attachments.push(payload);
+      if (attachment.type === "image") {
+        thumbnailsToUpload.push({ file: uploadFile, attachmentId: payload.id });
+      }
     }
   } catch (error) {
-    await cancelManagedAttachments(managedAttachmentIds);
+    await cancelManagedAttachments(managedAttachmentIds, requestResource);
     throw error;
   }
 
-  let disposition: "pending" | "committed" | "cleaned" = "pending";
+  const thumbnails = createAttachmentThumbnailUploader({
+    threadId: input.threadId,
+    requestResource,
+  });
+  for (const { file, attachmentId } of thumbnailsToUpload) thumbnails.enqueue(file, attachmentId);
+  await thumbnails.settle(ATTACHMENT_THUMBNAIL_DISPATCH_WAIT_MS);
+
+  let disposition: "pending" | "committed" | "cleaned" | "unsettled" = "pending";
   const cleanup = async () => {
     if (disposition !== "pending") return;
     disposition = "cleaned";
-    await cancelManagedAttachments(managedAttachmentIds);
+    thumbnails.cancel();
+    await cancelManagedAttachments(managedAttachmentIds, requestResource);
   };
   const commit = () => {
     if (disposition === "pending") disposition = "committed";
@@ -349,7 +377,8 @@ export async function stageUploadComposerAttachments(input: {
       commit();
       return result;
     } catch (error) {
-      await cleanup();
+      if (isRequestOutcomeUnknown(error, { requireSent: true })) disposition = "unsettled";
+      else await cleanup();
       throw error;
     }
   };
@@ -357,23 +386,7 @@ export async function stageUploadComposerAttachments(input: {
   return { attachments, commit, cleanup, runWithDispatch };
 }
 
-// Compatibility wrapper for callers that have not yet adopted the explicit
-// commit/cleanup lifecycle. Sequential upload failure compensation still applies.
-export async function buildUploadComposerAttachments(input: {
-  threadId: string;
-  images: ReadonlyArray<ComposerImageAttachment>;
-  files?: ReadonlyArray<ComposerFileAttachment>;
-  assistantSelections: ReadonlyArray<ComposerAssistantSelectionAttachment>;
-}): Promise<UploadChatAttachment[]> {
-  return (await stageUploadComposerAttachments(input)).attachments;
-}
-
-/**
- * Persisted image attachments that still back a blob (AppSnap captures) but
- * have not yet hydrated into the live `images` array. Right after a reload,
- * `AppSnapCoordinator` hydrates these asynchronously from IndexedDB; sending
- * before that finishes must not silently drop them.
- */
+/** AppSnap captures hydrate asynchronously from IndexedDB after a reload; sending before that finishes must not silently drop them. */
 export function findPendingBlobComposerAttachments(input: {
   persistedAttachments: ReadonlyArray<PersistedComposerImageAttachment>;
   images: ReadonlyArray<ComposerImageAttachment>;
@@ -384,13 +397,8 @@ export function findPendingBlobComposerAttachments(input: {
   );
 }
 
-/**
- * Reads pending blob-backed persisted attachments (see
- * `findPendingBlobComposerAttachments`) from IndexedDB and reconstructs them
- * as live `ComposerImageAttachment`s so a send in flight can include them.
- * An attachment whose blob is missing or fails to read is skipped rather than
- * failing the whole send — the caller keeps sending whatever did hydrate.
- */
+export const SAVED_COMPOSER_IMAGE_RESTORE_ERROR = "Could not restore saved images.";
+
 export async function hydratePendingBlobComposerAttachments(
   pending: ReadonlyArray<PersistedComposerImageAttachment>,
 ): Promise<ComposerImageAttachment[]> {

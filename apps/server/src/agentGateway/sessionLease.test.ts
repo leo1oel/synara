@@ -4,7 +4,8 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   acquireAgentGatewaySessionLease,
-  cancelAgentGatewayTurn,
+  AGENT_GATEWAY_NO_CAPABILITIES,
+  agentGatewayCapabilitiesFor,
   releaseAgentGatewaySessionLeaseOnInterrupt,
   startAgentGatewaySessionLeaseExitWatcher,
   withAgentGatewayTurnCancellation,
@@ -24,6 +25,7 @@ describe("AgentGatewaySessionLease", () => {
       },
       ThreadId.makeUnsafe("thread-1"),
       "codex",
+      AGENT_GATEWAY_NO_CAPABILITIES,
     );
 
     await lease?.cancelTurn("turn-exact");
@@ -49,6 +51,7 @@ describe("AgentGatewaySessionLease", () => {
       },
       ThreadId.makeUnsafe("thread-1"),
       "codex",
+      AGENT_GATEWAY_NO_CAPABILITIES,
     );
 
     await lease?.retireTurn("turn-a");
@@ -224,21 +227,6 @@ describe("AgentGatewaySessionLease", () => {
     await expect(interruption).rejects.toThrow("provider stop failed");
   });
 
-  it("does nothing when no exact turn is available", async () => {
-    const lease = {
-      connection: {
-        url: "http://127.0.0.1:48123/mcp",
-        bearerToken: "gateway-token",
-      },
-      cancelTurn: vi.fn(() => Promise.resolve()),
-      retireTurn: vi.fn(() => Promise.resolve()),
-      release: vi.fn(),
-    };
-
-    await Effect.runPromise(cancelAgentGatewayTurn(lease, undefined));
-    expect(lease.cancelTurn).not.toHaveBeenCalled();
-  });
-
   it("acquires one scoped connection and revokes it at most once", () => {
     const connectionForThread = vi.fn(() => ({
       url: "http://127.0.0.1:48123/mcp",
@@ -251,6 +239,7 @@ describe("AgentGatewaySessionLease", () => {
       { connectionForThread, issueStdioBootstrapToken, revokeSessionToken },
       ThreadId.makeUnsafe("thread-1"),
       "cursor",
+      AGENT_GATEWAY_NO_CAPABILITIES,
     );
 
     expect(lease?.connection).toEqual({
@@ -271,6 +260,69 @@ describe("AgentGatewaySessionLease", () => {
     expect(revokeSessionToken).toHaveBeenCalledWith("gateway-token");
   });
 
+  it("derives the computer capability from the switch bool in the session start input", () => {
+    const connectionForThread = vi.fn(() => ({
+      url: "http://127.0.0.1:48123/mcp",
+      bearerToken: "computer-token",
+    }));
+    const lease = acquireAgentGatewaySessionLease(
+      { connectionForThread, revokeSessionToken: vi.fn() },
+      ThreadId.makeUnsafe("thread-computer"),
+      "codex",
+      { enableComputerControl: true },
+    );
+
+    expect(connectionForThread).toHaveBeenCalledWith("thread-computer", "codex", {
+      additionalCapabilities: ["computer:control"],
+    });
+    lease?.release();
+  });
+
+  it("grants the turn plan only to Claude sessions, whose adapter shows it", () => {
+    const connectionForThread = vi.fn(() => ({
+      url: "http://127.0.0.1:48123/mcp",
+      bearerToken: "plan-token",
+    }));
+    const credentials = { connectionForThread, revokeSessionToken: vi.fn() };
+    acquireAgentGatewaySessionLease(
+      credentials,
+      ThreadId.makeUnsafe("thread-claude"),
+      "claudeAgent",
+      AGENT_GATEWAY_NO_CAPABILITIES,
+    );
+    acquireAgentGatewaySessionLease(
+      credentials,
+      ThreadId.makeUnsafe("thread-codex"),
+      "codex",
+      AGENT_GATEWAY_NO_CAPABILITIES,
+    );
+
+    expect(connectionForThread).toHaveBeenNthCalledWith(1, "thread-claude", "claudeAgent", {
+      additionalCapabilities: ["turn:plan"],
+    });
+    expect(connectionForThread).toHaveBeenNthCalledWith(2, "thread-codex", "codex");
+  });
+
+  it.each([
+    { name: "computer control off", input: { enableComputerControl: false } },
+    { name: "no capabilities", input: AGENT_GATEWAY_NO_CAPABILITIES },
+  ])("issues a base credential with no extra capabilities for $name", ({ input }) => {
+    const connectionForThread = vi.fn(() => ({
+      url: "http://127.0.0.1:48123/mcp",
+      bearerToken: "base-token",
+    }));
+    const lease = acquireAgentGatewaySessionLease(
+      { connectionForThread, revokeSessionToken: vi.fn() },
+      ThreadId.makeUnsafe("thread-base"),
+      "codex",
+      input,
+    );
+
+    expect(agentGatewayCapabilitiesFor(input)).toEqual([]);
+    expect(connectionForThread).toHaveBeenCalledWith("thread-base", "codex");
+    lease?.release();
+  });
+
   it("keeps replacement runtimes on independent leases", () => {
     let sequence = 0;
     const connectionForThread = vi.fn(() => ({
@@ -281,8 +333,18 @@ describe("AgentGatewaySessionLease", () => {
     const credentials = { connectionForThread, revokeSessionToken };
     const threadId = ThreadId.makeUnsafe("thread-1");
 
-    const previous = acquireAgentGatewaySessionLease(credentials, threadId, "grok");
-    const replacement = acquireAgentGatewaySessionLease(credentials, threadId, "grok");
+    const previous = acquireAgentGatewaySessionLease(
+      credentials,
+      threadId,
+      "grok",
+      AGENT_GATEWAY_NO_CAPABILITIES,
+    );
+    const replacement = acquireAgentGatewaySessionLease(
+      credentials,
+      threadId,
+      "grok",
+      AGENT_GATEWAY_NO_CAPABILITIES,
+    );
 
     previous?.release();
     expect(revokeSessionToken).toHaveBeenLastCalledWith("gateway-token-1");
@@ -291,12 +353,6 @@ describe("AgentGatewaySessionLease", () => {
     replacement?.release();
     expect(revokeSessionToken).toHaveBeenCalledTimes(2);
     expect(revokeSessionToken).toHaveBeenLastCalledWith("gateway-token-2");
-  });
-
-  it("does not acquire a credential when the gateway layer is absent", () => {
-    expect(
-      acquireAgentGatewaySessionLease(undefined, ThreadId.makeUnsafe("thread-1"), "droid"),
-    ).toBeUndefined();
   });
 
   it("marks the lease released before delegating to a throwing revoker", () => {
@@ -313,6 +369,7 @@ describe("AgentGatewaySessionLease", () => {
       },
       ThreadId.makeUnsafe("thread-1"),
       "claudeAgent",
+      AGENT_GATEWAY_NO_CAPABILITIES,
     );
 
     expect(() => lease?.release()).toThrow("revoke failed");
@@ -333,6 +390,7 @@ describe("AgentGatewaySessionLease", () => {
       },
       ThreadId.makeUnsafe("thread-1"),
       "cursor",
+      AGENT_GATEWAY_NO_CAPABILITIES,
     );
 
     await Effect.runPromise(
@@ -345,21 +403,6 @@ describe("AgentGatewaySessionLease", () => {
 
     lease?.release();
     expect(revokeSessionToken).toHaveBeenCalledOnce();
-  });
-
-  it("does not start an exit watcher when no credential was acquired", async () => {
-    let awaitedExit = false;
-
-    await Effect.runPromise(
-      startAgentGatewaySessionLeaseExitWatcher(
-        undefined,
-        Effect.sync(() => {
-          awaitedExit = true;
-        }),
-      ),
-    );
-
-    expect(awaitedExit).toBe(false);
   });
 
   it("releases an untransferred lease when provider startup is interrupted", async () => {
@@ -376,6 +419,7 @@ describe("AgentGatewaySessionLease", () => {
       },
       ThreadId.makeUnsafe("thread-1"),
       "pi",
+      AGENT_GATEWAY_NO_CAPABILITIES,
     );
 
     await Effect.runPromise(

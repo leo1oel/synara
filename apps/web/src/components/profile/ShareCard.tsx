@@ -1,33 +1,28 @@
-// FILE: ShareCard.tsx
-// Purpose: Fixed-size, theme-independent "virality" card rendered to PNG via html-to-image.
-// Uses explicit colors (not theme tokens) so the exported image looks identical in light
-// and dark mode. Fixed width AND height keep the exported PNG a clean wide card with no
-// trailing whitespace, regardless of how dense the heatmap data is.
-// Layer: web profile feature.
-
 import { forwardRef, type ReactNode } from "react";
-import type { ProfileStats, ProfileTokenStats } from "@synara/contracts";
 import { ProviderIcon } from "~/components/ProviderIcon";
-import { SynaraLogo } from "~/components/SynaraLogo";
+import { SynaraLogo } from "@synara/profile-ui/logo";
 import { ActivityHeatmap, CARD_HEATMAP_INTENSITY_CLASSES } from "./ActivityHeatmap";
-import { ProfileAvatar } from "./ProfileAvatar";
-import { formatCompact, formatDays } from "./profileFormatting";
-import { selectProfileHeatmap, selectProfileTopProvider } from "./profileSelectors";
+import { ProfileAvatar } from "@synara/profile-ui/avatar";
+import {
+  formatCompact,
+  formatDays,
+  formatNumber,
+  formatProfileUsageBasis,
+} from "./profileFormatting";
+import { useTranslation } from "~/i18n";
+import type { ShareCardStats } from "./profileSelectors";
+import { ProfileUsageCoverage } from "./ProfileUsageCoverage";
 
 export const SHARE_CARD_WIDTH = 860;
 export const SHARE_CARD_HEIGHT = 440;
 
-// The in-app panel shows a longer window; the share card trims to the most recent ~6 months
-// so the grid stays large and legible inside the fixed card width.
 const CARD_HEATMAP_DAYS = 183;
 
-// Shared styling for the large stat value, reused so the provider tile's icon + percent
-// line up with the text-only tiles.
 const VALUE_CLASS = "text-2xl font-normal leading-none tracking-tight";
 
 interface ShareCardProps {
-  readonly stats: ProfileStats;
-  readonly tokenStats: ProfileTokenStats | null;
+  readonly cardStats: ShareCardStats;
+  readonly initials: string;
   readonly displayName: string;
   readonly handle: string;
   readonly avatarColor: string;
@@ -41,61 +36,59 @@ interface Tile {
 }
 
 export const ShareCard = forwardRef<HTMLDivElement, ShareCardProps>(function ShareCard(
-  { stats, tokenStats, displayName, handle, avatarColor, avatarImage },
+  { cardStats, initials, displayName, handle, avatarColor, avatarImage },
   ref,
 ) {
-  const topProvider = selectProfileTopProvider(stats, tokenStats);
+  const { t, formatLocale } = useTranslation();
 
   const tiles: Tile[] = [
     {
       key: "lifetime",
-      value: (
-        <span className={VALUE_CLASS}>
-          {formatCompact(tokenStats?.lifetimeTotalTokens ?? null)}
-        </span>
-      ),
-      label: "lifetime tokens",
+      value: <span className={VALUE_CLASS}>{formatCompact(cardStats.lifetimeTokens)}</span>,
+      label: t("common:lifetimeTokens"),
     },
     {
       key: "peak",
-      value: (
-        <span className={VALUE_CLASS}>{formatCompact(tokenStats?.peakDayTokens ?? null)}</span>
-      ),
-      label: "peak day",
+      value: <span className={VALUE_CLASS}>{formatCompact(cardStats.peakDayTokens)}</span>,
+      label: t("common:peakDay"),
     },
     {
       key: "current",
-      value: <span className={VALUE_CLASS}>{formatDays(stats.activity.currentStreakDays)}</span>,
-      label: "current streak",
+      value: <span className={VALUE_CLASS}>{formatDays(cardStats.currentStreakDays)}</span>,
+      label: t("common:currentStreak"),
     },
     {
       key: "longest",
-      value: <span className={VALUE_CLASS}>{formatDays(stats.activity.longestStreakDays)}</span>,
-      label: "longest streak",
+      value: <span className={VALUE_CLASS}>{formatDays(cardStats.longestStreakDays)}</span>,
+      label: t("common:longestStreak"),
     },
     {
       key: "provider",
-      // Most-used provider: token telemetry when available, otherwise turn count. An explicit
-      // slate color keeps currentColor glyphs visible on the white card in every theme.
-      value: topProvider.provider ? (
+      // An explicit slate colour keeps currentColor glyphs visible on the white card in every theme.
+      value: cardStats.topProvider.provider ? (
         <span className="flex items-center gap-2">
           <ProviderIcon
-            provider={topProvider.provider}
+            provider={cardStats.topProvider.provider}
             className="size-6 shrink-0 text-slate-700"
           />
-          {topProvider.percent !== null ? (
-            <span className={VALUE_CLASS}>{`${Math.round(topProvider.percent)}%`}</span>
+          {cardStats.topProvider.percent !== null ? (
+            <span className={VALUE_CLASS}>
+              {t("common:symbol", {
+                value0: formatNumber(Math.round(cardStats.topProvider.percent), formatLocale),
+              })}
+            </span>
           ) : null}
         </span>
       ) : (
         <span className={VALUE_CLASS}>—</span>
       ),
-      label: "top provider",
+      label: t("common:topProvider", {
+        value0: formatProfileUsageBasis(cardStats.topProvider.metric ?? "tokens", formatLocale),
+      }),
     },
   ];
 
-  // Same tokens-first series as the profile page so the exported card matches the app.
-  const heatmapCells = selectProfileHeatmap(stats, tokenStats).cells.slice(-CARD_HEATMAP_DAYS);
+  const heatmapCells = cardStats.heatmapCells.slice(-CARD_HEATMAP_DAYS);
 
   return (
     <div
@@ -103,11 +96,10 @@ export const ShareCard = forwardRef<HTMLDivElement, ShareCardProps>(function Sha
       style={{ width: `${SHARE_CARD_WIDTH}px`, height: `${SHARE_CARD_HEIGHT}px` }}
       className="flex flex-col justify-center gap-7 overflow-hidden bg-white px-12 font-sans text-slate-900"
     >
-      {/* Header: user-edited identity truncates before it can collide with the fixed brand. */}
       <div className="flex min-w-0 items-center justify-between gap-6">
         <div className="flex min-w-0 flex-1 items-center gap-4">
           <ProfileAvatar
-            initials={stats.identity.initials}
+            initials={initials}
             color={avatarColor}
             image={avatarImage}
             className="size-16 shrink-0 text-lg font-medium"
@@ -126,7 +118,6 @@ export const ShareCard = forwardRef<HTMLDivElement, ShareCardProps>(function Sha
         </div>
       </div>
 
-      {/* Heatmap — recent ~6 months; cells sized so the grid fills the card width */}
       <ActivityHeatmap
         cells={heatmapCells}
         cellSize={22}
@@ -135,7 +126,6 @@ export const ShareCard = forwardRef<HTMLDivElement, ShareCardProps>(function Sha
         intensityClasses={CARD_HEATMAP_INTENSITY_CLASSES}
       />
 
-      {/* Stat tiles — left-aligned columns, no dividers (reference style) */}
       <div className="flex items-stretch">
         {tiles.map((tile) => (
           <div key={tile.key} className="flex flex-1 flex-col items-start gap-1">
@@ -144,6 +134,10 @@ export const ShareCard = forwardRef<HTMLDivElement, ShareCardProps>(function Sha
           </div>
         ))}
       </div>
+      <ProfileUsageCoverage
+        unavailableProviders={cardStats.topProvider.unavailableProviders ?? []}
+        className="text-xs leading-4 text-slate-500"
+      />
     </div>
   );
 });

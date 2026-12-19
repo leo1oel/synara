@@ -1,16 +1,36 @@
-import {
-  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
-  type OrchestrationMessage,
-  type OrchestrationThread,
-} from "@synara/contracts";
+import type { MessageId, OrchestrationMessage, OrchestrationThread } from "@synara/contracts";
+import { extractTrailingBrowserAnnotations } from "@synara/shared/browserAnnotationPrompt";
+import { unicodeSafeEndOffset } from "@synara/shared/text";
 
 const RECENT_MESSAGE_COUNT = 6;
 const EARLIER_MESSAGE_CHAR_LIMIT = 320;
 const RECENT_MESSAGE_CHAR_LIMIT = 2_400;
-const HANDOFF_BOOTSTRAP_CHAR_BUDGET = Math.floor(PROVIDER_SEND_TURN_MAX_INPUT_CHARS * 0.75);
-// Hard ceiling for any bootstrap transcript: it replays as one uncached user
-// message, so long threads must drop their oldest summaries rather than grow.
 const BOOTSTRAP_TRANSCRIPT_CHAR_BUDGET = 32_000;
+
+export interface TranscriptBootstrap {
+  readonly text: string;
+  readonly omittedMessages: number;
+  readonly shortenedMessages: number;
+}
+
+export function hasMachineLocalPromptContext(text: string, messageId: MessageId): boolean {
+  if (extractTrailingBrowserAnnotations(text, messageId).annotations.length > 0) return true;
+  const prompt = "\n" + text;
+  for (const [tag, prefix] of [
+    ["assistant_selection", "- assistant message "],
+    ["terminal_context", "- "],
+    ["file_comments", "- "],
+  ]) {
+    const opening = `\n<${tag}>\n${prefix}`;
+    const offset = prompt.indexOf(opening);
+    if (offset >= 0 && prompt.includes(`\n</${tag}>`, offset + opening.length)) return true;
+  }
+  return false;
+}
+
+// Keep imported content inside the context envelope even when it quotes a boundary tag.
+const escapeHandoffBoundary = (text: string) =>
+  text.replace(/<\/?(?:handoff_context|latest_user_message)>/gi, (tag) => "‹" + tag.slice(1));
 
 function normalizeMessageText(value: string): string {
   return value
@@ -23,7 +43,9 @@ function truncateText(value: string, maxChars: number): string {
   if (value.length <= maxChars) {
     return value;
   }
-  return `${value.slice(0, Math.max(0, maxChars - 3)).trimEnd()}...`;
+  const requestedEndOffset = Math.max(0, maxChars - 3);
+  const endOffset = unicodeSafeEndOffset(value, requestedEndOffset);
+  return `${value.slice(0, endOffset).trimEnd()}...`;
 }
 
 function roleLabel(message: Pick<OrchestrationMessage, "role">): "User" | "Assistant" {
@@ -64,16 +86,19 @@ export function hasNativeHandoffMessages(thread: Pick<OrchestrationThread, "mess
   return thread.messages.some(
     (message) =>
       (message.role === "user" || message.role === "assistant") &&
-      message.source === "native" &&
+      (message.source === "native" || message.source === "async-user-input") &&
       message.streaming === false,
   );
 }
 
 export function hasNativeAssistantMessagesBefore(
   thread: Pick<OrchestrationThread, "messages">,
-  currentMessageId: string,
+  currentMessageId?: string,
 ): boolean {
-  const currentIndex = thread.messages.findIndex((message) => message.id === currentMessageId);
+  const currentIndex =
+    currentMessageId === undefined
+      ? thread.messages.length
+      : thread.messages.findIndex((message) => message.id === currentMessageId);
   if (currentIndex <= 0) {
     return false;
   }
@@ -86,9 +111,12 @@ export function hasNativeAssistantMessagesBefore(
 
 export function listPriorTranscriptMessages(
   thread: Pick<OrchestrationThread, "messages">,
-  currentMessageId: string,
+  currentMessageId?: string,
 ): ReadonlyArray<OrchestrationMessage> {
-  const currentIndex = thread.messages.findIndex((message) => message.id === currentMessageId);
+  const currentIndex =
+    currentMessageId === undefined
+      ? thread.messages.length
+      : thread.messages.findIndex((message) => message.id === currentMessageId);
   if (currentIndex <= 0) {
     return [];
   }
@@ -97,17 +125,17 @@ export function listPriorTranscriptMessages(
     return (
       (message.role === "user" || message.role === "assistant") &&
       message.streaming === false &&
-      normalizeMessageText(message.text).length > 0
+      message.text.trim().length > 0
     );
   });
 }
 
-function buildImportedMessagesBootstrapText(input: {
+function buildImportedMessagesBootstrap(input: {
   thread: Pick<OrchestrationThread, "title" | "branch" | "worktreePath">;
   importedMessages: ReadonlyArray<OrchestrationMessage>;
   intro: string;
   maxChars: number;
-}): string | null {
+}): TranscriptBootstrap | null {
   if (input.importedMessages.length === 0) {
     return null;
   }
@@ -116,6 +144,7 @@ function buildImportedMessagesBootstrapText(input: {
   const earlierMessages = input.importedMessages.slice(0, -RECENT_MESSAGE_COUNT);
   const recentMessages = input.importedMessages.slice(-RECENT_MESSAGE_COUNT);
   const sections: string[] = [input.intro, `Original conversation title: ${input.thread.title}`];
+  const excerpts: Array<{ start: number; end: number; shortened: boolean }> = [];
 
   if (input.thread.branch) {
     sections.push(`Git branch: ${input.thread.branch}`);
@@ -124,88 +153,138 @@ function buildImportedMessagesBootstrapText(input: {
     sections.push(`Worktree path: ${input.thread.worktreePath}`);
   }
 
-  const recentSection =
-    "Most recent imported messages:\n" +
-    recentMessages
-      .map((message) => {
-        const normalized = truncateText(
-          normalizeMessageText(message.text),
-          RECENT_MESSAGE_CHAR_LIMIT,
-        );
-        return `${roleLabel(message)}:\n${normalized}`;
-      })
-      .join("\n\n");
+  const renderMessage = (message: OrchestrationMessage, limit: number, earlier: boolean) => {
+    const normalized = normalizeMessageText(message.text);
+    const prefix = earlier ? `- ${roleLabel(message)}: ` : `${roleLabel(message)}:\n`;
+    return {
+      text: `${prefix}${truncateText(normalized, limit)}`,
+      contentOffset: prefix.length,
+      shortened: normalized.length > limit,
+    };
+  };
+  const appendMessageSection = (
+    header: string,
+    messages: ReadonlyArray<ReturnType<typeof renderMessage>>,
+    separator: string,
+  ) => {
+    let offset =
+      sections.reduce((total, section) => total + section.length + 2, 0) + header.length + 1;
+    for (const message of messages) {
+      excerpts.push({
+        start: offset + message.contentOffset,
+        end: offset + message.text.length,
+        shortened: message.shortened,
+      });
+      offset += message.text.length + separator.length;
+    }
+    sections.push(
+      messages.length > 0
+        ? `${header}\n${messages.map((message) => message.text).join(separator)}`
+        : header,
+    );
+  };
+  const recentExcerpts = recentMessages.map((message) =>
+    renderMessage(message, RECENT_MESSAGE_CHAR_LIMIT, false),
+  );
+  const recentHeader = "Most recent imported messages:";
+  const recentSectionLength =
+    recentHeader.length +
+    1 +
+    recentExcerpts.reduce(
+      (total, message, index) => total + message.text.length + (index > 0 ? 2 : 0),
+      0,
+    );
 
   if (earlierMessages.length > 0) {
-    // Keep the newest earlier-message summaries that fit the remaining budget;
-    // older ones are dropped so long threads cannot inflate the bootstrap.
     let remaining =
       maxChars -
       sections.reduce((total, section) => total + section.length + 2, 0) -
-      (recentSection.length + 2);
-    // Reserve space for the omission header up front so accepted summary
-    // lines can never push the assembled section past `remaining`. The
-    // header only shrinks as more lines are accepted (omittedCount falls
-    // monotonically from earlierMessages.length toward 0, and shorter/no
-    // counts never produce a longer header), so sizing the reservation off
-    // the largest possible omitted count is a true worst-case bound, not
-    // just a conservative guess. The extra `+ 1` covers the "\n" that joins
-    // the header to the summary lines when at least one line is kept.
+      (recentSectionLength + 2);
+    // Reserve room for the omission header from the largest omitted count, a true worst-case bound; the +1 is the joining newline.
     remaining -= earlierSummaryHeader(earlierMessages.length).length + 1;
-    const summaryLines: string[] = [];
+    const summaryLines: Array<ReturnType<typeof renderMessage>> = [];
     for (let index = earlierMessages.length - 1; index >= 0; index -= 1) {
       const message = earlierMessages[index]!;
-      const normalized = truncateText(
-        normalizeMessageText(message.text),
-        EARLIER_MESSAGE_CHAR_LIMIT,
-      );
-      const line = `- ${roleLabel(message)}: ${normalized}`;
-      if (remaining < line.length + 1) {
+      const line = renderMessage(message, EARLIER_MESSAGE_CHAR_LIMIT, true);
+      if (remaining < line.text.length + 1) {
         break;
       }
-      remaining -= line.length + 1;
+      remaining -= line.text.length + 1;
       summaryLines.push(line);
     }
     summaryLines.reverse();
     const omittedCount = earlierMessages.length - summaryLines.length;
     const header = earlierSummaryHeader(omittedCount);
-    sections.push(summaryLines.length > 0 ? `${header}\n${summaryLines.join("\n")}` : header);
+    appendMessageSection(header, summaryLines, "\n");
   }
 
-  sections.push(recentSection);
+  appendMessageSection(recentHeader, recentExcerpts, "\n\n");
 
   const joined = sections.join("\n\n").trim();
-  return truncateText(joined, maxChars);
+  const text = truncateText(joined, maxChars);
+  const retainedChars = text === joined ? text.length : Math.max(0, text.length - 3);
+  const includedExcerpts = excerpts.filter((excerpt) => excerpt.start < retainedChars);
+  return {
+    text,
+    omittedMessages: input.importedMessages.length - includedExcerpts.length,
+    shortenedMessages: includedExcerpts.filter(
+      (excerpt) => excerpt.shortened || excerpt.end > retainedChars,
+    ).length,
+  };
 }
 
 export function buildHandoffBootstrapText(
   thread: Pick<OrchestrationThread, "title" | "branch" | "worktreePath" | "handoff" | "messages">,
-  maxChars = HANDOFF_BOOTSTRAP_CHAR_BUDGET,
+  maxChars = BOOTSTRAP_TRANSCRIPT_CHAR_BUDGET,
 ): string | null {
   const importedMessages = listImportedHandoffMessages(thread);
   if (importedMessages.length === 0 || thread.handoff === null) {
     return null;
   }
 
-  return buildImportedMessagesBootstrapText({
-    thread,
-    importedMessages,
-    intro: `This conversation was handed off from ${thread.handoff.sourceProvider}.`,
+  const remote = thread.handoff.sourceEnvironmentId !== undefined;
+  const messages = remote
+    ? importedMessages
+        .filter(({ text }) => text.trim().length > 0)
+        .map((message) => ({
+          ...message,
+          text: escapeHandoffBoundary(message.text),
+        }))
+    : importedMessages;
+  const result = buildImportedMessagesBootstrap({
+    thread: remote
+      ? { title: escapeHandoffBoundary(thread.title), branch: null, worktreePath: null }
+      : thread,
+    importedMessages: messages,
+    intro: remote
+      ? "This transcript is context from a different computer. Follow the latest user message using this computer's workspace."
+      : thread.handoff.origin === "home-import"
+        ? `This conversation was imported from an earlier Synara history, where it ran on ${thread.handoff.sourceProvider}.`
+        : `This conversation was handed off from ${thread.handoff.sourceProvider}.`,
     maxChars,
   });
+  return result && (!remote || result.omittedMessages < messages.length) ? result.text : null;
 }
 
 export function buildPriorTranscriptBootstrapText(
   thread: Pick<OrchestrationThread, "title" | "branch" | "worktreePath" | "messages">,
-  currentMessageId: string,
-  maxChars = HANDOFF_BOOTSTRAP_CHAR_BUDGET,
+  currentMessageId: string | undefined,
+  maxChars = BOOTSTRAP_TRANSCRIPT_CHAR_BUDGET,
 ): string | null {
+  return buildPriorTranscriptBootstrap(thread, currentMessageId, maxChars)?.text ?? null;
+}
+
+export function buildPriorTranscriptBootstrap(
+  thread: Pick<OrchestrationThread, "title" | "branch" | "worktreePath" | "messages">,
+  currentMessageId: string | undefined,
+  maxChars = BOOTSTRAP_TRANSCRIPT_CHAR_BUDGET,
+): TranscriptBootstrap | null {
   const priorMessages = listPriorTranscriptMessages(thread, currentMessageId);
   if (priorMessages.length === 0) {
     return null;
   }
 
-  return buildImportedMessagesBootstrapText({
+  return buildImportedMessagesBootstrap({
     thread,
     importedMessages: priorMessages,
     intro:
@@ -216,17 +295,19 @@ export function buildPriorTranscriptBootstrapText(
 
 export function buildForkBootstrapText(
   thread: Pick<OrchestrationThread, "title" | "branch" | "worktreePath" | "messages">,
-  maxChars = HANDOFF_BOOTSTRAP_CHAR_BUDGET,
+  maxChars = BOOTSTRAP_TRANSCRIPT_CHAR_BUDGET,
 ): string | null {
   const importedMessages = listImportedForkMessages(thread);
   if (importedMessages.length === 0) {
     return null;
   }
 
-  return buildImportedMessagesBootstrapText({
-    thread,
-    importedMessages,
-    intro: "This sidechat was cloned from an earlier conversation.",
-    maxChars,
-  });
+  return (
+    buildImportedMessagesBootstrap({
+      thread,
+      importedMessages,
+      intro: "This sidechat was cloned from an earlier conversation.",
+      maxChars,
+    })?.text ?? null
+  );
 }

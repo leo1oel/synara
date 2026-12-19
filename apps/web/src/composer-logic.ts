@@ -1,10 +1,12 @@
 import { splitPromptIntoComposerSegments } from "./composer-editor-mentions";
 import { isBuiltInComposerSlashCommand, type ComposerSlashCommand } from "./composerSlashCommands";
 import {
-  composerMentionQuotedPathHasClosingQuote,
+  composerMentionQuotedPathClosingQuoteIndex,
   decodeComposerMentionQuotedPath,
 } from "./lib/composerMentions";
 import { INLINE_TERMINAL_CONTEXT_PLACEHOLDER } from "./lib/terminalContext";
+
+export type ComposerCommandKey = "ArrowDown" | "ArrowUp" | "ArrowRight" | "Enter" | "Tab" | "Slash";
 
 export type ComposerTriggerKind = "mention" | "slash-command" | "slash-model" | "skill";
 
@@ -57,11 +59,6 @@ function tokenStartForCursor(text: string, cursor: number): number {
   return index + 1;
 }
 
-// Finds the `/` that opens the slash token the cursor sits in. The slash may be
-// at the line start OR immediately after whitespace, so `/command` is detected
-// mid-line (e.g. after an existing chip) — matching how `$skill` and `@mention`
-// already behave. Returns the latest such slash before the cursor on the
-// current line, or -1 when the cursor is not within a slash token region.
 function slashTokenStartForCursor(text: string, lineStart: number, cursor: number): number {
   let slashStart = -1;
   for (let index = lineStart; index < cursor; index += 1) {
@@ -87,7 +84,6 @@ export function expandCollapsedComposerCursor(text: string, cursorInput: number)
 
   for (const segment of segments) {
     if (segment.type === "mention") {
-      // Quoted tokens (`@"name with spaces"`) are longer than path.length + 1.
       const expandedLength = segment.tokenLength ?? segment.path.length + 1;
       if (remaining <= 1) {
         return expandedCursor + (remaining === 0 ? 0 : expandedLength);
@@ -115,7 +111,6 @@ export function expandCollapsedComposerCursor(text: string, cursorInput: number)
       continue;
     }
     if (segment.type === "agent-mention") {
-      // @alias = 1 + alias.length
       const expandedLength = segment.alias.length + 1;
       if (remaining <= 1) {
         return expandedCursor + (remaining === 0 ? 0 : expandedLength);
@@ -193,7 +188,6 @@ export function collapseExpandedComposerCursor(text: string, cursorInput: number
 
   for (const segment of segments) {
     if (segment.type === "mention") {
-      // Quoted tokens (`@"name with spaces"`) are longer than path.length + 1.
       const expandedLength = segment.tokenLength ?? segment.path.length + 1;
       if (remaining === 0) {
         return collapsedCursor;
@@ -230,7 +224,6 @@ export function collapseExpandedComposerCursor(text: string, cursorInput: number
       continue;
     }
     if (segment.type === "agent-mention") {
-      // @alias = 1 + alias.length
       const expandedLength = segment.alias.length + 1;
       if (remaining === 0) {
         return collapsedCursor;
@@ -279,27 +272,25 @@ export function isCollapsedCursorAdjacentToInlineToken(
   cursorInput: number,
   direction: "left" | "right",
 ): boolean {
+  const { left, right } = resolveComposerCursor(text, cursorInput);
+  return direction === "left" ? left : right;
+}
+
+export function resolveComposerCursor(text: string, cursorInput: number) {
   const segments = splitPromptIntoComposerSegments(text);
-  if (!segments.some(isInlineTokenSegment)) {
-    return false;
-  }
-
   const cursor = clampCollapsedComposerCursorForSegments(segments, cursorInput);
-  let collapsedOffset = 0;
-
+  let offset = 0;
+  let left = false;
+  let right = false;
   for (const segment of segments) {
+    if (offset > cursor) break;
     if (isInlineTokenSegment(segment)) {
-      if (direction === "left" && cursor === collapsedOffset + 1) {
-        return true;
-      }
-      if (direction === "right" && cursor === collapsedOffset) {
-        return true;
-      }
+      if (cursor === offset + 1) left = true;
+      if (cursor === offset) right = true;
     }
-    collapsedOffset += collapsedSegmentLength(segment);
+    offset += collapsedSegmentLength(segment);
   }
-
-  return false;
+  return { cursor, left, right };
 }
 
 export function detectComposerTrigger(text: string, cursorInput: number): ComposerTrigger | null {
@@ -313,15 +304,9 @@ export function detectComposerTrigger(text: string, cursorInput: number): Compos
     const commandMatch = /^\/(\S*)$/.exec(region);
     if (commandMatch) {
       const commandQuery = commandMatch[1] ?? "";
-      // Command names are `[a-z-]+` (see parseStandaloneComposerSlashCommand), so a
-      // query containing "/" can never be a command — e.g. a typed path or "/and/or"
-      // after a space. Treat it as plain text instead of opening an empty picker.
       if (commandQuery.includes("/")) {
         return null;
       }
-      // `/model` opens the model picker; every other `/query` (known or unknown)
-      // stays in the slash-command lane so provider-native commands and skills
-      // can be suggested without borrowing the `$skill` flow.
       if (commandQuery.toLowerCase() === "model") {
         return {
           kind: "slash-model",
@@ -360,16 +345,28 @@ export function detectComposerTrigger(text: string, cursorInput: number): Compos
     };
   }
 
-  // An unclosed `@"..."` mention spans whitespace, so a pure whitespace-bounded
-  // token won't catch it. Look back on the line for the last `@"` that hasn't
-  // been closed yet and treat everything after it as the active mention query.
   const quotedMentionStart = linePrefix.lastIndexOf('@"');
   if (quotedMentionStart !== -1) {
     const afterOpen = linePrefix.slice(quotedMentionStart + 2);
-    if (!composerMentionQuotedPathHasClosingQuote(afterOpen)) {
+    const closingQuoteIndex = composerMentionQuotedPathClosingQuoteIndex(afterOpen);
+    if (closingQuoteIndex === -1) {
       return {
         kind: "mention",
         query: decodeComposerMentionQuotedPath(afterOpen),
+        rangeStart: lineStart + quotedMentionStart,
+        rangeEnd: cursor,
+      };
+    }
+    // A selected quoted mention is followed by a delimiter, so its picker is
+    // closed. Removing that delimiter with Backspace leaves the caret directly
+    // after the closing quote while Lexical still owns the mention chip. Reopen
+    // the picker for that exact token, matching the edit/delete flow of simple
+    // `@plugin` and `@file` mentions. Any following text keeps it completed.
+    const closingQuoteEnd = quotedMentionStart + 2 + closingQuoteIndex + 1;
+    if (closingQuoteEnd === linePrefix.length) {
+      return {
+        kind: "mention",
+        query: decodeComposerMentionQuotedPath(afterOpen.slice(0, closingQuoteIndex)),
         rangeStart: lineStart + quotedMentionStart,
         rangeEnd: cursor,
       };
@@ -380,11 +377,7 @@ export function detectComposerTrigger(text: string, cursorInput: number): Compos
     return null;
   }
 
-  // Support adjacent mentions like `@foo@bar` by anchoring the active trigger
-  // to the last `@` within the whitespace-bounded word. Without this, a chain
-  // like `@foo@b` would expose the whole chain as the replacement range, so
-  // picking an item would clobber the earlier chip. Emails like `user@host`
-  // stay unaffected because the enclosing word doesn't start with `@`.
+  // Anchor to the last @ in the word so @foo@b does not replace the earlier chip; emails like user@host are unaffected.
   const lastAtInToken = token.lastIndexOf("@");
   const mentionStart = tokenStart + lastAtInToken;
   const mentionToken = token.slice(lastAtInToken);
@@ -398,6 +391,22 @@ export function detectComposerTrigger(text: string, cursorInput: number): Compos
     rangeStart: mentionStart,
     rangeEnd: cursor,
   };
+}
+
+export function resolveComposerTriggerAfterEditorChange(options: {
+  previousText: string;
+  nextText: string;
+  expandedCursor: number;
+  cursorAdjacentToInlineToken: boolean;
+}): ComposerTrigger | null {
+  // Moving the caret beside an atomic chip must not reopen its picker. A real
+  // text edit is different: removing the delimiter after a completed mention
+  // with Backspace intentionally exposes that mention as the active query, so
+  // the picker can reopen before a second Backspace removes the chip.
+  if (options.cursorAdjacentToInlineToken && options.previousText === options.nextText) {
+    return null;
+  }
+  return detectComposerTrigger(options.nextText, options.expandedCursor);
 }
 
 export function parseStandaloneComposerSlashCommand(

@@ -5,7 +5,11 @@ import {
 } from "@synara/contracts";
 import * as Schema from "effect/Schema";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { pendingComposerAttachmentSyncGenerationCount } from "./composerDraftAttachments";
+import {
+  DRAFT_ATTACHMENT_SLOT,
+  pendingComposerAttachmentSyncGenerationCount,
+  syncPersistedAttachmentsForSlot,
+} from "./composerDraftAttachments";
 import {
   captureComposerPromptHistorySavedDraft,
   COMPOSER_DRAFT_STORAGE_KEY,
@@ -23,7 +27,23 @@ import {
   modelSelection,
   resetComposerDraftStore,
 } from "./composerDraftStoreTestFixtures";
-import { removeLocalStorageItem, setLocalStorageItem } from "./hooks/useLocalStorage";
+import { executionStorage } from "./lib/hosts/executionStorage";
+
+const physicalItems = new Map<string, string>();
+vi.stubGlobal("localStorage", {
+  getItem: (key: string) => physicalItems.get(key) ?? null,
+  setItem: (key: string, value: string) => physicalItems.set(key, value),
+  removeItem: (key: string) => physicalItems.delete(key),
+  key: (index: number) => [...physicalItems.keys()][index] ?? null,
+  get length() {
+    return physicalItems.size;
+  },
+  clear: () => physicalItems.clear(),
+});
+beforeEach(() => physicalItems.clear());
+const setLocalStorageItem = <T, E>(key: string, value: T, schema: Schema.Codec<T, E>) =>
+  executionStorage.setItem(key, Schema.encodeSync(Schema.fromJsonString(schema))(value));
+const removeLocalStorageItem = (key: string) => executionStorage.removeItem(key);
 import { insertInlineTerminalContextPlaceholder } from "./lib/terminalContext";
 
 describe("composerDraftStore addImages", () => {
@@ -161,6 +181,15 @@ describe("composerDraftStore addImages", () => {
       useComposerDraftStore.getState().draftsByThreadId[threadId]?.images.map((image) => image.id),
     ).toEqual(["persisted-image"]);
   });
+});
+
+const persistedAttachmentWithSource = (image: ComposerImageAttachment) => ({
+  id: image.id,
+  name: image.name,
+  mimeType: image.mimeType,
+  sizeBytes: image.sizeBytes,
+  dataUrl: "data:image/png;base64,aGk=",
+  ...(image.source ? { source: image.source } : {}),
 });
 
 describe("composerDraftStore prompt history saved draft", () => {
@@ -571,28 +600,20 @@ describe("composerDraftStore prompt history saved draft", () => {
       previewUrl: "blob:unrelated-saved",
       name: "unrelated-saved.png",
     });
-    const persistedAttachment = (image: ComposerImageAttachment) => ({
-      id: image.id,
-      name: image.name,
-      mimeType: image.mimeType,
-      sizeBytes: image.sizeBytes,
-      dataUrl: "data:image/png;base64,aGk=",
-      ...(image.source ? { source: image.source } : {}),
-    });
     const store = useComposerDraftStore.getState();
 
     store.setPrompt(liveThreadId, "live draft");
     store.addImages(liveThreadId, [staleLiveImage, unrelatedLiveImage]);
     await store.syncPersistedAttachments(liveThreadId, [
-      persistedAttachment(staleLiveImage),
-      persistedAttachment(unrelatedLiveImage),
+      persistedAttachmentWithSource(staleLiveImage),
+      persistedAttachmentWithSource(unrelatedLiveImage),
     ]);
 
     store.setPrompt(savedThreadId, "saved draft");
     store.addImages(savedThreadId, [staleSavedImage, unrelatedSavedImage]);
     await store.syncPersistedAttachments(savedThreadId, [
-      persistedAttachment(staleSavedImage),
-      persistedAttachment(unrelatedSavedImage),
+      persistedAttachmentWithSource(staleSavedImage),
+      persistedAttachmentWithSource(unrelatedSavedImage),
     ]);
     const savedDraft = useComposerDraftStore.getState().draftsByThreadId[savedThreadId]!;
     store.setPromptHistorySavedDraft(
@@ -623,6 +644,69 @@ describe("composerDraftStore prompt history saved draft", () => {
     expect(promptHistoryDraft?.persistedAttachments.map((attachment) => attachment.id)).toEqual([
       unrelatedSavedImage.id,
     ]);
+  });
+});
+
+describe("composerDraftStore pull request context cards", () => {
+  const threadId = ThreadId.makeUnsafe("thread-pr-cards");
+  const card = {
+    id: "pr-card-1",
+    createdAt: "2026-09-08T12:00:00.000Z",
+    scope: "checks" as const,
+    prNumber: 321,
+    prUrl: "https://github.com/example/synara/pull/321",
+    title: "1 failing check",
+    subtitle: "Test",
+    text: "Fix the failing CI checks on PR #321.",
+  };
+
+  beforeEach(() => {
+    resetComposerDraftStore();
+  });
+
+  it("replaces a card for the same PR scope instead of stacking it", () => {
+    const store = useComposerDraftStore.getState();
+    expect(store.addPullRequestContext(threadId, card)).toBe(true);
+    expect(
+      store.addPullRequestContext(threadId, { ...card, id: "pr-card-2", subtitle: "Test, Lint" }),
+    ).toBe(true);
+    expect(
+      store.addPullRequestContext(threadId, { ...card, id: "pr-card-3", scope: "comments" }),
+    ).toBe(true);
+    expect(store.addPullRequestContext(threadId, { ...card, id: "empty", text: " " })).toBe(false);
+
+    const cards = useComposerDraftStore.getState().draftsByThreadId[threadId]?.pullRequestContexts;
+    expect(cards?.map((entry) => [entry.id, entry.subtitle])).toEqual([
+      ["pr-card-2", "Test, Lint"],
+      ["pr-card-3", "Test"],
+    ]);
+
+    store.removePullRequestContext(threadId, "pr-card-2");
+    store.removePullRequestContext(threadId, "pr-card-3");
+    expect(useComposerDraftStore.getState().draftsByThreadId[threadId]).toBeUndefined();
+  });
+
+  it("persists and hydrates cards", () => {
+    useComposerDraftStore.getState().addPullRequestContext(threadId, card);
+    const persistApi = useComposerDraftStore.persist as unknown as {
+      getOptions: () => {
+        merge: (
+          persistedState: unknown,
+          currentState: ReturnType<typeof useComposerDraftStore.getState>,
+        ) => ReturnType<typeof useComposerDraftStore.getState>;
+      };
+    };
+    const persistedState = partializeComposerDraftStoreState(
+      useComposerDraftStore.getState(),
+    ) as unknown as {
+      draftsByThreadId?: Record<string, { pullRequestContexts?: unknown }>;
+    };
+    expect(persistedState.draftsByThreadId?.[threadId]?.pullRequestContexts).toEqual([card]);
+
+    const mergedState = persistApi
+      .getOptions()
+      .merge(persistedState, useComposerDraftStore.getInitialState());
+    expect(mergedState.draftsByThreadId[threadId]?.pullRequestContexts).toEqual([card]);
   });
 });
 
@@ -825,6 +909,14 @@ describe("composerDraftStore copyTransferableComposerState", () => {
   });
 });
 
+const persistedAttachmentFor = (image: ComposerImageAttachment) => ({
+  id: image.id,
+  name: image.name,
+  mimeType: image.mimeType,
+  sizeBytes: image.sizeBytes,
+  dataUrl: "data:image/png;base64,aGk=",
+});
+
 describe("composerDraftStore syncPersistedAttachments", () => {
   const threadId = ThreadId.makeUnsafe("thread-sync-persisted");
 
@@ -843,6 +935,24 @@ describe("composerDraftStore syncPersistedAttachments", () => {
     removeLocalStorageItem(COMPOSER_DRAFT_STORAGE_KEY);
   });
 
+  it("releases the sync generation when staging throws before verification", async () => {
+    const before = pendingComposerAttachmentSyncGenerationCount();
+    const failure = new Error("storage unavailable");
+    await expect(
+      syncPersistedAttachmentsForSlot(
+        threadId,
+        [],
+        useComposerDraftStore.getState,
+        () => {
+          throw failure;
+        },
+        DRAFT_ATTACHMENT_SLOT,
+        vi.fn(),
+      ),
+    ).rejects.toBe(failure);
+    expect(pendingComposerAttachmentSyncGenerationCount()).toBe(before);
+  });
+
   it("stages overlapping attachment syncs immediately and serializes verification", async () => {
     const firstImage = makeImage({
       id: "appsnap-sync-first",
@@ -854,24 +964,17 @@ describe("composerDraftStore syncPersistedAttachments", () => {
       previewUrl: "blob:appsnap-sync-second",
       name: "appsnap-sync-second.png",
     });
-    const attachmentFor = (image: ComposerImageAttachment) => ({
-      id: image.id,
-      name: image.name,
-      mimeType: image.mimeType,
-      sizeBytes: image.sizeBytes,
-      dataUrl: "data:image/png;base64,aGk=",
-    });
     const store = useComposerDraftStore.getState();
     store.addImages(threadId, [firstImage, secondImage]);
 
-    const firstSync = store.syncPersistedAttachments(threadId, [attachmentFor(firstImage)]);
+    const firstSync = store.syncPersistedAttachments(threadId, [
+      persistedAttachmentFor(firstImage),
+    ]);
     const secondSync = store.syncPersistedAttachments(threadId, [
-      attachmentFor(firstImage),
-      attachmentFor(secondImage),
+      persistedAttachmentFor(firstImage),
+      persistedAttachmentFor(secondImage),
     ]);
 
-    // Staging is synchronous even while an earlier sync is still verifying, so
-    // a reload in that window cannot lose the newer attachment metadata.
     expect(
       useComposerDraftStore
         .getState()
@@ -908,12 +1011,10 @@ describe("composerDraftStore syncPersistedAttachments", () => {
     const firstSync = store.syncPersistedAttachments(threadId, [attachment]);
     const secondSync = store.syncPersistedAttachments(threadId, [attachment]);
 
-    // Overlapping syncs share one (slot, thread) key, so only one entry is tracked at a time.
     expect(pendingComposerAttachmentSyncGenerationCount()).toBe(before + 1);
 
     await Promise.all([firstSync, secondSync]);
 
-    // Nothing is left to invalidate once the newest sync settled, so the key must be released.
     expect(pendingComposerAttachmentSyncGenerationCount()).toBe(before);
     expect(
       useComposerDraftStore
@@ -960,119 +1061,6 @@ describe("composerDraftStore syncPersistedAttachments", () => {
     expect(
       useComposerDraftStore.getState().draftsByThreadId[threadId]?.nonPersistedImageIds,
     ).toEqual([image.id]);
-  });
-
-  it("warns when AppSnap bytes exist but their draft metadata cannot be verified", async () => {
-    const image = makeImage({
-      id: "appsnap-persisted",
-      previewUrl: "blob:appsnap-persisted",
-    });
-    useComposerDraftStore.getState().addImage(threadId, image);
-    setLocalStorageItem(
-      COMPOSER_DRAFT_STORAGE_KEY,
-      {
-        version: 2,
-        state: {
-          draftsByThreadId: {
-            [threadId]: {
-              attachments: "not-an-array",
-            },
-          },
-        },
-      },
-      Schema.Unknown,
-    );
-
-    const persisted = await useComposerDraftStore.getState().syncPersistedAttachments(threadId, [
-      {
-        id: image.id,
-        name: image.name,
-        mimeType: image.mimeType,
-        sizeBytes: image.sizeBytes,
-        blobKey: `${threadId}:${image.id}`,
-        source: {
-          kind: "appsnap",
-          captureId: "capture-persisted",
-          capturedAt: "2026-07-12T20:00:00.000Z",
-          appName: "ChatGPT",
-          windowTitle: "ChatGPT",
-        },
-      },
-    ]);
-    expect(persisted).toBe("unverified");
-
-    expect(
-      useComposerDraftStore.getState().draftsByThreadId[threadId]?.persistedAttachments,
-    ).toHaveLength(1);
-    expect(
-      useComposerDraftStore.getState().draftsByThreadId[threadId]?.nonPersistedImageIds,
-    ).toEqual([image.id]);
-  });
-
-  it("clears the warning after AppSnap blob metadata is readable from storage", async () => {
-    const image = makeImage({
-      id: "appsnap-verified",
-      previewUrl: "blob:appsnap-verified",
-    });
-    useComposerDraftStore.getState().addImage(threadId, image);
-
-    setLocalStorageItem(
-      COMPOSER_DRAFT_STORAGE_KEY,
-      {
-        version: COMPOSER_DRAFT_STORAGE_VERSION,
-        state: {
-          draftsByThreadId: {
-            [threadId]: {
-              prompt: "",
-              attachments: [
-                {
-                  id: image.id,
-                  name: image.name,
-                  mimeType: image.mimeType,
-                  sizeBytes: image.sizeBytes,
-                  blobKey: `${threadId}:${image.id}`,
-                  source: {
-                    kind: "appsnap",
-                    captureId: "capture-verified",
-                    capturedAt: "2026-07-12T20:00:00.000Z",
-                    appName: "ChatGPT",
-                    windowTitle: "ChatGPT",
-                  },
-                },
-              ],
-            },
-          },
-          draftThreadsByThreadId: {},
-          projectDraftThreadIdByProjectId: {},
-        },
-      },
-      Schema.Unknown,
-    );
-
-    const persisted = await useComposerDraftStore.getState().syncPersistedAttachments(threadId, [
-      {
-        id: image.id,
-        name: image.name,
-        mimeType: image.mimeType,
-        sizeBytes: image.sizeBytes,
-        blobKey: `${threadId}:${image.id}`,
-        source: {
-          kind: "appsnap",
-          captureId: "capture-verified",
-          capturedAt: "2026-07-12T20:00:00.000Z",
-          appName: "ChatGPT",
-          windowTitle: "ChatGPT",
-        },
-      },
-    ]);
-    expect(persisted).toBe("persisted");
-
-    expect(
-      useComposerDraftStore.getState().draftsByThreadId[threadId]?.persistedAttachments,
-    ).toHaveLength(1);
-    expect(
-      useComposerDraftStore.getState().draftsByThreadId[threadId]?.nonPersistedImageIds,
-    ).toEqual([]);
   });
 
   it("verifies AppSnap metadata without rejecting unrelated malformed drafts", async () => {

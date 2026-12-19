@@ -2,8 +2,21 @@ import { describe, expect, it } from "vitest";
 import { groupCommandItems, type ComposerCommandItem } from "./ComposerCommandMenu";
 
 describe("groupCommandItems", () => {
-  it("groups mention suggestions as plugins, chats, local, then subagents", () => {
+  it("groups mention suggestions as files, papers, plugins, chats, local, then subagents", () => {
     const items: ComposerCommandItem[] = [
+      {
+        id: "paper:.research/papers/1706.03762/paper.md",
+        type: "paper",
+        arxivId: "1706.03762",
+        citationKey: "vaswani2017attention",
+        view: "fulltext",
+        mention: {
+          name: "Attention Is All You Need",
+          path: ".research/papers/1706.03762/paper.md",
+        },
+        label: "Attention Is All You Need",
+        description: "vaswani2017attention · Full text",
+      },
       {
         id: "agent:codex:mini",
         type: "agent",
@@ -66,77 +79,69 @@ describe("groupCommandItems", () => {
 
     expect(groupCommandItems(items, "mention", true)).toEqual([
       {
+        id: "files",
+        label: "Files",
+        items: [items[2]],
+      },
+      {
+        id: "papers",
+        label: "Papers",
+        items: [items[0]],
+      },
+      {
         id: "plugins",
         label: "Plugins",
-        items: [items[2]],
+        items: [items[3]],
       },
       {
         id: "chats",
         label: "Chats",
-        items: [items[4]],
+        items: [items[5]],
       },
       {
         id: "local",
         label: "Local",
-        items: [items[1], items[3]],
+        items: [items[4]],
       },
       {
         id: "subagents",
         label: "Subagents",
-        items: [items[0]],
+        items: [items[1]],
       },
     ]);
   });
+});
 
-  it("groups slash-menu skills separately from app and provider commands", () => {
+describe("groupCommandItems connectors", () => {
+  // Lattice keeps project files first; connectors lead the remaining groups.
+  it("puts connectors in their own group after files", () => {
     const items: ComposerCommandItem[] = [
       {
-        id: "slash:review",
-        type: "slash-command",
-        command: "review",
-        label: "/review",
-        description: "Review changes",
-        source: "app",
+        id: "path:file:/workspace/AGENTS.md",
+        type: "path",
+        path: "/workspace/AGENTS.md",
+        pathKind: "file",
+        label: "AGENTS.md",
+        description: "/workspace",
       },
       {
-        id: "provider-command:codex:help",
-        type: "provider-native-command",
-        provider: "codex",
-        command: "help",
-        label: "/help",
-        description: "Show help",
-      },
-      {
-        id: "skill:/workspace/.codex/skills/check-code/SKILL.md",
-        type: "skill",
-        skill: {
-          name: "check-code",
-          description: "Review recent code changes",
-          path: "/workspace/.codex/skills/check-code/SKILL.md",
-          enabled: true,
-          scope: "project",
-        },
-        label: "check-code",
-        description: "Review recent code changes",
+        id: "connector:mcp_conn_1",
+        type: "connector",
+        connectorName: "Supabase",
+        mention: { name: "Supabase", path: "connector://supabase_connector" },
+        label: "Supabase",
+        description: "mcp.supabase.com",
       },
     ];
 
-    expect(groupCommandItems(items, "slash-command", true)).toEqual([
-      {
-        id: "built-in",
-        label: "Built-in",
-        items: [items[0]],
-      },
-      {
-        id: "provider",
-        label: "Provider",
-        items: [items[1]],
-      },
-      {
-        id: "skills",
-        label: "Skills",
-        items: [items[2]],
-      },
+    expect(
+      groupCommandItems(items, "mention", false).map((group) => [
+        group.label,
+        group.items.map((item) => item.id),
+      ]),
+    ).toEqual([
+      ["Files", ["path:file:/workspace/AGENTS.md"]],
+      ["Connectors", ["connector:mcp_conn_1"]],
     ]);
   });
 });

@@ -1,7 +1,3 @@
-// FILE: pinnedMessages.ts
-// Purpose: Shared pure transforms for per-thread pinned-message lists and note limits.
-// Layer: Shared runtime domain helper used by server projections and the web store.
-
 import {
   PINNED_MESSAGE_LABEL_MAX_CHARS,
   THREAD_NOTES_MAX_CHARS,
@@ -9,7 +5,6 @@ import {
   type PinnedMessage,
 } from "@synara/contracts";
 
-// Preserve no-op references while keeping mutation helpers typed as mutable-array outputs.
 function keepExistingPins(pins: readonly PinnedMessage[]): PinnedMessage[] {
   return pins as PinnedMessage[];
 }
@@ -38,15 +33,6 @@ export function removePinnedMessage(
   const existingPins = pins ?? [];
   const nextPins = existingPins.filter((pin) => pin.messageId !== messageId);
   return nextPins.length === existingPins.length ? keepExistingPins(existingPins) : nextPins;
-}
-
-export function togglePinnedMessage(
-  pins: readonly PinnedMessage[] | null | undefined,
-  pin: PinnedMessage,
-): PinnedMessage[] {
-  return isMessagePinned(pins, pin.messageId)
-    ? removePinnedMessage(pins, pin.messageId)
-    : addPinnedMessage(pins, pin);
 }
 
 export function setPinnedMessageDone(

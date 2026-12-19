@@ -1,23 +1,20 @@
-// FILE: AppNavigationButtons.tsx
-// Purpose: Renders Electron-only browser-style route back/forward controls.
-// Layer: Shared web shell chrome
-// Depends on: appNavigation history helpers, header Button/Tooltip primitives
-
 import { goBackInAppHistory, goForwardInAppHistory, useAppNavigationState } from "~/appNavigation";
-import { isElectron } from "~/env";
-import { cn } from "~/lib/utils";
+import { isDesktopPresentation } from "~/lib/hosts/workspacePresentation";
+import { cn, isMacNavigatorPlatform } from "~/lib/utils";
 import { IoIosArrowRoundBack, IoIosArrowRoundForward } from "react-icons/io";
 import { Button } from "./ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
+import { useTranslation } from "~/i18n";
 
 export function AppNavigationButtons({ className }: { className?: string }) {
-  const { canGoBack, canGoForward } = useAppNavigationState();
-  const platform = typeof navigator === "undefined" ? "" : navigator.platform;
-  const isMac = /Mac|iPhone|iPad|iPod/i.test(platform);
-  const backShortcutLabel = isMac ? "⌘[" : "Alt+Left";
-  const forwardShortcutLabel = isMac ? "⌘]" : "Alt+Right";
+  const { t } = useTranslation();
 
-  if (!isElectron) {
+  const { canGoBack, canGoForward } = useAppNavigationState();
+  const isMac = isMacNavigatorPlatform();
+  const backShortcutLabel = isMac ? "⌘[" : t("common:altLeft");
+  const forwardShortcutLabel = isMac ? "⌘]" : t("common:altRight");
+
+  if (!isDesktopPresentation) {
     return null;
   }
 
@@ -36,7 +33,7 @@ export function AppNavigationButtons({ className }: { className?: string }) {
               variant="ghost"
               size="icon-sm"
               className="size-8 rounded-lg"
-              aria-label="Back"
+              aria-label={t("common:app_back")}
               disabled={!canGoBack}
               onClick={() => goBackInAppHistory()}
             />
@@ -44,7 +41,10 @@ export function AppNavigationButtons({ className }: { className?: string }) {
         >
           <IoIosArrowRoundBack className="size-6" />
         </TooltipTrigger>
-        <TooltipPopup side="bottom">Back ({backShortcutLabel})</TooltipPopup>
+        <TooltipPopup side="bottom">
+          {t("common:back")}
+          {backShortcutLabel})
+        </TooltipPopup>
       </Tooltip>
       <Tooltip>
         <TooltipTrigger
@@ -54,7 +54,7 @@ export function AppNavigationButtons({ className }: { className?: string }) {
               variant="ghost"
               size="icon-sm"
               className="size-8 rounded-lg"
-              aria-label="Forward"
+              aria-label={t("common:app_forward")}
               disabled={!canGoForward}
               onClick={() => goForwardInAppHistory()}
             />
@@ -62,7 +62,10 @@ export function AppNavigationButtons({ className }: { className?: string }) {
         >
           <IoIosArrowRoundForward className="size-6" />
         </TooltipTrigger>
-        <TooltipPopup side="bottom">Forward ({forwardShortcutLabel})</TooltipPopup>
+        <TooltipPopup side="bottom">
+          {t("common:forward")}
+          {forwardShortcutLabel})
+        </TooltipPopup>
       </Tooltip>
     </div>
   );

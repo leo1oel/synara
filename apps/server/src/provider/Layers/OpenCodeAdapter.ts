@@ -1,22 +1,47 @@
-import { randomUUID } from "node:crypto";
+import { freshMappedRuntimeEvents } from "../providerRuntimeTextBatch.ts";
+import { createHash, randomUUID } from "node:crypto";
+
+import {
+  forgetOpenCodeMessage,
+  forgetOpenCodePart,
+  openCodeSnapshotKey,
+  type OpenCodeMessageState,
+  OpenCodePartIndex,
+} from "../openCodeMessageState.ts";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   EventId,
+  type ProviderInteractionMode,
   type ProviderKind,
   type ProviderComposerCapabilities,
   type ProviderListCommandsResult,
   type ProviderRuntimeEvent,
   type ProviderSession,
+  type RuntimeMode,
   RuntimeItemId,
   RuntimeRequestId,
+  RuntimeTaskId,
   type ThreadTokenUsageSnapshot,
   ThreadId,
   type ToolLifecycleItemType,
   TurnId,
   type UserInputQuestion,
 } from "@synara/contracts";
-import { Cause, Deferred, Effect, Exit, Layer, Option, Queue, Ref, Scope, Stream } from "effect";
+import {
+  Cause,
+  Clock,
+  Deferred,
+  Effect,
+  Exit,
+  Layer,
+  Option,
+  Queue,
+  Ref,
+  Scope,
+  Stream,
+} from "effect";
+import * as Semaphore from "effect/Semaphore";
 import type {
   AssistantMessage,
   OpencodeClient,
@@ -28,6 +53,7 @@ import type {
 
 import { resolveProviderAttachmentPath } from "../providerAttachmentPaths.ts";
 import { ServerConfig } from "../../config.ts";
+import { isLoopbackHost } from "../../startupAccess.ts";
 import { type EventNdjsonLogger, makeEventNdjsonLogger } from "./EventNdjsonLogger.ts";
 import {
   ProviderAdapterProcessError,
@@ -36,8 +62,20 @@ import {
   ProviderAdapterSessionNotFoundError,
   ProviderAdapterValidationError,
 } from "../Errors.ts";
-import { takeSynaraHarnessPolicyForProviderSession } from "../../agentGateway/harnessPolicy.ts";
-import { buildOpenCodeMcpServer, SYNARA_MCP_SERVER_NAME } from "../../agentGateway/mcpInjection.ts";
+import {
+  SYNARA_HARNESS_POLICY_VERSION,
+  takeSynaraHarnessPolicyForProviderSession,
+} from "../../agentGateway/harnessPolicy.ts";
+import {
+  isSynaraGatewayToolCall,
+  shouldAllowSynaraComputerProviderTool,
+} from "../../agentGateway/computerToolPermission.ts";
+import { ACTIVE_AGENT_HOST_PROFILE } from "../../agentGateway/hostProfile.ts";
+import {
+  buildOpenCodeConnectorMcpServers,
+  buildOpenCodeMcpServer,
+  SYNARA_MCP_SERVER_NAME,
+} from "../../agentGateway/mcpInjection.ts";
 import { AgentGatewayCredentials } from "../../agentGateway/Services/AgentGatewayCredentials.ts";
 import {
   acquireAgentGatewaySessionLease,
@@ -45,12 +83,13 @@ import {
   type AgentGatewaySessionLease,
   withAgentGatewayTurnCancellation,
 } from "../../agentGateway/sessionLease.ts";
-import { KiloAdapter, type KiloAdapterShape } from "../Services/KiloAdapter.ts";
 import { OpenCodeAdapter, type OpenCodeAdapterShape } from "../Services/OpenCodeAdapter.ts";
-import { PROVIDER_ADAPTER_RUNTIME_EVENT_BUFFER_CAPACITY } from "../Services/ProviderAdapter.ts";
+import {
+  PROVIDER_ADAPTER_RUNTIME_EVENT_BUFFER_CAPACITY,
+  resolveProviderSessionInstanceId,
+} from "../Services/ProviderAdapter.ts";
 import {
   buildOpenCodePermissionRules,
-  KILO_CLI_SPEC,
   type OpenCodeCliModelDescriptor,
   type OpenCodeCompatibleCliSpec,
   type OpenCodeInventory,
@@ -66,11 +105,22 @@ import {
   toOpenCodeFileParts,
   toOpenCodePermissionReply,
   toOpenCodeQuestionAnswers,
+  type OpenCodePoolEntryState,
   type OpenCodeServerConnection,
 } from "../opencodeRuntime.ts";
 import { appendFileAttachmentsPromptBlock } from "../attachmentProjection.ts";
+import { canUseDefaultOpenCodeServerPassword } from "../openCodeServerPassword.ts";
 import { extractProposedPlanMarkdown, withProviderPlanModePrompt } from "../planMode.ts";
 import { makeRuntimeTaskListItem, nonEmptyRuntimeTaskListPayload } from "../runtimeTaskList.ts";
+import {
+  detectOpenCodeBackgroundShell,
+  detectOpenCodeBackgroundShellFromToolResult,
+  detectOpenCodeBackgroundTaskSettlement,
+  detectOpenCodeBackgroundTaskStart,
+  detectOpenCodeBackgroundTaskStartFromToolResult,
+  type OpenCodeBackgroundShellStart,
+  type OpenCodeBackgroundTaskStart,
+} from "../openCodeBackgroundTasks.ts";
 import {
   buildOpenCodeModelContextLimitMap,
   emptyOpenCodeModelInventory,
@@ -83,17 +133,59 @@ import {
   resolvePreferredOpenCodeModelProviders,
 } from "../OpenCodeDiscovery.ts";
 import { nonNegativeFiniteNumber, nonNegativeInteger, positiveInteger } from "../tokenUsage.ts";
+import type { NormalizedOpenCodeEvent, OpenCodeShellSettlement } from "../openCodeV2Messages.ts";
+import {
+  isOpenCodeV2Client,
+  openCodeV2ExecutionOutcome,
+  openCodeV2ShellSettlement,
+} from "../openCodeV2Client.ts";
+import { requireIdleForkSource } from "../forkSource.ts";
 
 export { flattenOpenCodeCliModels, flattenOpenCodeModels, resolvePreferredOpenCodeModelProviders };
 
-type OpenCodeCompatibleProvider = Extract<ProviderKind, "opencode" | "kilo">;
+export function resolveOpenCodePermissionPolicyReply(input: {
+  readonly runtimeMode: RuntimeMode;
+  readonly interactionMode: ProviderInteractionMode | undefined;
+  readonly activeTurn: boolean;
+  readonly computerControlEnabled: boolean;
+  readonly autoApproveSynaraTools?: boolean;
+  readonly gatewaySessionActive?: boolean;
+  readonly permission: unknown;
+  readonly metadata: unknown;
+}): "once" | "reject" | undefined {
+  if (input.interactionMode === undefined || input.interactionMode === "plan") {
+    return "reject";
+  }
+  if (
+    shouldAllowSynaraComputerProviderTool({
+      computerControlEnabled: input.computerControlEnabled,
+      activeTurn: input.activeTurn,
+      interactionMode: input.interactionMode,
+      runtimeMode: input.runtimeMode,
+      permission: { name: input.permission, metadata: input.metadata },
+    })
+  ) {
+    return "once";
+  }
+  // Gateway tools are server-authorized by the session token, so an `autoApproveSynaraTools` session must not stall on a prompt for them.
+  if (
+    input.autoApproveSynaraTools === true &&
+    input.gatewaySessionActive === true &&
+    isSynaraGatewayToolCall({ name: input.permission, metadata: input.metadata })
+  ) {
+    return "once";
+  }
+  return input.runtimeMode === "full-access" ? "once" : undefined;
+}
+
+type OpenCodeCompatibleProvider = Extract<ProviderKind, "opencode">;
 
 interface OpenCodeCompatibleAdapterConfig {
   readonly provider: OpenCodeCompatibleProvider;
   readonly displayName: string;
   readonly defaultBinaryPath: string;
   readonly providerOptionsKey: OpenCodeCompatibleProvider;
-  readonly runtimeEventSource: "opencode.sdk.event" | "kilo.sdk.event";
+  readonly runtimeEventSource: "opencode.sdk.event";
   readonly turnIdPrefix: string;
   readonly cliModelSource: string;
   readonly fallbackModelSource: string;
@@ -116,66 +208,92 @@ const OPENCODE_ADAPTER_CONFIG: OpenCodeCompatibleAdapterConfig = {
   cliSpec: OPENCODE_CLI_SPEC,
 };
 
-const KILO_ADAPTER_CONFIG: OpenCodeCompatibleAdapterConfig = {
-  provider: "kilo",
-  displayName: "Kilo",
-  defaultBinaryPath: "kilo",
-  providerOptionsKey: "kilo",
-  runtimeEventSource: "kilo.sdk.event",
-  turnIdPrefix: "kilo-turn",
-  cliModelSource: "kilo-cli",
-  fallbackModelSource: "kilo",
-  defaultAgent: "code",
-  planAgent: "plan",
-  cliSpec: KILO_CLI_SPEC,
-};
-
-const OPENCODE_PROMPT_ACCEPTED_ACTIVITY_TIMEOUT_MS = 60_000;
-const OPENCODE_PROMPT_ACCEPTED_RECOVERY_DELAYS_MS = [2_000, 5_000, 10_000, 20_000] as const;
 const OPENCODE_PROMPT_SUBMISSION_INLINE_WAIT_MS = 500;
 const OPENCODE_EVENT_RECONNECT_DELAYS_MS = [250, 1_000, 2_500, 5_000] as const;
 const OPENCODE_PERMISSION_REPLY_ACK_DELAYS_MS = [50, 150, 300, 500] as const;
 const OPENCODE_MAX_RELATED_SESSIONS = 256;
+export const resolveOpenCodeStartInstanceId = resolveProviderSessionInstanceId;
 
-type OpenCodeSubscribedEvent =
-  Awaited<ReturnType<OpencodeClient["event"]["subscribe"]>> extends {
-    readonly stream: AsyncIterable<infer TEvent>;
-  }
-    ? TEvent
-    : never;
+type OpenCodeSubscribedEvent = NormalizedOpenCodeEvent;
 
-interface OpenCodeTurnSnapshot {
-  readonly id: TurnId;
-  readonly items: Array<unknown>;
+interface OpenCodeHarnessPolicyDelivery {
+  readonly sessionId: string;
+  readonly policyVersion: string;
+  readonly gatewayControlAvailable: boolean;
+  readonly enableComputerControl?: boolean;
 }
 
-interface OpenCodeSessionContext {
+interface OpenCodeResumeCursor {
+  readonly openCodeSessionId: string;
+  readonly cwd: string;
+  readonly harnessPolicyDelivery?: OpenCodeHarnessPolicyDelivery;
+}
+
+interface OpenCodeNativeAbortTarget {
+  readonly client: OpencodeClient;
+  readonly server: OpenCodeServerConnection;
+  readonly openCodeSessionId: string;
+}
+
+interface OpenCodeNativeAbortState {
+  pending: ReadonlyArray<OpenCodeNativeAbortTarget>;
+  readonly retryLock: Semaphore.Semaphore;
+  readonly timeoutMs: number;
+}
+
+const OPENCODE_NATIVE_ABORT_TIMEOUT_MS = 10_000;
+
+interface OpenCodeSessionContext extends OpenCodeMessageState<Part> {
   harnessPolicyDelivered?: boolean;
+  pendingHarnessPolicyTurnId: TurnId | undefined;
   readonly gatewayControlAvailable: boolean;
+  readonly enableComputerControl?: boolean;
+  readonly autoApproveSynaraTools?: boolean;
   gatewaySessionLease?: AgentGatewaySessionLease;
   session: ProviderSession;
   readonly lifecycleGeneration?: string;
   readonly client: OpencodeClient;
   readonly server: OpenCodeServerConnection;
+  readonly ownsServerProcess: boolean;
   readonly directory: string;
+  readonly discoveryEnvironmentKey: string;
   readonly openCodeSessionId: string;
   readonly pendingPermissions: Map<string, PermissionRequest>;
   readonly replyingPermissions: Map<string, "once" | "always" | "reject">;
   readonly settlingPermissions: Map<string, Deferred.Deferred<boolean>>;
-  /** Permission request ids resolved by Synara policy and never surfaced to the UI. */
   readonly policyResolvedPermissionIds: Set<string>;
-  /** Human replies settled from permission.list while their permission.replied echo is pending. */
   readonly locallyResolvedPermissionIds: Set<string>;
   readonly pendingQuestions: Map<string, QuestionRequest>;
-  readonly pendingTextDeltasByPartId: Map<string, string>;
-  readonly messageRoleById: Map<string, "user" | "assistant">;
-  readonly messageSnapshotKeyById: Map<string, string>;
-  readonly partById: Map<string, Part>;
-  readonly partSnapshotKeyById: Map<string, string>;
-  readonly emittedTextByPartId: Map<string, string>;
-  readonly completedAssistantPartIds: Set<string>;
+  readonly pendingPermissionOwners: Map<string, OpenCodeSessionContext>;
+  readonly pendingQuestionOwners: Map<string, OpenCodeSessionContext>;
   readonly relatedSessionIds: Set<string>;
-  readonly turns: Array<OpenCodeTurnSnapshot>;
+  readonly backgroundTasks: Map<
+    string,
+    {
+      readonly childSessionId: string | null;
+      readonly toolUseId: string;
+      readonly launchContext: OpenCodeSessionContext;
+      readonly launchTurnId: TurnId | undefined;
+      readonly childTurnId?: TurnId | undefined;
+      shell?: "publishing" | "published";
+      settled: boolean;
+      settlementStatus?: "completed" | "failed" | "stopped";
+    }
+  >;
+  readonly backgroundTaskIdBySessionId: Map<string, string>;
+  readonly backgroundTaskIdAliases: Map<string, string>;
+  readonly pendingShellExits: Map<string, OpenCodeShellSettlement>;
+  readonly shellLookupPermits: Semaphore.Semaphore;
+  readonly toolInputByCallId: Map<
+    string,
+    { readonly tool: string; readonly input: Record<string, unknown> }
+  >;
+  readonly subagentSessions: Map<string, OpenCodeSessionContext>;
+  readonly subagentRefs?: {
+    readonly providerThreadId: string;
+    readonly providerParentThreadId: string;
+  };
+  readonly subagentRoot?: OpenCodeSessionContext;
   readonly modelContextLimitBySlug: Map<string, number>;
   lastKnownTokenUsage: ThreadTokenUsageSnapshot | undefined;
   lastEmittedTokenUsageKey: string | undefined;
@@ -188,17 +306,52 @@ interface OpenCodeSessionContext {
   activeTurnSawFinalAssistant: boolean;
   activeTurnFinalAssistantMessageId: string | undefined;
   activeTurnToolCallIdleWatchdogStarted: boolean;
-  activeInteractionMode: "default" | "plan" | undefined;
+  activeInteractionMode: ProviderInteractionMode | undefined;
   appliedPermissionInteractionMode: "default" | "plan";
   activeAgent: string | undefined;
   activeVariant: string | undefined;
   readonly stopped: Ref.Ref<boolean>;
+  readonly stopOutcome: Deferred.Deferred<void>;
+  readonly nativeAbort: OpenCodeNativeAbortState;
+  readonly eventsAbortController: AbortController;
+  readonly eventsReady: Deferred.Deferred<void>;
+  nativeTranscriptNeedsReconciliation: boolean;
+  allowNativeContinuation: boolean;
   readonly sessionScope: Scope.Closeable;
+}
+
+function serverPasswordForOpenCodeClient(
+  server: OpenCodeServerConnection,
+  configuredServerPassword: string | undefined,
+): string | undefined {
+  return server.external ? configuredServerPassword : server.serverPassword;
 }
 
 function releaseOpenCodeGatewayLease(context: OpenCodeSessionContext): void {
   context.gatewaySessionLease?.release();
   delete context.gatewaySessionLease;
+}
+
+function normalizeDiscoveryEnvironment(
+  environment: Readonly<Record<string, string>> | undefined,
+): Record<string, string> | undefined {
+  if (environment === undefined) return undefined;
+  return Object.fromEntries(
+    Object.entries(environment)
+      .map(([name, value]) => [name.trim(), value] as const)
+      .filter(([name]) => name.length > 0)
+      .toSorted(([left], [right]) => left.localeCompare(right))
+      .map(([name, value]) => [
+        name,
+        createHash("sha256").update(value, "utf8").digest("hex").slice(0, 16),
+      ]),
+  );
+}
+
+function openCodeDiscoveryEnvironmentKey(
+  environment: Readonly<Record<string, string>> | undefined,
+): string {
+  return JSON.stringify(normalizeDiscoveryEnvironment(environment) ?? null);
 }
 
 const installOpenCodeGatewayMcp = Effect.fn("installOpenCodeGatewayMcp")(function* (input: {
@@ -207,23 +360,55 @@ const installOpenCodeGatewayMcp = Effect.fn("installOpenCodeGatewayMcp")(functio
   readonly displayName: string;
   readonly connection: AgentGatewaySessionLease["connection"];
 }) {
-  const result = yield* runOpenCodeSdk("mcp.add", () =>
-    input.client.mcp.add({
-      directory: input.directory,
-      name: SYNARA_MCP_SERVER_NAME,
-      config: buildOpenCodeMcpServer(input.connection),
-    }),
-  );
+  const result = yield* runOpenCodeSdk("mcp.add", (signal) =>
+    input.client.mcp.add(
+      {
+        directory: input.directory,
+        name: SYNARA_MCP_SERVER_NAME,
+        config: buildOpenCodeMcpServer(input.connection),
+      },
+      { signal },
+    ),
+  ).pipe(Effect.timeout("10 seconds"));
   const status = result.data?.[SYNARA_MCP_SERVER_NAME];
   if (status?.status === "connected") {
+    // Connectors are optional: one that fails to start must not block the session; they install together so slow vendors cost one timeout.
+    yield* Effect.forEach(
+      buildOpenCodeConnectorMcpServers(input.connection),
+      (connector) =>
+        runOpenCodeSdk("mcp.add", (signal) =>
+          input.client.mcp.add(
+            { directory: input.directory, name: connector.name, config: connector.config },
+            { signal },
+          ),
+        ).pipe(
+          Effect.timeout("10 seconds"),
+          Effect.flatMap((added) => {
+            const connectorStatus = added.data?.[connector.name]?.status;
+            return connectorStatus === "connected"
+              ? Effect.void
+              : Effect.logWarning("OpenCode connector MCP install failed", {
+                  connector: connector.name,
+                  detail: `status: ${connectorStatus ?? "missing"}`,
+                });
+          }),
+          Effect.catch((error) =>
+            Effect.logWarning("OpenCode connector MCP install failed", {
+              connector: connector.name,
+              detail: error instanceof OpenCodeRuntimeError ? error.detail : "timed out",
+            }),
+          ),
+        ),
+      { concurrency: "unbounded", discard: true },
+    );
     return;
   }
   return yield* new OpenCodeRuntimeError({
     operation: "mcp.add",
     detail:
       status?.status === "failed"
-        ? `${input.displayName} Synara MCP connection failed: ${status.error}`
-        : `${input.displayName} Synara MCP connection did not become ready.`,
+        ? `${input.displayName} ${ACTIVE_AGENT_HOST_PROFILE.displayName} MCP connection failed: ${status.error}`
+        : `${input.displayName} ${ACTIVE_AGENT_HOST_PROFILE.displayName} MCP connection did not become ready.`,
   });
 });
 
@@ -244,9 +429,8 @@ export interface OpenCodeAdapterLiveOptions {
   readonly nativeEventLogger?: EventNdjsonLogger;
   readonly runtime?: OpenCodeRuntimeShape;
   readonly adapterConfig?: OpenCodeCompatibleAdapterConfig;
-  readonly promptAcceptedActivityTimeoutMs?: number;
-  readonly promptAcceptedRecoveryDelaysMs?: ReadonlyArray<number>;
   readonly promptSubmissionInlineWaitMs?: number;
+  readonly nativeAbortTimeoutMs?: number;
   readonly permissionReplyAckDelaysMs?: ReadonlyArray<number>;
   readonly runtimeEventBufferCapacity?: number;
   readonly prematureIdleCompletionGraceMs?: number;
@@ -272,17 +456,28 @@ function toRequestError(
   });
 }
 
+type OpenCodeProcessErrorOptions = {
+  readonly reason?: "startup-failed" | undefined;
+  readonly diagnosticCause?: Cause.Cause<unknown>;
+};
+
 function toProcessError(
   provider: OpenCodeCompatibleProvider,
   threadId: ThreadId,
-  cause: unknown,
+  primaryError: unknown,
+  options?: OpenCodeProcessErrorOptions,
 ): ProviderAdapterProcessError {
   return new ProviderAdapterProcessError({
     provider,
     threadId,
-    detail: OpenCodeRuntimeError.is(cause) ? cause.detail : openCodeRuntimeErrorDetail(cause),
-    cause,
+    detail: openCodeRuntimeErrorDetail(primaryError),
+    ...(options?.reason !== undefined ? { reason: options.reason } : {}),
+    cause: options?.diagnosticCause ?? primaryError,
   });
+}
+
+function isOpenCodeServerTeardownError(cause: unknown): cause is OpenCodeRuntimeError {
+  return OpenCodeRuntimeError.is(cause) && cause.operation === "stopOpenCodeServerProcess";
 }
 
 function asRuntimeItemId(value: string) {
@@ -291,7 +486,7 @@ function asRuntimeItemId(value: string) {
 
 function buildProviderEventBase(input: {
   readonly provider: OpenCodeCompatibleProvider;
-  readonly runtimeEventSource: "opencode.sdk.event" | "kilo.sdk.event";
+  readonly runtimeEventSource: "opencode.sdk.event";
   readonly threadId: ThreadId;
   readonly turnId?: TurnId | undefined;
   readonly itemId?: string | undefined;
@@ -347,7 +542,7 @@ function toToolLifecycleItemType(toolName: string): ToolLifecycleItemType {
 
 function mapPermissionToRequestType(
   permission: string,
-): "command_execution_approval" | "file_read_approval" | "file_change_approval" | "unknown" {
+): "command_execution_approval" | "file_read_approval" | "file_change_approval" | "tool_approval" {
   switch (permission) {
     case "bash":
       return "command_execution_approval";
@@ -356,7 +551,8 @@ function mapPermissionToRequestType(
     case "edit":
       return "file_change_approval";
     default:
-      return "unknown";
+      // "unknown" has no request kind, so the card never renders and the turn hangs; classify other permissions as generic tool approvals.
+      return "tool_approval";
   }
 }
 
@@ -369,39 +565,6 @@ function mapPermissionDecision(reply: "once" | "always" | "reject"): string {
     case "reject":
     default:
       return "decline";
-  }
-}
-
-function resolveTurnSnapshot(
-  context: OpenCodeSessionContext,
-  turnId: TurnId,
-): OpenCodeTurnSnapshot {
-  const existing = context.turns.find((turn) => turn.id === turnId);
-  if (existing) {
-    return existing;
-  }
-
-  const created: OpenCodeTurnSnapshot = { id: turnId, items: [] };
-  context.turns.push(created);
-  return created;
-}
-
-function appendTurnItem(
-  context: OpenCodeSessionContext,
-  turnId: TurnId | undefined,
-  item: unknown,
-): void {
-  if (!turnId) {
-    return;
-  }
-  resolveTurnSnapshot(context, turnId).items.push(item);
-}
-
-function openCodeSnapshotKey(value: unknown): string {
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
   }
 }
 
@@ -535,7 +698,6 @@ function resolveTextStreamKind(part: Part | undefined): "assistant_text" | "reas
 }
 
 function shouldProjectOpenCodeTextPart(part: Part): boolean {
-  // Kilo uses synthetic/ignored text parts for local UI progress such as snapshot setup.
   return part.type !== "text" || (!part.synthetic && !part.ignored);
 }
 
@@ -558,16 +720,6 @@ function commonPrefixLength(left: string, right: string): number {
   return index;
 }
 
-function suffixPrefixOverlap(text: string, delta: string): number {
-  const maxLength = Math.min(text.length, delta.length);
-  for (let length = maxLength; length > 0; length -= 1) {
-    if (text.endsWith(delta.slice(0, length))) {
-      return length;
-    }
-  }
-  return 0;
-}
-
 function resolveLatestAssistantText(previousText: string | undefined, nextText: string): string {
   if (previousText && previousText.length > nextText.length && previousText.startsWith(nextText)) {
     return previousText;
@@ -586,28 +738,36 @@ function mergeOpenCodeAssistantText(
   };
 }
 
-function appendOpenCodeAssistantTextDelta(
+export function appendOpenCodeAssistantTextDelta(
   previousText: string,
   delta: string,
 ): { readonly nextText: string; readonly deltaToEmit: string } {
-  const deltaToEmit = delta.slice(suffixPrefixOverlap(previousText, delta));
   return {
-    nextText: previousText + deltaToEmit,
-    deltaToEmit,
+    nextText: previousText + delta,
+    deltaToEmit: delta,
   };
 }
 
 function bufferPendingTextDelta(
   context: OpenCodeSessionContext,
   partId: string,
+  messageId: string,
   delta: string,
 ): void {
   if (delta.length === 0) {
     return;
   }
-  const previousText = context.pendingTextDeltasByPartId.get(partId) ?? "";
-  const { nextText } = appendOpenCodeAssistantTextDelta(previousText, delta);
-  context.pendingTextDeltasByPartId.set(partId, nextText);
+  const previous = context.pendingTextDeltasByPartId.get(partId);
+  const knownPart = context.partById.get(partId);
+  const baseText = previous?.baseText ?? (knownPart ? textFromPart(knownPart) : undefined);
+  const { nextText } = appendOpenCodeAssistantTextDelta(previous?.text ?? "", delta);
+  context.pendingTextDeltasByPartId.set(partId, {
+    messageId,
+    text: nextText,
+    bufferedAfterKnownSnapshot:
+      (previous?.bufferedAfterKnownSnapshot ?? false) || context.partById.has(partId),
+    ...(baseText !== undefined ? { baseText } : {}),
+  });
 }
 
 function applyPendingTextDeltaToPart(context: OpenCodeSessionContext, part: Part): Part {
@@ -617,11 +777,25 @@ function applyPendingTextDeltaToPart(context: OpenCodeSessionContext, part: Part
   }
 
   const pendingDelta = context.pendingTextDeltasByPartId.get(part.id);
-  if (!pendingDelta || pendingDelta.length === 0) {
-    return part;
+  if (!pendingDelta || pendingDelta.text.length === 0) {
+    const previous = context.partById.get(part.id);
+    if (!previous || previous === part || messageRoleForPart(context, part) !== undefined) {
+      return part;
+    }
+    const text = resolveLatestAssistantText(textFromPart(previous), part.text);
+    return text === part.text ? part : { ...part, text };
   }
 
-  const { nextText } = appendOpenCodeAssistantTextDelta(part.text, pendingDelta);
+  let nextText = part.text;
+  if (pendingDelta.baseText !== undefined) {
+    nextText = resolveLatestAssistantText(pendingDelta.baseText + pendingDelta.text, part.text);
+  } else if (pendingDelta.bufferedAfterKnownSnapshot) {
+    nextText += pendingDelta.text;
+  } else if (pendingDelta.text.startsWith(part.text)) {
+    nextText = pendingDelta.text;
+  } else if (!part.text.startsWith(pendingDelta.text) && !part.text.endsWith(pendingDelta.text)) {
+    nextText += pendingDelta.text;
+  }
   context.pendingTextDeltasByPartId.delete(part.id);
   return nextText === part.text ? part : { ...part, text: nextText };
 }
@@ -734,6 +908,19 @@ const clearActiveTurnState = Effect.fn("clearOpenCodeActiveTurnState")(function*
   if (options?.cancelGatewayTurn !== false) {
     yield* cancelAgentGatewayTurn(context.gatewaySessionLease, context.activeTurnId);
   }
+  if (context.pendingHarnessPolicyTurnId === context.activeTurnId) {
+    context.pendingHarnessPolicyTurnId = undefined;
+  }
+  if (context.activeTurnId) {
+    forgetOpenCodePart(context, openCodeNextTextItemId(context.activeTurnId));
+  }
+  for (const [partId, part] of context.partById) {
+    if (context.relatedSessionIds.has(part.sessionID)) {
+      forgetOpenCodePart(context, partId);
+      context.messageRoleById.delete(part.messageID);
+      context.messageSnapshotKeyById.delete(part.messageID);
+    }
+  }
   context.activeTurnId = undefined;
   context.activeTurnEventSerial = 0;
   context.activeTurnProviderActivitySerial = 0;
@@ -742,16 +929,13 @@ const clearActiveTurnState = Effect.fn("clearOpenCodeActiveTurnState")(function*
   context.activeTurnSawFinalAssistant = false;
   context.activeTurnFinalAssistantMessageId = undefined;
   context.activeTurnToolCallIdleWatchdogStarted = false;
+  context.toolInputByCallId.clear();
   context.activeInteractionMode = undefined;
   context.activeAgent = undefined;
   context.activeVariant = undefined;
   context.latestTurnCostUsd = undefined;
   context.relatedSessionIds.clear();
-  // Deliberately NOT cleared here: a permission resolved by policy or permission.list at the
-  // tail of a turn can have its permission.replied echo arrive after turn teardown. Dropping
-  // the id first would misclassify that echo as a real resolution (an orphaned "Approval
-  // resolved" in the UI). Ids are unique per request so stale entries are inert; the sets are
-  // freed with the session context when the session is removed.
+  // Deliberately not cleared: a permission.replied echo can arrive after teardown, and a dropped id would misclassify it as a real resolution.
 });
 
 function markOpenCodeTurnProviderActivity(
@@ -820,6 +1004,12 @@ function isOpenCodeToolCallFinish(value: unknown): boolean {
   return finish === "tool-call" || finish === "tool-calls" || finish === "function-call";
 }
 
+function isOpenCodeAssistantEntry<Entry extends { readonly info: { readonly role: string } }>(
+  entry: Entry,
+): entry is Entry & { readonly info: Extract<Entry["info"], { readonly role: "assistant" }> } {
+  return entry.info.role === "assistant";
+}
+
 function isOpenCodeCompletedAssistantMessage(entry: OpenCodeMessageSnapshot): boolean {
   if (entry.info.role !== "assistant") {
     return false;
@@ -876,12 +1066,7 @@ function isOpenCodeAssistantMessageTextSettled(
   context: OpenCodeSessionContext,
   messageId: string,
 ): boolean {
-  const messageParts: Array<Part> = [];
-  for (const part of context.partById.values()) {
-    if (part.messageID === messageId) {
-      messageParts.push(part);
-    }
-  }
+  const messageParts = context.partById.partsForMessage(messageId);
   return (
     areOpenCodeAssistantTextPartsSettled(messageParts) &&
     messageParts.every(
@@ -923,6 +1108,95 @@ function extractResumeCwd(resumeCursor: unknown): string | undefined {
   return undefined;
 }
 
+function extractHarnessPolicyDelivery(
+  resumeCursor: unknown,
+): OpenCodeHarnessPolicyDelivery | undefined {
+  if (
+    resumeCursor &&
+    typeof resumeCursor === "object" &&
+    "harnessPolicyDelivery" in resumeCursor &&
+    resumeCursor.harnessPolicyDelivery &&
+    typeof resumeCursor.harnessPolicyDelivery === "object"
+  ) {
+    const delivery = resumeCursor.harnessPolicyDelivery;
+    if (
+      "sessionId" in delivery &&
+      typeof delivery.sessionId === "string" &&
+      delivery.sessionId.trim().length > 0 &&
+      "policyVersion" in delivery &&
+      typeof delivery.policyVersion === "string" &&
+      delivery.policyVersion.trim().length > 0 &&
+      "gatewayControlAvailable" in delivery &&
+      typeof delivery.gatewayControlAvailable === "boolean"
+    ) {
+      return {
+        sessionId: delivery.sessionId.trim(),
+        policyVersion: delivery.policyVersion.trim(),
+        gatewayControlAvailable: delivery.gatewayControlAvailable,
+        enableComputerControl:
+          "enableComputerControl" in delivery && delivery.enableComputerControl === true,
+      };
+    }
+  }
+  return undefined;
+}
+
+function isMatchingHarnessPolicyDelivery(
+  delivery: OpenCodeHarnessPolicyDelivery | undefined,
+  input: {
+    readonly sessionId: string;
+    readonly gatewayControlAvailable: boolean;
+    readonly enableComputerControl?: boolean;
+  },
+): boolean {
+  return (
+    delivery?.sessionId === input.sessionId &&
+    delivery.policyVersion === SYNARA_HARNESS_POLICY_VERSION &&
+    delivery.gatewayControlAvailable === input.gatewayControlAvailable &&
+    (delivery.enableComputerControl === true) === (input.enableComputerControl === true)
+  );
+}
+
+function buildOpenCodeResumeCursor(input: {
+  readonly openCodeSessionId: string;
+  readonly cwd: string;
+  readonly harnessPolicyDelivered?: boolean;
+  readonly gatewayControlAvailable: boolean;
+  readonly enableComputerControl?: boolean;
+}): OpenCodeResumeCursor {
+  return {
+    openCodeSessionId: input.openCodeSessionId,
+    cwd: input.cwd,
+    ...(input.harnessPolicyDelivered
+      ? {
+          harnessPolicyDelivery: {
+            sessionId: input.openCodeSessionId,
+            policyVersion: SYNARA_HARNESS_POLICY_VERSION,
+            gatewayControlAvailable: input.gatewayControlAvailable,
+            enableComputerControl: input.enableComputerControl === true,
+          },
+        }
+      : {}),
+  };
+}
+
+function markOpenCodeHarnessPolicyDelivered(context: OpenCodeSessionContext, turnId: TurnId): void {
+  if (context.pendingHarnessPolicyTurnId !== turnId) {
+    return;
+  }
+  context.pendingHarnessPolicyTurnId = undefined;
+  context.harnessPolicyDelivered = true;
+  updateProviderSession(context, {
+    resumeCursor: buildOpenCodeResumeCursor({
+      openCodeSessionId: context.openCodeSessionId,
+      cwd: context.directory,
+      harnessPolicyDelivered: true,
+      gatewayControlAvailable: context.gatewayControlAvailable,
+      enableComputerControl: context.enableComputerControl === true,
+    }),
+  });
+}
+
 function openCodeRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -941,6 +1215,97 @@ function rememberRelatedOpenCodeSession(
     return;
   }
   context.relatedSessionIds.add(childSessionId);
+}
+
+const OPENCODE_BACKGROUND_TASK_ALIAS_LIMIT = 64;
+
+function rememberOpenCodeBackgroundTaskAlias(
+  context: OpenCodeSessionContext,
+  aliasTaskId: string,
+  owningTaskId: string,
+): void {
+  if (
+    !context.backgroundTaskIdAliases.has(aliasTaskId) &&
+    context.backgroundTaskIdAliases.size >= OPENCODE_BACKGROUND_TASK_ALIAS_LIMIT
+  ) {
+    const oldest = context.backgroundTaskIdAliases.keys().next().value;
+    if (oldest !== undefined) {
+      context.backgroundTaskIdAliases.delete(oldest);
+    }
+  }
+  context.backgroundTaskIdAliases.set(aliasTaskId, owningTaskId);
+}
+
+const OPENCODE_PENDING_SHELL_EXIT_LIMIT = 64;
+const OPENCODE_SHELL_LOOKUP_CONCURRENCY = 4;
+
+function rememberOpenCodePendingShellExit(
+  context: OpenCodeSessionContext,
+  shellId: string,
+  settlement: OpenCodeShellSettlement,
+): void {
+  if (context.pendingShellExits.has(shellId)) return;
+  if (context.pendingShellExits.size >= OPENCODE_PENDING_SHELL_EXIT_LIMIT) {
+    const oldest = context.pendingShellExits.keys().next().value;
+    if (oldest !== undefined) {
+      context.pendingShellExits.delete(oldest);
+    }
+  }
+  context.pendingShellExits.set(shellId, settlement);
+}
+
+const OPENCODE_TOOL_INPUT_CACHE_LIMIT = 32;
+
+function rememberOpenCodeToolInput(
+  context: OpenCodeSessionContext,
+  callId: string,
+  tool: string,
+  input: unknown,
+): void {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return;
+  }
+  if (
+    !context.toolInputByCallId.has(callId) &&
+    context.toolInputByCallId.size >= OPENCODE_TOOL_INPUT_CACHE_LIMIT
+  ) {
+    const oldest = context.toolInputByCallId.keys().next().value;
+    if (oldest !== undefined) {
+      context.toolInputByCallId.delete(oldest);
+    }
+  }
+  context.toolInputByCallId.set(callId, { tool, input: input as Record<string, unknown> });
+}
+
+interface OpenCodeSubagentSpawn {
+  readonly childSessionId: string;
+  readonly description: string | undefined;
+  readonly subagentType: string | undefined;
+  readonly prompt: string | undefined;
+  readonly background: boolean;
+}
+
+function openCodeSubagentSpawnFromPart(
+  part: Extract<Part, { type: "tool" }>,
+): OpenCodeSubagentSpawn | null {
+  if (toToolLifecycleItemType(part.tool) !== "collab_agent_tool_call") {
+    return null;
+  }
+  const state = openCodeRecord(part.state);
+  const metadata = openCodeRecord(state?.metadata) ?? openCodeRecord(part.metadata);
+  const childSessionId =
+    trimNonEmptyString(metadata?.sessionId) ?? trimNonEmptyString(metadata?.sessionID);
+  if (!childSessionId) {
+    return null;
+  }
+  const input = openCodeRecord(state?.input);
+  return {
+    childSessionId,
+    description: trimNonEmptyString(state?.title) ?? trimNonEmptyString(input?.description),
+    subagentType: trimNonEmptyString(input?.subagent_type) ?? trimNonEmptyString(input?.agent),
+    prompt: trimNonEmptyString(input?.prompt) ?? trimNonEmptyString(input?.message),
+    background: metadata?.background === true,
+  };
 }
 
 function subscribedEventSessionId(event: OpenCodeSubscribedEvent): string | undefined {
@@ -970,8 +1335,38 @@ function shouldHandleRelatedOpenCodeSessionEvent(event: OpenCodeSubscribedEvent)
     event.type === "question.asked" ||
     event.type === "question.replied" ||
     event.type === "question.rejected" ||
+    event.type === "message.removed" ||
+    event.type === "message.part.removed" ||
     event.type === "session.error"
   );
+}
+
+function isOpenCodeBackgroundSessionLifecycleEvent(event: OpenCodeSubscribedEvent): boolean {
+  return (
+    event.type === "session.status" ||
+    event.type === "synara.opencode.execution" ||
+    event.type === "synara.opencode.execution.started" ||
+    event.type === "session.idle" ||
+    event.type === "session.error"
+  );
+}
+
+type OpenCodeSubagentTurnSignal = "none" | "execution" | "prompt";
+
+// A busy status or execution-started event can be a late continuation of stopped work, so only an explicit new prompt clears the stop fence.
+function subagentTurnSignal(event: OpenCodeSubscribedEvent): OpenCodeSubagentTurnSignal {
+  if (event.type === "session.next.prompted" || event.type === "synara.opencode.prompt.enqueued") {
+    return "prompt";
+  }
+  if (event.type === "session.status") {
+    return event.properties.status.type === "busy" || event.properties.status.type === "retry"
+      ? "execution"
+      : "none";
+  }
+  return event.type === "synara.opencode.execution.started" ||
+    event.type === "session.next.step.started"
+    ? "execution"
+    : "none";
 }
 
 function shouldHandleSubscribedEvent(
@@ -982,7 +1377,11 @@ function shouldHandleSubscribedEvent(
   if (sessionId !== undefined) {
     return (
       sessionId === context.openCodeSessionId ||
-      (context.relatedSessionIds.has(sessionId) && shouldHandleRelatedOpenCodeSessionEvent(event))
+      context.subagentSessions.has(sessionId) ||
+      (context.relatedSessionIds.has(sessionId) &&
+        shouldHandleRelatedOpenCodeSessionEvent(event)) ||
+      (context.backgroundTaskIdBySessionId.has(sessionId) &&
+        isOpenCodeBackgroundSessionLifecycleEvent(event))
     );
   }
 
@@ -1088,11 +1487,15 @@ export function normalizeOpenCodeTokenUsage(
     ...(normalizedMaxTokens !== undefined ? { maxTokens: normalizedMaxTokens } : {}),
     inputTokens,
     cachedInputTokens,
+    cacheReadInputTokens: cacheReadTokens,
+    cacheWriteInputTokens: cacheWriteTokens,
     outputTokens,
     reasoningOutputTokens,
     lastUsedTokens: usedTokens,
     lastInputTokens: inputTokens,
     lastCachedInputTokens: cachedInputTokens,
+    lastCacheReadInputTokens: cacheReadTokens,
+    lastCacheWriteInputTokens: cacheWriteTokens,
     lastOutputTokens: outputTokens,
     lastReasoningOutputTokens: reasoningOutputTokens,
   };
@@ -1148,8 +1551,20 @@ function buildOpenCodeThreadSnapshot(input: {
 
 const releaseOpenCodeSessionResources = Effect.fn("releaseOpenCodeSessionResources")(function* (
   context: OpenCodeSessionContext,
+  beforeRelease?: Effect.Effect<void>,
 ) {
-  yield* clearActiveTurnState(context).pipe(
+  context.eventsAbortController.abort();
+  yield* Effect.gen(function* () {
+    if (beforeRelease !== undefined) {
+      yield* beforeRelease;
+    }
+    yield* clearActiveTurnState(context);
+    context.backgroundTasks.clear();
+    context.backgroundTaskIdBySessionId.clear();
+    context.backgroundTaskIdAliases.clear();
+    context.pendingShellExits.clear();
+    context.subagentSessions.clear();
+  }).pipe(
     Effect.ensuring(
       Scope.close(context.sessionScope, Exit.void).pipe(
         Effect.ensuring(Effect.sync(() => releaseOpenCodeGatewayLease(context))),
@@ -1158,18 +1573,214 @@ const releaseOpenCodeSessionResources = Effect.fn("releaseOpenCodeSessionResourc
   );
 });
 
+const retireOpenCodeContext = (
+  context: OpenCodeSessionContext,
+  whileRetiring: Effect.Effect<void>,
+  beforeRelease?: Effect.Effect<void>,
+  options?: {
+    readonly waitForCurrentRelease?: boolean;
+  },
+) =>
+  Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      if (yield* Ref.getAndSet(context.stopped, true)) {
+        if (options?.waitForCurrentRelease !== false) {
+          yield* restore(Deferred.await(context.stopOutcome));
+        }
+        return false;
+      }
+      yield* restore(whileRetiring).pipe(
+        Effect.onExit(() =>
+          releaseOpenCodeSessionResources(context, beforeRelease).pipe(
+            Effect.onExit((releaseExit) =>
+              Deferred.done(context.stopOutcome, releaseExit).pipe(Effect.asVoid),
+            ),
+          ),
+        ),
+      );
+      return true;
+    }),
+  );
+
+const failOnAnyOpenCodeExitFailure = <E>(
+  exits: ReadonlyArray<Exit.Exit<unknown, E>>,
+): Effect.Effect<void, E> => {
+  const failures = exits.flatMap((exit) => (Exit.isFailure(exit) ? exit.cause.reasons : []));
+  return failures.length > 0 ? Effect.failCause(Cause.fromReasons(failures)) : Effect.void;
+};
+
+// One external server spelled differently (loopback alias, default port, trailing slash) must still count as reachable.
+function openCodeServerAddressKey(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  try {
+    const url = new URL(trimmed);
+    const host = isLoopbackHost(url.hostname) ? "loopback" : url.hostname;
+    const defaultPort = url.protocol === "https:" ? "443" : url.protocol === "http:" ? "80" : "";
+    const path = url.pathname.replace(/\/+$/, "");
+    return `${url.protocol}//${host}:${url.port || defaultPort}${path}`;
+  } catch {
+    return trimmed.replace(/\/+$/, "");
+  }
+}
+
+function redactOpenCodeServerAddress(detail: string, serverUrl: string): string {
+  let redacted = detail;
+  try {
+    const url = new URL(serverUrl.trim());
+    for (const spelling of [url.href, url.origin, url.host, url.hostname]) {
+      if (spelling) redacted = redacted.split(spelling).join("<server>");
+    }
+  } catch {
+    redacted = redacted.split(serverUrl.trim()).join("<server>");
+  }
+  return redacted;
+}
+
+const openCodeNativeAbortDeadline = (state: OpenCodeNativeAbortState) =>
+  Clock.currentTimeMillis.pipe(Effect.map((now) => now + state.timeoutMs));
+
+// A provider that accepts the request and never answers must not hang Stop, restart or shutdown; a timed-out abort is unconfirmed.
+const abortOpenCodeNativeSession = (target: OpenCodeNativeAbortTarget, deadlineMs: number) =>
+  Effect.gen(function* () {
+    const remainingMs = Math.max(0, deadlineMs - (yield* Clock.currentTimeMillis));
+    const result = yield* runOpenCodeSdk("session.abort", (signal) =>
+      target.client.session.abort({ sessionID: target.openCodeSessionId }, { signal }),
+    ).pipe(
+      Effect.mapError(
+        (error) =>
+          new OpenCodeRuntimeError({
+            operation: "session.abort",
+            detail: redactOpenCodeServerAddress(error.detail, target.server.url),
+          }),
+      ),
+      Effect.timeoutOrElse({
+        duration: remainingMs,
+        onTimeout: () =>
+          Effect.fail(
+            new OpenCodeRuntimeError({
+              operation: "session.abort",
+              detail: "The provider did not answer the abort before the stop deadline.",
+            }),
+          ),
+      }),
+    );
+    if (result.data === true) return;
+    const cause = {
+      data: result.data === false ? false : null,
+      response: { status: result.response?.status },
+      ...(result.error !== undefined ? { error: result.error } : {}),
+    };
+    return yield* new OpenCodeRuntimeError({
+      operation: "session.abort",
+      detail: redactOpenCodeServerAddress(openCodeRuntimeErrorDetail(cause), target.server.url),
+      cause,
+    });
+  });
+
+function isOpenCodeNativeAbortError(cause: unknown): cause is OpenCodeRuntimeError {
+  return OpenCodeRuntimeError.is(cause) && cause.operation === "session.abort";
+}
+
+const openCodeNativeAbortServerState = (target: OpenCodeNativeAbortTarget) =>
+  target.server.poolEntryState ?? Effect.succeed<OpenCodePoolEntryState>("serving");
+
+const isOpenCodeNativeWorkEndedBy = (state: OpenCodePoolEntryState) =>
+  state === "stopped" || state === "root-stopped";
+
+const isOpenCodeNativeAbortTargetUnreachableFrom = (
+  target: OpenCodeNativeAbortTarget,
+  nextExternalServerUrl: string | undefined,
+) =>
+  target.server.external
+    ? Effect.succeed(
+        nextExternalServerUrl === undefined ||
+          openCodeServerAddressKey(target.server.url) !==
+            openCodeServerAddressKey(nextExternalServerUrl),
+      )
+    : openCodeNativeAbortServerState(target).pipe(Effect.map((state) => state !== "serving"));
+
+const forgetOpenCodeNativeAbortTarget = (
+  state: OpenCodeNativeAbortState,
+  target: OpenCodeNativeAbortTarget,
+) =>
+  Effect.sync(() => {
+    state.pending = state.pending.filter((pending) => pending !== target);
+  });
+
+// A shared or external process can keep running native work after its client closes; only the provider ack or root-exit proof retires it.
+const requireOpenCodeNativeAbortAcknowledgement = (
+  state: OpenCodeNativeAbortState,
+  targets: ReadonlyArray<OpenCodeNativeAbortTarget>,
+  deadlineMs: number,
+) =>
+  Effect.forEach(
+    targets,
+    (target) =>
+      Effect.gen(function* () {
+        if (isOpenCodeNativeWorkEndedBy(yield* openCodeNativeAbortServerState(target))) {
+          return yield* forgetOpenCodeNativeAbortTarget(state, target);
+        }
+        yield* abortOpenCodeNativeSession(target, deadlineMs);
+        return yield* forgetOpenCodeNativeAbortTarget(state, target);
+      }).pipe(Effect.orDie, Effect.exit),
+    { concurrency: "unbounded" },
+  ).pipe(Effect.flatMap(failOnAnyOpenCodeExitFailure));
+
+const retryPendingOpenCodeNativeAborts = (state: OpenCodeNativeAbortState, deadlineMs: number) =>
+  state.retryLock.withPermits(1)(
+    Effect.suspend(() => {
+      const pending = state.pending;
+      if (pending.length === 0) return Effect.succeed(false);
+      return requireOpenCodeNativeAbortAcknowledgement(state, pending, deadlineMs).pipe(
+        Effect.as(true),
+      );
+    }),
+  );
+
 const stopOpenCodeContext = Effect.fn("stopOpenCodeContext")(function* (
   context: OpenCodeSessionContext,
+  beforeRelease?: Effect.Effect<void>,
+  deadline?: number,
 ) {
-  if (yield* Ref.getAndSet(context.stopped, true)) {
-    return;
+  const deadlineMs = deadline ?? (yield* openCodeNativeAbortDeadline(context.nativeAbort));
+  const children: ReadonlyArray<OpenCodeNativeAbortTarget> = [...context.subagentSessions.values()];
+  if (context.ownsServerProcess) {
+    const abort = (target: OpenCodeNativeAbortTarget) =>
+      abortOpenCodeNativeSession(target, deadlineMs).pipe(Effect.ignore({ log: true }));
+    yield* retireOpenCodeContext(
+      context,
+      Effect.gen(function* () {
+        yield* Effect.forEach(children, abort, { concurrency: "unbounded", discard: true });
+        yield* abort(context);
+      }),
+      beforeRelease,
+    );
+    return false;
   }
 
-  yield* runOpenCodeSdk("session.abort", () =>
-    context.client.session.abort({ sessionID: context.openCodeSessionId }),
-  ).pipe(Effect.ignore({ log: true }));
-
-  yield* releaseOpenCodeSessionResources(context);
+  const state = context.nativeAbort;
+  let retiredByThisCall = false;
+  const retired = yield* Effect.exit(
+    retireOpenCodeContext(
+      context,
+      Effect.suspend(() => {
+        retiredByThisCall = true;
+        const targets = [...children, context];
+        state.pending = targets;
+        // Every abort is sent at once inside the one deadline so a hung child abort cannot leave the root abort no time.
+        return requireOpenCodeNativeAbortAcknowledgement(state, targets, deadlineMs);
+      }),
+      beforeRelease,
+    ),
+  );
+  if (Exit.isFailure(retired) && Cause.hasInterrupts(retired.cause)) {
+    return yield* Effect.failCause(retired.cause);
+  }
+  const retried = retiredByThisCall
+    ? Exit.succeed(false)
+    : yield* Effect.exit(retryPendingOpenCodeNativeAborts(state, deadlineMs));
+  yield* failOnAnyOpenCodeExitFailure([retired, retried]);
+  return Exit.isSuccess(retried) && retried.value;
 });
 
 export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
@@ -1196,18 +1807,17 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
         });
       const toAdapterRequestError = (cause: OpenCodeRuntimeError) =>
         toRequestError(provider, cause);
-      const toAdapterProcessError = (threadId: ThreadId, cause: unknown) =>
-        toProcessError(provider, threadId, cause);
+      const toAdapterProcessError = (
+        threadId: ThreadId,
+        primaryError: unknown,
+        options?: OpenCodeProcessErrorOptions,
+      ) => toProcessError(provider, threadId, primaryError, options);
       const ensureAdapterSessionContext = (threadId: ThreadId) =>
         ensureSessionContext(provider, sessions, threadId);
-      const promptAcceptedActivityTimeoutMs =
-        options?.promptAcceptedActivityTimeoutMs ?? OPENCODE_PROMPT_ACCEPTED_ACTIVITY_TIMEOUT_MS;
-      const promptAcceptedRecoveryDelaysMs =
-        options?.promptAcceptedRecoveryDelaysMs?.filter(
-          (delayMs) => Number.isFinite(delayMs) && delayMs > 0,
-        ) ?? OPENCODE_PROMPT_ACCEPTED_RECOVERY_DELAYS_MS;
       const promptSubmissionInlineWaitMs =
         options?.promptSubmissionInlineWaitMs ?? OPENCODE_PROMPT_SUBMISSION_INLINE_WAIT_MS;
+      const nativeAbortTimeoutMs =
+        options?.nativeAbortTimeoutMs ?? OPENCODE_NATIVE_ABORT_TIMEOUT_MS;
       const permissionReplyAckDelaysMs =
         options?.permissionReplyAckDelaysMs?.filter(
           (delayMs) => Number.isFinite(delayMs) && delayMs > 0,
@@ -1227,24 +1837,153 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
       );
       const sessions = new Map<ThreadId, OpenCodeSessionContext>();
 
-      yield* Effect.addFinalizer(() =>
+      const settleActiveSubagentTurns = (
+        children: Iterable<OpenCodeSessionContext>,
+        outcome: {
+          readonly raw: unknown;
+          readonly interrupted?: boolean;
+          readonly errorMessage?: string;
+        },
+      ) =>
+        Effect.forEach(
+          children,
+          (child) => {
+            const turnId = child.activeTurnId;
+            return turnId === undefined
+              ? Effect.void
+              : completeOpenCodeTurn(child, { turnId, ...outcome });
+          },
+          { concurrency: "unbounded", discard: true },
+        );
+
+      const stopOpenCodeContextTree = (
+        context: OpenCodeSessionContext,
+        beforeRelease?: Effect.Effect<void>,
+        deadlineMs?: number,
+      ) =>
         Effect.gen(function* () {
-          const contexts = [...sessions.values()];
-          sessions.clear();
+          yield* settleActiveSubagentTurns([...context.subagentSessions.values()], {
+            raw: { source: "synara.opencode.stop", reason: "Session stopped." },
+            interrupted: true,
+          });
+          // A child with a pending approval or question loses its transport with the root, and the root turn.completed cannot settle it.
+          yield* retireInteractionOwningChildren(context, "Session stopped.");
+          return yield* stopOpenCodeContext(context, beforeRelease, deadlineMs);
+        });
+
+      const unconfirmedNativeAborts = new Set<OpenCodeNativeAbortState>();
+
+      const emitGracefulSessionStop = (context: OpenCodeSessionContext) =>
+        emit(context, {
+          ...buildEventBase({ threadId: context.session.threadId }),
+          type: "session.exited",
+          payload: {
+            reason: "Session stopped.",
+            recoverable: false,
+            exitKind: "graceful",
+          },
+        });
+
+      const stopAllOpenCodeSessions = Effect.fn("stopAllOpenCodeSessions")(function* () {
+        const deadlineMs = (yield* Clock.currentTimeMillis) + nativeAbortTimeoutMs;
+        const stopLive = Effect.forEach(
+          [...sessions.values()],
+          (context) =>
+            stopOpenCodeContextTree(
+              context,
+              settleAllOpenCodeBackgroundTasks(context, { status: "stopped" }),
+              deadlineMs,
+            ).pipe(
+              Effect.flatMap((confirmedRetainedAbort) =>
+                Effect.gen(function* () {
+                  const { threadId } = context.session;
+                  if (sessions.get(threadId) !== context) return;
+                  sessions.delete(threadId);
+                  if (confirmedRetainedAbort) yield* emitGracefulSessionStop(context);
+                }),
+              ),
+              Effect.exit,
+            ),
+          { concurrency: "unbounded" },
+        );
+        const retryLeftBehind = Effect.forEach(
+          [...unconfirmedNativeAborts],
+          (state) =>
+            retryPendingOpenCodeNativeAborts(state, deadlineMs).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  if (state.pending.length === 0) unconfirmedNativeAborts.delete(state);
+                }),
+              ),
+              Effect.exit,
+            ),
+          { concurrency: "unbounded" },
+        );
+        const [stopped, leftBehind] = yield* Effect.all([stopLive, retryLeftBehind], {
+          concurrency: "unbounded",
+        });
+        yield* failOnAnyOpenCodeExitFailure([...stopped, ...leftBehind]);
+      });
+
+      yield* Effect.addFinalizer(() =>
+        stopAllOpenCodeSessions().pipe(
+          Effect.ensuring(managedNativeEventLogger?.close() ?? Effect.void),
+        ),
+      );
+
+      const retireInteractionOwningChildren = (context: OpenCodeSessionContext, reason: string) => {
+        const owningChildren = new Set<OpenCodeSessionContext>();
+        for (const request of [
+          ...context.pendingPermissions.values(),
+          ...context.pendingQuestions.values(),
+        ]) {
+          const owner = context.pendingPermissionOwners.get(request.id);
+          if (owner !== undefined && owner !== context && owner.subagentRefs !== undefined) {
+            owningChildren.add(owner);
+          }
+          const child = context.subagentSessions.get(request.sessionID);
+          if (child !== undefined) owningChildren.add(child);
+        }
+        return Effect.gen(function* () {
           yield* Effect.forEach(
-            contexts,
-            (context) => Effect.ignoreCause(stopOpenCodeContext(context)),
+            owningChildren,
+            (child) =>
+              emit(child, {
+                ...buildEventBase({ threadId: child.session.threadId }),
+                type: "session.exited",
+                payload: { reason, recoverable: false, exitKind: "error" },
+              }),
             { concurrency: "unbounded", discard: true },
           );
-          if (managedNativeEventLogger !== undefined) {
-            yield* managedNativeEventLogger.close();
-          }
-        }),
-      );
+          yield* Effect.sync(() => {
+            for (const child of owningChildren) {
+              child.pendingPermissions.clear();
+              child.pendingQuestions.clear();
+              child.pendingPermissionOwners.clear();
+            }
+            context.pendingPermissions.clear();
+            context.pendingQuestions.clear();
+            context.pendingPermissionOwners.clear();
+            context.pendingQuestionOwners.clear();
+          });
+        });
+      };
 
       const emit = (context: OpenCodeSessionContext, event: ProviderRuntimeEvent) =>
         Queue.offer(runtimeEvents, {
           ...event,
+          ...(context.subagentRefs
+            ? {
+                providerRefs: {
+                  ...context.subagentRefs,
+                  ...event.providerRefs,
+                },
+              }
+            : {}),
+          ...(context.session.providerInstanceId &&
+          event.providerInstanceId !== context.session.providerInstanceId
+            ? { providerInstanceId: context.session.providerInstanceId }
+            : {}),
           ...(context.lifecycleGeneration !== undefined
             ? { lifecycleGeneration: context.lifecycleGeneration }
             : {}),
@@ -1263,6 +2002,296 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           readonly event: Record<string, unknown>;
         },
       ) => writeNativeEvent(threadId, event).pipe(Effect.catchCause(() => Effect.void));
+
+      const settleOpenCodeBackgroundTask = Effect.fn("settleOpenCodeBackgroundTask")(function* (
+        context: OpenCodeSessionContext,
+        input: {
+          readonly taskId: string;
+          readonly status: "completed" | "failed" | "stopped";
+          readonly summary?: string | undefined;
+          readonly raw?: unknown;
+          readonly onlyIfUnsettled?: true;
+        },
+      ) {
+        const taskId = context.backgroundTasks.has(input.taskId)
+          ? input.taskId
+          : (context.backgroundTaskIdAliases.get(input.taskId) ?? input.taskId);
+        const task = context.backgroundTasks.get(taskId);
+        if (
+          task === undefined ||
+          (task.settled &&
+            (input.onlyIfUnsettled ||
+              task.settlementStatus !== "completed" ||
+              input.status !== "failed"))
+        ) {
+          return false;
+        }
+        task.settled = true;
+        task.settlementStatus = input.status;
+        yield* emit(task.launchContext, {
+          ...buildEventBase({
+            threadId: task.launchContext.session.threadId,
+            turnId: task.launchTurnId,
+            raw: input.raw,
+          }),
+          type: "task.completed",
+          payload: {
+            taskId: RuntimeTaskId.makeUnsafe(taskId),
+            status: input.status,
+            ...(input.summary !== undefined ? { summary: input.summary } : {}),
+          },
+        });
+        const childContext = task.launchContext;
+        if (input.status === "failed" && childContext.subagentRefs !== undefined) {
+          const childTurnId = task.childTurnId;
+          const errorMessage = input.summary ?? "Background task failed.";
+          if (childTurnId !== undefined && childContext.activeTurnId === childTurnId) {
+            yield* completeOpenCodeTurn(childContext, {
+              turnId: childTurnId,
+              raw: input.raw,
+              errorMessage,
+            });
+          } else if (childTurnId !== undefined) {
+            yield* emit(childContext, {
+              ...buildEventBase({
+                threadId: childContext.session.threadId,
+                turnId: childTurnId,
+                raw: input.raw,
+              }),
+              type: "runtime.error",
+              payload: {
+                message: errorMessage,
+                class: "provider_error",
+              },
+            });
+            yield* emit(childContext, {
+              ...buildEventBase({
+                threadId: childContext.session.threadId,
+                turnId: childTurnId,
+                raw: input.raw,
+              }),
+              type: "turn.completed",
+              payload: {
+                state: "failed",
+                errorMessage,
+              },
+            });
+          }
+        }
+        return true;
+      });
+
+      // OpenCode re-publishes the same task part while the child runs and on moving to background; only a settled task with a new call starts a row.
+      const registerOpenCodeBackgroundTask = Effect.fn("registerOpenCodeBackgroundTask")(function* (
+        context: OpenCodeSessionContext,
+        input: {
+          readonly start: OpenCodeBackgroundTaskStart;
+          readonly toolUseId: string;
+          readonly turnId: TurnId | undefined;
+          readonly raw: unknown;
+        },
+      ) {
+        const previous = context.backgroundTasks.get(input.start.taskId);
+        if (
+          previous !== undefined &&
+          (!previous.settled || previous.toolUseId === input.toolUseId)
+        ) {
+          return false;
+        }
+        // Look up only by a session id a launch established from metadata, never one this launch alone claims, so another child's row is not absorbed.
+        const owningTaskId =
+          input.start.childSessionId !== null
+            ? context.backgroundTaskIdBySessionId.get(input.start.childSessionId)
+            : context.backgroundTaskIdBySessionId.get(input.start.taskId);
+        const owner =
+          owningTaskId === undefined ? undefined : context.backgroundTasks.get(owningTaskId);
+        if (owningTaskId !== undefined && owner !== undefined && !owner.settled) {
+          if (previous === undefined) {
+            rememberOpenCodeBackgroundTaskAlias(context, input.start.taskId, owningTaskId);
+          }
+          return false;
+        }
+        context.backgroundTaskIdAliases.delete(input.start.taskId);
+        context.backgroundTasks.set(input.start.taskId, {
+          childSessionId: input.start.childSessionId,
+          toolUseId: input.toolUseId,
+          launchContext: context,
+          launchTurnId: input.turnId,
+          ...(context.subagentRefs !== undefined ? { childTurnId: input.turnId } : {}),
+          settled: false,
+        });
+        if (input.start.childSessionId !== null) {
+          context.relatedSessionIds.add(input.start.childSessionId);
+          context.backgroundTaskIdBySessionId.set(input.start.childSessionId, input.start.taskId);
+        }
+        const taskId = RuntimeTaskId.makeUnsafe(input.start.taskId);
+        yield* emit(context, {
+          ...buildEventBase({
+            threadId: context.session.threadId,
+            turnId: input.turnId,
+            raw: input.raw,
+          }),
+          type: "task.started",
+          payload: {
+            taskId,
+            ...(input.start.description !== undefined
+              ? { description: input.start.description }
+              : {}),
+            taskType: input.start.childSessionId !== null ? "local_agent" : "subagent",
+            ...(input.start.subagentType !== undefined
+              ? { subagentType: input.start.subagentType }
+              : {}),
+            toolUseId: input.toolUseId,
+          },
+        });
+        yield* emit(context, {
+          ...buildEventBase({
+            threadId: context.session.threadId,
+            turnId: input.turnId,
+            raw: input.raw,
+          }),
+          type: "task.updated",
+          payload: {
+            taskId,
+            status: "running",
+            isBackgrounded: true,
+            toolUseId: input.toolUseId,
+          },
+        });
+        return true;
+      });
+
+      const settleOpenCodeBackgroundShellFromServer = Effect.fn(
+        "settleOpenCodeBackgroundShellFromServer",
+      )(function* (context: OpenCodeSessionContext, taskId: string) {
+        const task = context.backgroundTasks.get(taskId);
+        if (task?.shell !== "published" || task.settled || (yield* Ref.get(context.stopped)))
+          return;
+        const settlement = yield* runOpenCodeSdk("shell.get", (signal) =>
+          openCodeV2ShellSettlement(context.client, taskId, signal),
+        ).pipe(
+          Effect.timeout("3 seconds"),
+          Effect.catch((error) =>
+            Effect.logWarning(
+              `${adapterConfig.displayName} background shell reconciliation failed`,
+              error,
+            ).pipe(Effect.as(undefined)),
+          ),
+        );
+        if (settlement === undefined || (yield* Ref.get(context.stopped))) return;
+        yield* settleOpenCodeBackgroundTask(context, {
+          taskId,
+          ...settlement,
+          onlyIfUnsettled: true,
+          raw: { source: "synara.opencode.shell.reconciled" },
+        });
+      });
+
+      const reconcileOpenCodeBackgroundShellTasks = Effect.fn(
+        "reconcileOpenCodeBackgroundShellTasks",
+      )(function* (context: OpenCodeSessionContext) {
+        if (!isOpenCodeV2Client(context.client)) return;
+        const liveShellTaskIds = [...context.backgroundTasks]
+          .filter(([, task]) => task.shell === "published" && !task.settled)
+          .map(([taskId]) => taskId);
+        yield* Effect.forEach(
+          liveShellTaskIds,
+          (taskId) =>
+            context.shellLookupPermits.withPermit(
+              settleOpenCodeBackgroundShellFromServer(context, taskId),
+            ),
+          { concurrency: OPENCODE_SHELL_LOOKUP_CONCURRENCY, discard: true },
+        );
+      });
+
+      const registerOpenCodeBackgroundShellTask = Effect.fn("registerOpenCodeBackgroundShellTask")(
+        function* (
+          context: OpenCodeSessionContext,
+          input: {
+            readonly shell: OpenCodeBackgroundShellStart;
+            readonly toolUseId: string;
+            readonly turnId: TurnId | undefined;
+            readonly raw: unknown;
+          },
+        ) {
+          const taskId = input.shell.taskId;
+          const existing = context.backgroundTasks.get(taskId);
+          if (existing !== undefined) {
+            return false;
+          }
+          const task: NonNullable<ReturnType<OpenCodeSessionContext["backgroundTasks"]["get"]>> = {
+            childSessionId: null,
+            toolUseId: input.toolUseId,
+            launchContext: context,
+            launchTurnId: input.turnId,
+            shell: "publishing",
+            settled: false,
+          };
+          context.backgroundTasks.set(taskId, task);
+          const runtimeTaskId = RuntimeTaskId.makeUnsafe(taskId);
+          yield* emit(context, {
+            ...buildEventBase({
+              threadId: context.session.threadId,
+              turnId: input.turnId,
+              raw: input.raw,
+            }),
+            type: "task.started",
+            payload: {
+              taskId: runtimeTaskId,
+              description: input.shell.command,
+              taskType: "local_bash",
+              toolUseId: input.toolUseId,
+            },
+          });
+          yield* emit(context, {
+            ...buildEventBase({
+              threadId: context.session.threadId,
+              turnId: input.turnId,
+              raw: input.raw,
+            }),
+            type: "task.updated",
+            payload: {
+              taskId: runtimeTaskId,
+              status: "running",
+              isBackgrounded: true,
+              toolUseId: input.toolUseId,
+            },
+          });
+          task.shell = "published";
+          const pendingShellExit = context.pendingShellExits.get(taskId);
+          if (pendingShellExit !== undefined) {
+            context.pendingShellExits.delete(taskId);
+            yield* settleOpenCodeBackgroundTask(context, {
+              taskId,
+              ...pendingShellExit,
+              raw: { source: "synara.opencode.shell.early-exit" },
+            });
+          } else if (isOpenCodeV2Client(context.client)) {
+            yield* settleOpenCodeBackgroundShellFromServer(context, taskId).pipe(
+              context.shellLookupPermits.withPermit,
+              Effect.forkIn(context.sessionScope),
+            );
+          }
+          return true;
+        },
+      );
+
+      const settleAllOpenCodeBackgroundTasks = (
+        context: OpenCodeSessionContext,
+        input: { readonly status: "stopped" | "failed"; readonly raw?: unknown },
+      ) =>
+        Effect.forEach(
+          context.backgroundTasks,
+          ([taskId, task]) =>
+            task.settled
+              ? Effect.void
+              : settleOpenCodeBackgroundTask(context, {
+                  taskId,
+                  status: input.status,
+                  raw: input.raw,
+                }),
+          { discard: true },
+        );
 
       const emitContextCompactionProgress = Effect.fn("emitContextCompactionProgress")(function* (
         context: OpenCodeSessionContext,
@@ -1321,34 +2350,67 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
         context: OpenCodeSessionContext,
         message: string,
       ) {
-        if (yield* Ref.getAndSet(context.stopped, true)) {
-          return;
-        }
-        const turnId = context.activeTurnId;
-        sessions.delete(context.session.threadId);
-        yield* emit(context, {
-          ...buildEventBase({ threadId: context.session.threadId, turnId }),
-          type: "runtime.error",
-          payload: {
-            message,
-            class: "transport_error",
-          },
-        }).pipe(Effect.ignore);
-        yield* emit(context, {
-          ...buildEventBase({ threadId: context.session.threadId, turnId }),
-          type: "session.exited",
-          payload: {
-            reason: message,
-            recoverable: false,
-            exitKind: "error",
-          },
-        }).pipe(Effect.ignore);
-        yield* runOpenCodeSdk("session.abort", () =>
-          context.client.session.abort({
-            sessionID: context.openCodeSessionId,
+        const retired = yield* retireOpenCodeContext(
+          context,
+          Effect.gen(function* () {
+            const turnId = context.activeTurnId;
+            // A dead server cannot report its children again; retire live background tasks so no row stays "running" and a replay cannot reopen it.
+            yield* settleAllOpenCodeBackgroundTasks(context, {
+              status: "failed",
+              raw: { source: "synara.opencode.server-exit", reason: message },
+            });
+            const pendingInteractionSessions = new Set(
+              [...context.pendingPermissions.values(), ...context.pendingQuestions.values()].map(
+                (request) => request.sessionID,
+              ),
+            );
+            const lostChildren = [...context.subagentSessions.values()].filter(
+              (child) =>
+                child.activeTurnId !== undefined ||
+                pendingInteractionSessions.has(child.openCodeSessionId),
+            );
+            yield* settleActiveSubagentTurns(lostChildren, {
+              raw: { source: "synara.opencode.server-exit", reason: message },
+              errorMessage: message,
+            });
+            yield* Effect.forEach(
+              lostChildren,
+              (child) =>
+                emit(child, {
+                  ...buildEventBase({ threadId: child.session.threadId }),
+                  type: "session.exited",
+                  payload: { reason: message, recoverable: false, exitKind: "error" },
+                }),
+              { discard: true },
+            );
+            yield* emit(context, {
+              ...buildEventBase({ threadId: context.session.threadId, turnId }),
+              type: "runtime.error",
+              payload: {
+                message,
+                class: "transport_error",
+              },
+            }).pipe(Effect.ignore);
+            yield* emit(context, {
+              ...buildEventBase({ threadId: context.session.threadId, turnId }),
+              type: "session.exited",
+              payload: {
+                reason: message,
+                recoverable: false,
+                exitKind: "error",
+              },
+            }).pipe(Effect.ignore);
+            yield* abortOpenCodeNativeSession(
+              context,
+              yield* openCodeNativeAbortDeadline(context.nativeAbort),
+            ).pipe(Effect.ignore({ log: true }));
           }),
-        ).pipe(Effect.ignore({ log: true }));
-        yield* releaseOpenCodeSessionResources(context);
+          settleAllOpenCodeBackgroundTasks(context, { status: "stopped" }),
+          { waitForCurrentRelease: false },
+        );
+        if (retired && sessions.get(context.session.threadId) === context) {
+          sessions.delete(context.session.threadId);
+        }
       });
 
       const emitAssistantTextDelta = Effect.fn("emitAssistantTextDelta")(function* (
@@ -1538,12 +2600,15 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           readonly raw: unknown;
           readonly totalCostUsd?: number | undefined;
           readonly errorMessage?: string | undefined;
+          readonly interrupted?: boolean;
         },
       ) {
         if (context.activeTurnId !== input.turnId) {
           return false;
         }
-        yield* clearActiveTurnState(context);
+        yield* clearActiveTurnState(context, {
+          cancelGatewayTurn: context.subagentRefs === undefined,
+        });
         updateProviderSession(
           context,
           input.errorMessage
@@ -1564,7 +2629,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                 errorMessage: input.errorMessage,
               }
             : {
-                state: "completed",
+                state: input.interrupted ? "interrupted" : "completed",
                 ...(input.totalCostUsd !== undefined ? { totalCostUsd: input.totalCostUsd } : {}),
               },
         });
@@ -1609,9 +2674,6 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
         if (!context.activeTurnToolCallIdleWatchdogStarted) {
           context.activeTurnToolCallIdleWatchdogStarted = true;
           yield* Effect.gen(function* () {
-            // A normal final response only needs a short event-stream quiet
-            // window. Early idle with no completed part keeps the longer grace
-            // period used for delayed provider recovery.
             const needsRecoveryGrace =
               idleBeforeAssistantActivity || idleAfterToolCalls || idleBeforeFinalAssistantParts;
             const initialQuietMs = needsRecoveryGrace
@@ -1621,12 +2683,8 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
               return;
             }
 
-            // Some OpenCode versions emit idle before the final assistant event
-            // and never emit idle again. A completed assistant message is enough
-            // to settle that deferred idle instead of leaving the turn running.
+            // Some OpenCode versions emit idle before the final assistant event and never again; a completed assistant message settles that deferred idle.
             if (context.activeTurnSawFinalAssistant) {
-              // Re-read the id after the grace period: the final metadata may have
-              // arrived after the idle event that scheduled this watchdog.
               const deferredFinalAssistantMessageId = context.activeTurnFinalAssistantMessageId;
               if (
                 deferredFinalAssistantMessageId !== undefined &&
@@ -1645,9 +2703,6 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                 deferredFinalAssistantMessageId !== undefined &&
                 isOpenCodeAssistantMessageTextSettled(context, deferredFinalAssistantMessageId)
               ) {
-                // The event stream can be ahead of session.messages. Completion
-                // activity has now stayed quiet for a full grace window, so all
-                // locally delivered parts belong to this final response.
                 yield* completeOpenCodeTurn(context, {
                   turnId,
                   raw: {
@@ -1659,9 +2714,6 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                 return;
               }
 
-              // A final message snapshot may be visible before its parts. Keep
-              // one additional bounded window for the SSE part or a fresher
-              // snapshot instead of failing a response that is still arriving.
               if (
                 !(yield* waitForOpenCodeTurnCompletionQuiet(
                   context,
@@ -1824,252 +2876,22 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           if (context.activeTurnId !== input.turnId) {
             return false;
           }
-          const assistantEntry = (messagesResponse?.data ?? []).find((entry) => {
-            if (entry.info.id !== input.messageId || entry.info.role !== "assistant") {
-              return false;
-            }
-            // The generated SDK response keeps `info` typed as the broad Message union
-            // even after its role discriminator is checked.
-            return isOpenCodeCompletedAssistantMessage(entry as unknown as OpenCodeMessageSnapshot);
-          });
-          if (!assistantEntry || assistantEntry.info.role !== "assistant") {
+          const assistantEntry = (messagesResponse?.data ?? [])
+            .filter(isOpenCodeAssistantEntry)
+            .find(
+              (entry) =>
+                entry.info.id === input.messageId && isOpenCodeCompletedAssistantMessage(entry),
+            );
+          if (!assistantEntry) {
             return false;
           }
           return yield* recoverOpenCodeTurnFromAssistantMessage(context, {
             turnId: input.turnId,
-            assistantEntry: assistantEntry as unknown as OpenCodeMessageSnapshot,
+            assistantEntry,
             raw: input.raw,
           });
         },
       );
-
-      const recoverOpenCodeTurnFromMessages = Effect.fn("recoverOpenCodeTurnFromMessages")(
-        function* (
-          context: OpenCodeSessionContext,
-          input: {
-            readonly turnId: TurnId;
-            readonly excludedMessageIds: ReadonlySet<string>;
-          },
-        ) {
-          const messagesResponse = yield* runOpenCodeSdk("session.messages", () =>
-            context.client.session.messages({
-              sessionID: context.openCodeSessionId,
-            }),
-          ).pipe(
-            Effect.catchCause(() =>
-              Effect.succeed(
-                null as Awaited<ReturnType<OpencodeClient["session"]["messages"]>> | null,
-              ),
-            ),
-          );
-          if (context.activeTurnId !== input.turnId) {
-            return false;
-          }
-          if (!messagesResponse) {
-            return false;
-          }
-
-          const assistantEntry = (messagesResponse.data ?? [])
-            .flatMap((entry) =>
-              entry.info.role === "assistant" && !input.excludedMessageIds.has(entry.info.id)
-                ? [
-                    {
-                      info: entry.info,
-                      parts: entry.parts,
-                    } satisfies OpenCodeMessageSnapshot,
-                  ]
-                : [],
-            )
-            .findLast(isOpenCodeCompletedAssistantMessage);
-          if (!assistantEntry) {
-            return false;
-          }
-
-          return yield* recoverOpenCodeTurnFromAssistantMessage(context, {
-            turnId: input.turnId,
-            assistantEntry,
-            raw: {
-              source: "synara.opencode.prompt.recovery",
-              message: assistantEntry,
-            },
-          });
-        },
-      );
-
-      const captureOpenCodeRecoveryBaseline = Effect.fn("captureOpenCodeRecoveryBaseline")(
-        function* (context: OpenCodeSessionContext) {
-          const messagesResponse = yield* runOpenCodeSdk("session.messages", () =>
-            context.client.session.messages({
-              sessionID: context.openCodeSessionId,
-            }),
-          ).pipe(
-            Effect.catchCause(() =>
-              Effect.succeed(
-                null as Awaited<ReturnType<OpencodeClient["session"]["messages"]>> | null,
-              ),
-            ),
-          );
-          const baselineIds = new Set<string>();
-          for (const id of context.messageRoleById.keys()) {
-            baselineIds.add(id);
-          }
-          for (const entry of messagesResponse?.data ?? []) {
-            if (typeof entry.info.id === "string") {
-              baselineIds.add(entry.info.id);
-            }
-          }
-          return baselineIds;
-        },
-      );
-
-      const schedulePromptAcceptedWatchdog = Effect.fn("schedulePromptAcceptedWatchdog")(function* (
-        context: OpenCodeSessionContext,
-        input: {
-          readonly turnId: TurnId;
-          readonly providerActivitySerial: number;
-          readonly excludedMessageIds: ReadonlySet<string>;
-        },
-      ) {
-        yield* Effect.gen(function* () {
-          for (const delayMs of promptAcceptedRecoveryDelaysMs) {
-            yield* Effect.sleep(delayMs);
-            if ((yield* Ref.get(context.stopped)) || context.activeTurnId !== input.turnId) {
-              break;
-            }
-            const recovered = yield* recoverOpenCodeTurnFromMessages(context, {
-              turnId: input.turnId,
-              excludedMessageIds: input.excludedMessageIds,
-            });
-            if (recovered) {
-              break;
-            }
-          }
-        }).pipe(
-          Effect.flatMap(() => Effect.sleep(promptAcceptedActivityTimeoutMs)),
-          Effect.flatMap(() =>
-            Effect.gen(function* () {
-              if (yield* Ref.get(context.stopped)) {
-                return;
-              }
-              if (
-                context.activeTurnId !== input.turnId ||
-                context.activeTurnProviderActivitySerial !== input.providerActivitySerial
-              ) {
-                return;
-              }
-
-              const message =
-                "OpenCode did not produce any activity for this prompt. The session may be stuck; try sending again or restart OpenCode.";
-              const completed = yield* completeOpenCodeTurn(context, {
-                turnId: input.turnId,
-                raw: { source: "synara.opencode.prompt.watchdog" },
-                errorMessage: message,
-              });
-              if (!completed) return;
-              yield* emit(context, {
-                ...buildEventBase({
-                  threadId: context.session.threadId,
-                  turnId: input.turnId,
-                  raw: { source: "synara.opencode.prompt.watchdog" },
-                }),
-                type: "runtime.error",
-                payload: {
-                  message,
-                  class: "transport_error",
-                },
-              });
-            }),
-          ),
-          Effect.forkIn(context.sessionScope),
-          Effect.asVoid,
-        );
-      });
-
-      const submitOpenCodePrompt = Effect.fn("submitOpenCodePrompt")(function* (
-        context: OpenCodeSessionContext,
-        input: {
-          readonly turnId: TurnId;
-          readonly promptInput: Parameters<OpencodeClient["session"]["prompt"]>[0];
-        },
-      ) {
-        const settled = yield* Deferred.make<ProviderAdapterRequestError | null, never>();
-
-        // Keep the documented prompt request off the command path; SSE streams live
-        // updates, and the final HTTP response lets us recover if events are missed.
-        yield* runOpenCodeSdk("session.prompt", () =>
-          context.client.session.prompt(input.promptInput),
-        ).pipe(
-          Effect.mapError(toAdapterRequestError),
-          Effect.flatMap((response) =>
-            Effect.gen(function* () {
-              if (yield* Ref.get(context.stopped)) {
-                return null;
-              }
-              if (context.activeTurnId !== input.turnId) {
-                return null;
-              }
-              const assistantEntry =
-                response.data && response.data.info.role === "assistant"
-                  ? ({
-                      info: response.data.info,
-                      parts: response.data.parts,
-                    } satisfies OpenCodeMessageSnapshot)
-                  : null;
-              if (assistantEntry && isOpenCodeCompletedAssistantMessage(assistantEntry)) {
-                yield* recoverOpenCodeTurnFromAssistantMessage(context, {
-                  turnId: input.turnId,
-                  assistantEntry,
-                  raw: {
-                    source: "synara.opencode.prompt.response",
-                    message: assistantEntry,
-                  },
-                });
-              }
-              return null;
-            }),
-          ),
-          Effect.catch((requestError) =>
-            Effect.gen(function* () {
-              if (yield* Ref.get(context.stopped)) {
-                return requestError;
-              }
-              if (
-                context.activeTurnId !== input.turnId ||
-                context.activeTurnProviderActivitySerial > 0
-              ) {
-                return requestError;
-              }
-              yield* clearActiveTurnState(context);
-              updateProviderSession(
-                context,
-                {
-                  status: "ready",
-                  model: context.session.model,
-                  lastError: requestError.detail,
-                },
-                { clearActiveTurnId: true },
-              );
-              yield* emit(context, {
-                ...buildEventBase({ threadId: context.session.threadId, turnId: input.turnId }),
-                type: "turn.aborted",
-                payload: {
-                  reason: requestError.detail,
-                },
-              });
-              return requestError;
-            }),
-          ),
-          Effect.flatMap((result) => Deferred.succeed(settled, result)),
-          Effect.forkIn(context.sessionScope),
-        );
-
-        const quickResult = yield* Deferred.await(settled).pipe(
-          Effect.timeoutOption(promptSubmissionInlineWaitMs),
-        );
-        if (quickResult._tag === "Some" && quickResult.value) {
-          return yield* quickResult.value;
-        }
-      });
 
       const submitOpenCodePromptAsync = Effect.fn("submitOpenCodePromptAsync")(function* (
         context: OpenCodeSessionContext,
@@ -2079,10 +2901,13 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
         },
       ) {
         const settled = yield* Deferred.make<ProviderAdapterRequestError | null, never>();
-        yield* runOpenCodeSdk("session.promptAsync", () =>
-          context.client.session.promptAsync(input.promptInput),
+        yield* runOpenCodeSdk("session.promptAsync", (signal) =>
+          context.client.session.promptAsync(input.promptInput, { signal }),
         ).pipe(
           Effect.mapError(toAdapterRequestError),
+          Effect.tap(() =>
+            Effect.sync(() => markOpenCodeHarnessPolicyDelivered(context, input.turnId)),
+          ),
           Effect.as(null),
           Effect.catch((requestError) =>
             Effect.gen(function* () {
@@ -2158,8 +2983,8 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
         context: OpenCodeSessionContext,
         input: {
           readonly requestId: string;
-          readonly reply: "once" | "always" | "reject";
-          readonly raw: unknown;
+          readonly decision: string;
+          readonly raw?: unknown;
           readonly suppressLateRuntimeEvents: boolean;
         },
       ) {
@@ -2191,18 +3016,19 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
 
           return yield* Effect.uninterruptibleMask((restore) =>
             Effect.gen(function* () {
+              const owner = context.pendingPermissionOwners.get(input.requestId) ?? context;
               const emitted = yield* restore(
-                emit(context, {
+                emit(owner, {
                   ...buildEventBase({
-                    threadId: context.session.threadId,
-                    turnId: context.activeTurnId,
+                    threadId: owner.session.threadId,
+                    turnId: owner.activeTurnId,
                     requestId: input.requestId,
                     raw: input.raw,
                   }),
                   type: "request.resolved",
                   payload: {
                     requestType: mapPermissionToRequestType(claim.request.permission),
-                    decision: mapPermissionDecision(input.reply),
+                    decision: input.decision,
                   },
                 }),
               ).pipe(Effect.exit);
@@ -2221,6 +3047,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                 if (context.settlingPermissions.get(input.requestId) === settlement) {
                   context.settlingPermissions.delete(input.requestId);
                   context.pendingPermissions.delete(input.requestId);
+                  context.pendingPermissionOwners.delete(input.requestId);
                   if (input.suppressLateRuntimeEvents) {
                     context.locallyResolvedPermissionIds.add(input.requestId);
                   }
@@ -2233,36 +3060,178 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
         }
       });
 
-      const handleSubscribedEvent = Effect.fn("handleSubscribedEvent")(function* (
+      const settlePendingQuestion = Effect.fn("settlePendingQuestion")(function* (
         context: OpenCodeSessionContext,
-        event: OpenCodeSubscribedEvent,
+        requestId: string,
+        answers: Readonly<Record<string, string>>,
+        raw?: unknown,
       ) {
-        if (!shouldHandleSubscribedEvent(context, event)) {
-          const sessionId = subscribedEventSessionId(event);
+        const owner = context.pendingQuestionOwners.get(requestId) ?? context;
+        context.pendingQuestions.delete(requestId);
+        context.pendingQuestionOwners.delete(requestId);
+        yield* emit(owner, {
+          ...buildEventBase({
+            threadId: owner.session.threadId,
+            turnId: owner.activeTurnId,
+            requestId,
+            raw,
+          }),
+          type: "user-input.resolved",
+          payload: { answers },
+        });
+      });
+
+      const ensureSubagentSession = (
+        rootContext: OpenCodeSessionContext,
+        childSessionId: string,
+      ): OpenCodeSessionContext => {
+        const existing = rootContext.subagentSessions.get(childSessionId);
+        if (existing !== undefined) {
+          return existing;
+        }
+        const childContext: OpenCodeSessionContext = {
+          ...rootContext,
+          openCodeSessionId: childSessionId,
+          subagentRefs: {
+            providerThreadId: childSessionId,
+            providerParentThreadId: rootContext.session.threadId,
+          },
+          subagentRoot: rootContext,
+          relatedSessionIds: new Set(),
+          toolInputByCallId: new Map(),
+          pendingTextDeltasByPartId: new Map(),
+          partById: new OpenCodePartIndex(),
+          partSnapshotKeyById: new Map(),
+          emittedTextByPartId: new Map(),
+          messageRoleById: new Map(),
+          messageSnapshotKeyById: new Map(),
+          completedAssistantPartIds: new Set(),
+          lastKnownTokenUsage: undefined,
+          lastEmittedTokenUsageKey: undefined,
+          latestTurnCostUsd: undefined,
+          activeTurnId: undefined,
+          activeTurnEventSerial: 0,
+          activeTurnProviderActivitySerial: 0,
+          activeTurnCompletionActivitySerial: 0,
+          activeTurnSawToolCallFinish: false,
+          activeTurnSawFinalAssistant: false,
+          activeTurnFinalAssistantMessageId: undefined,
+          activeTurnToolCallIdleWatchdogStarted: false,
+          activeInteractionMode: undefined,
+          activeAgent: undefined,
+          activeVariant: undefined,
+          // A child can reply before the parent's task metadata registers it and ingestion drops unknown sessions; load its history first.
+          nativeTranscriptNeedsReconciliation: true,
+        };
+        rootContext.subagentSessions.set(childSessionId, childContext);
+        return childContext;
+      };
+
+      const ensureSubagentTurn = Effect.fn("ensureSubagentTurn")(function* (
+        context: OpenCodeSessionContext,
+      ) {
+        if (context.activeTurnId !== undefined) return;
+        const turnId = TurnId.makeUnsafe(`${adapterConfig.turnIdPrefix}-${randomUUID()}`);
+        context.activeTurnId = turnId;
+        context.activeInteractionMode = context.appliedPermissionInteractionMode;
+        yield* emit(context, {
+          ...buildEventBase({ threadId: context.session.threadId, turnId }),
+          type: "turn.started",
+          payload: { model: context.session.model },
+        });
+        yield* startTurnSnapshotWatchdog(context, turnId, new Set(context.messageRoleById.keys()));
+      });
+
+      const abortStoppedNativeContinuation = Effect.fn("abortStoppedNativeContinuation")(function* (
+        context: OpenCodeSessionContext,
+        raw: unknown,
+      ) {
+        yield* runOpenCodeSdk("session.abort", (signal) =>
+          context.client.session.abort({ sessionID: context.openCodeSessionId }, { signal }),
+        ).pipe(Effect.ignore({ log: true }));
+        yield* writeNativeEventBestEffort(context.session.threadId, {
+          observedAt: nowIso(),
+          event: {
+            provider,
+            threadId: context.session.threadId,
+            providerThreadId: context.openCodeSessionId,
+            type: "synara.opencode.stopped_continuation_aborted",
+            payload: raw,
+          },
+        });
+      });
+
+      const handleSubscribedEvent = Effect.fn("handleSubscribedEvent")(function* (
+        rootContext: OpenCodeSessionContext,
+        event: OpenCodeSubscribedEvent,
+        snapshotTurnId?: TurnId,
+      ) {
+        if (event.type === "synara.opencode.shell.ended") {
+          const { shellId, status, summary } = event.properties;
+          if (rootContext.backgroundTasks.get(shellId)?.shell === "published") {
+            yield* settleOpenCodeBackgroundTask(rootContext, {
+              taskId: shellId,
+              status,
+              summary,
+              raw: event,
+            });
+          } else {
+            rememberOpenCodePendingShellExit(rootContext, shellId, {
+              status,
+              ...(summary !== undefined ? { summary } : {}),
+            });
+          }
+          return;
+        }
+
+        const eventSessionId = subscribedEventSessionId(event);
+        if (!shouldHandleSubscribedEvent(rootContext, event)) {
           const canBelongToUndiscoveredChild =
-            sessionId !== undefined &&
+            eventSessionId !== undefined &&
             (event.type === "permission.asked" || event.type === "question.asked");
           if (!canBelongToUndiscoveredChild) {
             return;
           }
-          const refreshExit = yield* Effect.exit(refreshRelatedOpenCodeSessions(context));
+          const refreshExit = yield* Effect.exit(refreshRelatedOpenCodeSessions(rootContext));
           if (Exit.isFailure(refreshExit)) {
             yield* Effect.logWarning(
               `${adapterConfig.displayName} failed to reconcile child sessions`,
               Cause.squash(refreshExit.cause),
             );
           }
-          if (!shouldHandleSubscribedEvent(context, event)) {
+          if (!shouldHandleSubscribedEvent(rootContext, event)) {
             return;
           }
         }
 
+        const context =
+          eventSessionId !== undefined
+            ? (rootContext.subagentSessions.get(eventSessionId) ?? rootContext)
+            : rootContext;
+        if (context.subagentRefs !== undefined) {
+          const signal = subagentTurnSignal(event);
+          if (signal === "execution" && !context.allowNativeContinuation) {
+            yield* abortStoppedNativeContinuation(context, event);
+            return;
+          }
+          if (signal === "prompt") {
+            context.allowNativeContinuation = true;
+          }
+          // V2 can queue a prompt without running it. Start on execution.
+          if (signal !== "none" && event.type !== "synara.opencode.prompt.enqueued") {
+            yield* ensureSubagentTurn(context);
+          }
+        }
+
         const turnId = context.activeTurnId;
+        const backgroundTaskId =
+          eventSessionId !== undefined
+            ? context.backgroundTaskIdBySessionId.get(eventSessionId)
+            : undefined;
         if (turnId) {
           context.activeTurnEventSerial += 1;
-          // User-message echoes should not disable prompt recovery; track provider-side
-          // activity separately for the "accepted but nothing started" watchdog.
           if (isOpenCodeTurnProviderActivityEvent(context, event)) {
+            markOpenCodeHarnessPolicyDelivered(context, turnId);
             markOpenCodeTurnProviderActivity(context, turnId);
           }
         }
@@ -2278,7 +3247,88 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           },
         });
 
+        if (snapshotTurnId !== undefined && context.activeTurnId !== snapshotTurnId) return;
+
         switch (event.type) {
+          case "synara.opencode.execution.started": {
+            if (backgroundTaskId !== undefined || turnId) break;
+            if (!context.allowNativeContinuation) {
+              yield* runOpenCodeSdk("session.abort", (signal) =>
+                context.client.session.abort({ sessionID: context.openCodeSessionId }, { signal }),
+              ).pipe(Effect.ignore({ log: true }));
+              break;
+            }
+            const continuationId = TurnId.makeUnsafe(
+              `${adapterConfig.turnIdPrefix}-${randomUUID()}`,
+            );
+            context.activeTurnId = continuationId;
+            context.activeInteractionMode = context.appliedPermissionInteractionMode;
+            updateProviderSession(context, { status: "running", activeTurnId: continuationId });
+            yield* emit(context, {
+              ...buildEventBase({
+                threadId: context.session.threadId,
+                turnId: continuationId,
+                raw: event,
+              }),
+              type: "turn.started",
+              payload: { model: context.session.model },
+            });
+            yield* startTurnSnapshotWatchdog(
+              context,
+              continuationId,
+              new Set(context.messageRoleById.keys()),
+            );
+            break;
+          }
+          case "synara.opencode.execution": {
+            const outcome = event.properties.outcome;
+            if (backgroundTaskId !== undefined) {
+              yield* settleOpenCodeBackgroundTask(context, {
+                taskId: backgroundTaskId,
+                status:
+                  outcome === "succeeded"
+                    ? "completed"
+                    : outcome === "failed"
+                      ? "failed"
+                      : "stopped",
+                ...(event.properties.message ? { summary: event.properties.message } : {}),
+                raw: event,
+              });
+            }
+            if (turnId && (backgroundTaskId === undefined || context.subagentRefs !== undefined)) {
+              if (context.nativeTranscriptNeedsReconciliation) {
+                const loadSnapshots = loadCurrentMessageSnapshots(context);
+                const snapshotsExit = yield* Effect.exit(
+                  context.subagentRefs === undefined
+                    ? loadSnapshots
+                    : loadSnapshots.pipe(Effect.timeout("2 seconds"), Effect.retry({ times: 1 })),
+                );
+                if (Exit.isFailure(snapshotsExit)) {
+                  yield* Effect.logWarning(
+                    `${adapterConfig.displayName} terminal transcript reconciliation failed`,
+                    Cause.squash(snapshotsExit.cause),
+                  );
+                  if (context.subagentRefs === undefined) break;
+                } else {
+                  if (context.activeTurnId !== turnId) break;
+                  yield* replayOpenCodeMessageSnapshots(context, snapshotsExit.value, turnId);
+                }
+                if (context.activeTurnId !== turnId) break;
+                context.nativeTranscriptNeedsReconciliation = false;
+              }
+              // V2 has an authoritative execution terminal; step or text completion can precede tools, retries and later steps and must not settle it.
+              yield* completeOpenCodeTurn(context, {
+                turnId,
+                raw: event,
+                totalCostUsd: context.latestTurnCostUsd,
+                ...(outcome === "failed"
+                  ? { errorMessage: event.properties.message ?? "OpenCode execution failed." }
+                  : {}),
+                interrupted: outcome === "interrupted",
+              });
+            }
+            break;
+          }
           case "message.updated": {
             context.messageRoleById.set(event.properties.info.id, event.properties.info.role);
             context.messageSnapshotKeyById.set(
@@ -2335,10 +3385,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                 });
               }
 
-              for (const part of context.partById.values()) {
-                if (part.messageID !== event.properties.info.id) {
-                  continue;
-                }
+              for (const part of context.partById.partsForMessage(event.properties.info.id)) {
                 const resolvedPart = applyPendingTextDeltaToPart(context, part);
                 if (resolvedPart !== part) {
                   context.partById.set(resolvedPart.id, resolvedPart);
@@ -2350,8 +3397,12 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           }
 
           case "message.removed": {
-            context.messageRoleById.delete(event.properties.messageID);
-            context.messageSnapshotKeyById.delete(event.properties.messageID);
+            forgetOpenCodeMessage(context, event.properties.messageID);
+            break;
+          }
+
+          case "message.part.removed": {
+            forgetOpenCodePart(context, event.properties.partID);
             break;
           }
 
@@ -2362,7 +3413,12 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             }
             const existingPart = context.partById.get(event.properties.partID);
             if (!existingPart) {
-              bufferPendingTextDelta(context, event.properties.partID, delta);
+              bufferPendingTextDelta(
+                context,
+                event.properties.partID,
+                event.properties.messageID,
+                delta,
+              );
               break;
             }
             const resolvedPart = applyPendingTextDeltaToPart(context, existingPart);
@@ -2371,7 +3427,12 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             }
             const role = messageRoleForPart(context, resolvedPart);
             if (role !== "assistant") {
-              bufferPendingTextDelta(context, event.properties.partID, delta);
+              bufferPendingTextDelta(
+                context,
+                event.properties.partID,
+                event.properties.messageID,
+                delta,
+              );
               break;
             }
             if (!shouldProjectOpenCodeTextPart(resolvedPart)) {
@@ -2421,15 +3482,25 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             context.partSnapshotKeyById.set(part.id, openCodeSnapshotKey(part));
             const messageRole = messageRoleForPart(context, part);
 
+            // OpenCode injects background-task settlement into the parent as a synthetic user text part; read it before the synthetic filter drops it.
+            if (part.type === "text" && part.synthetic === true && messageRole !== "assistant") {
+              const settlement = detectOpenCodeBackgroundTaskSettlement(part.text);
+              if (settlement !== null) {
+                yield* settleOpenCodeBackgroundTask(context, {
+                  taskId: settlement.taskId,
+                  status: settlement.status,
+                  summary: settlement.summary,
+                  raw: event,
+                });
+              }
+            }
+
             if (messageRole === "assistant") {
               if (
                 turnId !== undefined &&
                 context.activeTurnId === turnId &&
                 context.activeTurnFinalAssistantMessageId === part.messageID
               ) {
-                // Any final-message part restarts the deferred-idle quiet window.
-                // OpenCode may publish several completed text parts for one
-                // assistant message, especially around tool calls.
                 markOpenCodeTurnCompletionActivity(context, turnId);
               }
               yield* emitAssistantTextDelta(context, part, turnId, event);
@@ -2437,9 +3508,33 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
 
             if (part.type === "tool") {
               rememberRelatedOpenCodeSession(context, part);
+              const subagentSpawn = openCodeSubagentSpawnFromPart(part);
+              const isSubagentChild =
+                subagentSpawn !== null &&
+                subagentSpawn.childSessionId !== context.openCodeSessionId;
+              {
+                const backgroundTaskStart = detectOpenCodeBackgroundTaskStart(part);
+                if (backgroundTaskStart !== null) {
+                  yield* registerOpenCodeBackgroundTask(context, {
+                    start: backgroundTaskStart,
+                    toolUseId: part.callID,
+                    turnId,
+                    raw: event,
+                  });
+                }
+                const backgroundShell = detectOpenCodeBackgroundShell(part);
+                if (backgroundShell !== null) {
+                  yield* registerOpenCodeBackgroundShellTask(context, {
+                    shell: backgroundShell,
+                    toolUseId: part.callID,
+                    turnId,
+                    raw: event,
+                  });
+                }
+              }
               const itemType = toToolLifecycleItemType(part.tool);
               const title =
-                part.state.status === "running" ? (part.state.title ?? part.tool) : part.tool;
+                part.state.status === "running" ? part.state.title?.trim() || part.tool : part.tool;
               const detail = detailFromToolPart(part);
               const payload = {
                 itemType,
@@ -2457,6 +3552,25 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                   callID: part.callID,
                   ...("input" in part.state ? { input: part.state.input } : {}),
                   state: part.state,
+                  ...(isSubagentChild && subagentSpawn
+                    ? {
+                        receiverThreadId: subagentSpawn.childSessionId,
+                        receiverAgents: [
+                          {
+                            threadId: subagentSpawn.childSessionId,
+                            ...(subagentSpawn.description !== undefined
+                              ? { nickname: subagentSpawn.description }
+                              : {}),
+                            ...(subagentSpawn.subagentType !== undefined
+                              ? { agentType: subagentSpawn.subagentType }
+                              : {}),
+                            ...(subagentSpawn.prompt !== undefined
+                              ? { prompt: subagentSpawn.prompt }
+                              : {}),
+                          },
+                        ],
+                      }
+                    : {}),
                 },
               };
               const runtimeEvent: ProviderRuntimeEvent = {
@@ -2475,8 +3589,28 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                       : "item.updated",
                 payload,
               };
-              appendTurnItem(context, turnId, part);
               yield* emit(context, runtimeEvent);
+              if (isSubagentChild && !context.subagentSessions.has(subagentSpawn.childSessionId)) {
+                const childContext = ensureSubagentSession(context, subagentSpawn.childSessionId);
+                childContext.allowNativeContinuation = true;
+                yield* ensureSubagentTurn(childContext);
+                if (subagentSpawn.prompt !== undefined) {
+                  yield* emit(childContext, {
+                    ...buildEventBase({
+                      threadId: childContext.session.threadId,
+                      itemId: `subagent-brief:${subagentSpawn.childSessionId}`,
+                      raw: event,
+                    }),
+                    type: "item.completed",
+                    payload: {
+                      itemType: "user_message",
+                      status: "completed",
+                      title: "Subagent brief",
+                      detail: subagentSpawn.prompt,
+                    },
+                  });
+                }
+              }
             }
 
             if (part.type === "compaction") {
@@ -2504,16 +3638,17 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             ) {
               break;
             }
-            // A permission recovered without an active turn has no trustworthy interaction
-            // mode. Fail closed so a request left by an interrupted Plan turn can never be
-            // reinterpreted as Full Access after a process restart or reconnect.
-            const policyReply =
-              context.activeInteractionMode === undefined ||
-              context.activeInteractionMode === "plan"
-                ? "reject"
-                : context.session.runtimeMode === "full-access"
-                  ? "once"
-                  : undefined;
+            // A permission recovered with no active turn has no trustworthy mode; fail closed so an interrupted Plan turn is never treated as Full Access.
+            const policyReply = resolveOpenCodePermissionPolicyReply({
+              runtimeMode: context.session.runtimeMode,
+              interactionMode: context.activeInteractionMode,
+              activeTurn: turnId !== undefined && context.activeTurnId === turnId,
+              computerControlEnabled: context.enableComputerControl === true,
+              autoApproveSynaraTools: context.autoApproveSynaraTools === true,
+              gatewaySessionActive: context.gatewaySessionLease !== undefined,
+              permission: event.properties.permission,
+              metadata: event.properties.metadata,
+            });
             if (policyReply !== undefined) {
               context.policyResolvedPermissionIds.add(event.properties.id);
               const replyExit = yield* Effect.exit(
@@ -2533,8 +3668,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                 `${adapterConfig.displayName} permission policy reply failed`,
                 Cause.squash(replyExit.cause),
               );
-              // A Full-access or Plan turn must never degrade into a human approval. Abort the
-              // provider turn and surface an actionable failure instead.
+              // A Full-access or Plan turn must never degrade into a human approval; abort the provider turn and surface a failure.
               yield* runOpenCodeSdk("session.abort", () =>
                 context.client.session.abort({ sessionID: context.openCodeSessionId }),
               ).pipe(Effect.ignore({ log: true }));
@@ -2542,7 +3676,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                 yield* completeOpenCodeTurn(context, {
                   turnId,
                   raw: event,
-                  errorMessage: `${adapterConfig.displayName} could not apply ${policyReply === "reject" ? "Plan-mode" : "Full-access"} permission policy: ${detail}`,
+                  errorMessage: `${adapterConfig.displayName} could not apply ${policyReply === "reject" ? "Plan-mode" : context.session.runtimeMode === "full-access" ? "Full-access" : "Computer"} permission policy: ${detail}`,
                 });
               } else {
                 yield* emit(context, {
@@ -2557,6 +3691,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
               break;
             }
             context.pendingPermissions.set(event.properties.id, event.properties);
+            context.pendingPermissionOwners.set(event.properties.id, context);
             yield* emit(context, {
               ...buildEventBase({
                 threadId: context.session.threadId,
@@ -2579,16 +3714,14 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
 
           case "permission.replied": {
             if (context.policyResolvedPermissionIds.has(event.properties.requestID)) {
-              // Synara policy resolved this request; nothing was surfaced to the UI.
               break;
             }
             if (context.locallyResolvedPermissionIds.has(event.properties.requestID)) {
-              // permission.list already confirmed this reply and projected the resolution.
               break;
             }
             yield* settlePendingHumanPermission(context, {
               requestId: event.properties.requestID,
-              reply: event.properties.reply,
+              decision: mapPermissionDecision(event.properties.reply),
               raw: event,
               suppressLateRuntimeEvents: false,
             });
@@ -2600,6 +3733,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
               break;
             }
             context.pendingQuestions.set(event.properties.id, event.properties);
+            context.pendingQuestionOwners.set(event.properties.id, context);
             yield* emit(context, {
               ...buildEventBase({
                 threadId: context.session.threadId,
@@ -2615,40 +3749,20 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             break;
           }
 
-          case "question.replied": {
-            const request = context.pendingQuestions.get(event.properties.requestID);
-            context.pendingQuestions.delete(event.properties.requestID);
-            const answers = Object.fromEntries(
-              (request?.questions ?? []).map((question, index) => [
-                openCodeQuestionId(index, question),
-                event.properties.answers[index]?.join(", ") ?? "",
-              ]),
-            );
-            yield* emit(context, {
-              ...buildEventBase({
-                threadId: context.session.threadId,
-                turnId,
-                requestId: event.properties.requestID,
-                raw: event,
-              }),
-              type: "user-input.resolved",
-              payload: { answers },
-            });
-            break;
-          }
-
+          case "question.replied":
           case "question.rejected": {
-            context.pendingQuestions.delete(event.properties.requestID);
-            yield* emit(context, {
-              ...buildEventBase({
-                threadId: context.session.threadId,
-                turnId,
-                requestId: event.properties.requestID,
-                raw: event,
-              }),
-              type: "user-input.resolved",
-              payload: { answers: {} },
-            });
+            const request = context.pendingQuestions.get(event.properties.requestID);
+            const replies = event.type === "question.replied" ? event.properties.answers : [];
+            const answers =
+              event.type === "question.replied"
+                ? Object.fromEntries(
+                    (request?.questions ?? []).map((question, index) => [
+                      openCodeQuestionId(index, question),
+                      replies[index]?.join(", ") ?? "",
+                    ]),
+                  )
+                : {};
+            yield* settlePendingQuestion(context, event.properties.requestID, answers, event);
             break;
           }
 
@@ -2670,6 +3784,23 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           }
 
           case "session.status": {
+            if (backgroundTaskId !== undefined) {
+              if (event.properties.status.type === "idle") {
+                yield* settleOpenCodeBackgroundTask(context, {
+                  taskId: backgroundTaskId,
+                  status: "completed",
+                  raw: event,
+                });
+                if (context.subagentRefs !== undefined && turnId) {
+                  yield* completeOpenCodeTurn(context, {
+                    turnId,
+                    raw: event,
+                    totalCostUsd: context.latestTurnCostUsd,
+                  });
+                }
+              }
+              break;
+            }
             if (event.properties.status.type === "busy") {
               updateProviderSession(context, {
                 status: "running",
@@ -2686,7 +3817,8 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                 }),
                 type: "runtime.warning",
                 payload: {
-                  message: event.properties.status.message,
+                  message: `${adapterConfig.displayName} is retrying the request.`,
+                  willRetry: true,
                   detail: event.properties.status,
                 },
               });
@@ -2707,6 +3839,21 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           }
 
           case "session.idle": {
+            if (backgroundTaskId !== undefined) {
+              yield* settleOpenCodeBackgroundTask(context, {
+                taskId: backgroundTaskId,
+                status: "completed",
+                raw: event,
+              });
+              if (context.subagentRefs !== undefined && turnId) {
+                yield* completeOpenCodeTurn(context, {
+                  turnId,
+                  raw: event,
+                  totalCostUsd: context.latestTurnCostUsd,
+                });
+              }
+              break;
+            }
             if (turnId) {
               if (yield* deferPrematureIdleCompletion(context, turnId, event)) {
                 break;
@@ -2720,8 +3867,6 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             break;
           }
 
-          // Newer OpenCode servers can emit session.next.* events for the active
-          // agent loop. Mirror them into Synara's canonical transcript stream.
           case "session.next.text.delta": {
             if (!turnId || event.properties.delta.length === 0) {
               break;
@@ -2912,6 +4057,12 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             if (!turnId) {
               break;
             }
+            rememberOpenCodeToolInput(
+              context,
+              event.properties.callID,
+              event.properties.tool,
+              event.properties.input,
+            );
             yield* emit(context, {
               ...buildEventBase({
                 threadId: context.session.threadId,
@@ -2944,6 +4095,40 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
               break;
             }
             const detail = openCodeToolContentText(event.properties.content);
+            // This stream reports a subagent launch as a tool result, never a tool part, so the hand-off must be read here or the task stays invisible.
+            const toolCallId = event.properties.callID;
+            const toolLaunch = context.toolInputByCallId.get(toolCallId);
+            if (event.type === "session.next.tool.success") {
+              context.toolInputByCallId.delete(toolCallId);
+              const backgroundTaskStart = detectOpenCodeBackgroundTaskStartFromToolResult({
+                tool: toolLaunch?.tool,
+                input: toolLaunch?.input,
+                structured: event.properties.structured,
+                outputText: detail,
+              });
+              if (backgroundTaskStart !== null) {
+                yield* registerOpenCodeBackgroundTask(context, {
+                  start: backgroundTaskStart,
+                  toolUseId: toolCallId,
+                  turnId,
+                  raw: event,
+                });
+              }
+              const backgroundShell = detectOpenCodeBackgroundShellFromToolResult({
+                tool: toolLaunch?.tool,
+                input: toolLaunch?.input,
+                structured: event.properties.structured,
+                outputText: detail,
+              });
+              if (backgroundShell !== null) {
+                yield* registerOpenCodeBackgroundShellTask(context, {
+                  shell: backgroundShell,
+                  toolUseId: toolCallId,
+                  turnId,
+                  raw: event,
+                });
+              }
+            }
             yield* emit(context, {
               ...buildEventBase({
                 threadId: context.session.threadId,
@@ -2975,6 +4160,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             if (!turnId) {
               break;
             }
+            context.toolInputByCallId.delete(event.properties.callID);
             yield* emit(context, {
               ...buildEventBase({
                 threadId: context.session.threadId,
@@ -3081,7 +4267,8 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
               }),
               type: "runtime.warning",
               payload: {
-                message: event.properties.error.message,
+                message: `${adapterConfig.displayName} is retrying the request.`,
+                willRetry: true,
                 detail: event.properties,
               },
             });
@@ -3094,6 +4281,22 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           }
 
           case "session.error": {
+            if (backgroundTaskId !== undefined) {
+              yield* settleOpenCodeBackgroundTask(context, {
+                taskId: backgroundTaskId,
+                status: "failed",
+                summary: sessionErrorMessage(event.properties.error),
+                raw: event,
+              });
+              if (context.subagentRefs !== undefined && turnId) {
+                yield* completeOpenCodeTurn(context, {
+                  turnId,
+                  raw: event,
+                  errorMessage: sessionErrorMessage(event.properties.error),
+                });
+              }
+              break;
+            }
             const message = sessionErrorMessage(event.properties.error);
             if (isOpenCodeContextOverflowError(event.properties.error)) {
               updateProviderSession(
@@ -3214,10 +4417,8 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
       const loadCurrentMessageSnapshots = Effect.fn("loadCurrentMessageSnapshots")(function* (
         context: OpenCodeSessionContext,
       ) {
-        const messages = yield* runOpenCodeSdk("session.messages", () =>
-          context.client.session.messages({
-            sessionID: context.openCodeSessionId,
-          }),
+        const messages = yield* runOpenCodeSdk("session.messages", (signal) =>
+          context.client.session.messages({ sessionID: context.openCodeSessionId }, { signal }),
         );
         return openCodeMessageSnapshotsFromResponse(messages.data ?? []);
       });
@@ -3240,7 +4441,6 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           const knownMessageIds = collectKnownMessageIds(context);
           const snapshotsExit = yield* Effect.exit(rememberCurrentMessageSnapshots(context));
           if (Exit.isSuccess(snapshotsExit)) {
-            // Preserve already observed ids even if OpenCode returns a partial message list.
             for (const messageId of snapshotsExit.value) {
               knownMessageIds.add(messageId);
             }
@@ -3257,8 +4457,6 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             } as const;
           }
 
-          // Without a pre-turn or remembered baseline, old completed assistant messages
-          // are indistinguishable from this turn's final response.
           yield* writeNativeEventBestEffort(context.session.threadId, {
             observedAt: nowIso(),
             event: {
@@ -3276,35 +4474,49 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
         },
       );
 
-      const replayOpenCodeMessageSnapshots = Effect.fn("replayOpenCodeMessageSnapshots")(function* (
+      const replayOpenCodeMessageSnapshots: (
+        context: OpenCodeSessionContext,
+        snapshots: ReadonlyArray<OpenCodeMessageSnapshot>,
+        turnId: TurnId,
+      ) => Effect.Effect<void> = Effect.fn("replayOpenCodeMessageSnapshots")(function* (
         context: OpenCodeSessionContext,
         snapshots: ReadonlyArray<OpenCodeMessageSnapshot>,
         turnId: TurnId,
       ) {
         for (const snapshot of snapshots) {
+          if (context.activeTurnId !== turnId) return;
           const messageKey = openCodeSnapshotKey(snapshot.info);
           if (context.messageSnapshotKeyById.get(snapshot.info.id) !== messageKey) {
-            yield* handleSubscribedEvent(context, {
-              type: "message.updated",
-              properties: {
-                sessionID: context.openCodeSessionId,
-                info: snapshot.info,
-              },
-            } as OpenCodeSubscribedEvent);
+            yield* handleSubscribedEvent(
+              context,
+              {
+                type: "message.updated",
+                properties: {
+                  sessionID: context.openCodeSessionId,
+                  info: snapshot.info,
+                },
+              } as OpenCodeSubscribedEvent,
+              turnId,
+            );
           }
 
           for (const part of snapshot.parts) {
+            if (context.activeTurnId !== turnId) return;
             const partKey = openCodeSnapshotKey(part);
             if (context.partSnapshotKeyById.get(part.id) === partKey) {
               continue;
             }
-            yield* handleSubscribedEvent(context, {
-              type: "message.part.updated",
-              properties: {
-                sessionID: context.openCodeSessionId,
-                part,
-              },
-            } as OpenCodeSubscribedEvent);
+            yield* handleSubscribedEvent(
+              context,
+              {
+                type: "message.part.updated",
+                properties: {
+                  sessionID: context.openCodeSessionId,
+                  part,
+                },
+              } as OpenCodeSubscribedEvent,
+              turnId,
+            );
           }
         }
 
@@ -3313,28 +4525,22 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
         }
       });
 
-      // Completion backstop for OpenCode-family providers: the SSE stream can drop or
-      // delay the terminal `session.idle` event (child-session gating, reconnects,
-      // provider-specific final-message shapes), which leaves a turn stuck in
-      // "working" even though the provider already finished. This independent fiber
-      // polls session status and, once the session looks idle with a fresh final
-      // assistant message, synthesizes the idle event so the turn completes.
-      //
-      // `pollMessagesWhileBusy` trades load for liveness: Kilo pulls the full message
-      // list every tick to also act as a live transcript catch-up; plain OpenCode
-      // keeps it cheap by only pulling messages once the session is no longer busy
-      // (fetching a large transcript every 500ms would be wasteful on big turns).
-      const startTurnSnapshotWatchdog = Effect.fn("startTurnSnapshotWatchdog")(function* (
+      // The SSE stream can drop or delay the terminal `session.idle`, leaving a turn stuck "working"; poll status and pull messages only once idle.
+      const startTurnSnapshotWatchdog: (
         context: OpenCodeSessionContext,
         turnId: TurnId,
         baselineMessageIds: ReadonlySet<string>,
-        options: { readonly pollMessagesWhileBusy: boolean },
+      ) => Effect.Effect<void> = Effect.fn("startTurnSnapshotWatchdog")(function* (
+        context: OpenCodeSessionContext,
+        turnId: TurnId,
+        baselineMessageIds: ReadonlySet<string>,
       ) {
         yield* Effect.gen(function* () {
           let idlePollsWithFinalMessage = 0;
 
           while (!(yield* Ref.get(context.stopped)) && context.activeTurnId === turnId) {
             yield* Effect.sleep(500);
+            if (context.activeTurnId !== turnId) return;
 
             const statusExit = yield* Effect.exit(
               runOpenCodeSdk("session.status", () =>
@@ -3343,6 +4549,8 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                 }),
               ),
             );
+
+            if (context.activeTurnId !== turnId) return;
             const statusKnown = Exit.isSuccess(statusExit);
             const status = statusKnown
               ? statusExit.value.data?.[context.openCodeSessionId]
@@ -3350,7 +4558,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             const sessionBusy = status?.type === "busy" || status?.type === "retry";
 
             let hasFinalAssistantMessage = false;
-            if (options.pollMessagesWhileBusy || (statusKnown && !sessionBusy)) {
+            if (statusKnown && !sessionBusy) {
               const snapshotsExit = yield* Effect.exit(loadCurrentMessageSnapshots(context));
               if (Exit.isSuccess(snapshotsExit)) {
                 yield* replayOpenCodeMessageSnapshots(context, snapshotsExit.value, turnId);
@@ -3367,6 +4575,16 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
               continue;
             }
 
+            if (isOpenCodeV2Client(context.client)) {
+              if (context.activeTurnId !== turnId) return;
+              const outcome = yield* runOpenCodeSdk("session.outcome", (signal) =>
+                openCodeV2ExecutionOutcome(context.client, context.openCodeSessionId, signal),
+              ).pipe(Effect.catch(() => Effect.succeed(undefined)));
+              if (context.activeTurnId !== turnId) return;
+              if (outcome) yield* handleSubscribedEvent(context, outcome, turnId);
+              continue;
+            }
+
             idlePollsWithFinalMessage = hasFinalAssistantMessage
               ? idlePollsWithFinalMessage + 1
               : 0;
@@ -3374,15 +4592,17 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
               continue;
             }
 
-            yield* handleSubscribedEvent(context, {
-              type: "session.status",
-              properties: {
-                sessionID: context.openCodeSessionId,
-                status: {
-                  type: "idle",
+            yield* handleSubscribedEvent(
+              context,
+              {
+                type: "session.status",
+                properties: {
+                  sessionID: context.openCodeSessionId,
+                  status: { type: "idle" },
                 },
-              },
-            } as OpenCodeSubscribedEvent);
+              } as OpenCodeSubscribedEvent,
+              turnId,
+            );
             return;
           }
         }).pipe(
@@ -3406,7 +4626,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
       const startEventPump = Effect.fn("startEventPump")(function* (
         context: OpenCodeSessionContext,
       ) {
-        const eventsAbortController = new AbortController();
+        const eventsAbortController = context.eventsAbortController;
         yield* Scope.addFinalizer(
           context.sessionScope,
           Effect.sync(() => eventsAbortController.abort()),
@@ -3414,6 +4634,8 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
 
         yield* Effect.gen(function* () {
           let reconnectAttempt = 0;
+          let consecutiveDisconnects = 0;
+          let deliveredEvent = false;
           while (!eventsAbortController.signal.aborted && !(yield* Ref.get(context.stopped))) {
             const subscriptionExit = yield* Effect.exit(
               Effect.gen(function* () {
@@ -3422,6 +4644,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                     signal: eventsAbortController.signal,
                   }),
                 );
+                yield* Deferred.succeed(context.eventsReady, undefined);
                 yield* reconcilePendingOpenCodeInteractions(context).pipe(
                   Effect.catchCause((cause) =>
                     Effect.logWarning(
@@ -3430,6 +4653,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                     ),
                   ),
                 );
+                yield* reconcileOpenCodeBackgroundShellTasks(context).pipe(Effect.forkScoped);
                 yield* Stream.fromAsyncIterable(
                   subscription.stream,
                   (cause) =>
@@ -3438,18 +4662,31 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                       detail: openCodeRuntimeErrorDetail(cause),
                       cause,
                     }),
-                ).pipe(Stream.runForEach((event) => handleSubscribedEvent(context, event)));
-              }),
+                ).pipe(
+                  Stream.runForEach((event) => {
+                    deliveredEvent = true;
+                    return handleSubscribedEvent(context, event);
+                  }),
+                );
+              }).pipe(Effect.scoped),
             );
             if (eventsAbortController.signal.aborted || (yield* Ref.get(context.stopped))) {
               return;
             }
 
+            context.nativeTranscriptNeedsReconciliation = true;
+            for (const child of context.subagentSessions.values()) {
+              if (child.activeTurnId !== undefined) {
+                child.nativeTranscriptNeedsReconciliation = true;
+              }
+            }
             const delayMs =
               OPENCODE_EVENT_RECONNECT_DELAYS_MS[
                 Math.min(reconnectAttempt, OPENCODE_EVENT_RECONNECT_DELAYS_MS.length - 1)
               ] ?? OPENCODE_EVENT_RECONNECT_DELAYS_MS[0];
             reconnectAttempt += 1;
+            consecutiveDisconnects = deliveredEvent ? 1 : consecutiveDisconnects + 1;
+            deliveredEvent = false;
             yield* Effect.sleep(delayMs);
             if (eventsAbortController.signal.aborted || (yield* Ref.get(context.stopped))) {
               return;
@@ -3457,6 +4694,9 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             const detail = Exit.isFailure(subscriptionExit)
               ? openCodeRuntimeErrorDetail(Cause.squash(subscriptionExit.cause))
               : `${adapterConfig.displayName} event stream ended.`;
+            if (consecutiveDisconnects < 2) {
+              continue;
+            }
             yield* emit(context, {
               ...buildEventBase({ threadId: context.session.threadId }),
               type: "runtime.warning",
@@ -3504,16 +4744,25 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
 
       const startSession: OpenCodeAdapterShape["startSession"] = Effect.fn("startSession")(
         function* (input) {
+          const resolvedProviderInstanceId = resolveOpenCodeStartInstanceId(input);
           const providerOptions = input.providerOptions?.[adapterConfig.providerOptionsKey];
           const binaryPath = providerOptions?.binaryPath?.trim() || adapterConfig.defaultBinaryPath;
           const serverUrl = providerOptions?.serverUrl?.trim();
-          const serverPassword = options?.resolveServerPassword
-            ? yield* options.resolveServerPassword(provider)
-            : undefined;
-          const experimentalWebSockets =
-            adapterConfig.providerOptionsKey === "opencode"
-              ? input.providerOptions?.opencode?.experimentalWebSockets
-              : undefined;
+          if (input.enableComputerControl === true && serverUrl) {
+            return yield* new ProviderAdapterValidationError({
+              provider,
+              operation: "session/start",
+              issue: `Computer Use requires a Synara-managed ${adapterConfig.displayName} server with a thread-scoped gateway. It is unavailable with an external server URL.`,
+            });
+          }
+          const serverPassword =
+            providerOptions?.serverPassword?.trim() ||
+            (options?.resolveServerPassword &&
+            canUseDefaultOpenCodeServerPassword(provider, resolvedProviderInstanceId)
+              ? yield* options.resolveServerPassword(provider)
+              : undefined);
+          const environment = providerOptions?.environment;
+          const experimentalWebSockets = providerOptions?.experimentalWebSockets;
           const resumeDirectory = extractResumeCwd(input.resumeCursor);
           const directory = input.cwd ?? resumeDirectory ?? serverConfig.cwd;
           const initialParsedModel =
@@ -3528,20 +4777,80 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             input.modelSelection?.provider === adapterConfig.provider
               ? input.modelSelection.options?.variant
               : undefined;
+          const resumedSessionId = extractResumeSessionId(input.resumeCursor);
+          const persistedHarnessPolicyDelivery = extractHarnessPolicyDelivery(input.resumeCursor);
           const existing = sessions.get(input.threadId);
           if (existing) {
-            yield* stopOpenCodeContext(existing);
-            sessions.delete(input.threadId);
+            // A fresh start can use a new server after the failed pool entry detaches, so resuming the native session needs proof the old process is gone.
+            yield* stopOpenCodeContextTree(
+              existing,
+              settleAllOpenCodeBackgroundTasks(existing, { status: "stopped" }),
+            ).pipe(
+              // The server-teardown wrapper funnels every teardown exception into one operation; tolerate exactly that and re-propagate other causes.
+              Effect.catchCause((cause) =>
+                Effect.gen(function* () {
+                  const failure = Cause.squash(cause);
+                  const defects = cause.reasons.map((reason) =>
+                    Cause.isDieReason(reason) ? reason.defect : undefined,
+                  );
+                  if (
+                    resumedSessionId !== undefined ||
+                    !defects.every(
+                      (defect) =>
+                        isOpenCodeServerTeardownError(defect) || isOpenCodeNativeAbortError(defect),
+                    )
+                  ) {
+                    return yield* Effect.failCause(cause);
+                  }
+                  const abortUnconfirmed = defects.some(isOpenCodeNativeAbortError);
+                  if (abortUnconfirmed) {
+                    const unreachable = yield* Effect.forEach(
+                      existing.nativeAbort.pending,
+                      (target) => isOpenCodeNativeAbortTargetUnreachableFrom(target, serverUrl),
+                    );
+                    if (unreachable.length === 0 || unreachable.includes(false)) {
+                      return yield* Effect.failCause(cause);
+                    }
+                    unconfirmedNativeAborts.add(existing.nativeAbort);
+                  }
+                  yield* Effect.logWarning(
+                    `${adapterConfig.displayName} could not prove the previous session stopped before restart`,
+                    {
+                      threadId: input.threadId,
+                      cause: isOpenCodeServerTeardownError(failure)
+                        ? failure.detail
+                        : "The provider did not confirm the native abort.",
+                      ...(abortUnconfirmed
+                        ? { unconfirmedNativeSessions: existing.nativeAbort.pending.length }
+                        : {}),
+                    },
+                  );
+                }),
+              ),
+            );
+            if (sessions.get(input.threadId) === existing) {
+              sessions.delete(input.threadId);
+            }
           }
 
-          const resumedSessionId = extractResumeSessionId(input.resumeCursor);
-          // OpenCode's MCP registry is process/directory scoped, not session
-          // scoped. Issue a gateway token only for a managed server isolated to
-          // this exact Synara thread.
+          // OpenCode's MCP registry is process/directory scoped, not session scoped; issue a gateway token only for a managed per-thread server.
           const agentGatewaySessionLease = serverUrl
             ? undefined
-            : acquireAgentGatewaySessionLease(agentGatewayCredentials, input.threadId, provider);
+            : acquireAgentGatewaySessionLease(
+                agentGatewayCredentials,
+                input.threadId,
+                provider,
+                input,
+              );
           const agentGatewayConnection = agentGatewaySessionLease?.connection;
+          if (input.enableComputerControl === true && !agentGatewayConnection) {
+            return yield* new ProviderAdapterRequestError({
+              provider,
+              method: "session/start",
+              detail:
+                "Computer Use could not start because the thread-scoped Synara gateway is unavailable.",
+            });
+          }
           const poolIsolationKey = agentGatewayConnection ? randomUUID() : undefined;
 
           let sessionScopeTransferred = false;
@@ -3549,23 +4858,34 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             Scope.make(),
             (sessionScope) =>
               Effect.gen(function* () {
+                let acquiredSharedServer = false;
                 const startedExit = yield* Effect.exit(
                   Effect.gen(function* () {
                     const server = yield* openCodeRuntime.connectToOpenCodeServer({
                       binaryPath,
                       cliSpec: adapterConfig.cliSpec,
                       cwd: directory,
-                      ...(serverUrl ? { serverUrl } : {}),
-                      ...(provider === "opencode" && experimentalWebSockets
-                        ? { experimentalWebSockets: true }
+                      homeDir: serverConfig.homeDir,
+                      isolationRootDir: serverConfig.stateDir,
+                      ...(resolvedProviderInstanceId !== undefined
+                        ? { instanceId: resolvedProviderInstanceId }
                         : {}),
+                      ...(serverUrl ? { serverUrl } : {}),
+                      ...(environment !== undefined ? { environment } : {}),
+                      ...(experimentalWebSockets ? { experimentalWebSockets: true } : {}),
                       ...(poolIsolationKey ? { poolIsolationKey } : {}),
                     });
+                    acquiredSharedServer = !server.external && poolIsolationKey === undefined;
+                    const clientServerPassword = serverPasswordForOpenCodeClient(
+                      server,
+                      serverPassword,
+                    );
                     const client = openCodeRuntime.createOpenCodeSdkClient({
                       baseUrl: server.url,
+                      ...(server.external ? { external: true } : {}),
                       directory,
                       cliSpec: adapterConfig.cliSpec,
-                      ...(server.external && serverPassword ? { serverPassword } : {}),
+                      ...(clientServerPassword ? { serverPassword: clientServerPassword } : {}),
                     });
                     let gatewayControlAvailable = false;
                     if (agentGatewayConnection) {
@@ -3576,26 +4896,31 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                         connection: agentGatewayConnection,
                       }).pipe(
                         Effect.as(true),
+                        Effect.mapError((cause) =>
+                          input.enableComputerControl === true
+                            ? new OpenCodeRuntimeError({
+                                operation: "mcp.add",
+                                detail: `Computer Use could not start because the thread-scoped Synara MCP connection is not ready: ${openCodeRuntimeErrorDetail(cause)}`,
+                              })
+                            : cause,
+                        ),
                         Effect.catchCause((cause) =>
-                          Effect.sync(() => agentGatewaySessionLease?.release()).pipe(
-                            Effect.andThen(
-                              Effect.logWarning(
-                                `${adapterConfig.displayName} could not install thread-scoped Synara MCP control`,
-                                Cause.squash(cause),
+                          input.enableComputerControl === true
+                            ? Effect.failCause(cause)
+                            : Effect.sync(() => agentGatewaySessionLease?.release()).pipe(
+                                Effect.andThen(
+                                  Effect.logWarning(
+                                    `${adapterConfig.displayName} could not install thread-scoped Synara MCP control`,
+                                    Cause.squash(cause),
+                                  ),
+                                ),
+                                Effect.as(false),
                               ),
-                            ),
-                            Effect.as(false),
-                          ),
                         ),
                       );
                     }
                     const createSessionId = resumedSessionId
-                      ? // A resumed provider may still be executing an interrupted Plan turn.
-                        // Install the read-only ruleset until Synara dispatches a new turn with a
-                        // known interaction mode. This must succeed before the event pump starts:
-                        // otherwise an already-running Full Access session could mutate state
-                        // without ever emitting a permission request for Synara to reject.
-                        runOpenCodeSdk("session.update", () =>
+                      ? runOpenCodeSdk("session.update", () =>
                           client.session.update({
                             sessionID: resumedSessionId,
                             permission: buildOpenCodePermissionRules(input.runtimeMode, "plan"),
@@ -3621,7 +4946,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                               : {}),
                             ...(initialAgent ? { agent: initialAgent } : {}),
                             permission: buildOpenCodePermissionRules(input.runtimeMode),
-                            title: `Synara ${input.threadId}`,
+                            title: `${ACTIVE_AGENT_HOST_PROFILE.displayName} ${input.threadId}`,
                           };
                           return client.session.create(
                             sessionCreateInput as unknown as Parameters<
@@ -3640,17 +4965,23 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                                 ),
                           ),
                         );
-                    const loadModelContextLimits = openCodeRuntime
-                      .loadOpenCodeInventory(client)
-                      .pipe(
-                        Effect.map(buildOpenCodeModelContextLimitMap),
-                        Effect.catchCause(() => Effect.succeed(new Map<string, number>())),
-                      );
-                    // Session creation and metadata discovery are independent once the server is up.
-                    const [openCodeSessionId, modelContextLimitBySlug] = yield* Effect.all(
-                      [createSessionId, loadModelContextLimits],
-                      { concurrency: "unbounded" },
+                    const modelContextLimitBySlug = new Map<string, number>();
+                    // Context metadata is optional; a slow discovery endpoint must not hold a usable session behind the startup deadline.
+                    yield* openCodeRuntime.loadOpenCodeInventory(client).pipe(
+                      Effect.map(buildOpenCodeModelContextLimitMap),
+                      Effect.timeoutOption("10 seconds"),
+                      Effect.map(Option.getOrElse(() => new Map<string, number>())),
+                      Effect.catchCause(() => Effect.succeed(new Map<string, number>())),
+                      Effect.tap((limits) =>
+                        Effect.sync(() => {
+                          for (const [slug, limit] of limits) {
+                            modelContextLimitBySlug.set(slug, limit);
+                          }
+                        }),
+                      ),
+                      Effect.forkIn(sessionScope),
                     );
+                    const openCodeSessionId = yield* createSessionId;
 
                     return {
                       sessionScope,
@@ -3663,13 +4994,52 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                   }).pipe(Effect.provideService(Scope.Scope, sessionScope)),
                 );
                 if (Exit.isFailure(startedExit)) {
-                  return yield* toAdapterProcessError(
-                    input.threadId,
-                    Cause.squash(startedExit.cause),
-                  );
+                  if (Cause.hasInterruptsOnly(startedExit.cause)) {
+                    return yield* Effect.interrupt;
+                  }
+                  const startError = Cause.squash(startedExit.cause);
+                  const stopped = yield* Effect.exit(Scope.close(sessionScope, Exit.void));
+                  if (Exit.isFailure(stopped)) {
+                    return yield* toAdapterProcessError(
+                      input.threadId,
+                      Cause.squash(stopped.cause),
+                      { diagnosticCause: Cause.combine(startedExit.cause, stopped.cause) },
+                    );
+                  }
+                  const startupTeardownError = startedExit.cause.reasons
+                    .filter(Cause.isDieReason)
+                    .map((reason) => reason.defect)
+                    .find(isOpenCodeServerTeardownError);
+                  if (startupTeardownError) {
+                    return yield* toAdapterProcessError(input.threadId, startupTeardownError, {
+                      diagnosticCause: startedExit.cause,
+                    });
+                  }
+                  if (
+                    resumedSessionId &&
+                    OpenCodeRuntimeError.is(startError) &&
+                    startError.operation === "session.update"
+                  ) {
+                    return yield* toAdapterRequestError(startError);
+                  }
+                  return yield* toAdapterProcessError(input.threadId, startError, {
+                    reason:
+                      !acquiredSharedServer &&
+                      !Cause.hasDies(startedExit.cause) &&
+                      !isOpenCodeServerTeardownError(startError)
+                        ? "startup-failed"
+                        : undefined,
+                  });
                 }
 
                 const started = startedExit.value;
+                const harnessPolicyDelivered =
+                  resumedSessionId === started.openCodeSessionId &&
+                  isMatchingHarnessPolicyDelivery(persistedHarnessPolicyDelivery, {
+                    sessionId: started.openCodeSessionId,
+                    gatewayControlAvailable: started.gatewayControlAvailable,
+                    enableComputerControl: input.enableComputerControl === true,
+                  });
                 if (options?.beforeSessionInstall) {
                   yield* options.beforeSessionInstall;
                 }
@@ -3690,19 +5060,32 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                 const createdAt = nowIso();
                 const session: ProviderSession = {
                   provider,
+                  ...(resolvedProviderInstanceId
+                    ? { providerInstanceId: resolvedProviderInstanceId }
+                    : {}),
                   status: "ready",
                   runtimeMode: input.runtimeMode,
                   cwd: directory,
                   ...(input.modelSelection ? { model: input.modelSelection.model } : {}),
                   threadId: input.threadId,
-                  resumeCursor: { openCodeSessionId: started.openCodeSessionId, cwd: directory },
+                  resumeCursor: buildOpenCodeResumeCursor({
+                    openCodeSessionId: started.openCodeSessionId,
+                    cwd: directory,
+                    harnessPolicyDelivered,
+                    gatewayControlAvailable: started.gatewayControlAvailable,
+                    enableComputerControl: input.enableComputerControl === true,
+                  }),
                   createdAt,
                   updatedAt: createdAt,
                 };
 
                 const context: OpenCodeSessionContext = {
+                  ...(harnessPolicyDelivered ? { harnessPolicyDelivered: true } : {}),
+                  pendingHarnessPolicyTurnId: undefined,
                   session,
                   gatewayControlAvailable: started.gatewayControlAvailable,
+                  enableComputerControl: input.enableComputerControl === true,
+                  autoApproveSynaraTools: input.autoApproveSynaraTools === true,
                   ...(started.gatewayControlAvailable && agentGatewaySessionLease
                     ? {
                         gatewaySessionLease: agentGatewaySessionLease,
@@ -3713,23 +5096,33 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                     : {}),
                   client: started.client,
                   server: started.server,
+                  ownsServerProcess: !started.server.external && poolIsolationKey !== undefined,
                   directory,
+                  discoveryEnvironmentKey: openCodeDiscoveryEnvironmentKey(environment),
                   openCodeSessionId: started.openCodeSessionId,
                   pendingPermissions: new Map(),
+                  pendingPermissionOwners: new Map(),
                   replyingPermissions: new Map(),
                   settlingPermissions: new Map(),
                   policyResolvedPermissionIds: new Set(),
                   locallyResolvedPermissionIds: new Set(),
                   pendingQuestions: new Map(),
+                  pendingQuestionOwners: new Map(),
                   pendingTextDeltasByPartId: new Map(),
-                  partById: new Map(),
+                  partById: new OpenCodePartIndex(),
                   partSnapshotKeyById: new Map(),
                   emittedTextByPartId: new Map(),
                   messageRoleById: new Map(),
                   messageSnapshotKeyById: new Map(),
                   completedAssistantPartIds: new Set(),
                   relatedSessionIds: new Set(),
-                  turns: [],
+                  backgroundTasks: new Map(),
+                  backgroundTaskIdBySessionId: new Map(),
+                  backgroundTaskIdAliases: new Map(),
+                  pendingShellExits: new Map(),
+                  shellLookupPermits: yield* Semaphore.make(OPENCODE_SHELL_LOOKUP_CONCURRENCY),
+                  toolInputByCallId: new Map(),
+                  subagentSessions: new Map(),
                   modelContextLimitBySlug: started.modelContextLimitBySlug,
                   lastKnownTokenUsage: undefined,
                   lastEmittedTokenUsageKey: undefined,
@@ -3747,7 +5140,17 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                   activeAgent: undefined,
                   activeVariant: undefined,
                   stopped: yield* Ref.make(false),
+                  stopOutcome: yield* Deferred.make<void>(),
+                  nativeAbort: {
+                    pending: [],
+                    retryLock: yield* Semaphore.make(1),
+                    timeoutMs: nativeAbortTimeoutMs,
+                  },
                   sessionScope: started.sessionScope,
+                  eventsAbortController: new AbortController(),
+                  eventsReady: yield* Deferred.make<void>(),
+                  nativeTranscriptNeedsReconciliation: false,
+                  allowNativeContinuation: false,
                 };
                 sessions.set(input.threadId, context);
                 sessionScopeTransferred = true;
@@ -3800,6 +5203,22 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
         turnId: TurnId,
       ) {
         const context = ensureAdapterSessionContext(input.threadId);
+        if (isOpenCodeV2Client(context.client)) {
+          // V2 admits a prompt asynchronously; subscribe first so a fast execution cannot finish before the session-owned reader exists.
+          yield* Deferred.await(context.eventsReady).pipe(
+            Effect.timeout("10 seconds"),
+            Effect.mapError((cause) =>
+              toAdapterRequestError(
+                new OpenCodeRuntimeError({
+                  operation: "event.subscribe",
+                  detail:
+                    "OpenCode event subscription is not ready. Retry when the connection recovers.",
+                  cause,
+                }),
+              ),
+            ),
+          );
+        }
         const modelSelection =
           input.modelSelection ??
           (context.session.model ? { provider, model: context.session.model } : undefined);
@@ -3838,11 +5257,18 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             issue: `${adapterConfig.displayName} turns require text input or at least one attachment.`,
           });
         }
-        const harnessPolicy = takeSynaraHarnessPolicyForProviderSession(context, {
-          provider,
-          scopedGatewayConnectionAvailable: context.gatewayControlAvailable,
-        });
-        const providerText = [harnessPolicy, text].filter(Boolean).join("\n\n");
+        const harnessPolicy = takeSynaraHarnessPolicyForProviderSession(
+          {
+            ...(context.harnessPolicyDelivered ? { harnessPolicyDelivered: true } : {}),
+            enableComputerControl: context.enableComputerControl === true,
+          },
+          {
+            provider,
+            scopedGatewayConnectionAvailable: context.gatewayControlAvailable,
+          },
+        );
+        const nativeV2 = isOpenCodeV2Client(context.client);
+        const providerText = nativeV2 ? text : [harnessPolicy, text].filter(Boolean).join("\n\n");
 
         const requestedAgent =
           input.modelSelection?.provider === provider
@@ -3853,10 +5279,13 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             ? input.modelSelection.options?.variant
             : undefined;
 
-        const interactionMode = input.interactionMode === "plan" ? "plan" : "default";
-        yield* applyPermissionInteractionMode(context, interactionMode);
+        const interactionMode = input.interactionMode ?? "default";
+        const permissionInteractionMode = interactionMode === "plan" ? "plan" : "default";
+        yield* applyPermissionInteractionMode(context, permissionInteractionMode);
 
         context.activeTurnId = turnId;
+        context.allowNativeContinuation = true;
+        context.pendingHarnessPolicyTurnId = harnessPolicy === null ? undefined : turnId;
         context.activeTurnEventSerial = 0;
         context.activeTurnProviderActivitySerial = 0;
         context.activeTurnCompletionActivitySerial = 0;
@@ -3865,9 +5294,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
         context.activeTurnFinalAssistantMessageId = undefined;
         context.activeTurnToolCallIdleWatchdogStarted = false;
         context.activeInteractionMode = interactionMode;
-        // Always pin Synara's interaction mode to OpenCode's primary agent.
-        // Otherwise a user config with default agent=plan (or a stale options.agent=plan
-        // after leaving Synara plan mode) can trap default turns in plan mode.
+        // Always pin Synara's interaction mode to OpenCode's primary agent, or a user default agent=plan can trap default turns in plan mode.
         const modePinnedAgent =
           interactionMode === "plan" ? adapterConfig.planAgent : adapterConfig.defaultAgent;
         context.activeAgent =
@@ -3881,6 +5308,13 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             status: "running",
             activeTurnId: turnId,
             model: modelSelection?.model ?? context.session.model,
+            resumeCursor: buildOpenCodeResumeCursor({
+              openCodeSessionId: context.openCodeSessionId,
+              cwd: context.directory,
+              ...(context.harnessPolicyDelivered ? { harnessPolicyDelivered: true } : {}),
+              gatewayControlAvailable: context.gatewayControlAvailable,
+              enableComputerControl: context.enableComputerControl === true,
+            }),
           },
           { clearLastError: true },
         );
@@ -3894,66 +5328,35 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           },
         });
 
-        if (provider === "kilo") {
-          const snapshotWatchdogBaseline = yield* captureTurnSnapshotWatchdogBaseline(context);
-          const recoveryBaselineMessageIds = yield* captureOpenCodeRecoveryBaseline(context);
-          const providerActivitySerial = context.activeTurnProviderActivitySerial;
-          yield* schedulePromptAcceptedWatchdog(context, {
-            turnId,
-            providerActivitySerial,
-            excludedMessageIds: recoveryBaselineMessageIds,
-          });
-          yield* submitOpenCodePrompt(context, {
-            turnId,
-            promptInput: {
-              sessionID: context.openCodeSessionId,
-              messageID: `msg_${randomUUID()}`,
-              model: parsedModel,
-              ...(context.activeAgent ? { agent: context.activeAgent } : {}),
-              ...(context.activeVariant ? { variant: context.activeVariant } : {}),
-              noReply: false,
-              parts: [
-                ...(providerText ? [{ type: "text" as const, text: providerText }] : []),
-                ...fileParts,
-              ],
-            },
-          });
-          if (snapshotWatchdogBaseline.canStartWatchdog) {
-            yield* startTurnSnapshotWatchdog(context, turnId, snapshotWatchdogBaseline.messageIds, {
-              pollMessagesWhileBusy: true,
-            });
-          }
-        } else {
-          // Capture the pre-turn message ids before submitting so the watchdog can
-          // distinguish this turn's final assistant message from prior ones.
-          const snapshotWatchdogBaseline = yield* captureTurnSnapshotWatchdogBaseline(context);
-          yield* submitOpenCodePromptAsync(context, {
-            turnId,
-            promptInput: {
-              sessionID: context.openCodeSessionId,
-              model: parsedModel,
-              ...(context.activeAgent ? { agent: context.activeAgent } : {}),
-              ...(context.activeVariant ? { variant: context.activeVariant } : {}),
-              parts: [
-                ...(providerText ? [{ type: "text" as const, text: providerText }] : []),
-                ...fileParts,
-              ],
-            },
-          });
-          // OpenCode lacks Kilo's prompt-accepted hard-fail watchdog, but it still
-          // needs a completion backstop for dropped/delayed idle events. Keep the
-          // poll cheap (status-first) so large turns are not penalized.
-          if (snapshotWatchdogBaseline.canStartWatchdog) {
-            yield* startTurnSnapshotWatchdog(context, turnId, snapshotWatchdogBaseline.messageIds, {
-              pollMessagesWhileBusy: false,
-            });
-          }
+        const snapshotWatchdogBaseline = yield* captureTurnSnapshotWatchdogBaseline(context);
+        yield* submitOpenCodePromptAsync(context, {
+          turnId,
+          promptInput: {
+            sessionID: context.openCodeSessionId,
+            ...(nativeV2 && harnessPolicy ? { system: harnessPolicy } : {}),
+            model: parsedModel,
+            ...(context.activeAgent ? { agent: context.activeAgent } : {}),
+            ...(context.activeVariant ? { variant: context.activeVariant } : {}),
+            parts: [
+              ...(providerText ? [{ type: "text" as const, text: providerText }] : []),
+              ...fileParts,
+            ],
+          },
+        });
+        if (snapshotWatchdogBaseline.canStartWatchdog) {
+          yield* startTurnSnapshotWatchdog(context, turnId, snapshotWatchdogBaseline.messageIds);
         }
 
         return {
           threadId: input.threadId,
           turnId,
-          resumeCursor: { openCodeSessionId: context.openCodeSessionId, cwd: context.directory },
+          resumeCursor: buildOpenCodeResumeCursor({
+            openCodeSessionId: context.openCodeSessionId,
+            cwd: context.directory,
+            ...(context.harnessPolicyDelivered ? { harnessPolicyDelivered: true } : {}),
+            gatewayControlAvailable: context.gatewayControlAvailable,
+            enableComputerControl: context.enableComputerControl === true,
+          }),
         };
       });
 
@@ -3984,9 +5387,28 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
       };
 
       const interruptTurn: OpenCodeAdapterShape["interruptTurn"] = Effect.fn("interruptTurn")(
-        function* (threadId, turnId) {
-          const context = ensureAdapterSessionContext(threadId);
+        function* (threadId, turnId, providerThreadId) {
+          const rootContext = ensureAdapterSessionContext(threadId);
+          const context =
+            providerThreadId === undefined
+              ? rootContext
+              : rootContext.subagentSessions.get(providerThreadId);
+          if (context === undefined) {
+            return yield* new ProviderAdapterRequestError({
+              provider,
+              method: "session.abort",
+              detail: `Unknown OpenCode child session: ${providerThreadId}`,
+            });
+          }
+          if (providerThreadId !== undefined && context.activeTurnId === undefined) return;
           if (turnId !== undefined && turnId !== context.activeTurnId) {
+            if (providerThreadId !== undefined) {
+              return yield* new ProviderAdapterRequestError({
+                provider,
+                method: "session.abort",
+                detail: `The active turn changed for OpenCode child session ${providerThreadId}.`,
+              });
+            }
             yield* Effect.logWarning("opencode.stale_interrupt_ignored", {
               provider,
               threadId,
@@ -3996,20 +5418,54 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             return;
           }
           const activeTurnId = turnId ?? context.activeTurnId;
-          yield* withAgentGatewayTurnCancellation(
-            context.gatewaySessionLease,
-            activeTurnId,
+          const permissions =
+            providerThreadId === undefined
+              ? []
+              : [...context.pendingPermissions.values()].filter(
+                  (request) => request.sessionID === providerThreadId,
+                );
+          const questions =
+            providerThreadId === undefined
+              ? []
+              : [...context.pendingQuestions.values()].filter(
+                  (request) => request.sessionID === providerThreadId,
+                );
+          context.allowNativeContinuation = false;
+          const interrupted = yield* withAgentGatewayTurnCancellation(
+            rootContext.gatewaySessionLease,
+            rootContext.activeTurnId,
             Effect.gen(function* () {
-              yield* runOpenCodeSdk("session.abort", () =>
-                context.client.session.abort({
-                  sessionID: context.openCodeSessionId,
-                }),
+              yield* abortOpenCodeNativeSession(
+                context,
+                yield* openCodeNativeAbortDeadline(context.nativeAbort),
               ).pipe(Effect.mapError(toAdapterRequestError));
-              yield* clearActiveTurnState(context, { cancelGatewayTurn: false });
-              updateProviderSession(context, { status: "ready" }, { clearActiveTurnId: true });
+              const turnStillActive = context.activeTurnId === activeTurnId;
+              if (turnStillActive) {
+                yield* clearActiveTurnState(context, { cancelGatewayTurn: false });
+                updateProviderSession(context, { status: "ready" }, { clearActiveTurnId: true });
+                if (providerThreadId !== undefined) {
+                  const taskId = rootContext.backgroundTaskIdBySessionId.get(providerThreadId);
+                  if (taskId !== undefined) {
+                    yield* settleOpenCodeBackgroundTask(rootContext, { taskId, status: "stopped" });
+                  }
+                }
+              }
+              for (const request of permissions) {
+                yield* settlePendingHumanPermission(context, {
+                  requestId: request.id,
+                  decision: "cancel",
+                  suppressLateRuntimeEvents: true,
+                });
+              }
+              for (const request of questions) {
+                if (context.pendingQuestions.has(request.id)) {
+                  yield* settlePendingQuestion(context, request.id, {});
+                }
+              }
+              return turnStillActive;
             }),
           );
-          if (activeTurnId) {
+          if (interrupted && activeTurnId) {
             yield* emit(context, {
               ...buildEventBase({ threadId, turnId: activeTurnId }),
               type: "turn.aborted",
@@ -4034,7 +5490,6 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
 
           for (let attempt = 0; attempt < attemptCount; attempt += 1) {
             if (!context.pendingPermissions.has(input.requestId)) {
-              // The subscription processed permission.replied while the reply was in flight.
               return;
             }
             if (attempt > 0) {
@@ -4067,7 +5522,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
 
             yield* settlePendingHumanPermission(context, {
               requestId: input.requestId,
-              reply: input.reply,
+              decision: mapPermissionDecision(input.reply),
               raw: {
                 type: "permission.reply.acknowledged",
                 properties: {
@@ -4082,7 +5537,6 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           }
 
           if (!context.pendingPermissions.has(input.requestId)) {
-            // The final permission.list result was stale and the subscription won the race.
             return;
           }
 
@@ -4102,7 +5556,8 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
       )(function* (threadId, requestId, decision) {
         const context = ensureAdapterSessionContext(threadId);
         const reply = toOpenCodePermissionReply(decision);
-        if (!context.pendingPermissions.has(requestId)) {
+        const request = context.pendingPermissions.get(requestId);
+        if (request === undefined) {
           return yield* new ProviderAdapterRequestError({
             provider,
             method: "permission.reply",
@@ -4118,6 +5573,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           });
         }
         context.replyingPermissions.set(requestId, reply);
+        const acknowledgementContext = context.subagentSessions.get(request.sessionID) ?? context;
 
         yield* Effect.gen(function* () {
           yield* runOpenCodeSdk("permission.reply", () =>
@@ -4126,7 +5582,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
               reply,
             }),
           ).pipe(Effect.mapError(toAdapterRequestError));
-          yield* acknowledgeHumanPermissionReply(context, { requestId, reply });
+          yield* acknowledgeHumanPermissionReply(acknowledgementContext, { requestId, reply });
         }).pipe(
           Effect.ensuring(
             Effect.sync(() => {
@@ -4143,17 +5599,29 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
       )(function* (threadId, requestId, answers) {
         const context = ensureAdapterSessionContext(threadId);
         const request = context.pendingQuestions.get(requestId);
+        const isCancellation = Object.keys(answers).length === 0;
         if (!request) {
           return yield* new ProviderAdapterRequestError({
             provider,
-            method: "question.reply",
+            method: isCancellation ? "question.reject" : "question.reply",
             detail: `Unknown pending user-input request: ${requestId}`,
           });
+        }
+
+        if (isCancellation) {
+          yield* runOpenCodeSdk("question.reject", () =>
+            context.client.question.reject({
+              requestID: requestId,
+              directory: context.directory,
+            }),
+          ).pipe(Effect.mapError(toAdapterRequestError));
+          return;
         }
 
         yield* runOpenCodeSdk("question.reply", () =>
           context.client.question.reply({
             requestID: requestId,
+            directory: context.directory,
             answers: toOpenCodeQuestionAnswers(request, answers),
           }),
         ).pipe(Effect.mapError(toAdapterRequestError));
@@ -4164,18 +5632,14 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           const context = sessions.get(threadId);
           if (!context) return;
           const wasStopped = yield* Ref.get(context.stopped);
-          yield* stopOpenCodeContext(context);
+          const confirmedRetainedAbort = yield* stopOpenCodeContextTree(
+            context,
+            settleAllOpenCodeBackgroundTasks(context, { status: "stopped" }),
+          );
+          if (sessions.get(threadId) !== context) return;
           sessions.delete(threadId);
-          if (!wasStopped) {
-            yield* emit(context, {
-              ...buildEventBase({ threadId }),
-              type: "session.exited",
-              payload: {
-                reason: "Session stopped.",
-                recoverable: false,
-                exitKind: "graceful",
-              },
-            });
+          if (!wasStopped || confirmedRetainedAbort) {
+            yield* emitGracefulSessionStop(context);
           }
         },
       );
@@ -4184,7 +5648,10 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
         Effect.sync(() => [...sessions.values()].map((context) => context.session));
 
       const hasSession: OpenCodeAdapterShape["hasSession"] = (threadId) =>
-        Effect.sync(() => sessions.has(threadId));
+        Effect.sync(() => {
+          const context = sessions.get(threadId);
+          return context !== undefined && !Ref.getUnsafe(context.stopped);
+        });
 
       const readThread: OpenCodeAdapterShape["readThread"] = Effect.fn("readThread")(
         function* (threadId) {
@@ -4219,17 +5686,39 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
         Effect.scoped(
           Effect.gen(function* () {
             const directory = input.cwd ?? serverConfig.cwd;
+            const providerOptions = input.providerOptions?.[adapterConfig.providerOptionsKey];
+            const binaryPath =
+              providerOptions?.binaryPath?.trim() || adapterConfig.defaultBinaryPath;
+            const serverUrl = providerOptions?.serverUrl?.trim();
+            const serverPassword = providerOptions?.serverPassword?.trim();
+            const environment = providerOptions?.environment;
+            const experimentalWebSockets =
+              adapterConfig.providerOptionsKey === "opencode"
+                ? input.providerOptions?.opencode?.experimentalWebSockets
+                : undefined;
             const server = yield* openCodeRuntime
               .connectToOpenCodeServer({
-                binaryPath: adapterConfig.defaultBinaryPath,
+                binaryPath,
                 cliSpec: adapterConfig.cliSpec,
                 cwd: directory,
+                homeDir: serverConfig.homeDir,
+                isolationRootDir: serverConfig.stateDir,
+                ...(input.providerInstanceId !== undefined
+                  ? { instanceId: input.providerInstanceId }
+                  : {}),
+                ...(serverUrl ? { serverUrl } : {}),
+                ...(environment !== undefined ? { environment } : {}),
+                ...(provider === "opencode" && experimentalWebSockets
+                  ? { experimentalWebSockets: true }
+                  : {}),
               })
               .pipe(Effect.mapError(toAdapterRequestError));
+            const clientServerPassword = server.external ? serverPassword : server.serverPassword;
             const client = openCodeRuntime.createOpenCodeSdkClient({
               baseUrl: server.url,
               directory,
               cliSpec: adapterConfig.cliSpec,
+              ...(clientServerPassword ? { serverPassword: clientServerPassword } : {}),
             });
             const session = yield* runOpenCodeSdk("session.get", () =>
               client.session.get({
@@ -4275,7 +5764,13 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             (entry) => entry.info.role === "assistant",
           );
           const targetIndex = assistantMessages.length - numTurns - 1;
-          const target = targetIndex >= 0 ? assistantMessages[targetIndex] : null;
+          // A V2 execution may contain many assistant steps, so rollback counts user turns, including interrupted turns with no assistant message.
+          const userMessages = (messages.data ?? []).filter((entry) => entry.info.role === "user");
+          const target = isOpenCodeV2Client(context.client)
+            ? userMessages[Math.max(0, userMessages.length - numTurns)]
+            : targetIndex >= 0
+              ? assistantMessages[targetIndex]
+              : null;
           yield* runOpenCodeSdk("session.revert", () =>
             context.client.session.revert({
               sessionID: context.openCodeSessionId,
@@ -4290,6 +5785,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
       const compactThread: NonNullable<OpenCodeAdapterShape["compactThread"]> = (threadId) =>
         Effect.gen(function* () {
           const context = ensureAdapterSessionContext(threadId);
+          if (isOpenCodeV2Client(context.client)) context.allowNativeContinuation = true;
           const parsedModel = parseOpenCodeModelSlug(context.session.model);
           if (!parsedModel) {
             return yield* new ProviderAdapterValidationError({
@@ -4311,6 +5807,13 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
       const forkThread: NonNullable<OpenCodeAdapterShape["forkThread"]> = (input) =>
         Effect.gen(function* () {
           const sourceContext = sessions.get(input.sourceThreadId);
+          const providerInstanceId =
+            sourceContext?.session.providerInstanceId ?? input.modelSelection?.instanceId;
+          yield* requireIdleForkSource({
+            provider,
+            displayName: adapterConfig.displayName,
+            activeTurnId: sourceContext?.activeTurnId,
+          });
           const sourceSessionId =
             sourceContext?.openCodeSessionId ?? extractResumeSessionId(input.sourceResumeCursor);
           if (!sourceSessionId) {
@@ -4324,9 +5827,13 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           const providerOptions = input.providerOptions?.[adapterConfig.providerOptionsKey];
           const binaryPath = providerOptions?.binaryPath?.trim() || adapterConfig.defaultBinaryPath;
           const serverUrl = providerOptions?.serverUrl?.trim();
-          const serverPassword = options?.resolveServerPassword
-            ? yield* options.resolveServerPassword(provider)
-            : undefined;
+          const serverPassword =
+            providerOptions?.serverPassword?.trim() ||
+            (options?.resolveServerPassword &&
+            canUseDefaultOpenCodeServerPassword(provider, providerInstanceId)
+              ? yield* options.resolveServerPassword(provider)
+              : undefined);
+          const environment = providerOptions?.environment;
           const persistedSourceDirectory =
             sourceContext?.directory ??
             input.sourceCwd ??
@@ -4352,14 +5859,22 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                     binaryPath,
                     cliSpec: adapterConfig.cliSpec,
                     cwd: sourceDirectory,
+                    homeDir: serverConfig.homeDir,
+                    isolationRootDir: serverConfig.stateDir,
+                    ...(providerInstanceId !== undefined ? { instanceId: providerInstanceId } : {}),
                     ...(serverUrl ? { serverUrl } : {}),
+                    ...(environment !== undefined ? { environment } : {}),
                   })
                   .pipe(Effect.mapError(toAdapterRequestError));
+                const clientServerPassword = serverPasswordForOpenCodeClient(
+                  server,
+                  serverPassword,
+                );
                 return openCodeRuntime.createOpenCodeSdkClient({
                   baseUrl: server.url,
                   directory: sourceDirectory,
                   cliSpec: adapterConfig.cliSpec,
-                  ...(server.external && serverPassword ? { serverPassword } : {}),
+                  ...(clientServerPassword ? { serverPassword: clientServerPassword } : {}),
                 });
               }),
             );
@@ -4380,30 +5895,24 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             });
           }
 
-          const session = yield* startSession({
-            threadId: input.threadId,
-            provider,
-            cwd: targetDirectory,
-            ...(input.modelSelection ? { modelSelection: input.modelSelection } : {}),
-            ...(input.providerOptions ? { providerOptions: input.providerOptions } : {}),
-            resumeCursor: { openCodeSessionId: forkedSessionId, cwd: targetDirectory },
-            runtimeMode: input.runtimeMode,
-          });
-
           return {
             threadId: input.threadId,
-            ...(session.resumeCursor !== undefined ? { resumeCursor: session.resumeCursor } : {}),
+            resumeCursor: { openCodeSessionId: forkedSessionId, cwd: targetDirectory },
           };
         });
 
       const withDiscoveryClient = <A>(
         input: {
           readonly threadId?: string | null;
+          readonly instanceId?: string | null;
           readonly binaryPath?: string | null;
           readonly cwd?: string | null;
           readonly serverUrl?: string | null;
+          readonly serverPassword?: string | null;
           readonly experimentalWebSockets?: boolean;
+          readonly environment?: Readonly<Record<string, string>>;
           readonly reuseAnyActiveContext?: boolean;
+          readonly poolIsolationKey?: string;
         },
         fn: (input: {
           readonly client: OpencodeClient;
@@ -4413,15 +5922,21 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
         Effect.gen(function* () {
           const requestedCwd = input.cwd?.trim();
           const requestedServerUrl = input.serverUrl?.trim();
+          const requestedEnvironmentKey = openCodeDiscoveryEnvironmentKey(input.environment);
           const activeContext = input.threadId
             ? sessions.get(ThreadId.makeUnsafe(input.threadId))
             : input.reuseAnyActiveContext
-              ? [...sessions.values()][0]
+              ? [...sessions.values()].find(
+                  (context) =>
+                    !input.instanceId || context.session.providerInstanceId === input.instanceId,
+                )
               : undefined;
           if (
             activeContext &&
+            (!input.instanceId || activeContext.session.providerInstanceId === input.instanceId) &&
             (!requestedCwd || requestedCwd === activeContext.directory) &&
-            (!requestedServerUrl || requestedServerUrl === activeContext.server.url)
+            (!requestedServerUrl || requestedServerUrl === activeContext.server.url) &&
+            requestedEnvironmentKey === activeContext.discoveryEnvironmentKey
           ) {
             return yield* fn({
               client: activeContext.client,
@@ -4432,35 +5947,43 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           return yield* Effect.scoped(
             Effect.gen(function* () {
               const serverUrl = input.serverUrl?.trim();
-              const serverPassword = options?.resolveServerPassword
-                ? yield* options.resolveServerPassword(provider).pipe(
-                    Effect.mapError(
-                      (cause) =>
-                        new ProviderAdapterRequestError({
-                          provider,
-                          method: cause.operation,
-                          detail: cause.issue,
-                          cause,
-                        }),
-                    ),
-                  )
-                : undefined;
+              const serverPassword =
+                input.serverPassword?.trim() ||
+                (options?.resolveServerPassword &&
+                canUseDefaultOpenCodeServerPassword(provider, input.instanceId ?? undefined)
+                  ? yield* options.resolveServerPassword(provider).pipe(
+                      Effect.mapError(
+                        (cause) =>
+                          new ProviderAdapterRequestError({
+                            provider,
+                            method: cause.operation,
+                            detail: cause.issue,
+                            cause,
+                          }),
+                      ),
+                    )
+                  : undefined);
               const server = yield* openCodeRuntime
                 .connectToOpenCodeServer({
                   binaryPath: input.binaryPath?.trim() || adapterConfig.defaultBinaryPath,
                   cliSpec: adapterConfig.cliSpec,
                   cwd: input.cwd?.trim() || serverConfig.cwd,
+                  homeDir: serverConfig.homeDir,
+                  isolationRootDir: serverConfig.stateDir,
+                  ...(input.instanceId != null ? { instanceId: input.instanceId } : {}),
                   ...(serverUrl ? { serverUrl } : {}),
-                  ...(provider === "opencode" && input.experimentalWebSockets
-                    ? { experimentalWebSockets: true }
-                    : {}),
+                  ...(input.environment !== undefined ? { environment: input.environment } : {}),
+                  ...(input.experimentalWebSockets ? { experimentalWebSockets: true } : {}),
+                  ...(input.poolIsolationKey ? { poolIsolationKey: input.poolIsolationKey } : {}),
                 })
                 .pipe(Effect.mapError(toAdapterRequestError));
+              const clientServerPassword = serverPasswordForOpenCodeClient(server, serverPassword);
               const client = openCodeRuntime.createOpenCodeSdkClient({
                 baseUrl: server.url,
+                ...(server.external ? { external: true } : {}),
                 directory: input.cwd?.trim() || serverConfig.cwd,
                 cliSpec: adapterConfig.cliSpec,
-                ...(server.external && serverPassword ? { serverPassword } : {}),
+                ...(clientServerPassword ? { serverPassword: clientServerPassword } : {}),
               });
               return yield* fn({ client });
             }),
@@ -4469,8 +5992,14 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
 
       const withDiscoveryInventory = <A>(
         input: {
+          readonly instanceId?: string | null;
           readonly binaryPath?: string | null;
           readonly cwd?: string | null;
+          readonly serverUrl?: string | null;
+          readonly serverPassword?: string | null;
+          readonly experimentalWebSockets?: boolean;
+          readonly environment?: Readonly<Record<string, string>>;
+          readonly poolIsolationKey?: string;
         },
         fn: (input: {
           readonly client: OpencodeClient;
@@ -4481,7 +6010,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
         withDiscoveryClient(
           {
             ...input,
-            reuseAnyActiveContext: true,
+            reuseAnyActiveContext: input.poolIsolationKey === undefined,
           },
           ({ activeContext, client }) =>
             Effect.gen(function* () {
@@ -4497,6 +6026,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
               const credentialProviderIDs =
                 yield* openCodeRuntime.loadOpenCodeCredentialProviderIDs(
                   client,
+                  inventory.providerList,
                   adapterConfig.cliSpec,
                 );
               return yield* fn({
@@ -4509,62 +6039,99 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
 
       const listModels: NonNullable<OpenCodeAdapterShape["listModels"]> = (input) => {
         const binaryPath = input.binaryPath?.trim() || adapterConfig.defaultBinaryPath;
-        const freeOnlyProviderID = adapterConfig.provider === "kilo" ? "kilo" : undefined;
         return Effect.gen(function* () {
+          const external = Boolean(input.serverUrl?.trim());
+          let cliDiscoveryFailed = false;
           const cliModelsEffect = openCodeRuntime
             .listOpenCodeCliModels({
               binaryPath,
               cliSpec: adapterConfig.cliSpec,
+              homeDir: serverConfig.homeDir,
+              isolationRootDir: serverConfig.stateDir,
+              ...(input.instanceId !== undefined ? { instanceId: input.instanceId } : {}),
               ...(input.cwd ? { cwd: input.cwd } : {}),
+              ...(input.environment !== undefined ? { environment: input.environment } : {}),
             })
             .pipe(
-              Effect.catch((error) =>
-                Effect.logDebug(`${adapterConfig.displayName} CLI model discovery failed`, {
+              Effect.catch((error) => {
+                cliDiscoveryFailed = true;
+                return Effect.logDebug(`${adapterConfig.displayName} CLI model discovery failed`, {
                   binaryPath,
                   detail: openCodeRuntimeErrorDetail(error),
-                }).pipe(Effect.as([] as ReadonlyArray<OpenCodeCliModelDescriptor>)),
-              ),
+                }).pipe(Effect.as([] as ReadonlyArray<OpenCodeCliModelDescriptor>));
+              }),
             );
           const inventoryEffect = withDiscoveryInventory(
-            { binaryPath, ...(input.cwd ? { cwd: input.cwd } : {}) },
-            ({ inventory, credentialProviderIDs }) =>
+            {
+              ...(input.instanceId !== undefined ? { instanceId: input.instanceId } : {}),
+              binaryPath,
+              ...(input.cwd ? { cwd: input.cwd } : {}),
+              ...(input.serverUrl ? { serverUrl: input.serverUrl } : {}),
+              ...(input.serverPassword ? { serverPassword: input.serverPassword } : {}),
+              ...(input.experimentalWebSockets !== undefined
+                ? { experimentalWebSockets: input.experimentalWebSockets }
+                : {}),
+              ...(input.environment !== undefined ? { environment: input.environment } : {}),
+              ...(input.localConfigRevision !== undefined
+                ? { poolIsolationKey: `model-catalog:${input.localConfigRevision}` }
+                : {}),
+            },
+            ({ client, inventory, credentialProviderIDs }) =>
               Effect.succeed({
                 inventory,
                 credentialProviderIDs,
+                nativeV2: isOpenCodeV2Client(client),
               }),
           ).pipe(Effect.exit);
-          const [cliModels, inventoryExit] = yield* Effect.all([cliModelsEffect, inventoryEffect], {
-            concurrency: "unbounded",
-          });
+          const [cliModels, inventoryExit] = yield* external
+            ? inventoryEffect.pipe(
+                Effect.flatMap((inventoryExit) =>
+                  Exit.isSuccess(inventoryExit) && inventoryExit.value.nativeV2
+                    ? Effect.succeed([[], inventoryExit] as const)
+                    : cliModelsEffect.pipe(
+                        Effect.map((cliModels) => [cliModels, inventoryExit] as const),
+                      ),
+                ),
+              )
+            : Effect.all([cliModelsEffect, inventoryEffect], { concurrency: "unbounded" });
 
           if (Exit.isSuccess(inventoryExit)) {
-            const { inventory, credentialProviderIDs } = inventoryExit.value;
-            const preferredProviderIDs = new Set(
-              resolvePreferredOpenCodeModelProviders({
-                inventory,
-                credentialProviderIDs,
-              }).map((provider) => provider.id),
-            );
+            const { inventory, credentialProviderIDs, nativeV2 } = inventoryExit.value;
             const inventoryModels = flattenOpenCodeModels({
               inventory,
               credentialProviderIDs,
-              ...(freeOnlyProviderID ? { freeOnlyProviderID } : {}),
             });
-            const preferredCliModels = cliModels.filter((model) =>
-              preferredProviderIDs.has(model.providerID),
-            );
             const models = mergeOpenCodeCliModelDescriptors({
               inventory,
               models: inventoryModels,
-              cliModels: preferredCliModels.length > 0 ? preferredCliModels : cliModels,
-              ...(freeOnlyProviderID ? { freeOnlyProviderID } : {}),
+              cliModels,
             });
+            const inventoryByProvider = new Map(
+              inventory.providerList.all.map((provider) => [provider.id, provider.models]),
+            );
+            const missingConfiguredProviders = credentialProviderIDs.filter(
+              (providerID) => !inventoryByProvider.has(providerID),
+            );
+            const missingNativeModel =
+              nativeV2 &&
+              cliModels.some(
+                ({ providerID, modelID }) =>
+                  !Object.hasOwn(inventoryByProvider.get(providerID) ?? {}, modelID),
+              );
+            const inventoryMissing =
+              (nativeV2 && inventory.providerList.modelCatalogUnsettled === true) ||
+              (cliModels.length > 0 &&
+                (inventoryByProvider.size === 0 ||
+                  missingConfiguredProviders.length > 0 ||
+                  missingNativeModel));
             yield* Effect.logDebug(`${adapterConfig.displayName} model discovery resolved`, {
               binaryPath,
               connectedProviders: inventory.providerList.connected,
               inventoryModelCount: inventoryModels.length,
               cliModelCount: cliModels.length,
               modelCount: models.length,
+              inventoryMissing,
+              ...(missingConfiguredProviders.length > 0 ? { missingConfiguredProviders } : {}),
               sampleModels: models.slice(0, 12).map((model) => model.slug),
             });
             return {
@@ -4574,17 +6141,15 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                   ? adapterConfig.cliModelSource
                   : adapterConfig.fallbackModelSource,
               cached: false,
+              degraded: cliDiscoveryFailed || inventoryMissing,
             };
           }
 
-          // Keep OpenCode's authoritative CLI list usable even if the local server
-          // cannot start; otherwise the web picker falls back to one static model.
           if (cliModels.length > 0) {
             const models = mergeOpenCodeCliModelDescriptors({
               inventory: emptyOpenCodeModelInventory(),
               models: [],
               cliModels,
-              ...(freeOnlyProviderID ? { freeOnlyProviderID } : {}),
             });
             yield* Effect.logDebug(
               `${adapterConfig.displayName} model discovery resolved from CLI only`,
@@ -4599,6 +6164,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
               models,
               source: adapterConfig.cliModelSource,
               cached: false,
+              degraded: true,
             };
           }
 
@@ -4615,7 +6181,17 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
       const listAgents: NonNullable<OpenCodeAdapterShape["listAgents"]> = (input) => {
         const binaryPath = input.binaryPath?.trim() || adapterConfig.defaultBinaryPath;
         return withDiscoveryInventory(
-          { binaryPath, ...(input.cwd ? { cwd: input.cwd } : {}) },
+          {
+            ...(input.instanceId !== undefined ? { instanceId: input.instanceId } : {}),
+            binaryPath,
+            ...(input.cwd ? { cwd: input.cwd } : {}),
+            ...(input.serverUrl ? { serverUrl: input.serverUrl } : {}),
+            ...(input.serverPassword ? { serverPassword: input.serverPassword } : {}),
+            ...(input.experimentalWebSockets !== undefined
+              ? { experimentalWebSockets: input.experimentalWebSockets }
+              : {}),
+            ...(input.environment !== undefined ? { environment: input.environment } : {}),
+          },
           ({ inventory }) =>
             Effect.succeed({
               agents: flattenOpenCodeAgents(inventory.agents),
@@ -4628,12 +6204,15 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
       const listCommands: NonNullable<OpenCodeAdapterShape["listCommands"]> = (input) => {
         const discoveryInput = {
           ...(input.threadId !== undefined ? { threadId: input.threadId } : {}),
+          ...(input.instanceId !== undefined ? { instanceId: input.instanceId } : {}),
           ...(input.binaryPath !== undefined ? { binaryPath: input.binaryPath } : {}),
           cwd: input.cwd,
           ...(input.serverUrl !== undefined ? { serverUrl: input.serverUrl } : {}),
+          ...(input.serverPassword !== undefined ? { serverPassword: input.serverPassword } : {}),
           ...(input.experimentalWebSockets !== undefined
             ? { experimentalWebSockets: input.experimentalWebSockets }
             : {}),
+          ...(input.environment !== undefined ? { environment: input.environment } : {}),
         };
 
         return withDiscoveryClient(discoveryInput, ({ client }) =>
@@ -4667,7 +6246,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           provider,
           supportsSkillMentions: false,
           supportsSkillDiscovery: false,
-          supportsNativeSlashCommandDiscovery: provider === "opencode",
+          supportsNativeSlashCommandDiscovery: true,
           supportsPluginMentions: false,
           supportsPluginDiscovery: false,
           supportsRuntimeModelList: true,
@@ -4675,25 +6254,26 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           supportsThreadImport: true,
         } satisfies ProviderComposerCapabilities);
 
-      const stopAll: OpenCodeAdapterShape["stopAll"] = () =>
-        Effect.gen(function* () {
-          const contexts = [...sessions.values()];
-          sessions.clear();
-          yield* Effect.forEach(
-            contexts,
-            (context) => Effect.ignoreCause(stopOpenCodeContext(context)),
-            { concurrency: "unbounded", discard: true },
-          );
-        });
+      const didResumeSession: NonNullable<OpenCodeAdapterShape["didResumeSession"]> = (
+        input,
+        session,
+      ) => {
+        const requestedSessionId = extractResumeSessionId(input.resumeCursor);
+        return (
+          requestedSessionId !== undefined &&
+          extractResumeSessionId(session.resumeCursor) === requestedSessionId
+        );
+      };
 
       return {
         provider,
         capabilities: {
           sessionModelSwitch: "in-session",
           supportsRuntimeModelList: true,
-          supportsNativeSlashCommandDiscovery: provider === "opencode",
+          supportsNativeSlashCommandDiscovery: true,
         },
         startSession,
+        didResumeSession,
         sendTurn,
         interruptTurn,
         respondToRequest,
@@ -4701,19 +6281,18 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
         stopSession,
         listSessions,
         hasSession,
+        hasRetainedSession: (threadId) => Effect.sync(() => sessions.has(threadId)),
         readThread,
         readExternalThread,
         rollbackThread,
         compactThread,
         forkThread,
-        stopAll,
+        stopAll: stopAllOpenCodeSessions,
         listModels,
         listAgents,
-        ...(provider === "opencode" ? { listCommands } : {}),
+        listCommands,
         getComposerCapabilities,
-        get streamEvents() {
-          return Stream.fromQueue(runtimeEvents);
-        },
+        ...freshMappedRuntimeEvents(Stream.fromQueue(runtimeEvents), "opencode.sdk.event"),
       } as OpenCodeAdapterShape;
     }),
   ).pipe(
@@ -4723,21 +6302,3 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
     Layer.provide(NodeServices.layer),
   );
 }
-
-export const OpenCodeAdapterLive = makeOpenCodeAdapterLive();
-
-export function makeKiloAdapterLive(options?: Omit<OpenCodeAdapterLiveOptions, "adapterConfig">) {
-  const kiloOpenCodeCompatibleLayer = makeOpenCodeAdapterLive({
-    ...options,
-    adapterConfig: KILO_ADAPTER_CONFIG,
-  });
-  return Layer.effect(
-    KiloAdapter,
-    Effect.gen(function* () {
-      const adapter = yield* OpenCodeAdapter;
-      return adapter as unknown as KiloAdapterShape;
-    }),
-  ).pipe(Layer.provide(kiloOpenCodeCompatibleLayer));
-}
-
-export const KiloAdapterLive = makeKiloAdapterLive();

@@ -1,6 +1,4 @@
-// FILE: useComposerImageIntake.ts
-// Purpose: Serializes image preparation, exposes pending UI state, and cancels stale draft work.
-// Layer: Web composer hook
+import { t } from "~/i18n";
 
 import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS, type ThreadId } from "@synara/contracts";
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
@@ -11,7 +9,7 @@ import {
   type ComposerImageBuildResult,
 } from "../lib/composerSend";
 
-const ATTACHMENT_LIMIT_ERROR = `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} references per message.`;
+const ATTACHMENT_LIMIT_ERROR = "You can attach up to {{value0}} references per message.";
 
 function revokePreparedImages(images: readonly ComposerImageAttachment[]): void {
   if (typeof URL === "undefined") return;
@@ -37,6 +35,8 @@ export class ComposerImageIntakeQueue {
   readonly #listeners = new Set<() => void>();
   #generation = 0;
   #pendingCount = 0;
+  #failureCount = 0;
+  #batchFailureCount: number | null = null;
   #tail: Promise<void> = Promise.resolve();
   #disposed = false;
 
@@ -50,6 +50,7 @@ export class ComposerImageIntakeQueue {
   enqueue(job: ComposerImageIntakeJob): Promise<void> {
     if (this.#disposed || job.files.length === 0) return Promise.resolve();
     const generation = this.#generation;
+    if (this.#pendingCount === 0) this.#batchFailureCount = this.#failureCount;
     this.#setPendingCount(this.#pendingCount + job.files.length);
     const prepareFiles = job.prepareFiles ?? prepareComposerImageAttachmentsFromFiles;
     const task = this.#tail
@@ -68,31 +69,50 @@ export class ComposerImageIntakeQueue {
         const rejectedAtCapacity =
           acceptedCount < result.images.length &&
           job.existingAttachmentCount() >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS;
-        const error = rejectedAtCapacity ? ATTACHMENT_LIMIT_ERROR : result.error;
-        job.onError(error);
+        const error = rejectedAtCapacity
+          ? t(ATTACHMENT_LIMIT_ERROR, { value0: PROVIDER_SEND_TURN_MAX_ATTACHMENTS })
+          : result.error;
+        if (error !== null) this.#failureCount += 1;
+        if (error !== null || this.#failureCount === this.#batchFailureCount) job.onError(error);
       })
       .catch((cause) => {
         if (this.#isStale(generation)) return;
-        job.onError(cause instanceof Error ? cause.message : "Synara could not prepare image.");
+        this.#failureCount += 1;
+        job.onError(
+          cause instanceof Error ? cause.message : t("common:synaraCouldNotPrepareImage"),
+        );
       })
-      .finally(() => this.#setPendingCount(Math.max(0, this.#pendingCount - job.files.length)));
+      .finally(() => {
+        if (this.#isStale(generation)) return;
+        this.#setPendingCount(Math.max(0, this.#pendingCount - job.files.length));
+      });
     this.#tail = task;
     return task;
   }
 
-  async waitForPending(): Promise<void> {
+  async waitForPending(): Promise<boolean> {
+    const generation = this.#generation;
+    const failureCount = this.#batchFailureCount ?? this.#failureCount;
     while (this.#pendingCount > 0) {
       const tail = this.#tail;
       await tail.catch(() => undefined);
-      if (tail === this.#tail && this.#pendingCount === 0) return;
+      if (tail === this.#tail && this.#pendingCount === 0) break;
     }
+    if (!this.#isStale(generation) && this.#pendingCount === 0) this.#batchFailureCount = null;
+    return !this.#isStale(generation) && this.#failureCount === failureCount;
+  }
+
+  activate(): void {
+    this.#disposed = false;
   }
 
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
     this.#generation += 1;
-    this.#listeners.clear();
+    this.#batchFailureCount = null;
+    this.#tail = Promise.resolve();
+    this.#setPendingCount(0);
   }
 
   #isStale(generation: number): boolean {
@@ -113,7 +133,11 @@ export function useComposerImageIntake(input: {
   readonly onError: (error: string | null) => void;
 }) {
   const queue = useMemo(() => new ComposerImageIntakeQueue(), [input.threadId]);
-  useEffect(() => () => queue.dispose(), [queue]);
+  useEffect(() => {
+    // StrictMode replays effect cleanup/setup with the same memoized queue; reactivate while keeping earlier-lifetime preparations stale.
+    queue.activate();
+    return () => queue.dispose();
+  }, [queue]);
   const pendingCount = useSyncExternalStore(
     queue.subscribe,
     queue.pendingCount,

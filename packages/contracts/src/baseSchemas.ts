@@ -3,12 +3,12 @@ import { Schema } from "effect";
 export const TrimmedString = Schema.Trim;
 export const TrimmedNonEmptyString = TrimmedString.check(Schema.isNonEmpty());
 
+export const boundedTrimmedNonEmptyString = (maxLength: number) =>
+  TrimmedNonEmptyString.check(Schema.isMaxLength(maxLength));
+
 export const NonNegativeInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 export const PositiveInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
 
-// Shared schema for child-process environment overrides (terminals, dev servers).
-// Keys follow POSIX env-name rules; values and total size are capped to keep
-// requests bounded. Extracted here so terminal and project contracts stay in sync.
 const ProcessEnvKey = Schema.String.check(Schema.isPattern(/^[A-Za-z_][A-Za-z0-9_]*$/)).check(
   Schema.isMaxLength(128),
 );
@@ -21,9 +21,6 @@ export type ProcessEnvRecord = typeof ProcessEnvRecord.Type;
 export const IsoDateTime = Schema.String;
 export type IsoDateTime = typeof IsoDateTime.Type;
 
-/**
- * Construct a branded identifier. Enforces non-empty trimmed strings
- */
 const makeEntityId = <Brand extends string>(brand: Brand) =>
   TrimmedNonEmptyString.pipe(Schema.brand(brand));
 
@@ -43,14 +40,28 @@ export const EventId = makeEntityId("EventId");
 export type EventId = typeof EventId.Type;
 export const MessageId = makeEntityId("MessageId");
 export type MessageId = typeof MessageId.Type;
-export const ThreadMarkerId = makeEntityId("ThreadMarkerId");
-export type ThreadMarkerId = typeof ThreadMarkerId.Type;
 export const AutomationId = makeEntityId("AutomationId");
 export type AutomationId = typeof AutomationId.Type;
 export const AutomationRunId = makeEntityId("AutomationRunId");
 export type AutomationRunId = typeof AutomationRunId.Type;
+export const TodoId = makeEntityId("TodoId");
+export type TodoId = typeof TodoId.Type;
 export const TurnId = makeEntityId("TurnId");
 export type TurnId = typeof TurnId.Type;
+export const ProjectGoalId = makeEntityId("ProjectGoalId");
+export type ProjectGoalId = typeof ProjectGoalId.Type;
+export const ProjectTaskId = makeEntityId("ProjectTaskId");
+export type ProjectTaskId = typeof ProjectTaskId.Type;
+export const ProjectTaskAttemptId = makeEntityId("ProjectTaskAttemptId");
+export type ProjectTaskAttemptId = typeof ProjectTaskAttemptId.Type;
+export const ProjectEvidenceId = makeEntityId("ProjectEvidenceId");
+export type ProjectEvidenceId = typeof ProjectEvidenceId.Type;
+export const ProjectDocumentRevisionId = makeEntityId("ProjectDocumentRevisionId");
+export type ProjectDocumentRevisionId = typeof ProjectDocumentRevisionId.Type;
+export const ProjectActivityId = makeEntityId("ProjectActivityId");
+export type ProjectActivityId = typeof ProjectActivityId.Type;
+export const ProjectInboxEventId = makeEntityId("ProjectInboxEventId");
+export type ProjectInboxEventId = typeof ProjectInboxEventId.Type;
 
 export const ProviderItemId = makeEntityId("ProviderItemId");
 export type ProviderItemId = typeof ProviderItemId.Type;

@@ -18,12 +18,14 @@ import { ExternalMcpGateway } from "./Services/ExternalMcpGateway.ts";
 import { ExternalMcpService } from "./Services/ExternalMcpService.ts";
 import { verifyExternalMcpTransportCredential } from "./credentialVerification.ts";
 import { makeExternalMcpExecutionAdmission } from "./executionAdmission.ts";
-import { computeExternalMcpRuntimeProof, externalMcpRuntimeSecret } from "./runtimeProof.ts";
+import {
+  computeExternalMcpRuntimeProof,
+  EXTERNAL_MCP_RUNTIME_CHALLENGE_HEADER,
+  externalMcpRuntimeSecret,
+} from "./runtimeProof.ts";
 
 export const EXTERNAL_MCP_PATH = "/mcp/external";
-// A maximal 100k-character prompt still fits when every character needs JSON
-// escaping. Larger JSON-RPC batches receive 413 instead of consuming memory
-// without bound; only a small number of authenticated bodies may buffer at once.
+// A 100k-character prompt fits even when every character needs JSON escaping; larger batches get 413 so memory stays bounded.
 export const EXTERNAL_MCP_MAX_BODY_BYTES = 1024 * 1024;
 export const EXTERNAL_MCP_BODY_READ_TIMEOUT_MS = 10_000;
 const EXTERNAL_MCP_BODY_BUFFER_SLOTS = 4;
@@ -322,8 +324,10 @@ const runtimeChallenge = HttpRouter.add(
   "POST",
   "/api/mcp/external/runtime-challenge",
   Effect.gen(function* () {
-    if (!(yield* localExternalMcpEnabled)) return disabledResponse();
-    const input = yield* decodeRuntimeChallenge(yield* readManagementBody).pipe(
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const input = yield* decodeRuntimeChallenge({
+      nonce: request.headers[EXTERNAL_MCP_RUNTIME_CHALLENGE_HEADER],
+    }).pipe(
       Effect.mapError(() => ({ message: "Invalid runtime challenge.", status: 400 as const })),
     );
     return HttpServerResponse.jsonUnsafe({

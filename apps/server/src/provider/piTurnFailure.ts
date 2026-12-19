@@ -4,6 +4,8 @@ const PI_INTERRUPTION_MARKERS = [
   "aborterror",
   "interrupted by user",
   "user aborted",
+  "retry cancelled",
+  "retry canceled",
 ] as const;
 
 interface PiTurnFailureClassification {

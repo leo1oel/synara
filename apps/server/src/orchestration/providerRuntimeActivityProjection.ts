@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   ApprovalRequestId,
   EventId,
@@ -7,32 +8,32 @@ import {
   ThreadId,
   TurnId,
 } from "@synara/contracts";
+import { CODEX_STDERR_NATIVE_EVENT_TYPE } from "@synara/shared/codexStderr";
 import { nonEmptyTrimmed } from "@synara/shared/text";
+import { sanitizeUserFacingErrorMessage } from "@synara/shared/errorMessages";
+import { providerRuntimeCommandProgressKey } from "./providerRuntimeProgressCoalescing.ts";
+
+import {
+  isSensitiveKey,
+  REDACTED_SENSITIVE_VALUE,
+  redactSensitiveJsonFields,
+} from "../sensitiveKeys.ts";
+import {
+  sanitizeUnmappedProviderData,
+  sanitizeUnmappedProviderDetail,
+} from "../provider/unmappedProviderEvents.ts";
 
 const MAX_ACTIVITY_DATA_JSON_CHARS = 16_000;
 const MAX_ACTIVITY_DATA_STRING_CHARS = 2_000;
+const MAX_REASONING_DETAIL_CHARS = 8_000;
 const MAX_ACTIVITY_DATA_ARRAY_ITEMS = 24;
 const MAX_ACTIVITY_DATA_OBJECT_KEYS = 64;
+const MAX_INLINE_ACTIVITY_FINGERPRINT_CHARS = 1_024;
 const ACTIVITY_DATA_TRUNCATION_MARKER = "__synaraTruncated";
 
 type ActivityPayload = OrchestrationThreadActivity["payload"];
 
-/**
- * Project a value onto exactly what `Schema.Json` admits: `null`, finite numbers,
- * booleans, strings, arrays and records of the same.
- *
- * Activity payloads splice in raw provider values - `Schema.Unknown` payload
- * fields, rate-limit blobs, usage records, workflow snapshots - that are built in
- * adapter code and never decoded. Those can carry explicitly-present `undefined`
- * members, bigints, functions, symbols, non-finite numbers or cycles, and any one
- * of them makes the enclosing `thread.activity.append` command fail its own schema.
- *
- * Primitive, array and object-member semantics match `JSON.stringify`
- * (undefined/function/symbol members dropped from objects and nulled inside
- * arrays, non-finite numbers nulled), Dates keep their JSON timestamp, and bigint
- * plus cycle handling matches {@link stringifyJsonLike}. Already-safe values are
- * returned by reference: a payload built from literals is walked but never copied.
- */
+/** Raw provider values can hold undefined, bigints or cycles that fail Schema.Json; project them like JSON.stringify. */
 function jsonSafeValue(value: unknown, ancestors: Set<object>): unknown {
   if (value === null || typeof value === "boolean" || typeof value === "string") {
     return value;
@@ -44,7 +45,6 @@ function jsonSafeValue(value: unknown, ancestors: Set<object>): unknown {
     return value.toString();
   }
   if (typeof value !== "object") {
-    // undefined, function, symbol: no JSON representation at all.
     return undefined;
   }
   if (ancestors.has(value)) {
@@ -60,8 +60,6 @@ function jsonSafeValue(value: unknown, ancestors: Set<object>): unknown {
       const retained: unknown[] = new Array<unknown>(value.length);
       for (let index = 0; index < value.length; index += 1) {
         const entry = value[index];
-        // Array positions are meaningful: an unrepresentable entry becomes null
-        // rather than shifting everything after it.
         const safe = jsonSafeValue(entry, ancestors) ?? null;
         changed ||= !Object.is(safe, entry);
         retained[index] = safe;
@@ -81,8 +79,6 @@ function jsonSafeValue(value: unknown, ancestors: Set<object>): unknown {
       changed ||= !Object.is(safe, entry);
       retained[key] = safe;
     }
-    // Class instances, Dates, Maps, typed arrays, and other exotic objects are
-    // not Schema.Json even when their enumerable entries happen to be safe.
     return changed || !canReuseObject ? retained : value;
   } finally {
     ancestors.delete(value);
@@ -94,8 +90,7 @@ function toActivityPayload(payload: unknown): ActivityPayload {
 }
 
 function toTurnId(value: TurnId | string | undefined): TurnId | undefined {
-  // A blank runtime turn id means "no turn", not a turn named "". Trimming here
-  // is not cosmetic: `TurnId.makeUnsafe` throws on both blank and untrimmed input.
+  // Trim and drop blank turn ids: TurnId.makeUnsafe throws on blank and untrimmed input.
   const trimmed = value === undefined ? undefined : nonEmptyTrimmed(String(value));
   return trimmed === undefined ? undefined : TurnId.makeUnsafe(trimmed);
 }
@@ -104,7 +99,33 @@ function truncateDetail(value: string, limit = 180): string {
   return value.length > limit ? `${value.slice(0, limit - 3)}...` : value;
 }
 
-function stringifyJsonLike(value: unknown): string {
+function isPlainJsonTree(value: unknown, seen: Set<object>): boolean {
+  if (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "boolean" ||
+    (typeof value === "number" && Number.isFinite(value))
+  ) {
+    return true;
+  }
+  if (typeof value !== "object") {
+    return false;
+  }
+  if (seen.has(value)) {
+    return false;
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.every((entry) => isPlainJsonTree(entry, seen));
+  }
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) {
+    return false;
+  }
+  return Object.values(value).every((entry) => isPlainJsonTree(entry, seen));
+}
+
+function stringifyJsonLikeFallback(value: unknown): string {
   const seen = new WeakSet<object>();
   return (
     JSON.stringify(value, (_key, entry) => {
@@ -123,6 +144,21 @@ function stringifyJsonLike(value: unknown): string {
       return entry;
     }) ?? "null"
   );
+}
+
+function serializeJsonLike(value: unknown): {
+  readonly text: string;
+  readonly plain: boolean;
+} {
+  const plain = isPlainJsonTree(value, new Set<object>());
+  return {
+    text: plain ? (JSON.stringify(value) ?? "null") : stringifyJsonLikeFallback(value),
+    plain,
+  };
+}
+
+function stringifyJsonLike(value: unknown): string {
+  return serializeJsonLike(value).text;
 }
 
 function truncateJsonString(value: string, limit: number): string {
@@ -223,16 +259,10 @@ function truncateJsonValue(
     return String(value);
   }
 
-  const entries = Object.entries(value)
-    .filter(
-      ([, entry]) =>
-        entry !== undefined && typeof entry !== "function" && typeof entry !== "symbol",
-    )
-    .toSorted((left, right) => {
-      const byRank = activityPayloadKeyRank(left[0]) - activityPayloadKeyRank(right[0]);
-      return byRank !== 0 ? byRank : left[0].localeCompare(right[0]);
-    });
-  const retainedEntries = entries.slice(0, options.objectKeys);
+  const entries = Object.entries(value).filter(
+    ([, entry]) => entry !== undefined && typeof entry !== "function" && typeof entry !== "symbol",
+  );
+  const retainedEntries = selectLeadingActivityPayloadEntries(entries, options.objectKeys);
   const result: Record<string, unknown> = {};
   for (const [key, entry] of retainedEntries) {
     result[key] = truncateJsonValue(entry, { ...options, depth: options.depth - 1 });
@@ -245,9 +275,10 @@ function truncateJsonValue(
 }
 
 function boundActivityData(value: unknown): unknown {
-  const serialized = stringifyJsonLike(value);
+  const serialization = serializeJsonLike(value);
+  const serialized = serialization.text;
   if (serialized.length <= MAX_ACTIVITY_DATA_JSON_CHARS) {
-    return JSON.parse(serialized);
+    return serialization.plain ? value : JSON.parse(serialized);
   }
 
   const withTruncationMetadata = (bounded: unknown): Record<string, unknown> => {
@@ -287,9 +318,36 @@ function boundActivityData(value: unknown): unknown {
     : hardFallback();
 }
 
-// Tool payloads power the timeline, but they must stay small enough for snapshots.
 function activityDataField(data: unknown): { readonly data?: unknown } {
   return data === undefined ? {} : { data: boundActivityData(data) };
+}
+
+// Image snapshots (see provider/toolResultImages.ts) ride on the payload's top level:
+// inside `data` they would compete with the raw tool result for the size bound and
+// could be truncated away, taking the transcript's thumbnail with them.
+const MAX_ACTIVITY_TOOL_IMAGES = 8;
+
+function toolLifecycleDataFields(data: unknown): {
+  readonly data?: unknown;
+  readonly toolImages?: ReadonlyArray<{ path: string; mimeType: string; byteLength: number }>;
+} {
+  if (!isJsonObject(data) || !Array.isArray(data.toolImages)) return activityDataField(data);
+  const { toolImages: rawToolImages, ...rest } = data;
+  const toolImages = (rawToolImages as unknown[])
+    .flatMap((entry) =>
+      isJsonObject(entry) &&
+      typeof entry.path === "string" &&
+      entry.path.length > 0 &&
+      typeof entry.mimeType === "string" &&
+      typeof entry.byteLength === "number"
+        ? [{ path: entry.path, mimeType: entry.mimeType, byteLength: entry.byteLength }]
+        : [],
+    )
+    .slice(0, MAX_ACTIVITY_TOOL_IMAGES);
+  return {
+    ...activityDataField(rest),
+    ...(toolImages.length > 0 ? { toolImages } : {}),
+  };
 }
 
 // Keep MCP progress payloads available to the web timeline so it can render the specific tool call.
@@ -299,7 +357,9 @@ function buildToolProgressActivityPayload(
   return toActivityPayload({
     itemType: "mcp_tool_call" as const,
     title: "MCP tool call",
-    ...(event.payload.summary ? { detail: truncateDetail(event.payload.summary) } : {}),
+    ...(event.payload.summary
+      ? { detail: truncateDetail(event.payload.summary, MAX_ACTIVITY_DATA_STRING_CHARS) }
+      : {}),
     data: {
       ...(event.payload.toolUseId ? { toolUseId: event.payload.toolUseId } : {}),
       ...(event.payload.toolName ? { toolName: event.payload.toolName } : {}),
@@ -335,13 +395,26 @@ function buildContextWindowActivityPayload(
   const hasPercentUsage =
     typeof usage.usedPercent === "number" && Number.isFinite(usage.usedPercent);
   const hasKnownWindow = typeof usage.maxTokens === "number" && Number.isFinite(usage.maxTokens);
-  if (!hasTokenUsage && !hasPercentUsage && !hasKnownWindow) {
+  const hasProcessedTokens =
+    typeof usage.totalProcessedTokens === "number" &&
+    Number.isFinite(usage.totalProcessedTokens) &&
+    usage.totalProcessedTokens > 0;
+  if (!hasTokenUsage && !hasPercentUsage && !hasKnownWindow && !hasProcessedTokens) {
     return undefined;
   }
-  // Stamp the emitting provider so token stats can attribute usage to the
-  // provider that actually processed the turn, not the thread's persisted
-  // model selection (which can drift, e.g. across future per-turn providers).
-  return toActivityPayload({ ...usage, provider: event.provider });
+  // Stamp the emitting provider so token stats credit the one that processed the turn, not a drifting model selection.
+  const providerThreadId = event.providerRefs?.providerThreadId;
+  const usageSessionId =
+    providerThreadId === undefined
+      ? undefined
+      : event.provider === "cursor" || event.provider === "codex"
+        ? providerThreadId
+        : `${providerThreadId}${event.lifecycleGeneration ? `:${event.lifecycleGeneration}` : ""}`;
+  return toActivityPayload({
+    ...usage,
+    provider: event.provider,
+    ...(usageSessionId !== undefined ? { usageSessionId } : {}),
+  });
 }
 
 function asPositiveFiniteNumber(value: unknown): number | undefined {
@@ -349,15 +422,15 @@ function asPositiveFiniteNumber(value: unknown): number | undefined {
 }
 
 interface CompactModelUsage {
+  readonly costUSD?: number;
+  readonly cacheReadInputTokens?: number;
+  readonly cacheCreationInputTokens?: number;
   readonly inputTokens: number;
   readonly outputTokens: number;
   readonly totalTokens: number;
 }
 
-// Claude's SDK reports a per-model token breakdown on the turn result (subagent
-// models included). Persist a compact copy on the turn.completed activity so
-// token stats can attribute multi-model turns exactly; cache reads/writes fold
-// into inputTokens, matching how the adapters build context-window snapshots.
+// Claude reports per-model usage including subagents; keep a compact copy on turn.completed with cache tokens folded into inputTokens.
 function compactTurnModelUsage(
   modelUsage: Record<string, unknown> | undefined,
 ): Record<string, CompactModelUsage> | undefined {
@@ -379,12 +452,31 @@ function compactTurnModelUsage(
     if (totalTokens <= 0) {
       continue;
     }
-    compact[model] = { inputTokens, outputTokens, totalTokens };
+    const cacheReadInputTokens = usage.cacheReadInputTokens;
+    const cacheCreationInputTokens = usage.cacheCreationInputTokens;
+    const costUSD = usage.costUSD;
+    compact[model] = {
+      ...(typeof costUSD === "number" && Number.isFinite(costUSD) && costUSD >= 0
+        ? { costUSD }
+        : {}),
+      inputTokens,
+      outputTokens,
+      totalTokens,
+      ...(typeof cacheReadInputTokens === "number" &&
+      Number.isFinite(cacheReadInputTokens) &&
+      cacheReadInputTokens >= 0
+        ? { cacheReadInputTokens }
+        : {}),
+      ...(typeof cacheCreationInputTokens === "number" &&
+      Number.isFinite(cacheCreationInputTokens) &&
+      cacheCreationInputTokens >= 0
+        ? { cacheCreationInputTokens }
+        : {}),
+    };
   }
   return Object.keys(compact).length > 0 ? compact : undefined;
 }
 
-// Convert session-configured Claude window labels into the max-token shape the web meter uses.
 function buildConfiguredContextWindowPayload(
   event: ProviderRuntimeEvent,
 ): ActivityPayload | undefined {
@@ -398,7 +490,13 @@ function buildConfiguredContextWindowPayload(
   const configuredWindow = asString(configuredWindowValue)?.trim().toLowerCase();
   const maxTokens =
     asPositiveFiniteNumber(configuredWindowValue) ??
-    (configuredWindow === "1m" ? 1_000_000 : configuredWindow === "200k" ? 200_000 : undefined);
+    (configuredWindow === "1m"
+      ? 1_000_000
+      : configuredWindow === "400k"
+        ? 400_000
+        : configuredWindow === "200k"
+          ? 200_000
+          : undefined);
   if (maxTokens === undefined) {
     const explicitlyCleared =
       (autoCompactWindow === null &&
@@ -410,6 +508,20 @@ function buildConfiguredContextWindowPayload(
     maxTokens,
     ...(configuredWindow ? { contextWindow: configuredWindow } : {}),
   });
+}
+
+// Claude Code reports whether fast mode actually serves requests; the requested option cannot show the account refused it.
+function buildFastModeStatePayload(event: ProviderRuntimeEvent): ActivityPayload | undefined {
+  if (event.type !== "session.configured") {
+    return undefined;
+  }
+  const config = asObject(event.payload.config);
+  const state = asString(config?.fast_mode_state);
+  if (state !== "on" && state !== "off" && state !== "cooldown") {
+    return undefined;
+  }
+  const disabledReason = asString(config?.fast_mode_disabled_reason);
+  return toActivityPayload({ state, ...(disabledReason ? { disabledReason } : {}) });
 }
 
 export function runtimePayloadRecord(
@@ -430,11 +542,13 @@ export function runtimeTurnState(
 
 function requestKindFromCanonicalRequestType(
   requestType: string | undefined,
-): "command" | "file-read" | "file-change" | "permissions" | undefined {
+): "command" | "file-read" | "file-change" | "permissions" | "tool" | undefined {
   if (requestType === "command_execution_approval" || requestType === "exec_command_approval")
     return "command";
   if (requestType === "file_read_approval") return "file-read";
   if (requestType === "permissions_approval") return "permissions";
+  if (requestType === "tool_approval") return "tool";
+  if (requestType === "dynamic_tool_call") return "tool";
   return requestType === "file_change_approval" || requestType === "apply_patch_approval"
     ? "file-change"
     : undefined;
@@ -462,24 +576,113 @@ function sessionApprovalAvailable(
     : undefined;
 }
 
+function toolParamsDisplayFromToolInput(
+  input: Record<string, unknown> | undefined,
+): ReadonlyArray<{ readonly name: string; readonly value: unknown }> | undefined {
+  if (!input) {
+    return undefined;
+  }
+  const entries = Object.entries(input).map(([name, value]) => ({ name, value }));
+  return entries.length > 0 ? entries : undefined;
+}
+
+// Stringify to one compact line per parameter; approval cards persist, so redact credential-named params and nested credentials.
+function toolParamDisplayValue(names: ReadonlyArray<string | undefined>, value: unknown): string {
+  if (names.some((name) => name !== undefined && isSensitiveKey(name))) {
+    return REDACTED_SENSITIVE_VALUE;
+  }
+  if (typeof value === "string") {
+    return redactStructuredToolParamString(value);
+  }
+  return safeStringifyToolParamValue(value) ?? String(value);
+}
+
+function redactStructuredToolParamString(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+    return value;
+  }
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (parsed === null || typeof parsed !== "object") {
+      return value;
+    }
+    let redacted = false;
+    const serialized = JSON.stringify(parsed, (key, entry: unknown) => {
+      if (isSensitiveKey(key)) {
+        redacted = true;
+      }
+      return redactSensitiveJsonFields(key, entry);
+    });
+    return redacted ? serialized : value;
+  } catch {
+    return value;
+  }
+}
+
+function safeStringifyToolParamValue(value: unknown): string | undefined {
+  try {
+    return JSON.stringify(value, redactSensitiveJsonFields);
+  } catch {
+    return undefined;
+  }
+}
+
+function requestedMcpToolCallPresentation(
+  event: Extract<ProviderRuntimeEvent, { type: "request.opened" }>,
+): { title?: string; toolName?: string; toolParamsDisplay?: unknown } {
+  if (
+    event.payload.requestType !== "tool_approval" &&
+    event.payload.requestType !== "dynamic_tool_call"
+  ) {
+    return {};
+  }
+  const args = asObject(event.payload.args);
+  // Codex ships presentation through MCP elicitation `_meta`; Claude's canUseTool
+  // request carries the tool name and the raw tool input instead.
+  const metadata = asObject(args?._meta);
+  const title = asString(metadata?.tool_title);
+  const toolName = asString(metadata?.tool_name) ?? asString(args?.toolName);
+  const rawParams = Array.isArray(metadata?.tool_params_display)
+    ? metadata.tool_params_display
+    : toolParamsDisplayFromToolInput(asObject(args?.input));
+  const toolParamsDisplay = rawParams?.slice(0, 12).map((entry) => {
+    const row = asObject(entry);
+    const name = asString(row?.name);
+    const displayName = asString(row?.display_name);
+    return {
+      ...(displayName ? { display_name: truncateJsonString(displayName, 128) } : {}),
+      name: truncateJsonString(name ?? "argument", 128),
+      value: truncateJsonString(toolParamDisplayValue([name, displayName], row?.value), 900),
+    };
+  });
+  return {
+    ...(title ? { title: truncateJsonString(title, 128) } : {}),
+    ...(toolName ? { toolName } : {}),
+    ...(toolParamsDisplay !== undefined ? { toolParamsDisplay } : {}),
+  };
+}
+
 export function projectProviderRuntimeActivities(
   event: ProviderRuntimeEvent,
+  sessionSequence?: number,
 ): ReadonlyArray<OrchestrationThreadActivity> {
-  const maybeSequence = (() => {
-    const sequence = (event as ProviderRuntimeEvent & { sessionSequence?: number }).sessionSequence;
-    // Activity `sequence` is a NonNegativeInt. A fractional or negative runtime
-    // counter has to be dropped: carrying it invalidates the whole command.
-    return typeof sequence === "number" && Number.isInteger(sequence) && sequence >= 0
-      ? { sequence }
+  const maybeSequence =
+    typeof sessionSequence === "number" && Number.isInteger(sessionSequence) && sessionSequence >= 0
+      ? { sequence: sessionSequence }
       : {};
-  })();
-  // Codex and Antigravity only render completed reasoning items with a readable summary.
-  // Empty starts/completions are private/encrypted reasoning boundaries, not
-  // transcript rows. Waiting for the authoritative completion also avoids
-  // per-token activity writes and transcript height churn.
+  const commandProgressKey = providerRuntimeCommandProgressKey(event);
+  const commandProgressId = commandProgressKey
+    ? EventId.makeUnsafe(`provider-command-progress:${commandProgressKey}`)
+    : event.eventId;
+  // Claude previews are coalesced by ingestion; other providers publish readable reasoning only at completion.
   if (
-    (event.provider === "codex" || event.provider === "antigravity") &&
-    event.type === "item.completed" &&
+    (((event.provider === "codex" ||
+      event.provider === "antigravity" ||
+      event.provider === "opencode") &&
+      event.type === "item.completed") ||
+      (event.provider === "claudeAgent" &&
+        (event.type === "item.updated" || event.type === "item.completed"))) &&
     event.payload.itemType === "reasoning" &&
     event.itemId !== undefined &&
     readableReasoningDetail(event.payload.detail) !== undefined
@@ -495,7 +698,12 @@ export function projectProviderRuntimeActivities(
         summary: "Reasoning trace",
         payload: toActivityPayload({
           ...(event.payload.status ? { status: event.payload.status } : {}),
-          detail: truncateDetail(reasoningDetail, MAX_ACTIVITY_DATA_STRING_CHARS),
+          detail: truncateDetail(
+            reasoningDetail,
+            event.provider === "claudeAgent"
+              ? MAX_REASONING_DETAIL_CHARS
+              : MAX_ACTIVITY_DATA_STRING_CHARS,
+          ),
           data: { toolCallId: reasoningItemId },
         }),
         turnId: toTurnId(event.turnId) ?? null,
@@ -506,21 +714,36 @@ export function projectProviderRuntimeActivities(
   switch (event.type) {
     case "session.configured": {
       const payload = buildConfiguredContextWindowPayload(event);
-      if (!payload) {
-        return [];
-      }
-
+      const fastModePayload = buildFastModeStatePayload(event);
       return [
-        {
-          id: event.eventId,
-          createdAt: event.createdAt,
-          tone: "info",
-          kind: "context-window.configured",
-          summary: "Context window configured",
-          payload,
-          turnId: toTurnId(event.turnId) ?? null,
-          ...maybeSequence,
-        },
+        ...(payload
+          ? [
+              {
+                id: event.eventId,
+                createdAt: event.createdAt,
+                tone: "info" as const,
+                kind: "context-window.configured",
+                summary: "Context window configured",
+                payload,
+                turnId: toTurnId(event.turnId) ?? null,
+                ...maybeSequence,
+              },
+            ]
+          : []),
+        ...(fastModePayload
+          ? [
+              {
+                id: payload ? EventId.makeUnsafe(`${event.eventId}:fast-mode`) : event.eventId,
+                createdAt: event.createdAt,
+                tone: "info" as const,
+                kind: "fast-mode.state",
+                summary: "Fast mode state reported",
+                payload: fastModePayload,
+                turnId: toTurnId(event.turnId) ?? null,
+                ...maybeSequence,
+              },
+            ]
+          : []),
       ];
     }
 
@@ -534,6 +757,8 @@ export function projectProviderRuntimeActivities(
         event.type === "request.opened" ? requestedPermissionProfile(event) : undefined;
       const canApproveForSession =
         event.type === "request.opened" ? sessionApprovalAvailable(event) : undefined;
+      const toolCallPresentation =
+        event.type === "request.opened" ? requestedMcpToolCallPresentation(event) : {};
       const requestId = nonEmptyTrimmed(event.requestId);
       return [
         {
@@ -552,10 +777,11 @@ export function projectProviderRuntimeActivities(
                     ? "File-change approval requested"
                     : requestKind === "permissions"
                       ? "Permission approval requested"
-                      : "Approval requested",
+                      : requestKind === "tool"
+                        ? "Tool approval requested"
+                        : "Approval requested",
           payload: toActivityPayload({
-            // Omitted, never `undefined`: `Schema.Json` rejects a member that is
-            // explicitly present and undefined.
+            // Omit rather than set undefined: Schema.Json rejects a member that is present and undefined.
             ...(requestId ? { requestId: ApprovalRequestId.makeUnsafe(requestId) } : {}),
             ...(event.lifecycleGeneration !== undefined
               ? { lifecycleGeneration: event.lifecycleGeneration }
@@ -563,15 +789,17 @@ export function projectProviderRuntimeActivities(
             ...(requestKind ? { requestKind } : {}),
             requestType: event.payload.requestType,
             ...(event.type === "request.opened" && event.payload.detail
-              ? { detail: truncateDetail(event.payload.detail) }
+              ? { detail: truncateDetail(event.payload.detail, MAX_ACTIVITY_DATA_STRING_CHARS) }
               : {}),
             ...(permissionProfile ? { permissionProfile } : {}),
+            ...toolCallPresentation,
             ...(canApproveForSession !== undefined
               ? { sessionApprovalAvailable: canApproveForSession }
               : {}),
             ...(event.type === "request.resolved" && event.payload.decision
               ? { decision: event.payload.decision }
               : {}),
+            ...(event.payload.toolCallId ? { toolCallId: event.payload.toolCallId } : {}),
           }),
           turnId: toTurnId(event.turnId) ?? null,
           ...maybeSequence,
@@ -594,8 +822,12 @@ export function projectProviderRuntimeActivities(
           kind: "runtime.error",
           summary: "Provider runtime error",
           payload: toActivityPayload({
-            message: truncateDetail(message, 500),
+            message: truncateDetail(
+              sanitizeUserFacingErrorMessage(message, "Provider runtime error"),
+              500,
+            ),
             ...(errorClass ? { class: errorClass } : {}),
+            ...(event.payload.errorCode ? { errorCode: event.payload.errorCode } : {}),
           }),
           turnId: toTurnId(event.turnId) ?? null,
           ...maybeSequence,
@@ -606,35 +838,60 @@ export function projectProviderRuntimeActivities(
     case "runtime.warning": {
       const raw = asObject((event as { raw?: unknown }).raw);
       const nativeType = asString(asObject(raw?.payload)?.type);
-      // Claude backgrounding notices arrive as warnings whose detail is the
-      // SDK background_tasks_changed message; they present as a plain info
-      // line ("Moved to background: <work>"), not as a runtime warning.
+      const nativeMethod = asString(raw?.method);
+      const isCodexThreadWarning =
+        event.provider === "codex" &&
+        (nativeMethod === "guardianWarning" || nativeMethod === "warning");
+      const isCodexStderr = event.provider === "codex" && nativeMethod === "process/stderr";
+      // Claude backgrounding notices arrive as warnings but present as a plain info line, not a runtime warning.
       const detailSubtype = asString(asObject(event.payload.detail)?.subtype);
       const isBackgroundMove = detailSubtype === "background_tasks_changed";
-      const message = truncateDetail(event.payload.message);
+      const isClaudeRetry = event.provider === "claudeAgent" && detailSubtype === "api_retry";
+      const isMonitorEvent = event.provider === "claudeAgent" && detailSubtype === "monitor_event";
+      const willRetry =
+        event.payload.willRetry === true || asObject(event.payload.detail)?.willRetry === true;
+      const isPiInfoNotification =
+        event.provider === "pi" &&
+        raw?.method === "extension/ui/notify" &&
+        asObject(event.payload.detail)?.type === "info";
+      // The hover card only shows what the server stored, so keep the full message up to the shared cap rather than clipping to the row.
+      const message = truncateDetail(event.payload.message, MAX_ACTIVITY_DATA_STRING_CHARS);
       return [
         {
           id: event.eventId,
           createdAt: event.createdAt,
-          tone: "info",
+          tone:
+            isMonitorEvent && asObject(event.payload.detail)?.outcome === "failed"
+              ? "error"
+              : "info",
           kind: "runtime.warning",
-          summary: isBackgroundMove
-            ? "Moved to background"
-            : (event.provider === "opencode" || event.provider === "kilo") &&
-                (nativeType === "session.next.retried" || nativeType === "session.status")
-              ? event.provider === "opencode"
-                ? "OpenCode retrying"
-                : "Kilo retrying"
-              : "Runtime warning",
-          // Keep the user-visible message even when raw detail is structured.
+          summary: isPiInfoNotification
+            ? "Pi extension"
+            : willRetry
+              ? "Provider retrying"
+              : isClaudeRetry
+                ? message
+                : isBackgroundMove
+                  ? "Moved to background"
+                  : isMonitorEvent
+                    ? "Monitor event"
+                    : event.provider === "opencode" &&
+                        (nativeType === "session.next.retried" || nativeType === "session.status")
+                      ? "OpenCode retrying"
+                      : "Runtime warning",
           payload: toActivityPayload({
             message,
             detail: message,
-            ...(isBackgroundMove
-              ? { nativeEventType: detailSubtype }
-              : nativeType
-                ? { nativeEventType: nativeType }
-                : {}),
+            ...(willRetry ? { willRetry: true } : {}),
+            ...(isCodexThreadWarning
+              ? { nativeEventType: `codex.${nativeMethod}` }
+              : isCodexStderr
+                ? { nativeEventType: CODEX_STDERR_NATIVE_EVENT_TYPE }
+                : isBackgroundMove || isClaudeRetry || isMonitorEvent
+                  ? { nativeEventType: detailSubtype }
+                  : nativeType
+                    ? { nativeEventType: nativeType }
+                    : {}),
             ...activityDataField(event.payload.detail),
           }),
           turnId: toTurnId(event.turnId) ?? null,
@@ -722,6 +979,9 @@ export function projectProviderRuntimeActivities(
                 : "Task started",
           payload: toActivityPayload({
             taskId: event.payload.taskId,
+            ...(event.payload.interactionMode
+              ? { interactionMode: event.payload.interactionMode }
+              : {}),
             ...(event.payload.taskType ? { taskType: event.payload.taskType } : {}),
             ...(event.payload.subagentType ? { subagentType: event.payload.subagentType } : {}),
             ...(event.payload.workflowName ? { workflowName: event.payload.workflowName } : {}),
@@ -749,18 +1009,23 @@ export function projectProviderRuntimeActivities(
     }
 
     case "task.progress": {
+      // A subagent's own progress is its current step, never the launcher's reasoning; other task progress keeps its compact grouping.
+      const summary =
+        event.payload.toolUseId !== undefined ? "Subagent progress" : "Reasoning update";
       return [
         {
           id: event.eventId,
           createdAt: event.createdAt,
           tone: "info",
           kind: "task.progress",
-          summary: "Reasoning update",
+          summary,
           payload: toActivityPayload({
             taskId: event.payload.taskId,
+            ...(event.payload.toolUseId ? { toolUseId: event.payload.toolUseId } : {}),
+            ...(event.payload.subagentTitle
+              ? { subagentTitle: truncateDetail(event.payload.subagentTitle) }
+              : {}),
             detail: truncateDetail(event.payload.summary ?? event.payload.description),
-            // Kept verbatim next to detail: workflow progress encodes
-            // "<phase>: <agent label>" here and the panel parses it back out.
             description: truncateDetail(event.payload.description),
             ...(event.payload.summary ? { summary: truncateDetail(event.payload.summary) } : {}),
             ...(event.payload.lastToolName ? { lastToolName: event.payload.lastToolName } : {}),
@@ -793,14 +1058,24 @@ export function projectProviderRuntimeActivities(
                 : "Task completed",
           payload: toActivityPayload({
             taskId: event.payload.taskId,
+            ...(event.payload.interactionMode
+              ? { interactionMode: event.payload.interactionMode }
+              : {}),
             status: event.payload.status,
-            ...(event.payload.summary ? { detail: truncateDetail(event.payload.summary) } : {}),
+            ...(event.payload.toolUseId ? { toolUseId: event.payload.toolUseId } : {}),
+            ...(event.payload.summary
+              ? { detail: truncateDetail(event.payload.summary, MAX_ACTIVITY_DATA_STRING_CHARS) }
+              : {}),
             ...(event.payload.usage !== undefined ? { usage: event.payload.usage } : {}),
             ...(event.payload.workflowTaskId
               ? { workflowTaskId: event.payload.workflowTaskId }
               : {}),
             ...(event.payload.workflowAgents
               ? { workflowAgents: event.payload.workflowAgents }
+              : {}),
+            ...(event.payload.reconcilesStop ? { reconcilesStop: true } : {}),
+            ...(event.payload.awaitingProviderConfirmation
+              ? { awaitingProviderConfirmation: true }
               : {}),
           }),
           turnId: toTurnId(event.turnId) ?? null,
@@ -826,12 +1101,18 @@ export function projectProviderRuntimeActivities(
                   : "Task updated",
           payload: toActivityPayload({
             taskId: event.payload.taskId,
+            ...(event.payload.reconcilesStop ? { reconcilesStop: true } : {}),
+            ...(event.payload.interactionMode
+              ? { interactionMode: event.payload.interactionMode }
+              : {}),
             ...(event.payload.status ? { status: event.payload.status } : {}),
             ...(event.payload.isBackgrounded !== undefined
               ? { isBackgrounded: event.payload.isBackgrounded }
               : {}),
             ...(event.payload.toolUseId ? { toolUseId: event.payload.toolUseId } : {}),
-            ...(event.payload.error ? { detail: truncateDetail(event.payload.error) } : {}),
+            ...(event.payload.error
+              ? { detail: truncateDetail(event.payload.error, MAX_ACTIVITY_DATA_STRING_CHARS) }
+              : {}),
             ...(event.payload.workflowTaskId
               ? { workflowTaskId: event.payload.workflowTaskId }
               : {}),
@@ -847,10 +1128,7 @@ export function projectProviderRuntimeActivities(
     }
 
     case "turn.steered": {
-      // A steer of the thread's own turn is already visible as the sent user
-      // message that produced it, so an activity row would just repeat the text
-      // under the bubble. Only a subagent delivery needs its own marker: it
-      // lands on the child thread, which never renders the message otherwise.
+      // A steer of the thread's own turn already shows as the sent message; only subagent deliveries need a marker.
       if (event.payload.target === "turn") {
         return [];
       }
@@ -916,7 +1194,7 @@ export function projectProviderRuntimeActivities(
     case "item.updated":
     case "item.completed":
     case "item.started": {
-      if (event.type !== "item.started" && event.payload.itemType === "context_compaction") {
+      if (event.payload.itemType === "context_compaction") {
         const failed = event.type === "item.completed" && event.payload.status === "failed";
         return [
           {
@@ -925,8 +1203,8 @@ export function projectProviderRuntimeActivities(
             tone: failed ? "error" : "info",
             kind: "context-compaction",
             summary:
-              event.type === "item.updated"
-                ? "Compacting conversation..."
+              event.type !== "item.completed"
+                ? "Compacting context"
                 : failed
                   ? "Context compaction failed"
                   : "Context compacted",
@@ -944,12 +1222,10 @@ export function projectProviderRuntimeActivities(
       if (!isToolLifecycleItemType(event.payload.itemType)) {
         return [];
       }
-      // A provider that sends a blank title must not turn into a blank summary:
-      // `??` falls back on undefined only, so normalize before choosing.
       const itemTitle = nonEmptyTrimmed(event.payload.title);
       return [
         {
-          id: event.eventId,
+          id: commandProgressId,
           createdAt: event.createdAt,
           tone: "tool",
           kind:
@@ -967,7 +1243,59 @@ export function projectProviderRuntimeActivities(
             ...(event.payload.status ? { status: event.payload.status } : {}),
             ...(itemTitle ? { title: itemTitle } : {}),
             ...(event.payload.detail ? { detail: truncateDetail(event.payload.detail) } : {}),
-            ...activityDataField(event.payload.data),
+            ...toolLifecycleDataFields(event.payload.data),
+          }),
+          turnId: toTurnId(event.turnId) ?? null,
+          ...maybeSequence,
+        },
+      ];
+    }
+
+    case "tool.summary": {
+      if (event.provider !== "claudeAgent") return [];
+      const summary = nonEmptyTrimmed(event.payload.summary);
+      if (!summary) return [];
+      const precedingToolUseIds = event.payload.precedingToolUseIds;
+      const lastToolUseId = precedingToolUseIds?.at(-1);
+      return [
+        {
+          id: lastToolUseId
+            ? EventId.makeUnsafe(
+                `provider-tool-summary:${event.provider}:${event.threadId}:${event.turnId ?? "session"}:${lastToolUseId}`,
+              )
+            : event.eventId,
+          createdAt: event.createdAt,
+          tone: "info",
+          kind: "tool.summary",
+          summary: "Tool summary",
+          payload: toActivityPayload({
+            detail: truncateDetail(summary, MAX_REASONING_DETAIL_CHARS),
+            ...(precedingToolUseIds ? { data: { precedingToolUseIds } } : {}),
+          }),
+          turnId: toTurnId(event.turnId) ?? null,
+          ...maybeSequence,
+        },
+      ];
+    }
+
+    case "auth.status": {
+      if (event.provider !== "claudeAgent") return [];
+      const failed = Boolean(nonEmptyTrimmed(event.payload.error));
+      if (!failed && event.payload.isAuthenticating === undefined) return [];
+      return [
+        {
+          id: event.eventId,
+          createdAt: event.createdAt,
+          tone: failed ? "error" : "info",
+          kind: "auth.status",
+          summary: failed
+            ? "Claude authentication needs attention."
+            : event.payload.isAuthenticating
+              ? "Claude authentication started"
+              : "Claude authentication finished",
+          payload: toActivityPayload({
+            provider: event.provider,
+            ...(failed ? { detail: "Check your Claude account in Settings." } : {}),
           }),
           turnId: toTurnId(event.turnId) ?? null,
           ...maybeSequence,
@@ -978,7 +1306,7 @@ export function projectProviderRuntimeActivities(
     case "tool.progress": {
       return [
         {
-          id: event.eventId,
+          id: commandProgressId,
           createdAt: event.createdAt,
           tone: "tool",
           kind: "tool.updated",
@@ -987,6 +1315,26 @@ export function projectProviderRuntimeActivities(
             nonEmptyTrimmed(event.payload.summary) ??
             "MCP tool call",
           payload: buildToolProgressActivityPayload(event),
+          turnId: toTurnId(event.turnId) ?? null,
+          ...maybeSequence,
+        },
+      ];
+    }
+
+    case "turn.started": {
+      // Quiet lifecycle record of the turn's model so transcripts can mark changes; clients never render it as a work row.
+      const model = nonEmptyTrimmed(event.payload.model);
+      if (!model) {
+        return [];
+      }
+      return [
+        {
+          id: event.eventId,
+          createdAt: event.createdAt,
+          tone: "info",
+          kind: "turn.started",
+          summary: "Turn started",
+          payload: toActivityPayload({ model, provider: event.provider }),
           turnId: toTurnId(event.turnId) ?? null,
           ...maybeSequence,
         },
@@ -1013,6 +1361,20 @@ export function projectProviderRuntimeActivities(
           summary,
           payload: toActivityPayload({
             state,
+            provider: event.provider,
+            ...(event.payload.tokenAccountingVersion === 1
+              ? {
+                  tokenAccountingVersion: 1,
+                  mainLoopTokens: event.payload.mainLoopTokens,
+                  ...(event.payload.mainLoopCacheReadTokens !== undefined
+                    ? { mainLoopCacheReadTokens: event.payload.mainLoopCacheReadTokens }
+                    : {}),
+                }
+              : {}),
+            ...(event.provider === "claudeAgent" &&
+            typeof event.payload.claudeResultObserved === "boolean"
+              ? { claudeResultObserved: event.payload.claudeResultObserved }
+              : {}),
             ...(modelUsage ? { modelUsage } : {}),
             ...(typeof event.payload.totalCostUsd === "number"
               ? { totalCostUsd: event.payload.totalCostUsd }
@@ -1020,7 +1382,65 @@ export function projectProviderRuntimeActivities(
             ...(typeof event.payload.cumulativeCostUsd === "number"
               ? { cumulativeCostUsd: event.payload.cumulativeCostUsd }
               : {}),
-            ...(errorMessage ? { errorMessage } : {}),
+            ...(errorMessage
+              ? { errorMessage: sanitizeUserFacingErrorMessage(errorMessage, "Turn failed") }
+              : {}),
+            ...(event.payload.errorCode ? { errorCode: event.payload.errorCode } : {}),
+            ...(event.payload.httpStatus !== undefined
+              ? { httpStatus: event.payload.httpStatus }
+              : {}),
+          }),
+          turnId: toTurnId(event.turnId) ?? null,
+          ...maybeSequence,
+        },
+      ];
+    }
+
+    case "hook.started":
+    case "hook.progress":
+      return [];
+
+    case "hook.completed": {
+      const status = event.payload.status;
+      if (
+        event.payload.outcome === "success" ||
+        (event.payload.outcome === "cancelled" && !status)
+      ) {
+        return [];
+      }
+      const hookLabel = event.payload.hookEvent ?? "Lifecycle";
+      const summary =
+        status === "blocked"
+          ? `${hookLabel} hook blocked an action`
+          : status === "stopped"
+            ? `${hookLabel} hook stopped execution`
+            : `${hookLabel} hook failed`;
+      const message = truncateDetail(
+        event.payload.statusMessage ??
+          event.payload.stderr ??
+          event.payload.output ??
+          event.payload.stdout ??
+          summary,
+        500,
+      );
+      return [
+        {
+          id: event.eventId,
+          createdAt: event.createdAt,
+          tone: status === "failed" || event.payload.outcome === "error" ? "error" : "info",
+          kind: "runtime.warning",
+          summary,
+          payload: toActivityPayload({
+            message,
+            detail: message,
+            hookId: event.payload.hookId,
+            ...(event.payload.hookName ? { hookName: event.payload.hookName } : {}),
+            ...(event.payload.hookEvent ? { hookEvent: event.payload.hookEvent } : {}),
+            outcome: event.payload.outcome,
+            ...(status ? { status } : {}),
+            ...(event.payload.durationMs !== undefined
+              ? { durationMs: event.payload.durationMs }
+              : {}),
           }),
           turnId: toTurnId(event.turnId) ?? null,
           ...maybeSequence,
@@ -1033,7 +1453,12 @@ export function projectProviderRuntimeActivities(
       if (!rawRateLimits || typeof rawRateLimits !== "object") {
         return [];
       }
-      const rl = rawRateLimits as Record<string, unknown>;
+      const envelope = rawRateLimits as Record<string, unknown>;
+      const nested = envelope.rate_limit_info;
+      const rl =
+        nested !== null && typeof nested === "object" && !Array.isArray(nested)
+          ? (nested as Record<string, unknown>)
+          : envelope;
       if (Object.keys(rl).length === 0) {
         return [];
       }
@@ -1046,9 +1471,6 @@ export function projectProviderRuntimeActivities(
           : typeof resetsAtRaw === "string"
             ? resetsAtRaw
             : undefined;
-      // Preserve per-window rate limit breakdown when the provider sends it.
-      // Claude SDK may include a `limits` array with per-window entries
-      // (e.g. { window: "5h", utilization: 0.06, resetsAt: ... }).
       const rawLimits = Array.isArray(rl.limits) ? rl.limits : undefined;
       const limits = rawLimits
         ?.filter(
@@ -1079,8 +1501,9 @@ export function projectProviderRuntimeActivities(
           return limit;
         });
       const normalizedPayload = {
-        provider: event.provider,
         ...rl,
+        provider: event.provider,
+        ...(event.providerInstanceId ? { providerInstanceId: event.providerInstanceId } : {}),
         ...(resetsAt ? { resetsAt } : {}),
         ...(typeof rl.utilization === "number" ? { utilization: rl.utilization } : {}),
         ...(limits && limits.length > 0 ? { limits } : {}),
@@ -1097,7 +1520,7 @@ export function projectProviderRuntimeActivities(
           ...maybeSequence,
         },
       ];
-      if (status !== "rejected" && status !== "allowed_warning") {
+      if (status !== "rejected") {
         return activities;
       }
       return [
@@ -1105,12 +1528,38 @@ export function projectProviderRuntimeActivities(
         {
           id: event.eventId,
           createdAt: event.createdAt,
-          tone: (status === "rejected" ? "error" : "info") as "error" | "info",
+          tone: "error",
           kind: "account.rate-limited",
-          summary: status === "rejected" ? "Rate limited" : "Approaching rate limit",
+          summary: "Rate limited",
           payload: toActivityPayload({
             ...normalizedPayload,
             status,
+          }),
+          turnId: toTurnId(event.turnId) ?? null,
+          ...maybeSequence,
+        },
+      ];
+    }
+
+    case "event.unmapped": {
+      const payload = runtimePayloadRecord(event);
+      const nativeType = asString(payload?.nativeType);
+      if (!nativeType) {
+        return [];
+      }
+      const detail = asString(payload?.detail);
+      const rawData = payload?.data;
+      return [
+        {
+          id: event.eventId,
+          createdAt: event.createdAt,
+          tone: "info",
+          kind: "provider.event.unmapped",
+          summary: nativeType,
+          payload: toActivityPayload({
+            nativeEventType: nativeType,
+            ...(detail ? { detail: sanitizeUnmappedProviderDetail(detail) } : {}),
+            ...(rawData !== undefined ? { data: sanitizeUnmappedProviderData(rawData) } : {}),
           }),
           turnId: toTurnId(event.turnId) ?? null,
           ...maybeSequence,
@@ -1140,12 +1589,21 @@ export function providerActivityUpdateDedupeKey(
 
   const payload = asObject(activity.payload);
   if (activity.kind === "task.progress") {
+    if (
+      (event.type === "item.updated" || event.type === "item.completed") &&
+      event.payload.itemType === "reasoning" &&
+      event.itemId
+    ) {
+      return `${prefix}:reasoning:${event.itemId}`;
+    }
     const taskId = asString(payload?.taskId);
     return taskId ? `${prefix}:${taskId}` : undefined;
   }
   if (activity.kind !== "tool.updated") {
     return undefined;
   }
+  const commandProgressKey = providerRuntimeCommandProgressKey(event);
+  if (commandProgressKey) return `${prefix}:${commandProgressKey}`;
 
   const data = asObject(payload?.data);
   const toolUpdateId =
@@ -1158,10 +1616,58 @@ export function providerActivityUpdateDedupeKey(
 }
 
 export function providerActivityUpdateFingerprint(activity: OrchestrationThreadActivity): string {
-  return stringifyJsonLike({
+  const serialized = stringifyJsonLike({
     kind: activity.kind,
     summary: activity.summary,
     payload: activity.payload,
     turnId: activity.turnId,
   });
+  return serialized.length <= MAX_INLINE_ACTIVITY_FINGERPRINT_CHARS
+    ? serialized
+    : createHash("sha256").update(serialized).digest("hex");
+}
+
+function compareActivityPayloadEntries(
+  left: readonly [string, unknown],
+  right: readonly [string, unknown],
+): number {
+  const byRank = activityPayloadKeyRank(left[0]) - activityPayloadKeyRank(right[0]);
+  return byRank !== 0 ? byRank : left[0].localeCompare(right[0]);
+}
+
+/** Take the first limit entries without a full sort: payloads are untrusted and arbitrarily wide, and keys are unique so no ties. */
+function selectLeadingActivityPayloadEntries(
+  entries: ReadonlyArray<[string, unknown]>,
+  limit: number,
+): Array<[string, unknown]> {
+  if (limit <= 0) {
+    return [];
+  }
+  if (entries.length <= limit) {
+    return entries.toSorted(compareActivityPayloadEntries);
+  }
+  const leading: Array<[string, unknown]> = [];
+  for (const entry of entries) {
+    if (
+      leading.length === limit &&
+      compareActivityPayloadEntries(entry, leading[leading.length - 1]!) >= 0
+    ) {
+      continue;
+    }
+    let low = 0;
+    let high = leading.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (compareActivityPayloadEntries(leading[middle]!, entry) <= 0) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    leading.splice(low, 0, entry);
+    if (leading.length > limit) {
+      leading.pop();
+    }
+  }
+  return leading;
 }

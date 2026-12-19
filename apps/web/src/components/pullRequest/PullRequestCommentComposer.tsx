@@ -1,54 +1,57 @@
-// FILE: PullRequestCommentComposer.tsx
-// Purpose: Inline "Leave a comment" pill at the bottom of the detail panel's Comments section.
-//          Posts an issue comment through the gh-backed comment RPC as the authenticated GitHub
-//          user (hence the GitHub glyph in the leading slot), then invalidates the detail query
-//          so the new comment appears on the next refetch. Enter submits; Shift+Enter breaks a
-//          line (comments accept markdown). Successful or ambiguous submissions revalidate both
-//          the detail and repository list scopes so comment data and updated ordering converge.
-// Layer: Pull request presentation
-// Exports: PullRequestCommentComposer
-
-import type { PullRequestDetail } from "@synara/contracts";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { GLASS_RAISED_SURFACE_CLASS_NAME } from "~/surfaceStyles";
+import type { PullRequestDetailInput } from "@synara/contracts";
 import { useRef, useState } from "react";
 
 import { toastManager } from "~/components/ui/toast";
+import { FIELD_CONTROL_CLASS_NAME } from "~/components/ui/field-styles";
 import { ArrowUpIcon, GitHubIcon } from "~/lib/icons";
-import { pullRequestCommentMutationOptions } from "~/lib/pullRequestReactQuery";
 import { PR_BODY_TEXT_CLASS_NAME } from "./pullRequestText";
 import { cn } from "~/lib/utils";
+import { t, useTranslation } from "~/i18n";
 
-export function PullRequestCommentComposer({ detail }: { detail: PullRequestDetail }) {
-  const queryClient = useQueryClient();
-  const mutation = useMutation(pullRequestCommentMutationOptions(queryClient));
+export type GitHubCommentTarget = Pick<
+  PullRequestDetailInput,
+  "projectId" | "repository" | "number"
+>;
+
+export interface GitHubCommentMutation {
+  mutateAsync: (input: GitHubCommentTarget & { body: string }) => Promise<unknown>;
+  isPending: boolean;
+}
+
+export function PullRequestCommentComposer({
+  target,
+  mutation,
+}: {
+  target: GitHubCommentTarget;
+  mutation: GitHubCommentMutation;
+}) {
+  const { t } = useTranslation();
+
   const [body, setBody] = useState("");
-  // Synchronous re-entrancy lock: mutation.isPending updates on React's schedule, which is
-  // too late to stop a rapid double Enter from posting the comment twice.
+  // mutation.isPending updates on React's schedule, too late to stop a rapid double Enter from posting the comment twice.
   const submittingRef = useRef(false);
   const trimmed = body.trim();
   const canSubmit = trimmed.length > 0 && !mutation.isPending;
 
-  // Promise chain instead of async/try-catch-finally: React Compiler does not
-  // yet support try/finally, and it would skip optimizing this whole component.
   const submit = () => {
     if (!canSubmit || submittingRef.current) return;
     submittingRef.current = true;
     void mutation
       .mutateAsync({
-        projectId: detail.projectId,
-        repository: detail.repository,
-        number: detail.number,
+        projectId: target.projectId,
+        repository: target.repository,
+        number: target.number,
         body: trimmed,
       })
       .then(() => {
         setBody("");
       })
       .catch((error: unknown) => {
-        // The draft stays in the field on failure — nothing to re-type.
         toastManager.add({
           type: "error",
-          title: "Could not post comment",
-          description: error instanceof Error ? error.message : "GitHub CLI comment failed.",
+          title: t("git:couldNotPostComment"),
+          description: error instanceof Error ? error.message : t("git:gitHubCLICommentFailed"),
         });
       })
       .finally(() => {
@@ -57,10 +60,16 @@ export function PullRequestCommentComposer({ detail }: { detail: PullRequestDeta
   };
 
   return (
-    <div className="flex items-center gap-2 rounded-3xl border border-border/60 bg-background py-1 pl-3 pr-1.5 shadow-sm">
+    <div
+      className={cn(
+        FIELD_CONTROL_CLASS_NAME,
+        GLASS_RAISED_SURFACE_CLASS_NAME,
+        "flex items-center gap-2 rounded-lg py-1 pl-3 pr-1.5",
+      )}
+    >
       <span
         className="flex size-5 shrink-0 items-center justify-center rounded-full bg-[var(--color-background-elevated-secondary)] text-muted-foreground"
-        title="Commenting as your GitHub account"
+        title={t("git:commentingAsYourGitHubAccount")}
       >
         <GitHubIcon className="size-3" />
       </span>
@@ -68,8 +77,8 @@ export function PullRequestCommentComposer({ detail }: { detail: PullRequestDeta
         rows={Math.min(6, body.split("\n").length)}
         value={body}
         disabled={mutation.isPending}
-        placeholder="Leave a comment"
-        aria-label="Leave a comment"
+        placeholder={t("git:leaveAComment")}
+        aria-label={t("git:leaveAComment")}
         onChange={(event) => setBody(event.target.value)}
         onKeyDown={(event) => {
           // Enter during IME composition confirms the composition, not the comment.
@@ -88,8 +97,8 @@ export function PullRequestCommentComposer({ detail }: { detail: PullRequestDeta
       <button
         type="button"
         disabled={!canSubmit}
-        aria-label="Post comment"
-        title="Post comment"
+        aria-label={t("git:postComment")}
+        title={t("git:postComment")}
         onClick={() => void submit()}
         className="flex size-7 shrink-0 items-center justify-center self-end rounded-full bg-primary text-primary-foreground transition-opacity disabled:opacity-35"
       >

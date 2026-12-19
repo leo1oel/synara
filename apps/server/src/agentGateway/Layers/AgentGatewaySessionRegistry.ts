@@ -4,10 +4,12 @@ import { Layer } from "effect";
 
 import {
   AgentGatewaySessionRegistry,
+  type AgentGatewayCapability,
   type AgentGatewaySessionIdentity,
   type AgentGatewaySessionRegistryShape,
   type AgentGatewayWriteAuthority,
 } from "../Services/AgentGatewaySessionRegistry.ts";
+import { isDeviceControlEntitled } from "../../device/deviceEntitlement.ts";
 
 const PROVIDER_SESSION_CAPABILITIES = [
   "thread:read",
@@ -15,27 +17,66 @@ const PROVIDER_SESSION_CAPABILITIES = [
   "automation:write",
   "diagnostics:read",
   "browser:control",
+  "literature:read",
+  "literature:write",
 ] as const;
 
 export function makeAgentGatewaySessionRegistry(options?: {
   readonly now?: () => number;
   readonly randomId?: () => string;
+  readonly deviceControlEnabled?: boolean;
 }): AgentGatewaySessionRegistryShape {
   const now = options?.now ?? Date.now;
   const randomId = options?.randomId ?? randomUUID;
+  const providerSessionCapabilities = new Set<AgentGatewayCapability>(
+    PROVIDER_SESSION_CAPABILITIES,
+  );
+  if (options?.deviceControlEnabled ?? isDeviceControlEntitled()) {
+    providerSessionCapabilities.add("device:control");
+  }
   interface RegisteredSession {
-    readonly identity: AgentGatewaySessionIdentity;
+    identity: AgentGatewaySessionIdentity;
     retiredWriteTurnId: string | undefined;
   }
   const sessions = new Map<string, RegisteredSession>();
   const sessionsByKey = new Map<string, RegisteredSession>();
 
+  const disabledComputerThreads = new Set<string>();
+  const visibleIdentity = (identity: AgentGatewaySessionIdentity): AgentGatewaySessionIdentity =>
+    disabledComputerThreads.has(identity.threadId)
+      ? {
+          ...identity,
+          capabilities: new Set(
+            [...identity.capabilities].filter((capability) => capability !== "computer:control"),
+          ),
+        }
+      : identity;
   return {
-    issue: (threadId, provider) => {
-      // Every provider runtime owns an independent credential. Replacement
-      // runtimes overlap their predecessor during startup, and the outgoing
-      // runtime revokes its own token during teardown. Reusing a token here
-      // would therefore let old-session cleanup invalidate the replacement.
+    setComputerControlEnabled: (threadId, enabled) => {
+      if (enabled) disabledComputerThreads.delete(threadId);
+      else {
+        disabledComputerThreads.add(threadId);
+        for (const row of sessionsByKey.values()) {
+          if (row.identity.threadId !== threadId) continue;
+          row.identity = {
+            ...row.identity,
+            capabilities: new Set(
+              [...row.identity.capabilities].filter(
+                (capability) => capability !== "computer:control",
+              ),
+            ),
+          };
+        }
+      }
+    },
+    computerControlProvisioned: (threadId, provider) => {
+      const candidates = [...sessionsByKey.values()].filter(
+        (row) => row.identity.threadId === threadId && row.identity.provider === provider,
+      );
+      return candidates.at(-1)?.identity.capabilities.has("computer:control") ?? false;
+    },
+    issue: (threadId, provider, issueOptions) => {
+      // One credential per runtime: overlapping replacements would otherwise lose their token to old-session cleanup.
       const issuedAt = now();
       const sessionKey = `gateway-session:${randomId()}`;
       const token = `sagw_session_${randomId()}`;
@@ -44,7 +85,13 @@ export function makeAgentGatewaySessionRegistry(options?: {
         threadId,
         provider,
         issuedAt,
-        capabilities: new Set(PROVIDER_SESSION_CAPABILITIES),
+        capabilities: new Set<AgentGatewayCapability>([
+          ...providerSessionCapabilities,
+          ...(issueOptions?.additionalCapabilities ?? []).filter(
+            (capability) =>
+              capability !== "computer:control" || !disabledComputerThreads.has(threadId),
+          ),
+        ]),
       };
       const registered: RegisteredSession = {
         identity,
@@ -54,7 +101,10 @@ export function makeAgentGatewaySessionRegistry(options?: {
       sessionsByKey.set(sessionKey, registered);
       return { token, ...identity };
     },
-    verify: (token) => sessions.get(token)?.identity ?? null,
+    verify: (token) => {
+      const identity = sessions.get(token)?.identity;
+      return identity ? visibleIdentity(identity) : null;
+    },
     bindWriteAuthority: (token, turnId) => {
       const registered = sessions.get(token);
       if (!registered || registered.retiredWriteTurnId !== undefined) return null;
@@ -82,9 +132,7 @@ export function makeAgentGatewaySessionRegistry(options?: {
       if (registered.retiredWriteTurnId !== undefined) {
         return registered.retiredWriteTurnId === turnId;
       }
-      // Record A even when it never called a gateway tool. This is the
-      // critical case: a detached request from A must not arrive during B and
-      // become the first request to bind this credential.
+      // Record A even if it never called a tool: a detached A request must not be first to bind during B.
       registered.retiredWriteTurnId = turnId;
       return true;
     },
@@ -93,6 +141,20 @@ export function makeAgentGatewaySessionRegistry(options?: {
       if (!registered) return;
       sessions.delete(token);
       sessionsByKey.delete(registered.identity.sessionKey);
+    },
+    listRetiredWriteAuthorities: (threadId) => {
+      const retired = [];
+      for (const registered of sessionsByKey.values()) {
+        if (registered.retiredWriteTurnId === undefined) continue;
+        if (registered.identity.threadId !== threadId) continue;
+        retired.push({
+          sessionKey: registered.identity.sessionKey,
+          provider: registered.identity.provider,
+          retiredTurnId: registered.retiredWriteTurnId,
+          issuedAt: registered.identity.issuedAt,
+        });
+      }
+      return retired;
     },
   };
 }

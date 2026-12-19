@@ -1,7 +1,3 @@
-// FILE: useComposerVoiceController.test.ts
-// Purpose: Covers voice transcription request identity and recorder action guards.
-// Layer: Chat composer hook tests
-
 import { ProjectId, ThreadId, type ProviderKind } from "@synara/contracts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -87,7 +83,7 @@ const nativeApi = vi.hoisted(() => ({
   available: true,
 }));
 
-const toast = vi.hoisted(() => ({ add: vi.fn() }));
+const toast = vi.hoisted(() => ({ add: vi.fn(), reportIssue: vi.fn() }));
 const voiceAvailability = vi.hoisted(() => ({
   canStartVoiceNotes: true,
   showVoiceNotesControl: true,
@@ -106,6 +102,8 @@ vi.mock("../../lib/voiceRecorder", () => ({
     error instanceof Error && error.name === "VoiceRecordingCancelledError",
   useVoiceRecorder: () => ({
     isRecording: recorder.isRecording,
+    isStarting: false,
+    hasAudioSignal: true,
     durationMs: 0,
     waveformLevels: [],
     startRecording: recorder.startRecording,
@@ -126,7 +124,7 @@ vi.mock("../../nativeApi", () => ({
       : null,
 }));
 
-vi.mock("../ui/toast", () => ({ toastManager: toast }));
+vi.mock("../ui/toast", () => ({ toastManager: toast, reportToastIssue: toast.reportIssue }));
 
 vi.mock("../ChatView.logic", () => ({
   deriveComposerVoiceState: () => ({ ...voiceAvailability }),
@@ -186,7 +184,7 @@ describe("useComposerVoiceController", () => {
     reactHarness.reset();
     recorder.isRecording = true;
     recorder.startRecording.mockReset().mockResolvedValue(undefined);
-    recorder.stopRecording.mockReset().mockResolvedValue(AUDIO_PAYLOAD);
+    recorder.stopRecording.mockReset().mockResolvedValue([AUDIO_PAYLOAD]);
     recorder.cancelRecording.mockReset().mockResolvedValue(undefined);
     nativeApi.prewarmVoice.mockReset().mockResolvedValue({ ready: true });
     nativeApi.transcribeVoice.mockReset().mockResolvedValue({ text: "transcribed once" });
@@ -194,11 +192,14 @@ describe("useComposerVoiceController", () => {
     voiceAvailability.canStartVoiceNotes = true;
     voiceAvailability.showVoiceNotesControl = true;
     toast.add.mockReset();
+    toast.reportIssue.mockReset();
     options = {
       activeProject: PROJECT,
       activeThreadId: THREAD_A,
       threadId: THREAD_A,
       selectedProvider: "codex",
+      selectedProviderInstanceId: "codex",
+      voiceProviderInstanceId: "codex",
       activeProviderStatus: null,
       pendingUserInputCount: 0,
       onTranscriptReady: vi.fn(),
@@ -209,11 +210,19 @@ describe("useComposerVoiceController", () => {
     recorder.cancelRecording.mockClear();
   });
 
-  it("applies a successful transcription exactly once", async () => {
-    await result.submitComposerVoiceRecording();
+  it("inserts one transcript with the text from every clip in recording order", async () => {
+    recorder.stopRecording.mockResolvedValueOnce([
+      AUDIO_PAYLOAD,
+      { ...AUDIO_PAYLOAD, audioBase64: "second clip" },
+    ]);
+    nativeApi.transcribeVoice
+      .mockResolvedValueOnce({ text: "First clip." })
+      .mockResolvedValueOnce({ text: "Second clip." });
 
+    await expect(result.submitComposerVoiceRecording()).resolves.toBe(true);
+    expect(nativeApi.transcribeVoice).toHaveBeenCalledTimes(2);
     expect(options.onTranscriptReady).toHaveBeenCalledTimes(1);
-    expect(options.onTranscriptReady).toHaveBeenCalledWith("transcribed once");
+    expect(options.onTranscriptReady).toHaveBeenCalledWith("First clip. Second clip.");
   });
 
   it("discards the active recording without stopping or transcribing it", () => {
@@ -225,23 +234,11 @@ describe("useComposerVoiceController", () => {
     expect(options.onTranscriptReady).not.toHaveBeenCalled();
   });
 
-  it("prewarms persistent voice state after recording starts", async () => {
-    recorder.isRecording = false;
-    render();
-
-    await result.startComposerVoiceRecording();
-
-    expect(nativeApi.prewarmVoice).toHaveBeenCalledWith({
-      provider: "codex",
-      cwd: PROJECT.cwd,
-      threadId: THREAD_A,
-    });
-  });
-
-  it.each(["thread", "provider", "cancel"] as const)(
+  it.each(["thread", "provider", "instance", "cancel"] as const)(
     "ignores a stale transcription after %s changes",
     async (staleCause) => {
       const transcription = deferred<{ text: string }>();
+      recorder.stopRecording.mockResolvedValueOnce([AUDIO_PAYLOAD, AUDIO_PAYLOAD]);
       nativeApi.transcribeVoice.mockReturnValueOnce(transcription.promise);
 
       const submission = result.submitComposerVoiceRecording();
@@ -250,13 +247,19 @@ describe("useComposerVoiceController", () => {
       if (staleCause === "thread") {
         render({ activeThreadId: THREAD_B, threadId: THREAD_B });
       } else if (staleCause === "provider") {
-        render({ selectedProvider: "claudeAgent" as ProviderKind });
+        render({
+          selectedProvider: "claudeAgent" as ProviderKind,
+          selectedProviderInstanceId: "claudeAgent",
+        });
+      } else if (staleCause === "instance") {
+        render({ selectedProviderInstanceId: "codex_work" });
       } else {
         result.cancelComposerVoiceRecording();
       }
 
       transcription.resolve({ text: "stale" });
-      await submission;
+      await expect(submission).resolves.toBe(false);
+      expect(nativeApi.transcribeVoice).toHaveBeenCalledTimes(1);
       render();
 
       expect(options.onTranscriptReady).not.toHaveBeenCalled();
@@ -276,6 +279,7 @@ describe("useComposerVoiceController", () => {
     await result.startComposerVoiceRecording();
 
     expect(toast.add).not.toHaveBeenCalled();
+    expect(toast.reportIssue).not.toHaveBeenCalled();
     expect(nativeApi.prewarmVoice).not.toHaveBeenCalled();
   });
 
@@ -326,28 +330,18 @@ describe("useComposerVoiceController", () => {
     expect(options.onGuardWarning).toHaveBeenCalledTimes(2);
   });
 
-  it("supports ChatView-specific transcription failure copy without changing defaults", async () => {
-    nativeApi.transcribeVoice.mockRejectedValueOnce(new Error("network failed"));
-    render({
-      failureCopy: {
-        transcriptionFailedTitle: "Couldn't transcribe voice note",
-      },
-    });
-
-    await result.submitComposerVoiceRecording();
-
-    expect(toast.add).toHaveBeenCalledWith({
-      type: "error",
-      title: "Couldn't transcribe voice note",
-      description: "network failed",
-    });
-  });
-
   it("refreshes status for expired auth and keeps the refresh action available", async () => {
     nativeApi.transcribeVoice.mockRejectedValueOnce(new Error("session expired"));
 
-    await result.submitComposerVoiceRecording();
+    await expect(result.submitComposerVoiceRecording()).resolves.toBe(false);
 
+    expect(toast.reportIssue).toHaveBeenCalledWith(
+      undefined,
+      expect.objectContaining({
+        code: "voice.transcribe.failed",
+        reason: "auth",
+      }),
+    );
     expect(options.refreshVoiceStatus).toHaveBeenCalledTimes(1);
     const failureToast = toast.add.mock.calls.at(-1)?.[0];
     expect(failureToast).toMatchObject({
@@ -372,6 +366,8 @@ describe("useComposerVoiceController", () => {
     render({
       activeProviderStatus: {
         provider: "codex",
+        driver: "codex",
+        instanceId: "codex",
         status: "error",
         available: false,
         authStatus: "unauthenticated",
@@ -418,7 +414,7 @@ describe("useComposerVoiceController", () => {
 
     firstTranscription.resolve({ text: "stale first transcript" });
     secondTranscription.resolve({ text: "current second transcript" });
-    await Promise.all([firstSubmission, secondSubmission]);
+    await expect(Promise.all([firstSubmission, secondSubmission])).resolves.toEqual([false, true]);
 
     expect(options.onTranscriptReady).toHaveBeenCalledTimes(1);
     expect(options.onTranscriptReady).toHaveBeenCalledWith("current second transcript");

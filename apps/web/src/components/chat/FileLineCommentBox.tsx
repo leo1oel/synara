@@ -5,14 +5,16 @@
 //          Cancel/Comment actions (Comment stays disabled until non-empty text).
 // Layer: Chat file-preview interaction UI
 
+import { i18n, useTranslation } from "~/i18n";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 
 import { FILE_COMMENT_TEXT_MAX_CHARS, normalizeFileCommentText } from "~/lib/fileComments";
-import { SynaraLogo } from "../SynaraLogo";
+import { SynaraLogo } from "@synara/profile-ui/logo";
 import { Button } from "../ui/button";
+import { FIELD_CONTROL_CLASS_NAME, FIELD_MULTILINE_CONTENT_CLASS_NAME } from "../ui/field-styles";
+import { cn } from "~/lib/utils";
 
 interface FileLineCommentBoxProps {
-  // Pre-formatted target label, e.g. "line 12" or "lines 3-5".
   lineLabel: string;
   top: number;
   left: number;
@@ -22,11 +24,12 @@ interface FileLineCommentBoxProps {
 }
 
 export function FileLineCommentBox(props: FileLineCommentBoxProps) {
+  const { t } = useTranslation();
+
   const { onCancel, onSubmit } = props;
   const [value, setValue] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
-  // Focus the field as soon as the box opens so the user can type immediately.
   useEffect(() => {
     textareaRef.current?.focus();
   }, []);
@@ -49,8 +52,6 @@ export function FileLineCommentBox(props: FileLineCommentBoxProps) {
       onCancel();
       return;
     }
-    // Cmd/Ctrl+Enter commits; a bare Enter inserts a newline so multi-line
-    // requests stay possible.
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
       event.preventDefault();
       submit();
@@ -61,35 +62,39 @@ export function FileLineCommentBox(props: FileLineCommentBoxProps) {
     <div
       className="editor-file-viewer__comment-box"
       style={{ top: props.top, left: props.left, width: props.width }}
-      // Keep clicks/selection inside the box from reaching the file surface
-      // (context menu, selection toolbar, the gutter affordance).
       onMouseDown={(event) => event.stopPropagation()}
       onMouseUp={(event) => event.stopPropagation()}
       onClick={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.stopPropagation()}
     >
       <div className="flex items-center justify-between gap-2">
-        <span className="inline-flex items-center gap-2 text-[13px] font-semibold text-[var(--color-text-foreground)]">
+        <span className="inline-flex items-center gap-2 text-ui-lg font-semibold text-[var(--color-text-foreground)]">
           <span className="editor-file-viewer__comment-badge">
-            <SynaraLogo className="size-3 text-[var(--color-text-foreground-secondary)]" />
+            <SynaraLogo className="size-3 text-muted-foreground" />
           </span>
-          Local comment
+          {t("chat:fileLineComment_localComment")}
         </span>
-        <span className="text-[12px] text-muted-foreground">Comment on {props.lineLabel}</span>
+        <span className="text-ui text-muted-foreground">
+          {t("chat:commentOn")} {props.lineLabel}
+        </span>
       </div>
       <textarea
         ref={textareaRef}
         value={value}
         onChange={(event) => setValue(event.target.value)}
         onKeyDown={handleKeyDown}
-        placeholder="Request change"
+        placeholder={t("chat:fileLineComment_requestChange")}
         rows={2}
         maxLength={FILE_COMMENT_TEXT_MAX_CHARS}
-        className="editor-file-viewer__comment-input"
+        className={cn(
+          FIELD_CONTROL_CLASS_NAME,
+          FIELD_MULTILINE_CONTENT_CLASS_NAME,
+          "editor-file-viewer__comment-input rounded-lg",
+        )}
       />
       <div className="flex items-center justify-end gap-1">
         <Button type="button" variant="ghost" size="sm" onClick={onCancel}>
-          Cancel
+          {t("common:form_cancel")}
         </Button>
         <Button
           type="button"
@@ -99,7 +104,7 @@ export function FileLineCommentBox(props: FileLineCommentBoxProps) {
           disabled={!canSubmit}
           onClick={submit}
         >
-          Comment
+          {t("workspace:filePreview_comment")}
         </Button>
       </div>
     </div>

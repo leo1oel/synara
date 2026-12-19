@@ -28,6 +28,11 @@ import { CheckpointStore } from "../src/checkpointing/Services/CheckpointStore.t
 import { GitCoreLive } from "../src/git/Layers/GitCore.ts";
 import { GitCore, type GitCoreShape } from "../src/git/Services/GitCore.ts";
 import { TextGeneration, type TextGenerationShape } from "../src/git/Services/TextGeneration.ts";
+import {
+  AgentGatewayCredentials,
+  type AgentGatewayCredentialsShape,
+} from "../src/agentGateway/Services/AgentGatewayCredentials.ts";
+import { AgentQualityTrace } from "../src/agentGateway/Services/AgentQualityTrace.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../src/persistence/Layers/OrchestrationCommandReceipts.ts";
 import { OrchestrationEventStoreLive } from "../src/persistence/Layers/OrchestrationEventStore.ts";
 import { ProjectionCheckpointRepositoryLive } from "../src/persistence/Layers/ProjectionCheckpoints.ts";
@@ -38,20 +43,30 @@ import { ProjectionCheckpointRepository } from "../src/persistence/Services/Proj
 import { ProjectionPendingInteractionRepository } from "../src/persistence/Services/ProjectionPendingInteractions.ts";
 import { ProviderUnsupportedError } from "../src/provider/Errors.ts";
 import { ProviderAdapterRegistry } from "../src/provider/Services/ProviderAdapterRegistry.ts";
+import {
+  ProviderHealth,
+  type ProviderHealthShape,
+} from "../src/provider/Services/ProviderHealth.ts";
+import { ProviderDiscoveryServiceLive } from "../src/provider/Layers/ProviderDiscoveryService.ts";
 import { ProviderSessionDirectoryLive } from "../src/provider/Layers/ProviderSessionDirectory.ts";
 import { makeProviderServiceLive } from "../src/provider/Layers/ProviderService.ts";
 import { makeCodexAdapterLive } from "../src/provider/Layers/CodexAdapter.ts";
 import { CodexAdapter } from "../src/provider/Services/CodexAdapter.ts";
 import { ProviderService } from "../src/provider/Services/ProviderService.ts";
-import { AnalyticsService } from "../src/telemetry/Services/AnalyticsService.ts";
+import { ProviderRuntimeReconciler } from "../src/provider/Services/ProviderRuntimeReconciler.ts";
+import { makeProviderRuntimeReconcilerLive } from "../src/provider/Layers/ProviderRuntimeReconciler.ts";
+import { ProviderRuntimeEventRepositoryLive } from "../src/persistence/Layers/ProviderRuntimeEvents.ts";
 import { ServerSettingsService } from "../src/serverSettings.ts";
+import { ServerSecretStore } from "../src/auth/Services/ServerSecretStore.ts";
 import { CheckpointReactorLive } from "../src/orchestration/Layers/CheckpointReactor.ts";
-import { StudioOutputReactorLive } from "../src/orchestration/Layers/StudioOutputReactor.ts";
+import { HubOutputReactorLive } from "../src/orchestration/Layers/HubOutputReactor.ts";
+import { SidechatExpiryReactorLive } from "../src/orchestration/Layers/SidechatExpiryReactor.ts";
 import { OrchestrationEngineLive } from "../src/orchestration/Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "../src/orchestration/Layers/ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "../src/orchestration/Layers/ProjectionSnapshotQuery.ts";
 import { RuntimeReceiptBusLive } from "../src/orchestration/Layers/RuntimeReceiptBus.ts";
 import { OrchestrationReactorLive } from "../src/orchestration/Layers/OrchestrationReactor.ts";
+import { AgentGatewayOperationRepositoryLive } from "../src/agentGateway/Layers/AgentGatewayOperationRepository.ts";
 import { ProviderCommandReactorLive } from "../src/orchestration/Layers/ProviderCommandReactor.ts";
 import { ProviderRuntimeIngestionLive } from "../src/orchestration/Layers/ProviderRuntimeIngestion.ts";
 import { TurnCheckpointCoordinatorLive } from "../src/orchestration/Layers/TurnCheckpointCoordinator.ts";
@@ -61,6 +76,7 @@ import {
 } from "../src/orchestration/Services/OrchestrationEngine.ts";
 import { OrchestrationReactor } from "../src/orchestration/Services/OrchestrationReactor.ts";
 import { ProjectionSnapshotQuery } from "../src/orchestration/Services/ProjectionSnapshotQuery.ts";
+import { ThreadGitMetadataReactor } from "../src/orchestration/Services/ThreadGitMetadataReactor.ts";
 import {
   RuntimeReceiptBus,
   type OrchestrationRuntimeReceipt,
@@ -170,6 +186,7 @@ export interface OrchestrationIntegrationHarness {
   readonly engine: OrchestrationEngineShape;
   readonly snapshotQuery: ProjectionSnapshotQuery["Service"];
   readonly providerService: ProviderService["Service"];
+  readonly runtimeReconciler: ProviderRuntimeReconciler["Service"];
   readonly checkpointStore: CheckpointStore["Service"];
   readonly checkpointRepository: ProjectionCheckpointRepository["Service"];
   readonly waitForThread: (
@@ -216,6 +233,8 @@ export interface OrchestrationIntegrationHarness {
 interface MakeOrchestrationIntegrationHarnessOptions {
   readonly provider?: ProviderKind;
   readonly realCodex?: boolean;
+  readonly serverSettings?: Parameters<typeof ServerSettingsService.layerTest>[0];
+  readonly runtimeReconcilerOptions?: Parameters<typeof makeProviderRuntimeReconcilerLive>[0];
 }
 
 export const makeOrchestrationIntegrationHarness = (
@@ -258,6 +277,7 @@ export const makeOrchestrationIntegrationHarness = (
       Layer.provide(OrchestrationProjectionPipelineLive),
       Layer.provide(OrchestrationEventStoreLive),
       Layer.provide(OrchestrationCommandReceiptRepositoryLive),
+      Layer.provide(ServerSettingsService.layerTest(options?.serverSettings)),
     );
     const providerSessionDirectoryLayer = ProviderSessionDirectoryLive.pipe(
       Layer.provide(ProviderSessionRuntimeRepositoryLive),
@@ -280,17 +300,21 @@ export const makeOrchestrationIntegrationHarness = (
       Layer.provideMerge(NodeServices.layer),
       Layer.provideMerge(providerSessionDirectoryLayer),
     );
-    const providerLayer = useRealCodex
-      ? makeProviderServiceLive().pipe(
-          Layer.provide(providerSessionDirectoryLayer),
-          Layer.provide(realCodexRegistry),
-          Layer.provide(AnalyticsService.layerTest),
-        )
-      : makeProviderServiceLive().pipe(
-          Layer.provide(providerSessionDirectoryLayer),
-          Layer.provide(fakeRegistry!),
-          Layer.provide(AnalyticsService.layerTest),
-        );
+    const providerRegistryLayer = fakeRegistry ?? realCodexRegistry;
+    const settingsLayer = ServerSettingsService.layerTest(options?.serverSettings);
+    const providerLayer = makeProviderServiceLive().pipe(
+      Layer.provide(providerSessionDirectoryLayer),
+      Layer.provide(providerRegistryLayer),
+      Layer.provide(settingsLayer),
+      Layer.provide(
+        Layer.succeed(ServerSecretStore, {
+          get: () => Effect.succeed(null),
+          set: () => Effect.void,
+          getOrCreateRandom: (_name, bytes) => Effect.succeed(new Uint8Array(bytes)),
+          remove: () => Effect.void,
+        }),
+      ),
+    );
 
     const checkpointStoreLayer = CheckpointStoreLive.pipe(Layer.provide(GitCoreLive));
     const runtimeServicesLayer = Layer.mergeAll(
@@ -314,32 +338,75 @@ export const makeOrchestrationIntegrationHarness = (
     const textGenerationLayer = Layer.succeed(TextGeneration, {
       generateBranchName: () => Effect.succeed({ branch: null }),
     } as unknown as TextGenerationShape);
-    const studioOutputReactorLayer = StudioOutputReactorLive.pipe(
+    const hubOutputReactorLayer = HubOutputReactorLive.pipe(
       Layer.provideMerge(runtimeServicesLayer),
     );
+    const agentQualityTraceLayer = Layer.succeed(AgentQualityTrace, {
+      start: Effect.void,
+      prepareTurnContext: () => Effect.void,
+      bindTurnContext: () => Effect.void,
+      failTurnContext: () => Effect.void,
+      recordCompile: () => Effect.void,
+    });
+    const providerHealthLayer = Layer.succeed(ProviderHealth, {
+      getStatuses: Effect.succeed([]),
+      refresh: Effect.succeed([]),
+      updateProvider: () => Effect.die("updateProvider unsupported in harness"),
+      streamChanges: Stream.empty,
+    } as unknown as ProviderHealthShape);
+    const providerDiscoveryLayer = ProviderDiscoveryServiceLive.pipe(
+      Layer.provide(providerRegistryLayer),
+      Layer.provide(providerHealthLayer),
+      Layer.provide(settingsLayer),
+    );
     const providerCommandReactorLayer = ProviderCommandReactorLive.pipe(
+      Layer.provide(providerDiscoveryLayer),
       Layer.provideMerge(runtimeServicesLayer),
-      Layer.provideMerge(studioOutputReactorLayer),
+      Layer.provideMerge(providerHealthLayer),
+      Layer.provideMerge(hubOutputReactorLayer),
       Layer.provideMerge(gitCoreLayer),
       Layer.provideMerge(textGenerationLayer),
-      Layer.provideMerge(ServerSettingsService.layerTest()),
+      Layer.provideMerge(settingsLayer),
+      Layer.provideMerge(AgentGatewayOperationRepositoryLive),
+      Layer.provideMerge(agentQualityTraceLayer),
+      // The reactor registers draft threads with the gateway (d284c740c); the harness
+      // runs no gateway, and the reactor calls only the optional draft hooks.
+      Layer.provideMerge(
+        Layer.succeed(AgentGatewayCredentials, {} as AgentGatewayCredentialsShape),
+      ),
     );
     const checkpointReactorLayer = CheckpointReactorLive.pipe(
       Layer.provideMerge(runtimeServicesLayer),
     );
+    const sidechatExpiryReactorLayer = SidechatExpiryReactorLive.pipe(
+      Layer.provideMerge(runtimeServicesLayer),
+    );
+    const threadGitMetadataReactorLayer = Layer.succeed(ThreadGitMetadataReactor, {
+      start: Effect.void,
+      drain: Effect.void,
+    });
     const orchestrationReactorLayer = OrchestrationReactorLive.pipe(
+      Layer.provideMerge(agentQualityTraceLayer),
       Layer.provideMerge(runtimeIngestionLayer),
       Layer.provideMerge(providerCommandReactorLayer),
       Layer.provideMerge(checkpointReactorLayer),
-      Layer.provideMerge(studioOutputReactorLayer),
+      Layer.provideMerge(hubOutputReactorLayer),
+      Layer.provideMerge(threadGitMetadataReactorLayer),
+      Layer.provideMerge(sidechatExpiryReactorLayer),
     );
-    const layer = orchestrationReactorLayer.pipe(
+    const layer = makeProviderRuntimeReconcilerLive(options?.runtimeReconcilerOptions).pipe(
+      Layer.provideMerge(orchestrationReactorLayer),
+      Layer.provide(providerSessionDirectoryLayer),
+      Layer.provide(ProviderRuntimeEventRepositoryLive),
       Layer.provide(persistenceLayer),
       Layer.provideMerge(ServerConfig.layerTest(workspaceDir, rootDir)),
+      Layer.provideMerge(settingsLayer),
       Layer.provideMerge(NodeServices.layer),
     );
 
-    const runtime = ManagedRuntime.make(layer);
+    const runtime = ManagedRuntime.make(
+      layer.pipe(Layer.orDie) as Layer.Layer<Layer.Success<typeof layer>>,
+    );
     const engine = yield* tryRuntimePromise("load OrchestrationEngine service", () =>
       runtime.runPromise(Effect.service(OrchestrationEngineService)),
     ).pipe(Effect.orDie);
@@ -351,6 +418,10 @@ export const makeOrchestrationIntegrationHarness = (
     ).pipe(Effect.orDie);
     const providerService = yield* tryRuntimePromise("load ProviderService service", () =>
       runtime.runPromise(Effect.service(ProviderService)),
+    ).pipe(Effect.orDie);
+    const runtimeReconciler = yield* tryRuntimePromise(
+      "load ProviderRuntimeReconciler service",
+      () => runtime.runPromise(Effect.service(ProviderRuntimeReconciler)),
     ).pipe(Effect.orDie);
     const checkpointStore = yield* tryRuntimePromise("load CheckpointStore service", () =>
       runtime.runPromise(Effect.service(CheckpointStore)),
@@ -387,7 +458,9 @@ export const makeOrchestrationIntegrationHarness = (
           .getSnapshot()
           .pipe(
             Effect.map(
-              (snapshot) => snapshot.threads.find((thread) => thread.id === threadId) ?? null,
+              (snapshot) =>
+                snapshot.threads.find((thread: OrchestrationThread) => thread.id === threadId) ??
+                null,
             ),
           ),
         (thread): thread is OrchestrationThread => thread !== null && predicate(thread),
@@ -511,6 +584,7 @@ export const makeOrchestrationIntegrationHarness = (
       engine,
       snapshotQuery,
       providerService,
+      runtimeReconciler,
       checkpointStore,
       checkpointRepository,
       waitForThread,

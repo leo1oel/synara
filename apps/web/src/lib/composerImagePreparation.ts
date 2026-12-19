@@ -1,8 +1,7 @@
-// FILE: composerImagePreparation.ts
-// Purpose: Normalize oversized composer images without decoding unbounded pixels on the UI thread.
-// Layer: Web composer utility
+import { MODEL_SCREEN_IMAGE_MAX_DIMENSION } from "@synara/shared/modelImageBudget";
 
 import {
+  ATTACHMENT_THUMBNAIL_MAX_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_IMPORT_BYTES,
 } from "@synara/contracts";
@@ -20,6 +19,11 @@ const COMPOSER_IMAGE_MAX_RENDER_PIXELS = 24_000_000;
 const COMPOSER_IMAGE_MAX_RENDER_EDGE = 8_192;
 const COMPOSER_IMAGE_QUALITY = 0.92;
 const COMPOSER_IMAGE_MAX_RESIZE_ATTEMPTS = 3;
+// Thumbnails render at 60 CSS px with object-cover, so the short edge covers a 3x display; the long-edge cap bounds very tall captures.
+const THUMBNAIL_SHORT_EDGE = 256;
+const THUMBNAIL_LONG_EDGE = 1024;
+const THUMBNAIL_QUALITY = 0.8;
+const THUMBNAIL_MIN_SOURCE_BYTES = 160 * 1024;
 const AUTOMATICALLY_OPTIMIZABLE_IMAGE_TYPES = new Set([
   "image/bmp",
   "image/jpeg",
@@ -312,7 +316,7 @@ async function optimizeOnMainThread(
 ): Promise<Blob> {
   const decoded = await decodeComposerImage(file, sourceSize, initialSize);
   try {
-    let size = { width: decoded.width, height: decoded.height };
+    let size = initialSize;
     let blob = await encodeCanvas(decoded.source, size, mimeType);
     for (
       let attempt = 0;
@@ -329,10 +333,24 @@ async function optimizeOnMainThread(
   }
 }
 
+interface WorkerEncodeOptions {
+  readonly quality: number;
+  readonly targetBytes: number;
+  readonly maxResizeAttempts: number;
+  readonly preserveOrientation?: boolean;
+}
+
+const COMPOSER_IMAGE_ENCODE_OPTIONS: WorkerEncodeOptions = {
+  quality: COMPOSER_IMAGE_QUALITY,
+  targetBytes: COMPOSER_IMAGE_OPTIMIZED_TARGET_BYTES,
+  maxResizeAttempts: COMPOSER_IMAGE_MAX_RESIZE_ATTEMPTS,
+};
+
 function optimizeInWorker(
   file: File,
   initialSize: ImageDimensions,
   mimeType: "image/jpeg" | "image/webp",
+  options: WorkerEncodeOptions = COMPOSER_IMAGE_ENCODE_OPTIONS,
 ): Promise<Blob> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL("./composerImagePreparation.worker.ts", import.meta.url), {
@@ -365,17 +383,25 @@ function optimizeInWorker(
       file,
       width: initialSize.width,
       height: initialSize.height,
+      preserveOrientation: options.preserveOrientation,
       mimeType,
-      quality: COMPOSER_IMAGE_QUALITY,
-      targetBytes: COMPOSER_IMAGE_OPTIMIZED_TARGET_BYTES,
-      maxResizeAttempts: COMPOSER_IMAGE_MAX_RESIZE_ATTEMPTS,
+      quality: options.quality,
+      targetBytes: options.targetBytes,
+      maxResizeAttempts: options.maxResizeAttempts,
     });
   });
 }
 
-async function optimizeOversizedComposerImage(file: File): Promise<File> {
+async function optimizeOversizedComposerImage(file: File, maxDimension?: number): Promise<File> {
   const dimensions = await readImageDimensions(file);
-  const renderSize = boundedRenderSize(dimensions.width, dimensions.height);
+  const bounded = boundedRenderSize(dimensions.width, dimensions.height);
+  const scale = maxDimension
+    ? Math.min(1, maxDimension / Math.max(bounded.width, bounded.height))
+    : 1;
+  const renderSize = {
+    width: Math.max(1, Math.round(bounded.width * scale)),
+    height: Math.max(1, Math.round(bounded.height * scale)),
+  };
   const mimeType = outputMimeType(file);
   let blob: Blob;
   if (typeof Worker === "function" && typeof OffscreenCanvas === "function") {
@@ -395,7 +421,6 @@ async function optimizeOversizedComposerImage(file: File): Promise<File> {
   });
 }
 
-/** Leaves provider-safe images untouched; oversized raster images are bounded and normalized. */
 export async function prepareComposerImageFile(file: File): Promise<File> {
   if (!file.type.startsWith("image/")) {
     throw new ComposerImagePreparationError(`'${imageName(file)}' is not an image file.`);
@@ -418,5 +443,48 @@ export async function prepareComposerImageFile(file: File): Promise<File> {
     throw new ComposerImagePreparationError(`Synara could not optimize '${imageName(file)}'.`, {
       cause,
     });
+  }
+}
+
+export async function prepareModelScreenImage(file: File): Promise<File> {
+  const dimensions = await readImageDimensions(file);
+  if (Math.max(dimensions.width, dimensions.height) <= MODEL_SCREEN_IMAGE_MAX_DIMENSION)
+    return file;
+  return optimizeOversizedComposerImage(file, MODEL_SCREEN_IMAGE_MAX_DIMENSION);
+}
+
+export async function createComposerImageThumbnail(file: File): Promise<Blob | null> {
+  if (
+    file.size <= THUMBNAIL_MIN_SOURCE_BYTES ||
+    !AUTOMATICALLY_OPTIMIZABLE_IMAGE_TYPES.has(file.type.toLowerCase()) ||
+    typeof Worker !== "function" ||
+    typeof OffscreenCanvas !== "function"
+  ) {
+    return null;
+  }
+  try {
+    const { width, height } = await readImageDimensions(file);
+    const scale = Math.min(
+      1,
+      THUMBNAIL_SHORT_EDGE / Math.min(width, height),
+      THUMBNAIL_LONG_EDGE / Math.max(width, height),
+    );
+    const blob = await optimizeInWorker(
+      file,
+      {
+        width: Math.max(1, Math.round(width * scale)),
+        height: Math.max(1, Math.round(height * scale)),
+      },
+      "image/webp",
+      {
+        quality: THUMBNAIL_QUALITY,
+        targetBytes: ATTACHMENT_THUMBNAIL_MAX_BYTES / 2,
+        maxResizeAttempts: 2,
+        preserveOrientation: true,
+      },
+    );
+    return blob.size > 0 && blob.size <= ATTACHMENT_THUMBNAIL_MAX_BYTES ? blob : null;
+  } catch {
+    return null;
   }
 }

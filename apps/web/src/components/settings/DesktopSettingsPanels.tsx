@@ -1,19 +1,21 @@
-// FILE: DesktopSettingsPanels.tsx
-// Purpose: Own settings panels whose behavior depends on browser or desktop-native lifecycles.
-// Layer: Settings UI components
-// Exports: NotificationsSettingsPanel, AppSnapSettingsPanel
+import { readExecutionContext } from "~/lib/hosts/executionContext";
+import { REMOTE_NATIVE_UNAVAILABLE } from "@synara/shared/remoteCapabilities";
 
 import {
   type DesktopAppSnapPermission,
+  type DesktopAppSnapSettingsPane,
   type DesktopAppSnapState,
   type ResolvedKeybindingsConfig,
 } from "@synara/contracts";
 import { appSnapShortcutLabels } from "@synara/shared/appSnapShortcut";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useNavigate } from "@tanstack/react-router";
+import { useEffect, useId, useRef, useState } from "react";
 
 import type { AppSettingsBinding } from "~/appSettings";
 import { createLatestAppSnapRequestGuard } from "~/appSnap.logic";
+import { useDesktopNotchIsland, useNotchIslandAltoAccess } from "~/hooks/useDesktopNotchIsland";
+import { useRefreshOnWindowReturn } from "~/hooks/useRefreshOnWindowReturn";
 import { playAppSnapCaptureSound } from "~/lib/appSnapSound";
 import { CentralIcon } from "~/lib/central-icons";
 import { cn } from "~/lib/utils";
@@ -27,25 +29,31 @@ import {
   SETTINGS_CARD_ROW_DESCRIPTION_CLASS_NAME,
   SETTINGS_CARD_ROW_TITLE_CLASS_NAME,
 } from "~/settingsPanelStyles";
+import { useAppSnapPermissionGuideBridge } from "./AppSnapPermissionSection";
+import { AppSnapShortcutControl } from "./AppSnapShortcutControl";
+import { SettingResetButton } from "./SettingControls";
+import { SettingsCard, SettingsRow, SettingsSection } from "./SettingsPanelPrimitives";
 import { Button } from "~/components/ui/button";
 import { Switch } from "~/components/ui/switch";
 import { toastManager } from "~/components/ui/toast";
 import { serverConfigQueryOptions } from "~/lib/serverReactQuery";
-import { AppSnapShortcutControl } from "./AppSnapShortcutControl";
-import { SettingResetButton } from "./SettingControls";
-import { SettingsCard, SettingsRow, SettingsSection } from "./SettingsPanelPrimitives";
+import { useTranslation, t } from "~/i18n";
 
 function appSnapStatusText(state: DesktopAppSnapState | null): string {
-  if (!state) return "Available in the Synara desktop app";
-  if (!state.supported) return state.message ?? "Available on macOS only";
+  if (!state) return "Available in the Lattice desktop app";
+  if (!state.supported) {
+    return state.message?.replaceAll("Synara", "Lattice") ?? "Available on macOS only";
+  }
   if (state.status === "ready") {
     const shortcut = state.shortcut;
-    const label = shortcut ? appSnapShortcutLabels(shortcut).join(" + ") : "the shortcut";
-    return `Listening — press ${label} to snap`;
+    const label = shortcut
+      ? appSnapShortcutLabels(shortcut).join(" + ")
+      : t("settings:theShortcut");
+    return t("settings:listeningPressToSnap", { value0: label });
   }
-  if (state.status === "disabled") return "Off";
-  if (state.status === "starting") return "Starting the capture listener…";
-  return state.message ?? "Permission setup required";
+  if (state.status === "disabled") return t("automation:traitsPicker_off");
+  if (state.status === "starting") return t("settings:startingTheCaptureListener");
+  return state.message?.replaceAll("Synara", "Lattice") ?? t("settings:permissionSetupRequired");
 }
 
 const EMPTY_KEYBINDINGS: ResolvedKeybindingsConfig = [];
@@ -60,7 +68,7 @@ const APPSNAP_PERMISSION_LABELS: Record<DesktopAppSnapPermission, string> = {
 
 function AppSnapPermissionBadge({ permission }: { permission: DesktopAppSnapPermission }) {
   return (
-    <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+    <span className="inline-flex items-center gap-1.5 text-ui-xs font-medium text-muted-foreground">
       <span
         aria-hidden
         className={cn(
@@ -83,9 +91,22 @@ export function NotificationsSettingsPanel({
   updateSettings,
   active,
 }: AppSettingsBinding & { readonly active: boolean }) {
+  const { t } = useTranslation();
+  const notchIsland = useDesktopNotchIsland();
+  const notchIslandAlto = useNotchIslandAltoAccess(active && notchIsland.state?.supported === true);
+  const navigate = useNavigate();
+
   const [browserNotificationPermission, setBrowserNotificationPermission] = useState(
-    readBrowserNotificationPermissionState(),
+    readBrowserNotificationPermissionState,
   );
+
+  function setNotchIslandEnabled(enabled: boolean) {
+    void notchIsland
+      .setEnabled(enabled)
+      .catch(() =>
+        toastManager.add({ type: "error", title: t("settings:couldNotUpdateNotchIsland") }),
+      );
+  }
 
   useEffect(() => {
     const timeoutId = window.setTimeout(() => {
@@ -116,23 +137,25 @@ export function NotificationsSettingsPanel({
     updateSettings({ enableSystemTaskCompletionNotifications: false });
     toastManager.add({
       type: permission === "denied" ? "warning" : "error",
-      title: "Desktop notifications unavailable",
+      title: t("settings:desktopNotificationsUnavailable"),
       description: buildNotificationSettingsSupportText(permission),
     });
   }
 
   async function sendTestNotification() {
-    const title = "Activity notification";
+    const title = t("settings:activityNotification");
     const body = "Notification test for chats and terminal agents.";
 
     if (window.desktopBridge) {
       const shown = await window.desktopBridge.notifications.show({ title, body, silent: false });
       toastManager.add({
         type: shown ? "success" : "warning",
-        title: shown ? "Test notification sent" : "Notifications unavailable",
+        title: shown
+          ? t("settings:testNotificationSent")
+          : t("settings:notifications_notificationsUnavailable"),
         description: shown
-          ? "Your operating system should show the notification."
-          : "Desktop notifications are not supported on this device.",
+          ? t("settings:yourOperatingSystemShouldShowTheNotification")
+          : t("settings:desktopNotificationsAreNotSupportedOnThisDevice"),
       });
       return;
     }
@@ -142,7 +165,7 @@ export function NotificationsSettingsPanel({
     if (permission !== "granted") {
       toastManager.add({
         type: permission === "denied" ? "warning" : "error",
-        title: "Desktop notifications unavailable",
+        title: t("settings:desktopNotificationsUnavailable"),
         description: buildNotificationSettingsSupportText(permission),
       });
       return;
@@ -154,8 +177,8 @@ export function NotificationsSettingsPanel({
     });
     toastManager.add({
       type: "success",
-      title: "Test notification sent",
-      description: "Your browser should show the notification.",
+      title: t("settings:testNotificationSent"),
+      description: t("settings:yourBrowserShouldShowTheNotification"),
     });
   }
 
@@ -163,14 +186,15 @@ export function NotificationsSettingsPanel({
 
   return (
     <div className="space-y-6">
-      <SettingsSection title="Activity alerts">
+      <SettingsSection title="settings:notifications_activityAlerts">
         <SettingsRow
-          title="Activity toasts"
-          description="Show an in-app toast when a chat or managed terminal agent finishes or needs input."
+          id="setting-activity-toasts"
+          title="settings:changed_activityToasts"
+          description="settings:showAnInAppToastWhenAChatOr"
           resetAction={
             settings.enableTaskCompletionToasts !== defaults.enableTaskCompletionToasts ? (
               <SettingResetButton
-                label="activity toasts"
+                label={t("settings:activityToasts")}
                 onClick={() =>
                   updateSettings({
                     enableTaskCompletionToasts: defaults.enableTaskCompletionToasts,
@@ -185,20 +209,21 @@ export function NotificationsSettingsPanel({
               onCheckedChange={(checked) =>
                 updateSettings({ enableTaskCompletionToasts: Boolean(checked) })
               }
-              aria-label="Activity toast notifications"
+              aria-label={t("settings:activityToastNotifications")}
             />
           }
         />
 
         <SettingsRow
-          title="Desktop notifications"
-          description="Show an OS notification when a chat or managed terminal agent finishes or needs input while the app is in the background."
+          id="setting-desktop-notifications"
+          title="settings:changed_desktopNotifications"
+          description="settings:showAnOSNotificationWhenAChatOrManaged"
           status={buildNotificationSettingsSupportText(browserNotificationPermission)}
           resetAction={
             settings.enableSystemTaskCompletionNotifications !==
             defaults.enableSystemTaskCompletionNotifications ? (
               <SettingResetButton
-                label="desktop notifications"
+                label={t("settings:desktopNotifications")}
                 onClick={() =>
                   updateSettings({
                     enableSystemTaskCompletionNotifications:
@@ -211,33 +236,122 @@ export function NotificationsSettingsPanel({
           control={
             <div className="flex w-full items-center gap-2 sm:w-auto sm:justify-end">
               <Button size="xs" variant="outline" onClick={() => void sendTestNotification()}>
-                Test
+                {t("workspace:test")}
               </Button>
               <Switch
                 checked={settings.enableSystemTaskCompletionNotifications}
                 onCheckedChange={(checked) => {
                   void setSystemNotificationsEnabled(Boolean(checked));
                 }}
-                aria-label="Desktop activity notifications"
+                aria-label={t("settings:desktopActivityNotifications")}
               />
             </div>
           }
         />
+
+        <SettingsRow
+          id="setting-wait-for-subagents"
+          title="settings:waitForSubagents"
+          description="settings:alertOnceTheAgentAndAllOfItsBackground"
+          resetAction={
+            settings.notifyAfterSubagentsFinish !== defaults.notifyAfterSubagentsFinish ? (
+              <SettingResetButton
+                label={t("settings:waitForSubagents2")}
+                onClick={() =>
+                  updateSettings({
+                    notifyAfterSubagentsFinish: defaults.notifyAfterSubagentsFinish,
+                  })
+                }
+              />
+            ) : null
+          }
+          control={
+            <Switch
+              checked={settings.notifyAfterSubagentsFinish}
+              onCheckedChange={(checked) =>
+                updateSettings({ notifyAfterSubagentsFinish: Boolean(checked) })
+              }
+              aria-label={t("settings:waitForSubagentsBeforeAlerting")}
+            />
+          }
+        />
+
+        {notchIsland.state?.supported && notchIslandAlto === false ? (
+          <SettingsRow
+            id="setting-notch-island"
+            title="settings:notchIsland"
+            description="settings:notchIslandAltoDescription"
+            control={
+              <Button
+                size="xs"
+                shape="capsule"
+                variant="subtle"
+                onClick={() => void navigate({ to: "/settings", search: { section: "profile" } })}
+              >
+                {t("settings:viewAltoPlans")}
+              </Button>
+            }
+          />
+        ) : notchIsland.state?.supported ? (
+          <SettingsRow
+            id="setting-notch-island"
+            title="settings:notchIsland"
+            description="settings:notchIslandDescription"
+            resetAction={
+              notchIsland.state.enabled ? null : (
+                <SettingResetButton
+                  label={t("settings:notchIsland")}
+                  onClick={() => setNotchIslandEnabled(true)}
+                />
+              )
+            }
+            control={
+              <Switch
+                checked={notchIsland.state.enabled}
+                onCheckedChange={(checked) => setNotchIslandEnabled(Boolean(checked))}
+                aria-label={t("settings:notchIsland")}
+              />
+            }
+          />
+        ) : null}
       </SettingsSection>
     </div>
   );
 }
 
-export function AppSnapSettingsPanel({
+export function AppSnapSettingsPanel(props: AppSettingsBinding & { readonly active: boolean }) {
+  return readExecutionContext()?.remote ? (
+    props.active ? (
+      <p className="text-ui text-muted-foreground">
+        {REMOTE_NATIVE_UNAVAILABLE} Return to this computer to manage its permissions.
+      </p>
+    ) : null
+  ) : (
+    <LocalAppSnapSettingsPanel {...props} />
+  );
+}
+
+function LocalAppSnapSettingsPanel({
   settings,
   defaults,
   updateSettings,
   active,
 }: AppSettingsBinding & { readonly active: boolean }) {
+  const { t } = useTranslation();
+
   const [appSnapState, setAppSnapState] = useState<DesktopAppSnapState | null>(null);
-  const appSnapRequestGuardRef = useRef(createLatestAppSnapRequestGuard());
+  const [openGuidePane, setOpenGuidePane] = useState<DesktopAppSnapSettingsPane | null>(null);
+  const [appSnapRequestGuard] = useState(createLatestAppSnapRequestGuard);
   const serverConfigQuery = useQuery({ ...serverConfigQueryOptions(), enabled: active });
   const keybindings = serverConfigQuery.data?.keybindings ?? EMPTY_KEYBINDINGS;
+
+  useRefreshOnWindowReturn(() => window.desktopBridge?.appSnap?.getState(), active);
+
+  // Panel-level because hooks above the `!active` return stay mounted while hidden, so a dismissed coach still clears the pane.
+  useAppSnapPermissionGuideBridge({
+    onStateChange: setAppSnapState,
+    onGuidePaneChange: setOpenGuidePane,
+  });
 
   useEffect(() => {
     const bridge = window.desktopBridge?.appSnap;
@@ -259,14 +373,14 @@ export function AppSnapSettingsPanel({
   }, []);
 
   async function setAppSnapEnabled(nextEnabled: boolean) {
-    const requestGuard = appSnapRequestGuardRef.current;
+    const requestGuard = appSnapRequestGuard;
     const requestId = requestGuard.begin();
     const bridge = window.desktopBridge?.appSnap;
     if (!bridge) {
       toastManager.add({
         type: "warning",
         title: "AppSnap unavailable",
-        description: "AppSnap requires the Synara desktop app on macOS.",
+        description: "AppSnap requires the Lattice desktop app on macOS.",
       });
       return;
     }
@@ -282,11 +396,17 @@ export function AppSnapSettingsPanel({
       const state = await bridge.setEnabled(nextEnabled);
       if (!requestGuard.isCurrent(requestId)) return;
       setAppSnapState(state);
-      if (nextEnabled && (state.status === "permission-required" || state.status === "error")) {
+      if (nextEnabled && state.status === "permission-required") {
+        if (state.inputMonitoringPermission !== "granted") {
+          setOpenGuidePane("input-monitoring");
+        } else if (state.screenRecordingPermission !== "granted") {
+          setOpenGuidePane("screen-recording");
+        }
+      } else if (nextEnabled && state.status === "error") {
         toastManager.add({
           type: "warning",
-          title: "Finish AppSnap setup",
-          description: state.message ?? "Allow the required macOS permissions, then try again.",
+          title: t("settings:finishAppSnapSetup"),
+          description: state.message ?? t("settings:allowTheRequiredMacOSPermissionsThenTryAgain"),
         });
       }
     } catch (error) {
@@ -294,8 +414,9 @@ export function AppSnapSettingsPanel({
       updateSettings({ enableAppSnap: false });
       toastManager.add({
         type: "error",
-        title: "AppSnap setup failed",
-        description: error instanceof Error ? error.message : "Could not configure AppSnap.",
+        title: t("settings:appSnapSetupFailed"),
+        description:
+          error instanceof Error ? error.message : t("settings:couldNotConfigureAppSnap"),
       });
     }
   }
@@ -303,7 +424,7 @@ export function AppSnapSettingsPanel({
   async function recheckAppSnapPermissions() {
     const bridge = window.desktopBridge?.appSnap;
     if (!bridge) return;
-    const requestGuard = appSnapRequestGuardRef.current;
+    const requestGuard = appSnapRequestGuard;
     const requestId = requestGuard.begin();
     try {
       await bridge.requestPermissions();
@@ -333,32 +454,32 @@ export function AppSnapSettingsPanel({
         </span>
         <div className="min-w-0 space-y-1">
           <p className={SETTINGS_CARD_ROW_TITLE_CLASS_NAME}>
-            Take an AppSnap to show your agent another app's window
+            {t("settings:takeAnAppSnapToShowYourAgentAnotherApp")}
           </p>
           <p className={SETTINGS_CARD_ROW_DESCRIPTION_CLASS_NAME}>
-            Press your two-key shortcut while any app is frontmost. Synara captures that window as
-            an image, brings itself forward, and attaches the snap to a task composer — the capture
-            stays on this device until you send the message.
+            {t("settings:pressYourTwoKeyShortcutWhileAnyAppIs")}
           </p>
           {!supported ? (
             <p className={cn(SETTINGS_CARD_ROW_DESCRIPTION_CLASS_NAME, "pt-0.5")}>
               {appSnapState
-                ? (appSnapState.message ?? "AppSnap is available only in the macOS desktop app.")
-                : "AppSnap requires the Synara desktop app on macOS."}
+                ? (appSnapState.message?.replaceAll("Synara", "Lattice") ??
+                  t("settings:appSnapIsAvailableOnlyInTheMacOSDesktopApp"))
+                : t("lattice:appSnapRequiresLatticeDesktop")}
             </p>
           ) : null}
         </div>
       </SettingsCard>
 
-      <SettingsSection title="Capture">
+      <SettingsSection title="settings:capture">
         <SettingsRow
-          title="Enable AppSnap"
-          description="Run the capture listener in the background while Synara is open."
+          id="setting-enable-appsnap"
+          title="settings:enableAppSnap"
+          description="settings:runTheCaptureListenerInTheBackgroundWhileSynara"
           status={appSnapStatusText(appSnapState)}
           resetAction={
             settings.enableAppSnap !== defaults.enableAppSnap ? (
               <SettingResetButton
-                label="AppSnap"
+                label={t("settings:appSnap")}
                 onClick={() => void setAppSnapEnabled(defaults.enableAppSnap)}
               />
             ) : null
@@ -368,14 +489,15 @@ export function AppSnapSettingsPanel({
               checked={enabled}
               disabled={!supported}
               onCheckedChange={(checked) => void setAppSnapEnabled(Boolean(checked))}
-              aria-label="Enable AppSnap"
+              aria-label={t("settings:enableAppSnap")}
             />
           }
         />
 
         <SettingsRow
-          title="Shortcut"
-          description="Choose exactly two keys: one modifier and one other key. Synara checks its own bindings and asks macOS whether another app already owns the shortcut before saving it."
+          id="setting-shortcut"
+          title="settings:shortcut"
+          description="settings:chooseExactlyTwoKeysOneModifierAndOneOther"
           control={
             <AppSnapShortcutControl
               key={
@@ -396,18 +518,24 @@ export function AppSnapSettingsPanel({
         />
 
         <SettingsRow
-          title="Destination"
-          description="Snaps join the task you interacted with in the last minute, and consecutive snaps stay together. Otherwise Synara opens a fresh task with the capture attached."
-          control={<span className="text-xs font-medium text-muted-foreground">Automatic</span>}
+          id="setting-destination"
+          title="git:destination"
+          description="settings:snapsJoinTheTaskYouInteractedWithInThe2"
+          control={
+            <span className="text-ui leading-snug font-medium text-muted-foreground">
+              {t("settings:automatic")}
+            </span>
+          }
         />
 
         <SettingsRow
-          title="Capture sound"
-          description="Play a short shutter cue when a window is captured."
+          id="setting-capture-sound"
+          title="settings:captureSound"
+          description="settings:playAShortShutterCueWhenAWindowIs"
           resetAction={
             settings.appSnapPlaySound !== defaults.appSnapPlaySound ? (
               <SettingResetButton
-                label="capture sound"
+                label={t("settings:captureSound2")}
                 onClick={() => updateSettings({ appSnapPlaySound: defaults.appSnapPlaySound })}
               />
             ) : null
@@ -415,14 +543,14 @@ export function AppSnapSettingsPanel({
           control={
             <div className="flex w-full items-center gap-2 sm:w-auto sm:justify-end">
               <Button size="xs" variant="outline" onClick={() => void playAppSnapCaptureSound()}>
-                Preview
+                {t("workspace:settings_gitToastPreview")}
               </Button>
               <Switch
                 checked={settings.appSnapPlaySound}
                 onCheckedChange={(checked) =>
                   updateSettings({ appSnapPlaySound: Boolean(checked) })
                 }
-                aria-label="Play a sound when an AppSnap is captured"
+                aria-label={t("settings:playASoundWhenAnAppSnapIsCaptured")}
               />
             </div>
           }
@@ -430,20 +558,20 @@ export function AppSnapSettingsPanel({
       </SettingsSection>
 
       {supported ? (
-        <SettingsSection title="macOS permissions">
+        <SettingsSection title="settings:macOSPermissions">
           <SettingsRow
-            title="Input Monitoring"
-            description="Lets Synara notice the double-Option chord while another app owns the keyboard. Nothing you type is recorded."
+            title="settings:inputMonitoring"
+            description="lattice:appSnapInputMonitoringDescription"
             control={<AppSnapPermissionBadge permission={appSnapState.inputMonitoringPermission} />}
           />
           <SettingsRow
-            title="Screen Recording"
-            description="Lets Synara capture an image of the frontmost window. Only the single window you snap is captured, only at the moment you press the chord."
+            title="settings:screenRecording"
+            description="lattice:appSnapScreenRecordingDescription"
             control={<AppSnapPermissionBadge permission={appSnapState.screenRecordingPermission} />}
           />
           <SettingsRow
-            title="Permission status"
-            description="Grant both permissions to Synara under System Settings → Privacy & Security, then recheck here. macOS may require relaunching the app after a change."
+            title="settings:permissionStatus"
+            description="lattice:appSnapPermissionStatusDescription"
             control={
               <Button
                 type="button"
@@ -451,7 +579,7 @@ export function AppSnapSettingsPanel({
                 variant="outline"
                 onClick={() => void recheckAppSnapPermissions()}
               >
-                Recheck permissions
+                {t("settings:recheckPermissions")}
               </Button>
             }
           />

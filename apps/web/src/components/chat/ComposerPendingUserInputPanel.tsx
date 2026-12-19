@@ -1,3 +1,4 @@
+import { t } from "~/i18n";
 // Note: option rows render through the shared ComposerChoiceRow (number chip +
 // label + description) so this card and the pending-approval card stay identical;
 // the nav arrows stay raw <button> since they are compact icon controls. The card
@@ -13,9 +14,14 @@ import { CheckIcon, ChevronLeftIcon, ChevronRightIcon } from "~/lib/icons";
 import { cn } from "~/lib/utils";
 import { ComposerChoiceRow } from "./ComposerChoiceRow";
 import { COMPOSER_INPUT_SURFACE_CLASS_NAME } from "./composerPickerStyles";
+import { UserInputQuestionForm } from "./UserInputQuestionForm";
+
+const NAV_BUTTON_CLASS_NAME =
+  "flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-40";
 
 interface PendingUserInputPanelProps {
   pendingUserInputs: PendingUserInput[];
+  submissionVersion: number;
   isResponding: boolean;
   answers: Record<string, PendingUserInputDraftAnswer>;
   questionIndex: number;
@@ -23,14 +29,12 @@ interface PendingUserInputPanelProps {
   onAdvance: (answerOverrides?: Record<string, PendingUserInputDraftAnswer>) => void;
   onPrevious: () => void;
   onCancel: () => void;
+  onHide: () => void;
 }
 
-const NAV_BUTTON_CLASS_NAME =
-  "flex size-5 items-center justify-center rounded-md text-[var(--color-text-foreground-tertiary)] transition-colors duration-150 hover:bg-[var(--color-background-button-secondary-hover)] hover:text-[var(--color-text-foreground)] disabled:pointer-events-none disabled:opacity-30";
-
-// Keep pending-input choices neutral so they read like Codex list controls instead of accent buttons.
 export function ComposerPendingUserInputPanel({
   pendingUserInputs,
+  submissionVersion,
   isResponding,
   answers,
   questionIndex,
@@ -38,15 +42,17 @@ export function ComposerPendingUserInputPanel({
   onAdvance,
   onPrevious,
   onCancel,
+  onHide,
 }: PendingUserInputPanelProps) {
   if (pendingUserInputs.length === 0) return null;
   const activePrompt = pendingUserInputs[0];
   if (!activePrompt) return null;
 
   return (
-    <ComposerPendingUserInputCard
+    <UserInputQuestionForm
       key={`${activePrompt.requestId}:${activePrompt.lifecycleGeneration ?? "legacy"}`}
-      prompt={activePrompt}
+      questions={activePrompt.questions}
+      submissionVersion={submissionVersion}
       isResponding={isResponding}
       answers={answers}
       questionIndex={questionIndex}
@@ -54,12 +60,14 @@ export function ComposerPendingUserInputPanel({
       onAdvance={onAdvance}
       onPrevious={onPrevious}
       onCancel={onCancel}
+      onHide={onHide}
     />
   );
 }
 
 function ComposerPendingUserInputCard({
   prompt,
+  submissionVersion,
   isResponding,
   answers,
   questionIndex,
@@ -69,6 +77,7 @@ function ComposerPendingUserInputCard({
   onCancel,
 }: {
   prompt: PendingUserInput;
+  submissionVersion: number;
   isResponding: boolean;
   answers: Record<string, PendingUserInputDraftAnswer>;
   questionIndex: number;
@@ -87,8 +96,8 @@ function ComposerPendingUserInputCard({
   }, [onAdvance]);
 
   // Cancel a pending auto-advance on unmount, and whenever the active question
-  // changes or a response goes in flight — otherwise a manual Next/Submit landing
-  // inside the 200ms window leaves a stale timer that advances or submits again.
+  // changes or a response is attempted. The version also catches immediate
+  // failures whose true/false loading state React batches into a single render.
   useEffect(() => {
     return () => {
       if (autoAdvanceTimerRef.current !== null) {
@@ -96,7 +105,7 @@ function ComposerPendingUserInputCard({
         autoAdvanceTimerRef.current = null;
       }
     };
-  }, [activeQuestion?.id, isResponding]);
+  }, [activeQuestion?.id, isResponding, submissionVersion]);
 
   const handleOptionSelection = (questionId: string, optionLabel: string) => {
     const nextDraftAnswer = onToggleOption(questionId, optionLabel);
@@ -156,7 +165,7 @@ function ComposerPendingUserInputCard({
   return (
     <div className={cn(COMPOSER_INPUT_SURFACE_CLASS_NAME, "overflow-hidden px-3.5 py-3")}>
       <div className="flex items-start justify-between gap-3">
-        <p className="min-w-0 text-[13px] font-medium leading-snug text-foreground/90">
+        <p className="min-w-0 text-ui font-medium leading-snug text-foreground/90">
           {activeQuestion.question}
         </p>
         {showNavigation ? (
@@ -166,19 +175,22 @@ function ComposerPendingUserInputCard({
               disabled={!canGoBack || isResponding}
               onClick={onPrevious}
               className={NAV_BUTTON_CLASS_NAME}
-              aria-label="Previous question"
+              aria-label={t("chat:composerPendingUserInputPanel_previousQuestion")}
             >
               <ChevronLeftIcon className="size-3.5" />
             </button>
-            <span className="px-0.5 text-[11px] tabular-nums">
-              {progress.questionIndex + 1} of {questionCount}
+            <span className="px-0.5 text-ui-sm tabular-nums">
+              {t("lattice:questionProgress", {
+                current: progress.questionIndex + 1,
+                total: questionCount,
+              })}
             </span>
             <button
               type="button"
               disabled={!canGoForward || isResponding}
               onClick={() => onAdvance()}
               className={NAV_BUTTON_CLASS_NAME}
-              aria-label="Next question"
+              aria-label={t("chat:composerPendingUserInputPanel_nextQuestion")}
             >
               <ChevronRightIcon className="size-3.5" />
             </button>
@@ -186,7 +198,9 @@ function ComposerPendingUserInputCard({
         ) : null}
       </div>
       {activeQuestion.multiSelect ? (
-        <p className="mt-1 text-[11px] text-muted-foreground/55">Select one or more.</p>
+        <p className="mt-1 text-ui-sm text-muted-foreground/55">
+          {t("chat:composerPendingUserInputPanel_selectOneOrMore")}
+        </p>
       ) : null}
       {activeQuestion.options.length > 0 ? (
         <div className="mt-2.5 space-y-0.5">
@@ -218,11 +232,11 @@ function ComposerPendingUserInputCard({
             disabled={isResponding}
             onClick={onCancel}
             className={cn(
-              "rounded-md px-2 py-1 text-[12px] text-[var(--color-text-foreground-secondary)] transition-colors duration-150 hover:bg-[var(--color-background-button-secondary-hover)] hover:text-[var(--color-text-foreground)]",
+              "rounded-md px-2 py-1 text-ui text-[var(--color-text-foreground-secondary)] transition-colors duration-150 hover:bg-[var(--color-background-button-secondary-hover)] hover:text-[var(--color-text-foreground)]",
               isResponding && "cursor-not-allowed opacity-50",
             )}
           >
-            Cancel
+            {t("common:form_cancel")}
           </button>
         </div>
       )}

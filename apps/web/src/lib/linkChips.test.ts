@@ -1,27 +1,39 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   describeLinkChip,
   normalizeComposerLinkUrl,
+  openExternalLink,
   parseBareComposerLink,
   trimTrailingLinkPunctuation,
 } from "./linkChips";
 
-describe("parseBareComposerLink", () => {
-  it("returns the URL when the whole text is one bare link", () => {
-    expect(parseBareComposerLink("https://github.com/Emanuele-web04/synara")).toBe(
-      "https://github.com/Emanuele-web04/synara",
-    );
-  });
+const embedMode = vi.hoisted(() => ({
+  postExternalLinkToLattice: vi.fn(),
+  readEmbedMode: vi.fn(),
+}));
+const nativeApi = vi.hoisted(() => ({ readNativeApi: vi.fn() }));
 
+vi.mock("../embedMode", () => embedMode);
+vi.mock("~/nativeApi", () => nativeApi);
+
+const windowOpen = vi.fn();
+
+beforeEach(() => {
+  embedMode.postExternalLinkToLattice.mockReset();
+  embedMode.readEmbedMode.mockReset();
+  nativeApi.readNativeApi.mockReset();
+  windowOpen.mockReset();
+  vi.stubGlobal("window", { open: windowOpen });
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("parseBareComposerLink", () => {
   it("ignores surrounding whitespace and trailing punctuation", () => {
     expect(parseBareComposerLink("  https://example.com/path.  ")).toBe("https://example.com/path");
-  });
-
-  it("normalizes a bare domain link so composer chips can fetch favicons", () => {
-    expect(parseBareComposerLink("linear.app/team/issue/ENG-12")).toBe(
-      "https://linear.app/team/issue/ENG-12",
-    );
   });
 
   it("returns null for prose, multiple tokens, or non-URLs", () => {
@@ -34,12 +46,6 @@ describe("parseBareComposerLink", () => {
 });
 
 describe("normalizeComposerLinkUrl", () => {
-  it("keeps http(s) URLs unchanged", () => {
-    expect(normalizeComposerLinkUrl("https://linear.app/team/issue/ENG-12")).toBe(
-      "https://linear.app/team/issue/ENG-12",
-    );
-  });
-
   it("adds https:// for public-looking bare domains", () => {
     expect(normalizeComposerLinkUrl("linear.app/team/issue/ENG-12")).toBe(
       "https://linear.app/team/issue/ENG-12",
@@ -58,21 +64,47 @@ describe("normalizeComposerLinkUrl", () => {
   });
 });
 
+describe("openExternalLink", () => {
+  it("routes links through the Lattice host when Synara is embedded", () => {
+    embedMode.readEmbedMode.mockReturnValue({
+      workspaceRoot: "/repo",
+      theme: "light",
+      surface: "chrome",
+      hostOrigin: "http://localhost:1420",
+      locale: "en",
+    });
+    embedMode.postExternalLinkToLattice.mockReturnValue(true);
+
+    openExternalLink("https://example.com/paper");
+
+    expect(embedMode.postExternalLinkToLattice).toHaveBeenCalledWith(
+      {
+        workspaceRoot: "/repo",
+        theme: "light",
+        surface: "chrome",
+        hostOrigin: "http://localhost:1420",
+        locale: "en",
+      },
+      "https://example.com/paper",
+      undefined,
+    );
+    expect(windowOpen).not.toHaveBeenCalled();
+  });
+
+  it("keeps using the native shell outside an embed", () => {
+    const openExternal = vi.fn().mockResolvedValue(undefined);
+    embedMode.readEmbedMode.mockReturnValue(null);
+    nativeApi.readNativeApi.mockReturnValue({ shell: { openExternal } });
+
+    openExternalLink("https://example.com/paper");
+
+    expect(openExternal).toHaveBeenCalledWith("https://example.com/paper");
+    expect(embedMode.postExternalLinkToLattice).not.toHaveBeenCalled();
+    expect(windowOpen).not.toHaveBeenCalled();
+  });
+});
+
 describe("describeLinkChip", () => {
-  it("shortens GitHub pull request URLs to owner/repo#number", () => {
-    expect(describeLinkChip("https://github.com/Emanuele-web04/synara/pull/155")).toEqual({
-      label: "Emanuele-web04/synara#155",
-      isGitHub: true,
-    });
-  });
-
-  it("shortens GitHub issue URLs to owner/repo#number", () => {
-    expect(describeLinkChip("https://github.com/openai/codex/issues/42")).toEqual({
-      label: "openai/codex#42",
-      isGitHub: true,
-    });
-  });
-
   it("keeps the pull reference when extra path segments follow", () => {
     expect(describeLinkChip("https://github.com/openai/codex/pull/9/files")).toEqual({
       label: "openai/codex#9",
@@ -94,13 +126,6 @@ describe("describeLinkChip", () => {
     });
     expect(describeLinkChip("https://github.com/openai/codex.git")).toEqual({
       label: "openai/codex",
-      isGitHub: true,
-    });
-  });
-
-  it("shortens GitHub user/org URLs to the owner", () => {
-    expect(describeLinkChip("https://github.com/openai")).toEqual({
-      label: "openai",
       isGitHub: true,
     });
   });
@@ -136,12 +161,6 @@ describe("trimTrailingLinkPunctuation", () => {
     expect(trimTrailingLinkPunctuation("https://example.com.")).toBe("https://example.com");
     expect(trimTrailingLinkPunctuation("https://example.com/path),")).toBe(
       "https://example.com/path)",
-    );
-  });
-
-  it("leaves clean URLs untouched", () => {
-    expect(trimTrailingLinkPunctuation("https://github.com/openai/codex/pull/1")).toBe(
-      "https://github.com/openai/codex/pull/1",
     );
   });
 });

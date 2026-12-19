@@ -1,5 +1,11 @@
-import type { NativeApi, OrchestrationShellSnapshot } from "@synara/contracts";
-import { ProjectId, ThreadId } from "@synara/contracts";
+import type { ModelSelection, NativeApi, OrchestrationShellSnapshot } from "@synara/contracts";
+import {
+  ClientOrchestrationCommand,
+  MAX_WEBSOCKET_MESSAGE_BYTES,
+  ProjectId,
+  ThreadId,
+} from "@synara/contracts";
+import { Schema } from "effect";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Project, Thread } from "../types";
@@ -7,7 +13,9 @@ import {
   clearSidechatPaneRetention,
   createOrJoinSidechat,
   createSidechatThread,
+  createStandaloneSidechat,
   getSidechatPaneRetentionVersion,
+  sendSidechatPrompt,
   sidechatPaneRetentionRemainingMs,
   subscribeSidechatPaneRetention,
   type SidechatCreationFlight,
@@ -15,6 +23,7 @@ import {
 } from "./sidechatCreation";
 
 vi.mock("./utils", () => ({
+  randomUUID: () => crypto.randomUUID(),
   newCommandId: () => "command-1",
   newMessageId: () => "message-1",
   newThreadId: () => "sidechat-thread",
@@ -24,6 +33,7 @@ const sourceThread = {
   id: ThreadId.makeUnsafe("source-thread"),
   projectId: ProjectId.makeUnsafe("project-1"),
   title: "Source thread",
+  runtimeMode: "full-access",
   envMode: "local",
   branch: "main",
   worktreePath: null,
@@ -43,11 +53,13 @@ const project = {
 const selectedModelSelection = { provider: "codex", model: "gpt-5.6" } as const;
 
 function makeApi(input?: {
+  copyOnHost?: boolean;
   dispatchCommand?: ReturnType<typeof vi.fn>;
   getShellSnapshot?: ReturnType<typeof vi.fn>;
 }): NativeApi {
   return {
     orchestration: {
+      supportsSidechatSourceTranscript: () => input?.copyOnHost ?? true,
       dispatchCommand: input?.dispatchCommand ?? vi.fn().mockResolvedValue(undefined),
       getShellSnapshot:
         input?.getShellSnapshot ?? vi.fn().mockResolvedValue({} as OrchestrationShellSnapshot),
@@ -59,6 +71,142 @@ describe("createSidechatThread", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     clearSidechatPaneRetention(ThreadId.makeUnsafe("sidechat-thread"));
+  });
+
+  it("sends a compact source reference even when the open transcript exceeds 2 MiB", async () => {
+    const messages = Array.from({ length: 948 }, (_, i) => ({
+      id: `message-${i}`,
+      role: "assistant",
+      text: `${i} ${"文".repeat(1024)}`,
+      createdAt: "2026-09-20T00:00:00.000Z",
+      streaming: false,
+    })) as Thread["messages"];
+    expect(new TextEncoder().encode(JSON.stringify(messages)).length).toBeGreaterThan(
+      2 * 1024 ** 2,
+    );
+    const dispatchCommand = vi.fn().mockResolvedValue(undefined);
+    await createSidechatThread({
+      api: makeApi({ dispatchCommand }),
+      project,
+      sourceThread: { ...sourceThread, messages },
+      selectedModelSelection,
+      openSidechat: vi.fn(),
+      syncServerShellSnapshot: vi.fn(),
+    });
+    const [command] = dispatchCommand.mock.calls[0]!;
+    expect(command).toMatchObject({
+      type: "thread.fork.create",
+      sourceThreadId: sourceThread.id,
+      importedMessages: "source-thread",
+    });
+    const wire = JSON.stringify(command);
+    expect(new TextEncoder().encode(wire).length).toBeLessThan(2048);
+    expect(Schema.decodeUnknownSync(ClientOrchestrationCommand)(JSON.parse(wire))).toMatchObject({
+      importedMessages: "source-thread",
+    });
+  });
+
+  it("keeps legacy inline creation for older hosts and avoids sending oversized histories to them", async () => {
+    const dispatchCommand = vi.fn().mockResolvedValue(undefined);
+    const create = (text: string) =>
+      createSidechatThread({
+        api: makeApi({ dispatchCommand, copyOnHost: false }),
+        project,
+        selectedModelSelection,
+        sourceThread: {
+          ...sourceThread,
+          messages: [
+            {
+              id: "first",
+              role: "assistant",
+              text,
+              streaming: false,
+              createdAt: "2026-09-20T00:00:00.000Z",
+            },
+          ] as Thread["messages"],
+        },
+        openSidechat: vi.fn(),
+        syncServerShellSnapshot: vi.fn(),
+      });
+    const shortText = "hello";
+    await create(shortText);
+    const [inlineCommand] = dispatchCommand.mock.calls[0]!;
+    expect(inlineCommand.importedMessages).toMatchObject([{ text: shortText }]);
+
+    await expect(create("a".repeat(MAX_WEBSOCKET_MESSAGE_BYTES))).rejects.toThrow(
+      "Update the Synara host",
+    );
+    const shortCommandBytes = new TextEncoder().encode(JSON.stringify(inlineCommand)).byteLength;
+    const nearLimitTextBytes =
+      MAX_WEBSOCKET_MESSAGE_BYTES - shortCommandBytes + shortText.length - 32;
+    await expect(create("a".repeat(nearLimitTextBytes))).rejects.toThrow("Update the Synara host");
+    expect(dispatchCommand).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["codex", "claudeAgent"] as const)(
+    "inherits Full access for a %s fork and its first prompt",
+    async (provider) => {
+      const dispatchCommand = vi.fn().mockResolvedValue(undefined);
+      await createSidechatThread({
+        api: makeApi({ dispatchCommand }),
+        project,
+        sourceThread,
+        selectedModelSelection: { provider, model: "test-model" },
+        initialPrompt: "Investigate this",
+        openSidechat: vi.fn(),
+        syncServerShellSnapshot: vi.fn(),
+      });
+      expect(dispatchCommand.mock.calls.map(([command]) => command.runtimeMode)).toEqual([
+        "full-access",
+        "full-access",
+      ]);
+    },
+  );
+
+  it.each([
+    [{ provider: "codex", model: "test-model" }, "auto"],
+    [{ provider: "claudeAgent", model: "test-model", supportsAutoMode: true }, "auto"],
+    [
+      { provider: "claudeAgent", model: "test-model", supportsAutoMode: false },
+      "approval-required",
+    ],
+    [{ provider: "claudeAgent", model: "test-model" }, "approval-required"],
+  ] satisfies [ModelSelection, string][])(
+    "normalizes inherited Auto for %j to %s",
+    async (modelSelection, expectedRuntimeMode) => {
+      const dispatchCommand = vi.fn().mockResolvedValue(undefined);
+      await createSidechatThread({
+        api: makeApi({ dispatchCommand }),
+        project,
+        sourceThread: { ...sourceThread, runtimeMode: "auto" },
+        selectedModelSelection: modelSelection,
+        initialPrompt: "Investigate this",
+        openSidechat: vi.fn(),
+        syncServerShellSnapshot: vi.fn(),
+      });
+      expect(dispatchCommand.mock.calls.map(([command]) => command.runtimeMode)).toEqual([
+        expectedRuntimeMode,
+        expectedRuntimeMode,
+      ]);
+    },
+  );
+
+  it("uses the selected composer permission instead of the older source value", async () => {
+    const dispatchCommand = vi.fn().mockResolvedValue(undefined);
+    await createSidechatThread({
+      api: makeApi({ dispatchCommand }),
+      project,
+      sourceThread,
+      selectedModelSelection,
+      runtimeMode: "approval-required",
+      initialPrompt: "Investigate this",
+      openSidechat: vi.fn(),
+      syncServerShellSnapshot: vi.fn(),
+    });
+    expect(dispatchCommand.mock.calls.map(([command]) => command.runtimeMode)).toEqual([
+      "approval-required",
+      "approval-required",
+    ]);
   });
 
   it("opens the fork before waiting for the shell snapshot", async () => {
@@ -215,6 +363,109 @@ describe("createSidechatThread", () => {
   });
 });
 
+describe("createStandaloneSidechat", () => {
+  const context = {
+    kind: "github-item",
+    itemKind: "issue",
+    repository: "octo/repo",
+    number: 42,
+    url: "https://github.com/octo/repo/issues/42",
+  } as const;
+
+  it("creates a source-less sidechat in the project's checkout and opens it before syncing", async () => {
+    const order: string[] = [];
+    const dispatchCreate = vi.fn(async (_command: Record<string, unknown>) => {
+      order.push("create");
+    });
+    const openSidechat = vi.fn(() => order.push("open"));
+    const getShellSnapshot = vi.fn(async () => {
+      order.push("snapshot");
+      return {} as OrchestrationShellSnapshot;
+    });
+    const result = await createStandaloneSidechat({
+      api: makeApi({ getShellSnapshot }),
+      projectId: project.id,
+      context,
+      itemTitle: "Crash on launch",
+      modelSelection: { provider: "claudeAgent", model: "claude-opus-4-6" },
+      runtimeMode: "auto",
+      dispatchCreate,
+      openSidechat,
+      syncServerShellSnapshot: vi.fn(),
+    });
+
+    expect(dispatchCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "thread.create",
+        threadId: "sidechat-thread",
+        projectId: project.id,
+        title: "Sidechat: Crash on launch",
+        envMode: "local",
+        branch: null,
+        worktreePath: null,
+        sidechatContext: context,
+        interactionMode: "default",
+      }),
+    );
+    const command = dispatchCreate.mock.calls[0]?.[0];
+    expect(command).not.toHaveProperty("sourceThreadId");
+    expect(command).not.toHaveProperty("parentThreadId");
+    expect(openSidechat).toHaveBeenCalledWith("sidechat-thread");
+    expect(order).toEqual(["create", "open", "snapshot"]);
+    expect(result).toEqual({ threadId: "sidechat-thread", promptError: null, snapshotError: null });
+  });
+
+  it("downgrades Auto where the chosen provider cannot run it", async () => {
+    const dispatchCreate = vi.fn().mockResolvedValue(undefined);
+    await createStandaloneSidechat({
+      api: makeApi(),
+      projectId: project.id,
+      context,
+      itemTitle: "Crash on launch",
+      modelSelection: { provider: "opencode", model: "openai/gpt-5.4" },
+      runtimeMode: "auto",
+      dispatchCreate,
+      openSidechat: vi.fn(),
+      syncServerShellSnapshot: vi.fn(),
+    });
+    expect(dispatchCreate).toHaveBeenCalledWith(
+      expect.objectContaining({ runtimeMode: "approval-required" }),
+    );
+  });
+
+  it("does not open a pane when the create is rejected", async () => {
+    const openSidechat = vi.fn();
+    await expect(
+      createStandaloneSidechat({
+        api: makeApi(),
+        projectId: project.id,
+        context,
+        itemTitle: "Crash on launch",
+        modelSelection: selectedModelSelection,
+        runtimeMode: "approval-required",
+        dispatchCreate: vi.fn().mockRejectedValue(new Error("create failed")),
+        openSidechat,
+        syncServerShellSnapshot: vi.fn(),
+      }),
+    ).rejects.toThrow("create failed");
+    expect(openSidechat).not.toHaveBeenCalled();
+  });
+});
+
+describe("sendSidechatPrompt", () => {
+  it.each(["auto"] as const)("preserves %s for a queued prompt", async (runtimeMode) => {
+    const dispatchCommand = vi.fn().mockResolvedValue(undefined);
+    await sendSidechatPrompt({
+      api: makeApi({ dispatchCommand }),
+      threadId: sourceThread.id,
+      selectedModelSelection,
+      runtimeMode,
+      prompt: "Follow up",
+    });
+    expect(dispatchCommand).toHaveBeenCalledWith(expect.objectContaining({ runtimeMode }));
+  });
+});
+
 describe("sidechat pane retention", () => {
   it("gives a restored missing pane one grace window before pruning", () => {
     const threadId = ThreadId.makeUnsafe("restored-sidechat");
@@ -226,30 +477,30 @@ describe("sidechat pane retention", () => {
   });
 });
 
+function run(input: {
+  flights: Map<string, SidechatCreationFlight>;
+  sourceThreadId: ThreadId;
+  initialPrompt?: string | undefined;
+  startCreation: (initialPrompt?: string | undefined) => Promise<SidechatCreationResult>;
+  sendQueuedPrompt: (threadId: ThreadId, prompt: string) => Promise<void>;
+}): Promise<true> {
+  return createOrJoinSidechat({
+    inFlightByKey: input.flights,
+    flightKey: `${input.sourceThreadId}:codex`,
+    initialPrompt: input.initialPrompt,
+    startCreation: input.startCreation,
+    sendQueuedPrompt: input.sendQueuedPrompt,
+    onCreationResult: vi.fn(),
+    onQueuedPromptError: vi.fn(),
+  });
+}
+
 describe("createOrJoinSidechat", () => {
   const result = {
     threadId: ThreadId.makeUnsafe("created-sidechat"),
     promptError: null,
     snapshotError: null,
   } satisfies SidechatCreationResult;
-
-  function run(input: {
-    flights: Map<ThreadId, SidechatCreationFlight>;
-    sourceThreadId: ThreadId;
-    initialPrompt?: string | undefined;
-    startCreation: (initialPrompt?: string | undefined) => Promise<SidechatCreationResult>;
-    sendQueuedPrompt: (threadId: ThreadId, prompt: string) => Promise<void>;
-  }): Promise<true> {
-    return createOrJoinSidechat({
-      inFlightBySourceThreadId: input.flights,
-      sourceThreadId: input.sourceThreadId,
-      initialPrompt: input.initialPrompt,
-      startCreation: input.startCreation,
-      sendQueuedPrompt: input.sendQueuedPrompt,
-      onCreationResult: vi.fn(),
-      onQueuedPromptError: vi.fn(),
-    });
-  }
 
   it("queues a later prompt onto the in-flight sidechat instead of dropping it", async () => {
     let resolveCreation: ((value: SidechatCreationResult) => void) | undefined;
@@ -260,7 +511,7 @@ describe("createOrJoinSidechat", () => {
         }),
     );
     const sendQueuedPrompt = vi.fn().mockResolvedValue(undefined);
-    const flights = new Map<ThreadId, SidechatCreationFlight>();
+    const flights = new Map<string, SidechatCreationFlight>();
     const sourceThreadId = ThreadId.makeUnsafe("source-a");
 
     const first = run({ flights, sourceThreadId, startCreation, sendQueuedPrompt });
@@ -287,7 +538,7 @@ describe("createOrJoinSidechat", () => {
         }),
     );
     const sendQueuedPrompt = vi.fn().mockResolvedValue(undefined);
-    const flights = new Map<ThreadId, SidechatCreationFlight>();
+    const flights = new Map<string, SidechatCreationFlight>();
     const sourceThreadId = ThreadId.makeUnsafe("source-a");
 
     const first = run({
@@ -313,7 +564,7 @@ describe("createOrJoinSidechat", () => {
   });
 
   it("allows different host threads to create sidechats concurrently", async () => {
-    const flights = new Map<ThreadId, SidechatCreationFlight>();
+    const flights = new Map<string, SidechatCreationFlight>();
     const startFirst = vi.fn().mockResolvedValue(result);
     const startSecond = vi.fn().mockResolvedValue({
       ...result,

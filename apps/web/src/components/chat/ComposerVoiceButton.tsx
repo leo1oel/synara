@@ -1,38 +1,51 @@
-// FILE: ComposerVoiceButton.tsx
-// Purpose: Renders the composer mic control for recording and transcribing a voice note.
-// Layer: Chat composer presentation
-// Depends on: shared button styling and caller-owned voice recording state callbacks.
+import { useTranslation } from "~/i18n";
 
 import { Loader2Icon, MicIcon } from "~/lib/icons";
+import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
+import { COMPOSER_ACTION_CIRCLE_CLASS_NAME } from "./composerPickerStyles";
 
 export const ComposerVoiceButton = function ComposerVoiceButton(props: {
+  appearance?: "circle" | "ghost";
   disabled?: boolean;
   isRecording: boolean;
+  isStarting?: boolean;
   isTranscribing: boolean;
   durationLabel: string;
   onClick: () => void;
 }) {
+  const { t } = useTranslation();
+
+  const isBusy = props.isTranscribing || props.isStarting === true;
+  const circle = props.appearance === "circle";
   const label = props.isTranscribing
-    ? "Transcribing voice note"
-    : props.isRecording
-      ? `Stop voice note (${props.durationLabel})`
-      : "Record voice note";
+    ? t("chat:composer_transcribingVoice")
+    : props.isStarting
+      ? t("chat:startingMicrophone")
+      : props.isRecording
+        ? t("chat:stopVoiceNote", { value0: props.durationLabel })
+        : t("chat:recordVoiceNote");
 
   return (
     <Button
       size="icon-sm"
-      variant="ghost"
-      className="shrink-0 rounded-md"
-      disabled={props.disabled || props.isTranscribing}
+      variant={circle ? "circle" : "ghost"}
+      className={circle ? COMPOSER_ACTION_CIRCLE_CLASS_NAME : "shrink-0 rounded-md"}
+      disabled={props.disabled || isBusy}
       aria-label={label}
       title={label}
       onClick={props.onClick}
     >
-      {props.isTranscribing ? (
-        <Loader2Icon aria-hidden="true" className="size-4 animate-spin text-primary" />
+      {isBusy ? (
+        <Loader2Icon
+          aria-hidden="true"
+          className={cn("animate-spin text-primary", circle ? "size-3.5" : "size-4")}
+        />
       ) : (
-        <MicIcon aria-hidden="true" className="size-4 text-primary" />
+        <MicIcon
+          aria-hidden="true"
+          className={cn("text-primary", circle ? "size-3.5" : "size-4")}
+        />
       )}
     </Button>
   );

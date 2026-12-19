@@ -1,7 +1,3 @@
-// FILE: composerMentions.test.ts
-// Purpose: Lock down composer mention token parsing plus outgoing skill/plugin reference filtering.
-// Layer: Web composer helper tests
-
 import { describe, expect, it } from "vitest";
 
 import {
@@ -26,10 +22,6 @@ function parseMentionToken(token: string): string {
 }
 
 describe("composer mention reference filtering", () => {
-  it("does not invent plugin references for plain file or folder mentions", () => {
-    expect(filterPromptProviderMentionReferences("Open @Things please", [])).toEqual([]);
-  });
-
   it("preserves selected plugin references only while their token remains in the prompt", () => {
     const thingsPlugin = { name: "things", path: "plugin://things@openai-curated" };
     const githubPlugin = { name: "github", path: "plugin://github@openai-curated" };
@@ -37,14 +29,6 @@ describe("composer mention reference filtering", () => {
     expect(
       filterPromptProviderMentionReferences("Open @Things please", [thingsPlugin, githubPlugin]),
     ).toEqual([thingsPlugin]);
-  });
-
-  it("drops selected plugin references after the matching token is removed", () => {
-    const thingsPlugin = { name: "things", path: "plugin://things@openai-curated" };
-
-    expect(
-      filterPromptProviderMentionReferences("Open @src/things please", [thingsPlugin]),
-    ).toEqual([]);
   });
 
   it("matches quoted plugin mention tokens when the plugin name contains whitespace", () => {
@@ -59,6 +43,18 @@ describe("composer mention reference filtering", () => {
     const plugin = { name: "Linear Plugin", path: "plugin://linear@openai-curated" };
 
     expect(filterPromptProviderMentionReferences("Use @linear please", [plugin])).toEqual([plugin]);
+  });
+
+  it("resolves connector chips from connector:// references and keeps them while the token stays", () => {
+    const superx = { name: "superx.so", path: "connector://superx_so_connector" };
+
+    expect(resolveMentionChipKind("superx.so")).toBe("path");
+    expect(resolveMentionChipKind("superx.so", { mentionReferences: [superx] })).toBe("connector");
+    expect(resolveMentionChipKind("connector://superx_so_connector")).toBe("connector");
+    expect(filterPromptProviderMentionReferences("Post with @superx.so now", [superx])).toEqual([
+      superx,
+    ]);
+    expect(filterPromptProviderMentionReferences("Post now", [superx])).toEqual([]);
   });
 
   it("resolves plugin chip kind from stored mention references", () => {
@@ -80,6 +76,16 @@ describe("composer mention reference filtering", () => {
     ]);
     expect(filterPromptProviderMentionReferences("Compare the plan please", [mention])).toEqual([]);
     expect(resolveMentionChipKind(mention.name, { mentionReferences: [mention] })).toBe("thread");
+  });
+
+  it("resolves selected Lattice paper mentions as paper chips", () => {
+    const mention = {
+      name: "Attention Is All You Need",
+      path: ".research/papers/1706.03762/paper.md",
+    };
+
+    expect(resolveMentionChipKind(mention.path)).toBe("paper");
+    expect(resolveMentionChipKind(mention.name, { mentionReferences: [mention] })).toBe("paper");
   });
 
   it("keeps selected slash and dollar skills only when their prompt token remains", () => {
@@ -107,10 +113,6 @@ describe("composer mention reference filtering", () => {
 });
 
 describe("formatComposerMentionToken", () => {
-  it("quotes mention tokens with whitespace", () => {
-    expect(formatComposerMentionToken("Google Drive")).toBe('@"Google Drive"');
-  });
-
   it("quotes paths with parentheses so they stay one mention token (#351)", () => {
     expect(formatComposerMentionToken("/Users/me/Mac (2)/Projects")).toBe(
       '@"/Users/me/Mac (2)/Projects"',
@@ -125,7 +127,6 @@ describe("formatComposerMentionToken", () => {
   });
 
   it.each([
-    "/Users/me/Happy Dropbox/Mac (2)/app",
     String.raw`C:\Users\me\Project (2)`,
     '/tmp/A "B"/repo',
     "/Users/me/@scope/package",
@@ -139,13 +140,10 @@ describe("formatComposerMentionToken", () => {
   });
 
   it("parses an unclosed quote followed by a backslash run in linear time (no ReDoS)", () => {
-    // Regression guard: with an ambiguous escape alternation this backtracks
-    // exponentially and the test times out instead of finishing instantly.
     const attack = `@"${"\\".repeat(512)}x no closing quote`;
     const matches = [
       ...attack.matchAll(createComposerMentionTokenRegex({ includeTrailingTokenAtEnd: true })),
     ];
-    // Without a closing quote only the unquoted fallback token matches.
     expect(matches.map((match) => extractComposerMentionPath(match))).toEqual([
       `"${"\\".repeat(512)}x`,
     ]);

@@ -1,9 +1,17 @@
-// FILE: useSidebarProjectRunController.test.ts
-// Purpose: Characterizes Sidebar project-run lifecycle, attribution, and dialog behavior.
-// Layer: Web hook tests
-
 import { ProjectId } from "@synara/contracts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("~/i18n", async (importOriginal) => {
+  const runtime = await importOriginal<typeof import("~/i18n")>();
+  return {
+    ...runtime,
+    useTranslation: () => ({
+      t: runtime.t,
+      locale: runtime.i18n.language,
+      formatLocale: runtime.getFormatLocale() ?? "en",
+    }),
+  };
+});
 
 const reactHarness = vi.hoisted(() => {
   interface HookSlot {

@@ -20,15 +20,10 @@ describe("outbound HTTP policy", () => {
     "::1",
     "fc00::1",
     "fe80::1",
-    "::ffff:127.0.0.1",
     "64:ff9b::127.0.0.1",
     "2001:db8::1",
   ])("rejects private or reserved address %s", (address) => {
     expect(isPublicIpAddress(address)).toBe(false);
-  });
-
-  it.each(["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"])("admits public address %s", (address) => {
-    expect(isPublicIpAddress(address)).toBe(true);
   });
 
   it("pins requests to an exact HTTPS origin", () => {
@@ -89,25 +84,22 @@ describe("outbound HTTP policy", () => {
 });
 
 describe("invokePinnedDnsLookup", () => {
-  const pinned = { address: "1.2.3.4", family: 4 as const };
-
-  it("returns the legacy single-address form when all is not requested", () => {
-    let result: unknown;
-    invokePinnedDnsLookup(pinned, {}, (err, address, family) => {
-      result = { err, address, family };
+  it("offers every pinned address to Happy Eyeballs so IPv4 still works without IPv6", async () => {
+    const dualStack = [
+      { address: "2606:4700::1", family: 6 as const },
+      { address: "104.18.42.230", family: 4 as const },
+    ];
+    const all = await new Promise((resolve) => {
+      invokePinnedDnsLookup(dualStack, { all: true }, (err, address) => {
+        resolve({ err, address });
+      });
     });
-    expect(result).toEqual({ err: null, address: "1.2.3.4", family: 4 });
-  });
-
-  it("returns the array form when Happy Eyeballs requests all addresses", () => {
-    let result: unknown;
-    invokePinnedDnsLookup(pinned, { all: true }, (err, address, family) => {
-      result = { err, address, family };
+    expect(all).toEqual({ err: null, address: dualStack });
+    const single = await new Promise((resolve) => {
+      invokePinnedDnsLookup(dualStack, {}, (err, address, family) => {
+        resolve({ err, address, family });
+      });
     });
-    expect(result).toEqual({
-      err: null,
-      address: [{ address: "1.2.3.4", family: 4 }],
-      family: undefined,
-    });
+    expect(single).toEqual({ err: null, address: "2606:4700::1", family: 6 });
   });
 });

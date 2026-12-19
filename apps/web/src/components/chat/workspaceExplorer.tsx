@@ -1,10 +1,3 @@
-// FILE: workspaceExplorer.tsx
-// Purpose: Shared workspace file-tree explorer + file-search building blocks used
-//          by both the full editor view and the right-dock explorer pane.
-// Layer: Chat workspace-browsing UI primitives
-// Exports: WorkspaceFilesSidebar, WorkspaceSearchSidebar, WorkspaceExplorerSidebar,
-//          ExplorerActivityBarButton, useExplorerEntryPrefetch, setFileReferenceDragData.
-
 import type { ProjectEntry, ProjectFileSystemEntry } from "@synara/contracts";
 import { useDebouncedValue } from "@tanstack/react-pacer";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -22,7 +15,7 @@ import {
   formatChatFileReference,
   type ChatFileReference,
 } from "~/lib/chatReferences";
-import { splitRepoRelativePath } from "~/lib/diffRendering";
+import { splitRepoRelativePath } from "~/lib/diffTheme";
 import { showFileReferenceContextMenu } from "~/lib/fileReferenceContextMenu";
 import {
   projectListDirectoriesQueryOptions,
@@ -40,6 +33,7 @@ import { EXPLORER_ROW_PROPS, useExplorerListNavigation } from "./explorerListNav
 import { FileEntryIcon } from "./FileEntryIcon";
 import { fileRowClassName, fileRowIndentStyle } from "./fileRowStyles";
 import { PanelStateMessage } from "./PanelStateMessage";
+import { useTranslation } from "~/i18n";
 
 const EXPLORER_HIDDEN_DIRECTORY_NAMES = new Set([
   ".cache",
@@ -59,19 +53,13 @@ const EXPLORER_HIDDEN_DIRECTORY_NAMES = new Set([
   "target",
 ]);
 
-// Mirrors the composer mention search: debounce keystrokes so they don't fan
-// out into fuzzy-search RPCs, and cap results to keep the sidebar light.
 const EXPLORER_SEARCH_QUERY_DEBOUNCE_MS = 120;
 const EXPLORER_SEARCH_RESULTS_LIMIT = 80;
 const EMPTY_WORKSPACE_SEARCH_FILE_MATCHES: ReadonlyArray<ProjectEntry> = [];
 
-// Default sidebar shell: a full-height column in the editor's wide row layout
-// that collapses to a stacked block on narrow viewports. Surfaces with a fixed
-// horizontal layout (e.g. the right dock) override this via `containerClassName`.
 const EXPLORER_SIDEBAR_CONTAINER_CLASS =
-  "flex min-h-[11rem] w-full shrink-0 flex-col border-b border-border/65 bg-[var(--color-background-surface)] lg:h-full lg:w-56 lg:border-b-0 lg:border-r";
+  "flex min-h-[11rem] w-full shrink-0 flex-col border-b border-border app-content-surface lg:h-full lg:w-56 lg:border-b-0 lg:border-r";
 
-// Marks the drag payload so the chat composer can accept it as a reference.
 export function setFileReferenceDragData(dataTransfer: DataTransfer, path: string): void {
   dataTransfer.effectAllowed = "copy";
   dataTransfer.setData(CHAT_FILE_REFERENCE_DRAG_TYPE, formatChatFileReference({ path }));
@@ -88,10 +76,6 @@ function shouldShowExplorerEntry(entry: ProjectFileSystemEntry): boolean {
   return !EXPLORER_HIDDEN_DIRECTORY_NAMES.has(entry.name);
 }
 
-/**
- * Warms caches for an explorer entry before it is clicked: directory listings
- * for folders, file contents plus the matching syntax highlighter for files.
- */
 export function useExplorerEntryPrefetch(cwd: string | null) {
   const queryClient = useQueryClient();
   return (entry: Pick<ProjectFileSystemEntry, "path" | "kind">) => {
@@ -113,8 +97,6 @@ export function useExplorerEntryPrefetch(cwd: string | null) {
   };
 }
 
-// Forwards its ref and spreads incoming props so directory rows can act as the
-// Collapsible trigger (Base UI injects onClick/aria/data + ref onto this element).
 const ExplorerRow = forwardRef<
   HTMLButtonElement,
   {
@@ -142,8 +124,6 @@ const ExplorerRow = forwardRef<
   ref,
 ) {
   const isDirectory = entry.kind === "directory";
-  // Directory rows are the Collapsible trigger: chain Base UI's injected onClick
-  // (which toggles open/close) and skip file selection. File rows open the preview.
   const handleClick = (event: ReactMouseEvent<HTMLButtonElement>) => {
     onClick?.(event);
     if (isDirectory) {
@@ -195,12 +175,14 @@ const ExplorerRow = forwardRef<
 const EXPLORER_SKELETON_ROW_WIDTHS = ["w-9/12", "w-6/12", "w-7/12"];
 
 function ExplorerLoadingRows(props: { depth: number }) {
+  const { t } = useTranslation();
+
   return (
     <div
       className="space-y-1.5 py-1.5 pr-2"
       style={fileRowIndentStyle(props.depth)}
       role="status"
-      aria-label="Loading directory..."
+      aria-label={t("workspace:workspaceExplorer_loadingDirectory")}
     >
       {EXPLORER_SKELETON_ROW_WIDTHS.map((width) => (
         <div key={width} className="flex h-5 items-center gap-1.5">
@@ -223,6 +205,8 @@ function WorkspaceDirectory(props: {
   onPrefetchEntry: (entry: ProjectFileSystemEntry) => void;
   onEntryContextMenu: (entry: ProjectFileSystemEntry, position: { x: number; y: number }) => void;
 }) {
+  const { t } = useTranslation();
+
   const query = useQuery(
     projectListDirectoriesQueryOptions({
       cwd: props.cwd,
@@ -237,8 +221,10 @@ function WorkspaceDirectory(props: {
 
   if (query.error) {
     return (
-      <p className="px-3 py-2 text-[11px] text-destructive/80">
-        {query.error instanceof Error ? query.error.message : "Could not load directory."}
+      <p className="px-3 py-2 text-ui-sm text-destructive/80">
+        {query.error instanceof Error
+          ? query.error.message
+          : t("workspace:workspaceExplorer_couldNotLoadDirectory")}
       </p>
     );
   }
@@ -280,8 +266,6 @@ function WorkspaceDirectory(props: {
                 />
               }
             />
-            {/* Keep children mounted only while open (plus the closing transition Base UI
-                manages) so the height animation plays and lazy listings stay cached. */}
             <CollapsiblePanel>
               <WorkspaceDirectory
                 cwd={props.cwd}
@@ -302,9 +286,6 @@ function WorkspaceDirectory(props: {
   );
 }
 
-// Opening the file-reference context menu from a tree row (full entry) or a
-// search-result row (path only). Both wrap the same menu, so they live here
-// instead of being re-declared in every sidebar that renders these rows.
 function useTreeEntryContextMenu(
   onReferenceInChat: ((reference: ChatFileReference) => void) | undefined,
 ) {
@@ -321,8 +302,6 @@ function useResultEntryContextMenu(
   };
 }
 
-// Scrollable file-tree body, shared by the standalone files sidebar and the
-// combined explorer sidebar (which shows it whenever the search box is empty).
 function WorkspaceFilesTreeBody(props: {
   workspaceRoot: string | null;
   selectedFilePath: string | null;
@@ -332,6 +311,8 @@ function WorkspaceFilesTreeBody(props: {
   onPrefetchEntry: (entry: ProjectFileSystemEntry) => void;
   onEntryContextMenu: (entry: ProjectFileSystemEntry, position: { x: number; y: number }) => void;
 }) {
+  const { t } = useTranslation();
+
   return (
     <div className="min-h-0 flex-1 overflow-auto px-1 py-1">
       {props.workspaceRoot ? (
@@ -348,7 +329,7 @@ function WorkspaceFilesTreeBody(props: {
         />
       ) : (
         <PanelStateMessage density="compact" fill="flex">
-          <p>No workspace.</p>
+          <p>{t("workspace:workspaceExplorer_noWorkspace")}</p>
         </PanelStateMessage>
       )}
     </div>
@@ -420,7 +401,9 @@ function WorkspaceSearchResultRow(props: {
       <div className="flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden">
         <span className="shrink-0 truncate font-medium">{name}</span>
         {dir ? (
-          <span className="min-w-0 truncate text-[11px] text-muted-foreground/55">{dir}</span>
+          <span className="min-w-0 truncate text-ui-sm text-[var(--color-text-foreground-tertiary)]">
+            {dir}
+          </span>
         ) : null}
       </div>
     </button>
@@ -428,7 +411,6 @@ function WorkspaceSearchResultRow(props: {
 }
 
 interface WorkspaceFileSearchState {
-  // Trimmed live input — drives the "is the box empty?" decision (tree vs results).
   inputQuery: string;
   fileMatches: ReadonlyArray<ProjectEntry>;
   searchResultsPending: boolean;
@@ -438,9 +420,6 @@ interface WorkspaceFileSearchState {
   truncated: boolean;
 }
 
-// Fuzzy file-name search shared by the standalone search sidebar and the
-// combined explorer sidebar: debounce keystrokes, then expose the matches plus
-// the freshness flags both surfaces need to gate selection on stale results.
 function useWorkspaceFileSearch(
   workspaceRoot: string | null,
   query: string,
@@ -458,8 +437,6 @@ function useWorkspaceFileSearch(
       limit: EXPLORER_SEARCH_RESULTS_LIMIT,
     }),
   );
-  // Results are tied to the debounced query. While the user is ahead of that
-  // query, keep old results non-selectable so Enter cannot open a stale match.
   const searchResultsPending = inputQuery !== trimmedQuery || entriesQuery.isPlaceholderData;
   const searchResultsCurrent = !searchResultsPending;
   const fileMatches = searchResultsCurrent
@@ -476,8 +453,6 @@ function useWorkspaceFileSearch(
   };
 }
 
-// Search-box header: a fixed, full-width input that selects the top match on
-// Enter and clears (returning to the tree, in the combined sidebar) on Escape.
 function WorkspaceSearchInputHeader(props: {
   query: string;
   search: WorkspaceFileSearchState;
@@ -485,6 +460,8 @@ function WorkspaceSearchInputHeader(props: {
   onQueryChange: (query: string) => void;
   onSelectFile: (path: string) => void;
 }) {
+  const { t } = useTranslation();
+
   const { onQueryChange, onSelectFile, query, search } = props;
   const handleInputKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Enter") {
@@ -505,15 +482,15 @@ function WorkspaceSearchInputHeader(props: {
   };
 
   return (
-    <div className="shrink-0 border-b border-border/65 p-2">
+    <div className="shrink-0 border-b border-border p-2">
       <SearchInput
         value={query}
         autoFocus={props.autoFocus}
         spellCheck={false}
         autoCorrect="off"
         autoCapitalize="off"
-        placeholder="Search files..."
-        aria-label="Search files"
+        placeholder={t("workspace:workspaceExplorer_searchFiles")}
+        aria-label={t("workspace:editor_searchFiles")}
         onChange={(event) => onQueryChange(event.target.value)}
         onKeyDown={handleInputKeyDown}
       />
@@ -521,8 +498,6 @@ function WorkspaceSearchInputHeader(props: {
   );
 }
 
-// Scrollable search-results body (matches list + truncation hint). Callers only
-// mount it once the query is non-empty, so the empty-query state lives outside.
 function WorkspaceSearchResultsBody(props: {
   workspaceRoot: string | null;
   search: WorkspaceFileSearchState;
@@ -531,6 +506,8 @@ function WorkspaceSearchResultsBody(props: {
   onPrefetchEntry: (entry: Pick<ProjectFileSystemEntry, "path" | "kind">) => void;
   onEntryContextMenu: (path: string, position: { x: number; y: number }) => void;
 }) {
+  const { t } = useTranslation();
+
   const { fileMatches } = props.search;
   return (
     <>
@@ -542,14 +519,14 @@ function WorkspaceSearchResultsBody(props: {
       >
         {!props.workspaceRoot ? (
           <PanelStateMessage density="compact" fill="flex">
-            <p>No workspace.</p>
+            <p>{t("workspace:workspaceExplorer_noWorkspace")}</p>
           </PanelStateMessage>
         ) : props.search.searchResultsCurrent && props.search.error ? (
           <PanelStateMessage density="compact" fill="flex">
             <p className="text-destructive/85">
               {props.search.error instanceof Error
                 ? props.search.error.message
-                : "Could not search files."}
+                : t("workspace:workspaceExplorer_couldNotSearchFiles")}
             </p>
           </PanelStateMessage>
         ) : fileMatches.length === 0 ? (
@@ -557,7 +534,7 @@ function WorkspaceSearchResultsBody(props: {
             <ExplorerLoadingRows depth={0} />
           ) : (
             <PanelStateMessage density="compact" fill="flex">
-              <p>No matching files.</p>
+              <p>{t("common:workspaceExplorer_noMatchingFiles")}</p>
             </PanelStateMessage>
           )
         ) : (
@@ -574,8 +551,8 @@ function WorkspaceSearchResultsBody(props: {
         )}
       </div>
       {fileMatches.length > 0 && props.search.truncated ? (
-        <p className="shrink-0 border-t border-border/45 px-3 py-1.5 text-[10px] text-muted-foreground/70">
-          Showing the top matches. Refine the search to narrow them down.
+        <p className="shrink-0 border-t border-[color:var(--color-border-light)] px-3 py-1.5 text-ui-xs text-[var(--color-text-foreground-tertiary)]">
+          {t("workspace:workspaceExplorer_showingTopMatches")}
         </p>
       ) : null}
     </>
@@ -591,6 +568,8 @@ export function WorkspaceSearchSidebar(props: {
   onSelectFile: (path: string) => void;
   onReferenceInChat: ((reference: ChatFileReference) => void) | undefined;
 }) {
+  const { t } = useTranslation();
+
   const prefetchEntry = useExplorerEntryPrefetch(props.workspaceRoot);
   const handleEntryContextMenu = useResultEntryContextMenu(props.onReferenceInChat);
   const handleListKeyDown = useExplorerListNavigation();
@@ -611,7 +590,7 @@ export function WorkspaceSearchSidebar(props: {
       {search.inputQuery.length === 0 ? (
         <div className="flex min-h-0 flex-1 flex-col px-1 py-1">
           <PanelStateMessage density="compact" fill="flex">
-            <p>Search files by name or path.</p>
+            <p>{t("workspace:workspaceExplorer_searchFilesByPath")}</p>
           </PanelStateMessage>
         </div>
       ) : (
@@ -628,9 +607,6 @@ export function WorkspaceSearchSidebar(props: {
   );
 }
 
-// Combined explorer: one panel with a fixed search box on top that shows the
-// full file tree while empty and switches to fuzzy file-name results as soon as
-// the user types — no separate Files/Search activity rail needed.
 export function WorkspaceExplorerSidebar(props: {
   workspaceRoot: string | null;
   selectedFilePath: string | null;
@@ -693,7 +669,7 @@ export function ExplorerActivityBarButton(props: {
     <button
       type="button"
       className={cn(
-        "relative flex h-12 w-full cursor-pointer items-center justify-center text-muted-foreground/72 transition-colors hover:bg-[var(--color-background-button-secondary-hover)] hover:text-foreground",
+        "relative flex h-12 w-full cursor-pointer items-center justify-center text-[var(--color-text-foreground-tertiary)] transition-colors hover:bg-[var(--color-background-button-secondary-hover)] hover:text-foreground",
         props.active && "bg-[var(--color-background-button-secondary)] text-foreground",
       )}
       aria-label={props.label}

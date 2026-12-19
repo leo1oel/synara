@@ -1,0 +1,74 @@
+import {
+  ACCOUNT_INBOX_BETA_FEATURE,
+  CHAT_RECAPS_BETA_FEATURE,
+  desktopFlavorFromProtocol,
+  GROUPS_BETA_FEATURE,
+  INBOX_BETA_FEATURE,
+  INLINE_VISUALS_BETA_FEATURE,
+  isBetaFeatureEnabled,
+  MCP_CONNECTORS_BETA_FEATURE,
+  NATIVE_EDITOR_BETA_FEATURE,
+  PULL_REQUEST_AUTO_FIX_BETA_FEATURE,
+  MATES_BETA_FEATURE,
+  QUICK_CHAT_BETA_FEATURE,
+} from "@synara/shared/betaFeatures";
+import { PROVIDER_DESCRIPTORS } from "@synara/shared/providerMetadata";
+import { isSynaraEmbedMode } from "./embedMode";
+
+// Dev builds serve `synara:` too, hence the DEV check; SSR and tests resolve to "unknown", keeping features on (server gate is authoritative).
+const DESKTOP_FLAVOR = desktopFlavorFromProtocol(
+  typeof window === "undefined" ? undefined : window.location?.protocol,
+  import.meta.env.DEV,
+);
+
+// The Lattice embed ships neither Mates nor Inbox chat recaps; the server gate refuses them too.
+const EMBED_OFF_FEATURES: ReadonlySet<string> = new Set([
+  MATES_BETA_FEATURE,
+  CHAT_RECAPS_BETA_FEATURE,
+]);
+
+export const isBetaFeatureOn = (feature: string): boolean =>
+  !(isSynaraEmbedMode() && EMBED_OFF_FEATURES.has(feature)) &&
+  isBetaFeatureEnabled(feature, isSynaraEmbedMode() ? "production" : DESKTOP_FLAVOR);
+
+export const GROUPS_ON = isBetaFeatureOn(GROUPS_BETA_FEATURE);
+
+export const MATES_ON = isBetaFeatureOn(MATES_BETA_FEATURE);
+
+export const INBOX_ON = isBetaFeatureOn(INBOX_BETA_FEATURE);
+
+export const CHAT_RECAPS_ON = isBetaFeatureOn(CHAT_RECAPS_BETA_FEATURE) && INBOX_ON;
+
+export const ACCOUNT_INBOX_ON = isBetaFeatureOn(ACCOUNT_INBOX_BETA_FEATURE);
+
+export const PULL_REQUEST_AUTO_FIX_ON = isBetaFeatureOn(PULL_REQUEST_AUTO_FIX_BETA_FEATURE);
+
+export const INLINE_VISUALS_ON = isBetaFeatureOn(INLINE_VISUALS_BETA_FEATURE);
+
+export const MCP_CONNECTORS_ON = isBetaFeatureOn(MCP_CONNECTORS_BETA_FEATURE);
+
+/**
+ * The global quick chat shortcut is in every flavor (macOS). The desktop main process is
+ * the authoritative gate: off macOS it registers no shortcut and opens no window.
+ */
+export const QUICK_CHAT_ON = isBetaFeatureOn(QUICK_CHAT_BETA_FEATURE);
+
+/** The native Code OSS engine is enabled in all builds; Pierre remains the gated alternative. */
+export type CodeEditorEngine = "native" | "pierre";
+
+export function codeEditorEngine(
+  isOn: (feature: string) => boolean = isBetaFeatureOn,
+): CodeEditorEngine {
+  return isOn(NATIVE_EDITOR_BETA_FEATURE) ? "native" : "pierre";
+}
+
+export const CODE_EDITOR_ENGINE = codeEditorEngine();
+export const NATIVE_EDITOR_ON = CODE_EDITOR_ENGINE === "native";
+
+export function visibleProviderDescriptors(
+  isOn: (feature: string) => boolean = isBetaFeatureOn,
+): (typeof PROVIDER_DESCRIPTORS)[number][] {
+  return PROVIDER_DESCRIPTORS.filter((d) => isOn(d.kind));
+}
+
+export const VISIBLE_PROVIDER_DESCRIPTORS = visibleProviderDescriptors();

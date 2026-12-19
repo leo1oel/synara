@@ -1,31 +1,57 @@
 // FILE: useSidebarThreadActions.ts
-// Purpose: Owns Sidebar thread pinning, archive/undo, deletion, and project-batch actions.
+// Purpose: Owns Sidebar thread pinning, Done/undo, snooze, archive/undo, deletion, and project-batch actions.
 // Layer: Web Sidebar controller hook
 // Exports: useSidebarThreadActions
 
+import { i18n, t, useTranslation } from "~/i18n";
 import { type ProjectId, ThreadId } from "@synara/contracts";
-import { pluralize } from "@synara/shared/text";
+import { pluralize } from "~/i18n/pluralize";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { AppSettings } from "../appSettings";
 import { useComposerDraftStore } from "../composerDraftStore";
-import { showConfirmDialogFallback } from "../confirmDialogFallback";
+import { showConfirmDialog } from "../confirmDialogFallback";
 import {
+  collectChildThreadsArchivedWith,
+  collectNestedChildThreads,
   getFallbackThreadIdAfterDelete,
+  getFallbackThreadIdAfterSnooze,
   derivePinnedThreadIdsForSidebar,
+  excludeHiddenProjectAgentCoordinatorThreads,
   isLatestPinnedThreadMutation,
+  orderAgentCreatedChildrenFirst,
 } from "../components/Sidebar.logic";
+import {
+  isThreadSettledForActivity,
+  resolveActivityRecencyMs,
+} from "../components/SidebarActivityView.logic";
+import {
+  coordinatorThreadIdSet,
+  useProjectAgentSummariesStore,
+} from "../components/chat/project/useProjectAgentSummaries";
 import { toastManager } from "../components/ui/toast";
+import {
+  showUndoToast,
+  THREAD_UNDO_TOAST_DURATION_MS as ARCHIVE_UNDO_TOAST_DURATION_MS,
+} from "../lib/threadUndoToast";
 import { deleteActiveThreadFromClient } from "../lib/activeThreadDelete";
+import { releaseOrphanedWorktreeAfterArchive } from "../lib/archiveThreadWorktreeCleanup";
 import { reconcileDeletedThreadsFromClient } from "../lib/deletedThreadClientReconciliation";
 import { gitRemoveWorktreeMutationOptions } from "../lib/gitReactQuery";
+import { reconcilePendingProjectSpaceMoves } from "../lib/spaces";
 import {
   archiveThreadFromClient,
   isThreadAlreadyUnarchivedError,
   unarchiveThreadFromClient,
 } from "../lib/threadArchive";
+import {
+  dispatchThreadSnoozedUntil,
+  formatSnoozeDeadline,
+  resolveSnoozeDeadline,
+  type SnoozeDuration,
+} from "../lib/threadSnooze";
 import {
   createOptimisticSettledMutation,
   recordOptimisticSettledMutationSequence,
@@ -48,28 +74,17 @@ import { useTemporaryThreadStore } from "../temporaryThreadStore";
 import { getThreadFromState } from "../threadDerivation";
 import { useThreadSelectionStore } from "../threadSelectionStore";
 import type { Project, SidebarThreadSummary } from "../types";
+import { requestShellSnapshotRefresh } from "~/routeRestoreRefreshCoordinator";
+import { settleAfter } from "~/lib/settle";
 
-const ARCHIVE_UNDO_TOAST_DURATION_MS = 8000;
-/**
- * How long a confirmed settle override may outlive its projection push. Well
- * past normal push latency: the expiry is a last resort against a lost or
- * reordered push, not part of the happy path, where reconciliation clears the
- * override as soon as the projection agrees.
- */
+/** The expiry is a last resort against a lost or reordered projection push, set well past normal push latency. */
 const SETTLE_OVERRIDE_MAX_LIFETIME_MS = 15_000;
 
-/**
- * Unarchives a thread, treating "it was already unarchived" as success.
- *
- * The undo toast can fire after the thread came back some other way (a second client, a replayed
- * command), and that race is not an error worth showing. Kept at module scope because React Compiler
- * cannot lower a `throw` inside a `try`/`catch`, and inlining this would cost the whole sidebar
- * actions hook its compilation.
- */
+/** Module scope: React Compiler cannot lower a throw inside try/catch; an already-unarchived thread (second client, replay) is not an error. */
 async function unarchiveThreadIgnoringAlreadyRestored(threadId: ThreadId): Promise<void> {
   try {
     const api = readNativeApi();
-    if (!api) throw new Error("Unable to connect to the app server.");
+    if (!api) throw new Error(t("workspace:unableToConnectToTheAppServer"));
     await unarchiveThreadFromClient(api.orchestration, threadId);
   } catch (error) {
     if (!isThreadAlreadyUnarchivedError(error, threadId)) throw error;
@@ -83,13 +98,24 @@ interface DeleteProjectThreadsOptions {
   readonly worktreeCleanupMode?: "prompt" | "skip";
 }
 
+const hiddenCoordinatorThreadIds = () =>
+  coordinatorThreadIdSet(useProjectAgentSummariesStore.getState().summariesByProjectId.values());
+
 export function useSidebarThreadActions(input: {
   readonly activeSplitView: SplitView | null | undefined;
   readonly appSettings: Pick<
     AppSettings,
-    "confirmThreadArchive" | "confirmThreadDelete" | "sidebarThreadSortOrder"
+    | "archiveDeletesOrphanedWorktree"
+    | "confirmThreadArchive"
+    | "confirmThreadDelete"
+    | "nestAgentCreatedThreads"
+    | "sidebarThreadAttentionFirst"
+    | "sidebarThreadSortOrder"
   >;
   readonly clearTerminalState: (threadId: ThreadId) => void;
+  readonly filterThreadsToActiveSpace?: (
+    threads: readonly SidebarThreadSummary[],
+  ) => readonly SidebarThreadSummary[];
   readonly handleNewChat: (options?: { fresh?: boolean }) => Promise<unknown>;
   readonly projectById: ReadonlyMap<ProjectId, Project>;
   readonly routeSplitViewId: string | null;
@@ -99,10 +125,13 @@ export function useSidebarThreadActions(input: {
   readonly sidebarThreadSummaryById: Readonly<Record<string, SidebarThreadSummary>>;
   readonly threadsHydrated: boolean;
 }) {
+  const { t, formatLocale } = useTranslation();
+
   const {
     activeSplitView,
     appSettings,
     clearTerminalState,
+    filterThreadsToActiveSpace,
     handleNewChat,
     projectById,
     routeSplitViewId,
@@ -129,6 +158,8 @@ export function useSidebarThreadActions(input: {
 
   const archivePendingThreadIdsRef = useRef<Set<ThreadId>>(new Set());
   const archiveUndoPendingThreadIdsRef = useRef<Set<ThreadId>>(new Set());
+  const archiveCleanupSequenceByThreadIdRef = useRef<Map<ThreadId, number>>(new Map());
+  const acceptedArchiveSequenceByThreadIdRef = useRef<Map<ThreadId, number>>(new Map());
   const legacyPinMigrationThreadIdsRef = useRef(new Set<ThreadId>());
   const optimisticPinnedStateByThreadIdRef = useRef(new Map<ThreadId, boolean>());
   const latestPinnedMutationVersionByThreadIdRef = useRef(new Map<ThreadId, number>());
@@ -146,11 +177,11 @@ export function useSidebarThreadActions(input: {
   const pinnedThreadIds = useMemo(
     () =>
       derivePinnedThreadIdsForSidebar({
-        threads: sidebarTreeThreads,
+        threads: sidebarThreads,
         persistedPinnedThreadIds,
         optimisticPinnedStateByThreadId,
       }),
-    [optimisticPinnedStateByThreadId, persistedPinnedThreadIds, sidebarTreeThreads],
+    [optimisticPinnedStateByThreadId, persistedPinnedThreadIds, sidebarThreads],
   );
   const pinnedThreadIdSet = useMemo(() => new Set(pinnedThreadIds), [pinnedThreadIds]);
 
@@ -234,16 +265,121 @@ export function useSidebarThreadActions(input: {
         console.error("Failed to update pinned thread state", { threadId, error });
         toastManager.add({
           type: "error",
-          title: isPinned ? "Unable to unpin thread" : "Unable to pin thread",
+          title: isPinned
+            ? t("common:toast_unableToUnpinThread")
+            : t("common:toast_unableToPinThread"),
         });
       });
     },
-    [pinnedThreadIdSet, setThreadPinned],
+    [pinnedThreadIdSet, setThreadPinned, t],
   );
 
   const [optimisticSettledMutationByThreadId, setOptimisticSettledMutationByThreadId] = useState<
     ReadonlyMap<ThreadId, OptimisticSettledMutation>
   >(() => new Map());
+
+  const optimisticSettledStateByThreadId = useMemo(
+    () =>
+      new Map(
+        Array.from(
+          optimisticSettledMutationByThreadId,
+          ([threadId, mutation]) => [threadId, mutation.desiredSettled] as const,
+        ),
+      ),
+    [optimisticSettledMutationByThreadId],
+  );
+  const closeNavigationInputRef = useRef({
+    routeThreadId,
+    routeSplitViewId,
+    routeVersion: 0,
+    sidebarTreeThreads,
+    filterThreadsToActiveSpace,
+    optimisticSettledStateByThreadId,
+    handleNewChat,
+  });
+  useEffect(() => {
+    const shellSnapshotSequence = useStore.getState().shellSnapshotSequence ?? 0;
+    for (const [threadId, sequence] of acceptedArchiveSequenceByThreadIdRef.current) {
+      if (shellSnapshotSequence >= sequence) {
+        acceptedArchiveSequenceByThreadIdRef.current.delete(threadId);
+      }
+    }
+    closeNavigationInputRef.current = {
+      routeThreadId,
+      routeSplitViewId,
+      routeVersion:
+        closeNavigationInputRef.current.routeVersion +
+        Number(
+          closeNavigationInputRef.current.routeThreadId !== routeThreadId ||
+            closeNavigationInputRef.current.routeSplitViewId !== routeSplitViewId,
+        ),
+      sidebarTreeThreads,
+      filterThreadsToActiveSpace,
+      optimisticSettledStateByThreadId,
+      handleNewChat,
+    };
+  }, [
+    filterThreadsToActiveSpace,
+    routeThreadId,
+    routeSplitViewId,
+    sidebarTreeThreads,
+    optimisticSettledStateByThreadId,
+    handleNewChat,
+  ]);
+
+  const navigateAfterThreadClosed = useCallback(
+    async (
+      threadId: ThreadId,
+      routeVersionAtDispatch: number | null,
+      excludedThreadIds?: ReadonlySet<ThreadId>,
+    ) => {
+      const beforeRefresh = closeNavigationInputRef.current;
+      if (
+        beforeRefresh.routeThreadId !== threadId ||
+        beforeRefresh.routeVersion !== routeVersionAtDispatch
+      )
+        return;
+      if (beforeRefresh.filterThreadsToActiveSpace && !(await reconcilePendingProjectSpaceMoves()))
+        return;
+      const current = closeNavigationInputRef.current;
+      if (current.routeThreadId !== threadId || current.routeVersion !== routeVersionAtDispatch)
+        return;
+      const shellSnapshotSequence = useStore.getState().shellSnapshotSequence ?? 0;
+      const fallbackThread = excludeHiddenProjectAgentCoordinatorThreads(
+        current.filterThreadsToActiveSpace?.(current.sidebarTreeThreads) ??
+          current.sidebarTreeThreads,
+        hiddenCoordinatorThreadIds(),
+      )
+        .filter((thread) => {
+          const archiveSequence = acceptedArchiveSequenceByThreadIdRef.current.get(thread.id);
+          return (
+            thread.id !== threadId &&
+            thread.archivedAt == null &&
+            !thread.parentThreadId &&
+            !excludedThreadIds?.has(thread.id) &&
+            !archivePendingThreadIdsRef.current.has(thread.id) &&
+            (archiveSequence === undefined || shellSnapshotSequence >= archiveSequence) &&
+            !isThreadSettledForActivity(thread, current.optimisticSettledStateByThreadId)
+          );
+        })
+        .toSorted(
+          (left, right) =>
+            resolveActivityRecencyMs(right) - resolveActivityRecencyMs(left) ||
+            left.id.localeCompare(right.id),
+        )[0];
+      if (fallbackThread) {
+        await navigate({
+          to: "/$threadId",
+          params: { threadId: fallbackThread.id },
+          replace: true,
+          search: () => ({}),
+        });
+      } else {
+        await current.handleNewChat();
+      }
+    },
+    [navigate],
+  );
 
   const clearOptimisticThreadSettled = useCallback((threadId: ThreadId) => {
     setOptimisticSettledMutationByThreadId((current) => {
@@ -257,7 +393,11 @@ export function useSidebarThreadActions(input: {
   const setThreadSettled = useCallback(
     async (threadId: ThreadId, isSettled: boolean) => {
       const api = readNativeApi();
-      if (!api) throw new Error("Unable to connect to the app server.");
+      if (!api) throw new Error(t("workspace:unableToConnectToTheAppServer"));
+      const routeVersionAtDispatch =
+        closeNavigationInputRef.current.routeThreadId === threadId
+          ? closeNavigationInputRef.current.routeVersion
+          : null;
       const requestVersion =
         (latestSettledMutationVersionByThreadIdRef.current.get(threadId) ?? 0) + 1;
       latestSettledMutationVersionByThreadIdRef.current.set(threadId, requestVersion);
@@ -298,39 +438,126 @@ export function useSidebarThreadActions(input: {
           });
         }
       } catch (error) {
-        // A newer toggle owns the override now; dropping it here would revert to
-        // a state the user has already moved on from.
+        // A newer toggle owns the override; dropping it would revert to a state the user has moved on from.
         if (isLatestRequest()) clearOptimisticThreadSettled(threadId);
         throw error;
       }
-      // The command is durable, so the override only bridges the gap until the
-      // projection push lands. Expiring it keeps a lost or reordered push from
-      // pinning the row to a stale state forever.
-      if (!isLatestRequest()) return;
+      // The command is durable, so the override only bridges until the projection push; expiry stops a lost push pinning a stale state.
+      if (!isLatestRequest()) return false;
       const expiry = window.setTimeout(() => {
         settleOverrideExpiryTimeoutsRef.current.delete(threadId);
         if (isLatestRequest()) clearOptimisticThreadSettled(threadId);
       }, SETTLE_OVERRIDE_MAX_LIFETIME_MS);
       settleOverrideExpiryTimeoutsRef.current.set(threadId, expiry);
+      if (isSettled) await navigateAfterThreadClosed(threadId, routeVersionAtDispatch);
+      return isLatestRequest();
     },
-    [clearOptimisticThreadSettled],
+    [clearOptimisticThreadSettled, navigateAfterThreadClosed, t],
   );
 
   const setThreadSettledWithToast = useCallback(
     (threadId: ThreadId, isSettled: boolean) => {
-      void setThreadSettled(threadId, isSettled).catch((error) => {
-        console.error("Failed to update settled thread state", { threadId, error });
-        toastManager.add({
-          type: "error",
-          title: isSettled ? "Unable to mark thread as done" : "Unable to undo done",
+      const returnToThreadOnUndo = routeThreadId === threadId;
+      const updateSettled = (settled: boolean) =>
+        setThreadSettled(threadId, settled).catch((error) => {
+          console.error("Failed to update settled thread state", { threadId, error });
+          toastManager.add({
+            type: "error",
+            title: settled
+              ? t("workspace:unableToMarkThreadAsDone")
+              : t("workspace:unableToUndoDone"),
+          });
+          return false;
+        });
+      void updateSettled(isSettled).then((confirmed) => {
+        if (!confirmed || !isSettled) return;
+        showUndoToast(`done-undo:${threadId}:${randomUUID()}`, {
+          message: t("workspace:markedAsDone"),
+          onUndo: async () => {
+            const restored = await updateSettled(false);
+            if (restored && returnToThreadOnUndo) {
+              void navigate({
+                to: "/$threadId",
+                params: { threadId },
+                replace: true,
+              });
+            }
+            return restored;
+          },
         });
       });
     },
-    [setThreadSettled],
+    [navigate, routeThreadId, setThreadSettled, t],
   );
 
-  // Drop optimistic settle entries once the server-confirmed state agrees, so
-  // later pushes from other clients are no longer masked by a stale override.
+  const setThreadSnoozedUntil = dispatchThreadSnoozedUntil;
+
+  const snoozeThread = useCallback(
+    (threadId: ThreadId, duration: SnoozeDuration) => {
+      const deadline = resolveSnoozeDeadline(duration, Date.now());
+      const previousSnoozedUntil = sidebarThreadSummaryById[threadId]?.snoozedUntil ?? null;
+      const navigationAtDispatch = closeNavigationInputRef.current;
+      const routeVersionAtDispatch =
+        navigationAtDispatch.routeThreadId === threadId &&
+        navigationAtDispatch.routeSplitViewId === null
+          ? navigationAtDispatch.routeVersion
+          : null;
+      void setThreadSnoozedUntil(threadId, deadline.toISOString()).then(async (confirmed) => {
+        if (!confirmed) return;
+        toastManager.add({
+          id: `snooze-undo:${threadId}:${randomUUID()}`,
+          timeout: 0,
+          data: {
+            allowCrossThreadVisibility: true,
+            dismissAfterVisibleMs: ARCHIVE_UNDO_TOAST_DURATION_MS,
+            archiveUndo: {
+              message: t("workspace:snoozedUntil", {
+                value0: formatSnoozeDeadline(deadline.toISOString(), formatLocale),
+              }),
+              onUndo: () => setThreadSnoozedUntil(threadId, previousSnoozedUntil),
+            },
+          },
+        });
+        if (routeVersionAtDispatch === null) return;
+        if (filterThreadsToActiveSpace && !(await reconcilePendingProjectSpaceMoves())) return;
+        const currentNavigation = closeNavigationInputRef.current;
+        if (
+          routeVersionAtDispatch === null ||
+          currentNavigation.routeVersion !== routeVersionAtDispatch ||
+          currentNavigation.routeThreadId !== threadId ||
+          currentNavigation.routeSplitViewId !== null
+        )
+          return;
+        const fallbackThreadId = getFallbackThreadIdAfterSnooze({
+          threads: excludeHiddenProjectAgentCoordinatorThreads(
+            currentNavigation.filterThreadsToActiveSpace?.(currentNavigation.sidebarTreeThreads) ??
+              currentNavigation.sidebarTreeThreads,
+            hiddenCoordinatorThreadIds(),
+          ).filter((thread) => !thread.parentThreadId),
+          snoozedThreadId: threadId,
+        });
+        if (fallbackThreadId) {
+          void navigate({
+            to: "/$threadId",
+            params: { threadId: fallbackThreadId },
+            replace: true,
+          });
+        } else {
+          void handleNewChat();
+        }
+      });
+    },
+    [
+      filterThreadsToActiveSpace,
+      formatLocale,
+      handleNewChat,
+      navigate,
+      setThreadSnoozedUntil,
+      sidebarThreadSummaryById,
+      t,
+    ],
+  );
+
   useEffect(() => {
     if (optimisticSettledMutationByThreadId.size === 0) return;
     let settle: number | undefined;
@@ -379,17 +606,6 @@ export function useSidebarThreadActions(input: {
       if (settle !== undefined) window.clearTimeout(settle);
     };
   }, [sidebarThreads, optimisticSettledMutationByThreadId]);
-
-  const optimisticSettledStateByThreadId = useMemo(
-    () =>
-      new Map(
-        Array.from(
-          optimisticSettledMutationByThreadId,
-          ([threadId, mutation]) => [threadId, mutation.desiredSettled] as const,
-        ),
-      ),
-    [optimisticSettledMutationByThreadId],
-  );
 
   useEffect(() => {
     const expiryTimeouts = settleOverrideExpiryTimeoutsRef.current;
@@ -455,10 +671,15 @@ export function useSidebarThreadActions(input: {
         deletedThreadIds?: ReadonlySet<ThreadId>;
         reconcileDeletedThread?: boolean;
         worktreeCleanupMode?: "prompt" | "skip";
+        deferredWorktreeRemovals?: Map<string, (() => Promise<void>) | null>;
+        onThreadDeleted?: (id: ThreadId) => void;
       } = {},
     ): Promise<void> => {
       await deleteActiveThreadFromClient({
         threadId,
+        ...(opts.deferredWorktreeRemovals
+          ? { deferredWorktreeRemovals: opts.deferredWorktreeRemovals }
+          : {}),
         ...(opts.deletedThreadIds !== undefined ? { deletedThreadIds: opts.deletedThreadIds } : {}),
         ...(opts.reconcileDeletedThread !== undefined
           ? { reconcileDeletedThread: opts.reconcileDeletedThread }
@@ -473,12 +694,14 @@ export function useSidebarThreadActions(input: {
             deletedThreadId: threadId,
             deletedThreadIds: opts.deletedThreadIds ?? new Set<ThreadId>(),
             sortOrder: appSettings.sidebarThreadSortOrder,
+            attentionFirst: appSettings.sidebarThreadAttentionFirst,
           }),
           deletedPaneInActiveSplit: activeSplitView
             ? resolveSplitViewPaneIdForThread(activeSplitView, threadId)
             : null,
         }),
         onDeleted: ({ thread, prepared }) => {
+          opts.onThreadDeleted?.(thread.id);
           unpinThread(threadId);
           clearComposerDraftForThread(threadId);
           clearProjectDraftThreadById(thread.projectId, thread.id);
@@ -506,7 +729,7 @@ export function useSidebarThreadActions(input: {
                 replace: true,
               });
             } else if (prepared.shouldNavigateToFallback) {
-              void handleNewChat({ fresh: true });
+              void handleNewChat();
             }
           } else if (prepared?.shouldNavigateToFallback) {
             if (prepared.fallbackThreadId) {
@@ -516,7 +739,7 @@ export function useSidebarThreadActions(input: {
                 replace: true,
               });
             } else {
-              void handleNewChat({ fresh: true });
+              void handleNewChat();
             }
           }
         },
@@ -525,6 +748,7 @@ export function useSidebarThreadActions(input: {
     },
     [
       activeSplitView,
+      appSettings.sidebarThreadAttentionFirst,
       appSettings.sidebarThreadSortOrder,
       clearComposerDraftForThread,
       clearProjectDraftThreadById,
@@ -542,52 +766,165 @@ export function useSidebarThreadActions(input: {
   );
 
   const confirmAndDeleteThread = useCallback(
-    async (threadId: ThreadId) => {
+    async (threadId: ThreadId, options?: { childThreadIds?: readonly ThreadId[] }) => {
       const thread = sidebarThreadSummaryById[threadId];
       if (!thread) return;
+      const childThreadIds = options?.childThreadIds ?? [];
       if (appSettings.confirmThreadDelete) {
         const api = readNativeApi();
-        const confirmationMessage = [
-          `Delete thread "${thread.title}"?`,
-          "This permanently clears conversation history for this thread.",
-        ].join("\n");
+        const confirmationMessage =
+          childThreadIds.length > 0
+            ? [
+                t("workspace:deleteThreadWithChildren", {
+                  value0: thread.title,
+                  count: childThreadIds.length,
+                }),
+                t("workspace:thisPermanentlyClearsConversationHistoryForTheseThreads"),
+              ].join("\n")
+            : [
+                t("workspace:deleteThread", { value0: thread.title }),
+                t("common:thisPermanentlyClearsConversationHistoryForThisThread"),
+              ].join("\n");
         const confirmed = api
           ? await api.dialogs.confirm(confirmationMessage)
-          : await showConfirmDialogFallback(confirmationMessage);
+          : await showConfirmDialog(confirmationMessage);
         if (!confirmed) return;
       }
-      await deleteThread(threadId);
+      if (childThreadIds.length === 0) {
+        await deleteThread(threadId);
+        return;
+      }
+      const deletionOrder = [...childThreadIds.toReversed(), threadId];
+      const deletedThreadIds = new Set(deletionOrder);
+      const successfullyDeletedIds: ThreadId[] = [];
+      const deferredWorktreeRemovals = new Map<string, (() => Promise<void>) | null>();
+      await settleAfter(
+        async () => {
+          for (const id of deletionOrder) {
+            await deleteThread(id, {
+              deletedThreadIds,
+              reconcileDeletedThread: false,
+              deferredWorktreeRemovals,
+              onThreadDeleted: (deletedId) => successfullyDeletedIds.push(deletedId),
+            });
+          }
+          if (successfullyDeletedIds.length === deletedThreadIds.size) {
+            for (const removeWorktree of deferredWorktreeRemovals.values()) {
+              await removeWorktree?.();
+            }
+          }
+        },
+        () => {
+          removeFromSelection(successfullyDeletedIds);
+          void reconcileDeletedThreadsFromClient({
+            threadIds: successfullyDeletedIds,
+            removeDeletedThreadFromClientState:
+              useStore.getState().removeDeletedThreadFromClientState,
+          });
+        },
+      );
     },
-    [deleteThread, appSettings.confirmThreadDelete, sidebarThreadSummaryById],
+    [
+      deleteThread,
+      appSettings.confirmThreadDelete,
+      removeFromSelection,
+      sidebarThreadSummaryById,
+      t,
+    ],
+  );
+
+  const releaseArchivedWorktree = useCallback(
+    (threadId: ThreadId, archiveSequence: number) => {
+      if (archiveCleanupSequenceByThreadIdRef.current.get(threadId) !== archiveSequence) return;
+      archiveCleanupSequenceByThreadIdRef.current.delete(threadId);
+      void releaseOrphanedWorktreeAfterArchive({
+        threadId,
+        archiveSequence,
+        enabled: appSettings.archiveDeletesOrphanedWorktree,
+        removeWorktree: (worktree) => removeWorktreeMutation.mutateAsync(worktree),
+      }).catch((error: unknown) => {
+        console.error("Failed to release worktree after archiving thread", { threadId, error });
+      });
+    },
+    [appSettings.archiveDeletesOrphanedWorktree, removeWorktreeMutation],
+  );
+
+  const collectChildThreadIdsArchivedWith = useCallback(
+    (threadId: ThreadId): ThreadId[] =>
+      appSettings.nestAgentCreatedThreads
+        ? collectChildThreadsArchivedWith(
+            threadId,
+            closeNavigationInputRef.current.sidebarTreeThreads,
+          ).map((child) => child.id)
+        : [],
+    [appSettings.nestAgentCreatedThreads],
   );
 
   const archiveThread = useCallback(
-    async (threadId: ThreadId): Promise<boolean> => {
+    async (
+      threadId: ThreadId,
+      options?: { waitForUndo?: boolean; excludedThreadIds?: ReadonlySet<ThreadId> },
+    ): Promise<boolean> => {
       const api = readNativeApi();
       if (!api) return false;
       const thread = getThreadFromState(useStore.getState(), threadId);
       if (!thread) return false;
       const pendingThreadIds = archivePendingThreadIdsRef.current;
       if (pendingThreadIds.has(threadId)) return false;
+      const { routeThreadId: openThreadId, routeVersion: routeVersionAtDispatch } =
+        closeNavigationInputRef.current;
+
+      const includeAgentCreatedChildren = appSettings.nestAgentCreatedThreads;
+      const childThreadIds = collectChildThreadIdsArchivedWith(threadId);
+      const potentialChildThreadIds =
+        includeAgentCreatedChildren && openThreadId && openThreadId !== threadId
+          ? collectNestedChildThreads(
+              threadId,
+              closeNavigationInputRef.current.sidebarTreeThreads,
+            ).map((child) => child.id)
+          : [];
 
       pendingThreadIds.add(threadId);
       const runArchive = async (): Promise<boolean> => {
-        await archiveThreadFromClient(api.orchestration, threadId);
-        if (routeThreadId === threadId) {
-          const fallbackThreadId = getFallbackThreadIdAfterDelete({
-            threads: sidebarThreads,
-            deletedThreadId: threadId,
-            deletedThreadIds: new Set<ThreadId>(),
-            sortOrder: appSettings.sidebarThreadSortOrder,
-          });
-          if (fallbackThreadId) {
-            await navigate({
-              to: "/$threadId",
-              params: { threadId: fallbackThreadId },
-              replace: true,
-            });
-          } else {
-            await handleNewChat({ fresh: true });
+        const archiveSequence = await archiveThreadFromClient(api.orchestration, threadId, {
+          includeAgentCreatedChildren,
+        });
+        archiveCleanupSequenceByThreadIdRef.current.set(threadId, archiveSequence);
+        for (const id of [...childThreadIds, threadId]) {
+          acceptedArchiveSequenceByThreadIdRef.current.set(id, archiveSequence);
+        }
+        if (appSettings.archiveDeletesOrphanedWorktree && !options?.waitForUndo) {
+          globalThis.setTimeout(
+            () => releaseArchivedWorktree(threadId, archiveSequence),
+            ARCHIVE_UNDO_TOAST_DURATION_MS,
+          );
+        }
+        if (openThreadId === threadId) {
+          await navigateAfterThreadClosed(
+            threadId,
+            routeVersionAtDispatch,
+            options?.excludedThreadIds,
+          );
+        } else if (
+          openThreadId &&
+          potentialChildThreadIds.includes(openThreadId) &&
+          closeNavigationInputRef.current.routeVersion === routeVersionAtDispatch
+        ) {
+          const isCurrent =
+            (useStore.getState().shellSnapshotSequence ?? 0) >= archiveSequence ||
+            (await requestShellSnapshotRefresh(archiveSequence).catch(() => false));
+          if (isCurrent) {
+            const state = useStore.getState();
+            const archivedChildren = potentialChildThreadIds.filter(
+              (id) => getThreadFromState(state, id)?.archivedAt != null,
+            );
+            if (archivedChildren.includes(openThreadId)) {
+              await navigateAfterThreadClosed(
+                openThreadId,
+                routeVersionAtDispatch,
+                new Set([...(options?.excludedThreadIds ?? []), threadId, ...archivedChildren]),
+              );
+            }
           }
         }
         return true;
@@ -596,7 +933,13 @@ export function useSidebarThreadActions(input: {
         pendingThreadIds.delete(threadId);
       });
     },
-    [appSettings.sidebarThreadSortOrder, handleNewChat, routeThreadId, sidebarThreads, navigate],
+    [
+      appSettings.archiveDeletesOrphanedWorktree,
+      appSettings.nestAgentCreatedThreads,
+      collectChildThreadIdsArchivedWith,
+      releaseArchivedWorktree,
+      navigateAfterThreadClosed,
+    ],
   );
 
   const restoreArchivedThreadFromToast = useCallback(
@@ -613,12 +956,14 @@ export function useSidebarThreadActions(input: {
           if (!currentThread) {
             toastManager.add({
               type: "error",
-              title: "Could not restore thread",
-              description: "The thread no longer exists.",
+              title: t("settings:archived_couldNotRestore"),
+              description: t("workspace:toast_threadNoLongerExists"),
             });
             return false;
           }
           await unarchiveThreadIgnoringAlreadyRestored(restoreInput.threadId);
+          archiveCleanupSequenceByThreadIdRef.current.delete(restoreInput.threadId);
+          acceptedArchiveSequenceByThreadIdRef.current.delete(restoreInput.threadId);
           if (restoreInput.returnToThreadOnUndo) {
             void navigate({
               to: "/$threadId",
@@ -630,8 +975,9 @@ export function useSidebarThreadActions(input: {
         } catch (error) {
           toastManager.add({
             type: "error",
-            title: "Could not restore thread",
-            description: error instanceof Error ? error.message : "Unable to restore the thread.",
+            title: t("settings:archived_couldNotRestore"),
+            description:
+              error instanceof Error ? error.message : t("settings:toast_unableToRestoreThread"),
           });
           return false;
         }
@@ -640,18 +986,36 @@ export function useSidebarThreadActions(input: {
         pendingThreadIds.delete(restoreInput.threadId);
       });
     },
-    [navigate],
+    [navigate, t],
   );
 
   const showArchiveUndoToast = useCallback(
-    (threadId: ThreadId, options?: { returnToThreadOnUndo?: boolean }) => {
+    (
+      threadId: ThreadId,
+      archiveSequence: number,
+      options?: { returnToThreadOnUndo?: boolean; childThreadCount?: number },
+    ) => {
+      const childThreadCount = options?.childThreadCount ?? 0;
       toastManager.add({
         id: `archive-undo:${threadId}:${randomUUID()}`,
         timeout: 0,
+        // Covers swipe/Escape dismissal too; a pending Undo must never turn a disappearing toast into a cleanup request.
+        onClose: () => {
+          if (archiveUndoPendingThreadIdsRef.current.has(threadId)) return;
+          releaseArchivedWorktree(threadId, archiveSequence);
+        },
         data: {
           allowCrossThreadVisibility: true,
           dismissAfterVisibleMs: ARCHIVE_UNDO_TOAST_DURATION_MS,
           archiveUndo: {
+            ...(childThreadCount > 0
+              ? {
+                  message: t("workspace:toast_archivedWithChildThreads", {
+                    count: childThreadCount,
+                  }),
+                }
+              : {}),
+            onNoUndo: () => releaseArchivedWorktree(threadId, archiveSequence),
             onUndo: () =>
               restoreArchivedThreadFromToast({
                 threadId,
@@ -664,44 +1028,68 @@ export function useSidebarThreadActions(input: {
         },
       });
     },
-    [navigate, restoreArchivedThreadFromToast],
+    [navigate, releaseArchivedWorktree, restoreArchivedThreadFromToast, t],
   );
 
   const archiveThreadWithUndo = useCallback(
     async (threadId: ThreadId) => {
       try {
         const returnToThreadOnUndo = routeThreadId === threadId;
-        const archived = await archiveThread(threadId);
-        if (archived) showArchiveUndoToast(threadId, { returnToThreadOnUndo });
+        const childThreadCount = collectChildThreadIdsArchivedWith(threadId).length;
+        const archived = await archiveThread(threadId, { waitForUndo: true });
+        if (archived) {
+          const archiveSequence = archiveCleanupSequenceByThreadIdRef.current.get(threadId);
+          if (archiveSequence !== undefined) {
+            showArchiveUndoToast(threadId, archiveSequence, {
+              returnToThreadOnUndo,
+              childThreadCount,
+            });
+          }
+        }
       } catch (error) {
         toastManager.add({
           type: "error",
-          title: "Could not archive thread",
-          description: error instanceof Error ? error.message : "Unable to archive the thread.",
+          title: t("workspace:toast_couldNotArchiveThread"),
+          description:
+            error instanceof Error ? error.message : t("workspace:toast_unableToArchiveThread"),
         });
       }
     },
-    [archiveThread, routeThreadId, showArchiveUndoToast],
+    [archiveThread, collectChildThreadIdsArchivedWith, routeThreadId, showArchiveUndoToast, t],
   );
 
   const confirmAndArchiveThread = useCallback(
-    async (threadId: ThreadId) => {
+    async (threadId: ThreadId, isAvailable?: () => boolean) => {
       const thread = sidebarThreadSummaryById[threadId];
       if (!thread) return;
       if (appSettings.confirmThreadArchive) {
         const api = readNativeApi();
+        const childThreadCount = collectChildThreadIdsArchivedWith(threadId).length;
         const confirmationMessage = [
-          `Archive thread "${thread.title}"?`,
-          "Archived threads are hidden from the sidebar but can be restored later.",
+          childThreadCount > 0
+            ? t("workspace:archiveThreadWithChildren", {
+                value0: thread.title,
+                count: childThreadCount,
+              })
+            : t("workspace:archiveThread", { value0: thread.title }),
+          t("workspace:confirmation_bulkArchiveDescription"),
         ].join("\n");
         const confirmed = api
           ? await api.dialogs.confirm(confirmationMessage)
-          : await showConfirmDialogFallback(confirmationMessage);
+          : await showConfirmDialog(confirmationMessage);
         if (!confirmed) return;
       }
+      if (isAvailable && !isAvailable())
+        throw new Error("This computer is no longer available. Reconnect before archiving.");
       await archiveThreadWithUndo(threadId);
     },
-    [archiveThreadWithUndo, appSettings.confirmThreadArchive, sidebarThreadSummaryById],
+    [
+      archiveThreadWithUndo,
+      appSettings.confirmThreadArchive,
+      collectChildThreadIdsArchivedWith,
+      sidebarThreadSummaryById,
+      t,
+    ],
   );
 
   const archiveAllThreadsInProject = useCallback(
@@ -709,36 +1097,48 @@ export function useSidebarThreadActions(input: {
       const api = readNativeApi();
       const project = projectById.get(projectId);
       if (!api || !project) return;
-      const projectThreads = sidebarThreads.filter(
-        (thread) => thread.projectId === projectId && thread.archivedAt == null,
+      const projectThreads = excludeHiddenProjectAgentCoordinatorThreads(
+        sidebarThreads.filter(
+          (thread) => thread.projectId === projectId && thread.archivedAt == null,
+        ),
+        hiddenCoordinatorThreadIds(),
       );
       if (projectThreads.length === 0) {
         toastManager.add({
           type: "info",
-          title: "Nothing to archive",
-          description: `"${project.name}" has no threads to archive.`,
+          title: t("workspace:toast_nothingToArchive"),
+          description: t("workspace:hasNoThreadsToArchive", { value0: project.name }),
         });
         return;
       }
       const archiveLines = [
-        `Archive ${projectThreads.length} ${pluralize(projectThreads.length, "thread")} in "${project.name}"?`,
-        "Archived threads are hidden from the sidebar but can be restored later.",
+        t("workspace:archiveIn", {
+          value0: projectThreads.length,
+          value1: pluralize(projectThreads.length, "thread"),
+          value2: project.name,
+        }),
+        t("workspace:confirmation_bulkArchiveDescription"),
       ];
       const confirmed = api
         ? await api.dialogs.confirm(archiveLines.join("\n"))
-        : await showConfirmDialogFallback(archiveLines.join("\n"));
+        : await showConfirmDialog(archiveLines.join("\n"));
       if (!confirmed) return;
 
       let archivedCount = 0;
       let failureCount = 0;
-      for (const thread of projectThreads) {
+      const excludedThreadIds = new Set(projectThreads.map((thread) => thread.id));
+      // Children first: a creator's archive would take them along and fail theirs.
+      for (const threadId of orderAgentCreatedChildrenFirst(
+        [...excludedThreadIds],
+        sidebarThreads,
+      )) {
         try {
-          if (await archiveThread(thread.id)) archivedCount += 1;
+          if (await archiveThread(threadId, { excludedThreadIds })) archivedCount += 1;
           else failureCount += 1;
         } catch (error) {
           failureCount += 1;
           console.error("Failed to archive thread during bulk archive", {
-            threadId: thread.id,
+            threadId,
             projectId,
             error,
           });
@@ -748,21 +1148,31 @@ export function useSidebarThreadActions(input: {
       if (archivedCount > 0) {
         toastManager.add({
           type: failureCount > 0 ? "warning" : "success",
-          title: archivedCount === 1 ? "Thread archived" : `Archived ${archivedCount} threads`,
+          title:
+            archivedCount === 1
+              ? t("workspace:toast_threadArchived")
+              : t("workspace:archivedThreads", { value0: archivedCount }),
           description:
             failureCount > 0
-              ? `Failed to archive ${failureCount} ${pluralize(failureCount, "thread")}.`
-              : `"${project.name}" cleared.`,
+              ? t("workspace:failedToArchive", {
+                  value0: failureCount,
+                  value1: pluralize(failureCount, "thread"),
+                })
+              : t("workspace:cleared", { value0: project.name }),
         });
       } else if (failureCount > 0) {
         toastManager.add({
           type: "error",
-          title: "Failed to archive threads",
-          description: `Could not archive ${failureCount} ${pluralize(failureCount, "thread")} in "${project.name}".`,
+          title: t("workspace:toast_failedToArchiveThreads"),
+          description: t("workspace:couldNotArchiveIn", {
+            value0: failureCount,
+            value1: pluralize(failureCount, "thread"),
+            value2: project.name,
+          }),
         });
       }
     },
-    [archiveThread, projectById, sidebarThreads, removeFromSelection],
+    [archiveThread, projectById, sidebarThreads, removeFromSelection, t],
   );
 
   const deleteProjectThreads = useCallback(
@@ -770,13 +1180,19 @@ export function useSidebarThreadActions(input: {
       const api = readNativeApi();
       const project = projectById.get(projectId);
       if (!api || !project) return null;
-      const projectThreads = sidebarThreads.filter((thread) => thread.projectId === projectId);
-      if (projectThreads.length === 0) {
+      const allProjectThreads = sidebarThreads.filter((thread) => thread.projectId === projectId);
+      const visibleProjectThreads = excludeHiddenProjectAgentCoordinatorThreads(
+        allProjectThreads,
+        hiddenCoordinatorThreadIds(),
+      );
+      const deletingWholeProject = options?.confirmMessage === null;
+      const projectThreads = deletingWholeProject ? allProjectThreads : visibleProjectThreads;
+      if (visibleProjectThreads.length === 0 && !deletingWholeProject) {
         if (options?.showEmptyToast ?? true) {
           toastManager.add({
             type: "info",
-            title: "Nothing to delete",
-            description: `"${project.name}" has no threads to delete.`,
+            title: t("workspace:toast_nothingToDelete"),
+            description: t("workspace:hasNoThreadsToDelete", { value0: project.name }),
           });
         }
         return {
@@ -789,8 +1205,12 @@ export function useSidebarThreadActions(input: {
       const confirmationMessage =
         options?.confirmMessage === undefined
           ? [
-              `Delete ${projectThreads.length} ${pluralize(projectThreads.length, "thread")} in "${project.name}"?`,
-              "This permanently clears conversation history for these threads.",
+              t("workspace:deleteIn", {
+                value0: projectThreads.length,
+                value1: pluralize(projectThreads.length, "thread"),
+                value2: project.name,
+              }),
+              t("workspace:thisPermanentlyClearsConversationHistoryForTheseThreads"),
             ].join("\n")
           : options.confirmMessage;
       if (confirmationMessage !== null) {
@@ -799,8 +1219,7 @@ export function useSidebarThreadActions(input: {
       }
 
       const deletedIds = new Set<ThreadId>(projectThreads.map((thread) => thread.id));
-      // Built once, outside the loop's `try`: React Compiler cannot lower a conditional spread
-      // inside a try block and would skip this hook entirely.
+      // Built outside the try: React Compiler cannot lower a conditional spread inside a try and would skip this hook.
       const worktreeCleanupOverride = options?.worktreeCleanupMode
         ? { worktreeCleanupMode: options.worktreeCleanupMode }
         : {};
@@ -834,17 +1253,27 @@ export function useSidebarThreadActions(input: {
         if (deletedCount > 0) {
           toastManager.add({
             type: failureCount > 0 ? "warning" : "success",
-            title: deletedCount === 1 ? "Thread deleted" : `Deleted ${deletedCount} threads`,
+            title:
+              deletedCount === 1
+                ? t("settings:archived_threadDeleted")
+                : t("workspace:deletedThreads", { value0: deletedCount }),
             description:
               failureCount > 0
-                ? `Failed to delete ${failureCount} ${pluralize(failureCount, "thread")}.`
-                : `"${project.name}" cleared.`,
+                ? t("workspace:failedToDelete", {
+                    value0: failureCount,
+                    value1: pluralize(failureCount, "thread"),
+                  })
+                : t("workspace:cleared", { value0: project.name }),
           });
         } else if (failureCount > 0) {
           toastManager.add({
             type: "error",
-            title: "Failed to delete threads",
-            description: `Could not delete ${failureCount} ${pluralize(failureCount, "thread")} in "${project.name}".`,
+            title: t("workspace:toast_failedToDeleteThreads"),
+            description: t("workspace:couldNotDeleteIn", {
+              value0: failureCount,
+              value1: pluralize(failureCount, "thread"),
+              value2: project.name,
+            }),
           });
         }
       }
@@ -855,14 +1284,18 @@ export function useSidebarThreadActions(input: {
         projectName: project.name,
       };
     },
-    [deleteThread, projectById, sidebarThreads, removeFromSelection],
+    [deleteThread, projectById, sidebarThreads, removeFromSelection, t],
   );
 
   return {
     pinnedThreadIds,
     pinnedThreadIdSet,
+    setThreadPinned,
     toggleThreadPinned,
+    setThreadSettled,
     setThreadSettledWithToast,
+    setThreadSnoozedUntil,
+    snoozeThread,
     settledOverrideByThreadId: optimisticSettledStateByThreadId,
     deleteThread,
     confirmAndDeleteThread,

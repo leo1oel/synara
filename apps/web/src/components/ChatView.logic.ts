@@ -1,30 +1,58 @@
+import { t } from "~/i18n";
 import {
+  resolveComputerControlMode,
+  type ComposerComputerControlMode,
+} from "../computerControlMode";
+import {
+  CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND,
+  PROVIDER_HANDOFF_ACTIVITY_KIND,
   ProjectId,
   ThreadId,
+  type AssistantDeliveryMode,
+  type GitWorktreeSetupPhase,
+  type GitWorktreeSetupProgressEvent,
   type ModelSelection,
   type ModelSlug,
+  type OrchestrationThreadActivity,
+  type ProviderInstanceId,
   type ProviderApprovalDecision,
+  type ProviderInteractionMode,
   type ProviderKind,
   type ProviderRequestKind,
+  type ProviderStartOptions,
   type RuntimeMode,
   type ServerProviderAuthStatus,
+  type ServerProviderStatus,
   type ThreadId as ThreadIdType,
+  type OrchestrationLatestTurn,
+  DEFAULT_MODEL_BY_PROVIDER,
 } from "@synara/contracts";
-import { normalizeModelSlug } from "@synara/shared/model";
+import { resolveTurnResumeTarget, type TurnResumeMessage } from "@synara/shared/turnResume";
+import { getDefaultModelForClaudeCliVersion, normalizeModelSlug } from "@synara/shared/model";
+import { approvalSessionGrantWidensSessionPolicy } from "@synara/shared/approvalSessionGrant";
 import { buildSynaraBranchName } from "@synara/shared/git";
 import { isGenericChatThreadTitle } from "@synara/shared/chatThreads";
 import { isGenericTerminalThreadTitle } from "@synara/shared/terminalThreads";
 import {
   type ChatMessage,
   type SessionPhase,
+  type SidebarThreadSummary,
   type Thread,
   type ThreadPrimarySurface,
   type TurnDiffSummary,
+  type WorktreeSetupResolutionAction,
   type WorktreeSetupSnapshot,
   type WorktreeSetupStepId,
 } from "../types";
-import { type DraftThreadState } from "../composerDraftStore";
+import {
+  type DraftThreadEnvMode,
+  type DraftThreadState,
+  type QueuedComposerChatTurn,
+  type QueuedComposerTurn,
+} from "../composerDraftStore";
+import { makeModelSelection } from "../composerDraftModels";
 import { Schema } from "effect";
+import { resolveFollowUpDispatchMode, type FollowUpBehavior } from "../appSettings";
 import {
   filterTerminalContextsWithText,
   deriveDisplayedUserMessageState,
@@ -33,17 +61,32 @@ import {
 } from "../lib/terminalContext";
 import { filterPastedTextsWithText, type PastedTextDraft } from "../lib/composerPastedText";
 import {
+  normalizePullRequestContexts,
+  type PullRequestContextDraft,
+} from "../lib/pullRequestContext";
+import {
   humanizeSubagentStatus,
   normalizeSubagentStatusKind,
   resolveSubagentPresentationForThread,
 } from "../lib/subagentPresentation";
 import {
   hasLiveTurnTailWork,
+  deriveSubagentTaskEnds,
   isProviderFileEditWorkLogEntry,
   type WorkLogEntry,
 } from "../session-logic";
 import { localSubagentThreadId } from "./ChatView.selectors";
-import type { ProviderModelOption } from "../providerModelOptions";
+import type { TimelineEntry } from "../workLog";
+import type { ComposerCommandKey } from "../composer-logic";
+import { type ProviderModelOption } from "../providerModelOptions";
+import {
+  findFirstUsableDefaultProvider,
+  findProviderStatus,
+  isProviderUsable,
+} from "../lib/providerAvailability";
+import { resolvePromptEffortFromModelSelection } from "../lib/composerSend";
+import { isProviderKind } from "../providerOrdering";
+import { autoRuntimeModeSelectionIssue } from "@synara/shared/runtimeMode";
 
 export const LAST_INVOKED_SCRIPT_BY_PROJECT_KEY = "synara:last-invoked-script-by-project";
 export const DISMISSED_PROVIDER_HEALTH_BANNERS_KEY = "synara:dismissed-provider-health-banners";
@@ -52,10 +95,17 @@ export const PROMPT_HISTORY_MAX_ENTRIES = 100;
 export const LastInvokedScriptByProjectSchema = Schema.Record(ProjectId, Schema.String);
 export const DismissedProviderHealthBannersSchema = Schema.Array(Schema.String);
 
+export function canApplyComposerFocus(input: {
+  readonly windowHasFocus: boolean;
+  readonly editorAvailable: boolean;
+  readonly editorDisabled: boolean;
+}): boolean {
+  return input.windowHasFocus && input.editorAvailable && !input.editorDisabled;
+}
+
 export interface PendingFileUndo {
   readonly threadId: ThreadIdType;
-  // A changes card can merge several turns; one Undo reverts all of them, so the
-  // request only settles once every targeted turn has settled (or one failed).
+  // One Undo reverts every turn a changes card merged, so the request settles only once every targeted turn has settled (or one failed).
   readonly turnCounts: readonly number[];
   readonly existingFailureActivityIds: readonly string[];
 }
@@ -84,7 +134,7 @@ export function hasFileUndoSettled(input: {
   const existingFailureActivityIdSet = new Set(input.pending.existingFailureActivityIds);
   return input.thread.activities.some((activity) => {
     if (
-      activity.kind !== "checkpoint.revert.failed" ||
+      activity.kind !== CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND ||
       existingFailureActivityIdSet.has(activity.id) ||
       typeof activity.payload !== "object" ||
       activity.payload === null ||
@@ -97,24 +147,14 @@ export function hasFileUndoSettled(input: {
   });
 }
 
-/**
- * "Always allow" (acceptForSession) only auto-approves the live provider turn.
- * Because the client is the source of truth for runtime mode (it sends it with
- * every turn), a supervised thread must also flip to full-access so the choice
- * survives idle-stop and runtime restarts. Auto is different: its AI reviewer
- * remains the durable policy, while acceptForSession applies only to the current
- * live provider session. Returns the runtime mode to persist, or null when
- * nothing changes.
- */
+/** acceptForSession only covers the live turn, so a supervised thread flips to full-access to persist; Auto keeps its AI reviewer. */
 export function resolveRuntimeModeAfterApprovalDecision(
   currentRuntimeMode: RuntimeMode,
   decision: ProviderApprovalDecision,
   requestKind?: ProviderRequestKind,
 ): RuntimeMode | null {
-  // Permission-profile grants are narrower than a runtime-mode override.
-  // Their acceptForSession decision is persisted by the provider for only
-  // that permission set and must not silently broaden the whole thread.
-  if (requestKind === "permissions") {
+  // Permission-profile and tool grants are narrower than a runtime-mode override; widening would un-supervise commands the user never saw.
+  if (!approvalSessionGrantWidensSessionPolicy(requestKind)) {
     return null;
   }
   if (decision === "acceptForSession" && currentRuntimeMode === "approval-required") {
@@ -147,11 +187,7 @@ export interface RuntimeModePersistenceQueue {
   ) => Promise<boolean>;
 }
 
-/**
- * Serializes access-mode writes for one thread. Equality is checked only when a
- * queued choice starts, after earlier choices have settled, so Auto → Full
- * access → Auto cannot drop the final Auto choice against a stale render.
- */
+/** Equality is checked only when a queued choice starts, so Auto, Full access, Auto cannot drop the final Auto against a stale render. */
 export function createRuntimeModePersistenceQueue(
   initialMode: RuntimeMode,
 ): RuntimeModePersistenceQueue {
@@ -199,11 +235,7 @@ export function modelSelectionsEqual(left: ModelSelection, right: ModelSelection
   );
 }
 
-/**
- * Runtime-mode validation uses the canonical thread model. Persist a changed
- * model first when enabling Auto, but downgrade from Auto first so an
- * incompatible replacement model is not rejected by the old policy.
- */
+/** Persist a changed model first when enabling Auto, but downgrade from Auto first so an incompatible model is not rejected by the old policy. */
 export async function persistModelSelectionBeforeRuntimeMode(input: {
   currentModelSelection: ModelSelection;
   nextModelSelection?: ModelSelection;
@@ -231,6 +263,33 @@ export async function persistModelSelectionBeforeRuntimeMode(input: {
   }
 }
 
+export function shouldOfferComposerResume(input: {
+  isServerThread: boolean;
+  messages: ReadonlyArray<TurnResumeMessage>;
+  latestTurn: Pick<OrchestrationLatestTurn, "turnId" | "state"> | null;
+  hasLiveWork: boolean;
+  hasPendingRequests: boolean;
+  hasUsageLimitRecovery: boolean;
+  hasQueuedTurns: boolean;
+  hasCacheReview: boolean;
+  deliveryBlocked: boolean;
+}): boolean {
+  if (
+    !input.isServerThread ||
+    input.messages.length === 0 ||
+    input.hasLiveWork ||
+    input.hasPendingRequests ||
+    input.hasUsageLimitRecovery ||
+    input.hasQueuedTurns ||
+    input.hasCacheReview ||
+    input.deliveryBlocked
+  ) {
+    return false;
+  }
+  const target = resolveTurnResumeTarget(input);
+  return target !== null && (target.kind === "resend" || target.state === "interrupted");
+}
+
 export function shouldRenderProviderHealthBanner(input: {
   threadEntryPoint: ThreadPrimarySurface;
   terminalWorkspaceTerminalTabActive: boolean;
@@ -238,8 +297,6 @@ export function shouldRenderProviderHealthBanner(input: {
   return input.threadEntryPoint === "chat" && !input.terminalWorkspaceTerminalTabActive;
 }
 
-// Big-paste cards are sent only by the normal chat path; non-chat composer flows
-// read plain editor text, so they must let Lexical insert pasted text normally.
 export function shouldEnableComposerPastedTextCollapse(input: {
   isComposerApprovalState: boolean;
   hasPendingUserInput: boolean;
@@ -250,20 +307,11 @@ export function shouldEnableComposerPastedTextCollapse(input: {
   );
 }
 
-export function buildComposerMenuSelectionKey(input: {
-  menuOpen: boolean;
-  picker: string | null;
-  triggerKind: string | null;
-  triggerQuery: string;
-  items: readonly { id: string }[];
-}): string | null {
-  if (!input.menuOpen) {
-    return null;
-  }
-  const sourceKey = input.picker
-    ? `picker:${input.picker}`
-    : `trigger:${input.triggerKind ?? "none"}:${input.triggerQuery}`;
-  return `${sourceKey}\u001f${input.items.map((item) => item.id).join("\u001e")}`;
+export function shouldShowResolveApprovalPlaceholder(input: {
+  isComposerApprovalState: boolean;
+  isMateChat: boolean;
+}): boolean {
+  return input.isComposerApprovalState && !input.isMateChat;
 }
 
 export function buildTranscriptAutoFollowSignal(input: {
@@ -273,18 +321,72 @@ export function buildTranscriptAutoFollowSignal(input: {
   return `${input.messageCount}\u001f${input.tailKey}`;
 }
 
+// Excludes the tail text length: maintainScrollAtEnd covers stream growth; re-snapping per flush adds redundant scrollToEnd.
+export function buildTranscriptTailKey(
+  tailMessage: {
+    readonly id: string;
+    readonly role: string;
+    readonly streaming?: boolean;
+    readonly text: string;
+    readonly completedAt?: string | null | undefined;
+  } | null,
+): string {
+  if (tailMessage === null) {
+    return "empty";
+  }
+  return [
+    tailMessage.id,
+    tailMessage.role,
+    tailMessage.streaming ? "streaming" : "settled",
+    tailMessage.streaming
+      ? tailMessage.text.length > 0
+        ? "content"
+        : "empty"
+      : String(tailMessage.text.length),
+    tailMessage.completedAt ?? "",
+  ].join(":");
+}
+
 export function resolveThreadArtifactWorkspaceRoot(input: {
-  readonly isStudioContainer: boolean;
+  readonly isGroupContainer: boolean;
   readonly projectCwd: string | null;
   readonly threadWorkspaceCwd: string | null;
 }): string | null {
   if (input.threadWorkspaceCwd) {
     return input.threadWorkspaceCwd;
   }
-  // A normal thread can expose project files while a requested worktree is
-  // still being materialized. Studio has no equivalent project-root fallback:
-  // its selected working directory is the artifact boundary.
-  return input.isStudioContainer ? null : input.projectCwd;
+  return input.isGroupContainer ? null : input.projectCwd;
+}
+
+export function shouldShowComposerProviderInstancePicker(input: {
+  selectedProviderInstanceId: ProviderInstanceId;
+  providerInstances: ReadonlyArray<{ readonly instanceId: ProviderInstanceId }>;
+}): boolean {
+  return !input.providerInstances.some(
+    (instance) => instance.instanceId === input.selectedProviderInstanceId,
+  );
+}
+
+export function buildCollapsedCursorModelOptionsReset(input: {
+  provider: ProviderKind;
+  instanceId: ProviderInstanceId;
+  model: ModelSlug;
+  showExpandedCursorModelVariants: boolean;
+}):
+  | {
+      readonly persistSticky: true;
+      readonly instanceId: ProviderInstanceId;
+      readonly model: ModelSlug;
+    }
+  | undefined {
+  if (input.provider !== "cursor" || input.showExpandedCursorModelVariants) {
+    return undefined;
+  }
+  return {
+    persistSticky: true,
+    instanceId: input.instanceId,
+    model: input.model,
+  };
 }
 
 export interface PromptHistoryNavigationState {
@@ -294,11 +396,7 @@ export interface PromptHistoryNavigationState {
 
 export type PromptHistoryDirection = "older" | "newer";
 
-// All cursor values in prompt history navigation are EXPANDED offsets — raw
-// indices into the prompt string. Collapsed composer cursors (where inline
-// token chips like mentions count as a single unit) must be expanded before
-// calling in and collapsed again before being applied to composer state, or
-// the line-boundary math below misfires on any prompt containing a chip.
+// Cursors here are expanded raw string indices; collapsed chip cursors must be expanded first or line math misfires.
 export interface PromptHistoryNavigationResult {
   handled: boolean;
   prompt: string;
@@ -306,8 +404,27 @@ export interface PromptHistoryNavigationResult {
   state: PromptHistoryNavigationState | null;
 }
 
+type PromptHistoryMessage = Pick<ChatMessage, "id" | "role" | "source" | "text">;
+
+// A history entry never changes while its message object lives; caching avoids re-running trailing-block extractors on every streaming flush.
+const promptHistoryEntryByMessage = new WeakMap<object, string | null>();
+
+function derivePromptHistoryEntry(message: PromptHistoryMessage): string | null {
+  const cached = promptHistoryEntryByMessage.get(message);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const prompt = deriveDisplayedUserMessageState(message.text, {
+    hideImageOnlyBootstrapPrompt: true,
+    messageId: message.id,
+  }).copyText.trim();
+  const entry = prompt.length === 0 ? null : prompt;
+  promptHistoryEntryByMessage.set(message, entry);
+  return entry;
+}
+
 export function derivePromptHistoryFromMessages(
-  messages: ReadonlyArray<Pick<ChatMessage, "id" | "role" | "source" | "text">>,
+  messages: ReadonlyArray<PromptHistoryMessage>,
   limit: number = PROMPT_HISTORY_MAX_ENTRIES,
 ): string[] {
   if (limit <= 0) {
@@ -319,11 +436,8 @@ export function derivePromptHistoryFromMessages(
     if (!message || message.role !== "user" || (message.source ?? "native") !== "native") {
       continue;
     }
-    const prompt = deriveDisplayedUserMessageState(message.text, {
-      hideImageOnlyBootstrapPrompt: true,
-      messageId: message.id,
-    }).copyText.trim();
-    if (prompt.length === 0) {
+    const prompt = derivePromptHistoryEntry(message);
+    if (prompt === null) {
       continue;
     }
     history.push(prompt);
@@ -345,7 +459,7 @@ export function promptStillMatchesActiveHistoryBrowse(input: {
 }
 
 export function shouldHandlePromptHistoryNavigationKey(input: {
-  key: "ArrowDown" | "ArrowUp" | "Enter" | "Tab" | "Slash";
+  key: ComposerCommandKey;
   metaKey: boolean;
   ctrlKey: boolean;
   altKey: boolean;
@@ -412,16 +526,14 @@ export function resolvePromptHistoryNavigation(input: {
   if (!input.selectionCollapsed || input.history.length === 0) {
     return notHandled(input.state);
   }
-  // The active history entry the composer should still be showing. When it no
-  // longer matches (history changed under us or the index fell out of range),
-  // the browse lost its place: never keep navigating from a bogus index, and
-  // never abandon the saved draft — restart from the newest entry when going
-  // older, or restore the draft when going newer.
   const activeEntry = input.state ? input.history[input.state.index] : undefined;
   const stateIsStale =
     input.state !== null && (activeEntry === undefined || input.currentPrompt !== activeEntry);
 
   if (input.direction === "older") {
+    if (input.state === null && input.currentPrompt.length > 0) {
+      return notHandled(null);
+    }
     if (!isComposerCursorOnFirstLine(input.currentPrompt, input.currentExpandedCursor)) {
       return notHandled(input.state);
     }
@@ -482,9 +594,6 @@ export function resolvePromptHistoryNavigation(input: {
   };
 }
 
-// Default-open policy for the Environment panel; render-time visibility is resolved separately.
-// `settingsDefaultOpen` is the user preference (Settings → Environment panel). Landing,
-// terminal-primary, and constrained layouts always start closed regardless of that setting.
 export function resolveDefaultEnvironmentPanelOpen(input: {
   environmentEnabled: boolean;
   isCenteredEmptyLanding: boolean;
@@ -502,9 +611,6 @@ export function resolveDefaultEnvironmentPanelOpen(input: {
   );
 }
 
-// Build the ordered model list used by model.next / model.previous: favorites first
-// (stable user order), then remaining discovered options. Returns null when cycling is
-// a no-op (fewer than two selectable models).
 export function resolveCycledModelSlug(input: {
   currentModel: string;
   options: ReadonlyArray<{ slug: string }>;
@@ -580,21 +686,37 @@ export function resolveEnvironmentPanelVisible(input: {
   return input.environmentEnabled && input.environmentPanelOpen;
 }
 
-// Normal project toolbars stay stable while repository discovery is pending. Studio folders are
-// casual context, however, so they must opt into Git UI only after a positive repository result.
 export function resolveGitRepoUiState(input: {
-  isStudioContainer: boolean;
+  isGroupContainer: boolean;
   queriedIsRepo: boolean | undefined;
 }): boolean {
-  return input.queriedIsRepo ?? !input.isStudioContainer;
+  return input.queriedIsRepo ?? !input.isGroupContainer;
 }
 
-// The composer live strip prefers the turn's computed diff (the
-// `thread.turn-diff-completed` event) so it can show real per-file +/- stats.
-// Before that lands, it falls back to mid-turn file-edit work-log activity so
-// the strip can appear while the turn is running, but without a reviewable
-// turn id. Once a turn diff exists, its empty file list is authoritative and
-// must not be overwritten by tool metadata.
+export interface SettledThreadBranchMismatch {
+  readonly threadBranch: string;
+  readonly currentBranch: string;
+}
+
+export function resolveSettledThreadBranchMismatch(input: {
+  isSettled: boolean;
+  isLocalWorkspace: boolean;
+  threadBranch: string | null | undefined;
+  currentBranch: string | null | undefined;
+}): SettledThreadBranchMismatch | null {
+  if (!input.isSettled || !input.isLocalWorkspace) {
+    return null;
+  }
+
+  const threadBranch = input.threadBranch?.trim() ?? "";
+  const currentBranch = input.currentBranch?.trim() ?? "";
+  if (!threadBranch || !currentBranch || threadBranch === currentBranch) {
+    return null;
+  }
+
+  return { threadBranch, currentBranch };
+}
+
 export function resolveActiveTurnLiveDiffState(input: {
   latestTurnId: TurnDiffSummary["turnId"] | null | undefined;
   turnDiffSummaries: ReadonlyArray<TurnDiffSummary>;
@@ -631,8 +753,6 @@ export function resolveActiveTurnLiveDiffState(input: {
     };
   }
 
-  // No diff totals yet: keep the strip visible from in-turn file-edit work so it
-  // does not vanish between the first edit and the turn-diff-completed event.
   const workLogFilePaths = new Set<string>();
   let hasFileEditWork = false;
   if (input.latestTurnId) {
@@ -668,12 +788,117 @@ export function resolveActiveTurnLiveDiffState(input: {
 
 export type ThreadDetailHydration = "ready" | "loading" | "failed";
 
-/**
- * A server thread's shell row alone cannot distinguish "no messages" from
- * "history not loaded yet", so an empty timeline only counts as a genuine empty
- * landing once the detail snapshot has been applied. Local draft threads have no
- * server detail to wait for and are always ready.
- */
+export interface RevertTurnCountIndex {
+  readonly byUserMessageId: Map<ChatMessage["id"], number>;
+  readonly turnDiffSummaryByAssistantMessageId: ReadonlyMap<ChatMessage["id"], TurnDiffSummary>;
+  readonly inferredCheckpointTurnCountByTurnId: Readonly<Record<string, number | undefined>>;
+  readonly userMessageIds: ReadonlyArray<ChatMessage["id"]>;
+}
+
+const revertTurnCountIndexByThreadId = new Map<ThreadIdType, RevertTurnCountIndex>();
+const MAX_CACHED_REVERT_TURN_COUNT_INDEXES = 8;
+
+function rememberRevertTurnCountIndex(
+  threadId: ThreadIdType,
+  index: RevertTurnCountIndex,
+): RevertTurnCountIndex {
+  revertTurnCountIndexByThreadId.delete(threadId);
+  revertTurnCountIndexByThreadId.set(threadId, index);
+  if (revertTurnCountIndexByThreadId.size > MAX_CACHED_REVERT_TURN_COUNT_INDEXES) {
+    const oldestThreadId = revertTurnCountIndexByThreadId.keys().next().value;
+    if (oldestThreadId !== undefined) {
+      revertTurnCountIndexByThreadId.delete(oldestThreadId);
+    }
+  }
+  return index;
+}
+
+function sameCheckpointTurnCounts(
+  left: Readonly<Record<string, number | undefined>>,
+  right: Readonly<Record<string, number | undefined>>,
+): boolean {
+  if (left === right) return true;
+  const leftKeys = Object.keys(left);
+  if (leftKeys.length !== Object.keys(right).length) return false;
+  return leftKeys.every((key) => Object.hasOwn(right, key) && left[key] === right[key]);
+}
+
+export function deriveRevertTurnCountIndex(input: {
+  threadId: ThreadIdType;
+  entries: ReadonlyArray<TimelineEntry>;
+  turnDiffSummaryByAssistantMessageId: ReadonlyMap<ChatMessage["id"], TurnDiffSummary>;
+  inferredCheckpointTurnCountByTurnId: Readonly<Record<string, number | undefined>>;
+}): RevertTurnCountIndex {
+  const previous = revertTurnCountIndexByThreadId.get(input.threadId) ?? null;
+  if (
+    previous &&
+    previous.turnDiffSummaryByAssistantMessageId === input.turnDiffSummaryByAssistantMessageId &&
+    sameCheckpointTurnCounts(
+      previous.inferredCheckpointTurnCountByTurnId,
+      input.inferredCheckpointTurnCountByTurnId,
+    )
+  ) {
+    let matched = 0;
+    for (const entry of input.entries) {
+      if (entry.kind !== "message" || entry.message.role !== "user") {
+        continue;
+      }
+      if (previous.userMessageIds[matched] !== entry.message.id) {
+        matched = -1;
+        break;
+      }
+      matched += 1;
+    }
+    if (matched === previous.userMessageIds.length) {
+      return rememberRevertTurnCountIndex(input.threadId, previous);
+    }
+  }
+
+  const userMessageIds: ChatMessage["id"][] = [];
+  for (const entry of input.entries) {
+    if (entry.kind === "message" && entry.message.role === "user") {
+      userMessageIds.push(entry.message.id);
+    }
+  }
+
+  const byUserMessageId = new Map<ChatMessage["id"], number>();
+  for (let index = 0; index < input.entries.length; index += 1) {
+    const entry = input.entries[index];
+    if (!entry || entry.kind !== "message" || entry.message.role !== "user") {
+      continue;
+    }
+
+    for (let nextIndex = index + 1; nextIndex < input.entries.length; nextIndex += 1) {
+      const nextEntry = input.entries[nextIndex];
+      if (!nextEntry || nextEntry.kind !== "message") {
+        continue;
+      }
+      if (nextEntry.message.role === "user") {
+        break;
+      }
+      const summary = input.turnDiffSummaryByAssistantMessageId.get(nextEntry.message.id);
+      if (!summary) {
+        continue;
+      }
+      const turnCount =
+        summary.checkpointTurnCount ?? input.inferredCheckpointTurnCountByTurnId[summary.turnId];
+      if (typeof turnCount !== "number") {
+        break;
+      }
+      byUserMessageId.set(entry.message.id, Math.max(0, turnCount - 1));
+      break;
+    }
+  }
+
+  return rememberRevertTurnCountIndex(input.threadId, {
+    byUserMessageId,
+    turnDiffSummaryByAssistantMessageId: input.turnDiffSummaryByAssistantMessageId,
+    inferredCheckpointTurnCountByTurnId: input.inferredCheckpointTurnCountByTurnId,
+    userMessageIds,
+  });
+}
+
+/** A shell row cannot tell "no messages" from "history not loaded", so an empty timeline counts as empty only after detail is applied. */
 export function resolveThreadDetailHydration(input: {
   readonly isServerThread: boolean;
   readonly hasTimelineEntries: boolean;
@@ -683,6 +908,10 @@ export function resolveThreadDetailHydration(input: {
     return "ready";
   }
   return input.detailSyncState === "failed" ? "failed" : "loading";
+}
+
+export function resolveDraftThreadTitle(entryPoint: DraftThreadState["entryPoint"]): string {
+  return entryPoint === "terminal" ? "New terminal" : "New thread";
 }
 
 export function buildLocalDraftThread(
@@ -695,7 +924,7 @@ export function buildLocalDraftThread(
     id: threadId,
     codexThreadId: null,
     projectId: draftThread.projectId,
-    title: draftThread.entryPoint === "terminal" ? "New terminal" : "New thread",
+    title: resolveDraftThreadTitle(draftThread.entryPoint),
     modelSelection: fallbackModelSelection,
     runtimeMode: draftThread.runtimeMode,
     interactionMode: draftThread.interactionMode,
@@ -714,6 +943,7 @@ export function buildLocalDraftThread(
     turnDiffSummaries: [],
     activities: [],
     proposedPlans: [],
+    ...(draftThread.goal ? { goal: draftThread.goal } : {}),
   };
 }
 
@@ -722,18 +952,20 @@ export function resolveActiveThreadTitle(input: {
   subagentTitle: string | null;
   isHomeChat: boolean;
   isEmpty: boolean;
+  genericChatTitle?: string;
+  genericThreadTitle?: string;
 }): string {
   if (input.subagentTitle) {
     return input.subagentTitle;
   }
-  if (input.isHomeChat && input.isEmpty && isGenericChatThreadTitle(input.title)) {
-    return "New Chat";
+  if (input.isEmpty && isGenericChatThreadTitle(input.title)) {
+    return input.isHomeChat
+      ? (input.genericChatTitle ?? "New Chat")
+      : (input.genericThreadTitle ?? input.title);
   }
   return input.title;
 }
 
-// Sidechats carry imported fork history for provider context, but their transcript should start
-// visually clean so only new sidechat turns appear in the pane.
 export function filterSidechatTranscriptMessages(
   messages: readonly ChatMessage[],
   isSidechat: boolean,
@@ -741,6 +973,111 @@ export function filterSidechatTranscriptMessages(
   return isSidechat
     ? messages.filter((message) => message.source !== "fork-import")
     : [...messages];
+}
+
+export function threadHasProviderLockingMessages(
+  thread: Pick<Thread, "messages" | "sidechatSourceThreadId">,
+): boolean {
+  if (!thread.sidechatSourceThreadId) {
+    return thread.messages.length > 0;
+  }
+  return thread.messages.some((message) => (message.source ?? "native") !== "fork-import");
+}
+
+export function threadHasProviderLockingActivity(
+  thread: Pick<Thread, "messages" | "sidechatSourceThreadId" | "latestTurn" | "session">,
+): boolean {
+  return (
+    thread.latestTurn !== null ||
+    thread.session !== null ||
+    threadHasProviderLockingMessages(thread)
+  );
+}
+
+type ProviderLockingThread = Pick<
+  Thread,
+  "messages" | "sidechatSourceThreadId" | "latestTurn" | "session" | "modelSelection"
+>;
+
+export function turnNeedsProviderHandoff(input: {
+  readonly thread: ProviderLockingThread;
+  readonly modelSelection: ModelSelection;
+}): boolean {
+  const current = input.thread.modelSelection;
+  const next = input.modelSelection;
+  return (
+    threadHasProviderLockingActivity(input.thread) &&
+    (next.provider !== current.provider ||
+      (next.instanceId ?? next.provider) !== (current.instanceId ?? current.provider))
+  );
+}
+
+/** A message sent right after a handoff is stamped before the target started; move it after the handoff row. */
+export function createdAtAfterProviderHandoff(input: {
+  readonly activities:
+    | ReadonlyArray<{ readonly kind: string; readonly createdAt: string }>
+    | undefined;
+  readonly createdAt: string;
+}): string {
+  const handoffCreatedAt = input.activities?.findLast(
+    (activity) => activity.kind === PROVIDER_HANDOFF_ACTIVITY_KIND,
+  )?.createdAt;
+  return new Date(
+    Math.max(Date.now(), Date.parse(handoffCreatedAt ?? input.createdAt) + 1),
+  ).toISOString();
+}
+
+/** A provider or account picked over a running thread is a pending Hand off that only Send performs, not an access-mode save. */
+export function accessModeModelSelectionToPersist(input: {
+  readonly thread: ProviderLockingThread;
+  readonly selectedModelSelection: ModelSelection;
+}): ModelSelection | undefined {
+  return turnNeedsProviderHandoff({
+    thread: input.thread,
+    modelSelection: input.selectedModelSelection,
+  })
+    ? undefined
+    : input.selectedModelSelection;
+}
+
+export function autoWaitsForProviderHandoff(input: {
+  readonly thread: ProviderLockingThread;
+  readonly selectedModelSelection: ModelSelection;
+}): boolean {
+  return (
+    accessModeModelSelectionToPersist(input) === undefined &&
+    autoRuntimeModeSelectionIssue({
+      runtimeMode: "auto",
+      modelSelection: input.thread.modelSelection,
+    }) !== null
+  );
+}
+
+/** A queued turn follows the thread's provider if it changed after queuing; sending the queued provider would quietly switch the thread back. */
+export function retargetQueuedTurnToThreadProvider<T extends QueuedComposerTurn>(
+  queuedTurn: T,
+  thread: ProviderLockingThread,
+): T {
+  if (!turnNeedsProviderHandoff({ thread, modelSelection: queuedTurn.modelSelection })) {
+    return queuedTurn;
+  }
+  const { providerOptionsForDispatch: _queuedProviderOptions, ...rest } = queuedTurn;
+  // Auto is provider-specific: a model that cannot run it makes the server reject the turn on every retry, so fall back to approval.
+  const runtimeMode =
+    autoRuntimeModeSelectionIssue({
+      runtimeMode: queuedTurn.runtimeMode,
+      modelSelection: thread.modelSelection,
+    }) === null
+      ? queuedTurn.runtimeMode
+      : "approval-required";
+  return {
+    ...rest,
+    modelSelection: thread.modelSelection,
+    selectedProvider: thread.modelSelection.provider,
+    selectedModel: thread.modelSelection.model,
+    selectedPromptEffort: resolvePromptEffortFromModelSelection(thread.modelSelection),
+    runtimeMode,
+  } as T;
 }
 
 export function revokeBlobPreviewUrl(previewUrl: string | undefined): void {
@@ -821,7 +1158,7 @@ export function describeVoiceRecordingStartError(error: unknown): string {
   const errorName = typeof error.name === "string" ? error.name : "";
 
   if (errorName === "NotAllowedError" || errorName === "PermissionDeniedError") {
-    return "Microphone access was denied. Enable it in macOS Privacy & Security > Microphone for Synara, then try again.";
+    return "Microphone access was denied. Enable it in macOS Privacy & Security > Microphone for Lattice, then try again.";
   }
   if (errorName === "NotFoundError" || errorName === "DevicesNotFoundError") {
     return "No microphone was found. Connect one and try again.";
@@ -840,6 +1177,8 @@ export function describeVoiceRecordingStartError(error: unknown): string {
 }
 
 export function deriveComposerVoiceState(input: {
+  enabled: boolean | undefined;
+  available: boolean;
   authStatus: ServerProviderAuthStatus | null | undefined;
   voiceTranscriptionAvailable: boolean | undefined;
   isRecording: boolean;
@@ -849,14 +1188,180 @@ export function deriveComposerVoiceState(input: {
   canStartVoiceNotes: boolean;
   showVoiceNotesControl: boolean;
 } {
-  const canRenderVoiceNotes = input.authStatus !== "unauthenticated";
-  const canStartVoiceNotes = canRenderVoiceNotes && input.voiceTranscriptionAvailable !== false;
+  const canRenderVoiceNotes =
+    input.enabled !== false && input.available && input.authStatus !== "unauthenticated";
+  const canStartVoiceNotes = canRenderVoiceNotes && input.voiceTranscriptionAvailable === true;
 
   return {
     canRenderVoiceNotes,
     canStartVoiceNotes,
     showVoiceNotesControl: canRenderVoiceNotes || input.isRecording || input.isTranscribing,
   };
+}
+
+/**
+ * Older project creation persisted the static Codex fallback as though the user
+ * had selected it. In Lattice embeds that value is only bootstrap data; explicit
+ * composer choices live in the sticky draft state and must continue to win.
+ */
+export function resolveEmbeddedProjectModelPreference(input: {
+  embedded: boolean;
+  selection: ModelSelection | null | undefined;
+}): ModelSelection | null {
+  const selection = input.selection ?? null;
+  if (
+    !input.embedded ||
+    selection?.provider !== "codex" ||
+    (selection.model !== "gpt-5.5" && selection.model !== DEFAULT_MODEL_BY_PROVIDER.codex) ||
+    selection.options !== undefined
+  ) {
+    return selection;
+  }
+  return null;
+}
+
+// A new chat inherits the last reasoning level without carrying thread-scoped
+// controls such as context windows, agent variants, or Fast Mode with it.
+function keepReasoningEffort(selection: ModelSelection): ModelSelection {
+  switch (selection.provider) {
+    case "codex":
+    case "cursor":
+    case "devin":
+    case "antigravity":
+    case "grok":
+    case "droid":
+      return makeModelSelection(
+        selection.provider,
+        selection.model,
+        selection.options?.reasoningEffort
+          ? { reasoningEffort: selection.options.reasoningEffort }
+          : undefined,
+      );
+    case "claudeAgent":
+      return makeModelSelection(
+        selection.provider,
+        selection.model,
+        selection.options?.effort ? { effort: selection.options.effort } : undefined,
+        selection.supportsAutoMode,
+      );
+    case "pi":
+    case "omp":
+      return makeModelSelection(
+        selection.provider,
+        selection.model,
+        selection.options?.thinkingLevel
+          ? { thinkingLevel: selection.options.thinkingLevel }
+          : undefined,
+      );
+    case "opencode":
+      return makeModelSelection(
+        selection.provider,
+        selection.model,
+        selection.options?.variant ? { variant: selection.options.variant } : undefined,
+      );
+  }
+}
+
+export function resolveComposerDefaultModelSelection(input: {
+  embedded: boolean;
+  projectSelection: ModelSelection | null | undefined;
+  threadSummaries: ReadonlyArray<
+    Pick<
+      SidebarThreadSummary,
+      "latestUserMessageAt" | "modelSelection" | "parentThreadId" | "sidechatSourceThreadId"
+    >
+  >;
+}): ModelSelection | null {
+  const projectSelection = resolveEmbeddedProjectModelPreference({
+    embedded: input.embedded,
+    selection: input.projectSelection,
+  });
+  if (projectSelection) {
+    return projectSelection;
+  }
+
+  let latestSelection: ModelSelection | null = null;
+  let latestMessageAt = Number.NEGATIVE_INFINITY;
+  for (const thread of input.threadSummaries) {
+    if (thread.parentThreadId || thread.sidechatSourceThreadId || !thread.latestUserMessageAt) {
+      continue;
+    }
+    const messageAt = Date.parse(thread.latestUserMessageAt);
+    if (!Number.isFinite(messageAt) || messageAt <= latestMessageAt) {
+      continue;
+    }
+    latestMessageAt = messageAt;
+    latestSelection = thread.modelSelection;
+  }
+
+  if (!latestSelection) {
+    return null;
+  }
+  return keepReasoningEffort(latestSelection);
+}
+
+/**
+ * Lattice starts a new embedded chat with the last model the user actually used.
+ * A legacy project bootstrap default is ignored by the resolver above; if there
+ * is no chat history yet, start on Claude's default model, the Claude Code
+ * harness Lattice users compare the panel with (stepped down to one the installed
+ * Claude Code can run, when its status names an older version). Once provider health
+ * is authoritative, fall back to the first visible authenticated provider so a
+ * stale Codex default cannot strand the new draft on an unusable subscription.
+ */
+export function resolveEmbeddedNewThreadModelSelection(input: {
+  projectSelection: ModelSelection | null | undefined;
+  threadSummaries: ReadonlyArray<
+    Pick<
+      SidebarThreadSummary,
+      "latestUserMessageAt" | "modelSelection" | "parentThreadId" | "sidechatSourceThreadId"
+    >
+  >;
+  providerStatuses: readonly ServerProviderStatus[];
+  providerStatusesReconciled: boolean;
+  providerOrder: readonly ProviderKind[];
+  hiddenProviders: readonly ProviderKind[];
+}): ModelSelection {
+  const runnableDefaultModel = (provider: ProviderKind) =>
+    getDefaultModelForClaudeCliVersion(
+      provider,
+      provider === "claudeAgent"
+        ? findProviderStatus(input.providerStatuses, provider)?.version
+        : undefined,
+    );
+  const preferredSelection =
+    resolveComposerDefaultModelSelection({
+      embedded: true,
+      projectSelection: input.projectSelection,
+      threadSummaries: input.threadSummaries,
+    }) ??
+    makeModelSelection(
+      "claudeAgent",
+      runnableDefaultModel("claudeAgent") ?? DEFAULT_MODEL_BY_PROVIDER.claudeAgent,
+    );
+
+  if (
+    !input.providerStatusesReconciled ||
+    isProviderUsable(findProviderStatus(input.providerStatuses, preferredSelection.provider))
+  ) {
+    return preferredSelection;
+  }
+
+  const hiddenProviders = new Set(input.hiddenProviders);
+  // A status names its driver as an open slug since #1165; only known providers can
+  // be offered as a fallback.
+  const statusProviders = input.providerStatuses
+    .map((status) => status.provider)
+    .filter(isProviderKind);
+  const orderedProviders = [...new Set([...input.providerOrder, ...statusProviders])];
+  const visibleProviders = orderedProviders.filter((provider) => !hiddenProviders.has(provider));
+  const fallbackProvider =
+    findFirstUsableDefaultProvider(input.providerStatuses, visibleProviders) ??
+    findFirstUsableDefaultProvider(input.providerStatuses, orderedProviders);
+  const fallbackModel = fallbackProvider ? runnableDefaultModel(fallbackProvider) : null;
+  return fallbackProvider && fallbackModel
+    ? makeModelSelection(fallbackProvider, fallbackModel)
+    : preferredSelection;
 }
 
 export function shouldShowComposerModelBootstrapSkeleton(input: {
@@ -909,7 +1414,6 @@ export function resolveCommittedProviderModel(input: {
   return directRuntimeOption?.slug ?? input.fallback();
 }
 
-// Lets a pending custom binary path re-check a session that was already observed ready.
 export function shouldConsumePendingCustomBinaryConfirmation(input: {
   sessionAlreadyChecked: boolean;
   pendingCustomBinaryPath: string | null | undefined;
@@ -922,19 +1426,27 @@ export interface PullRequestDialogState {
   key: number;
 }
 
-// Ordered client-side phases of the "New worktree" first-send setup. The
-// labels surface verbatim in the transcript's transient setup row.
-export const WORKTREE_SETUP_STEP_DEFINITIONS: ReadonlyArray<{
-  id: WorktreeSetupStepId;
-  label: string;
-}> = [
-  { id: "create-worktree", label: "Creating branch and worktree" },
-  { id: "prepare-thread", label: "Linking thread workspace" },
-  { id: "start-session", label: "Starting session" },
-];
+const WORKTREE_SETUP_STEP_LABELS: Record<WorktreeSetupStepId, string> = {
+  "create-branch": "Creating branch",
+  "create-worktree": "Creating worktree",
+  "copy-changes": "Copying local changes",
+  "copy-dependencies": "Copying dependencies",
+  "prepare-thread": "Linking thread workspace",
+  "run-setup-action": "Running setup action",
+  "start-session": "Starting session",
+};
+
+export const WORKTREE_SETUP_STEP_ID_BY_PHASE: Record<GitWorktreeSetupPhase, WorktreeSetupStepId> = {
+  branch: "create-branch",
+  worktree: "create-worktree",
+  "copy-changes": "copy-changes",
+  dependencies: "copy-dependencies",
+};
 
 export interface WorktreeSetupSnapshotOptions {
   setupScriptName?: string | null;
+  copyLocalChanges?: boolean;
+  copyDependencies?: boolean;
 }
 
 export interface WorktreeSetupDispatchOptions extends WorktreeSetupSnapshotOptions {
@@ -948,22 +1460,32 @@ function worktreeSetupStepDefinitions(
 ): ReadonlyArray<{ id: WorktreeSetupStepId; label: string }> {
   const setupScriptName = options?.setupScriptName?.trim();
   const includeSetupStep = activeStepId === "run-setup-action" || Boolean(setupScriptName);
-  if (!includeSetupStep) {
-    return WORKTREE_SETUP_STEP_DEFINITIONS;
+  const includeCopyStep = activeStepId === "copy-changes" || Boolean(options?.copyLocalChanges);
+  // The server reports this phase only when a clone actually starts (macOS, matching lockfiles).
+  const includeDependenciesStep =
+    activeStepId === "copy-dependencies" || Boolean(options?.copyDependencies);
+  const stepIds: WorktreeSetupStepId[] = ["create-branch", "create-worktree"];
+  if (includeCopyStep) {
+    stepIds.push("copy-changes");
   }
-  return [
-    { id: "create-worktree", label: "Creating branch and worktree" },
-    { id: "prepare-thread", label: "Linking thread workspace" },
-    {
-      id: "run-setup-action",
-      label: setupScriptName ? `Running setup action: ${setupScriptName}` : "Running setup action",
-    },
-    { id: "start-session", label: "Starting session" },
-  ];
+  if (includeDependenciesStep) {
+    stepIds.push("copy-dependencies");
+  }
+  stepIds.push("prepare-thread");
+  if (includeSetupStep) {
+    stepIds.push("run-setup-action");
+  }
+  stepIds.push("start-session");
+  return stepIds.map((id) => ({
+    id,
+    label:
+      id === "run-setup-action" && setupScriptName
+        ? `${WORKTREE_SETUP_STEP_LABELS[id]}: ${setupScriptName}`
+        : WORKTREE_SETUP_STEP_LABELS[id],
+  }));
 }
 
-// How long a failed setup step stays visible before the row is dismissed, so
-// the error state can paint instead of being batched away with the reset.
+// Hold a failed step so the error state can paint instead of being batched away with the reset.
 export const WORKTREE_SETUP_ERROR_HOLD_MS = 1200;
 
 export function createWorktreeSetupSnapshot(
@@ -974,7 +1496,8 @@ export function createWorktreeSetupSnapshot(
   const activeIndex = stepDefinitions.findIndex((step) => step.id === activeStepId);
   return {
     steps: stepDefinitions.map((step, index) => ({
-      ...step,
+      id: step.id,
+      label: step.label,
       status: index < activeIndex ? "done" : index === activeIndex ? "active" : "pending",
     })),
   };
@@ -994,6 +1517,88 @@ export function failWorktreeSetupSnapshot(snapshot: WorktreeSetupSnapshot): Work
 export function worktreeSetupHasError(snapshot: WorktreeSetupSnapshot | null): boolean {
   return snapshot?.steps.some((step) => step.status === "error") ?? false;
 }
+
+export class WorktreeSetupCancelledError extends Error {
+  constructor() {
+    super("Worktree preparation cancelled.");
+    this.name = "WorktreeSetupCancelledError";
+  }
+}
+
+export interface WorktreeSetupResolution {
+  readonly promise: Promise<WorktreeSetupResolutionAction>;
+  readonly action: WorktreeSetupResolutionAction | null;
+  resolve(action: WorktreeSetupResolutionAction): void;
+}
+
+// Placeholder until the Promise executor (which runs synchronously) installs the real resolver.
+function ignoreWorktreeSetupResolution(): void {}
+
+export function createWorktreeSetupResolution(): WorktreeSetupResolution {
+  let action: WorktreeSetupResolutionAction | null = null;
+  let settle: (resolved: WorktreeSetupResolutionAction) => void = ignoreWorktreeSetupResolution;
+  const promise = new Promise<WorktreeSetupResolutionAction>((resolve) => {
+    settle = resolve;
+  });
+  return {
+    promise,
+    get action() {
+      return action;
+    },
+    resolve(next) {
+      if (action !== null) {
+        return;
+      }
+      action = next;
+      settle(next);
+    },
+  };
+}
+
+export interface WorktreeCreationFlowDeps<Result extends { worktree: { path: string } }> {
+  progressId: string;
+  subscribeToProgress: (listener: (event: GitWorktreeSetupProgressEvent) => void) => () => void;
+  startCreation: () => Promise<Result>;
+  resolution: WorktreeSetupResolution;
+  onCreationStep: (stepId: WorktreeSetupStepId) => void;
+  removeWorktree: (worktreePath: string) => Promise<unknown>;
+}
+
+export type WorktreeCreationFlowOutcome<Result> =
+  | { outcome: "resolved" }
+  | { outcome: "created"; result: Result };
+
+export async function runWorktreeCreationFlow<Result extends { worktree: { path: string } }>(
+  deps: WorktreeCreationFlowDeps<Result>,
+): Promise<WorktreeCreationFlowOutcome<Result>> {
+  if (deps.resolution.action !== null) return { outcome: "resolved" };
+  const unsubscribe = deps.subscribeToProgress((event) => {
+    if (
+      event.progressId !== deps.progressId ||
+      event.kind !== "phase_started" ||
+      deps.resolution.action !== null
+    ) {
+      return;
+    }
+    deps.onCreationStep(WORKTREE_SETUP_STEP_ID_BY_PHASE[event.phase]);
+  });
+  try {
+    const creation = deps.startCreation();
+    await Promise.race([creation, deps.resolution.promise]);
+    if (deps.resolution.action !== null) {
+      void creation
+        .then((result) => deps.removeWorktree(result.worktree.path))
+        .catch(() => undefined);
+      return { outcome: "resolved" };
+    }
+    return { outcome: "created", result: await creation };
+  } finally {
+    unsubscribe();
+  }
+}
+
+// A dead or stalled stream would leave the spinner stuck after the turn RPC resolves, so the marker is force-cleared after this bound.
+export const LOCAL_DISPATCH_ACK_TIMEOUT_MS = 10_000;
 
 export interface LocalDispatchSnapshot {
   startedAt: string;
@@ -1036,8 +1641,6 @@ export function createLocalDispatchSnapshot(
   };
 }
 
-// Computes the next client-side dispatch marker while preserving in-flight setup
-// progress and dropping failed setup rows that are only being held for display.
 export function resolveNextLocalDispatchSnapshot(input: {
   current: LocalDispatchSnapshot | null;
   activeThread: Thread | undefined;
@@ -1049,6 +1652,12 @@ export function resolveNextLocalDispatchSnapshot(input: {
   }
 
   if (!worktreeSetupStepId) {
+    if (
+      input.options?.expectedUserMessageId != null &&
+      input.options.expectedUserMessageId !== input.current.expectedUserMessageId
+    ) {
+      return createLocalDispatchSnapshot(input.activeThread, input.options);
+    }
     return input.current;
   }
 
@@ -1071,6 +1680,7 @@ export function hasServerAcknowledgedLocalDispatch(input: {
   messages: readonly ChatMessage[];
   hasPendingApproval: boolean;
   hasPendingUserInput: boolean;
+  claudeCacheReview?: Thread["claudeCacheReview"];
   threadError: string | null | undefined;
 }): boolean {
   if (!input.localDispatch) {
@@ -1080,6 +1690,8 @@ export function hasServerAcknowledgedLocalDispatch(input: {
     input.phase === "running" ||
     input.hasPendingApproval ||
     input.hasPendingUserInput ||
+    (input.localDispatch.expectedUserMessageId !== null &&
+      input.claudeCacheReview?.messageId === input.localDispatch.expectedUserMessageId) ||
     Boolean(input.threadError)
   ) {
     return true;
@@ -1120,24 +1732,106 @@ export function hasServerAcknowledgedLocalDispatch(input: {
   return false;
 }
 
-/**
- * Steering a provider without native mid-turn steering interrupts the live
- * turn and lets the server re-dispatch the steer text as a fresh turn.
- * Between the abort and the steered turn's start the thread briefly looks
- * idle, which would otherwise let the queued-composer auto-dispatch race the
- * steered turn (and fire every queued message at once). The gate holds
- * auto-dispatch through that gap.
- */
+export const LOCAL_DISPATCH_TURN_TAKEOVER_TIMEOUT_MS = 60_000;
+
+export type WorkingLabel =
+  | "Loading"
+  | "Thinking"
+  | "Checking message delivery…"
+  | `Starting ${string}…`
+  | WaitingOnUserWorkingLabel;
+
+export type WaitingOnUserWorkingLabel = "Waiting for approval" | "Waiting for your answer";
+
+export function isWaitingOnUserWorkingLabel(
+  label: WorkingLabel | undefined,
+): label is WaitingOnUserWorkingLabel {
+  return label === "Waiting for approval" || label === "Waiting for your answer";
+}
+
+// Delivery checks, local send and provider startup come first: the turn is not running, so nothing can be waiting on the user.
+export function resolveWorkingLabel(input: {
+  isSendBusy: boolean;
+  turnTakenOver: boolean;
+  isConnecting?: boolean;
+  isSettlingTurnDispatch?: boolean;
+  providerName?: string;
+  awaitingApproval?: boolean;
+  awaitingUserInput?: boolean;
+}): WorkingLabel {
+  if (input.isSettlingTurnDispatch) return "Checking message delivery…";
+  if (input.isSendBusy && !input.turnTakenOver) {
+    return "Loading";
+  }
+  if (input.isConnecting && input.providerName) {
+    return `Starting ${input.providerName}…`;
+  }
+  if (input.awaitingApproval) return "Waiting for approval";
+  if (input.awaitingUserInput) return "Waiting for your answer";
+  return "Thinking";
+}
+
+/** A user-message echo or a latestTurn requestedAt/turnId bump is not takeover; those arrive before the provider session runs. */
+export function hasLiveTurnTakenOver(input: {
+  localDispatch: LocalDispatchSnapshot | null;
+  phase: SessionPhase;
+  latestTurn: Thread["latestTurn"] | null;
+  session: Thread["session"] | null;
+  hasPendingApproval: boolean;
+  hasPendingUserInput: boolean;
+  claudeCacheReview?: Thread["claudeCacheReview"];
+  threadError: string | null | undefined;
+  now?: number;
+}): boolean {
+  if (!input.localDispatch) {
+    return false;
+  }
+  if (input.phase === "running" || input.phase === "connecting") {
+    return true;
+  }
+  if (input.session?.activeTurnId != null) {
+    return true;
+  }
+  if (input.hasPendingApproval || input.hasPendingUserInput || Boolean(input.threadError)) {
+    return true;
+  }
+  if (
+    input.localDispatch.expectedUserMessageId !== null &&
+    input.claudeCacheReview?.messageId === input.localDispatch.expectedUserMessageId
+  ) {
+    return true;
+  }
+
+  const latestTurn = input.latestTurn ?? null;
+  const startedAtChanged =
+    input.localDispatch.latestTurnStartedAt !== (latestTurn?.startedAt ?? null);
+  const completedAtChanged =
+    input.localDispatch.latestTurnCompletedAt !== (latestTurn?.completedAt ?? null);
+  if (startedAtChanged || completedAtChanged) {
+    return true;
+  }
+
+  // Fail open so Thinking cannot stick when a turn never becomes live or errors; worktree setup has its own lifecycle.
+  if (!input.localDispatch.worktreeSetup && input.now !== undefined) {
+    const startedAtMs = Date.parse(input.localDispatch.startedAt);
+    if (
+      Number.isFinite(startedAtMs) &&
+      input.now - startedAtMs >= LOCAL_DISPATCH_TURN_TAKEOVER_TIMEOUT_MS
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/** Steering without native mid-turn steering leaves the thread looking idle until the steer starts; hold auto-dispatch. */
 export interface QueuedSteerGate {
-  /** The abort gap has been observed (phase left "running" after the steer). */
   sawInterruptGap: boolean;
-  /** Epoch ms when the gap started; null while the original turn still runs. */
   gapStartedAt: number | null;
-  /** Active turn id at steer time; a different live id means the steered turn started. */
   armedActiveTurnId: string | null;
 }
 
-/** Recovery bound: a healthy interrupt→steered-turn handoff takes ~1-2s. */
 export const QUEUED_STEER_GATE_TIMEOUT_MS = 15_000;
 
 export type QueuedSteerGateTransition =
@@ -1152,16 +1846,13 @@ export function resolveQueuedSteerGateTransition(input: {
   now: number;
 }): QueuedSteerGateTransition {
   if (input.phase === "disconnected" || input.sessionErrored) {
-    // The steer will not produce a follow-up turn; release the queue.
     return { kind: "clear" };
   }
   if (input.phase === "running") {
     if (input.gate.sawInterruptGap) {
-      // The steered turn is live; normal live-turn guards take over from here.
       return { kind: "clear" };
     }
-    // A fast interrupt→steered-turn handoff may never render an idle gap: the
-    // active turn id flipping while still "running" is the same signal.
+    // A fast interrupt-to-steered-turn handoff may never show an idle gap; the active turn id changing while running is the same signal.
     if (
       input.gate.armedActiveTurnId !== null &&
       input.activeTurnId !== null &&
@@ -1169,7 +1860,6 @@ export function resolveQueuedSteerGateTransition(input: {
     ) {
       return { kind: "clear" };
     }
-    // Original turn still running (interrupt not processed yet): keep holding.
     return {
       kind: "hold",
       gate: {
@@ -1183,19 +1873,123 @@ export function resolveQueuedSteerGateTransition(input: {
   const gapStartedAt = input.gate.gapStartedAt ?? input.now;
   const expiresInMs = QUEUED_STEER_GATE_TIMEOUT_MS - (input.now - gapStartedAt);
   if (expiresInMs <= 0) {
-    // The steered turn never started (lost interrupt, provider failure that
-    // didn't surface as a session error). Fail open so the queue can't stall.
     return { kind: "clear" };
   }
   return {
     kind: "hold",
     gate: {
-      sawInterruptGap: true,
+      // A steer sent before its turn started has no turn to interrupt: this idle phase waits for that turn, not the interrupt gap.
+      sawInterruptGap: input.gate.sawInterruptGap || input.gate.armedActiveTurnId !== null,
       gapStartedAt,
       armedActiveTurnId: input.gate.armedActiveTurnId,
     },
     expiresInMs,
   };
+}
+
+export type MateFollowUpMode = "steer" | "queue";
+
+export function resolveMateFollowUpMode(provider: string): MateFollowUpMode {
+  return provider === "cursor" ? "queue" : "steer";
+}
+
+export function resolveComposerSendDispatchMode(input: {
+  mateFollowUpMode: MateFollowUpMode | null;
+  requestedDispatchMode: "queue" | "steer" | undefined;
+  isQueuedTurn: boolean;
+  hasLiveTurn: boolean;
+  turnStarting: boolean;
+  behavior: FollowUpBehavior;
+}): "queue" | "steer" {
+  if (!input.isQueuedTurn && input.mateFollowUpMode === "queue") return "queue";
+  if (!input.isQueuedTurn && input.mateFollowUpMode === "steer" && input.hasLiveTurn) {
+    return "steer";
+  }
+  return (
+    input.requestedDispatchMode ??
+    resolveFollowUpDispatchMode({
+      behavior: input.behavior,
+      hasLiveTurn: input.hasLiveTurn,
+      turnStarting: input.turnStarting,
+    })
+  );
+}
+
+export function shouldHoldQueuedComposerAutoDispatch(input: {
+  hasQueueableLiveTurn: boolean;
+  phase: SessionPhase;
+  isSendBusy: boolean;
+  isConnecting: boolean;
+  isAwaitingTurnStart: boolean;
+  queuedSteerGate: QueuedSteerGate | null;
+  hasPendingApproval: boolean;
+  hasPendingProgress: boolean;
+  hasPendingUserInput: boolean;
+  queuedTurnCount: number;
+}): boolean {
+  return (
+    input.hasQueueableLiveTurn ||
+    input.phase === "disconnected" ||
+    input.isSendBusy ||
+    input.isConnecting ||
+    input.isAwaitingTurnStart ||
+    input.queuedSteerGate !== null ||
+    input.hasPendingApproval ||
+    input.hasPendingProgress ||
+    input.hasPendingUserInput ||
+    input.queuedTurnCount === 0
+  );
+}
+
+export function resolveQueuedComposerAutoDispatchHold(input: {
+  localDispatch: LocalDispatchSnapshot | null;
+  phase: SessionPhase;
+  latestTurn: Thread["latestTurn"] | null;
+  session: Thread["session"] | null;
+  messages: readonly ChatMessage[];
+  isConnecting: boolean;
+  queuedSteerGate: QueuedSteerGate | null;
+  hasPendingApproval: boolean;
+  hasPendingProgress: boolean;
+  hasPendingUserInput: boolean;
+  queuedTurnCount: number;
+  threadError: string | null | undefined;
+  now?: number;
+}): boolean {
+  const isSendBusy =
+    input.localDispatch !== null &&
+    !hasServerAcknowledgedLocalDispatch({
+      localDispatch: input.localDispatch,
+      phase: input.phase,
+      latestTurn: input.latestTurn,
+      session: input.session,
+      messages: input.messages,
+      hasPendingApproval: input.hasPendingApproval,
+      hasPendingUserInput: input.hasPendingUserInput,
+      threadError: input.threadError,
+    });
+  const turnTakenOver = hasLiveTurnTakenOver({
+    localDispatch: input.localDispatch,
+    phase: input.phase,
+    latestTurn: input.latestTurn,
+    session: input.session,
+    hasPendingApproval: input.hasPendingApproval,
+    hasPendingUserInput: input.hasPendingUserInput,
+    threadError: input.threadError,
+    ...(input.now === undefined ? {} : { now: input.now }),
+  });
+  return shouldHoldQueuedComposerAutoDispatch({
+    hasQueueableLiveTurn: input.phase === "running" && input.session?.activeTurnId != null,
+    phase: input.phase,
+    isSendBusy,
+    isConnecting: input.isConnecting,
+    isAwaitingTurnStart: input.localDispatch !== null && !turnTakenOver,
+    queuedSteerGate: input.queuedSteerGate,
+    hasPendingApproval: input.hasPendingApproval,
+    hasPendingProgress: input.hasPendingProgress,
+    hasPendingUserInput: input.hasPendingUserInput,
+    queuedTurnCount: input.queuedTurnCount,
+  });
 }
 
 export const ACTIVE_TURN_LAYOUT_SETTLE_DELAY_MS = 180;
@@ -1228,11 +2022,13 @@ export function deriveComposerSendState(options: {
   fileCommentCount: number;
   terminalContexts: ReadonlyArray<TerminalContextDraft>;
   pastedTexts: ReadonlyArray<PastedTextDraft>;
+  pullRequestContexts: ReadonlyArray<PullRequestContextDraft>;
 }): {
   trimmedPrompt: string;
   sendableTerminalContexts: TerminalContextDraft[];
   expiredTerminalContextCount: number;
   sendablePastedTexts: PastedTextDraft[];
+  sendablePullRequestContexts: PullRequestContextDraft[];
   hasSendableContent: boolean;
 } {
   const trimmedPrompt = stripInlineTerminalContextPlaceholders(options.prompt).trim();
@@ -1240,11 +2036,13 @@ export function deriveComposerSendState(options: {
   const expiredTerminalContextCount =
     options.terminalContexts.length - sendableTerminalContexts.length;
   const sendablePastedTexts = filterPastedTextsWithText(options.pastedTexts);
+  const sendablePullRequestContexts = normalizePullRequestContexts(options.pullRequestContexts);
   return {
     trimmedPrompt,
     sendableTerminalContexts,
     expiredTerminalContextCount,
     sendablePastedTexts,
+    sendablePullRequestContexts,
     hasSendableContent:
       trimmedPrompt.length > 0 ||
       options.imageCount > 0 ||
@@ -1253,7 +2051,141 @@ export function deriveComposerSendState(options: {
       options.browserAnnotationCount > 0 ||
       options.fileCommentCount > 0 ||
       sendableTerminalContexts.length > 0 ||
-      sendablePastedTexts.length > 0,
+      sendablePastedTexts.length > 0 ||
+      sendablePullRequestContexts.length > 0,
+  };
+}
+
+/** One object means one dep: per-site derivations once missed a dep (commit ca0e72f3e) and cost React Compiler the whole component. */
+export interface TurnDispatchSettings {
+  readonly modelSelection: ModelSelection;
+  readonly providerOptions: ProviderStartOptions | undefined;
+  readonly enableComputerControl: boolean;
+  readonly computerControlMode?: ComposerComputerControlMode | undefined;
+  readonly computerControlGeneration?: number | undefined;
+  readonly assistantDeliveryMode: AssistantDeliveryMode;
+  readonly runtimeMode: RuntimeMode;
+  readonly interactionMode: ProviderInteractionMode;
+  readonly envMode: DraftThreadEnvMode;
+}
+
+/** A queued turn replays settings frozen at queue time except Computer access; interactionMode is overridden by the plan-follow-up path. */
+export function resolveQueuedTurnDispatchSettings(
+  settings: TurnDispatchSettings,
+  queuedTurn: QueuedComposerTurn | null | undefined,
+): TurnDispatchSettings {
+  if (!queuedTurn) {
+    return settings;
+  }
+  const queuedMode = resolveComputerControlMode(
+    queuedTurn.computerControlMode,
+    queuedTurn.enableComputerControl,
+  );
+  const liveMode = resolveComputerControlMode(
+    settings.computerControlMode,
+    settings.enableComputerControl,
+  );
+  const sameGeneration =
+    settings.computerControlGeneration === undefined ||
+    settings.computerControlGeneration === (queuedTurn.computerControlGeneration ?? 0);
+  const computerControlMode =
+    sameGeneration && (queuedMode === "request" || liveMode === "chat") ? queuedMode : "off";
+  const enableComputerControl = computerControlMode !== "off";
+  return {
+    ...settings,
+    modelSelection: queuedTurn.modelSelection ?? settings.modelSelection,
+    providerOptions: queuedTurn.providerOptionsForDispatch ?? settings.providerOptions,
+    enableComputerControl,
+    computerControlGeneration: queuedTurn.computerControlGeneration ?? 0,
+    computerControlMode,
+    runtimeMode: queuedTurn.runtimeMode ?? settings.runtimeMode,
+    interactionMode: queuedTurn.interactionMode ?? settings.interactionMode,
+    envMode: (queuedTurn.kind === "chat" ? queuedTurn.envMode : undefined) ?? settings.envMode,
+  };
+}
+
+function turnDispatchIdentityFields(settings: TurnDispatchSettings) {
+  return {
+    modelSelection: settings.modelSelection,
+    ...(settings.providerOptions ? { providerOptions: settings.providerOptions } : {}),
+    enableComputerControl: settings.enableComputerControl,
+    computerControlGeneration: settings.computerControlGeneration ?? 0,
+    computerControlMode: resolveComputerControlMode(
+      settings.computerControlMode,
+      settings.enableComputerControl,
+    ),
+    assistantDeliveryMode: settings.assistantDeliveryMode,
+  };
+}
+
+function turnDispatchModeFields(settings: TurnDispatchSettings) {
+  return {
+    runtimeMode: settings.runtimeMode,
+    interactionMode: settings.interactionMode,
+  };
+}
+
+export function turnStartDispatchFields(
+  settings: TurnDispatchSettings,
+  dispatchMode: "queue" | "steer",
+) {
+  return {
+    ...turnDispatchIdentityFields(settings),
+    dispatchMode,
+    ...turnDispatchModeFields(settings),
+  };
+}
+
+export function editAndResendDispatchFields(settings: TurnDispatchSettings) {
+  return {
+    ...turnDispatchIdentityFields(settings),
+    ...turnDispatchModeFields(settings),
+  };
+}
+
+export function queuedChatTurnDispatchFields(
+  settings: TurnDispatchSettings,
+  sourceProposedPlan: QueuedComposerChatTurn["sourceProposedPlan"],
+) {
+  return {
+    modelSelection: settings.modelSelection,
+    ...(settings.providerOptions ? { providerOptionsForDispatch: settings.providerOptions } : {}),
+    enableComputerControl: settings.enableComputerControl,
+    computerControlGeneration: settings.computerControlGeneration ?? 0,
+    computerControlMode: resolveComputerControlMode(
+      settings.computerControlMode,
+      settings.enableComputerControl,
+    ),
+    ...(sourceProposedPlan ? { sourceProposedPlan } : {}),
+    ...turnDispatchModeFields(settings),
+    envMode: settings.envMode,
+  };
+}
+
+export function queuedPlanFollowUpDispatchFields(settings: TurnDispatchSettings) {
+  return {
+    modelSelection: settings.modelSelection,
+    ...(settings.providerOptions ? { providerOptionsForDispatch: settings.providerOptions } : {}),
+    enableComputerControl: settings.enableComputerControl,
+    computerControlGeneration: settings.computerControlGeneration ?? 0,
+    computerControlMode: resolveComputerControlMode(
+      settings.computerControlMode,
+      settings.enableComputerControl,
+    ),
+    runtimeMode: settings.runtimeMode,
+  };
+}
+
+export function planImplementationDispatchSettings(
+  settings: TurnDispatchSettings,
+): TurnDispatchSettings {
+  return { ...settings, interactionMode: "default", computerControlGeneration: 0 };
+}
+
+export function threadSettingsDispatchFields(settings: TurnDispatchSettings) {
+  return {
+    modelSelection: settings.modelSelection,
+    ...turnDispatchModeFields(settings),
   };
 }
 
@@ -1275,31 +2207,61 @@ export function buildExpiredTerminalContextToastCopy(
   };
 }
 
+export type BlockedComposerSendReason = "send-in-flight" | "session-starting" | "no-project";
+
+// A user send refused by a guard must say why; a silent no-op makes people send again.
+export function resolveBlockedComposerSendReason(input: {
+  readonly sendInFlight: boolean;
+  readonly sessionStarting: boolean;
+  readonly hasComposerContent: boolean;
+}): BlockedComposerSendReason | null {
+  if (!input.hasComposerContent) return null;
+  if (input.sendInFlight) return "send-in-flight";
+  if (input.sessionStarting) return "session-starting";
+  return null;
+}
+
+export function buildBlockedComposerSendToastCopy(reason: BlockedComposerSendReason): {
+  type: "info" | "warning";
+  title: string;
+  description: string;
+} {
+  switch (reason) {
+    case "send-in-flight":
+      return {
+        type: "info",
+        title: t("lattice:stillSendingYourLastMessage"),
+        description: t("lattice:waitForItToShowInThe"),
+      };
+    case "session-starting":
+      return {
+        type: "info",
+        title: t("lattice:theSessionIsStillStarting"),
+        description: t("lattice:sendAgainOnceItIsReadyYour"),
+      };
+    case "no-project":
+      return {
+        type: "warning",
+        title: t("lattice:thisChatHasNoProject"),
+        description: t("lattice:chooseAProjectForThisChatThen"),
+      };
+  }
+}
+
+// The server already holds the message, so a later failure must not hand the prompt back or roll back the promoted thread.
+export function hasServerReceivedSentMessage(
+  thread: Pick<Thread, "messages"> | null | undefined,
+  messageId: ChatMessage["id"],
+): boolean {
+  return thread?.messages.some((message) => message.id === messageId) ?? false;
+}
+
 export function shouldRenderTerminalWorkspace(options: {
   presentationMode: "drawer" | "workspace";
   terminalOpen: boolean;
 }): boolean {
-  // The workspace shell should paint immediately; the terminal viewport gates the
-  // backend attach until a valid cwd is available.
+  // The terminal viewport gates the backend attach until a valid cwd is available.
   return options.terminalOpen && options.presentationMode === "workspace";
-}
-
-export function resolveProjectScriptTerminalTarget(options: {
-  baseTerminalId: string;
-  createTerminalId: () => string;
-  hasRunningTerminal: boolean;
-  preferNewTerminal?: boolean | undefined;
-  terminalOpen: boolean;
-}): { shouldCreateNewTerminal: boolean; terminalId: string } {
-  // Project scripts require their requested cwd/env before the command write;
-  // live PTYs keep their launch context, so visible or running terminals get a new tab.
-  const shouldCreateNewTerminal =
-    Boolean(options.preferNewTerminal) || options.terminalOpen || options.hasRunningTerminal;
-
-  return {
-    shouldCreateNewTerminal,
-    terminalId: shouldCreateNewTerminal ? options.createTerminalId() : options.baseTerminalId,
-  };
 }
 
 export function shouldAutoDeleteTerminalThreadOnLastClose(options: {
@@ -1427,10 +2389,7 @@ function humanizeSubagentRawStatus(rawStatus: string | undefined): string | unde
   return humanizeSubagentStatus(rawStatus);
 }
 
-// Terminal work-log statuses are authoritative over child-thread session state:
-// a finished subagent's thread merely parks in an "Idle"/"Closed" session status,
-// which must not mask Completed/Failed/Stopped. The per-agent rawStatus wins over
-// the collab item's own status, which only covers the whole tool call.
+// Terminal statuses beat child-thread session state: a finished subagent parks as Idle/Closed, which must not mask them.
 function terminalSubagentStatusLabel(
   rawStatus: string | undefined,
   entryStatus: string | undefined,
@@ -1485,16 +2444,72 @@ function resolveTimelineSubagentThread(input: {
   return undefined;
 }
 
+export function resolveComposerStripWorkLogEntries(input: {
+  hasDistinctParentSource: boolean;
+  activeWorkLogEntries: WorkLogEntry[];
+  deriveParentWorkLogEntries: () => WorkLogEntry[];
+}): WorkLogEntry[] {
+  return input.hasDistinctParentSource
+    ? input.deriveParentWorkLogEntries()
+    : input.activeWorkLogEntries;
+}
+
 export function enrichSubagentWorkEntries(
   workEntries: ReadonlyArray<WorkLogEntry>,
   threads: ReadonlyArray<Thread>,
   parentThreadId: ThreadIdType | null,
+  activities: ReadonlyArray<OrchestrationThreadActivity> = [],
 ): WorkLogEntry[] {
   if (workEntries.length === 0) {
     return [];
   }
 
   const threadById = new Map(threads.map((thread) => [thread.id, thread] as const));
+  const confirmedTasks = new Map<
+    string,
+    { toolUseId: string; turnId: OrchestrationThreadActivity["turnId"]; confirmed: boolean }
+  >();
+  for (const activity of activities) {
+    if (!activity.payload || typeof activity.payload !== "object") continue;
+    const payload = activity.payload as Record<string, unknown>;
+    if (typeof payload.taskId !== "string") continue;
+    if (activity.kind === "task.started") {
+      if (typeof payload.toolUseId === "string" && activity.turnId !== null) {
+        confirmedTasks.set(payload.taskId, {
+          toolUseId: payload.toolUseId,
+          turnId: activity.turnId,
+          confirmed: false,
+        });
+      } else {
+        confirmedTasks.delete(payload.taskId);
+      }
+      continue;
+    }
+    const previous = confirmedTasks.get(payload.taskId);
+    if (
+      activity.kind === "task.completed" ||
+      (activity.kind === "task.updated" && payload.status !== "running")
+    ) {
+      if (previous) previous.confirmed = false;
+    } else if (
+      activity.kind === "task.updated" &&
+      payload.reconcilesStop === true &&
+      typeof payload.toolUseId === "string" &&
+      activity.turnId !== null
+    ) {
+      if (
+        previous &&
+        (previous.toolUseId !== payload.toolUseId || previous.turnId !== activity.turnId)
+      )
+        continue;
+      confirmedTasks.set(payload.taskId, {
+        toolUseId: payload.toolUseId,
+        turnId: activity.turnId,
+        confirmed: true,
+      });
+    }
+  }
+  const taskEnds = confirmedTasks.size > 0 ? deriveSubagentTaskEnds(activities) : undefined;
 
   return workEntries.map((entry) => {
     if ((entry.subagents?.length ?? 0) === 0) {
@@ -1508,7 +2523,19 @@ export function enrichSubagentWorkEntries(
         threadById,
         threads,
       });
-      const status = deriveSubagentStatus(matchedThread);
+      const confirmation = confirmedTasks.get(subagent.providerThreadId ?? subagent.threadId);
+      const taskEnd = entry.toolCallId ? taskEnds?.get(entry.toolCallId) : undefined;
+      // Only native replay of this exact launch can outlive a synthetic child's local shutdown marker.
+      const confirmedRunning =
+        confirmation?.confirmed === true &&
+        confirmation.toolUseId === entry.toolCallId &&
+        confirmation.turnId === entry.turnId &&
+        normalizeSubagentStatusKind(subagent.rawStatus) === "running" &&
+        !(taskEnd && Date.parse(taskEnd.endedAt) >= Date.parse(entry.createdAt)) &&
+        (!matchedThread || matchedThread.id.startsWith("subagent:") || !matchedThread.session);
+      const status = confirmedRunning
+        ? { isActive: true, label: humanizeSubagentStatus("running") ?? undefined }
+        : deriveSubagentStatus(matchedThread);
       const fallbackStatusLabel = humanizeSubagentRawStatus(subagent.rawStatus);
       const terminalStatusLabel = status.isActive
         ? undefined
@@ -1527,7 +2554,13 @@ export function enrichSubagentWorkEntries(
       if (terminalStatusLabel ?? status.label ?? fallbackStatusLabel) {
         nextSubagent.statusLabel = terminalStatusLabel ?? status.label ?? fallbackStatusLabel;
       }
-      if (status.isActive || fallbackStatusLabel === "Running") {
+      if (
+        status.isActive ||
+        (fallbackStatusLabel === "Running" &&
+          status.label !== "Closed" &&
+          status.label !== "Error" &&
+          !matchedThread?.latestTurn?.completedAt)
+      ) {
         nextSubagent.isActive = true;
       }
       return nextSubagent;
@@ -1538,4 +2571,21 @@ export function enrichSubagentWorkEntries(
       subagents,
     };
   });
+}
+
+export function resolveComposerHighlightedItemId<Item extends { readonly id: string }>(input: {
+  readonly menuOpen: boolean;
+  readonly highlightedItemId: string | null;
+  readonly items: readonly Item[];
+}): string | null {
+  if (!input.menuOpen) {
+    return null;
+  }
+  if (
+    input.highlightedItemId !== null &&
+    input.items.some((item) => item.id === input.highlightedItemId)
+  ) {
+    return input.highlightedItemId;
+  }
+  return input.items[0]?.id ?? null;
 }

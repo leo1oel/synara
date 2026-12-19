@@ -5,6 +5,7 @@ import { LexicalErrorBoundary } from "@lexical/react/LexicalErrorBoundary";
 import { HistoryPlugin } from "@lexical/react/LexicalHistoryPlugin";
 import { OnChangePlugin } from "@lexical/react/LexicalOnChangePlugin";
 import { PlainTextPlugin } from "@lexical/react/LexicalPlainTextPlugin";
+import { useLexicalEditable } from "@lexical/react/useLexicalEditable";
 import {
   $createRangeSelection,
   $getSelection,
@@ -24,14 +25,18 @@ import {
   KEY_ENTER_COMMAND,
   KEY_TAB_COMMAND,
   COMMAND_PRIORITY_HIGH,
+  SKIP_DOM_SELECTION_TAG,
   KEY_BACKSPACE_COMMAND,
   PASTE_COMMAND,
   TextNode,
   $getRoot,
   $nodesOfType,
+  type EditorConfig,
   type ElementNode,
   type LexicalNode,
   type EditorState,
+  type NodeKey,
+  type SerializedTextNode,
 } from "lexical";
 import {
   createContext,
@@ -43,6 +48,7 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
   type ClipboardEventHandler,
   type Ref,
 } from "react";
@@ -52,12 +58,15 @@ import {
   collapseExpandedComposerCursor,
   expandCollapsedComposerCursor,
   isCollapsedCursorAdjacentToInlineToken,
+  resolveComposerCursor,
+  type ComposerCommandKey,
 } from "~/composer-logic";
 import {
   matchComposerLinkToken,
   matchComposerSlashCommandChipToken,
   splitPromptIntoComposerSegments,
 } from "~/composer-editor-mentions";
+import { createImeKeyGuard } from "~/lib/imeComposition";
 import { parseBareComposerLink } from "~/lib/linkChips";
 import { type TerminalContextDraft } from "~/lib/terminalContext";
 import { shouldCollapsePastedText } from "~/lib/composerPastedText";
@@ -66,6 +75,7 @@ import { useStore } from "~/store";
 import { createComposerThreadMentionSourcesSelector } from "~/storeSelectors";
 import { resolveThreadDisplayProvider } from "~/lib/threadDisplayProvider";
 import { cn } from "~/lib/utils";
+import { ComposerPredictionGhost } from "./ComposerPredictionGhost";
 import {
   COMPOSER_EDITOR_CONTENT_RESET_CLASS_NAME,
   COMPOSER_EDITOR_MIN_HEIGHT_CLASS_NAME,
@@ -89,12 +99,68 @@ import {
   COMPOSER_NODE_CLASSES,
   type ComposerInlineTokenNode,
 } from "./composer-nodes";
+import { ComposerDrawnCaretPlugin, shouldDrawComposerCaret } from "./ComposerDrawnCaretPlugin";
+
+const DRAW_COMPOSER_CARET =
+  typeof navigator !== "undefined" && shouldDrawComposerCaret(navigator.userAgent);
 
 const COMPOSER_EDITOR_HMR_KEY = `composer-editor-${Math.random().toString(36).slice(2)}`;
+
+// Lattice sizes the editor to its panel through --composer-editor-max-height.
+const COMPOSER_TEXT_SCROLL_CLASS_NAME =
+  "max-h-[var(--composer-editor-max-height,200px)] overflow-y-auto";
 
 const ComposerRemoveTerminalContextContext = createContext<(contextId: string) => void>(() => {});
 
 // Node classes imported from ./composer-nodes
+
+// WebKit paints a collapsed element selection after a contenteditable=false inline
+// token at the far edge of the paragraph. Keep the fallback caret inside Lexical's
+// document so reconciliation cannot discard it as an unexpected DOM mutation.
+class ComposerWebkitCaretNode extends TextNode {
+  static override getType(): string {
+    return "composer-webkit-caret";
+  }
+
+  static override clone(node: ComposerWebkitCaretNode): ComposerWebkitCaretNode {
+    return new ComposerWebkitCaretNode(node.__text, node.__key);
+  }
+
+  static override importJSON(_serializedNode: SerializedTextNode): ComposerWebkitCaretNode {
+    return new ComposerWebkitCaretNode();
+  }
+
+  constructor(text = "\u200b", key?: NodeKey) {
+    super(text, key);
+  }
+
+  override exportJSON(): SerializedTextNode {
+    return {
+      ...super.exportJSON(),
+      text: "",
+      type: "composer-webkit-caret",
+      version: 1,
+    };
+  }
+
+  override getTextContent(): string {
+    return "";
+  }
+
+  override createDOM(config: EditorConfig): HTMLElement {
+    const dom = super.createDOM(config);
+    dom.dataset.synaraWebkitCaret = "true";
+    return dom;
+  }
+
+  getRawText(): string {
+    return this.getLatest().__text;
+  }
+}
+
+function $createComposerWebkitCaretNode(): ComposerWebkitCaretNode {
+  return new ComposerWebkitCaretNode();
+}
 
 function terminalContextSignature(contexts: ReadonlyArray<TerminalContextDraft>): string {
   return contexts
@@ -112,6 +178,8 @@ function terminalContextSignature(contexts: ReadonlyArray<TerminalContextDraft>)
     )
     .join("\u001e");
 }
+
+const EMPTY_MENTION_REFERENCES: ReadonlyArray<ProviderMentionReference> = [];
 
 function mentionReferencesSignature(mentions: ReadonlyArray<ProviderMentionReference>): string {
   return mentions.map((mention) => `${mention.name}\u0000${mention.path}`).join("\u0001");
@@ -149,7 +217,7 @@ function getExpandedAbsoluteOffsetForInlineTokenPoint(
 function findSelectionPointForInlineToken(
   node: ComposerInlineTokenNode,
   remainingRef: { value: number },
-): { key: string; offset: number; type: "element" } | null {
+): { key: string; offset: number; type: "text" | "element" } | null {
   const parent = node.getParent();
   if (!parent || !$isElementNode(parent)) return null;
   const index = node.getIndexWithinParent();
@@ -161,6 +229,14 @@ function findSelectionPointForInlineToken(
     };
   }
   if (remainingRef.value === getComposerInlineTokenTextLength(node)) {
+    const nextSibling = node.getNextSibling();
+    if (nextSibling instanceof ComposerWebkitCaretNode) {
+      return {
+        key: nextSibling.getKey(),
+        offset: 1,
+        type: "text",
+      };
+    }
     return {
       key: parent.getKey(),
       offset: index + 1,
@@ -172,6 +248,9 @@ function findSelectionPointForInlineToken(
 }
 
 function getComposerNodeTextLength(node: LexicalNode): number {
+  if (node instanceof ComposerWebkitCaretNode) {
+    return 0;
+  }
   if (isComposerInlineTokenNode(node)) {
     return getComposerInlineTokenTextLength(node);
   }
@@ -188,6 +267,9 @@ function getComposerNodeTextLength(node: LexicalNode): number {
 }
 
 function getComposerNodeExpandedTextLength(node: LexicalNode): number {
+  if (node instanceof ComposerWebkitCaretNode) {
+    return 0;
+  }
   if (isComposerInlineTokenNode(node)) {
     return getComposerInlineTokenExpandedTextLength(node);
   }
@@ -222,6 +304,10 @@ function getAbsoluteOffsetForPoint(node: LexicalNode, pointOffset: number): numb
       offset += getComposerNodeTextLength(sibling);
     }
     current = nextParent;
+  }
+
+  if (node instanceof ComposerWebkitCaretNode) {
+    return offset;
   }
 
   if (node instanceof ComposerLinkNode || node instanceof ComposerTerminalContextNode) {
@@ -277,6 +363,10 @@ function getExpandedAbsoluteOffsetForPoint(node: LexicalNode, pointOffset: numbe
     current = nextParent;
   }
 
+  if (node instanceof ComposerWebkitCaretNode) {
+    return offset;
+  }
+
   if (node instanceof ComposerLinkNode || node instanceof ComposerTerminalContextNode) {
     return getExpandedAbsoluteOffsetForInlineTokenPoint(node, offset, pointOffset);
   }
@@ -315,6 +405,13 @@ function findSelectionPointAtOffset(
   node: LexicalNode,
   remainingRef: { value: number },
 ): { key: string; offset: number; type: "text" | "element" } | null {
+  if (node instanceof ComposerWebkitCaretNode) {
+    if (remainingRef.value === 0) {
+      return { key: node.getKey(), offset: 1, type: "text" };
+    }
+    return null;
+  }
+
   if (
     node instanceof ComposerMentionNode ||
     node instanceof ComposerSkillNode ||
@@ -502,6 +599,7 @@ export interface ComposerPromptEditorHandle {
   focus: () => void;
   focusAt: (cursor: number) => void;
   focusAtEnd: () => void;
+  claimFocusAtEnd: () => void;
   isFocused: () => boolean;
   readSnapshot: () => {
     value: string;
@@ -519,12 +617,11 @@ interface ComposerPromptEditorProps {
   mentionReferences?: ReadonlyArray<ProviderMentionReference>;
   disabled: boolean;
   placeholder: string;
+  prediction?: string | null | undefined;
+  ariaLabel?: string | undefined;
   className?: string;
+  singleLine?: boolean;
   onRemoveTerminalContext: (contextId: string) => void;
-  /**
-   * Invoked when a sufficiently large text paste should collapse into an attachment
-   * card instead of inserting raw text. When omitted, pastes insert as text.
-   */
   onCollapsePastedText?: (text: string) => void;
   onChange: (
     nextValue: string,
@@ -533,10 +630,7 @@ interface ComposerPromptEditorProps {
     cursorAdjacentToMention: boolean,
     terminalContextIds: string[],
   ) => void;
-  onCommandKeyDown?: (
-    key: "ArrowDown" | "ArrowUp" | "Enter" | "Tab" | "Slash",
-    event: KeyboardEvent,
-  ) => boolean;
+  onCommandKeyDown?: (key: ComposerCommandKey, event: KeyboardEvent) => boolean;
   onPaste: ClipboardEventHandler<HTMLElement>;
 }
 
@@ -545,20 +639,25 @@ interface ComposerPromptEditorInnerProps extends ComposerPromptEditorProps {
 }
 
 function ComposerCommandKeyPlugin(props: {
-  onCommandKeyDown?: (
-    key: "ArrowDown" | "ArrowUp" | "Enter" | "Tab" | "Slash",
-    event: KeyboardEvent,
-  ) => boolean;
+  onCommandKeyDown?: (key: ComposerCommandKey, event: KeyboardEvent) => boolean;
 }) {
   const [editor] = useLexicalComposerContext();
+  const [imeKeyGuard] = useState(createImeKeyGuard);
 
   useEffect(() => {
-    const handleCommand = (
-      key: "ArrowDown" | "ArrowUp" | "Enter" | "Tab" | "Slash",
-      event: KeyboardEvent | null,
-    ): boolean => {
+    const handleCommand = (key: ComposerCommandKey, event: KeyboardEvent | null): boolean => {
       if (!props.onCommandKeyDown || !event) {
         return false;
+      }
+      // Keys the IME consumed (candidate navigation, or the Enter/Tab that
+      // just committed a candidate — which WebKit delivers AFTER
+      // compositionend with isComposing already false) must neither run
+      // composer commands nor fall through to Lexical's default Enter
+      // handler, which would turn the commit keystroke into a line break.
+      if (imeKeyGuard.shouldIgnoreKeyDown(event)) {
+        event.preventDefault();
+        event.stopPropagation();
+        return true;
       }
       const handled = props.onCommandKeyDown(key, event);
       if (handled) {
@@ -578,6 +677,12 @@ function ComposerCommandKeyPlugin(props: {
       (event) => handleCommand("ArrowUp", event),
       COMMAND_PRIORITY_HIGH,
     );
+    // Only for the owner's accept of a composer prediction, which needs an empty editor; otherwise the owner returns false.
+    const unregisterArrowRight = editor.registerCommand(
+      KEY_ARROW_RIGHT_COMMAND,
+      (event) => handleCommand("ArrowRight", event),
+      COMMAND_PRIORITY_HIGH,
+    );
     const unregisterEnter = editor.registerCommand(
       KEY_ENTER_COMMAND,
       (event) => handleCommand("Enter", event),
@@ -591,18 +696,38 @@ function ComposerCommandKeyPlugin(props: {
     const unregisterSlash = editor.registerCommand(
       KEY_DOWN_COMMAND,
       (event) =>
-        event instanceof KeyboardEvent && event.key === "/" ? handleCommand("Slash", event) : false,
+        event instanceof KeyboardEvent &&
+        (event.key === "/" || (event.code === "Slash" && !event.shiftKey))
+          ? handleCommand("Slash", event)
+          : false,
       COMMAND_PRIORITY_HIGH,
     );
+    // The guard needs the raw composition lifecycle from the contenteditable;
+    // Lexical's composition commands are gated behind the same keydown-order
+    // assumptions the guard exists to correct.
+    const unregisterImeListeners = editor.registerRootListener((root, prevRoot) => {
+      if (prevRoot !== null) {
+        prevRoot.removeEventListener("compositionstart", imeKeyGuard.onCompositionStart);
+        prevRoot.removeEventListener("compositionend", imeKeyGuard.onCompositionEnd);
+        prevRoot.removeEventListener("keyup", imeKeyGuard.onKeyUp);
+      }
+      if (root !== null) {
+        root.addEventListener("compositionstart", imeKeyGuard.onCompositionStart);
+        root.addEventListener("compositionend", imeKeyGuard.onCompositionEnd);
+        root.addEventListener("keyup", imeKeyGuard.onKeyUp);
+      }
+    });
 
     return () => {
       unregisterArrowDown();
       unregisterArrowUp();
+      unregisterArrowRight();
       unregisterEnter();
       unregisterTab();
       unregisterSlash();
+      unregisterImeListeners();
     };
-  }, [editor, props]);
+  }, [editor, imeKeyGuard, props]);
 
   return null;
 }
@@ -677,6 +802,58 @@ function ComposerInlineTokenSelectionNormalizePlugin() {
   const [editor] = useLexicalComposerContext();
 
   useEffect(() => {
+    // Chromium needs the token-end selection normalized to a parent element
+    // boundary. WKWebView paints that boundary at the far edge of the paragraph,
+    // so give it an editor-owned text anchor immediately after the token instead.
+    if (document.documentElement.dataset.synaraEmbed === "true") {
+      return editor.registerUpdateListener(({ editorState }) => {
+        let tokenKey: string | null = null;
+        let keepCaretKey: string | null = null;
+        editorState.read(() => {
+          const selection = $getSelection();
+          if (!$isRangeSelection(selection) || !selection.isCollapsed()) return;
+          const anchorNode = selection.anchor.getNode();
+          if (anchorNode instanceof ComposerWebkitCaretNode) {
+            keepCaretKey = anchorNode.getKey();
+            return;
+          }
+          if (isComposerInlineTokenNode(anchorNode) && selection.anchor.offset > 0) {
+            tokenKey = anchorNode.getKey();
+            return;
+          }
+          if (!$isElementNode(anchorNode) || selection.anchor.offset <= 0) return;
+          const previous = anchorNode.getChildAtIndex(selection.anchor.offset - 1);
+          if (isComposerInlineTokenNode(previous)) {
+            tokenKey = previous.getKey();
+          }
+        });
+
+        if (keepCaretKey !== null) return;
+
+        queueMicrotask(() => {
+          editor.update(() => {
+            for (const caret of $nodesOfType(ComposerWebkitCaretNode)) {
+              if (caret.getKey() !== keepCaretKey) caret.remove();
+            }
+            if (!tokenKey) return;
+            const token = $getRoot()
+              .getAllTextNodes()
+              .find((node) => node.getKey() === tokenKey);
+            if (!token || !isComposerInlineTokenNode(token)) return;
+            const existing = token.getNextSibling();
+            const caret =
+              existing instanceof ComposerWebkitCaretNode
+                ? existing
+                : $createComposerWebkitCaretNode();
+            if (caret !== existing) token.insertAfter(caret);
+            const selection = $createRangeSelection();
+            selection.anchor.set(caret.getKey(), 1, "text");
+            selection.focus.set(caret.getKey(), 1, "text");
+            $setSelection(selection);
+          });
+        });
+      });
+    }
     return editor.registerUpdateListener(({ editorState }) => {
       let afterOffset: number | null = null;
       editorState.read(() => {
@@ -728,9 +905,27 @@ function ComposerInlineTokenBackspacePlugin() {
           } else {
             $setSelectionAtComposerOffset(tokenStart);
           }
+          const restoreOffset =
+            candidate instanceof ComposerTerminalContextNode ? selectionOffset : tokenStart;
+          // WebKit may move the DOM selection to the end while reconciling the
+          // removed decorator node. Restore the logical Lexical offset after that
+          // reconciliation, rather than trusting the synchronous selection alone.
+          window.requestAnimationFrame(() => {
+            editor.update(() => {
+              $setSelectionAtComposerOffset(restoreOffset);
+            });
+          });
           event?.preventDefault();
+          event?.stopPropagation();
           return true;
         };
+        if (anchorNode instanceof ComposerWebkitCaretNode) {
+          const previous = anchorNode.getPreviousSibling();
+          if (removeInlineTokenNode(previous)) {
+            anchorNode.remove();
+            return true;
+          }
+        }
         if (removeInlineTokenNode(anchorNode)) {
           return true;
         }
@@ -772,7 +967,17 @@ function ComposerSlashCommandTransformPlugin() {
   const [editor] = useLexicalComposerContext();
 
   useEffect(() => {
-    return editor.registerNodeTransform(TextNode, (node) => {
+    const unregisterCaretTransform = editor.registerNodeTransform(
+      ComposerWebkitCaretNode,
+      (node) => {
+        const text = node.getRawText().replaceAll("\u200b", "");
+        if (text.length === 0) return;
+        const replacement = $createTextNode(text);
+        node.replace(replacement);
+        replacement.selectEnd();
+      },
+    );
+    const unregisterSlashTransform = editor.registerNodeTransform(TextNode, (node) => {
       if (isComposerInlineTokenNode(node)) {
         return;
       }
@@ -784,22 +989,20 @@ function ComposerSlashCommandTransformPlugin() {
       const commandNode = match.start === 0 ? splitNodes[0] : splitNodes[1];
       commandNode?.replace($createComposerSlashCommandNode(match.command));
     });
+    return () => {
+      unregisterCaretTransform();
+      unregisterSlashTransform();
+    };
   }, [editor]);
 
   return null;
 }
 
-// Converts a bare URL into a link chip as soon as a delimiter follows it while typing, mirroring
-// the read-only message bubble. The controlled value→editor sync never re-tokenizes user input
-// (the editor text already equals the prompt string, so the rewrite is skipped), so live chipping
-// must run as a node transform. A chip's text content is the raw URL, so the serialized prompt is
-// unchanged and selection/length stay stable.
+// The controlled value-to-editor sync never re-tokenizes typing, so live chipping must be a node transform; chip text is the raw URL.
 function ComposerLinkTransformPlugin() {
   const [editor] = useLexicalComposerContext();
 
   useEffect(() => {
-    // registerNodeTransform(TextNode) fires only for plain text nodes; the chip subclasses have
-    // their own node types and are skipped. The isComposerInlineTokenNode guard is defensive.
     return editor.registerNodeTransform(TextNode, (node) => {
       if (isComposerInlineTokenNode(node)) {
         return;
@@ -819,9 +1022,6 @@ function ComposerLinkTransformPlugin() {
   return null;
 }
 
-// A paste whose entire payload is one bare URL chips immediately, with no trailing delimiter,
-// matching how the sent-message bubble renders it. Mixed or prose pastes fall through to the
-// default handler; ComposerLinkTransformPlugin then chips any delimiter-terminated URLs in them.
 function ComposerLinkPastePlugin() {
   const [editor] = useLexicalComposerContext();
 
@@ -834,10 +1034,7 @@ function ComposerLinkPastePlugin() {
         if (!url) {
           return false;
         }
-        // Command listeners already run inside an editor update, so read the selection and insert
-        // synchronously here (a nested editor.update would be deferred, letting the default paste
-        // also run — a double insert). When there is no caret to insert at, fall through to the
-        // default paste so the URL is still pasted as text and the transform chips it later.
+        // Insert synchronously: a nested editor.update is deferred, letting the default paste also run (double insert).
         const selection = $getSelection();
         if (!$isRangeSelection(selection)) {
           return false;
@@ -853,10 +1050,7 @@ function ComposerLinkPastePlugin() {
   return null;
 }
 
-// Thread mention chips resolve their provider icon from the sidebar summaries,
-// which may not be loaded yet when a draft is restored (and can change after a
-// provider handoff). Refresh the stored provider on existing chips whenever the
-// summaries change so the icon never stays stale.
+// Thread mention chips resolve their icon from sidebar summaries, which may not be loaded on restore or may change after a handoff.
 function ComposerThreadMentionProviderPlugin() {
   const [editor] = useLexicalComposerContext();
   const threadMentionSources = useStore(
@@ -893,10 +1087,7 @@ function ComposerThreadMentionProviderPlugin() {
   return null;
 }
 
-// A sufficiently large text paste collapses into an attachment card instead of
-// flooding the editor. Intercepting at the Lexical command level (rather than the
-// React onPaste prop) is required: Lexical's own paste listener would otherwise
-// insert the raw text before a bubbled React handler could preventDefault.
+// Intercept at the Lexical command level: Lexical's own paste listener would insert raw text before a React handler could preventDefault.
 function ComposerBigPastePlugin(props: { onCollapsePastedText: (text: string) => void }) {
   const [editor] = useLexicalComposerContext();
   const onCollapseRef = useRef(props.onCollapsePastedText);
@@ -913,7 +1104,6 @@ function ComposerBigPastePlugin(props: { onCollapsePastedText: (text: string) =>
         if (!clipboardData) {
           return false;
         }
-        // Image/file pastes are handled by the composer dropzone — never collapse them.
         if (clipboardData.files.length > 0) {
           return false;
         }
@@ -939,7 +1129,10 @@ function ComposerPromptEditorInner({
   mentionReferences: mentionReferencesProp,
   disabled,
   placeholder,
+  prediction,
+  ariaLabel,
   className,
+  singleLine,
   onRemoveTerminalContext,
   onCollapsePastedText,
   onChange,
@@ -947,51 +1140,63 @@ function ComposerPromptEditorInner({
   onPaste,
   editorRef,
 }: ComposerPromptEditorInnerProps) {
-  const mentionReferences = mentionReferencesProp ?? [];
+  const mentionReferences = mentionReferencesProp ?? EMPTY_MENTION_REFERENCES;
   const [editor] = useLexicalComposerContext();
+  const isEditable = useLexicalEditable();
   const onChangeRef = useRef(onChange);
-  const initialCursor = clampCollapsedComposerCursor(value, cursor);
   const terminalContextsSignature = terminalContextSignature(terminalContexts);
   const terminalContextsSignatureRef = useRef(terminalContextsSignature);
   const mentionsSignature = mentionReferencesSignature(mentionReferences);
   const mentionsSignatureRef = useRef(mentionsSignature);
-  const snapshotRef = useRef({
-    value,
-    cursor: initialCursor,
-    expandedCursor: expandCollapsedComposerCursor(value, initialCursor),
-    selectionCollapsed: true,
-    terminalContextIds: terminalContexts.map((context) => context.id),
+  const [initialSnapshot] = useState(() => {
+    const initialCursor = clampCollapsedComposerCursor(value, cursor);
+    return {
+      value,
+      cursor: initialCursor,
+      expandedCursor: expandCollapsedComposerCursor(value, initialCursor),
+      selectionCollapsed: true,
+      terminalContextIds: terminalContexts.map((context) => context.id),
+    };
   });
+  const snapshotRef = useRef(initialSnapshot);
   const isApplyingControlledUpdateRef = useRef(false);
 
   useEffect(() => {
     onChangeRef.current = onChange;
   }, [onChange]);
 
-  // Disabling the editor (e.g. while a turn dispatch is connecting) turns off
-  // contenteditable, which drops browser focus to <body>. Remember whether the
-  // composer owned focus at disable time and hand it back once re-enabled, so
-  // sending a message never silently kicks the user out of the input.
+  // Disabling the editor drops browser focus to <body>; remember focus at disable time and restore it on re-enable.
   const restoreFocusOnEnableRef = useRef(false);
   useEffect(() => {
     if (disabled) {
       const rootElement = editor.getRootElement();
       restoreFocusOnEnableRef.current = Boolean(
-        rootElement && document.activeElement === rootElement,
+        rootElement && document.hasFocus() && document.activeElement === rootElement,
       );
       editor.setEditable(false);
       return;
     }
     editor.setEditable(true);
-    if (restoreFocusOnEnableRef.current) {
-      restoreFocusOnEnableRef.current = false;
-      editor.getRootElement()?.focus();
-    }
   }, [disabled, editor]);
 
+  useEffect(() => {
+    if (disabled || !isEditable || !restoreFocusOnEnableRef.current) return;
+    restoreFocusOnEnableRef.current = false;
+    const rootElement = editor.getRootElement();
+    if (
+      document.hasFocus() &&
+      (document.activeElement === document.body || document.activeElement === rootElement)
+    ) {
+      rootElement?.focus();
+    }
+  }, [disabled, editor, isEditable]);
+
   useLayoutEffect(() => {
-    const normalizedCursor = clampCollapsedComposerCursor(value, cursor);
     const previousSnapshot = snapshotRef.current;
+    const normalizedCursor =
+      previousSnapshot.value === value && previousSnapshot.cursor === cursor
+        ? cursor
+        : clampCollapsedComposerCursor(value, cursor);
     const contextsChanged = terminalContextsSignatureRef.current !== terminalContextsSignature;
     const mentionsChanged = mentionsSignatureRef.current !== mentionsSignature;
     if (
@@ -1014,22 +1219,27 @@ function ComposerPromptEditorInner({
     mentionsSignatureRef.current = mentionsSignature;
 
     const rootElement = editor.getRootElement();
-    const isFocused = Boolean(rootElement && document.activeElement === rootElement);
+    const isFocused = Boolean(
+      rootElement && document.hasFocus() && document.activeElement === rootElement,
+    );
     if (previousSnapshot.value === value && !contextsChanged && !mentionsChanged && !isFocused) {
       return;
     }
 
     isApplyingControlledUpdateRef.current = true;
-    editor.update(() => {
-      const shouldRewriteEditorState =
-        previousSnapshot.value !== value || contextsChanged || mentionsChanged;
-      if (shouldRewriteEditorState) {
-        $setComposerEditorPrompt(value, terminalContexts, mentionReferences);
-      }
-      if (shouldRewriteEditorState || isFocused) {
-        $setSelectionAtComposerOffset(normalizedCursor);
-      }
-    });
+    editor.update(
+      () => {
+        const shouldRewriteEditorState =
+          previousSnapshot.value !== value || contextsChanged || mentionsChanged;
+        if (shouldRewriteEditorState) {
+          $setComposerEditorPrompt(value, terminalContexts, mentionReferences);
+        }
+        if (shouldRewriteEditorState || isFocused) {
+          $setSelectionAtComposerOffset(normalizedCursor);
+        }
+      },
+      isFocused ? undefined : { tag: SKIP_DOM_SELECTION_TAG },
+    );
     queueMicrotask(() => {
       isApplyingControlledUpdateRef.current = false;
     });
@@ -1070,15 +1280,34 @@ function ComposerPromptEditorInner({
     [editor],
   );
 
+  const claimFocusAtEnd = useCallback(() => {
+    const rootElement = editor.getRootElement();
+    if (!rootElement) return;
+    const endCursor = collapseExpandedComposerCursor(
+      snapshotRef.current.value,
+      snapshotRef.current.value.length,
+    );
+    rootElement.focus();
+    isApplyingControlledUpdateRef.current = true;
+    editor.update(() => {
+      $setSelectionAtComposerOffset(endCursor);
+    });
+    queueMicrotask(() => {
+      isApplyingControlledUpdateRef.current = false;
+    });
+  }, [editor]);
+
   const blurEditor = useCallback(() => {
     editor.getRootElement()?.blur();
   }, [editor]);
 
-  // Keep global shortcuts decoupled from Lexical's root element details.
   const isEditorFocused = useCallback(() => {
     const rootElement = editor.getRootElement();
     return Boolean(
-      rootElement && typeof document !== "undefined" && document.activeElement === rootElement,
+      rootElement &&
+      typeof document !== "undefined" &&
+      document.hasFocus() &&
+      document.activeElement === rootElement,
     );
   }, [editor]);
 
@@ -1094,18 +1323,13 @@ function ComposerPromptEditorInner({
       const selection = $getSelection();
       const selectionCollapsed = !$isRangeSelection(selection) || selection.isCollapsed();
       const nextValue = $getRoot().getTextContent();
-      const fallbackCursor = clampCollapsedComposerCursor(nextValue, snapshotRef.current.cursor);
       const nextCursor = clampCollapsedComposerCursor(
         nextValue,
-        $readSelectionOffsetFromEditorState(fallbackCursor),
-      );
-      const fallbackExpandedCursor = clampExpandedCursor(
-        nextValue,
-        snapshotRef.current.expandedCursor,
+        $readSelectionOffsetFromEditorState(snapshotRef.current.cursor),
       );
       const nextExpandedCursor = clampExpandedCursor(
         nextValue,
-        $readExpandedSelectionOffsetFromEditorState(fallbackExpandedCursor),
+        $readExpandedSelectionOffsetFromEditorState(snapshotRef.current.expandedCursor),
       );
       const terminalContextIds = collectTerminalContextIds($getRoot());
       snapshot = {
@@ -1136,10 +1360,11 @@ function ComposerPromptEditorInner({
           ),
         );
       },
+      claimFocusAtEnd,
       isFocused: isEditorFocused,
       readSnapshot,
     }),
-    [blurEditor, focusAt, isEditorFocused, readSnapshot],
+    [blurEditor, claimFocusAtEnd, focusAt, isEditorFocused, readSnapshot],
   );
 
   const handleEditorChange = useCallback((editorState: EditorState) => {
@@ -1147,21 +1372,31 @@ function ComposerPromptEditorInner({
       const selection = $getSelection();
       const selectionCollapsed = !$isRangeSelection(selection) || selection.isCollapsed();
       const nextValue = $getRoot().getTextContent();
-      const fallbackCursor = clampCollapsedComposerCursor(nextValue, snapshotRef.current.cursor);
-      const nextCursor = clampCollapsedComposerCursor(
-        nextValue,
-        $readSelectionOffsetFromEditorState(fallbackCursor),
-      );
-      const fallbackExpandedCursor = clampExpandedCursor(
-        nextValue,
-        snapshotRef.current.expandedCursor,
-      );
-      const nextExpandedCursor = clampExpandedCursor(
-        nextValue,
-        $readExpandedSelectionOffsetFromEditorState(fallbackExpandedCursor),
-      );
-      const terminalContextIds = collectTerminalContextIds($getRoot());
       const previousSnapshot = snapshotRef.current;
+      const resolvedCursor = resolveComposerCursor(
+        nextValue,
+        $readSelectionOffsetFromEditorState(snapshotRef.current.cursor),
+      );
+      let nextCursor = resolvedCursor.cursor;
+      const { left, right } = resolvedCursor;
+      let nextExpandedCursor = clampExpandedCursor(
+        nextValue,
+        $readExpandedSelectionOffsetFromEditorState(snapshotRef.current.expandedCursor),
+      );
+      if (nextValue.length === previousSnapshot.value.length + 1) {
+        let insertionIndex = 0;
+        while (
+          insertionIndex < previousSnapshot.value.length &&
+          previousSnapshot.value[insertionIndex] === nextValue[insertionIndex]
+        ) {
+          insertionIndex += 1;
+        }
+        if (nextValue[insertionIndex] === "/") {
+          nextExpandedCursor = insertionIndex + 1;
+          nextCursor = collapseExpandedComposerCursor(nextValue, nextExpandedCursor);
+        }
+      }
+      const terminalContextIds = collectTerminalContextIds($getRoot());
       if (
         previousSnapshot.value === nextValue &&
         previousSnapshot.cursor === nextCursor &&
@@ -1181,14 +1416,11 @@ function ComposerPromptEditorInner({
         selectionCollapsed,
         terminalContextIds,
       };
-      const cursorAdjacentToMention =
-        isCollapsedCursorAdjacentToInlineToken(nextValue, nextCursor, "left") ||
-        isCollapsedCursorAdjacentToInlineToken(nextValue, nextCursor, "right");
       onChangeRef.current(
         nextValue,
         nextCursor,
         nextExpandedCursor,
-        cursorAdjacentToMention,
+        left || right,
         terminalContextIds,
       );
     });
@@ -1196,31 +1428,43 @@ function ComposerPromptEditorInner({
 
   return (
     <ComposerRemoveTerminalContextContext.Provider value={onRemoveTerminalContext}>
-      <div className="relative">
+      <div className={cn("relative", prediction && ["grid", COMPOSER_TEXT_SCROLL_CLASS_NAME])}>
         <PlainTextPlugin
           contentEditable={
             <ContentEditable
               className={cn(
-                "block max-h-[200px] w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent text-foreground focus:outline-none",
+                "block w-full whitespace-pre-wrap break-words bg-transparent text-foreground focus:outline-none",
+                !prediction && COMPOSER_TEXT_SCROLL_CLASS_NAME,
                 COMPOSER_EDITOR_TYPOGRAPHY_CLASS_NAME,
                 COMPOSER_EDITOR_MIN_HEIGHT_CLASS_NAME,
                 COMPOSER_EDITOR_CONTENT_RESET_CLASS_NAME,
+                singleLine && "min-h-[1lh]",
+                prediction && "col-start-1 row-start-1",
                 className,
               )}
               data-testid="composer-editor"
-              aria-placeholder={placeholder}
+              aria-placeholder={prediction || placeholder}
+              aria-label={ariaLabel}
               placeholder={<span />}
               onPaste={onPaste}
             />
           }
           placeholder={
-            terminalContexts.length > 0 ? null : (
+            terminalContexts.length > 0 ? null : prediction ? (
+              <ComposerPredictionGhost
+                suggestion={prediction}
+                className="col-start-1 row-start-1 self-start"
+              />
+            ) : (
               <div
                 className={cn(
                   "pointer-events-none absolute inset-0",
                   COMPOSER_PLACEHOLDER_TEXT_CLASS_NAME,
                   COMPOSER_EDITOR_TYPOGRAPHY_CLASS_NAME,
+                  singleLine && "truncate",
                 )}
+                dir="auto"
+                data-testid="composer-placeholder"
               >
                 {placeholder}
               </div>
@@ -1228,6 +1472,7 @@ function ComposerPromptEditorInner({
           }
           ErrorBoundary={LexicalErrorBoundary}
         />
+        {DRAW_COMPOSER_CARET ? <ComposerDrawnCaretPlugin /> : null}
         <OnChangePlugin onChange={handleEditorChange} />
         <ComposerCommandKeyPlugin {...(onCommandKeyDown ? { onCommandKeyDown } : {})} />
         <ComposerInlineTokenArrowPlugin />
@@ -1257,7 +1502,10 @@ export const ComposerPromptEditor = forwardRef<
     mentionReferences,
     disabled,
     placeholder,
+    prediction,
+    ariaLabel,
     className,
+    singleLine,
     onRemoveTerminalContext,
     onCollapsePastedText,
     onChange,
@@ -1268,13 +1516,12 @@ export const ComposerPromptEditor = forwardRef<
 ) {
   const initialValueRef = useRef(value);
   const initialTerminalContextsRef = useRef(terminalContexts);
-  // Normalize once at the wrapper boundary so the inner editor can treat mention refs as concrete.
   const normalizedMentionReferences = mentionReferences ?? [];
   const initialMentionReferencesRef = useRef(normalizedMentionReferences);
   const initialConfig: InitialConfigType = {
     namespace: "synara-composer-editor",
     editable: true,
-    nodes: [...COMPOSER_NODE_CLASSES],
+    nodes: [...COMPOSER_NODE_CLASSES, ComposerWebkitCaretNode],
     editorState: () => {
       $setComposerEditorPrompt(
         initialValueRef.current,
@@ -1296,6 +1543,8 @@ export const ComposerPromptEditor = forwardRef<
         mentionReferences={normalizedMentionReferences}
         disabled={disabled}
         placeholder={placeholder}
+        prediction={prediction}
+        ariaLabel={ariaLabel}
         onRemoveTerminalContext={onRemoveTerminalContext}
         onChange={onChange}
         onPaste={onPaste}
@@ -1303,6 +1552,7 @@ export const ComposerPromptEditor = forwardRef<
         {...(onCollapsePastedText ? { onCollapsePastedText } : {})}
         {...(onCommandKeyDown ? { onCommandKeyDown } : {})}
         {...(className ? { className } : {})}
+        {...(singleLine ? { singleLine } : {})}
       />
     </LexicalComposer>
   );

@@ -1,5 +1,4 @@
-// FILE: spacesUiStore.ts
-// Purpose: Keeps per-window Space selection and last working-context restoration.
+import { executionSessionStorage } from "./lib/hosts/executionStorage";
 
 import type { ProjectId, SpaceId, ThreadId } from "@synara/contracts";
 import { create } from "zustand";
@@ -20,7 +19,7 @@ function readPersisted(): PersistedSpacesUiState {
   }
   try {
     const parsed = JSON.parse(
-      window.sessionStorage.getItem(STORAGE_KEY) ?? "null",
+      executionSessionStorage.getItem(STORAGE_KEY) ?? "null",
     ) as Partial<PersistedSpacesUiState> | null;
     return {
       activeSpaceId:
@@ -44,7 +43,7 @@ function persist(
 ): void {
   if (typeof window === "undefined") return;
   try {
-    window.sessionStorage.setItem(
+    executionSessionStorage.setItem(
       STORAGE_KEY,
       JSON.stringify({
         activeSpaceId: state.activeSpaceId,
@@ -52,9 +51,7 @@ function persist(
         lastProjectIdBySpace: state.lastProjectIdBySpace,
       }),
     );
-  } catch {
-    // A blocked storage API must not make Space switching unusable.
-  }
+  } catch {}
 }
 
 function recordsEqual<T extends string>(

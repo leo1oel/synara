@@ -1,25 +1,54 @@
 import {
   type ContextWindowSnapshot,
   deriveContextWindowMeterDisplay,
+  formatContextWindowSelectionLabel,
   formatContextWindowTokens,
+  inferContextWindowSelectionValue,
   formatCostUsd,
 } from "~/lib/contextWindow";
+import { useState } from "react";
+import { useNowMs } from "~/hooks/useNowMs";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
+import { ClaudeCacheDetails } from "./ClaudeCacheDetails";
+import { Button } from "../ui/button";
+import { t, useTranslation } from "~/i18n";
 
 export function ContextWindowMeter(props: {
   usage: ContextWindowSnapshot;
   cumulativeCostUsd?: number | null | undefined;
   activeWindowLabel?: string | null | undefined;
   pendingWindowLabel?: string | null | undefined;
+  showClaudeCache?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  compactAction?: {
+    disabledReason: string | null;
+    isSubmitting: boolean;
+    onCompact: () => Promise<boolean>;
+  };
 }) {
+  const { t } = useTranslation();
+
   const { usage, cumulativeCostUsd, activeWindowLabel, pendingWindowLabel } = props;
+  const [open, setOpen] = useState(false);
+  const nowMs = useNowMs(open && usage.claudeCache != null, 10_000);
   const display = deriveContextWindowMeterDisplay(usage);
+  const autoCompactTargetLabel =
+    activeWindowLabel === "Auto"
+      ? (formatContextWindowSelectionLabel(inferContextWindowSelectionValue(usage.maxTokens)) ??
+        activeWindowLabel)
+      : activeWindowLabel;
   const radius = 6;
   const circumference = 2 * Math.PI * radius;
   const dashOffset = circumference - (display.normalizedPercentage / 100) * circumference;
 
   return (
-    <Popover>
+    <Popover
+      open={open}
+      onOpenChange={(nextOpen) => {
+        setOpen(nextOpen);
+        props.onOpenChange?.(nextOpen);
+      }}
+    >
       <PopoverTrigger
         openOnHover
         delay={150}
@@ -28,7 +57,11 @@ export function ContextWindowMeter(props: {
           <button
             type="button"
             className="group inline-flex shrink-0 items-center justify-center rounded-full p-0.5 transition-opacity hover:opacity-80"
-            aria-label={display.ariaLabel}
+            aria-label={
+              display.usedPercentageLabel
+                ? t("lattice:contextWindowUsed", { percent: display.usedPercentageLabel })
+                : t("lattice:contextWindowTokensUsed", { tokens: display.tokenUsageLabel })
+            }
           >
             <span className="relative flex h-4 w-4 items-center justify-center">
               <svg
@@ -43,7 +76,7 @@ export function ContextWindowMeter(props: {
                   fill="none"
                   stroke="currentColor"
                   strokeWidth="2"
-                  className="text-muted-foreground/25 dark:text-muted-foreground/40"
+                  className="text-[var(--color-text-foreground-tertiary)] dark:text-[var(--color-text-foreground-tertiary)]"
                 />
                 <circle
                   cx="8"
@@ -64,54 +97,97 @@ export function ContextWindowMeter(props: {
       />
       <PopoverPopup tooltipStyle side="top" align="end" className="w-max max-w-none px-3 py-2">
         <div className="space-y-1.5 leading-tight">
-          <div className="text-[11px] font-medium text-muted-foreground">Context window</div>
+          <div className="text-ui-sm font-medium text-muted-foreground">
+            {t("chat:sessionStatus_contextWindow")}
+          </div>
           {pendingWindowLabel ? (
-            <div className="text-xs text-muted-foreground">
-              Current session: {activeWindowLabel ?? "Unknown"}
+            <div className="text-ui leading-snug text-muted-foreground">
+              {t("lattice:currentSession", {
+                window: activeWindowLabel ?? t("common:common_unknown"),
+              })}
             </div>
           ) : null}
           {display.usedPercentageLabel ? (
-            <div className="whitespace-nowrap text-xs font-medium text-foreground">
+            <div className="whitespace-nowrap text-ui leading-snug font-medium text-foreground">
               <span>{display.usedPercentageLabel}</span>
               {display.hasReliableTokenRatio ? (
                 <>
                   <span className="mx-1">⋅</span>
                   <span>{display.tokenUsageLabel}</span>
                   <span>/</span>
-                  <span>{formatContextWindowTokens(usage.maxTokens)} context used</span>
+                  <span>
+                    {formatContextWindowTokens(usage.maxTokens)} {t("chat:contextUsed")}
+                  </span>
                 </>
               ) : (
-                <span className="ml-1">context used</span>
+                <span className="ml-1">{t("chat:contextUsed")}</span>
               )}
             </div>
           ) : (
-            <div className="text-sm text-foreground">
-              {display.tokenUsageLabel} tokens used so far
+            <div className="text-ui leading-snug text-foreground">
+              {t("lattice:tokensUsedSoFar", { tokens: display.tokenUsageLabel })}
             </div>
           )}
-          {usage.maxTokens !== null ? (
-            <div className="text-xs text-muted-foreground">
-              Model window: {formatContextWindowTokens(usage.maxTokens)} tokens
+          {usage.maxTokens !== null && !display.hasReliableTokenRatio ? (
+            <div className="text-ui leading-snug text-muted-foreground">
+              {t("lattice:activeContextLimitTokens", {
+                tokens: formatContextWindowTokens(usage.maxTokens),
+              })}
+            </div>
+          ) : null}
+          {props.showClaudeCache && activeWindowLabel ? (
+            <div className="text-ui leading-snug text-muted-foreground">
+              {t("lattice:autoCompactTarget", { window: autoCompactTargetLabel })}
             </div>
           ) : null}
           {pendingWindowLabel ? (
-            <div className="text-xs text-muted-foreground">Next turn: {pendingWindowLabel}</div>
+            <div className="text-ui leading-snug text-muted-foreground">
+              {t("lattice:nextTurn", { window: pendingWindowLabel })}
+            </div>
           ) : null}
           {(usage.totalProcessedTokens ?? null) !== null &&
           (usage.totalProcessedTokens ?? 0) > usage.usedTokens ? (
-            <div className="text-xs text-muted-foreground">
-              Total processed: {formatContextWindowTokens(usage.totalProcessedTokens ?? null)}{" "}
-              tokens
+            <div className="text-ui leading-snug text-muted-foreground">
+              {usage.tokenAccountingVersion === 1
+                ? t("chat:estimatedTotalProcessed")
+                : t("chat:totalProcessed")}
+              : {formatContextWindowTokens(usage.totalProcessedTokens ?? null)} {t("chat:tokens")}
             </div>
           ) : null}
           {usage.compactsAutomatically ? (
-            <div className="text-xs text-muted-foreground">
-              Automatically compacts its context when needed.
+            <div className="text-ui leading-snug text-muted-foreground">
+              {t("chat:automaticallyCompactsItsContextWhenNeeded")}
             </div>
           ) : null}
           {cumulativeCostUsd !== null && cumulativeCostUsd !== undefined ? (
-            <div className="text-xs text-muted-foreground">
-              Session cost: {formatCostUsd(cumulativeCostUsd)}
+            <div className="text-ui leading-snug text-muted-foreground">
+              {t("lattice:sessionCost", { cost: formatCostUsd(cumulativeCostUsd) })}
+            </div>
+          ) : null}
+          {usage.claudeCache || props.showClaudeCache ? (
+            <ClaudeCacheDetails observation={usage.claudeCache ?? undefined} nowMs={nowMs} />
+          ) : null}
+          {props.compactAction ? (
+            <div className="max-w-72 space-y-1.5 border-t border-[color:var(--color-border-light)] pt-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={
+                  props.compactAction.disabledReason !== null || props.compactAction.isSubmitting
+                }
+                onClick={() => {
+                  void props.compactAction?.onCompact();
+                }}
+              >
+                {props.compactAction.isSubmitting
+                  ? t("chat:startingCompaction")
+                  : t("chat:compactNow")}
+              </Button>
+              <p className="text-ui leading-relaxed text-muted-foreground">
+                {props.compactAction.disabledReason ??
+                  t("chat:compactionProcessesThisConversationAndConsumesUsageLaterTurns")}
+              </p>
             </div>
           ) : null}
         </div>

@@ -4,15 +4,43 @@
 // Depends on: SettingsSidebarNav, the settings search index, and React server rendering.
 
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { i18n } from "../i18n";
+import { SettingsRow } from "./settings/SettingsPanelPrimitives";
 
 import { SettingsSidebarNav } from "./SettingsSidebarNav";
-import { settingRowAnchorId } from "../settingsNavigation";
+import { normalizeSettingsSection, settingRowAnchorId } from "../settingsNavigation";
 import {
   SETTINGS_SEARCH_ENTRIES,
   rankSettingsSearchEntries,
   settingsSearchEntryTarget,
+  settingsSearchEntryTitle,
 } from "../settingsSearchIndex";
+
+// Lattice's embedded panel keeps reading in Chinese when Lattice does.
+describe("Chinese settings in Lattice's panel", () => {
+  afterEach(() => void i18n.changeLanguage("en"));
+
+  it("renders Chinese labels while retaining explicit navigation targets", () => {
+    void i18n.changeLanguage("zh-CN");
+    const html = renderToStaticMarkup(
+      <SettingsRow
+        id="setting-default-provider"
+        title="settings:changed_defaultProvider"
+        description="settings:chooseTheProviderUsedForNewChatsAgentCodex"
+      />,
+    );
+    expect(html).toContain('id="setting-default-provider"');
+    expect(html).toContain("默认提供商");
+    expect(html).toContain("选择新聊天使用的提供商");
+  });
+});
+
+function keepAwakeSearchTargets(keepAwakeAvailable: boolean) {
+  return rankSettingsSearchEntries("keep computer awake", SETTINGS_SEARCH_ENTRIES.length, {
+    keepAwakeAvailable,
+  }).map(settingsSearchEntryTarget);
+}
 
 describe("rankSettingsSearchEntries", () => {
   it("returns nothing for an empty query", () => {
@@ -30,73 +58,107 @@ describe("rankSettingsSearchEntries", () => {
     expect(results.some((entry) => entry.id === "behavior:diff-line-wrapping")).toBe(true);
   });
 
-  it("indexes the follow-up Queue and Steer preference", () => {
-    const results = rankSettingsSearchEntries("steer", 12);
-    expect(results.some((entry) => entry.id === "behavior:follow-up-behavior")).toBe(true);
-  });
-
-  it("includes the activity toasts notification row", () => {
-    const results = rankSettingsSearchEntries("toasts", 12);
-    expect(results.some((entry) => entry.id === "notifications:activity-toasts")).toBe(true);
-  });
-
-  it("indexes environment instructions and the system UI font row", () => {
-    expect(SETTINGS_SEARCH_ENTRIES.map((entry) => entry.id)).toEqual(
-      expect.arrayContaining(["general:environment-instructions", "appearance:system-ui-font"]),
-    );
-  });
-
   it("surfaces every row in a section when searching the section label", () => {
     const results = rankSettingsSearchEntries("appearance", SETTINGS_SEARCH_ENTRIES.length);
     expect(results.some((entry) => entry.section === "appearance")).toBe(true);
   });
 
-  it("respects the result limit", () => {
-    expect(rankSettingsSearchEntries("e", 3)).toHaveLength(3);
+  it("omits desktop-only Appearance controls in a browser", () => {
+    const results = rankSettingsSearchEntries("appearance", SETTINGS_SEARCH_ENTRIES.length);
+    const targets = results.map(settingsSearchEntryTarget);
+    expect(targets).toContain("setting-base-font-size");
+    expect(targets).not.toContain("setting-app-icon");
+    expect(targets).not.toContain("setting-use-custom-title-bar");
   });
 
-  it("derives a deep-link anchor target from each entry's title", () => {
+  it("finds the agent keep-awake row only when the server supports it", () => {
+    expect(keepAwakeSearchTargets(false)).not.toContain("setting-keep-computer-awake");
+    expect(keepAwakeSearchTargets(true)).toContain("setting-keep-computer-awake");
+  });
+
+  it("uses explicit stable targets independently of translated titles", () => {
     const themeEntry = SETTINGS_SEARCH_ENTRIES.find((entry) => entry.id === "appearance:theme")!;
     expect(settingsSearchEntryTarget(themeEntry)).toBe("setting-theme");
     for (const entry of SETTINGS_SEARCH_ENTRIES) {
-      if (entry.target === null) {
+      if (entry.target == null) {
         expect(settingsSearchEntryTarget(entry)).toBeNull();
       } else {
-        expect(settingsSearchEntryTarget(entry)).toBe(settingRowAnchorId(entry.title));
+        expect(settingsSearchEntryTarget({ ...entry, title: "重命名的设置" })).toBe(
+          settingsSearchEntryTarget(entry),
+        );
         expect(settingsSearchEntryTarget(entry)?.startsWith("setting-")).toBe(true);
       }
     }
   });
 });
 
+describe("account search", () => {
+  const context = {
+    accounts: [
+      {
+        instanceId: "codex_work",
+        label: "Work",
+        providerLabel: "Codex",
+        identity: "alex@acme.dev · Acme Labs",
+      },
+      { instanceId: "claudeAgent", label: "Personal", providerLabel: "Claude", identity: null },
+    ],
+  };
+
+  it("leads with the Accounts page for account, sign-in, and login queries", () => {
+    for (const query of ["account", "sign in", "login", "second account"]) {
+      const results = rankSettingsSearchEntries(query, 12, context);
+      expect(results.some((entry) => entry.id === "accounts:accounts")).toBe(true);
+    }
+  });
+
+  it("finds each account by name, email, or agent and opens its row", () => {
+    const [byEmail] = rankSettingsSearchEntries("acme.dev", 12, context);
+    expect(byEmail?.id).toBe("accounts:account:codex_work");
+    expect(settingsSearchEntryTitle(byEmail!)).toBe("Codex · Work");
+    expect(settingsSearchEntryTarget(byEmail!)).toBe("setting-account-codex-work");
+    const byAgent = rankSettingsSearchEntries("claude personal", 12, context);
+    expect(byAgent.some((entry) => entry.id === "accounts:account:claudeAgent")).toBe(true);
+  });
+});
+
 describe("SettingsSidebarNav", () => {
   it("renders the soft search input alongside the section list", () => {
     const markup = renderToStaticMarkup(
-      <SettingsSidebarNav activeSection="general" onBack={vi.fn()} onSelectSection={vi.fn()} />,
+      <SettingsSidebarNav activeSection="general" onSelectSection={vi.fn()} />,
     );
 
     expect(markup).toContain('aria-label="Search settings"');
     expect(markup).toContain('aria-label="Settings sections"');
-    expect(markup).toContain("Back to app");
   });
 
   it("groups settings by user intent instead of implementation ownership", () => {
     const markup = renderToStaticMarkup(
-      <SettingsSidebarNav activeSection="general" onBack={vi.fn()} onSelectSection={vi.fn()} />,
+      <SettingsSidebarNav activeSection="general" onSelectSection={vi.fn()} />,
     );
 
-    expect(markup).toContain("Personal");
-    expect(markup).toContain("Integrations");
-    expect(markup).toContain("Coding");
-    expect(markup).toContain("System");
-    expect(markup).toContain("Archived");
-    expect(markup).toContain("Chat behavior");
+    expect(markup).toContain(">Lattice<");
+    expect(markup).toContain(">Agents<");
+    expect(markup).toContain(">Connections<");
+    expect(markup).toContain(">Workspace<");
+    expect(markup).toContain(">System<");
+    expect(markup).toContain(">Chats<");
     expect(markup).toContain("MCP connections");
     expect(markup).toContain("Agent providers");
-    expect(markup).toContain("Managed worktrees");
-    expect(markup).toContain("System tools");
-    expect(markup).toContain("Archived threads");
+    expect(markup).not.toContain("Models &amp; writing");
+    expect(markup).toContain(">Worktrees<");
+    expect(markup).toContain(">Advanced<");
+    expect(markup).toContain(">Archive<");
     expect(markup).not.toContain(">App<");
     expect(markup).not.toContain(">Synara<");
+  });
+
+  it("routes the former Models & writing section into Agent providers", () => {
+    expect(normalizeSettingsSection("models")).toBe("providers");
+    expect(
+      SETTINGS_SEARCH_ENTRIES.filter((entry) => entry.id.startsWith("models:")).every(
+        (entry) => entry.section === "providers",
+      ),
+    ).toBe(true);
   });
 });

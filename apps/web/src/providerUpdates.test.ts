@@ -1,8 +1,3 @@
-// FILE: providerUpdates.test.ts
-// Purpose: Covers provider-update filtering shared by notifications and settings.
-// Layer: Web utility tests
-// Exports: Vitest suites for providerUpdates.ts
-
 import type { ProviderKind, ServerProviderStatus, ServerSettings } from "@synara/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -28,6 +23,8 @@ function providerStatus(
 ): ServerProviderStatus {
   return {
     provider,
+    instanceId: provider,
+    driver: provider,
     status: "ready",
     available: true,
     authStatus: "authenticated",
@@ -54,19 +51,50 @@ function serverSettings(overrides: Partial<ServerSettings["providers"]> = {}): S
   };
 
   return {
+    autoResumeAfterUsageLimits: false,
+    autoSwitchAccountOnUsageLimit: false,
+    usageLimitRecoveryEpoch: 0,
+    backgroundCompactionEnabled: false,
     enableAssistantStreaming: false,
     enableProviderUpdateChecks: true,
+    keepAwakeMode: "off",
+    lowerProviderProcessPriority: true,
+    turnIdleTimeout: "default",
     defaultThreadEnvMode: "local",
     addProjectBaseDirectory: "",
+    githubInboxIncludeUpstreams: false,
+    inboxChatRecapsEnabled: true,
+    sidechatExpiry: "1h",
+    threadTitleMaxWords: 6,
+    sourceControlWritingStyle: "repository",
+    sourceControlCustomInstructions: "",
+    gitAttributionEnabled: true,
     textGenerationModelSelection: { provider: "codex", model: "gpt-5.4-mini" },
+    compileRepairModelSelection: { provider: "codex", model: "gpt-5.4-mini" },
+    proofreadModelSelection: null,
     providers: {
-      codex: { ...provider, binaryPath: "codex", homePath: "" },
-      claudeAgent: { ...provider, binaryPath: "claude", launchArgs: "" },
+      codex: {
+        ...provider,
+        binaryPath: "codex",
+        homePath: "",
+        selectedAccountId: "default",
+        accounts: [],
+      },
+      claudeAgent: {
+        ...provider,
+        binaryPath: "claude",
+        homePath: "",
+        launchArgs: "",
+        enableArtifacts: false,
+        confirmColdCacheResume: false,
+        loadUserMcpServers: false,
+      },
       cursor: { ...provider, binaryPath: "cursor-agent", apiEndpoint: "" },
+      devin: { ...provider, binaryPath: "devin" },
       antigravity: { ...provider, binaryPath: "agy" },
       grok: { ...provider, binaryPath: "grok" },
       droid: { ...provider, binaryPath: "droid" },
-      kilo: { ...provider, binaryPath: "kilo", serverUrl: "", serverPasswordConfigured: false },
+      omp: { ...provider, binaryPath: "omp", agentDir: "" },
       opencode: {
         ...provider,
         binaryPath: "opencode",
@@ -77,7 +105,9 @@ function serverSettings(overrides: Partial<ServerSettings["providers"]> = {}): S
       pi: { ...provider, binaryPath: "pi", agentDir: "" },
       ...overrides,
     },
+    providerInstances: {},
     skills: { disabled: [] },
+    newThreadDefaults: { modelSelectionByProvider: {}, activeProvider: null, runtimeMode: null },
   };
 }
 
@@ -103,6 +133,56 @@ describe("getVisibleProviderUpdateStatuses", () => {
     expect(result.map((provider) => provider.provider)).toEqual(["codex"]);
   });
 
+  it.each([
+    { enabled: false, visible: [] },
+    { enabled: true, visible: ["claude_work"] },
+  ])(
+    "requires global and account enablement for custom instance updates ($enabled)",
+    ({ enabled, visible }) => {
+      const settings = serverSettings({
+        claudeAgent: {
+          enabled,
+          binaryPath: "claude",
+          homePath: "",
+          launchArgs: "",
+          enableArtifacts: false,
+          confirmColdCacheResume: false,
+          loadUserMcpServers: false,
+          customModels: [],
+        },
+      });
+      const result = getVisibleProviderUpdateStatuses({
+        providers: [
+          providerStatus("claudeAgent", {
+            instanceId: "claude_work",
+            driver: "claudeAgent",
+          }),
+          providerStatus("claudeAgent", {
+            instanceId: "claude_disabled",
+            driver: "claudeAgent",
+          }),
+        ],
+        serverSettings: {
+          ...settings,
+          providerInstances: {
+            claude_work: {
+              driver: "claudeAgent",
+              enabled: true,
+              config: { homePath: "/tmp/claude-work" },
+            },
+            claude_disabled: {
+              driver: "claudeAgent",
+              enabled: false,
+              config: { homePath: "/tmp/claude-disabled" },
+            },
+          },
+        },
+      });
+
+      expect(result.map((provider) => provider.instanceId)).toEqual(visible);
+    },
+  );
+
   it("waits for server settings before showing provider updates", () => {
     const result = getVisibleProviderUpdateStatuses({
       providers: [providerStatus("codex")],
@@ -122,7 +202,7 @@ describe("getVisibleProviderUpdateStatuses", () => {
   });
 
   it("can narrow notifications to one-click updates while settings keep manual updates visible", () => {
-    const manualOnly = providerStatus("pi", {
+    const manualOnly = providerStatus("droid", {
       versionAdvisory: {
         status: "behind_latest",
         currentVersion: "1.0.0",
@@ -139,7 +219,7 @@ describe("getVisibleProviderUpdateStatuses", () => {
         providers: [providerStatus("codex"), manualOnly],
         serverSettings: serverSettings(),
       }).map((provider) => provider.provider),
-    ).toEqual(["codex", "pi"]);
+    ).toEqual(["codex", "droid"]);
     expect(
       getVisibleProviderUpdateStatuses({
         providers: [providerStatus("codex"), manualOnly],
@@ -216,20 +296,17 @@ describe("providerUpdateNotificationKey", () => {
 });
 
 describe("shouldShowProviderUpdateStatus", () => {
-  it("matches the list filter for hidden and server-disabled providers", () => {
+  it("matches the list filter for hidden providers", () => {
     const codex = providerStatus("codex");
     const hiddenPi = providerStatus("pi");
-    const settings = serverSettings({
-      codex: { enabled: false, binaryPath: "codex", homePath: "", customModels: [] },
-    });
 
     expect(
       shouldShowProviderUpdateStatus({
         provider: codex,
         hiddenProviderSet: new Set(),
-        serverSettings: settings,
+        serverSettings: serverSettings(),
       }),
-    ).toBe(false);
+    ).toBe(true);
     expect(
       shouldShowProviderUpdateStatus({
         provider: hiddenPi,
@@ -269,11 +346,11 @@ describe("withProviderUpdateTimeout", () => {
     const pending = new Promise<never>(() => undefined);
     const assertion = expect(
       withProviderUpdateTimeout({
-        provider: "kilo",
+        provider: "opencode",
         request: pending,
         timeoutMs: 1_000,
       }),
-    ).rejects.toThrow("Kilo update timed out after 1 second");
+    ).rejects.toThrow("OpenCode update timed out after 1 second");
 
     await vi.advanceTimersByTimeAsync(1_000);
     await assertion;
@@ -294,6 +371,44 @@ describe("withProviderUpdateTimeout", () => {
 });
 
 describe("shouldOfferProviderUpdateAction", () => {
+  it("does not offer updates without a confirmed CLI version", () => {
+    const uninstalledPi = providerStatus("pi", {
+      status: "warning",
+      available: true,
+      version: null,
+      versionAdvisory: {
+        status: "unknown",
+        currentVersion: null,
+        latestVersion: null,
+        updateCommand: "pi update",
+        canUpdate: true,
+        checkedAt: "2026-07-15T14:00:00.000Z",
+        message: null,
+      },
+    });
+    const uninstalledDroid = providerStatus("droid", {
+      status: "error",
+      available: false,
+      version: null,
+      versionAdvisory: {
+        status: "unknown",
+        currentVersion: null,
+        latestVersion: null,
+        updateCommand: "droid update",
+        canUpdate: true,
+        checkedAt: "2026-07-15T14:00:00.000Z",
+        message: null,
+      },
+    });
+
+    expect(shouldOfferProviderUpdateAction(uninstalledPi)).toBe(false);
+    expect(shouldOfferProviderUpdateAction(uninstalledDroid)).toBe(false);
+  });
+
+  it("offers updates for installed outdated CLIs", () => {
+    expect(shouldOfferProviderUpdateAction(providerStatus("codex"))).toBe(true);
+  });
+
   it("offers native AGY updates even when upstream latest-version metadata is unavailable", () => {
     expect(
       shouldOfferProviderUpdateAction(
@@ -311,12 +426,69 @@ describe("shouldOfferProviderUpdateAction", () => {
       ),
     ).toBe(true);
   });
+
+  it("does not offer updates for a missing CLI even when stale capabilities say it can update", () => {
+    expect(
+      shouldOfferProviderUpdateAction(
+        providerStatus("antigravity", {
+          available: false,
+          version: undefined,
+          versionAdvisory: {
+            status: "unknown",
+            currentVersion: null,
+            latestVersion: null,
+            updateCommand: "agy update",
+            canUpdate: true,
+            checkedAt: "2026-07-15T14:00:00.000Z",
+            message: null,
+          },
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it("does not offer Pi CLI updates when only the bundled SDK is available", () => {
+    expect(
+      shouldOfferProviderUpdateAction(
+        providerStatus("pi", {
+          available: true,
+          version: undefined,
+          versionAdvisory: {
+            status: "unknown",
+            currentVersion: null,
+            latestVersion: null,
+            updateCommand: "pi update",
+            canUpdate: true,
+            checkedAt: "2026-07-15T14:00:00.000Z",
+            message: null,
+          },
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it("never exposes a Pi update even when stale status contains an external CLI version", () => {
+    expect(
+      shouldOfferProviderUpdateAction(
+        providerStatus("pi", {
+          available: true,
+          version: "0.74.0",
+          versionAdvisory: {
+            status: "behind_latest",
+            currentVersion: "0.74.0",
+            latestVersion: "0.75.0",
+            updateCommand: "pi update",
+            canUpdate: true,
+            checkedAt: "2026-07-15T14:00:00.000Z",
+            message: "Update available.",
+          },
+        }),
+      ),
+    ).toBe(false);
+  });
 });
 
 describe("shouldPromptProviderUpdate", () => {
-  // Cursor and Antigravity self-update, so Synara has no registry to read a latest
-  // version from and their advisory is pinned to "unknown" forever. Prompting on that
-  // left a permanent "Update" badge on a fully up-to-date CLI.
   const selfManaged = providerStatus("cursor", {
     version: "2026.07.09-c59fd9a",
     versionAdvisory: {
@@ -334,7 +506,6 @@ describe("shouldPromptProviderUpdate", () => {
   it("does not prompt when the latest version is unknowable", () => {
     expect(isProviderLatestVersionKnowable(selfManaged)).toBe(false);
     expect(shouldPromptProviderUpdate(selfManaged)).toBe(false);
-    // The update itself stays reachable as a manual action.
     expect(shouldOfferProviderUpdateAction(selfManaged)).toBe(true);
   });
 
@@ -356,12 +527,12 @@ describe("shouldPromptProviderUpdate", () => {
   });
 
   it("assumes a lookup source when an older server omits the flag", () => {
-    const legacy = providerStatus("kilo", {
+    const legacy = providerStatus("opencode", {
       versionAdvisory: {
         status: "unknown",
         currentVersion: "1.1.2",
         latestVersion: null,
-        updateCommand: "kilo update",
+        updateCommand: "opencode upgrade",
         canUpdate: true,
         checkedAt: "2026-07-15T14:00:00.000Z",
         message: null,
@@ -370,9 +541,5 @@ describe("shouldPromptProviderUpdate", () => {
 
     expect(isProviderLatestVersionKnowable(legacy)).toBe(true);
     expect(shouldPromptProviderUpdate(legacy)).toBe(true);
-  });
-
-  it("keeps prompting for providers Synara can prove are behind", () => {
-    expect(shouldPromptProviderUpdate(providerStatus("codex"))).toBe(true);
   });
 });

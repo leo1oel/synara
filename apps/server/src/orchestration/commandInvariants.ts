@@ -1,26 +1,38 @@
-import type {
-  OrchestrationCommand,
-  OrchestrationLatestTurn,
-  OrchestrationProject,
-  OrchestrationReadModel,
-  OrchestrationSpace,
-  OrchestrationSession,
-  OrchestrationThread,
-  OrchestrationThreadActivity,
-  ProjectKind,
-  ProjectId,
-  SpaceId,
-  ThreadId,
-} from "@synara/contracts";
-import { THREAD_NOT_ARCHIVED_INVARIANT_MARKER } from "@synara/shared/errorMessages";
 import {
+  CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND,
+  type ApprovalRequestId,
+  type OrchestrationCommand,
+  type OrchestrationLatestTurn,
+  type OrchestrationProject,
+  type OrchestrationReadModel,
+  type OrchestrationSpace,
+  type OrchestrationSession,
+  type OrchestrationThread,
+  type OrchestrationThreadActivity,
+  type ProjectKind,
+  type ProjectId,
+  type SpaceId,
+  type ThreadId,
+  type TurnId,
+} from "@synara/contracts";
+import {
+  APPROVAL_ALREADY_ANSWERED_INVARIANT_MARKER,
+  THREAD_NOT_ARCHIVED_INVARIANT_MARKER,
+} from "@synara/shared/errorMessages";
+import {
+  isGroupContainerKind,
   isLegacyHomeChatContainerRow as isSharedLegacyHomeChatContainerRow,
   isOrdinaryProjectRow as isSharedOrdinaryProjectRow,
 } from "@synara/shared/projectContainers";
+import { threadHasInFlightTurn } from "@synara/shared/groupThreadState";
+import { isPendingInteractionAwaitingResponse } from "@synara/shared/pendingInteractions";
+import { findProjectFolderProblem } from "@synara/shared/projectFolders";
 import { normalizeWorkspaceRootForComparison } from "@synara/shared/threadWorkspace";
 import { Effect } from "effect";
 
 import { OrchestrationCommandInvariantError } from "./Errors.ts";
+
+export const MATE_DELEGATION_STOP_COMMAND_PREFIX = "mates:exact-turn-stop:";
 
 function invariantError(commandType: string, detail: string): OrchestrationCommandInvariantError {
   return new OrchestrationCommandInvariantError({
@@ -29,25 +41,14 @@ function invariantError(commandType: string, detail: string): OrchestrationComma
   });
 }
 
-/**
- * True when the thread still has an in-flight / unsettled turn:
- * session mid-lifecycle ("starting"/"running"), a non-error session with an
- * activeTurnId, or a latestTurn still projected as "running".
- *
- * Runtime errors can retain the failed turn id for attribution even though the
- * session and turn are terminal, so an errored session's activeTurnId is stale.
- */
-export function threadHasInFlightTurn(thread: {
-  readonly session: Pick<OrchestrationSession, "status" | "activeTurnId"> | null;
-  readonly latestTurn: Pick<OrchestrationLatestTurn, "state"> | null;
-}): boolean {
-  const session = thread.session;
-  return (
-    (session?.status !== "error" && session?.activeTurnId != null) ||
-    session?.status === "starting" ||
-    session?.status === "running" ||
-    thread.latestTurn?.state === "running"
-  );
+export { threadHasInFlightTurn };
+
+/** A Stop cancelled this turn, so work Synara would start to follow it must not run; the field keeps its old usage-limit name. */
+export function threadTurnWasStopped(
+  thread: { readonly usageLimitRecoveryCancelledTurnId?: TurnId | null | undefined },
+  turnId: string,
+): boolean {
+  return thread.usageLimitRecoveryCancelledTurnId === turnId;
 }
 
 export function checkpointRevertActiveTurnDetail(threadId: ThreadId): string {
@@ -56,7 +57,8 @@ export function checkpointRevertActiveTurnDetail(threadId: ThreadId): string {
 
 export const CHECKPOINT_REVERT_STARTED_ACTIVITY_KIND = "checkpoint.revert.started";
 export const CHECKPOINT_REVERT_SUCCEEDED_ACTIVITY_KIND = "checkpoint.revert.succeeded";
-export const CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND = "checkpoint.revert.failed";
+/** An Undo that succeeded but left conflict markers where newer edits overlapped. */
+export const CHECKPOINT_REVERT_CONFLICTS_ACTIVITY_KIND = "checkpoint.revert.conflicts";
 
 const CHECKPOINT_REVERT_LIFECYCLE_ACTIVITY_KINDS = new Set([
   CHECKPOINT_REVERT_STARTED_ACTIVITY_KIND,
@@ -142,9 +144,7 @@ export function requireSpaceAbsent(input: {
   readonly command: OrchestrationCommand;
   readonly spaceId: SpaceId;
 }): Effect.Effect<void, OrchestrationCommandInvariantError> {
-  // Aggregate ids are durable event-stream identities, not recyclable row ids. A deleted
-  // Space remains in the read model as a tombstone; recreating it would append a second
-  // `space.created` lifecycle to the same aggregate and make replay semantics ambiguous.
+  // Aggregate ids are durable stream identities; recreating a tombstoned Space would append a second space.created and confuse replay.
   if (!findSpaceById(input.readModel, input.spaceId)) {
     return Effect.void;
   }
@@ -187,14 +187,7 @@ export interface SpaceAssignmentWorkspacePaths {
   readonly chatWorkspaceRoot: string;
 }
 
-/**
- * Server half of the web's `isOrdinarySpaceProject` membership rule. Managed chat and
- * Studio containers are excluded by kind alone, but legacy Home chat containers kept
- * `kind: "project"` — they are recognizable by the reserved home/chat workspace root plus
- * their canonical "Home" title. Those containers are reachable from every Space, so they
- * must never belong to one. The decider rejects renaming this legacy row so the signal cannot
- * drift through supported commands.
- */
+/** Legacy Home chat containers kept kind project; recognize them by reserved root plus Home title and keep them out of Spaces. */
 export function isLegacyHomeChatContainerRow(input: {
   readonly projectTitle: string;
   readonly projectWorkspaceRoot: string;
@@ -211,17 +204,15 @@ export function isLegacyHomeChatContainerRow(input: {
   });
 }
 
-/**
- * Server half of the web's project partitioning: ordinary projects are the user-visible
- * ones. Managed chat and Studio containers are excluded by kind alone; the legacy Home
- * chat container kept `kind: "project"` and is recognized by its row shape instead.
- */
 export function isOrdinaryProjectRow(input: {
   readonly projectKind: ProjectKind | undefined;
   readonly projectTitle: string;
   readonly projectWorkspaceRoot: string;
   readonly workspacePaths: SpaceAssignmentWorkspacePaths | undefined;
 }): boolean {
+  if (isGroupContainerKind(input.projectKind)) {
+    return false;
+  }
   return isSharedOrdinaryProjectRow({
     projectKind: input.projectKind,
     projectTitle: input.projectTitle,
@@ -234,7 +225,6 @@ export function isOrdinaryProjectRow(input: {
   });
 }
 
-/** The rejecting form for explicit assignment commands, where a bad target is an error. */
 export function requireSpaceAssignableProject(input: {
   readonly command: OrchestrationCommand;
   readonly projectTitle: string;
@@ -252,7 +242,6 @@ export function requireSpaceAssignableProject(input: {
   );
 }
 
-// Finds active projects by workspace root using the same comparison rules as import flows.
 export function listActiveProjectsByWorkspaceRoot(
   readModel: OrchestrationReadModel,
   workspaceRoot: string,
@@ -312,6 +301,24 @@ export function requireProjectAbsent(input: {
   );
 }
 
+export function requireValidProjectFolders(input: {
+  readonly command: OrchestrationCommand;
+  readonly kind: ProjectKind;
+  readonly workspaceRoot: string;
+  readonly additionalFolders: ReadonlyArray<string>;
+}): Effect.Effect<void, OrchestrationCommandInvariantError> {
+  if (input.additionalFolders.length === 0) return Effect.void;
+  if (input.kind !== "project") {
+    return Effect.fail(
+      invariantError(input.command.type, "Only ordinary projects can have additional folders."),
+    );
+  }
+  const problem = findProjectFolderProblem([input.workspaceRoot, ...input.additionalFolders], {
+    platform: process.platform,
+  });
+  return problem === null ? Effect.void : Effect.fail(invariantError(input.command.type, problem));
+}
+
 export function requireProjectWorkspaceRootAvailable(input: {
   readonly readModel: OrchestrationReadModel;
   readonly command: OrchestrationCommand;
@@ -319,8 +326,6 @@ export function requireProjectWorkspaceRootAvailable(input: {
   readonly excludeProjectId?: ProjectId;
   readonly kinds?: ReadonlySet<ProjectKind>;
 }): Effect.Effect<void, OrchestrationCommandInvariantError> {
-  // Skip the excluded project BEFORE picking, not after: if corrupt state ever leaves two
-  // active owners on one root, the project being updated must not mask the other owner.
   const existingProject = listActiveProjectsByWorkspaceRoot(
     input.readModel,
     input.workspaceRoot,
@@ -371,6 +376,32 @@ export function requireThread(input: {
       thread
         ? `Thread '${input.threadId}' was deleted and cannot handle command '${input.command.type}'.`
         : `Thread '${input.threadId}' does not exist for command '${input.command.type}'.`,
+    ),
+  );
+}
+
+export function requireApprovalNotResponded(input: {
+  readonly readModel: OrchestrationReadModel;
+  readonly command: OrchestrationCommand;
+  readonly threadId: ThreadId;
+  readonly requestId: ApprovalRequestId;
+  readonly lifecycleGeneration?: string;
+}): Effect.Effect<void, OrchestrationCommandInvariantError> {
+  const thread = findThreadById(input.readModel, input.threadId);
+  const interaction = thread?.pendingInteractions?.find(
+    (entry) =>
+      entry.interactionKind === "approval" &&
+      entry.requestId === input.requestId &&
+      (input.lifecycleGeneration === undefined ||
+        entry.lifecycleGeneration === input.lifecycleGeneration),
+  );
+  if (interaction === undefined || isPendingInteractionAwaitingResponse(interaction.status)) {
+    return Effect.void;
+  }
+  return Effect.fail(
+    invariantError(
+      input.command.type,
+      `Approval request '${input.requestId}' on thread '${input.threadId}' ${APPROVAL_ALREADY_ANSWERED_INVARIANT_MARKER}`,
     ),
   );
 }
@@ -429,18 +460,89 @@ export function requireThreadNotArchived(input: {
   );
 }
 
-export function requireNonNegativeInteger(input: {
-  readonly commandType: OrchestrationCommand["type"];
-  readonly field: string;
-  readonly value: number;
-}): Effect.Effect<void, OrchestrationCommandInvariantError> {
-  if (Number.isInteger(input.value) && input.value >= 0) {
-    return Effect.void;
+export type ThreadResumePreconditionViolation =
+  | "thread-archived"
+  | "turn-completed"
+  | "turn-in-flight"
+  | "turn-replaced"
+  | "turn-stopped";
+
+export interface ThreadResumePrecondition {
+  readonly recordedTurnId: TurnId | null;
+  readonly recordedAt: string;
+}
+
+/** Resume only while unarchived, idle, and no turn finished since the record; a different turn supersedes the recorded one. */
+export function threadResumePreconditionViolation(
+  thread: {
+    readonly archivedAt?: string | null | undefined;
+    readonly usageLimitRecoveryCancelledAt?: string | null | undefined;
+    readonly usageLimitRecoveryCancelledTurnId?: TurnId | null | undefined;
+    readonly session: Pick<OrchestrationSession, "status" | "activeTurnId"> | null;
+    readonly latestTurn: Pick<
+      OrchestrationLatestTurn,
+      "turnId" | "state" | "requestedAt" | "startedAt" | "completedAt"
+    > | null;
+  },
+  precondition: ThreadResumePrecondition,
+): ThreadResumePreconditionViolation | null {
+  if (thread.archivedAt != null) {
+    return "thread-archived";
   }
-  return Effect.fail(
-    invariantError(
-      input.commandType,
-      `${input.field} must be an integer greater than or equal to 0.`,
-    ),
-  );
+  if (threadHasInFlightTurn(thread)) {
+    return "turn-in-flight";
+  }
+  const latestTurn = thread.latestTurn;
+  const recordedTurnId =
+    precondition.recordedTurnId ??
+    (latestTurn && latestTurn.requestedAt >= precondition.recordedAt ? latestTurn.turnId : null);
+  if (
+    (recordedTurnId !== null && threadTurnWasStopped(thread, recordedTurnId)) ||
+    (thread.usageLimitRecoveryCancelledAt != null &&
+      thread.usageLimitRecoveryCancelledAt >= precondition.recordedAt &&
+      (thread.usageLimitRecoveryCancelledTurnId == null ||
+        (precondition.recordedTurnId === null &&
+          thread.usageLimitRecoveryCancelledTurnId === latestTurn?.turnId)))
+  ) {
+    return "turn-stopped";
+  }
+  if (
+    latestTurn !== null &&
+    latestTurn.state === "completed" &&
+    (latestTurn.turnId === precondition.recordedTurnId ||
+      latestTurn.completedAt === null ||
+      latestTurn.completedAt >= precondition.recordedAt)
+  ) {
+    return "turn-completed";
+  }
+  if (
+    latestTurn !== null &&
+    latestTurn.state !== "completed" &&
+    latestTurn.turnId !== precondition.recordedTurnId &&
+    (latestTurn.requestedAt >= precondition.recordedAt ||
+      (precondition.recordedTurnId !== null &&
+        latestTurn.startedAt !== null &&
+        latestTurn.startedAt >= precondition.recordedAt))
+  ) {
+    return "turn-replaced";
+  }
+  return null;
+}
+
+export function threadResumePreconditionDetail(
+  threadId: ThreadId,
+  violation: ThreadResumePreconditionViolation,
+): string {
+  switch (violation) {
+    case "thread-archived":
+      return `Thread '${threadId}' was archived after it was remembered for resume.`;
+    case "turn-completed":
+      return `Thread '${threadId}' finished on its own; there is nothing to resume.`;
+    case "turn-in-flight":
+      return `Thread '${threadId}' already has a turn in flight.`;
+    case "turn-replaced":
+      return `Thread '${threadId}' started another turn after it was remembered for resume.`;
+    case "turn-stopped":
+      return `The turn remembered for '${threadId}' was stopped.`;
+  }
 }

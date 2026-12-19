@@ -1,15 +1,15 @@
-// FILE: ConversationStorageSettingsPanels.tsx
-// Purpose: Own settings panels for managed worktrees and archived conversations.
-// Layer: Settings UI components
-// Exports: WorktreesSettingsPanel, ArchivedSettingsPanel
-
 import type { ThreadId } from "@synara/contracts";
-import { pluralize } from "@synara/shared/text";
-import { collectSubagentDescendants } from "@synara/shared/threadHierarchy";
+import { pluralize } from "~/i18n/pluralize";
+import {
+  collectThreadFamilyDescendants,
+  isAgentCreatedChildThread,
+  wasArchivedWithCreator,
+} from "@synara/shared/threadHierarchy";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useMemo } from "react";
+import { useCallback, useDeferredValue, useMemo, useState } from "react";
 
 import { Button } from "~/components/ui/button";
+import { SearchInput } from "~/components/ui/search-input";
 import { gitRemoveWorktreeMutationOptions } from "~/lib/gitReactQuery";
 import { ArchiveIcon } from "~/lib/icons";
 import { deleteArchivedThreadsFromClient } from "~/lib/archivedThreadDelete";
@@ -21,14 +21,11 @@ import { ensureNativeApi, readNativeApi } from "~/nativeApi";
 import { SETTINGS_CARD_ROW_DESCRIPTION_CLASS_NAME } from "~/settingsPanelStyles";
 import { useStore } from "~/store";
 import { createThreadShellsSelector } from "~/storeSelectors";
-import { formatWorktreePathForDisplay } from "~/worktreeCleanup";
+import { formatWorktreePathForDisplay, isThreadAssociatedWithWorktree } from "~/worktreeCleanup";
 import { toastManager } from "../ui/toast";
 import { SettingsEmptyState, SettingsListRow, SettingsSection } from "./SettingsPanelPrimitives";
-
-type WorktreeAssociation = {
-  worktreePath?: string | null | undefined;
-  associatedWorktreePath?: string | null | undefined;
-};
+import { useTranslation } from "~/i18n";
+import { settleAfter } from "~/lib/settle";
 
 type ArchivedSortableThread = {
   id: string;
@@ -36,16 +33,6 @@ type ArchivedSortableThread = {
   updatedAt?: string | null | undefined;
   createdAt: string;
 };
-
-function isThreadAssociatedWithWorktree(
-  thread: WorktreeAssociation,
-  worktreePath: string,
-): boolean {
-  return [thread.worktreePath, thread.associatedWorktreePath].some((candidate) => {
-    const normalized = candidate?.trim();
-    return Boolean(normalized) && normalized === worktreePath;
-  });
-}
 
 function compareArchivedThreads(left: ArchivedSortableThread, right: ArchivedSortableThread) {
   const leftKey = left.archivedAt ?? left.updatedAt ?? left.createdAt;
@@ -62,13 +49,14 @@ function WorktreesStatus(props: { children: string; error?: boolean }) {
 }
 
 export function WorktreesSettingsPanel({ active }: { readonly active: boolean }) {
+  const { t } = useTranslation();
+
   const queryClient = useQueryClient();
   const worktreesQuery = useQuery(serverWorktreesQueryOptions());
   const removeWorktreeMutation = useMutation(gitRemoveWorktreeMutationOptions({ queryClient }));
   const removeDeletedThreadFromClientState = useStore(
     (store) => store.removeDeletedThreadFromClientState,
   );
-  // Shell metadata is enough for association labels and avoids rerendering on transcript ticks.
   const threadShells = useStore(useMemo(() => createThreadShellsSelector(), []));
 
   const worktreesByWorkspaceRoot = useMemo(() => {
@@ -111,8 +99,8 @@ export function WorktreesSettingsPanel({ active }: { readonly active: boolean })
       if (snapshot === null) {
         toastManager.add({
           type: "error",
-          title: "Could not verify linked conversations",
-          description: "Retry once the app reconnects to the server.",
+          title: t("settings:worktrees_couldNotVerifyConversations"),
+          description: t("settings:retryOnceTheAppReconnectsToTheServer"),
         });
         return;
       }
@@ -157,39 +145,44 @@ export function WorktreesSettingsPanel({ active }: { readonly active: boolean })
         await queryClient.invalidateQueries({ queryKey: serverQueryKeys.worktrees() });
         toastManager.add({
           type: "success",
-          title: "Worktree deleted",
+          title: t("settings:worktrees_worktreeDeleted"),
           description:
             linkedArchivedThreadIds.length > 0
-              ? `${displayName} was removed and ${linkedArchivedThreadIds.length} archived ${pluralize(linkedArchivedThreadIds.length, "conversation")} were deleted.`
-              : `${displayName} was removed.`,
+              ? t("settings:wasRemovedAndArchivedWereDeleted", {
+                  value0: displayName,
+                  value1: linkedArchivedThreadIds.length,
+                  value2: pluralize(linkedArchivedThreadIds.length, "conversation"),
+                })
+              : t("settings:wasRemoved", { value0: displayName }),
         });
       } catch (error) {
         toastManager.add({
           type: "error",
-          title: "Could not delete worktree",
-          description: error instanceof Error ? error.message : "Unable to delete the worktree.",
+          title: t("settings:worktrees_couldNotDeleteWorktree"),
+          description:
+            error instanceof Error ? error.message : t("settings:unableToDeleteTheWorktree"),
         });
       }
     },
-    [queryClient, removeDeletedThreadFromClientState, removeWorktreeMutation],
+    [queryClient, removeDeletedThreadFromClientState, removeWorktreeMutation, t],
   );
 
   if (!active) return null;
 
   if (worktreesQuery.isLoading) {
-    return <WorktreesStatus>Loading managed worktrees...</WorktreesStatus>;
+    return <WorktreesStatus>{t("settings:loadingManagedWorktrees")}</WorktreesStatus>;
   }
   if (worktreesQuery.isError) {
     return (
       <WorktreesStatus error>
         {worktreesQuery.error instanceof Error
           ? worktreesQuery.error.message
-          : "Unable to load worktrees."}
+          : t("settings:unableToLoadWorktrees")}
       </WorktreesStatus>
     );
   }
   if (worktreesByWorkspaceRoot.length === 0) {
-    return <WorktreesStatus>No app-managed worktrees found yet.</WorktreesStatus>;
+    return <WorktreesStatus>{t("settings:noAppManagedWorktreesFoundYet")}</WorktreesStatus>;
   }
 
   return (
@@ -200,7 +193,7 @@ export function WorktreesSettingsPanel({ active }: { readonly active: boolean })
             <SettingsListRow
               key={worktree.path}
               align="start"
-              title="Worktree"
+              title={t("common:worktreeMode_worktree")}
               description={
                 <div className="space-y-2">
                   <div
@@ -209,8 +202,8 @@ export function WorktreesSettingsPanel({ active }: { readonly active: boolean })
                     {worktree.path}
                   </div>
                   <div className="space-y-1">
-                    <div className="text-[11px] font-medium text-muted-foreground">
-                      Conversations
+                    <div className="text-ui-sm font-medium text-muted-foreground">
+                      {t("settings:worktrees_conversations")}
                     </div>
                     {worktree.linkedThreads.length > 0 ? (
                       <div className="space-y-1">
@@ -228,7 +221,7 @@ export function WorktreesSettingsPanel({ active }: { readonly active: boolean })
                       </div>
                     ) : (
                       <div className={SETTINGS_CARD_ROW_DESCRIPTION_CLASS_NAME}>
-                        No conversations linked to this worktree.
+                        {t("settings:noConversationsLinkedToThisWorktree")}
                       </div>
                     )}
                   </div>
@@ -247,7 +240,7 @@ export function WorktreesSettingsPanel({ active }: { readonly active: boolean })
                       })
                     }
                   >
-                    Delete
+                    {t("computer:detail_delete")}
                   </Button>
                   {worktree.linkedThreads.length > 0 ? (
                     <p
@@ -256,7 +249,7 @@ export function WorktreesSettingsPanel({ active }: { readonly active: boolean })
                         "max-w-40 text-right",
                       )}
                     >
-                      Linked conversations exist. Deleting will ask for confirmation.
+                      {t("settings:linkedConversationsExistDeletingWillAskForConfirmation")}
                     </p>
                   ) : null}
                 </div>
@@ -270,17 +263,34 @@ export function WorktreesSettingsPanel({ active }: { readonly active: boolean })
 }
 
 export function ArchivedSettingsPanel({ active }: { readonly active: boolean }) {
+  const { t, formatLocale } = useTranslation();
+
   const removeDeletedThreadFromClientState = useStore(
     (store) => store.removeDeletedThreadFromClientState,
   );
   const threadShells = useStore(useMemo(() => createThreadShellsSelector(), []));
   const projects = useStore((store) => store.projects);
+  // Each row stands for its restore family; deleting it removes children first so a mid-flight failure cannot strand them.
+  const collectRowFamily = useCallback(
+    (threadId: ThreadId) =>
+      collectThreadFamilyDescendants(threadShells, threadId, wasArchivedWithCreator),
+    [threadShells],
+  );
   const archivedGroups = useMemo(() => {
-    // Subagent threads are archived and restored through their parent, so only
-    // top-level threads are listed here.
-    const archivedThreads = threadShells.filter(
-      (thread) => thread.archivedAt != null && (thread.parentThreadId ?? null) === null,
+    // A child whose parent is still active or missing is also a root, so legacy retention state stays recoverable.
+    const archivedThreadById = new Map(
+      threadShells
+        .filter((thread) => thread.archivedAt != null)
+        .map((thread) => [thread.id, thread] as const),
     );
+    const archivedThreads = threadShells.filter((thread) => {
+      if (thread.archivedAt == null) return false;
+      const parentThreadId = thread.parentThreadId ?? null;
+      if (parentThreadId !== null) return !archivedThreadById.has(parentThreadId);
+      const creatorId = isAgentCreatedChildThread(thread) ? thread.sourceThreadId : null;
+      const creator = creatorId ? archivedThreadById.get(creatorId) : undefined;
+      return creator === undefined || !wasArchivedWithCreator(thread, creator);
+    });
     const knownProjectIds = new Set(projects.map((project) => project.id));
     const groups: Array<{
       project: (typeof projects)[number] | null;
@@ -299,61 +309,176 @@ export function ArchivedSettingsPanel({ active }: { readonly active: boolean }) 
     }
     return groups.filter((group) => group.threads.length > 0);
   }, [projects, threadShells]);
+  const childThreadsByRowId = useMemo(
+    () =>
+      new Map(
+        archivedGroups.flatMap((group) =>
+          group.threads.map(
+            (thread) =>
+              [thread.id, collectRowFamily(thread.id).filter(isAgentCreatedChildThread)] as const,
+          ),
+        ),
+      ),
+    [archivedGroups, collectRowFamily],
+  );
+  const countRowThreads = useCallback(
+    (threads: ReadonlyArray<{ id: ThreadId }>) =>
+      threads.reduce(
+        (count, thread) => count + 1 + (childThreadsByRowId.get(thread.id)?.length ?? 0),
+        0,
+      ),
+    [childThreadsByRowId],
+  );
 
-  const unarchiveThread = useCallback(async (threadId: ThreadId) => {
-    const api = readNativeApi();
-    if (!api) return;
-    try {
-      await unarchiveThreadFromClient(api.orchestration, threadId);
-      toastManager.add({
-        type: "success",
-        title: "Thread restored",
-        description: "The thread has been moved back to the sidebar.",
-      });
-    } catch (error) {
-      toastManager.add({
-        type: "error",
-        title: "Could not restore thread",
-        description: error instanceof Error ? error.message : "Unable to restore the thread.",
-      });
-    }
-  }, []);
+  const [searchQuery, setSearchQuery] = useState("");
+  const trimmedSearchQuery = useDeferredValue(searchQuery).trim();
+  const isSearching = trimmedSearchQuery.length > 0;
+  const unknownProjectLabel = t("workspace:list_unknownProject");
+  const visibleArchivedGroups = useMemo(() => {
+    const needle = trimmedSearchQuery.toLowerCase();
+    if (needle.length === 0) return archivedGroups;
+    return archivedGroups.flatMap((group) => {
+      const groupTitle = group.project?.name ?? unknownProjectLabel;
+      if (groupTitle.toLowerCase().includes(needle)) return [group];
+      const threads = group.threads.filter((thread) =>
+        [thread, ...(childThreadsByRowId.get(thread.id) ?? [])].some((entry) =>
+          entry.title.toLowerCase().includes(needle),
+        ),
+      );
+      return threads.length > 0 ? [{ ...group, threads }] : [];
+    });
+  }, [archivedGroups, childThreadsByRowId, trimmedSearchQuery, unknownProjectLabel]);
+
+  const unarchiveThread = useCallback(
+    async (threadId: ThreadId) => {
+      const api = readNativeApi();
+      if (!api) return;
+      try {
+        await unarchiveThreadFromClient(api.orchestration, threadId);
+        toastManager.add({
+          type: "success",
+          title: t("settings:archived_threadRestored"),
+          description: t("settings:theThreadHasBeenMovedBackToTheSidebar"),
+        });
+      } catch (error) {
+        toastManager.add({
+          type: "error",
+          title: t("settings:archived_couldNotRestore"),
+          description:
+            error instanceof Error ? error.message : t("settings:toast_unableToRestoreThread"),
+        });
+      }
+    },
+    [t],
+  );
+
+  const collectSubtreeDeletionOrder = useCallback(
+    (threadId: ThreadId): ThreadId[] => [
+      ...collectRowFamily(threadId)
+        .map((thread) => thread.id)
+        .toReversed(),
+      threadId,
+    ],
+    [collectRowFamily],
+  );
 
   const deleteArchivedThread = useCallback(
     async (threadId: ThreadId, threadTitle: string) => {
       const api = readNativeApi();
       if (!api) return;
+      const childThreadCount = childThreadsByRowId.get(threadId)?.length ?? 0;
       const confirmed = await api.dialogs.confirm(
-        `Permanently delete "${threadTitle}"?\n\nThis will remove the thread and its conversation history forever.`,
+        childThreadCount > 0
+          ? t("settings:permanentlyDeleteThreadWithChildren", {
+              value0: threadTitle,
+              count: childThreadCount,
+            })
+          : t("settings:permanentlyDeleteThisWillRemoveTheThreadAndIts", { value0: threadTitle }),
       );
       if (!confirmed) return;
       try {
-        // Subagent threads are hidden from this list and unreachable without their
-        // parent, so deleting the parent removes the whole subtree. Children go
-        // first so a mid-flight failure cannot strand them without a parent entry.
-        const subagentThreadIds = collectSubagentDescendants(threadShells, threadId).map(
-          (thread) => thread.id,
-        );
         await deleteArchivedThreadsFromClient({
           api: api.orchestration,
-          threadIds: [...subagentThreadIds.toReversed(), threadId],
+          threadIds: collectSubtreeDeletionOrder(threadId),
           removeDeletedThreadFromClientState,
         });
         toastManager.add({
           type: "success",
-          title: "Thread deleted",
-          description: "The archived thread has been permanently removed.",
+          title: t("settings:archived_threadDeleted"),
+          description: t("settings:theArchivedThreadHasBeenPermanentlyRemoved"),
         });
       } catch (error) {
         toastManager.add({
           type: "error",
-          title: "Could not delete thread",
-          description: error instanceof Error ? error.message : "Unable to delete the thread.",
+          title: t("settings:archived_couldNotDelete"),
+          description:
+            error instanceof Error ? error.message : t("settings:unableToDeleteTheThread"),
         });
       }
     },
-    [removeDeletedThreadFromClientState, threadShells],
+    [childThreadsByRowId, collectSubtreeDeletionOrder, removeDeletedThreadFromClientState, t],
   );
+
+  const archivedThreadCount = archivedGroups.reduce(
+    (count, group) => count + countRowThreads(group.threads),
+    0,
+  );
+  const visibleArchivedThreadCount = visibleArchivedGroups.reduce(
+    (count, group) => count + countRowThreads(group.threads),
+    0,
+  );
+  const [isDeletingAll, setIsDeletingAll] = useState(false);
+  const deleteAllArchivedThreads = useCallback(async () => {
+    const api = readNativeApi();
+    if (!api) return;
+    const rootThreadIds = archivedGroups.flatMap((group) =>
+      group.threads.map((thread) => thread.id),
+    );
+    if (rootThreadIds.length === 0) return;
+    const confirmed = await api.dialogs.confirm(
+      t("settings:permanentlyDeleteAllArchivedThisWillRemoveThemAnd", {
+        value0: archivedThreadCount,
+        value1: pluralize(archivedThreadCount, "thread"),
+      }),
+    );
+    if (!confirmed) return;
+    setIsDeletingAll(true);
+    await settleAfter(
+      async () => {
+        try {
+          await deleteArchivedThreadsFromClient({
+            api: api.orchestration,
+            threadIds: rootThreadIds.flatMap(collectSubtreeDeletionOrder),
+            removeDeletedThreadFromClientState,
+          });
+          toastManager.add({
+            type: "success",
+            title: t("settings:archivedThreadsDeleted"),
+            description: t("settings:archivedPermanentlyRemoved", {
+              value0: archivedThreadCount,
+              value1: pluralize(archivedThreadCount, "thread was", "threads were"),
+            }),
+          });
+        } catch (error) {
+          toastManager.add({
+            type: "error",
+            title: t("settings:couldNotDeleteAllArchivedThreads"),
+            description:
+              error instanceof Error ? error.message : t("settings:unableToDeleteTheThreads"),
+          });
+        }
+      },
+      () => {
+        setIsDeletingAll(false);
+      },
+    );
+  }, [
+    archivedGroups,
+    archivedThreadCount,
+    collectSubtreeDeletionOrder,
+    removeDeletedThreadFromClientState,
+    t,
+  ]);
 
   const handleContextMenu = useCallback(
     async (threadId: ThreadId, threadTitle: string, position: { x: number; y: number }) => {
@@ -361,8 +486,8 @@ export function ArchivedSettingsPanel({ active }: { readonly active: boolean }) 
       if (!api) return;
       const clicked = await api.contextMenu.show(
         [
-          { id: "restore", label: "Restore" },
-          { id: "delete", label: "Delete", destructive: true },
+          { id: "restore", label: t("common:app_restore") },
+          { id: "delete", label: t("computer:detail_delete"), destructive: true },
         ],
         position,
       );
@@ -372,7 +497,7 @@ export function ArchivedSettingsPanel({ active }: { readonly active: boolean }) 
         await deleteArchivedThread(threadId, threadTitle);
       }
     },
-    [deleteArchivedThread, unarchiveThread],
+    [deleteArchivedThread, unarchiveThread, t],
   );
 
   if (!active) return null;
@@ -380,12 +505,14 @@ export function ArchivedSettingsPanel({ active }: { readonly active: boolean }) 
   if (archivedGroups.length === 0) {
     return (
       <SettingsEmptyState>
-        <div className="mx-auto mb-3 flex size-11 items-center justify-center rounded-full border border-border/70 bg-background/70 text-muted-foreground">
+        <div className="mx-auto mb-3 flex size-11 items-center justify-center rounded-full border border-border bg-background/70 text-muted-foreground">
           <ArchiveIcon className="size-5" />
         </div>
-        <div className="text-sm font-medium text-foreground">No archived threads</div>
-        <div className="mt-1 text-sm text-muted-foreground">
-          Archived threads will appear here and can be restored to the sidebar.
+        <div className="text-ui-lg font-medium text-foreground">
+          {t("settings:archived_noArchivedThreads")}
+        </div>
+        <div className="mt-1 text-ui leading-snug text-muted-foreground">
+          {t("settings:archivedThreadsWillAppearHereAndCanBeRestored")}
         </div>
       </SettingsEmptyState>
     );
@@ -393,43 +520,107 @@ export function ArchivedSettingsPanel({ active }: { readonly active: boolean }) 
 
   return (
     <div className="space-y-6">
-      {archivedGroups.map(({ project, threads }) => (
+      <div className="space-y-3">
+        <SearchInput
+          type="search"
+          nativeInput
+          placeholder={t("settings:searchArchivedThreads")}
+          aria-label={t("settings:searchArchivedThreads")}
+          value={searchQuery}
+          onChange={(event) => setSearchQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && searchQuery.length > 0) {
+              event.preventDefault();
+              event.stopPropagation();
+              setSearchQuery("");
+            }
+          }}
+        />
+        <div className="flex min-h-7 items-center justify-between gap-2 sm:min-h-6">
+          <span className="text-ui-sm text-muted-foreground">
+            {isSearching ? (
+              t("settings:archivedSearchMatches", {
+                matches: visibleArchivedThreadCount,
+                total: archivedThreadCount,
+                count: archivedThreadCount,
+              })
+            ) : (
+              <>
+                {archivedThreadCount} {t("workspace:archived")}{" "}
+                {pluralize(archivedThreadCount, "thread")}
+              </>
+            )}
+          </span>
+          {isSearching ? null : (
+            <Button
+              size="xs"
+              variant="destructive"
+              disabled={isDeletingAll}
+              onClick={() => void deleteAllArchivedThreads()}
+            >
+              {t("settings:deleteAll")}
+            </Button>
+          )}
+        </div>
+      </div>
+      {visibleArchivedGroups.length === 0 ? (
+        <SettingsEmptyState>
+          {t("settings:noArchivedThreadsMatchQuery", { query: trimmedSearchQuery })}
+        </SettingsEmptyState>
+      ) : null}
+      {visibleArchivedGroups.map(({ project, threads }) => (
         <SettingsSection
           key={project?.id ?? "unknown-project"}
-          title={project?.name ?? "Unknown project"}
+          translateTitle={false}
+          title={project?.name ?? unknownProjectLabel}
         >
-          {threads.map((thread) => (
-            <SettingsListRow
-              key={thread.id}
-              title={thread.title}
-              description={`Archived ${formatRelativeTime(thread.archivedAt ?? thread.createdAt)}`}
-              onContextMenu={(event) => {
-                event.preventDefault();
-                void handleContextMenu(thread.id, thread.title, {
-                  x: event.clientX,
-                  y: event.clientY,
-                });
-              }}
-              actions={
-                <>
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    onClick={() => void unarchiveThread(thread.id)}
-                  >
-                    Restore
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="destructive"
-                    onClick={() => void deleteArchivedThread(thread.id, thread.title)}
-                  >
-                    Delete
-                  </Button>
-                </>
-              }
-            />
-          ))}
+          {threads.map((thread) => {
+            const time = formatRelativeTime(
+              thread.archivedAt ?? thread.createdAt,
+              undefined,
+              formatLocale,
+            );
+            const childThreadCount = childThreadsByRowId.get(thread.id)?.length ?? 0;
+            return (
+              <SettingsListRow
+                key={thread.id}
+                title={thread.title}
+                description={
+                  childThreadCount > 0
+                    ? t("settings:archivedRelativeTimeWithChildren", {
+                        time,
+                        count: childThreadCount,
+                      })
+                    : t("settings:archivedRelativeTime", { time })
+                }
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  void handleContextMenu(thread.id, thread.title, {
+                    x: event.clientX,
+                    y: event.clientY,
+                  });
+                }}
+                actions={
+                  <>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() => void unarchiveThread(thread.id)}
+                    >
+                      {t("common:app_restore")}
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="destructive"
+                      onClick={() => void deleteArchivedThread(thread.id, thread.title)}
+                    >
+                      {t("computer:detail_delete")}
+                    </Button>
+                  </>
+                }
+              />
+            );
+          })}
         </SettingsSection>
       ))}
     </div>

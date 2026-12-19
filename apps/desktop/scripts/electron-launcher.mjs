@@ -1,46 +1,79 @@
-// This file mostly exists because we want dev mode to say "Synara (Dev)" instead of "electron"
-
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   copyFileSync,
-  cpSync,
   existsSync,
   mkdirSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { resolveSynaraDesktopFlavor, synaraDesktopIdentity } from "@synara/shared/desktopIdentity";
-import { dirname, join, resolve } from "node:path";
+import { TCC_SERVICE_NAMES } from "@synara/shared/computerGrants";
+import {
+  resolveSynaraDesktopFlavor,
+  synaraDesktopIdentity,
+  synaraSourceDesktopIdentity,
+} from "@synara/shared/desktopIdentity";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  MAC_ICON_ASSET_NAME,
+  macIconActoolArguments,
+} from "../../../scripts/lib/mac-icon-catalog.ts";
+import { createSourceDesktopEnvironment } from "./source-desktop-launch.mjs";
 
-const isDevelopment = Boolean(process.env.VITE_DEV_SERVER_URL);
 const desktopFlavor = resolveSynaraDesktopFlavor({
-  isDevelopment,
+  isDevelopment: true,
   requestedFlavor: process.env.SYNARA_DESKTOP_FLAVOR,
 });
-const desktopIdentity = synaraDesktopIdentity(desktopFlavor);
+const desktopIdentity = synaraSourceDesktopIdentity(synaraDesktopIdentity(desktopFlavor));
 const APP_DISPLAY_NAME = desktopIdentity.displayName;
 const APP_BUNDLE_ID = desktopIdentity.bundleId;
-const LAUNCHER_VERSION = 2;
+const LAUNCHER_VERSION = 9;
 const MICROPHONE_USAGE_DESCRIPTION =
-  "Synara needs microphone access so you can record voice notes and transcribe them into the chat composer.";
+  "Synara needs microphone access so you can record voice notes and transcribe them into the chat composer, and, if you turn it on, to move the chat message trail with your voice.";
+const AUDIO_CAPTURE_USAGE_DESCRIPTION =
+  "Synara reads how loud your Mac's audio is to animate the chat message trail. The audio itself is never recorded.";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const desktopDir = resolve(__dirname, "..");
+const bootstrapPath = join(__dirname, "source-desktop-bootstrap.cjs");
 
-function setPlistString(plistPath, key, value) {
-  const replaceResult = spawnSync("plutil", ["-replace", key, "-string", value, plistPath], {
+export function configureMacLauncher(electronPath, environment = process.env) {
+  const bundle = resolve(electronPath, "../../..");
+  const configurationPath = join(dirname(bundle), `${basename(bundle)}.launch.json`);
+  const sourceEnvironment = createSourceDesktopEnvironment({ environment });
+  const configuration = Object.fromEntries(
+    [
+      "SYNARA_HOME",
+      "SYNARA_REMOTE_HOME",
+      "SYNARA_DESKTOP_FLAVOR",
+      "SYNARA_SOURCE_DESKTOP_BUILD_MARKER",
+      "VITE_DEV_SERVER_URL",
+    ].flatMap((name) =>
+      sourceEnvironment[name] === undefined ? [] : [[name, sourceEnvironment[name]]],
+    ),
+  );
+  // Mutable launch settings stay outside the signed bundle so changing a port or home does not invalidate granted permissions.
+  const temporaryPath = `${configurationPath}.${process.pid}.tmp`;
+  writeFileSync(temporaryPath, JSON.stringify(configuration), { mode: 0o600 });
+  renameSync(temporaryPath, configurationPath);
+}
+
+function setPlistString(plistPath, key, value, runCommand) {
+  const replaceResult = runCommand("plutil", ["-replace", key, "-string", value, plistPath], {
     encoding: "utf8",
   });
   if (replaceResult.status === 0) {
     return;
   }
 
-  const insertResult = spawnSync("plutil", ["-insert", key, "-string", value, plistPath], {
+  const insertResult = runCommand("plutil", ["-insert", key, "-string", value, plistPath], {
     encoding: "utf8",
   });
   if (insertResult.status === 0) {
@@ -51,20 +84,117 @@ function setPlistString(plistPath, key, value) {
   throw new Error(`Failed to update plist key "${key}" at ${plistPath}: ${details}`.trim());
 }
 
-function patchMainBundleInfoPlist(appBundlePath, iconPath) {
+const LSREGISTER_PATH =
+  "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister";
+
+// macOS caches bundle icons by identifier, so a rebuilt runtime keeps the old icon until Launch Services re-reads it; best effort.
+function refreshLaunchServicesRegistration(appBundlePath, runCommand) {
+  if (!existsSync(LSREGISTER_PATH)) {
+    return;
+  }
+  runCommand(LSREGISTER_PATH, ["-u", appBundlePath], { encoding: "utf8" });
+  // Unregistering is not enough on its own: IconServices keeps serving the
+  // cached artwork until the bundle's own modification date moves forward.
+  try {
+    const now = new Date();
+    utimesSync(appBundlePath, now, now);
+  } catch {}
+  const result = runCommand(LSREGISTER_PATH, ["-f", "-R", appBundlePath], { encoding: "utf8" });
+  if (result.status !== 0) {
+    const details = [result.error?.message, result.stderr].filter(Boolean).join("\n").trim();
+    console.warn(
+      `[desktop] Failed to refresh the Launch Services registration for ${appBundlePath}; the dock may keep showing the previous icon.${
+        details ? ` ${details}` : ""
+      }`,
+    );
+  }
+}
+
+function latestMtimeMs(entryPath) {
+  const entryStat = statSync(entryPath);
+  if (!entryStat.isDirectory()) {
+    return entryStat.mtimeMs;
+  }
+  let latest = entryStat.mtimeMs;
+  for (const child of readdirSync(entryPath)) {
+    latest = Math.max(latest, latestMtimeMs(join(entryPath, child)));
+  }
+  return latest;
+}
+
+// macOS 26 renders Liquid Glass only from a compiled Icon Composer asset; actool is optional so a machine without it keeps the flat icon.
+function compileGlassAppIcon(appBundlePath, iconComposerPath, scratchDir, runCommand) {
+  const resourcesDir = join(appBundlePath, "Contents", "Resources");
+  const partialPlistPath = join(scratchDir, "icon-partial.plist");
+  const result = runCommand(
+    "xcrun",
+    macIconActoolArguments(iconComposerPath, resourcesDir, partialPlistPath),
+    { encoding: "utf8" },
+  );
+  rmSync(partialPlistPath, { force: true });
+
+  if (result.status !== 0 || !existsSync(join(resourcesDir, "Assets.car"))) {
+    const details = [result.error?.message, result.stderr].filter(Boolean).join("\n").trim();
+    console.warn(
+      `[desktop] Skipping the Liquid Glass app icon; actool did not produce an asset catalog.${
+        details ? ` ${details}` : ""
+      }`,
+    );
+    return false;
+  }
+
+  setPlistString(
+    join(appBundlePath, "Contents", "Info.plist"),
+    "CFBundleIconName",
+    MAC_ICON_ASSET_NAME,
+    runCommand,
+  );
+  return true;
+}
+
+function patchMainBundleInfoPlist(appBundlePath, iconPath, runCommand) {
   const infoPlistPath = join(appBundlePath, "Contents", "Info.plist");
-  setPlistString(infoPlistPath, "CFBundleDisplayName", APP_DISPLAY_NAME);
-  setPlistString(infoPlistPath, "CFBundleName", APP_DISPLAY_NAME);
-  setPlistString(infoPlistPath, "CFBundleIdentifier", APP_BUNDLE_ID);
-  setPlistString(infoPlistPath, "CFBundleIconFile", "icon.icns");
-  setPlistString(infoPlistPath, "NSMicrophoneUsageDescription", MICROPHONE_USAGE_DESCRIPTION);
+  setPlistString(infoPlistPath, "CFBundleDisplayName", APP_DISPLAY_NAME, runCommand);
+  setPlistString(infoPlistPath, "CFBundleName", APP_DISPLAY_NAME, runCommand);
+  setPlistString(infoPlistPath, "CFBundleIdentifier", APP_BUNDLE_ID, runCommand);
+  setPlistString(infoPlistPath, "CFBundleIconFile", "icon.icns", runCommand);
+  setPlistString(
+    infoPlistPath,
+    "NSMicrophoneUsageDescription",
+    MICROPHONE_USAGE_DESCRIPTION,
+    runCommand,
+  );
+  setPlistString(
+    infoPlistPath,
+    "NSAudioCaptureUsageDescription",
+    AUDIO_CAPTURE_USAGE_DESCRIPTION,
+    runCommand,
+  );
+  setPlistString(
+    infoPlistPath,
+    "NSScreenCaptureUsageDescription",
+    "Synara captures the windows you authorize for Computer use.",
+    runCommand,
+  );
+  setPlistString(
+    infoPlistPath,
+    "NSAccessibilityUsageDescription",
+    "Synara controls the windows you authorize for Computer use.",
+    runCommand,
+  );
+  setPlistString(
+    infoPlistPath,
+    "NSLocalNetworkUsageDescription",
+    "Synara connects to the browsers it drives on this Mac so agents can browse in the background.",
+    runCommand,
+  );
 
   const resourcesDir = join(appBundlePath, "Contents", "Resources");
   copyFileSync(iconPath, join(resourcesDir, "icon.icns"));
   copyFileSync(iconPath, join(resourcesDir, "electron.icns"));
 }
 
-function patchHelperBundleInfoPlists(appBundlePath) {
+function patchHelperBundleInfoPlists(appBundlePath, runCommand) {
   const frameworksDir = join(appBundlePath, "Contents", "Frameworks");
   if (!existsSync(frameworksDir)) {
     return;
@@ -92,9 +222,9 @@ function patchHelperBundleInfoPlists(appBundlePath) {
       ? `${APP_BUNDLE_ID}.helper.${helperIdSuffix}`
       : `${APP_BUNDLE_ID}.helper`;
 
-    setPlistString(helperPlistPath, "CFBundleDisplayName", helperName);
-    setPlistString(helperPlistPath, "CFBundleName", helperName);
-    setPlistString(helperPlistPath, "CFBundleIdentifier", helperBundleId);
+    setPlistString(helperPlistPath, "CFBundleDisplayName", helperName, runCommand);
+    setPlistString(helperPlistPath, "CFBundleName", helperName, runCommand);
+    setPlistString(helperPlistPath, "CFBundleIdentifier", helperBundleId, runCommand);
   }
 }
 
@@ -106,13 +236,88 @@ function readJson(path) {
   }
 }
 
-function buildMacLauncher(electronBinaryPath) {
+export function copyMacAppBundle(sourceAppBundlePath, targetAppBundlePath, runCommand = spawnSync) {
+  const copyResult = runCommand("ditto", [sourceAppBundlePath, targetAppBundlePath], {
+    encoding: "utf8",
+  });
+  if (copyResult.error) {
+    throw new Error(
+      `Failed to copy macOS Electron app bundle from ${sourceAppBundlePath} to ${targetAppBundlePath}: ${copyResult.error.message}`,
+      { cause: copyResult.error },
+    );
+  }
+  if (copyResult.status !== 0) {
+    const details = [copyResult.stderr, copyResult.stdout].filter(Boolean).join("\n").trim();
+    throw new Error(
+      `Failed to copy macOS Electron app bundle from ${sourceAppBundlePath} to ${targetAppBundlePath} (ditto exit ${copyResult.status}): ${details}`.trim(),
+    );
+  }
+}
+
+function signMacLauncherBundle(appBundlePath, runCommand) {
+  for (const [action, arguments_] of [
+    ["sign", ["--force", "--deep", "--sign", "-", "--timestamp=none"]],
+    ["verify", ["--verify", "--deep", "--strict"]],
+  ]) {
+    const result = runCommand("/usr/bin/codesign", [...arguments_, appBundlePath], {
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    if (result.error || result.status !== 0) {
+      const details = [result.error?.message, result.stderr, result.stdout]
+        .filter(Boolean)
+        .join("\n")
+        .trim();
+      throw new Error(
+        `Failed to ${action} the generated Synara launcher at ${appBundlePath} (codesign exit ${result.status}). Check the codesign error and retry; the invalid bundle will not be launched. ${details}`.trim(),
+        result.error ? { cause: result.error } : undefined,
+      );
+    }
+  }
+}
+
+function readCdhash(appBundlePath, runCommand) {
+  const result = runCommand("/usr/bin/codesign", ["--display", "--verbose=3", appBundlePath], {
+    encoding: "utf8",
+    timeout: 60_000,
+  });
+  if (result.error || result.status !== 0) return null;
+  return (
+    /^CDHash=([0-9a-f]+)$/m.exec(`${result.stderr ?? ""}\n${result.stdout ?? ""}`)?.[1] ?? null
+  );
+}
+
+// macOS pins ad-hoc privacy grants to the cdhash; re-signing leaves dead rows that never match, so clear this flavor's rows.
+function resetStalePrivacyGrants(runCommand) {
+  for (const service of Object.values(TCC_SERVICE_NAMES)) {
+    const result = runCommand("/usr/bin/tccutil", ["reset", service, APP_BUNDLE_ID], {
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    if (result.error || result.status !== 0) {
+      console.warn(
+        `[electron-launcher] Could not clear the stale ${service} grant for ${APP_BUNDLE_ID}. Remove ${APP_DISPLAY_NAME} from System Settings › Privacy & Security › ${service} and add it again.`,
+      );
+    }
+  }
+  console.warn(
+    `[electron-launcher] ${APP_DISPLAY_NAME} was re-signed, so its old macOS privacy grants were cleared. Grant Accessibility, Screen Recording and Input Monitoring again.`,
+  );
+}
+
+export function buildMacLauncher(
+  electronBinaryPath,
+  { desktopDirectory = desktopDir, runCommand = spawnSync } = {},
+) {
   const sourceAppBundlePath = resolve(electronBinaryPath, "../../..");
-  const runtimeDir = join(desktopDir, ".electron-runtime");
+  const runtimeDir = join(desktopDirectory, ".electron-runtime");
   const targetAppBundlePath = join(runtimeDir, `${APP_DISPLAY_NAME}.app`);
   const targetBinaryPath = join(targetAppBundlePath, "Contents", "MacOS", "Electron");
-  const iconPath = join(desktopDir, "resources", "icon.icns");
+  const iconPath = join(desktopDirectory, "resources", "icon.icns");
+  const iconComposerPath = resolve(desktopDirectory, "../../assets/prod/Synara.icon");
+  const hasIconComposerSource = existsSync(iconComposerPath);
   const metadataPath = join(runtimeDir, "metadata.json");
+  const desktopPackage = JSON.parse(readFileSync(join(desktopDirectory, "package.json"), "utf8"));
 
   mkdirSync(runtimeDir, { recursive: true });
 
@@ -121,6 +326,9 @@ function buildMacLauncher(electronBinaryPath) {
     sourceAppBundlePath,
     sourceAppMtimeMs: statSync(sourceAppBundlePath).mtimeMs,
     iconMtimeMs: statSync(iconPath).mtimeMs,
+    bootstrapHash: createHash("sha256").update(readFileSync(bootstrapPath)).digest("hex"),
+    appVersion: desktopPackage.version,
+    iconComposerMtimeMs: hasIconComposerSource ? latestMtimeMs(iconComposerPath) : null,
   };
 
   const currentMetadata = readJson(metadataPath);
@@ -132,10 +340,30 @@ function buildMacLauncher(electronBinaryPath) {
     return targetBinaryPath;
   }
 
+  const previousCdhash = existsSync(targetBinaryPath)
+    ? readCdhash(targetAppBundlePath, runCommand)
+    : null;
+  rmSync(metadataPath, { force: true });
   rmSync(targetAppBundlePath, { recursive: true, force: true });
-  cpSync(sourceAppBundlePath, targetAppBundlePath, { recursive: true });
-  patchMainBundleInfoPlist(targetAppBundlePath, iconPath);
-  patchHelperBundleInfoPlists(targetAppBundlePath);
+  copyMacAppBundle(sourceAppBundlePath, targetAppBundlePath, runCommand);
+  patchMainBundleInfoPlist(targetAppBundlePath, iconPath, runCommand);
+  if (hasIconComposerSource) {
+    compileGlassAppIcon(targetAppBundlePath, iconComposerPath, runtimeDir, runCommand);
+  }
+  patchHelperBundleInfoPlists(targetAppBundlePath, runCommand);
+  const applicationDirectory = join(targetAppBundlePath, "Contents", "Resources", "app");
+  mkdirSync(applicationDirectory, { recursive: true });
+  writeFileSync(
+    join(applicationDirectory, "package.json"),
+    JSON.stringify({ name: APP_DISPLAY_NAME, version: desktopPackage.version, main: "main.cjs" }),
+  );
+  copyFileSync(bootstrapPath, join(applicationDirectory, "main.cjs"));
+  // Plist/icon changes invalidate Electron's signature; sign once per rebuild so launches keep a stable TCC identity.
+  signMacLauncherBundle(targetAppBundlePath, runCommand);
+  if (previousCdhash && readCdhash(targetAppBundlePath, runCommand) !== previousCdhash) {
+    resetStalePrivacyGrants(runCommand);
+  }
+  refreshLaunchServicesRegistration(targetAppBundlePath, runCommand);
   writeFileSync(metadataPath, `${JSON.stringify(expectedMetadata, null, 2)}\n`);
 
   return targetBinaryPath;

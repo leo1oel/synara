@@ -1,11 +1,7 @@
-// FILE: useKanbanTaskComposerEditor.ts
-// Purpose: Handles kanban task composer insertion, cursor, and menu key behavior.
-// Layer: Kanban UI hook
-// Exports: useKanbanTaskComposerEditor
-
 import type {
   ModelSlug,
   ProviderInteractionMode,
+  ProviderInstanceId,
   ProviderKind,
   ProviderMentionReference,
   ProviderSkillReference,
@@ -21,6 +17,7 @@ import {
   detectComposerTrigger,
   expandCollapsedComposerCursor,
   replaceTextRange,
+  type ComposerCommandKey,
   type ComposerTrigger,
 } from "~/composer-logic";
 import {
@@ -58,7 +55,11 @@ interface UseKanbanTaskComposerEditorInput {
   readonly composerMentions: readonly ProviderMentionReference[];
   readonly scratchThreadId: ThreadId;
   readonly selectedProvider: ProviderKind;
-  readonly handleProviderModelChange: (provider: ProviderKind, model: ModelSlug) => void;
+  readonly handleProviderModelChange: (
+    provider: ProviderKind,
+    model: ModelSlug,
+    instanceId?: ProviderInstanceId,
+  ) => void;
   readonly setInteractionMode: Dispatch<SetStateAction<ProviderInteractionMode>>;
   readonly onCreate: () => void;
 }
@@ -279,7 +280,7 @@ export function useKanbanTaskComposerEditor(input: UseKanbanTaskComposerEditorIn
       return;
     }
     if (item.type === "model") {
-      handleProviderModelChange(item.provider, item.model);
+      handleProviderModelChange(item.provider, item.model, item.instanceId);
       applyComposerTriggerReplacement({ snapshot, trigger, base: "" });
       return;
     }
@@ -299,8 +300,8 @@ export function useKanbanTaskComposerEditor(input: UseKanbanTaskComposerEditorIn
         setComposerTrigger(null);
         return;
       }
-      if (item.command === "plan" || item.command === "default") {
-        setInteractionMode(item.command === "plan" ? "plan" : "default");
+      if (item.command === "plan" || item.command === "debug" || item.command === "default") {
+        setInteractionMode(item.command);
         applyComposerTriggerReplacement({ snapshot, trigger, base: "" });
       }
     }
@@ -343,10 +344,7 @@ export function useKanbanTaskComposerEditor(input: UseKanbanTaskComposerEditorIn
     setComposerHighlightedItemId(composerMenuItems[nextIndex]?.id ?? null);
   };
 
-  const onComposerCommandKey = (
-    key: "ArrowDown" | "ArrowUp" | "Enter" | "Tab" | "Slash",
-    event: KeyboardEvent,
-  ) => {
+  const onComposerCommandKey = (key: ComposerCommandKey, event: KeyboardEvent) => {
     if (key === "Tab" && event.shiftKey) {
       setInteractionMode((current) => (current === "plan" ? "default" : "plan"));
       return true;

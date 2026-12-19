@@ -1,0 +1,734 @@
+import { NumberField as NumberFieldPrimitive } from "@base-ui/react/number-field";
+import {
+  closestCenter,
+  DndContext,
+  PointerSensor,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from "@dnd-kit/core";
+import { restrictToVerticalAxis } from "@dnd-kit/modifiers";
+import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useTranslation } from "~/i18n";
+import {
+  DragDropVerticalIcon,
+  MinusSignIcon,
+  PlusSignIcon,
+  ScrubCursorIcon,
+  type LucideIcon,
+} from "~/lib/icons";
+import { cn } from "~/lib/utils";
+import { SIDEBAR_SECTION_LABEL_TONE_CLASS_NAME } from "~/sidebarRowStyles";
+import { ComposerPickerSelectPopup } from "../../chat/ComposerPickerMenuPopup";
+import { SegmentedPicker } from "../../SegmentedPicker";
+import { Button } from "../../ui/button";
+import { Checkbox } from "../../ui/checkbox";
+import { DisclosureChevron } from "../../ui/DisclosureChevron";
+import { DisclosureRegion } from "../../ui/DisclosureRegion";
+import { IconButton } from "../../ui/icon-button";
+import { inputControlClassName } from "../../ui/input";
+import { Select, SelectItem, SelectTrigger, SelectValue } from "../../ui/select";
+import { Toggle } from "../../ui/toggle";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../../ui/tooltip";
+import { TREE_SECTION_LABEL_CLASS_NAME } from "../../ui/TreeRow";
+import { clamp, formatNumber, largeStepFor, parseCssInput, type CssInput } from "./inspectorValues";
+
+export const INSPECTOR_FIELD_CLASS_NAME = cn(
+  inputControlClassName("xs", { filled: true }),
+  "min-w-0 gap-1 px-1.5",
+  "data-active:border-[color:var(--color-border-heavy)] data-popup-open:border-[color:var(--color-border-heavy)]",
+  "data-disabled:pointer-events-none data-disabled:opacity-64",
+);
+
+export const INSPECTOR_INPUT_CLASS_NAME =
+  "font-system-ui h-full w-full min-w-0 bg-transparent tabular-nums outline-none placeholder:text-[var(--color-text-foreground-tertiary)] disabled:cursor-default";
+
+const NUDGE_COMMIT_DELAY_MS = 350;
+
+export function InspectorSection({
+  title,
+  empty = false,
+  disabled = false,
+  collapsible = false,
+  onAdd,
+  headerAction,
+  headerMenu,
+  children,
+}: {
+  title: string;
+  headerAction?: ReactNode;
+  headerMenu?: ReactNode;
+  empty?: boolean;
+  disabled?: boolean;
+  collapsible?: boolean;
+  onAdd?: (() => void) | undefined;
+  children?: ReactNode;
+}) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(true);
+  const canAdd = empty && onAdd && !disabled;
+  const body =
+    !empty && children ? (
+      <div className="flex flex-col gap-2 px-3 pt-1 pb-3">{children}</div>
+    ) : null;
+  const titleClassName = cn(
+    TREE_SECTION_LABEL_CLASS_NAME,
+    "transition-colors",
+    canAdd && "group-hover/section:text-foreground",
+  );
+  return (
+    <section
+      data-canvas-section=""
+      data-dimmed={empty ? "" : undefined}
+      className="group/section border-b border-border text-foreground"
+    >
+      <header className="flex h-8 items-center gap-2 px-3">
+        {collapsible && !empty ? (
+          <button
+            type="button"
+            aria-expanded={open}
+            className="flex h-full min-w-0 flex-1 items-center gap-1 text-start outline-none focus-visible:underline"
+            onClick={() => setOpen((value) => !value)}
+          >
+            <span className={cn("truncate pb-px", titleClassName)}>{title}</span>
+            <DisclosureChevron
+              open={open}
+              className={cn("size-3", SIDEBAR_SECTION_LABEL_TONE_CLASS_NAME)}
+            />
+          </button>
+        ) : canAdd ? (
+          <button
+            type="button"
+            className={cn(
+              "h-full min-w-0 flex-1 truncate pb-px text-start outline-none focus-visible:underline",
+              titleClassName,
+            )}
+            onClick={onAdd}
+          >
+            {title}
+          </button>
+        ) : (
+          <h3 className={cn("min-w-0 flex-1 truncate pb-px", titleClassName)}>{title}</h3>
+        )}
+        {headerMenu}
+        {canAdd ? (
+          <IconButton
+            label={t("workspace:canvasInspectorAdd", { name: title })}
+            tooltip={t("workspace:canvasInspectorAdd", { name: title })}
+            className="-me-1"
+            onClick={onAdd}
+          >
+            <PlusSignIcon />
+          </IconButton>
+        ) : null}
+        {!empty && !disabled ? headerAction : null}
+      </header>
+      {collapsible && body ? <DisclosureRegion open={open}>{body}</DisclosureRegion> : body}
+    </section>
+  );
+}
+
+export function InspectorExpand({
+  open,
+  dense = false,
+  children,
+}: {
+  open: boolean;
+  dense?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <DisclosureRegion
+      open={open}
+      contentClassName={cn("flex flex-col", dense ? "gap-1.5 pt-1.5" : "gap-2 pt-2")}
+    >
+      {children}
+    </DisclosureRegion>
+  );
+}
+
+export function InspectorRow({
+  label,
+  children,
+  columns = 2,
+  dense = false,
+  trailing,
+}: {
+  label?: string | undefined;
+  children: ReactNode;
+  columns?: 1 | 2 | 3;
+  dense?: boolean;
+  trailing?: ReactNode;
+}) {
+  const fields = (
+    <div className="flex min-w-0 flex-1 items-center gap-1">
+      <div
+        className={cn(
+          "grid min-w-0 flex-1",
+          dense ? "gap-1.5" : "gap-2",
+          columns === 3 ? "grid-cols-3" : columns === 2 ? "grid-cols-2" : "grid-cols-1",
+        )}
+      >
+        {children}
+      </div>
+      {trailing}
+    </div>
+  );
+  if (label === undefined) return fields;
+  return (
+    <div className="flex min-w-0 items-center gap-2">
+      <span className="w-16 shrink-0 truncate text-ui-sm text-muted-foreground">{label}</span>
+      {fields}
+    </div>
+  );
+}
+
+export function InspectorPropertyRow({
+  children,
+  active = false,
+  disabled = false,
+  removeLabel,
+  onRemove,
+  className,
+}: {
+  children: ReactNode;
+  active?: boolean;
+  disabled?: boolean;
+  removeLabel?: string | undefined;
+  onRemove?: (() => void) | undefined;
+  className?: string;
+}) {
+  return (
+    <div className="flex min-w-0 items-center gap-2">
+      <div
+        className={cn(INSPECTOR_FIELD_CLASS_NAME, "flex-1 gap-2 ps-1", className)}
+        data-active={active ? "" : undefined}
+        data-disabled={disabled ? "" : undefined}
+      >
+        {children}
+      </div>
+      {onRemove && removeLabel && !disabled ? (
+        <IconButton label={removeLabel} tooltip={removeLabel} className="-mx-1" onClick={onRemove}>
+          <MinusSignIcon />
+        </IconButton>
+      ) : null}
+    </div>
+  );
+}
+
+export function InspectorMixedRow({
+  label,
+  disabled = false,
+  onReplace,
+}: {
+  label: string;
+  disabled?: boolean;
+  onReplace: () => void;
+}) {
+  return (
+    <Button
+      variant="ghost"
+      size="xs"
+      disabled={disabled}
+      className="w-full justify-start"
+      onClick={onReplace}
+    >
+      <span className="truncate">{label}</span>
+    </Button>
+  );
+}
+
+export function InspectorActionRow({
+  label,
+  hint,
+  disabled = false,
+  onClick,
+}: {
+  label: string;
+  hint?: string | undefined;
+  disabled?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <Button variant="subtle" size="xs" disabled={disabled} className="w-full" onClick={onClick}>
+      <span className="truncate">{label}</span>
+      {hint ? <span className="shrink-0 font-normal text-muted-foreground">{hint}</span> : null}
+    </Button>
+  );
+}
+
+export function InspectorSubheader({
+  title,
+  dimmed = false,
+  children,
+}: {
+  title: string;
+  dimmed?: boolean;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="flex h-6 min-w-0 items-center gap-2">
+      <h4
+        className={cn(
+          "min-w-0 flex-1 truncate text-ui-xs font-normal",
+          SIDEBAR_SECTION_LABEL_TONE_CLASS_NAME,
+          dimmed && "opacity-70",
+        )}
+      >
+        {title}
+      </h4>
+      {children}
+    </div>
+  );
+}
+
+export function InspectorSortableList({
+  ids,
+  reorderLabel,
+  disabled = false,
+  onReorder,
+  children,
+}: {
+  ids: readonly string[];
+  reorderLabel: (index: number) => string;
+  disabled?: boolean;
+  onReorder: (from: number, to: number) => void;
+  children: (index: number) => ReactNode;
+}) {
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }));
+  const sortable = ids.length > 1 && !disabled;
+  const handleDragEnd = (event: DragEndEvent) => {
+    const { active, over } = event;
+    if (!over || active.id === over.id) return;
+    const from = ids.indexOf(String(active.id));
+    const to = ids.indexOf(String(over.id));
+    if (from >= 0 && to >= 0) onReorder(from, to);
+  };
+  return (
+    <DndContext
+      sensors={sensors}
+      collisionDetection={closestCenter}
+      modifiers={[restrictToVerticalAxis]}
+      onDragEnd={handleDragEnd}
+    >
+      <SortableContext items={[...ids]} strategy={verticalListSortingStrategy}>
+        <ul className="flex min-w-0 flex-col gap-1.5">
+          {ids.map((id, index) => (
+            <SortableRow key={id} id={id} sortable={sortable} handleLabel={reorderLabel(index)}>
+              {children(index)}
+            </SortableRow>
+          ))}
+        </ul>
+      </SortableContext>
+    </DndContext>
+  );
+}
+
+function SortableRow({
+  id,
+  sortable,
+  handleLabel,
+  children,
+}: {
+  id: string;
+  sortable: boolean;
+  handleLabel: string;
+  children: ReactNode;
+}) {
+  const {
+    attributes,
+    listeners,
+    setActivatorNodeRef,
+    setNodeRef,
+    transform,
+    transition,
+    isDragging,
+  } = useSortable({ id, disabled: !sortable });
+  return (
+    <li
+      ref={setNodeRef}
+      style={{ transform: CSS.Translate.toString(transform), transition }}
+      className={cn("group/sortable relative min-w-0 list-none", isDragging && "z-20 opacity-80")}
+    >
+      {sortable ? (
+        <button
+          type="button"
+          ref={setActivatorNodeRef}
+          aria-label={handleLabel}
+          className="absolute inset-y-0 -start-3 flex w-3 cursor-grab touch-none items-center justify-center text-muted-foreground opacity-0 outline-none transition-opacity group-hover/sortable:opacity-100 focus-visible:opacity-100 active:cursor-grabbing"
+          {...attributes}
+          {...listeners}
+        >
+          <DragDropVerticalIcon className="size-3" strokeWidth={2} />
+        </button>
+      ) : null}
+      {children}
+    </li>
+  );
+}
+
+export type InspectorNumberFieldProps = {
+  label?: ReactNode;
+  suffix?: ReactNode;
+  trailing?: ReactNode;
+  ariaLabel: string;
+  value: number | null;
+  text?: string | undefined;
+  mixed?: boolean;
+  unit?: string;
+  min?: number;
+  max?: number;
+  step?: number;
+  largeStep?: number;
+  disabled?: boolean;
+  bare?: boolean;
+  className?: string;
+  inputClassName?: string;
+  onPreview?: ((value: number) => void) | undefined;
+  onCommit: (input: CssInput) => void;
+};
+
+/** Typing accepts units, keywords and arithmetic that Base UI's numeric input rejects, so its text handlers are bypassed. */
+export function InspectorNumberField({
+  label,
+  suffix,
+  trailing,
+  ariaLabel,
+  value,
+  text,
+  mixed = false,
+  unit = "px",
+  min = -100_000,
+  max = 100_000,
+  step = 1,
+  largeStep = largeStepFor(step),
+  disabled = false,
+  bare = false,
+  className,
+  inputClassName,
+  onPreview,
+  onCommit,
+}: InspectorNumberFieldProps) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const [nudged, setNudged] = useState<number | null>(null);
+  const pending = useRef<number | null>(null);
+  const timer = useRef<number | null>(null);
+  const scrubbed = useRef(false);
+  /** Escape discards the draft; the blur it causes must not commit it. */
+  const discardOnBlur = useRef(false);
+  const latestCommit = useRef(onCommit);
+  const latestUnit = useRef(unit);
+  useEffect(() => {
+    latestCommit.current = onCommit;
+    latestUnit.current = unit;
+  });
+
+  const flush = () => {
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    timer.current = null;
+    const next = pending.current;
+    pending.current = null;
+    if (next !== null)
+      latestCommit.current({ kind: "length", value: next, unit: latestUnit.current });
+  };
+  useEffect(() => () => flush(), []);
+
+  useEffect(() => {
+    if (pending.current === null) setNudged(null);
+  }, [value]);
+
+  const shown =
+    draft ??
+    (nudged !== null
+      ? formatNumber(nudged)
+      : mixed
+        ? ""
+        : (text ?? (value === null ? "" : formatNumber(value))));
+
+  const commitDraft = () => {
+    if (draft === null) return;
+    const parsed = parseCssInput(draft, unit);
+    setDraft(null);
+    if (parsed) onCommit(parsed);
+  };
+
+  const nudge = (direction: 1 | -1, amount: number) => {
+    const typed = draft === null ? null : parseCssInput(draft, unit);
+    const base = typed?.kind === "length" ? typed.value : (pending.current ?? nudged ?? value ?? 0);
+    const next = clamp(Number(formatNumber(base + direction * amount)), min, max);
+    setDraft(null);
+    setNudged(next);
+    onPreview?.(next);
+    pending.current = next;
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(flush, NUDGE_COMMIT_DELAY_MS);
+  };
+
+  return (
+    <NumberFieldPrimitive.Root
+      value={nudged ?? value}
+      min={min}
+      max={max}
+      step={step}
+      largeStep={largeStep}
+      smallStep={0.1}
+      disabled={disabled}
+      onValueChange={(next, details) => {
+        if (details.reason !== "scrub" || next === null) return;
+        scrubbed.current = true;
+        setNudged(next);
+        onPreview?.(next);
+      }}
+      onValueCommitted={(next, details) => {
+        if (details.reason !== "scrub") return;
+        const moved = scrubbed.current;
+        scrubbed.current = false;
+        if (moved && next !== null) onCommit({ kind: "length", value: next, unit });
+      }}
+      className={cn(
+        bare ? "flex min-w-0 items-center" : INSPECTOR_FIELD_CLASS_NAME,
+        !bare && label !== undefined && "gap-0 ps-0",
+        trailing !== undefined && "pe-1",
+        className,
+      )}
+    >
+      {label !== undefined ? <ScrubHandle lane={!bare}>{label}</ScrubHandle> : null}
+      <NumberFieldPrimitive.Input
+        aria-label={ariaLabel}
+        className={cn(INSPECTOR_INPUT_CLASS_NAME, inputClassName)}
+        value={shown}
+        placeholder={mixed ? "–" : undefined}
+        onFocus={(event) => {
+          // Base UI moves the caret to the end on first focus; select the value instead.
+          event.preventBaseUIHandler();
+          event.currentTarget.select();
+        }}
+        onChange={(event) => {
+          event.preventBaseUIHandler();
+          setDraft(event.currentTarget.value);
+        }}
+        onPaste={(event) => event.preventBaseUIHandler()}
+        onBlur={(event) => {
+          event.preventBaseUIHandler();
+          if (discardOnBlur.current) discardOnBlur.current = false;
+          else commitDraft();
+          flush();
+        }}
+        onKeyDown={(event) => {
+          event.preventBaseUIHandler();
+          if (event.key === "Enter") {
+            event.preventDefault();
+            commitDraft();
+            flush();
+            event.currentTarget.select();
+          } else if (event.key === "Escape") {
+            setDraft(null);
+            discardOnBlur.current = true;
+            event.currentTarget.blur();
+          } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+            event.preventDefault();
+            nudge(
+              event.key === "ArrowUp" ? 1 : -1,
+              event.shiftKey ? largeStep : event.altKey ? 0.1 : step,
+            );
+          }
+        }}
+      />
+      {suffix === undefined ? null : label === undefined ? (
+        <ScrubHandle>{suffix}</ScrubHandle>
+      ) : (
+        <span className="shrink-0 select-none text-muted-foreground">{suffix}</span>
+      )}
+      {trailing}
+    </NumberFieldPrimitive.Root>
+  );
+}
+
+function ScrubHandle({ children, lane = false }: { children: ReactNode; lane?: boolean }) {
+  return (
+    <NumberFieldPrimitive.ScrubArea
+      className={cn(
+        "flex h-full shrink-0 cursor-ew-resize select-none items-center text-muted-foreground",
+        lane && "w-6 justify-center",
+      )}
+      pixelSensitivity={2}
+    >
+      {children}
+      <NumberFieldPrimitive.ScrubAreaCursor className="drop-shadow-[0_1px_1px_rgb(0_0_0/0.4)]">
+        <ScrubCursorIcon className="size-4 text-foreground" />
+      </NumberFieldPrimitive.ScrubAreaCursor>
+    </NumberFieldPrimitive.ScrubArea>
+  );
+}
+
+export function FieldLetter({ children }: { children: ReactNode }) {
+  return <span className="text-ui-xs font-medium">{children}</span>;
+}
+
+export function InspectorIcon({
+  icon: Icon,
+  small = false,
+  className,
+}: {
+  icon: LucideIcon;
+  small?: boolean;
+  className?: string;
+}) {
+  return (
+    <Icon
+      className={cn(small ? "size-3" : "size-3.5", className)}
+      {...(small ? { strokeWidth: 2 } : {})}
+    />
+  );
+}
+
+export type ToggleOption<T extends string> = {
+  value: T;
+  label: string;
+  icon: ReactNode;
+  tooltip?: ReactNode;
+};
+
+export function InspectorToggleGroup<T extends string>({
+  value,
+  options,
+  onChange,
+  ariaLabel,
+  disabled = false,
+  compact = false,
+  className,
+}: {
+  value: T | null;
+  options: ReadonlyArray<ToggleOption<T>>;
+  onChange: (value: T) => void;
+  ariaLabel: string;
+  disabled?: boolean;
+  compact?: boolean;
+  className?: string;
+}) {
+  return (
+    <SegmentedPicker<T>
+      size="sm"
+      shape="field"
+      iconOnly
+      ariaLabel={ariaLabel}
+      value={value}
+      disabled={disabled}
+      options={options}
+      onValueChange={onChange}
+      className={cn(compact && "w-auto shrink-0", className)}
+    />
+  );
+}
+
+export function InspectorToggle({
+  label,
+  pressed,
+  disabled = false,
+  onPressedChange,
+  children,
+}: {
+  label: string;
+  pressed: boolean;
+  disabled?: boolean;
+  onPressedChange: (pressed: boolean) => void;
+  children: ReactNode;
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Toggle
+            size="xs"
+            pressed={pressed}
+            disabled={disabled}
+            aria-label={label}
+            onPressedChange={onPressedChange}
+          />
+        }
+      >
+        {children}
+      </TooltipTrigger>
+      <TooltipPopup>{label}</TooltipPopup>
+    </Tooltip>
+  );
+}
+
+export type SelectOption<T extends string> = { value: T; label: string };
+
+export function InspectorSelect<T extends string>({
+  value,
+  options,
+  onChange,
+  ariaLabel,
+  disabled = false,
+  mixed = false,
+  chip = false,
+  className,
+}: {
+  value: T | null;
+  options: ReadonlyArray<SelectOption<T>>;
+  onChange: (value: T) => void;
+  ariaLabel: string;
+  disabled?: boolean;
+  mixed?: boolean;
+  chip?: boolean;
+  className?: string;
+}) {
+  const current = options.find((option) => option.value === value);
+  return (
+    <Select
+      value={mixed ? null : value}
+      disabled={disabled}
+      onValueChange={(next) => {
+        if (typeof next === "string") onChange(next as T);
+      }}
+    >
+      <SelectTrigger
+        aria-label={ariaLabel}
+        size={chip ? "chip" : "xs"}
+        variant={chip ? "ghost" : "filled"}
+        className={cn("min-w-0", chip ? "w-auto shrink-0" : "w-full", className)}
+      >
+        <SelectValue className="truncate text-start">
+          {mixed ? "–" : (current?.label ?? value ?? "")}
+        </SelectValue>
+      </SelectTrigger>
+      <ComposerPickerSelectPopup align="start">
+        {options.map((option) => (
+          <SelectItem key={option.value} value={option.value}>
+            {option.label}
+          </SelectItem>
+        ))}
+      </ComposerPickerSelectPopup>
+    </Select>
+  );
+}
+
+export function InspectorCheckbox({
+  label,
+  checked,
+  indeterminate = false,
+  disabled = false,
+  onChange,
+}: {
+  label: string;
+  checked: boolean;
+  indeterminate?: boolean;
+  disabled?: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <label className="flex h-6 min-w-0 cursor-default items-center gap-2 text-ui-sm text-foreground">
+      <Checkbox
+        checked={checked}
+        indeterminate={indeterminate}
+        disabled={disabled}
+        onCheckedChange={(next) => onChange(next === true)}
+      />
+      <span className="truncate">{label}</span>
+    </label>
+  );
+}

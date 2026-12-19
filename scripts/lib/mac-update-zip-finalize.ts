@@ -1,9 +1,4 @@
-// FILE: mac-update-zip-finalize.ts
-// Purpose: Rebuilds and validates macOS Squirrel update zip artifacts before publishing.
-// Layer: Release/build helper
-// Exports: finalizeMacUpdateZip for build scripts and smoke checks.
-
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   createReadStream,
@@ -19,6 +14,14 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
 import {
+  MAC_MINIMUM_DARWIN_VERSION,
+  MAC_MINIMUM_SYSTEM_VERSION,
+} from "./desktop-platform-build-config.ts";
+
+import { serializeMacUpdateManifest } from "./mac-update-manifest.ts";
+import { resolveSingleMacDmgFileName } from "./mac-dmg-finalize.ts";
+
+import {
   buildMacUpdateZipSymlinkEntries,
   isZipInfoSymlink,
   resolveMacUpdateManifestFileNames,
@@ -31,6 +34,8 @@ export interface FinalizeMacUpdateZipOptions {
   readonly stageDistDir: string;
   readonly signed: boolean;
   readonly verbose?: boolean;
+  readonly requireUpdateManifest?: boolean;
+  readonly expectedBundleIdentifier?: string;
 }
 
 export interface FinalizedMacUpdateZip {
@@ -77,9 +82,7 @@ function findFirstMacAppBundle(root: string): string | null {
   return null;
 }
 
-// A fully packaged Electron app lists thousands of zip entries, so raise the
-// stdout cap well past spawnSync's 1 MB default to avoid spurious ENOBUFS
-// failures when reading the archive listing.
+// Keep verification output well past spawnSync's 1 MB default to avoid spurious ENOBUFS failures.
 const COMMAND_OUTPUT_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 
 function runTextCommand(
@@ -106,17 +109,47 @@ function runTextCommand(
   return result.stdout;
 }
 
-function listZipEntries(zipPath: string): string[] {
-  return runTextCommand("unzip", ["-Z", "-1", zipPath])
+// Archive commands run asynchronously so a long ditto never blocks the DMG notarization wait.
+function runArchiveCommand(
+  command: string,
+  args: ReadonlyArray<string>,
+  options: { readonly cwd?: string; readonly verbose?: boolean } = {},
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, [...args], {
+      cwd: options.cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
+    child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
+    child.once("error", reject);
+    child.once("close", (status) => {
+      const output = Buffer.concat(stdout).toString("utf8");
+      const errors = Buffer.concat(stderr).toString("utf8");
+      if (options.verbose && output) process.stdout.write(output);
+      if (options.verbose && errors) process.stderr.write(errors);
+      if (status !== 0) {
+        reject(new Error(`${command} ${args.join(" ")} failed: ${(errors || output).trim()}`));
+        return;
+      }
+      resolve(output);
+    });
+  });
+}
+
+async function listZipEntries(zipPath: string): Promise<string[]> {
+  return (await runArchiveCommand("unzip", ["-Z", "-1", zipPath]))
     .split(/\r?\n/)
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0);
 }
 
-function assertMacZipFrameworkSymlinks(zipPath: string): string {
-  const appBundleName = resolveSingleTopLevelMacAppBundle(listZipEntries(zipPath));
+async function assertMacZipFrameworkSymlinks(zipPath: string): Promise<string> {
+  const appBundleName = resolveSingleTopLevelMacAppBundle(await listZipEntries(zipPath));
   for (const entry of buildMacUpdateZipSymlinkEntries(appBundleName)) {
-    const zipInfo = runTextCommand("unzip", ["-Z", "-v", zipPath, entry]);
+    const zipInfo = await runArchiveCommand("unzip", ["-Z", "-v", zipPath, entry]);
     if (!isZipInfoSymlink(zipInfo)) {
       throw new Error(`macOS update zip entry must be a symlink: ${entry}`);
     }
@@ -124,12 +157,32 @@ function assertMacZipFrameworkSymlinks(zipPath: string): string {
   return appBundleName;
 }
 
-function verifyMacAppSignature(appBundlePath: string, requireSignature: boolean): void {
+export function verifyMacAppSignature(
+  appBundlePath: string,
+  requireSignature: boolean,
+  expectedBundleIdentifier?: string,
+): void {
   const codeResourcesPath = join(appBundlePath, "Contents", "_CodeSignature", "CodeResources");
+  if (expectedBundleIdentifier && !existsSync(codeResourcesPath)) {
+    throw new Error(`Expected a sealed macOS app signature for ${expectedBundleIdentifier}.`);
+  }
   if (!requireSignature && !existsSync(codeResourcesPath)) {
     return;
   }
-  runTextCommand("codesign", ["--verify", "--deep", "--strict", "--verbose=4", appBundlePath]);
+  const identityRequirement = expectedBundleIdentifier
+    ? [
+        "--test-requirement",
+        `=identifier ${JSON.stringify(expectedBundleIdentifier)} and info[CFBundleIdentifier] = ${JSON.stringify(expectedBundleIdentifier)}`,
+      ]
+    : [];
+  runTextCommand("codesign", [
+    "--verify",
+    "--deep",
+    "--strict",
+    "--verbose=4",
+    ...identityRequirement,
+    appBundlePath,
+  ]);
 }
 
 function computeSha512Base64(filePath: string): Promise<string> {
@@ -142,8 +195,44 @@ function computeSha512Base64(filePath: string): Promise<string> {
   });
 }
 
-// Recreates the update zip with macOS-native metadata, then validates the same
-// extracted app shape Squirrel.Mac will hand to ShipIt during installation.
+function readMacPackagingStage(stageDistDir: string) {
+  const packagePath = join(dirname(stageDistDir), "package.json");
+  if (!existsSync(packagePath)) return undefined;
+  return JSON.parse(readFileSync(packagePath, "utf8")) as {
+    version?: unknown;
+    productName?: unknown;
+    build?: { mac?: { target?: unknown; minimumSystemVersion?: unknown }; publish?: unknown };
+  };
+}
+
+function resolveDmgUpdateZip(
+  stagedPackage: ReturnType<typeof readMacPackagingStage>,
+  entries: ReadonlyArray<string>,
+) {
+  if (!stagedPackage) return undefined;
+  const targets = stagedPackage.build?.mac?.target;
+  if (!Array.isArray(targets) || targets.length !== 1 || targets[0] !== "dmg") return undefined;
+  const version = stagedPackage.version;
+  if (
+    typeof version !== "string" ||
+    typeof stagedPackage.productName !== "string" ||
+    !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)
+  ) {
+    throw new Error("Creating a macOS update ZIP requires a versioned DMG-only packaging stage.");
+  }
+  const dmgFileName = resolveSingleMacDmgFileName(entries);
+  const artifactPrefix = `${stagedPackage.productName.replaceAll(" ", "-")}-${version}-`;
+  if (!dmgFileName.startsWith(artifactPrefix)) {
+    throw new Error("macOS DMG filename does not match its staged package identity.");
+  }
+  const publish = stagedPackage.build?.publish;
+  return {
+    zipFileName: `${dmgFileName.slice(0, -4)}.zip`,
+    version,
+    hasUpdaterFeed: Array.isArray(publish) && publish.length > 0,
+  };
+}
+
 export async function finalizeMacUpdateZip(
   options: FinalizeMacUpdateZipOptions,
 ): Promise<FinalizedMacUpdateZip> {
@@ -160,24 +249,44 @@ export async function finalizeMacUpdateZip(
   }
 
   const distEntries = readdirSync(options.stageDistDir);
-  const zipFileName = resolveSingleMacUpdateZipFileName(distEntries);
+  const manifestNames = resolveMacUpdateManifestFileNames(distEntries, { required: false });
+  const existingZipFileName = distEntries.some((entry) => entry.endsWith(".zip"))
+    ? resolveSingleMacUpdateZipFileName(distEntries)
+    : undefined;
+  const stagedPackage = readMacPackagingStage(options.stageDistDir);
+  const dmgUpdateZip =
+    !existingZipFileName || (options.requireUpdateManifest !== false && manifestNames.length === 0)
+      ? resolveDmgUpdateZip(stagedPackage, distEntries)
+      : undefined;
+  if (existingZipFileName && dmgUpdateZip && existingZipFileName !== dmgUpdateZip.zipFileName) {
+    throw new Error("macOS update ZIP filename does not match its staged package identity.");
+  }
+  const zipFileName =
+    existingZipFileName ??
+    dmgUpdateZip?.zipFileName ??
+    resolveSingleMacUpdateZipFileName(distEntries);
   const zipPath = join(options.stageDistDir, zipFileName);
   const appBundleName = basename(appBundlePath);
   const appBundleParent = dirname(appBundlePath);
 
+  verifyMacAppSignature(appBundlePath, options.signed, options.expectedBundleIdentifier);
   rmSync(zipPath, { force: true });
-  runTextCommand("ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", appBundleName, zipPath], {
-    cwd: appBundleParent,
-    verbose,
-  });
+  await runArchiveCommand(
+    "ditto",
+    ["-c", "-k", "--sequesterRsrc", "--keepParent", appBundleName, zipPath],
+    { cwd: appBundleParent, verbose },
+  );
 
-  const zippedAppBundleName = assertMacZipFrameworkSymlinks(zipPath);
-  verifyMacAppSignature(appBundlePath, options.signed);
+  const zippedAppBundleName = await assertMacZipFrameworkSymlinks(zipPath);
 
   const extractedZipRoot = mkdtempSync(join(tmpdir(), "synara-mac-update-zip-"));
   try {
-    runTextCommand("ditto", ["-x", "-k", zipPath, extractedZipRoot], { verbose });
-    verifyMacAppSignature(join(extractedZipRoot, zippedAppBundleName), options.signed);
+    await runArchiveCommand("ditto", ["-x", "-k", zipPath, extractedZipRoot], { verbose });
+    verifyMacAppSignature(
+      join(extractedZipRoot, zippedAppBundleName),
+      options.signed,
+      options.expectedBundleIdentifier,
+    );
   } finally {
     rmSync(extractedZipRoot, { force: true, recursive: true });
   }
@@ -188,13 +297,41 @@ export async function finalizeMacUpdateZip(
   }
   const sha512 = await computeSha512Base64(zipPath);
 
+  const minimumDarwinVersion =
+    stagedPackage?.build?.mac?.minimumSystemVersion === MAC_MINIMUM_SYSTEM_VERSION
+      ? MAC_MINIMUM_DARWIN_VERSION
+      : undefined;
   const updatedManifestPaths: string[] = [];
-  for (const manifestName of resolveMacUpdateManifestFileNames(distEntries)) {
+  if (
+    dmgUpdateZip?.hasUpdaterFeed &&
+    options.requireUpdateManifest !== false &&
+    manifestNames.length === 0
+  ) {
+    const manifestPath = join(options.stageDistDir, "latest-mac.yml");
+    writeFileSync(
+      manifestPath,
+      serializeMacUpdateManifest({
+        version: dmgUpdateZip.version,
+        releaseDate: new Date().toISOString(),
+        files: [{ url: zipFileName, sha512, size: zipStat.size }],
+        extras: {
+          path: zipFileName,
+          sha512,
+          ...(minimumDarwinVersion ? { minimumSystemVersion: minimumDarwinVersion } : {}),
+        },
+      }),
+    );
+    updatedManifestPaths.push(manifestPath);
+  } else if (manifestNames.length === 0 && options.requireUpdateManifest !== false) {
+    throw new Error("Expected at least one macOS update manifest, found 0.");
+  }
+  for (const manifestName of manifestNames) {
     const manifestPath = join(options.stageDistDir, manifestName);
     const manifest = readFileSync(manifestPath, "utf8");
     const nextManifest = updateMacUpdateManifestZipEntry(manifest, zipFileName, {
       sha512,
       size: zipStat.size,
+      ...(minimumDarwinVersion ? { minimumSystemVersion: minimumDarwinVersion } : {}),
     });
     writeFileSync(manifestPath, nextManifest);
     updatedManifestPaths.push(manifestPath);

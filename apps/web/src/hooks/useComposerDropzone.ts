@@ -1,16 +1,40 @@
-// FILE: useComposerDropzone.ts
-// Purpose: Share composer paste/drop handling for image attachments and file references.
-// Layer: Web composer hook
-// Exports: useComposerDropzone
-
-import { useRef, type ClipboardEvent, type DragEvent } from "react";
+import { useEffect, useRef, type ClipboardEvent, type DragEvent } from "react";
 
 import { CHAT_FILE_REFERENCE_DRAG_TYPE } from "~/lib/chatReferences";
-import { isDroppedComposerDirectory, splitDroppedComposerFiles } from "~/lib/composerDropPaths";
+import {
+  CODE_FILES_DRAG_TYPE,
+  hasDroppedPathReferenceTypes,
+  isDroppedComposerDirectory,
+  readDroppedPathReferences,
+  splitDroppedComposerFiles,
+} from "~/lib/composerDropPaths";
 
 export interface ComposerDropzoneFileSplit {
   readonly imageFiles: File[];
   readonly genericFiles: File[];
+}
+
+export function collectComposerClipboardFiles(
+  clipboardData: Pick<DataTransfer, "files" | "items">,
+): File[] {
+  const files = Array.from(clipboardData.files);
+  const seen = new Set(files.map(fileIdentity));
+  for (const item of Array.from(clipboardData.items)) {
+    if (item.kind !== "file") continue;
+    try {
+      const file = item.getAsFile();
+      if (!file || seen.has(fileIdentity(file))) continue;
+      files.push(file);
+      seen.add(fileIdentity(file));
+    } catch {
+      continue;
+    }
+  }
+  return files;
+}
+
+function fileIdentity(file: File): string {
+  return `${file.name}\0${file.size}\0${file.type}\0${file.lastModified}`;
 }
 
 export function splitComposerDropzoneFiles(files: Iterable<File>): ComposerDropzoneFileSplit {
@@ -41,7 +65,19 @@ export function shouldHandleComposerDropzoneFiles(
   return false;
 }
 
-export function shouldResetComposerDropzoneAfterUnhandledFileDrop(
+export function shouldBlockDisabledComposerDropzoneTransfer(
+  disabled: boolean,
+  types: readonly string[],
+): boolean {
+  return (
+    disabled &&
+    (types.includes(CHAT_FILE_REFERENCE_DRAG_TYPE) ||
+      types.includes("Files") ||
+      (types.includes(CODE_FILES_DRAG_TYPE) && hasDroppedPathReferenceTypes(types)))
+  );
+}
+
+function shouldResetComposerDropzoneAfterUnhandledFileDrop(
   files: ComposerDropzoneFileSplit,
   genericFiles: ComposerDropzoneGenericFileMode,
 ): boolean {
@@ -67,8 +103,6 @@ function hasContainsMethod(value: unknown): value is { contains: (target: unknow
   );
 }
 
-// Drag events bubble through every child under the bound dropzone. Treat only
-// transitions across the dropzone boundary as state changes.
 export function isComposerDropzoneInternalDragTransition(
   currentTarget: unknown,
   relatedTarget: unknown,
@@ -90,6 +124,12 @@ function isComposerHandledDragForMode(
   if (dataTransfer.types.includes(CHAT_FILE_REFERENCE_DRAG_TYPE)) {
     return true;
   }
+  if (
+    dataTransfer.types.includes(CODE_FILES_DRAG_TYPE) &&
+    hasDroppedPathReferenceTypes(dataTransfer.types)
+  ) {
+    return true;
+  }
   if (!dataTransfer.types.includes("Files")) {
     return false;
   }
@@ -107,6 +147,7 @@ function isComposerHandledDragForMode(
 }
 
 export function useComposerDropzone(input: {
+  readonly disabled?: boolean;
   readonly addImages: (files: readonly File[]) => void;
   readonly fileSupport:
     | {
@@ -121,7 +162,6 @@ export function useComposerDropzone(input: {
         readonly genericFiles: "fallthrough";
       };
   readonly appendReferenceText?: ((text: string) => void) | undefined;
-  /** Absolute paths from desktop OS drops that should become @mentions (folders). */
   readonly appendPathMentions?: ((paths: readonly string[]) => void) | undefined;
   readonly focusComposer?: (() => void) | undefined;
   readonly dragDepthRef?: { current: number } | undefined;
@@ -132,6 +172,7 @@ export function useComposerDropzone(input: {
     fileSupport,
     appendReferenceText,
     appendPathMentions,
+    disabled = false,
     focusComposer,
     setIsDragOverComposer,
   } = input;
@@ -139,6 +180,7 @@ export function useComposerDropzone(input: {
   const dragDepthRef = input.dragDepthRef ?? internalDragDepthRef;
 
   const handleSplitFiles = (files: ComposerDropzoneFileSplit): boolean => {
+    if (disabled) return false;
     if (!shouldHandleComposerDropzoneFiles(files, fileSupport.genericFiles)) {
       return false;
     }
@@ -161,11 +203,21 @@ export function useComposerDropzone(input: {
   };
 
   const onComposerPaste = (event: ClipboardEvent<HTMLElement>) => {
-    const handled = handleSplitFiles(splitComposerDropzoneFiles(event.clipboardData.files));
+    const files = collectComposerClipboardFiles(event.clipboardData);
+    if (disabled) {
+      if (files.length > 0) event.preventDefault();
+      return;
+    }
+    const handled = handleSplitFiles(splitComposerDropzoneFiles(files));
     if (handled) event.preventDefault();
   };
 
   const onComposerDragEnter = (event: DragEvent<HTMLDivElement>) => {
+    if (shouldBlockDisabledComposerDropzoneTransfer(disabled, event.dataTransfer.types)) {
+      event.preventDefault();
+      resetComposerDragState();
+      return;
+    }
     if (!isComposerHandledDragForMode(event.dataTransfer, fileSupport.genericFiles)) return;
     event.preventDefault();
     if (isComposerDropzoneInternalDragTransition(event.currentTarget, event.relatedTarget)) {
@@ -176,13 +228,28 @@ export function useComposerDropzone(input: {
   };
 
   const onComposerDragOver = (event: DragEvent<HTMLDivElement>) => {
-    if (!isComposerHandledDragForMode(event.dataTransfer, fileSupport.genericFiles)) return;
+    if (shouldBlockDisabledComposerDropzoneTransfer(disabled, event.dataTransfer.types)) {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "none";
+      resetComposerDragState();
+      return;
+    }
+    if (!isComposerHandledDragForMode(event.dataTransfer, fileSupport.genericFiles)) {
+      // URI payloads are protected until drop; permit delivery without claiming the hover, since web links share this type with file URLs.
+      if (hasDroppedPathReferenceTypes(event.dataTransfer.types)) event.preventDefault();
+      return;
+    }
     event.preventDefault();
     event.dataTransfer.dropEffect = "copy";
     setIsDragOverComposer(true);
   };
 
   const onComposerDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    if (shouldBlockDisabledComposerDropzoneTransfer(disabled, event.dataTransfer.types)) {
+      event.preventDefault();
+      resetComposerDragState();
+      return;
+    }
     if (!isComposerHandledDragForMode(event.dataTransfer, fileSupport.genericFiles)) return;
     event.preventDefault();
     if (isComposerDropzoneInternalDragTransition(event.currentTarget, event.relatedTarget)) {
@@ -192,6 +259,15 @@ export function useComposerDropzone(input: {
   };
 
   const onComposerDrop = (event: DragEvent<HTMLDivElement>) => {
+    const referencedPaths = readDroppedPathReferences(event.dataTransfer);
+    if (
+      shouldBlockDisabledComposerDropzoneTransfer(disabled, event.dataTransfer.types) ||
+      (disabled && referencedPaths.length > 0)
+    ) {
+      event.preventDefault();
+      resetComposerDragState();
+      return;
+    }
     const referenceText = event.dataTransfer.getData(CHAT_FILE_REFERENCE_DRAG_TYPE);
     if (referenceText) {
       event.preventDefault();
@@ -200,13 +276,19 @@ export function useComposerDropzone(input: {
       return;
     }
     if (!event.dataTransfer.types.includes("Files")) {
+      resetComposerDragState();
+      if (referencedPaths.length === 0 || !appendPathMentions) {
+        return;
+      }
+      event.preventDefault();
+      appendPathMentions(referencedPaths);
+      focusComposer?.();
       return;
     }
-    // Desktop OS drops: resolve absolute paths so folders become @mentions
-    // instead of unreadable attachment blobs (#351).
     const dropped = splitDroppedComposerFiles({
       files: event.dataTransfer.files,
       items: event.dataTransfer.items,
+      referencedPaths,
     });
     const splitFiles = {
       imageFiles: dropped.imageFiles,
@@ -232,6 +314,12 @@ export function useComposerDropzone(input: {
     focusComposer?.();
   };
 
+  useEffect(() => {
+    if (!disabled) return;
+    writeDragDepth(dragDepthRef, 0);
+    setIsDragOverComposer(false);
+  }, [disabled, dragDepthRef, setIsDragOverComposer]);
+
   return {
     onComposerPaste,
     onComposerDragEnter,
@@ -242,11 +330,7 @@ export function useComposerDropzone(input: {
   };
 }
 
-// The drag-depth cell is a caller-shared mutable counter (a ref in spirit,
-// but typed as a plain object across component boundaries). Writing it via a
-// module helper states that contract explicitly and keeps the mutation out of
-// the compiled hook body, which React Compiler would otherwise reject as an
-// argument mutation.
+// Writing via a module helper keeps the mutation out of the compiled hook body, which React Compiler would reject as an argument mutation.
 function writeDragDepth(depth: { current: number }, value: number): void {
   depth.current = value;
 }

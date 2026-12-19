@@ -1,5 +1,5 @@
 // FILE: ComposerVoiceRecorderBar.browser.tsx
-// Purpose: Verifies voice recording exposes cancel plus a send-styled primary stop action.
+// Purpose: Verifies voice recording actions and responsive waveform layout.
 // Layer: Browser UI test
 // Depends on: vitest browser rendering and ComposerVoiceRecorderBar.
 
@@ -16,7 +16,51 @@ describe("ComposerVoiceRecorderBar", () => {
     document.body.innerHTML = "";
   });
 
-  it("uses the send treatment for stop while keeping cancel separate", async () => {
+  it("keeps filling the track when the recorder grows and shrinks", async () => {
+    const screen = await renderWaveform(500);
+    const { fixture, track } = getWaveformElements();
+
+    for (const width of [500, 1600, 400]) {
+      fixture.style.width = `${width}px`;
+      await expect
+        .poll(() => Math.max(waveformLeftInset(track), waveformRightInset(track)))
+        .toBeLessThan(4);
+      expect(waveformRightInset(track)).toBeLessThan(1);
+    }
+
+    await screen.unmount();
+  });
+
+  it("fills fractional-width tracks without reserving a trailing gap or clipping bars", async () => {
+    const screen = await renderWaveform(500);
+    const { track } = getWaveformElements();
+    track.style.flex = "none";
+
+    for (const width of [318.25, 318.75, 319.25, 319.75, 320.25, 320.75, 321.25, 321.75]) {
+      track.style.width = `${width}px`;
+      await expect
+        .poll(() => ({
+          fillsTrack: waveformLeftInset(track) < 4,
+          keepsNewestBarVisible: waveformRightInset(track) < 0.1,
+        }))
+        .toEqual({ fillsTrack: true, keepsNewestBarVisible: true });
+    }
+
+    await screen.unmount();
+  });
+
+  it("grows short recordings from the right without filling missing history", async () => {
+    const screen = await renderWaveform(1600, [0.2, 0.6, 0.4]);
+    const { track } = getWaveformElements();
+
+    await expect.poll(() => track.querySelectorAll("span").length).toBe(3);
+    expect(waveformLeftInset(track)).toBeGreaterThan(track.clientWidth * 0.9);
+    expect(waveformRightInset(track)).toBeLessThan(1);
+
+    await screen.unmount();
+  });
+
+  it("stops and cancels through separate controls", async () => {
     const onDiscard = vi.fn();
     const onStop = vi.fn();
     const screen = await render(
@@ -34,8 +78,6 @@ describe("ComposerVoiceRecorderBar", () => {
       'button[aria-label="Stop voice recording"]',
     );
     expect(stopButton).not.toBeNull();
-    expect(stopButton?.className).toContain("bg-[var(--color-text-foreground)]");
-    expect(stopButton?.className).toContain("text-[var(--color-background-surface)]");
     expect(document.querySelector('button[aria-label="Send voice note"]')).toBeNull();
 
     await page.getByRole("button", { name: "Stop voice recording" }).click();
@@ -48,4 +90,67 @@ describe("ComposerVoiceRecorderBar", () => {
 
     await screen.unmount();
   });
+
+  it("fills the flexible portion of an embedded composer footer", async () => {
+    const screen = await render(
+      <div data-testid="footer" className="grid w-[430px] grid-cols-[auto_minmax(0,1fr)] gap-1">
+        <div data-testid="leading" className="w-8" />
+        <div className="flex min-w-0">
+          <ComposerVoiceRecorderBar
+            durationLabel="0:02"
+            isRecording
+            isTranscribing={false}
+            waveformLevels={[]}
+            onDiscard={() => undefined}
+            onStop={() => undefined}
+          />
+        </div>
+      </div>,
+    );
+
+    const footer = screen.getByTestId("footer").element();
+    const leading = screen.getByTestId("leading").element();
+    const waveform = document.querySelector<HTMLElement>("[data-voice-waveform-track='true']");
+    expect(waveform).not.toBeNull();
+    expect(waveform!.clientWidth).toBeGreaterThan((footer.clientWidth - leading.clientWidth) / 2);
+
+    await screen.unmount();
+  });
 });
+
+function renderWaveform(
+  width: number,
+  levels = Array.from({ length: 160 }, (_, i) => (i % 11) / 10),
+) {
+  return render(
+    <div data-testid="waveform-fixture" style={{ width }}>
+      <ComposerVoiceRecorderBar
+        durationLabel="0:23"
+        isRecording
+        isTranscribing={false}
+        waveformLevels={levels}
+        onDiscard={vi.fn()}
+        onStop={vi.fn()}
+      />
+    </div>,
+  );
+}
+
+function getWaveformElements() {
+  const fixture = document.querySelector<HTMLDivElement>('[data-testid="waveform-fixture"]')!;
+  const track = fixture.firstElementChild!.firstElementChild as HTMLDivElement;
+  return { fixture, track };
+}
+
+function waveformLeftInset(track: HTMLDivElement) {
+  return Math.abs(
+    track.querySelector("span")!.getBoundingClientRect().left - track.getBoundingClientRect().left,
+  );
+}
+
+function waveformRightInset(track: HTMLDivElement) {
+  const bars = track.querySelectorAll("span");
+  return Math.abs(
+    track.getBoundingClientRect().right - bars[bars.length - 1]!.getBoundingClientRect().right,
+  );
+}

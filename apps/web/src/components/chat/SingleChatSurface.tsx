@@ -1,6 +1,8 @@
+import { i18n, useTranslation } from "~/i18n";
+import { flushWorkspaceEditors } from "~/lib/workspaceEditorSession";
 import type { FileDiffMetadata } from "@pierre/diffs/react";
 import { isWorkspaceRelativePathSafe } from "@synara/shared/path";
-import type { ProjectId, ThreadId, TurnId } from "@synara/contracts";
+import type { ProjectId, ResolvedKeybindingsConfig, ThreadId, TurnId } from "@synara/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -8,23 +10,34 @@ import {
   type ReactNode,
   startTransition,
   Suspense,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
 } from "react";
 
+import {
+  closeDockTerminalPane,
+  toggleDockTerminalPane,
+} from "../../hooks/useTerminalSurfaceController";
 import { useAppSettings } from "../../appSettings";
 import { useComposerDraftStore } from "../../composerDraftStore";
 import type { DiffRouteSearch } from "../../diffRouteSearch";
 import { stripDiffSearchParams } from "../../diffRouteSearch";
+import type { DiffEditBaseRev, DiffFileEditRequest } from "../../lib/diffEditBaseRev";
+import { editorCenterModeFamily, type EditorCenterMode } from "../../lib/editorCenterMode";
+import type { EditorLeaveGuard } from "../EditorWorkspaceView";
 import { readEditorViewState, storeEditorViewState } from "../../editorViewState";
+import { postOpenFileToLattice, postOpenReviewToLattice, readEmbedMode } from "../../embedMode";
 import { basenameOfPath } from "../../file-icons";
 import { useBrowserPanelDesktopBridge } from "../../hooks/useBrowserPanelDesktopBridge";
 import { useDockPaneRuntimeActivation } from "../../hooks/useDockPaneRuntimeActivation";
 import { useHandleNewThread } from "../../hooks/useHandleNewThread";
+import { useDevicePaneOpenRequests } from "../../hooks/useDeviceEventBridge";
+import { useDeviceSupport } from "../../hooks/useDeviceSupport";
 import { useRepoDiffTotals } from "../../hooks/useRepoDiffTotals";
+import { readNativeApi } from "../../nativeApi";
 import {
   addChatFileComment,
   appendChatFileReference,
@@ -32,34 +45,35 @@ import {
   buildWhyLinesPrompt,
   type ChatFileReference,
 } from "../../lib/chatReferences";
-import {
-  dockSidechatPaneScopeId,
-  EDITOR_CHAT_PANE_SCOPE_ID,
-  SINGLE_CHAT_PANE_SCOPE_ID,
-} from "../../lib/chatPaneScope";
+import { EDITOR_CHAT_PANE_SCOPE_ID, SINGLE_CHAT_PANE_SCOPE_ID } from "../../lib/chatPaneScope";
 import type { DockPaneRuntimeMode } from "../../lib/dockPaneActivation";
 import type { FileCommentSelection } from "../../lib/fileComments";
 import { gitBranchesQueryOptions } from "../../lib/gitReactQuery";
 import { canComposerHandlePanelWidth } from "../../lib/panelResize";
-import { projectListDirectoriesQueryOptions } from "../../lib/projectReactQuery";
-import { getSidechatCreator } from "../../lib/sidechatCreatorRegistry";
 import {
-  clearSidechatPaneRetention,
-  getSidechatPaneRetentionVersion,
-  sidechatPaneRetentionRemainingMs,
-  subscribeSidechatPaneRetention,
-} from "../../lib/sidechatCreation";
+  fetchGrantedLocalImageUrl,
+  projectListDirectoriesQueryOptions,
+} from "../../lib/projectReactQuery";
+import { localImageFileName } from "../../lib/localImageUrls";
+import { serverConfigQueryOptions } from "../../lib/serverReactQuery";
+import { useSidechatShortcut } from "./useSidechatShortcut";
+import { waitForSidechatCreator } from "../../lib/sidechatCreatorRegistry";
+import { requestComposerFocus } from "../../composerFocusRequestStore";
 import {
   prefetchWorkspaceFile,
   resolveDockFileOpenTarget,
+  resolveEmbeddedFileOpenTarget,
+  resolveWorkspaceDirectoryOpenTarget,
   resolveWorkspaceFileOpenTarget,
   WorkspaceFileOpenerContext,
   type WorkspaceFileOpener,
 } from "../../lib/workspaceFileOpener";
+import { showExternalFolderMenu } from "../../lib/externalFolderMenu";
+import { requestExplorerReveal } from "../../explorerRevealRequestStore";
 import { selectRightDockState, useRightDockStore } from "../../rightDockStore";
 import {
   resolveActivePane,
-  findMissingSidechatPaneIds,
+  restrictRightDockStateToKinds,
   type RightDockPane,
   type RightDockPaneKind,
 } from "../../rightDockStore.logic";
@@ -70,52 +84,80 @@ import {
   useSplitViewStore,
 } from "../../splitViewStore";
 import { useStore } from "../../store";
+import { useWorkspacePathsStore } from "../../workspacePathsStore";
 import {
   createProjectSelector,
   createSidebarThreadSummariesSelector,
+  createSidechatSummariesForSourceSelector,
   createThreadWorkspaceMetadataSelector,
 } from "../../storeSelectors";
 import { sortThreadsForSidebar } from "../Sidebar.logic";
-import { ChatPaneDropOverlay } from "../chat-drop-overlay/ChatPaneDropOverlay";
 import {
   ChatMountLoader,
   DeferredChatView,
   LazyBrowserPanel,
+  LazyDevicePanel,
   LazyDiffPanel,
   noopChatSurfaceAction,
 } from "./ChatThreadSurfacePrimitives";
+import { FloatingBrowserPanel } from "./FloatingBrowserPanel";
+import { shouldRenderFloatingBrowserPanel } from "./floatingBrowserPanel.logic";
 import { PanelStateMessage } from "./PanelStateMessage";
 import { RightDock } from "./RightDock";
-import { getRightDockPaneMeta, resolveRightDockLauncherItems } from "./rightDockPaneMeta";
+import { SidechatDockPane, useSidechatDockPanePruning } from "./SidechatDockPane";
+import { SubagentsDockPane } from "./SubagentsDockPane";
+import { BackgroundTasksDockPane } from "./BackgroundTasksDockPane";
+import {
+  buildRightDockPaneLabelOverrides,
+  getRightDockPaneMeta,
+  resolveRightDockLauncherItems,
+} from "./rightDockPaneMeta";
 import {
   CHAT_BACKGROUND_CLASS_NAME,
   CHAT_MAIN_CONTENT_SURFACE_CLASS_NAME,
   CHAT_MAIN_VIEWPORT_SHELL_CLASS_NAME,
+  CHAT_ROUTE_INSET_SHELL_CLASS_NAME,
 } from "./composerPickerStyles";
-import { routeSingleBrowserPanelOpenRequest } from "./browserPanelOpenRequest";
+import { routeSingleDockPaneOpenRequest } from "./dockPaneOpenRequest";
 import {
-  pullRequestDetailInputFromPane,
-  pullRequestPaneTabLabel,
-} from "../pullRequest/pullRequestDetail.logic";
+  canvasDockPaneIcons,
+  openCanvasPaneForAgent,
+  useCanvasPaneOpenRequests,
+} from "../canvas/canvasPane";
+import { CanvasDockPaneLocked } from "../canvas/CanvasProLocked";
+import { useDesignCanvasAccess } from "../canvas/designCanvasAccess";
+import {
+  selectFloatingBrowserRequested,
+  useFloatingBrowserRequestStore,
+} from "./floatingBrowserRequestStore";
+import { pullRequestDetailInputFromPane } from "../pullRequest/pullRequestDetail.logic";
 import { usePullRequestPaneStateIcon } from "../pullRequest/usePullRequestPaneStateIcon";
-import { RouteInsetSurface } from "../RouteInsetSurface";
+import { ChatPaneBody, KeptChatPane } from "./ChatPaneKeepAlive";
+import { ExpandedImageOverlay } from "./ExpandedImageOverlay";
+import { useExpandedImagePreview } from "./useExpandedImagePreview";
 import { SidebarInset } from "../ui/sidebar";
 import { toastManager } from "../ui/toast";
+import { WorkspaceSearchPalette, type WorkspaceSearchPaletteMode } from "../WorkspaceSearchPalette";
 import {
   collectParentDirectoryPaths,
   resolveFilePreviewWorkspaceRoot,
   resolveRoutePanelBootstrap,
   stripEditorViewSearchParams,
 } from "../../routes/-chatThreadRoute.logic";
+import { isShortcutDispatchSuspended, resolveShortcutCommand } from "~/keybindings";
+import { isTerminalFocused } from "~/lib/terminalFocus";
 import { cn } from "~/lib/utils";
 
 const PullRequestDockPane = lazy(() => import("../pullRequest/PullRequestDockPane"));
+const EMPTY_KEYBINDINGS: ResolvedKeybindingsConfig = [];
 const EditorWorkspaceView = lazy(() =>
   import("../EditorWorkspaceView").then((module) => ({
     default: module.EditorWorkspaceView,
   })),
 );
 const DockTerminalPane = lazy(() => import("./DockTerminalPane"));
+const ArtifactDockPane = lazy(() => import("../artifacts/ArtifactDockPane"));
+const CanvasDockPane = lazy(() => import("../canvas/CanvasDockPane"));
 const GitPanel = lazy(() => import("./GitPanel"));
 const DockExplorerPane = lazy(() =>
   import("./DockExplorerPane").then((module) => ({
@@ -130,6 +172,7 @@ const DockFilePane = lazy(() =>
 
 const DIFF_INLINE_DEFAULT_WIDTH = "max(28rem, calc(50vw - 8rem))";
 const SINGLE_PANEL_MIN_WIDTH = 26 * 16;
+const EMBEDDED_DOCK_PANE_KINDS = new Set<RightDockPaneKind>(["device"]);
 
 const allowAnySplitDirection = (_direction: SplitDirection) => true;
 
@@ -143,9 +186,7 @@ function shouldAcceptDockWidth({
   const previousSidebarWidth = wrapper.style.getPropertyValue("--sidebar-width");
   return canComposerHandlePanelWidth({
     nextWidth,
-    // The dock coexists only with the single-pane chat, but dock sidechat
-    // panes mount their own composer forms — scope the probe so it always
-    // measures the main composer instead of "first form in the document".
+    // Dock sidechat panes mount their own composer forms, so the probe is scoped to the main composer.
     paneScopeId: SINGLE_CHAT_PANE_SCOPE_ID,
     applyWidth: (width) => {
       wrapper.style.setProperty("--sidebar-width", `${width}px`);
@@ -161,34 +202,52 @@ function shouldAcceptDockWidth({
 }
 
 function RightDockPanePlaceholder(props: { kind: RightDockPaneKind }) {
-  const { label } = getRightDockPaneMeta(props.kind);
-  return <PanelStateMessage>{label} panel is coming soon.</PanelStateMessage>;
-}
+  const { t } = useTranslation();
 
-// Embedded dock chats (side chats) manage their own panels through the dock, so the
-// nested ChatView always renders with a closed, inert panel state.
-const DOCK_EMBEDDED_PANEL_STATE: SplitViewPanePanelState = {
-  panel: null,
-  diffTurnId: null,
-  diffFilePath: null,
-  hasOpenedPanel: false,
-  lastOpenPanel: "browser",
-};
+  const { label } = getRightDockPaneMeta(props.kind, t);
+  return (
+    <PanelStateMessage>
+      {label} {t("chat:panelIsComingSoon")}
+    </PanelStateMessage>
+  );
+}
 
 export function SingleChatSurface(props: {
   threadId: ThreadId;
   search: DiffRouteSearch;
   projectId: ProjectId | null;
+  embedMode?: boolean;
 }) {
+  const { t } = useTranslation();
+
   const navigate = useNavigate();
   const createSplitView = useSplitViewStore((store) => store.createFromThread);
   const createSplitViewFromDrop = useSplitViewStore((store) => store.createFromDrop);
   const dockState = useRightDockStore(
     useMemo(() => selectRightDockState(props.threadId), [props.threadId]),
   );
-  const openPane = useRightDockStore((store) => store.openPane);
-  const toggleSingletonPane = useRightDockStore((store) => store.toggleSingletonPane);
+  const storeOpenPane = useRightDockStore((store) => store.openPane);
+  const storeToggleSingletonPane = useRightDockStore((store) => store.toggleSingletonPane);
+  // The embedded dock presents only the simulator pane, so opening any other kind
+  // there would persist a pane it never shows. Standalone Synara opens every kind.
+  const embedMode = props.embedMode === true;
+  const openPane = useCallback<typeof storeOpenPane>(
+    (threadId, input) => {
+      if (embedMode && !EMBEDDED_DOCK_PANE_KINDS.has(input.kind)) return;
+      storeOpenPane(threadId, input);
+    },
+    [embedMode, storeOpenPane],
+  );
+  const toggleSingletonPane = useCallback<typeof storeToggleSingletonPane>(
+    (threadId, input) => {
+      if (embedMode && !EMBEDDED_DOCK_PANE_KINDS.has(input.kind)) return;
+      storeToggleSingletonPane(threadId, input);
+    },
+    [embedMode, storeToggleSingletonPane],
+  );
   const closePane = useRightDockStore((store) => store.closePane);
+  const removePane = useRightDockStore((store) => store.removePane);
+  const movePane = useRightDockStore((store) => store.movePane);
   const setActivePane = useRightDockStore((store) => store.setActivePane);
   const setDockOpen = useRightDockStore((store) => store.setDockOpen);
   const updatePane = useRightDockStore((store) => store.updatePane);
@@ -201,13 +260,7 @@ export function SingleChatSurface(props: {
   const draftThread = useComposerDraftStore(
     (store) => store.draftThreadsByThreadId[props.threadId] ?? null,
   );
-  // A registered-but-unpromoted draft is the freeze case: landing a brand-new
-  // chat commits the whole ChatView subtree synchronously. Defer that mount
-  // behind the chat mount loader so the paint is never blocked. Opening an
-  // existing thread keeps today's immediate mount (no draft -> no loader).
-  const isBrandNewDraftThread = draftThread !== null;
-  // File preview must follow the same runtime cwd as chat markdown, diffs, and git:
-  // worktree-backed threads resolve links against their materialized worktree.
+  const isDraftThread = draftThread !== null;
   const workspaceRoot = resolveFilePreviewWorkspaceRoot({
     projectCwd: activeProject?.cwd ?? null,
     threadEnvMode: threadWorkspaceMetadata.envMode ?? draftThread?.envMode ?? null,
@@ -215,18 +268,30 @@ export function SingleChatSurface(props: {
     threadWorkingDirectory:
       threadWorkspaceMetadata.workingDirectory ?? draftThread?.workingDirectory ?? null,
   });
+  const homeDir = useWorkspacePathsStore((store) => store.homeDir);
   const dockGitRepositoryQuery = useQuery(gitBranchesQueryOptions(workspaceRoot));
   const hasGitRepository = dockGitRepositoryQuery.data?.isRepo === true;
   const dockDiffTotals = useRepoDiffTotals({
     gitCwd: workspaceRoot,
     isGitRepo: hasGitRepository,
   });
-  const dockLauncherItems = resolveRightDockLauncherItems({
+  const hasDeviceSupport = useDeviceSupport();
+  const allDockLauncherItems = resolveRightDockLauncherItems({
     hasWorkspace: workspaceRoot !== null,
     hasGitRepository,
     hasReview: dockDiffTotals.fileCount > 0,
+    hasDeviceSupport,
   });
+  // Lattice owns files, review, and project navigation around the embedded chat.
+  // Keep its dock restricted to the one upstream surface the host does not have:
+  // the simulator pane. Standalone Synara retains the complete dock.
+  const dockLauncherItems = props.embedMode
+    ? allDockLauncherItems.filter(({ kind }) => kind === "device")
+    : allDockLauncherItems;
   const availableDockPaneKinds = dockLauncherItems.map(({ kind }) => kind);
+  const presentedDockState = props.embedMode
+    ? restrictRightDockStateToKinds(dockState, EMBEDDED_DOCK_PANE_KINDS)
+    : dockState;
   const projects = useStore((store) => store.projects);
   const threadsHydrated = useStore((store) => store.threadsHydrated);
   const { settings: appSettings } = useAppSettings();
@@ -236,13 +301,17 @@ export function SingleChatSurface(props: {
   const [editorExpandedDirectories, setEditorExpandedDirectories] = useState<ReadonlySet<string>>(
     () => new Set(readEditorViewState(props.threadId)?.expandedDirectories ?? []),
   );
-  const [editorCenterMode, setEditorCenterMode] = useState<"file" | "diff">(() =>
+  const [editorCenterMode, setEditorCenterMode] = useState<EditorCenterMode>(() =>
     props.search.editorFilePath
       ? "file"
       : (readEditorViewState(props.threadId)?.centerMode ?? "diff"),
   );
-  // This route component is reused across thread navigations; reload the
-  // persisted editor view state when the thread changes.
+  const [editorEditTarget, setEditorEditTarget] = useState<{
+    filePath: string;
+    basePath: string | null;
+    baseRev: DiffEditBaseRev;
+    returnMode: "file" | "diff";
+  } | null>(null);
   const editorViewStateThreadIdRef = useRef(props.threadId);
   useEffect(() => {
     if (editorViewStateThreadIdRef.current === props.threadId) {
@@ -250,11 +319,14 @@ export function SingleChatSurface(props: {
     }
     editorViewStateThreadIdRef.current = props.threadId;
     const persisted = readEditorViewState(props.threadId);
-    // Re-seed editor view state from storage asynchronously so the reset is not a
-    // synchronous setState in the effect body; both setters are user-mutable
-    // elsewhere, so deriving here would mean stamping the thread key in every one.
+    // Re-seeded asynchronously: both setters are user-mutable elsewhere, so deriving would mean stamping the thread key in each.
     const timer = window.setTimeout(() => {
-      setEditorExpandedDirectories(new Set(persisted?.expandedDirectories ?? []));
+      setEditorExpandedDirectories((current) => {
+        const next = persisted?.expandedDirectories ?? [];
+        return current.size === next.length && next.every((directory) => current.has(directory))
+          ? current
+          : new Set(next);
+      });
       setEditorCenterMode(props.search.editorFilePath ? "file" : (persisted?.centerMode ?? "diff"));
     }, 0);
     return () => window.clearTimeout(timer);
@@ -266,7 +338,7 @@ export function SingleChatSurface(props: {
     }
     storeEditorViewState(props.threadId, {
       expandedDirectories: [...editorExpandedDirectories],
-      centerMode: editorCenterMode,
+      centerMode: editorCenterModeFamily(editorCenterMode),
     });
   }, [editorCenterMode, editorExpandedDirectories, editorViewActive, props.threadId]);
   const [editorDiffPanelState, setEditorDiffPanelState] = useState<
@@ -279,8 +351,26 @@ export function SingleChatSurface(props: {
   const [editorDiffFiles, setEditorDiffFiles] = useState<ReadonlyArray<FileDiffMetadata>>([]);
   const [editorDiffFilesLoading, setEditorDiffFilesLoading] = useState(false);
   const [editorDiffOptionsControl, setEditorDiffOptionsControl] = useState<ReactNode | null>(null);
+  const [editorDiffVisibleFilePath, setEditorDiffVisibleFilePath] = useState<string | null>(null);
+  const [searchPaletteOpen, setSearchPaletteOpen] = useState(false);
+  const [searchPaletteMode, setSearchPaletteMode] = useState<WorkspaceSearchPaletteMode>("files");
+  const floatingBrowserRequested = useFloatingBrowserRequestStore(
+    useMemo(() => selectFloatingBrowserRequested(props.threadId), [props.threadId]),
+  );
+  const requestFloatingBrowser = useFloatingBrowserRequestStore((store) => store.request);
+  const dismissFloatingBrowserForThread = useFloatingBrowserRequestStore((store) => store.dismiss);
+  const dismissFloatingBrowser = useCallback(() => {
+    dismissFloatingBrowserForThread(props.threadId);
+  }, [dismissFloatingBrowserForThread, props.threadId]);
 
-  const activePane = resolveActivePane(dockState);
+  const activePane = resolveActivePane(presentedDockState);
+  const floatingBrowserVisible =
+    !props.embedMode &&
+    shouldRenderFloatingBrowserPanel({
+      hostThreadId: props.threadId,
+      floatingThreadId: floatingBrowserRequested ? props.threadId : null,
+      dockBrowserVisible: presentedDockState.open && activePane?.kind === "browser",
+    });
   const {
     activePaneRuntimeMode,
     requestActivePaneLive: requestActiveDockPaneLive,
@@ -290,8 +380,6 @@ export function SingleChatSurface(props: {
     activePane,
   });
 
-  // Bridge the dock's active browser/diff pane back into the panelState shape the
-  // chat shell still consumes (diff badge, toggle pressed state, transcript gating).
   const chatPanelState: SplitViewPanePanelState = {
     panel:
       activePane && (activePane.kind === "browser" || activePane.kind === "diff")
@@ -311,14 +399,36 @@ export function SingleChatSurface(props: {
     requestImmediateDockHydration("browser");
     toggleSingletonPane(props.threadId, { kind: "browser" });
   };
+  const handleToggleDevice = () => {
+    requestImmediateDockHydration("device");
+    toggleSingletonPane(props.threadId, { kind: "device" });
+  };
   const handleToggleRightDock = () => {
     setDockOpen(props.threadId, !dockState.open);
+  };
+  const handleToggleDockTerminal = () => {
+    requestImmediateDockHydration("terminal");
+    toggleDockTerminalPane(props.threadId);
   };
   const handleOpenBrowserUrl = () => {
     requestImmediateDockHydration("browser");
     openPane(props.threadId, { kind: "browser" });
   };
   const handleOpenTurnDiff = (turnId: TurnId, filePath?: string) => {
+    // Lattice owns review UI around the embedded chat, whose dock is reserved
+    // for the simulator. File rows open in the host editor and the Review
+    // button opens the host's changes drawer.
+    if (props.embedMode) {
+      if (
+        postOpenReviewToLattice(readEmbedMode(), {
+          threadId: props.threadId,
+          turnId,
+          filePath,
+        })
+      ) {
+        return;
+      }
+    }
     requestImmediateDockHydration("diff");
     openPane(props.threadId, {
       kind: "diff",
@@ -326,6 +436,45 @@ export function SingleChatSurface(props: {
       diffFilePath: filePath ?? null,
     });
   };
+  const handleOpenWorkspaceSearchFile = useCallback(
+    (relativePath: string) => {
+      requestImmediateDockHydration("file");
+      openPane(props.threadId, { kind: "file", filePath: relativePath });
+    },
+    [requestImmediateDockHydration, openPane, props.threadId],
+  );
+
+  const handleOpenWorkspaceSearchDirectory = useCallback(
+    (relativePath: string) => {
+      requestImmediateDockHydration("explorer");
+      openPane(props.threadId, { kind: "explorer" });
+      requestExplorerReveal(props.threadId, relativePath);
+    },
+    [requestImmediateDockHydration, openPane, props.threadId],
+  );
+
+  // Registered with capture so it wins over page-level defaults (print, browser find) while the chat surface is mounted.
+  const shortcutConfig = useQuery(serverConfigQueryOptions());
+  const searchKeybindings = shortcutConfig.data?.keybindings ?? EMPTY_KEYBINDINGS;
+  useEffect(() => {
+    if (editorViewActive) return;
+
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.repeat || isShortcutDispatchSuspended()) return;
+      const command = resolveShortcutCommand(event, searchKeybindings, {
+        context: { terminalFocus: isTerminalFocused() },
+      });
+      const mode =
+        command === "search.files" ? "files" : command === "search.content" ? "snippets" : null;
+      if (mode === null) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setSearchPaletteMode(mode);
+      setSearchPaletteOpen(true);
+    };
+    window.addEventListener("keydown", onKeyDown, { capture: true });
+    return () => window.removeEventListener("keydown", onKeyDown, { capture: true });
+  }, [editorViewActive, searchKeybindings]);
 
   const handleOpenEditorView = () => {
     void navigate({
@@ -339,6 +488,17 @@ export function SingleChatSurface(props: {
     });
   };
 
+  // These chat actions change state on the same route, so the router blocker cannot see them and the editor's dirty guard runs.
+  const editorLeaveGuardRef = useRef<EditorLeaveGuard | null>(null);
+  const guardEditorLeave = (run: () => void) => {
+    const guard = editorLeaveGuardRef.current;
+    if (guard) {
+      guard.guardLeavingEdit(run);
+    } else {
+      run();
+    }
+  };
+
   const handleCloseEditorView = () => {
     void navigate({
       to: "/$threadId",
@@ -347,19 +507,22 @@ export function SingleChatSurface(props: {
     });
   };
 
-  const handleSelectEditorFile = (filePath: string) => {
-    setEditorCenterMode("file");
-    void navigate({
-      to: "/$threadId",
-      params: { threadId: props.threadId },
-      replace: true,
-      search: (previous) => ({
-        ...stripDiffSearchParams(previous),
-        view: "editor",
-        editorFilePath: filePath,
-      }),
+  const handleSelectEditorFile = (filePath: string, beforeOpen?: () => void) =>
+    guardEditorLeave(() => {
+      beforeOpen?.();
+      setEditorCenterMode("file");
+      setEditorEditTarget(null);
+      void navigate({
+        to: "/$threadId",
+        params: { threadId: props.threadId },
+        replace: true,
+        search: (previous) => ({
+          ...stripDiffSearchParams(previous),
+          view: "editor",
+          editorFilePath: filePath,
+        }),
+      });
     });
-  };
 
   const handleToggleEditorDirectory = (directoryPath: string) => {
     setEditorExpandedDirectories((previous) => {
@@ -373,30 +536,76 @@ export function SingleChatSurface(props: {
     });
   };
 
-  const handleEditorToggleDiff = () => {
-    setEditorCenterMode((current) =>
-      current === "diff" && props.search.editorFilePath ? "file" : "diff",
-    );
+  const handleEditFileInEditorView = (filePath: string, beforeOpen?: () => void) =>
+    guardEditorLeave(() => {
+      beforeOpen?.();
+      setEditorEditTarget({
+        filePath,
+        basePath: null,
+        baseRev: { rev: "HEAD" },
+        returnMode: "file",
+      });
+      setEditorCenterMode("fileEdit");
+    });
+
+  const handleEditDiffFileInEditorView = (request: DiffFileEditRequest) =>
+    guardEditorLeave(() => {
+      setEditorEditTarget({
+        filePath: request.filePath,
+        basePath: request.basePath ?? null,
+        baseRev: request.baseRev,
+        returnMode: "diff",
+      });
+      setEditorCenterMode(request.mode === "diff" ? "diffEdit" : "fileEdit");
+    });
+
+  const handleCloseEditorEdit = () => {
+    setEditorCenterMode(editorEditTarget?.returnMode ?? "file");
+    setEditorEditTarget(null);
   };
 
-  const handleEditorOpenTurnDiff = (turnId: TurnId, filePath?: string) => {
-    setEditorCenterMode("diff");
-    setEditorDiffPanelState({
-      panel: "diff",
-      diffTurnId: turnId,
-      diffFilePath: filePath ?? null,
+  const handleEditDiffFileFromDock = (request: DiffFileEditRequest) => {
+    handleEditDiffFileInEditorView(request);
+    void navigate({
+      to: "/$threadId",
+      params: { threadId: props.threadId },
+      search: (previous) => ({
+        ...stripDiffSearchParams(previous),
+        view: "editor",
+      }),
     });
   };
 
-  const handleUpdateEditorDiffPanelState = (
-    patch: Partial<Pick<SplitViewPanePanelState, "panel" | "diffTurnId" | "diffFilePath">>,
-  ) => {
-    setEditorDiffPanelState((previous) => ({
-      panel: "diff",
-      diffTurnId: "diffTurnId" in patch ? (patch.diffTurnId ?? null) : previous.diffTurnId,
-      diffFilePath: "diffFilePath" in patch ? (patch.diffFilePath ?? null) : previous.diffFilePath,
-    }));
-  };
+  const handleEditorToggleDiff = () =>
+    guardEditorLeave(() => {
+      setEditorEditTarget(null);
+      setEditorCenterMode((current) =>
+        editorCenterModeFamily(current) === "diff" && props.search.editorFilePath ? "file" : "diff",
+      );
+    });
+
+  const handleEditorOpenTurnDiff = (turnId: TurnId, filePath?: string) =>
+    guardEditorLeave(() => {
+      setEditorCenterMode("diff");
+      setEditorEditTarget(null);
+      setEditorDiffPanelState({
+        panel: "diff",
+        diffTurnId: turnId,
+        diffFilePath: filePath ?? null,
+      });
+    });
+
+  const handleUpdateEditorDiffPanelState = useCallback(
+    (patch: Partial<Pick<SplitViewPanePanelState, "panel" | "diffTurnId" | "diffFilePath">>) => {
+      setEditorDiffPanelState((previous) => ({
+        panel: "diff",
+        diffTurnId: "diffTurnId" in patch ? (patch.diffTurnId ?? null) : previous.diffTurnId,
+        diffFilePath:
+          "diffFilePath" in patch ? (patch.diffFilePath ?? null) : previous.diffFilePath,
+      }));
+    },
+    [],
+  );
   const handleEditorDiffFilesChange = (
     files: ReadonlyArray<FileDiffMetadata>,
     isLoading: boolean,
@@ -404,17 +613,19 @@ export function SingleChatSurface(props: {
     setEditorDiffFiles(files);
     setEditorDiffFilesLoading(isLoading);
   };
-  const handleSelectEditorDiffFile = (filePath: string) => {
-    setEditorCenterMode("diff");
-    setEditorDiffPanelState((previous) => ({
-      ...previous,
-      panel: "diff",
-      diffFilePath: filePath,
-    }));
+  const handleEditorDiffVisibleFileChange = (filePath: string | null) => {
+    setEditorDiffVisibleFilePath(filePath);
   };
-  const handleEditorDiffOptionsChange = (control: ReactNode | null) => {
-    setEditorDiffOptionsControl(control);
-  };
+  const handleSelectEditorDiffFile = (filePath: string) =>
+    guardEditorLeave(() => {
+      setEditorCenterMode("diff");
+      setEditorEditTarget(null);
+      setEditorDiffPanelState((previous) => ({
+        ...previous,
+        panel: "diff",
+        diffFilePath: filePath,
+      }));
+    });
   const handleReferenceInChat = (reference: ChatFileReference) => {
     appendChatFileReference(props.threadId, reference);
   };
@@ -425,11 +636,8 @@ export function SingleChatSurface(props: {
     addChatFileComment(props.threadId, comment);
   };
 
-  // Hover warm-up shared by both surfaces' file openers: file contents land in
-  // the React Query cache and the matching Shiki highlighter loads, so the
-  // preview paints instantly on click.
   const prefetchOpenerFile = (path: string) => {
-    if (!workspaceRoot) {
+    if (!workspaceRoot || resolveWorkspaceDirectoryOpenTarget(path, workspaceRoot) !== null) {
       return;
     }
     const relativePath = resolveWorkspaceFileOpenTarget(path, workspaceRoot);
@@ -437,28 +645,138 @@ export function SingleChatSurface(props: {
       prefetchWorkspaceFile(queryClient, workspaceRoot, relativePath);
     }
   };
-  // Chat surface: file references open in the right-dock file pane. References
-  // outside the workspace report unhandled so chips fall back to the external
-  // editor.
-  const dockFileOpener: WorkspaceFileOpener = {
-    openFile: (path) => {
-      // In-workspace references map to relative paths for the file-read RPC;
-      // binary previews in a session's scratch workspace (outside the chat
-      // workspace) open by absolute path through the local-image route.
+  const {
+    expandedImage: embeddedExpandedImage,
+    setExpandedImage: setEmbeddedExpandedImage,
+    closeExpandedImage: closeEmbeddedExpandedImage,
+    navigateExpandedImage: navigateEmbeddedExpandedImage,
+  } = useExpandedImagePreview();
+  const openEmbeddedImagePreview = (path: string) => {
+    void fetchGrantedLocalImageUrl(queryClient, {
+      src: path,
+      cwd: workspaceRoot ?? undefined,
+      threadId: props.threadId,
+    })
+      .then((src) => {
+        setEmbeddedExpandedImage({ images: [{ src, name: localImageFileName(path) }], index: 0 });
+      })
+      .catch((error: unknown) => {
+        toastManager.add({
+          type: "error",
+          title: t("chat:couldNotOpenGeneratedImage"),
+          description: error instanceof Error ? error.message : t("chat:theFileMayBeUnavailable"),
+        });
+      });
+  };
+  // Lattice's embedded dock holds only the simulator, so a reference never opens
+  // a dock pane there: workspace files (directories included) go to the host's
+  // editor, an image outside the workspace opens in the image viewer, and any
+  // other reference renders without a click.
+  const embeddedFileOpener: WorkspaceFileOpener = {
+    openFile: (path, beforeOpen) => {
+      const target = resolveEmbeddedFileOpenTarget(path, workspaceRoot);
+      if (target?.kind === "host") {
+        if (!postOpenFileToLattice(readEmbedMode(), target.relativePath)) {
+          return false;
+        }
+        beforeOpen?.();
+        return true;
+      }
+      if (target?.kind === "image") {
+        beforeOpen?.();
+        openEmbeddedImagePreview(target.path);
+        return true;
+      }
+      return false;
+    },
+    canOpenFile: (path) => resolveEmbeddedFileOpenTarget(path, workspaceRoot) !== null,
+    prefetchFile: prefetchOpenerFile,
+  };
+  // Chat surface: file references open in the right-dock file pane, while the
+  // workspace root and explicit directory references open in Explorer.
+  // Other references retain the existing dock file preview and external-editor
+  // fallback behavior.
+  const handoffFolderExternally = (path: string, position?: { x: number; y: number }): void => {
+    void showExternalFolderMenu({ path, position });
+  };
+  const openDockDirectory = (path: string, position?: { x: number; y: number }): boolean => {
+    const workspacePath = resolveWorkspaceFileOpenTarget(path, workspaceRoot);
+    if (workspacePath) {
+      requestImmediateDockHydration("explorer");
+      openPane(props.threadId, { kind: "explorer" });
+      requestExplorerReveal(props.threadId, workspacePath);
+      return true;
+    }
+    handoffFolderExternally(path, position);
+    return true;
+  };
+  const standaloneDockFileOpener: WorkspaceFileOpener = {
+    openFile: (path, beforeOpen) => {
+      const directoryPath = resolveWorkspaceDirectoryOpenTarget(path, workspaceRoot);
+      if (directoryPath !== null) {
+        beforeOpen?.();
+        requestImmediateDockHydration("explorer");
+        openPane(props.threadId, { kind: "explorer" });
+        requestExplorerReveal(props.threadId, directoryPath);
+        return true;
+      }
       const targetPath = resolveDockFileOpenTarget(path, workspaceRoot);
       if (!targetPath) {
         return false;
       }
+      beforeOpen?.();
       requestImmediateDockHydration("file");
       openPane(props.threadId, { kind: "file", filePath: targetPath });
       return true;
     },
+    openFileReference: async (path, beforeOpen, position) => {
+      const directoryPath = resolveWorkspaceDirectoryOpenTarget(path, workspaceRoot);
+      if (directoryPath !== null) {
+        beforeOpen?.();
+        requestImmediateDockHydration("explorer");
+        openPane(props.threadId, { kind: "explorer" });
+        requestExplorerReveal(props.threadId, directoryPath);
+        return true;
+      }
+      const targetPath = resolveDockFileOpenTarget(path, workspaceRoot);
+      if (!targetPath) {
+        return false;
+      }
+      const openFilePane = () => {
+        beforeOpen?.();
+        requestImmediateDockHydration("file");
+        openPane(props.threadId, { kind: "file", filePath: targetPath });
+      };
+      const api = readNativeApi();
+      if (!api) {
+        openFilePane();
+        return true;
+      }
+      try {
+        const entry = await api.projects.resolveEntry({
+          path: targetPath,
+          ...(workspaceRoot ? { cwd: workspaceRoot } : {}),
+        });
+        if (entry.kind === "directory") {
+          return openDockDirectory(path, position);
+        }
+      } catch {}
+      openFilePane();
+      return true;
+    },
     prefetchFile: prefetchOpenerFile,
   };
-  // Editor surface: the center file pane is already the file viewer, so file
-  // references select into it instead of opening a dock pane.
+  const dockFileOpener = props.embedMode ? embeddedFileOpener : standaloneDockFileOpener;
+  // Folder references without a trailing separator reach the file preview as a
+  // normal read. The preview reports the directory error here so the dock can
+  // replace that tab with Explorer, or hand an out-of-workspace folder to the
+  // external editor instead of leaving a read error on screen.
+  const handleDockOpenDirectory = (paneId: string, path: string): boolean => {
+    closePane(props.threadId, paneId);
+    return openDockDirectory(path);
+  };
   const editorFileOpener: WorkspaceFileOpener = {
-    openFile: (path) => {
+    openFile: (path, beforeOpen) => {
       if (!workspaceRoot) {
         return false;
       }
@@ -466,7 +784,31 @@ export function SingleChatSurface(props: {
       if (!relativePath) {
         return false;
       }
-      handleSelectEditorFile(relativePath);
+      handleSelectEditorFile(relativePath, beforeOpen);
+      return true;
+    },
+    openFileReference: async (path, beforeOpen, position) => {
+      if (!workspaceRoot) {
+        return false;
+      }
+      const relativePath = resolveWorkspaceFileOpenTarget(path, workspaceRoot);
+      if (!relativePath) {
+        return false;
+      }
+      const api = readNativeApi();
+      if (api) {
+        try {
+          const entry = await api.projects.resolveEntry({
+            cwd: workspaceRoot,
+            path: relativePath,
+          });
+          if (entry.kind === "directory") {
+            handoffFolderExternally(path, position);
+            return true;
+          }
+        } catch {}
+      }
+      handleSelectEditorFile(relativePath, beforeOpen);
       return true;
     },
     prefetchFile: prefetchOpenerFile,
@@ -558,78 +900,55 @@ export function SingleChatSurface(props: {
       toggleSingletonPane(props.threadId, { kind: "browser" });
     },
     onOpen: (requestedThreadId) => {
-      routeSingleBrowserPanelOpenRequest({
+      routeSingleDockPaneOpenRequest({
         currentThreadId: props.threadId,
         requestedThreadId,
-        requestImmediateBrowserHydration: () => requestImmediateDockHydration("browser"),
-        openBrowserPane: (threadId) => openPane(threadId, { kind: "browser" }),
+        requestImmediateHydration: () => requestImmediateDockHydration("browser"),
+        openPane: requestFloatingBrowser,
       });
     },
   });
 
+  useDevicePaneOpenRequests({
+    onOpenPaneRequested:
+      hasDeviceSupport && appSettings.autoOpenDevicePane
+        ? (event) => {
+            routeSingleDockPaneOpenRequest({
+              currentThreadId: props.threadId,
+              requestedThreadId: event.threadId,
+              requestImmediateHydration: () => requestImmediateDockHydration("device"),
+              openPane: (threadId) => openPane(threadId, { kind: "device" }),
+            });
+          }
+        : null,
+  });
+  const canvasAccess = useDesignCanvasAccess();
+  useCanvasPaneOpenRequests({
+    onOpenPaneRequested:
+      canvasAccess === "granted"
+        ? (request) =>
+            openCanvasPaneForAgent({
+              currentThreadId: props.threadId,
+              request,
+              requestImmediateHydration: () => requestImmediateDockHydration("canvas"),
+            })
+        : null,
+  });
   const excludedThreadIds = new Set<ThreadId>([props.threadId]);
 
-  // Sidechat tab labels only need thread titles, so subscribe to the coarse
-  // sidebar-summary selector (turn-level changes) instead of the full thread
-  // selector, which re-emits on every streaming token of any thread and would
-  // otherwise re-render the entire chat surface + right dock + active pane.
+  // Use the coarse sidebar-summary selector: the full thread selector re-emits on every streaming token of any thread.
   const threadSummaries = useStore(useMemo(() => createSidebarThreadSummariesSelector(), []));
-  const sidechatPaneRetentionVersion = useSyncExternalStore(
-    subscribeSidechatPaneRetention,
-    getSidechatPaneRetentionVersion,
-    getSidechatPaneRetentionVersion,
+  const existingThreadIds = useMemo(
+    () => new Set(threadSummaries.map((thread) => thread.id)),
+    [threadSummaries],
   );
-  useEffect(() => {
-    if (!threadsHydrated) {
-      return;
-    }
-    const existingThreadIds = new Set(threadSummaries.map((thread) => thread.id));
-    for (const pane of dockState.panes) {
-      if (pane.kind === "sidechat" && pane.threadId && existingThreadIds.has(pane.threadId)) {
-        clearSidechatPaneRetention(pane.threadId);
-      }
-    }
-    const missingPaneIds = findMissingSidechatPaneIds(dockState, existingThreadIds);
-    if (missingPaneIds.length === 0) {
-      return;
-    }
-
-    const timerIds: number[] = [];
-    for (const paneId of missingPaneIds) {
-      const pane = dockState.panes.find((candidate) => candidate.id === paneId);
-      const remainingGraceMs = pane?.threadId ? sidechatPaneRetentionRemainingMs(pane.threadId) : 0;
-      if (remainingGraceMs === null) {
-        continue;
-      }
-      if (remainingGraceMs <= 0) {
-        if (pane?.threadId) {
-          clearSidechatPaneRetention(pane.threadId);
-        }
-        closePane(props.threadId, paneId);
-        continue;
-      }
-      timerIds.push(
-        window.setTimeout(() => {
-          if (pane?.threadId) {
-            clearSidechatPaneRetention(pane.threadId);
-          }
-          closePane(props.threadId, paneId);
-        }, remainingGraceMs),
-      );
-    }
-    return () => {
-      for (const timerId of timerIds) {
-        window.clearTimeout(timerId);
-      }
-    };
-  }, [
-    closePane,
+  useSidechatDockPanePruning({
+    hostId: props.threadId,
     dockState,
-    props.threadId,
-    sidechatPaneRetentionVersion,
-    threadSummaries,
+    existingThreadIds,
     threadsHydrated,
-  ]);
+    removePane,
+  });
   const editorProjectOptions = projects.flatMap((project) =>
     project.kind === "project" ? [{ id: project.id, name: project.name }] : [],
   );
@@ -637,6 +956,7 @@ export function SingleChatSurface(props: {
     const latestThread = sortThreadsForSidebar(
       threadSummaries.filter((thread) => thread.projectId === projectId),
       appSettings.sidebarThreadSortOrder,
+      { attentionFirst: appSettings.sidebarThreadAttentionFirst },
     )[0];
 
     if (latestThread) {
@@ -668,66 +988,72 @@ export function SingleChatSurface(props: {
     void openEditorProject(projectId).catch((error: unknown) => {
       toastManager.add({
         type: "error",
-        title: "Unable to open project",
-        description: error instanceof Error ? error.message : "The project could not be opened.",
+        title: t("chat:unableToOpenProject"),
+        description: error instanceof Error ? error.message : t("chat:theProjectCouldNotBeOpened"),
       });
     });
   };
-  const hasNamedFilePane = dockState.panes.some(
-    (pane) => pane.kind === "file" && pane.filePath !== null,
+  const paneLabelOverrides = useMemo(
+    () => buildRightDockPaneLabelOverrides(dockState.panes, threadSummaries),
+    [dockState.panes, threadSummaries],
   );
-  const hasNumberedPullRequestPane = dockState.panes.some(
-    (pane) => pane.kind === "pullRequest" && pane.pullRequestNumber !== null,
-  );
-  let paneLabelOverrides: Record<string, string | undefined> | undefined;
-  if (hasNamedFilePane || hasNumberedPullRequestPane) {
-    const overrides: Record<string, string | undefined> = {};
-    for (const pane of dockState.panes) {
-      if (pane.kind === "file" && pane.filePath) {
-        overrides[pane.id] = basenameOfPath(pane.filePath);
-      } else if (pane.kind === "pullRequest" && pane.pullRequestNumber !== null) {
-        overrides[pane.id] = pullRequestPaneTabLabel(pane.pullRequestNumber);
-      }
-    }
-    paneLabelOverrides = overrides;
-  }
 
-  // The pull request pane is a singleton, so at most one tab needs the live state glyph.
   const pullRequestPane = dockState.panes.find(
     (pane) => pane.kind === "pullRequest" && pullRequestDetailInputFromPane(pane) !== null,
   );
   const pullRequestPaneStateIcon = usePullRequestPaneStateIcon(
     pullRequestPane ? pullRequestDetailInputFromPane(pullRequestPane) : null,
   );
+  const canvasPaneIcons = useMemo(
+    () => (canvasAccess === "granted" ? canvasDockPaneIcons(dockState.panes) : undefined),
+    [canvasAccess, dockState.panes],
+  );
   const paneIconOverrides =
     pullRequestPane && pullRequestPaneStateIcon
-      ? { [pullRequestPane.id]: pullRequestPaneStateIcon }
-      : undefined;
+      ? { ...canvasPaneIcons, [pullRequestPane.id]: pullRequestPaneStateIcon }
+      : canvasPaneIcons;
 
-  const handleAddDockPane = (kind: RightDockPaneKind) => {
-    requestImmediateDockHydration(kind);
-    if (kind === "sidechat") {
-      // Sidechat spawns a thread; reuse the composer's /side flow (correct model
-      // selection) published via the registry instead of opening an empty pane.
-      const createSidechat = getSidechatCreator(props.threadId);
+  const createDockSidechat = async () => {
+    requestImmediateDockHydration("sidechat");
+    try {
+      const createSidechat = await waitForSidechatCreator(props.threadId);
       if (!createSidechat) {
         toastManager.add({
           type: "warning",
-          title: "Side is unavailable",
-          description: "Open a server-backed main thread before starting Side.",
+          title: t("chat:sideChatIsUnavailable"),
+          description: t("chat:openAServerBackedMainThreadBeforeStartingA"),
         });
         return;
       }
-      void createSidechat().catch((error) => {
-        toastManager.add({
-          type: "error",
-          title: "Could not start Side",
-          description:
-            error instanceof Error ? error.message : "An error occurred while creating Side.",
-        });
+      await createSidechat();
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: t("chat:couldNotStartSideChat"),
+        description:
+          error instanceof Error ? error.message : t("chat:anErrorOccurredWhileCreatingSideChat"),
       });
+    }
+  };
+  const sourceSidechats = useStore(
+    useMemo(() => createSidechatSummariesForSourceSelector(props.threadId), [props.threadId]),
+  );
+  useSidechatShortcut({
+    threadId: props.threadId,
+    enabled: props.search.view !== "editor",
+    keybindings: shortcutConfig.data?.keybindings ?? [],
+    sidechats: sourceSidechats,
+    createSidechat: createDockSidechat,
+    revealSidechat: () => requestImmediateDockHydration("sidechat"),
+    onHidden: () => requestComposerFocus(props.threadId),
+  });
+
+  const handleAddDockPane = (kind: RightDockPaneKind) => {
+    if (kind === "sidechat") {
+      void createDockSidechat();
       return;
     }
+    requestImmediateDockHydration(kind);
     openPane(props.threadId, { kind });
   };
 
@@ -738,7 +1064,9 @@ export function SingleChatSurface(props: {
     switch (pane.kind) {
       case "browser":
         return (
-          <Suspense fallback={<PanelStateMessage>Loading browser...</PanelStateMessage>}>
+          <Suspense
+            fallback={<PanelStateMessage>{t("computer:loadingBrowser")}</PanelStateMessage>}
+          >
             <LazyBrowserPanel
               mode="sidebar"
               threadId={props.threadId}
@@ -748,13 +1076,35 @@ export function SingleChatSurface(props: {
             />
           </Suspense>
         );
+      case "device":
+        return (
+          <Suspense fallback={<PanelStateMessage>{t("chat:loadingSimulator")}</PanelStateMessage>}>
+            <LazyDevicePanel
+              mode="sidebar"
+              threadId={props.threadId}
+              onClosePanel={() => closePane(props.threadId, pane.id)}
+              runtimeMode={context.runtimeMode}
+              isVisible={context.isVisible}
+              onRequestLive={requestActiveDockPaneLive}
+            />
+          </Suspense>
+        );
       case "pullRequest":
         return (
-          <Suspense fallback={<PanelStateMessage>Loading pull request...</PanelStateMessage>}>
+          <Suspense
+            fallback={<PanelStateMessage>{t("chat:loadingPullRequest")}</PanelStateMessage>}
+          >
             <PullRequestDockPane
               pane={pane}
+              hostThreadId={props.threadId}
               pollingEnabled={context.isVisible}
               onClose={() => closePane(props.threadId, pane.id)}
+              onSelectPullRequest={(number) =>
+                updatePane(props.threadId, pane.id, {
+                  pullRequestNumber: number,
+                  pullRequestInitialTab: "summary",
+                })
+              }
             />
           </Suspense>
         );
@@ -775,31 +1125,32 @@ export function SingleChatSurface(props: {
               })
             }
             onClosePanel={() => closePane(props.threadId, pane.id)}
+            onEditFile={handleEditDiffFileFromDock}
             liveRefreshEnabled={context.isActive && dockState.open}
             queriesEnabled={context.isActive && dockState.open}
           />
         );
       case "terminal":
         if (context.runtimeMode === "preview") {
-          return <PanelStateMessage>Terminal is sleeping. Restoring shortly.</PanelStateMessage>;
+          return (
+            <PanelStateMessage>{t("chat:terminalIsSleepingRestoringShortly")}</PanelStateMessage>
+          );
         }
-        // Kept mounted across tab switches; visibility toggles the xterm runtime
-        // instead of detaching/reattaching it (avoids the open-lag + fit flicker).
-        // Also sleep it while the dock is collapsed: a closed dock keeps the pane
-        // mounted (offcanvas is CSS-only), so without this the off-screen terminal
-        // would keep WebGL + resize observers alive for nothing.
+        // A closed dock keeps the pane mounted (offcanvas is CSS-only), so sleep the terminal or WebGL and resize observers stay alive.
         return (
-          <Suspense fallback={<PanelStateMessage>Loading terminal...</PanelStateMessage>}>
+          <Suspense fallback={<PanelStateMessage>{t("chat:loadingTerminal")}</PanelStateMessage>}>
             <DockTerminalPane
+              paneId={pane.id}
               hostThreadId={props.threadId}
               projectId={props.projectId}
               isActive={context.isActive && dockState.open}
+              onClosePanel={() => removePane(props.threadId, pane.id)}
             />
           </Suspense>
         );
       case "git":
         return (
-          <Suspense fallback={<PanelStateMessage>Loading Git...</PanelStateMessage>}>
+          <Suspense fallback={<PanelStateMessage>{t("chat:loadingGit")}</PanelStateMessage>}>
             <GitPanel
               hostThreadId={props.threadId}
               projectId={props.projectId}
@@ -809,9 +1160,11 @@ export function SingleChatSurface(props: {
         );
       case "explorer":
         return (
-          <Suspense fallback={<PanelStateMessage>Loading explorer...</PanelStateMessage>}>
+          <Suspense fallback={<PanelStateMessage>{t("chat:loadingExplorer")}</PanelStateMessage>}>
             <DockExplorerPane
+              threadId={props.threadId}
               workspaceRoot={workspaceRoot}
+              isVisible={context.isVisible}
               onReferenceInChat={handleReferenceInChat}
               onAskWhyInChat={handleAskWhyInChat}
               onCommentInChat={handleCommentInChat}
@@ -820,39 +1173,68 @@ export function SingleChatSurface(props: {
         );
       case "file":
         return (
-          <Suspense fallback={<PanelStateMessage>Loading file...</PanelStateMessage>}>
+          <Suspense
+            fallback={
+              <PanelStateMessage>{t("workspace:filePreview_loadingFile")}</PanelStateMessage>
+            }
+          >
             <DockFilePane
               workspaceRoot={workspaceRoot}
               filePath={pane.filePath}
+              isVisible={context.isVisible}
               onReferenceInChat={handleReferenceInChat}
               onAskWhyInChat={handleAskWhyInChat}
               onCommentInChat={handleCommentInChat}
+              onOpenDirectory={(filePath) => handleDockOpenDirectory(pane.id, filePath)}
             />
           </Suspense>
         );
+      case "subagents":
+        return <SubagentsDockPane hostThreadId={props.threadId} />;
+      case "artifact":
+        return pane.artifactId ? (
+          <Suspense
+            fallback={<PanelStateMessage>{t("workspace:artifactLoading")}</PanelStateMessage>}
+          >
+            <ArtifactDockPane
+              threadId={props.threadId}
+              artifactId={pane.artifactId}
+              onClose={() => closePane(props.threadId, pane.id)}
+            />
+          </Suspense>
+        ) : (
+          <RightDockPanePlaceholder kind={pane.kind} />
+        );
+      case "canvas":
+        if (canvasAccess !== "granted")
+          return (
+            <CanvasDockPaneLocked
+              hostThreadId={props.threadId}
+              paneId={pane.id}
+              pending={canvasAccess === "pending"}
+            />
+          );
+        return pane.canvasWorkId ? (
+          <Suspense
+            fallback={<PanelStateMessage>{t("workspace:designLoading")}</PanelStateMessage>}
+          >
+            <CanvasDockPane
+              hostThreadId={props.threadId}
+              workId={pane.canvasWorkId}
+              pageId={pane.canvasPageId ?? null}
+            />
+          </Suspense>
+        ) : (
+          <RightDockPanePlaceholder kind={pane.kind} />
+        );
+      case "backgroundTasks":
+        return <BackgroundTasksDockPane hostThreadId={props.threadId} />;
       case "sidechat":
-        if (!pane.threadId) {
-          return <RightDockPanePlaceholder kind="sidechat" />;
-        }
-        if (!threadSummaries.some((thread) => thread.id === pane.threadId)) {
-          return <PanelStateMessage>Loading side chat...</PanelStateMessage>;
-        }
-        if (context.runtimeMode === "preview") {
-          return null;
-        }
         return (
-          <DeferredChatView
-            threadId={pane.threadId}
-            paneScopeId={dockSidechatPaneScopeId(pane.id)}
-            deferMount={false}
-            surfaceMode="split"
-            isFocusedPane={false}
-            panelState={DOCK_EMBEDDED_PANEL_STATE}
-            onToggleDiff={noopChatSurfaceAction}
-            onToggleBrowser={noopChatSurfaceAction}
-            onOpenBrowserUrl={noopChatSurfaceAction}
-            onOpenTurnDiff={noopChatSurfaceAction}
-            onCloseThreadPane={() => closePane(props.threadId, pane.id)}
+          <SidechatDockPane
+            pane={pane}
+            runtimeMode={context.runtimeMode}
+            threadExists={pane.threadId !== null && existingThreadIds.has(pane.threadId)}
           />
         );
       default:
@@ -865,9 +1247,7 @@ export function SingleChatSurface(props: {
     setActivePane(props.threadId, paneId);
   };
 
-  // The editor file path arrives via the URL, so an attacker-crafted link can
-  // carry traversal segments ("../../etc"). Treat unsafe values as no selection
-  // so neither the ancestor prefetch nor the preview ever queries them.
+  // The editor file path comes from the URL, so a crafted link can carry "../" segments; unsafe values count as no selection.
   const rawEditorFilePath = props.search.editorFilePath ?? null;
   const selectedEditorFilePath =
     rawEditorFilePath !== null && isWorkspaceRelativePathSafe(rawEditorFilePath)
@@ -883,9 +1263,6 @@ export function SingleChatSurface(props: {
       return;
     }
 
-    // Prefetch every ancestor listing in parallel: the explorer renders one
-    // directory level at a time, so without this each depth waits for the
-    // previous level's response (a per-level request waterfall).
     if (workspaceRoot) {
       for (const parentPath of parentPaths) {
         void queryClient.prefetchQuery(
@@ -898,8 +1275,6 @@ export function SingleChatSurface(props: {
       }
     }
 
-    // Auto-expand the ancestors a tick later so this is not a synchronous setState
-    // in the effect body; the functional update still merges with any user toggles.
     const expandTimer = window.setTimeout(() => {
       setEditorExpandedDirectories((previous) => {
         let changed = false;
@@ -917,7 +1292,7 @@ export function SingleChatSurface(props: {
   }, [workspaceRoot, queryClient, selectedEditorFilePath]);
 
   const editorChatPanelState: SplitViewPanePanelState = {
-    panel: editorCenterMode === "diff" ? "diff" : null,
+    panel: editorCenterModeFamily(editorCenterMode) === "diff" ? "diff" : null,
     diffTurnId: editorDiffPanelState.diffTurnId,
     diffFilePath: editorDiffPanelState.diffFilePath,
     hasOpenedPanel: true,
@@ -939,9 +1314,16 @@ export function SingleChatSurface(props: {
               selectedFilePath={selectedEditorFilePath}
               expandedDirectories={editorExpandedDirectories}
               centerMode={editorCenterMode}
+              editFilePath={editorEditTarget?.filePath ?? null}
+              editDiffBasePath={editorEditTarget?.basePath ?? null}
+              editDiffBaseRev={editorEditTarget?.baseRev ?? null}
+              onEditFile={handleEditFileInEditorView}
+              onCloseEdit={handleCloseEditorEdit}
               diffFiles={editorDiffFiles}
               diffFilesLoading={editorDiffFilesLoading}
-              selectedDiffFilePath={editorDiffPanelState.diffFilePath ?? null}
+              selectedDiffFilePath={
+                editorDiffVisibleFilePath ?? editorDiffPanelState.diffFilePath ?? null
+              }
               diffOptionsControl={editorDiffOptionsControl}
               onSelectDiffFile={handleSelectEditorDiffFile}
               onSelectFile={handleSelectEditorFile}
@@ -952,6 +1334,7 @@ export function SingleChatSurface(props: {
               onAskWhyInChat={handleAskWhyInChat}
               onCommentInChat={handleCommentInChat}
               onSelectProject={handleSelectEditorProject}
+              leaveGuardRef={editorLeaveGuardRef}
               diffPanel={
                 <LazyDiffPanel
                   mode="sidebar"
@@ -959,12 +1342,12 @@ export function SingleChatSurface(props: {
                   panelState={editorDiffPanelState}
                   onUpdatePanelState={handleUpdateEditorDiffPanelState}
                   liveRefreshEnabled={editorCenterMode === "diff"}
-                  // Keep diff data warm while browsing files so switching to the
-                  // diff tab renders instantly instead of cold-fetching.
+                  onEditFile={handleEditDiffFileInEditorView}
                   queriesEnabled
                   hideHeader
                   onRenderableFilesChange={handleEditorDiffFilesChange}
-                  onEditorDiffOptionsChange={handleEditorDiffOptionsChange}
+                  onEditorDiffOptionsChange={setEditorDiffOptionsControl}
+                  onVisibleFileChange={handleEditorDiffVisibleFileChange}
                 />
               }
               chatPanel={
@@ -999,52 +1382,115 @@ export function SingleChatSurface(props: {
       <div
         className={cn(CHAT_MAIN_VIEWPORT_SHELL_CLASS_NAME, CHAT_MAIN_CONTENT_SURFACE_CLASS_NAME)}
       >
-        <ChatPaneDropOverlay
-          canDropInDirection={allowAnySplitDirection}
-          excludedThreadIds={excludedThreadIds}
-          onDrop={handleDropThread}
-          className="flex h-full min-h-0 min-w-0 flex-1"
-        >
-          <RouteInsetSurface surfaceClassName={CHAT_BACKGROUND_CLASS_NAME}>
+        <KeptChatPane slotKey={SINGLE_CHAT_PANE_SCOPE_ID} threadId={props.threadId}>
+          <ChatPaneBody
+            fileOpener={dockFileOpener}
+            dropOverlay={{
+              canDropInDirection: allowAnySplitDirection,
+              excludedThreadIds,
+              onDrop: handleDropThread,
+              className: "flex h-full min-h-0 min-w-0 flex-1",
+            }}
+            inset={{
+              className: CHAT_ROUTE_INSET_SHELL_CLASS_NAME,
+              surfaceClassName: CHAT_BACKGROUND_CLASS_NAME,
+            }}
+          >
             <DeferredChatView
               threadId={props.threadId}
               paneScopeId={SINGLE_CHAT_PANE_SCOPE_ID}
-              deferMount={isBrandNewDraftThread}
+              deferMount={isDraftThread}
               surfaceMode="single"
+              {...(props.embedMode ? { presentationMode: "embed" as const } : {})}
               isFocusedPane
               panelState={chatPanelState}
               onToggleDiff={handleToggleDiff}
               onToggleRightDock={handleToggleRightDock}
+              {...(embedMode ? {} : { onToggleDockTerminal: handleToggleDockTerminal })}
               onToggleBrowser={handleToggleBrowser}
               onOpenBrowserUrl={handleOpenBrowserUrl}
               onOpenTurnDiff={handleOpenTurnDiff}
+              {...(hasDeviceSupport ? { onToggleDevice: handleToggleDevice } : {})}
               onSplitSurface={handleSplitSurface}
               viewModeAction={{
-                label: "Editor view",
+                label: t("chat:environment_editorView"),
                 active: false,
                 onClick: handleOpenEditorView,
               }}
             />
-          </RouteInsetSurface>
-        </ChatPaneDropOverlay>
-        <RightDock
-          state={dockState}
-          minWidth={SINGLE_PANEL_MIN_WIDTH}
-          defaultWidth={DIFF_INLINE_DEFAULT_WIDTH}
-          shouldAcceptWidth={shouldAcceptDockWidth}
-          addMenuKinds={availableDockPaneKinds}
-          launcherItems={dockLauncherItems}
-          motionKey={props.threadId}
-          activePaneRuntimeMode={activePaneRuntimeMode}
-          {...(paneLabelOverrides ? { paneLabelOverrides } : {})}
-          {...(paneIconOverrides ? { paneIconOverrides } : {})}
-          onSelectPane={handleSelectDockPane}
-          onClosePane={(paneId) => closePane(props.threadId, paneId)}
-          onCollapse={() => setDockOpen(props.threadId, false)}
-          onOpenChange={(open) => setDockOpen(props.threadId, open)}
-          onAddPane={handleAddDockPane}
-          renderPane={renderDockPane}
+            {floatingBrowserVisible ? (
+              <FloatingBrowserPanel
+                key={props.threadId}
+                threadId={props.threadId}
+                onClose={dismissFloatingBrowser}
+                onPopToSidebar={() => {
+                  dismissFloatingBrowser();
+                  requestImmediateDockHydration("browser");
+                  openPane(props.threadId, { kind: "browser" });
+                }}
+              />
+            ) : null}
+          </ChatPaneBody>
+        </KeptChatPane>
+        {props.embedMode && !hasDeviceSupport ? null : (
+          <RightDock
+            state={presentedDockState}
+            minWidth={SINGLE_PANEL_MIN_WIDTH}
+            defaultWidth={DIFF_INLINE_DEFAULT_WIDTH}
+            widthStorageKey={`chat_right_dock_width:${props.threadId}`}
+            shouldAcceptWidth={shouldAcceptDockWidth}
+            addMenuKinds={availableDockPaneKinds}
+            launcherItems={dockLauncherItems}
+            motionKey={props.threadId}
+            activePaneRuntimeMode={
+              floatingBrowserVisible && activePane?.kind === "browser"
+                ? "preview"
+                : activePaneRuntimeMode
+            }
+            browserRuntimeMode={floatingBrowserVisible ? "preview" : "live"}
+            {...(paneLabelOverrides ? { paneLabelOverrides } : {})}
+            {...(paneIconOverrides ? { paneIconOverrides } : {})}
+            onSelectPane={handleSelectDockPane}
+            onClosePane={(paneId) => {
+              if (dockState.panes.find((pane) => pane.id === paneId)?.kind === "terminal") {
+                void closeDockTerminalPane({
+                  hostThreadId: props.threadId,
+                  paneId,
+                  confirmationEnabled: appSettings.confirmTerminalTabClose,
+                });
+                return;
+              }
+              if (dockState.panes.find((pane) => pane.id === paneId)?.kind !== "explorer") {
+                closePane(props.threadId, paneId);
+                return;
+              }
+              void flushWorkspaceEditors(queryClient, workspaceRoot).then((saved) => {
+                if (saved) closePane(props.threadId, paneId);
+              });
+            }}
+            onMovePane={(paneId, overPaneId) => movePane(props.threadId, paneId, overPaneId)}
+            onCollapse={() => setDockOpen(props.threadId, false)}
+            onOpenChange={(open) => setDockOpen(props.threadId, open)}
+            onAddPane={handleAddDockPane}
+            renderPane={renderDockPane}
+          />
+        )}
+        <WorkspaceSearchPalette
+          open={searchPaletteOpen}
+          mode={searchPaletteMode}
+          onOpenChange={setSearchPaletteOpen}
+          cwd={workspaceRoot}
+          homeDir={homeDir}
+          onOpenFile={handleOpenWorkspaceSearchFile}
+          onOpenDirectory={handleOpenWorkspaceSearchDirectory}
         />
+        {props.embedMode ? (
+          <ExpandedImageOverlay
+            expandedImage={embeddedExpandedImage}
+            onClose={closeEmbeddedExpandedImage}
+            onNavigate={navigateEmbeddedExpandedImage}
+          />
+        ) : null}
       </div>
     </WorkspaceFileOpenerContext.Provider>
   );

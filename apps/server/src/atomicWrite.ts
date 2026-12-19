@@ -48,8 +48,7 @@ async function ensurePrivateDirectory(directoryPath: string): Promise<void> {
       throw new Error(`Atomic write parent is not a real directory: ${missingDirectory}`);
     }
     if (created && supportsPosixPermissions()) {
-      // This exact entry was atomically created by this call, so repairing the
-      // umask-filtered mode cannot follow a pre-existing final symlink.
+      // This entry was atomically created by this call, so repairing the umask-filtered mode cannot follow a pre-existing symlink.
       await fs.chmod(missingDirectory, PRIVATE_DIRECTORY_MODE);
     } else if (supportsPosixPermissions() && (stat.mode & 0o022) !== 0) {
       throw new Error(`Atomic write parent directory is group/other writable: ${missingDirectory}`);
@@ -85,45 +84,46 @@ function assertSameRegularFile(descriptorStat: Stats, pathStat: Stats, tempPath:
   }
 }
 
-export const writeFileStringAtomically = (input: {
-  readonly filePath: string;
-  readonly contents: string | Uint8Array;
-  readonly mode?: number;
-}) => {
-  const directoryPath = path.dirname(input.filePath);
-  const mode = input.mode ?? PRIVATE_FILE_MODE;
+async function writeDurableTempFile(
+  directoryPath: string,
+  tempPath: string,
+  contents: string | Uint8Array,
+  mode: number,
+): Promise<void> {
+  await ensurePrivateDirectory(directoryPath);
 
-  return Effect.sync(() => `${input.filePath}.${process.pid}.${randomUUID()}.tmp`).pipe(
+  const noFollowFlag = supportsPosixPermissions() ? fsConstants.O_NOFOLLOW : 0;
+  const handle = await fs.open(
+    tempPath,
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollowFlag,
+    mode,
+  );
+  let descriptorStat: Stats | undefined;
+  try {
+    if (supportsPosixPermissions()) await handle.chmod(mode);
+    await handle.writeFile(contents);
+    await handle.sync();
+    descriptorStat = await handle.stat();
+  } finally {
+    await handle.close();
+  }
+
+  if (!descriptorStat) {
+    throw new Error(`Failed to inspect atomic write temporary file: ${tempPath}`);
+  }
+  const pathStat = await fs.lstat(tempPath);
+  assertSameRegularFile(descriptorStat, pathStat, tempPath);
+}
+
+const withTempFile = <A>(
+  filePath: string,
+  run: (tempPath: string) => Promise<A>,
+): Effect.Effect<A, unknown> =>
+  Effect.sync(() => `${filePath}.${process.pid}.${randomUUID()}.tmp`).pipe(
     Effect.flatMap((tempPath) =>
       Effect.uninterruptible(
         Effect.tryPromise({
-          try: async () => {
-            await ensurePrivateDirectory(directoryPath);
-
-            const noFollowFlag = supportsPosixPermissions() ? fsConstants.O_NOFOLLOW : 0;
-            const handle = await fs.open(
-              tempPath,
-              fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollowFlag,
-              mode,
-            );
-            let descriptorStat: Stats | undefined;
-            try {
-              if (supportsPosixPermissions()) await handle.chmod(mode);
-              await handle.writeFile(input.contents);
-              await handle.sync();
-              descriptorStat = await handle.stat();
-            } finally {
-              await handle.close();
-            }
-
-            if (!descriptorStat) {
-              throw new Error(`Failed to inspect atomic write temporary file: ${tempPath}`);
-            }
-            const pathStat = await fs.lstat(tempPath);
-            assertSameRegularFile(descriptorStat, pathStat, tempPath);
-            await fs.rename(tempPath, input.filePath);
-            await syncDirectoryEntry(directoryPath);
-          },
+          try: () => run(tempPath),
           catch: (cause) => cause,
         }).pipe(
           Effect.ensuring(
@@ -135,4 +135,41 @@ export const writeFileStringAtomically = (input: {
       ),
     ),
   );
+
+export const writeFileStringAtomically = (input: {
+  readonly filePath: string;
+  readonly contents: string | Uint8Array;
+  readonly mode?: number;
+  readonly beforeCommit?: () => Promise<void>;
+}) => {
+  const directoryPath = path.dirname(input.filePath);
+  const mode = input.mode ?? PRIVATE_FILE_MODE;
+
+  return withTempFile(input.filePath, async (tempPath) => {
+    await writeDurableTempFile(directoryPath, tempPath, input.contents, mode);
+    await input.beforeCommit?.();
+    await fs.rename(tempPath, input.filePath);
+    await syncDirectoryEntry(directoryPath);
+  });
+};
+
+export const createFileStringExclusively = (input: {
+  readonly filePath: string;
+  readonly contents: string | Uint8Array;
+  readonly mode?: number;
+}) => {
+  const directoryPath = path.dirname(input.filePath);
+  const mode = input.mode ?? PRIVATE_FILE_MODE;
+
+  return withTempFile(input.filePath, async (tempPath) => {
+    await writeDurableTempFile(directoryPath, tempPath, input.contents, mode);
+    try {
+      await fs.link(tempPath, input.filePath);
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code === "EEXIST") return false;
+      throw cause;
+    }
+    await syncDirectoryEntry(directoryPath);
+    return true;
+  });
 };

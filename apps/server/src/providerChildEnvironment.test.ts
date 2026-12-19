@@ -2,7 +2,42 @@ import { spawnSync } from "node:child_process";
 
 import { describe, expect, it } from "vitest";
 
-import { buildProviderChildEnvironment } from "./providerChildEnvironment";
+import {
+  buildProviderChildEnvironment,
+  registerProviderCredentialKey,
+  stripSynaraControlPlaneEnvironment,
+  withoutProviderCredentialEnvironment,
+} from "./providerChildEnvironment";
+
+it("removes registered ambient provider credentials from account-scoped environments", () => {
+  registerProviderCredentialKey("ACME_PROVIDER_TOKEN");
+  expect(
+    withoutProviderCredentialEnvironment({
+      PATH: "/usr/bin",
+      OPENAI_API_KEY: "ambient-openai",
+      ACME_PROVIDER_TOKEN: "ambient-custom",
+    }),
+  ).toEqual({ PATH: "/usr/bin" });
+});
+
+it("gives launched programs no control-plane authority, injection hooks, or provider credentials", () => {
+  const parent = {
+    PATH: "/usr/bin",
+    APP_ENV: "development",
+    SYNARA_AUTH_TOKEN: "server-only",
+    Synara_Auth_Token: "windows-case-variant",
+    NODE_OPTIONS: "--require=/unrelated/preload.cjs",
+    node_path: "/unrelated/modules",
+    BUN_OPTIONS: "--preload=/unrelated/preload.ts",
+    ELECTRON_RUN_AS_NODE: "1",
+    OPENAI_API_KEY: "ambient-openai",
+  };
+  expect(withoutProviderCredentialEnvironment(stripSynaraControlPlaneEnvironment(parent))).toEqual({
+    PATH: "/usr/bin",
+    APP_ENV: "development",
+  });
+  expect(parent.SYNARA_AUTH_TOKEN).toBe("server-only");
+});
 
 describe("buildProviderChildEnvironment", () => {
   it("strips Synara control-plane and inherited native capabilities", () => {
@@ -26,6 +61,23 @@ describe("buildProviderChildEnvironment", () => {
       HOME: "/home/test",
       GEMINI_API_KEY: "provider-key",
     });
+  });
+
+  it("strips control-plane and injection-hook keys in any casing", () => {
+    const env = buildProviderChildEnvironment({
+      provider: "claude",
+      baseEnv: {
+        PATH: "/usr/bin",
+        Synara_Auth_Token: "windows-case-variant",
+        synara_browser_host_capability: "private-desktop-capability",
+        node_options: "--require=/tmp/inject.js",
+        Node_Path: "/tmp/modules",
+        bun_options: "--preload=/tmp/inject.ts",
+        electron_run_as_node: "1",
+      },
+    });
+
+    expect(env).toEqual({ PATH: "/usr/bin" });
   });
 
   it("admits only explicitly granted capability keys", () => {
@@ -86,7 +138,22 @@ describe("buildProviderChildEnvironment", () => {
     },
   );
 
-  it.each(["codex", "kilo", "opencode", "pi"] as const)(
+  it.each(["claude", "cursor", "droid", "antigravity", "grok"] as const)(
+    "does not leak OpenAI credentials into restricted %s children",
+    (provider) => {
+      const env = buildProviderChildEnvironment({
+        provider,
+        baseEnv: {
+          PATH: "/usr/bin",
+          OPENAI_API_KEY: "unrelated-openai-secret",
+        },
+      });
+
+      expect(env.OPENAI_API_KEY).toBeUndefined();
+    },
+  );
+
+  it.each(["codex", "opencode", "pi"] as const)(
     "preserves upstream credential discovery for multi-provider %s",
     (provider) => {
       const env = buildProviderChildEnvironment({
@@ -94,11 +161,13 @@ describe("buildProviderChildEnvironment", () => {
         baseEnv: {
           ANTHROPIC_API_KEY: "anthropic-secret",
           GEMINI_API_KEY: "gemini-secret",
+          OPENAI_API_KEY: "openai-secret",
         },
       });
 
       expect(env.ANTHROPIC_API_KEY).toBe("anthropic-secret");
       expect(env.GEMINI_API_KEY).toBe("gemini-secret");
+      expect(env.OPENAI_API_KEY).toBe("openai-secret");
     },
   );
 
@@ -121,5 +190,18 @@ describe("buildProviderChildEnvironment", () => {
 
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout)).toEqual({ xai: "grok-secret" });
+  });
+
+  it("matches declared provider credential grants case-insensitively", () => {
+    const env = buildProviderChildEnvironment({
+      provider: "claude",
+      baseEnv: {
+        anthropic_api_key: "native-provider-secret",
+        gemini_api_key: "unrelated-provider-secret",
+      },
+    });
+
+    expect(env.anthropic_api_key).toBe("native-provider-secret");
+    expect(env.gemini_api_key).toBeUndefined();
   });
 });

@@ -1,44 +1,62 @@
-import crypto from "node:crypto";
-import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
+// @effect-diagnostics nodeBuiltinImport:off -- Effect FileSystem has no filesystem capacity API.
+import { freshMappedRuntimeEvents } from "../providerRuntimeTextBatch.ts";
+import { mkdtemp, rm, statfs } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
-  type AntigravityModelOptions,
-  EventId,
+  ApprovalRequestId,
+  type ProviderApprovalDecision,
   type ProviderComposerCapabilities,
+  type ProviderInteractionMode,
   type ProviderListModelsResult,
   type ProviderRuntimeEvent,
   type ProviderSession,
-  RuntimeItemId,
+  type ProviderUserInputAnswers,
+  RuntimeRequestId,
   ThreadId,
   TurnId,
+  type UserInputQuestion,
 } from "@synara/contracts";
-import { Effect, Layer, Option, Queue, Stream } from "effect";
+import { unsupportedAutoRuntimeModeMessage } from "@synara/shared/runtimeMode";
+import {
+  Cause,
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  FileSystem,
+  Layer,
+  Option,
+  PubSub,
+  Scope,
+  Stream,
+} from "effect";
+import { ChildProcessSpawner } from "effect/unstable/process";
+import type * as Acp from "@agentclientprotocol/sdk";
 
 import {
-  type AcpStdioProxySpawn,
-  buildAntigravityMcpPluginConfig,
-  SYNARA_AGENT_GATEWAY_BOOTSTRAP_TOKEN_ENV,
-  SYNARA_AGENT_GATEWAY_URL_ENV,
-} from "../../agentGateway/mcpInjection.ts";
+  ANTIGRAVITY_CONTEXT_OVERFLOW_MESSAGE,
+  isAntigravityContextOverflow,
+} from "../antigravityContextOverflow.ts";
+import { buildAcpSynaraMcpServers } from "../../agentGateway/mcpInjection.ts";
+import { ACTIVE_AGENT_HOST_PROFILE } from "../../agentGateway/hostProfile.ts";
 import {
   type SynaraHarnessPolicyDeliveryState,
-  takeSynaraHarnessPolicyForProviderSession,
+  takeSynaraHarnessPolicyTextPartForProviderSession,
 } from "../../agentGateway/harnessPolicy.ts";
-import {
-  AgentGatewayCredentials,
-  type AgentGatewayMcpConnection,
-} from "../../agentGateway/Services/AgentGatewayCredentials.ts";
+import { AgentGatewayCredentials } from "../../agentGateway/Services/AgentGatewayCredentials.ts";
 import {
   acquireAgentGatewaySessionLease,
   cancelAgentGatewayTurn,
+  startAgentGatewaySessionLeaseExitWatcher,
   type AgentGatewaySessionLease,
   withAgentGatewayTurnCancellation,
 } from "../../agentGateway/sessionLease.ts";
+import { buildProviderProcessEnv } from "../providerProcessEnv.ts";
+import { isObject } from "effect/Predicate";
 import { ServerConfig } from "../../config.ts";
-import { buildProviderChildEnvironment } from "../../providerChildEnvironment.ts";
+import { snapshotToolResultImagesInBackground, toolResultImagesRoot } from "../toolResultImages.ts";
 import {
   ProviderAdapterRequestError,
   ProviderAdapterSessionNotFoundError,
@@ -48,1247 +66,2108 @@ import {
   AntigravityAdapter,
   type AntigravityAdapterShape,
 } from "../Services/AntigravityAdapter.ts";
+import { PROVIDER_ADAPTER_RUNTIME_EVENT_BUFFER_CAPACITY } from "../Services/ProviderAdapter.ts";
 import {
-  PROVIDER_ADAPTER_RUNTIME_EVENT_BUFFER_CAPACITY,
-  type ProviderThreadSnapshot,
-} from "../Services/ProviderAdapter.ts";
+  classifyAcpPromptTurnCompletion,
+  mapAcpToAdapterError,
+  readAcpFailedToolDetail,
+  resolveAcpPermissionPolicy,
+  selectAcpPermissionOptionId,
+} from "../acp/AcpAdapterSupport.ts";
+import {
+  acceptAcpPlanUpdate,
+  clearAcpActiveTurn,
+  finalizeAcpActiveTurnCost,
+  forkAcpAdapterTurnIdleWatchdog,
+  makeAcpThreadLock,
+  makeAcpSessionLookup,
+  recordAcpSessionCost,
+  resolveAcpSessionCwd,
+  scopeAcpRuntimeItemIdForTurn,
+  scopeAcpToolCallStateForTurn,
+  settleAcpPendingApprovalsAsCancelled,
+  settleAcpPendingUserInputsAsEmptyAnswers,
+  waitForAcpQueuedTurnEventsDrained,
+} from "../acp/AcpAdapterSessionSupport.ts";
+import {
+  makeAcpAssistantItemEvent,
+  makeAcpContentDeltaEvent,
+  makeAcpPlanUpdatedEvent,
+  makeAcpRequestOpenedEvent,
+  makeAcpRequestResolvedEvent,
+  makeAcpTokenUsageEvent,
+  makeAcpToolCallEvent,
+  makeAcpSessionEvents,
+  stampAcpRuntimeEventLifecycleGeneration,
+} from "../acp/AcpCoreRuntimeEvents.ts";
+import { acpReplayTurns, collectAcpReplayMessages } from "../acp/AcpConversationReplay.ts";
+import { makeAcpNativeLoggers } from "../acp/AcpNativeLogging.ts";
+import {
+  type AcpPlanUpdate,
+  type AcpToolCallState,
+  findSessionConfigOption,
+  parsePermissionRequest,
+} from "../acp/AcpRuntimeModel.ts";
+import { type AcpSessionRuntimeShape } from "../acp/AcpSessionRuntime.ts";
+import {
+  isAcpTurnProgressEventTag,
+  type TurnIdlePolicy,
+  turnIdleBudgetMs,
+  resolveAcpTurnIdleTimeoutMs,
+} from "../acp/AcpTurnIdleWatchdog.ts";
+import {
+  buildAcpModelDescriptor,
+  findSelectConfig,
+  flattenConfigOptions,
+} from "../acp/AcpConfigOptions.ts";
+import {
+  type AntigravityAcpModel,
+  antigravityInteractionQuestion,
+  antigravityModelConfig,
+  antigravitySupportsTurnSteering,
+  antigravityThoughtLevelConfig,
+  buildAntigravityAcpSpawnInput,
+  chooseAntigravityAcpModel,
+  makeAntigravityAcpRuntime,
+  readAntigravityAcpModels,
+  readAntigravityConfigModels,
+  resolveAntigravityConfigModel,
+  resolveAntigravityThoughtLevel,
+  antigravityUpdateStepsPlan,
+  antigravityPlanRequest,
+  isAntigravityUpdateStepsCall,
+  presentAntigravityToolCall,
+  setAntigravityAcpModel,
+} from "../acp/AntigravityAcpSupport.ts";
+import { readAntigravityEditedFile, withAntigravityEditDiff } from "../acp/AntigravityEditDiff.ts";
+import {
+  type AntigravityChildWork,
+  asAntigravitySubagentCall,
+  readAntigravityChildWork,
+  resolveAntigravityProfile,
+} from "../acp/AntigravityChildWork.ts";
+import {
+  elicitationQuestionsFromRequest,
+  elicitationResponseFromAnswers,
+  isFormElicitationRequest,
+} from "../acp/AcpElicitationSupport.ts";
+import { forkDetachedTeardown, makeSessionTeardownGate } from "../acp/SessionTeardownGate.ts";
+import { cancelTurnAndWait, promptNeedsTeardown } from "../acp/TurnCancellation.ts";
+import {
+  parseAntigravityCliModelLabel,
+  parseAntigravityModelLines,
+  readAntigravityResumeSessionId,
+  resolveAntigravityCliModelLabel,
+  runAntigravityHelperProcess,
+} from "../antigravityCli.ts";
 import { appendFileAttachmentsPromptBlock } from "../attachmentProjection.ts";
-import { makeBoundedCallbackIngress } from "../boundedCallbackIngress.ts";
-import {
-  compactProviderRuntimeEventForIngress,
-  isTerminalProviderRuntimeEvent,
-  PROVIDER_RUNTIME_CALLBACK_BUFFER_MAX_BYTES,
-  PROVIDER_RUNTIME_CALLBACK_TERMINAL_RESERVE,
-  providerRuntimeEventBytes,
-} from "../providerRuntimeEventIngress.ts";
-import { teardownChildProcessTree } from "../supervisedProcessTeardown.ts";
+import { appendProviderReferencesPromptBlock } from "../promptReferenceProjection.ts";
+import { loadProviderPromptImageBlocks } from "../promptAttachments.ts";
+import { settleConcurrentTeardowns } from "../settleConcurrentTeardowns.ts";
+import { snapshotProviderTurns } from "../snapshotProviderTurns.ts";
+import { type EventNdjsonLogger } from "./EventNdjsonLogger.ts";
 
 const PROVIDER = "antigravity" as const;
-const DEFAULT_MODEL = "Gemini 3.5 Flash";
-const PRINT_TIMEOUT = "30m";
-const POLL_INTERVAL_MS = 75;
-const MODEL_DISCOVERY_TIMEOUT_MS = 15_000;
-const PLUGIN_INSTALL_TIMEOUT_MS = 30_000;
-const HELPER_OUTPUT_MAX_CHARS = 128 * 1024;
-const WINDOWS_PROMPT_MAX_CHARS = 24_000;
+const ANTIGRAVITY_ACP_REQUEST_TIMEOUT_MS = 30_000;
+const ANTIGRAVITY_STARTUP_CONFIG_MAX_WAIT_MS = 3_000;
+const ANTIGRAVITY_MODEL_DISCOVERY_TIMEOUT_MS = 30_000;
+const ANTIGRAVITY_MODEL_LEVELS_CONCURRENCY = 8;
+const ANTIGRAVITY_MODEL_LEVELS_TOGETHER_TIMEOUT_MS = 3_000;
+const ANTIGRAVITY_MODEL_LEVELS_SINGLE_TIMEOUT_MS = 1_000;
+const ANTIGRAVITY_MODEL_LEVELS_TIMEOUT_MS = 5_000;
+const ANTIGRAVITY_TURN_SETTLE_DRAIN_MAX_WAIT_MS = 1_000;
+const ANTIGRAVITY_TURN_SETTLE_DRAIN_POLL_MS = 25;
+const ANTIGRAVITY_CANCEL_GRACE_MS = 5_000;
+const ANTIGRAVITY_TURN_WATCHDOG_INTERVAL_MS = 15_000;
+const ANTIGRAVITY_TURN_IDLE_TIMEOUT_MS = resolveAcpTurnIdleTimeoutMs({
+  envVar: "SYNARA_ANTIGRAVITY_TURN_IDLE_TIMEOUT_MS",
+  defaultMs: 600_000,
+});
+// `agy acp` keeps working after end_turn when a background command finishes, reporting and replying again; the turn waits for quiet.
+const ANTIGRAVITY_BACKGROUND_QUIET_MS = 2_500;
+const ANTIGRAVITY_BACKGROUND_POLL_MS = 250;
+const ANTIGRAVITY_CHILD_WORK_OBSERVE_INTERVAL_MS = 5_000;
+const ANTIGRAVITY_BACKGROUND_MAX_WAIT_MS = 30 * 60_000;
 
-type TranscriptStep = {
-  readonly step_index?: number;
-  readonly source?: string;
-  readonly type?: string;
-  readonly status?: string;
-  readonly content?: string;
-  readonly tool_calls?: ReadonlyArray<{
-    readonly name?: string;
-    readonly args?: Record<string, unknown>;
-  }> | null;
-  readonly [key: string]: unknown;
-};
+export const takeAntigravitySynaraHarnessPolicyTextPart = (
+  state: SynaraHarnessPolicyDeliveryState,
+  scopedGatewayConnectionAvailable: boolean,
+) =>
+  takeSynaraHarnessPolicyTextPartForProviderSession(state, {
+    provider: PROVIDER,
+    scopedGatewayConnectionAvailable,
+  });
 
-type PendingTool = {
-  readonly itemId: RuntimeItemId;
-  readonly itemType: "command_execution" | "file_change" | "dynamic_tool_call" | "web_search";
-  readonly name: string;
-  readonly args: unknown;
-};
+// While `session/prompt` is open and agy waits on its own background shell or subagents it sends no ACP updates, so the idle watchdog must see that work itself.
+const hasAntigravityBackgroundWork = (ctx: {
+  readonly runningToolCallIds: ReadonlySet<string>;
+  readonly subagentChildren: ReadonlyMap<string, ReadonlyArray<AntigravityChildWork>>;
+}) =>
+  ctx.runningToolCallIds.size > 0 ||
+  [...ctx.subagentChildren.values()].some((children) => children.some((child) => child.atWork));
 
-type StoredTurn = {
-  readonly id: TurnId;
-  readonly items: unknown[];
-};
-
-type AntigravitySessionContext = {
-  session: ProviderSession;
-  gatewaySessionLease?: AgentGatewaySessionLease;
-  harnessPolicyDelivered?: boolean;
-  readonly lifecycleGeneration?: string;
-  readonly binaryPath: string;
-  readonly turns: StoredTurn[];
-  activeTurnId?: TurnId | undefined;
-  activeProcess?: ChildProcess | undefined;
-  activePrompt?: string | undefined;
-  eventFile?: string | undefined;
-  transcriptPath?: string | undefined;
-  conversationId?: string | undefined;
-  modelName?: string | undefined;
-  modelOptions?: AntigravityModelOptions | undefined;
-  processedHookBytes: number;
-  processedTranscriptBytes: number;
-  processedTranscriptPath?: string | undefined;
-  processedSteps: Set<number>;
-  pendingTools: PendingTool[];
-  sawAssistant: boolean;
-  interrupted: boolean;
-  stopped: boolean;
-};
-
-function messageFromCause(cause: unknown, fallback: string): string {
-  return cause instanceof Error && cause.message.trim() ? cause.message : fallback;
+export interface AntigravityAdapterDependencies extends TurnIdlePolicy {
+  readonly makeRuntime?: typeof makeAntigravityAcpRuntime;
+  readonly runHelper?: typeof runAntigravityHelperProcess;
+  readonly nativeEventLogger?: EventNdjsonLogger;
+  readonly backgroundQuietMs?: number;
 }
+
+interface PendingApproval {
+  readonly decision: Deferred.Deferred<ProviderApprovalDecision>;
+  readonly kind: string | "unknown";
+}
+
+interface PendingUserInput {
+  readonly answers: Deferred.Deferred<ProviderUserInputAnswers>;
+}
+
+interface AntigravitySessionContext {
+  harnessPolicyDelivered?: boolean;
+  readonly enableComputerControl?: boolean;
+  readonly gatewaySessionLease?: AgentGatewaySessionLease;
+  readonly threadId: ThreadId;
+  readonly lifecycleGeneration?: string;
+  session: ProviderSession;
+  readonly scope: Scope.Closeable;
+  readonly acp: AcpSessionRuntimeShape;
+  readonly acpSessionId: string;
+  readonly antigravityProfile: string;
+  readonly availableModels: ReadonlyArray<AntigravityAcpModel>;
+  appliedModelId: string | undefined;
+  notificationFiber: Fiber.Fiber<void, never> | undefined;
+  readonly pendingApprovals: Map<ApprovalRequestId, PendingApproval>;
+  readonly pendingUserInputs: Map<ApprovalRequestId, PendingUserInput>;
+  readonly turns: Array<{ id: TurnId; items: Array<unknown> }>;
+  lastPlanFingerprint: string | undefined;
+  activeInteractionMode: ProviderInteractionMode | undefined;
+  ownsNativePlan?: boolean;
+  activeTurnId: TurnId | undefined;
+  activeTurnHadAssistantContent: boolean;
+  readonly activeAssistantItemsWithContent: Set<string>;
+  activeTurnFailedToolDetail: string | undefined;
+  activePromptFiber: Fiber.Fiber<void, never> | undefined;
+  activeSteerRequests: number;
+  activeSteerCompletion: Pick<TurnOutcome, "state" | "stopReason" | "errorMessage"> | undefined;
+  lastTurnActivityAt: number | undefined;
+  finishingTurnId: TurnId | undefined;
+  readonly toolCallOwners: Map<
+    string,
+    { readonly turnId: TurnId; readonly settled: boolean; readonly plan?: true }
+  >;
+  readonly runningToolCallIds: Set<string>;
+  readonly workspaceRoots: ReadonlyArray<string>;
+  readonly subagentCalls: Map<
+    string,
+    {
+      readonly toolCall: AcpToolCallState;
+      readonly rawPayload: unknown;
+    }
+  >;
+  subagentChildren: ReadonlyMap<string, ReadonlyArray<AntigravityChildWork>>;
+  backgroundWaitTurnId: TurnId | undefined;
+  sessionConfigReady: Deferred.Deferred<void> | undefined;
+  readonly teardownComplete: Deferred.Deferred<void>;
+  latestSessionCostUsd: number | undefined;
+  sessionUpdatesProcessed: number;
+  turnStarting: boolean;
+  pendingTurnInterrupted: boolean;
+  stopped: boolean;
+}
+
+type TurnOutcome = {
+  readonly state: "completed" | "cancelled" | "failed";
+  readonly stopReason: string | null;
+  readonly errorMessage?: string;
+  readonly usage?: unknown;
+  readonly item: unknown;
+};
 
 function trim(value: string | null | undefined): string | undefined {
   const result = value?.trim();
   return result ? result : undefined;
 }
 
-function resumeConversationId(value: unknown): string | undefined {
-  if (typeof value === "string") return trim(value);
-  if (!value || typeof value !== "object") return undefined;
-  const record = value as Record<string, unknown>;
-  for (const key of ["conversationId", "providerThreadId", "id"]) {
-    if (typeof record[key] === "string" && record[key].trim()) return record[key].trim();
-  }
-  return undefined;
+export function isAntigravityDaemonToolCall(toolCall: AcpToolCallState): boolean {
+  const rawInput = toolCall.data.rawInput;
+  return isObject(rawInput) && rawInput.IsDaemon === true;
 }
 
-function transcriptPathForConversation(conversationId: string): string {
-  return path.join(
-    os.homedir(),
-    ".gemini",
-    "antigravity-cli",
-    "brain",
-    conversationId,
-    ".system_generated",
-    "logs",
-    "transcript.jsonl",
-  );
-}
-
-function shellQuote(value: string, platform: NodeJS.Platform = process.platform): string {
-  if (platform === "win32") return `"${value.replaceAll('"', '\\"')}"`;
-  return `'${value.replaceAll("'", `'\\''`)}'`;
-}
-
-/**
- * Hook output when capture is inactive (the session is not Synara-managed).
- * Antigravity requires PreToolUse output to carry a `decision`: an empty
- * object is treated as a denial with an empty reason, which blocks every tool
- * call because the hook is installed globally with `matcher: "*"` (#490).
- * "ask" preserves the permission flow the user would have without the hook.
- * `{}` stays correct for the other hook points, including Stop, where an
- * inactive hook must not force a decision over Antigravity's default.
- */
-function inactiveHookOutput(event: string): string {
-  return event === "pre-tool" ? '{"decision":"ask"}' : "{}";
-}
-
-export function buildAntigravityCaptureCommand(
-  executablePath: string,
-  scriptPath: string,
-  event: string,
-  platform: NodeJS.Platform = process.platform,
-): string {
-  const invocation = `${shellQuote(executablePath, platform)} ${shellQuote(scriptPath, platform)} ${shellQuote(event, platform)}`;
-  const fallback = inactiveHookOutput(event);
-  if (platform === "win32") {
-    return `if not defined SYNARA_ANTIGRAVITY_EVENTS (more >nul 2>nul & echo ${fallback}) else (set "ELECTRON_RUN_AS_NODE=1" && ${invocation})`;
-  }
-  return `if [ -z "\${SYNARA_ANTIGRAVITY_EVENTS:-}" ]; then cat >/dev/null 2>&1 || :; printf '%s\\n' '${fallback}'; else ELECTRON_RUN_AS_NODE=1 ${invocation}; fi`;
-}
-
-export function hookScriptSource(): string {
-  return `const fs = require("node:fs");
-const event = process.argv[2] || "unknown";
-let payload = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (chunk) => { payload += chunk; });
-process.stdin.on("end", () => {
-  const target = process.env.SYNARA_ANTIGRAVITY_EVENTS;
-  if (!target) {
-    // Mirrors the shell wrapper's inactive fallback: PreToolUse must carry a
-    // decision or Antigravity denies the tool call with an empty reason.
-    process.stdout.write((event === "pre-tool" ? '{"decision":"ask"}' : "{}") + "\\n");
-    return;
-  }
-  fs.appendFileSync(target, event + "\\t" + payload.trim() + "\\n");
-  if (event === "pre-tool") {
-    const decision = process.env.SYNARA_ANTIGRAVITY_HOOK_DECISION === "allow" ? "allow" : "ask";
-    process.stdout.write(JSON.stringify({ decision }) + "\\n");
-  } else if (event === "stop") {
-    process.stdout.write('{"decision":"stop"}\\n');
-  } else {
-    process.stdout.write("{}\\n");
-  }
-});
-`;
-}
-
-export function buildAntigravityHookConfig(
-  command: (event: string) => string,
-): Record<string, unknown> {
-  const hook = (event: string) => ({ type: "command", command: command(event) });
-  return {
-    "synara-capture": {
-      PreToolUse: [{ matcher: "*", hooks: [hook("pre-tool")] }],
-      PostToolUse: [{ matcher: "*", hooks: [hook("post-tool")] }],
-      PreInvocation: [hook("pre-invocation")],
-      PostInvocation: [hook("post-invocation")],
-      Stop: [hook("stop")],
-    },
-  };
-}
-
-function appendBoundedOutput(current: string, chunk: unknown): string {
-  const next = current + String(chunk);
-  return next.length > HELPER_OUTPUT_MAX_CHARS ? next.slice(-HELPER_OUTPUT_MAX_CHARS) : next;
-}
-
-export async function runAntigravityHelperProcess(
-  command: string,
-  args: string[],
-  options: { cwd?: string; timeoutMs?: number } = {},
-): Promise<{
-  stdout: string;
-  stderr: string;
-  code: number;
-}> {
-  return await new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
-      cwd: options.cwd,
-      env: buildProviderChildEnvironment({ provider: PROVIDER }),
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    const timeoutMs = options.timeoutMs ?? MODEL_DISCOVERY_TIMEOUT_MS;
-    const finish = (callback: () => void) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      callback();
-    };
-    const timer = setTimeout(() => {
-      child.kill("SIGKILL");
-      finish(() =>
-        reject(
-          new Error(
-            `Antigravity helper timed out after ${timeoutMs}ms: ${command} ${args.join(" ")}`,
-          ),
-        ),
-      );
-    }, timeoutMs);
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => (stdout = appendBoundedOutput(stdout, chunk)));
-    child.stderr.on("data", (chunk) => (stderr = appendBoundedOutput(stderr, chunk)));
-    child.once("error", (cause) => finish(() => reject(cause)));
-    child.once("close", (code) => finish(() => resolve({ stdout, stderr, code: code ?? 1 })));
+function antigravityAcpTimeoutError(method: string): ProviderAdapterRequestError {
+  return new ProviderAdapterRequestError({
+    provider: PROVIDER,
+    method,
+    detail: `Antigravity ACP did not respond to ${method} within ${ANTIGRAVITY_ACP_REQUEST_TIMEOUT_MS / 1000}s.`,
   });
 }
 
-export async function readCompleteAntigravityLines(
-  filePath: string,
-  offset: number,
-): Promise<{ lines: string[]; nextOffset: number }> {
-  const file = await fs.open(filePath, "r");
-  try {
-    const stats = await file.stat();
-    const start = offset <= stats.size ? offset : 0;
-    const remaining = stats.size - start;
-    if (remaining === 0) return { lines: [], nextOffset: start };
-    const buffer = Buffer.allocUnsafe(remaining);
-    const { bytesRead } = await file.read(buffer, 0, remaining, start);
-    const contents = buffer.subarray(0, bytesRead);
-    const lastNewline = contents.lastIndexOf(0x0a);
-    if (lastNewline < 0) return { lines: [], nextOffset: start };
+function sessionModelName(
+  availableModels: ReadonlyArray<AntigravityAcpModel>,
+  modelId: string | undefined,
+): string | undefined {
+  const name = availableModels.find((model) => model.modelId === modelId)?.name;
+  return name ? (parseAntigravityCliModelLabel(name)?.model ?? name) : undefined;
+}
+
+const readAntigravityPermissionMode = Effect.fnUntraced(function* (acp: AcpSessionRuntimeShape) {
+  const config = findSelectConfig(yield* acp.getConfigOptions, { id: "mode", category: "mode" });
+  if (config)
     return {
-      lines: contents
-        .subarray(0, lastNewline + 1)
-        .toString("utf8")
-        .split(/\r?\n/g)
-        .filter(Boolean),
-      nextOffset: start + lastNewline + 1,
+      id: config.currentValue,
+      configId: config.id,
+      supportsPlan: flattenConfigOptions(config.options).some((option) => option.value === "plan"),
     };
-  } finally {
-    await file.close();
-  }
-}
-
-type AntigravityHelperRunner = typeof runAntigravityHelperProcess;
-
-export async function ensureCapturePlugin(
-  binaryPath: string,
-  stdioProxy?: AcpStdioProxySpawn,
-  options: {
-    readonly homeDir?: string;
-    readonly runHelper?: AntigravityHelperRunner;
-  } = {},
-): Promise<void> {
-  const pluginDir = path.join(
-    options.homeDir ?? os.homedir(),
-    ".gemini",
-    "antigravity-cli",
-    "plugins",
-    "synara-capture",
-  );
-  const scriptPath = path.join(pluginDir, "capture.cjs");
-  await fs.mkdir(pluginDir, { recursive: true });
-  await fs.writeFile(
-    path.join(pluginDir, "plugin.json"),
-    `${JSON.stringify(
-      {
-        $schema: "https://antigravity.google/schemas/v1/plugin.json",
-        name: "synara-capture",
-        description: "Streams Antigravity CLI lifecycle events to Synara when requested.",
-      },
-      null,
-      2,
-    )}\n`,
-  );
-  await fs.writeFile(scriptPath, hookScriptSource(), { mode: 0o700 });
-  const command = (event: string) =>
-    buildAntigravityCaptureCommand(process.execPath, scriptPath, event);
-  await fs.writeFile(
-    path.join(pluginDir, "hooks.json"),
-    `${JSON.stringify(buildAntigravityHookConfig(command), null, 2)}\n`,
-  );
-  const mcpConfigPath = path.join(pluginDir, "mcp_config.json");
-  if (stdioProxy) {
-    await fs.writeFile(
-      mcpConfigPath,
-      `${JSON.stringify(buildAntigravityMcpPluginConfig(stdioProxy), null, 2)}\n`,
-    );
-  } else {
-    await fs.rm(mcpConfigPath, { force: true });
-  }
-  const installed = await (options.runHelper ?? runAntigravityHelperProcess)(
-    binaryPath,
-    ["plugin", "install", pluginDir],
-    { timeoutMs: PLUGIN_INSTALL_TIMEOUT_MS },
-  );
-  if (installed.code !== 0) {
-    throw new Error(installed.stderr.trim() || installed.stdout.trim() || "Plugin install failed.");
-  }
-}
-
-export function buildAntigravityTurnProcessEnvironment(input: {
-  readonly eventFile: string;
-  readonly gatewayConnection?: Pick<AgentGatewayMcpConnection, "url">;
-  readonly gatewayBootstrapToken?: string;
-  readonly baseEnv?: NodeJS.ProcessEnv;
-}): NodeJS.ProcessEnv {
-  const hasGatewayBootstrap =
-    input.gatewayConnection !== undefined && input.gatewayBootstrapToken !== undefined;
-  const gatewayKeys = hasGatewayBootstrap
-    ? [SYNARA_AGENT_GATEWAY_URL_ENV, SYNARA_AGENT_GATEWAY_BOOTSTRAP_TOKEN_ENV]
-    : [];
-  const gatewayEnvironment = hasGatewayBootstrap
+  const legacyMode = yield* acp.getModeState;
+  return legacyMode
     ? {
-        [SYNARA_AGENT_GATEWAY_URL_ENV]: input.gatewayConnection!.url,
-        [SYNARA_AGENT_GATEWAY_BOOTSTRAP_TOKEN_ENV]: input.gatewayBootstrapToken!,
+        id: legacyMode.currentModeId,
+        supportsPlan: legacyMode.availableModes.some((mode) => mode.id === "plan"),
       }
-    : {};
-  return buildProviderChildEnvironment({
-    provider: PROVIDER,
-    ...(input.baseEnv === undefined ? {} : { baseEnv: input.baseEnv }),
-    inheritedSynaraKeys: [
-      "SYNARA_ANTIGRAVITY_EVENTS",
-      "SYNARA_ANTIGRAVITY_HOOK_DECISION",
-      ...gatewayKeys,
-    ],
-    overrides: {
-      SYNARA_ANTIGRAVITY_EVENTS: input.eventFile,
-      SYNARA_ANTIGRAVITY_HOOK_DECISION: "allow",
-      ...gatewayEnvironment,
-    },
-  });
-}
+    : undefined;
+});
 
-export function buildAntigravityTurnPrompt(
-  state: SynaraHarnessPolicyDeliveryState,
-  input: {
-    readonly prompt: string;
-    readonly hasGatewaySessionLease: boolean;
-  },
-): string {
-  const harnessPolicy = takeSynaraHarnessPolicyForProviderSession(state, {
-    provider: PROVIDER,
-    scopedGatewayConnectionAvailable: input.hasGatewaySessionLease,
-  });
-  return [harnessPolicy, input.prompt].filter(Boolean).join("\n\n");
-}
-
-const DEFAULT_EFFORT_BY_MODEL: Readonly<Record<string, string>> = {
-  "Gemini 3.5 Flash": "medium",
-  "Gemini 3.1 Pro": "low",
-  "Claude Sonnet 4.6": "thinking",
-  "Claude Opus 4.6": "thinking",
-  "GPT-OSS 120B": "medium",
-};
-
-const EFFORT_ORDER = ["low", "medium", "high", "thinking"] as const;
-
-function effortLabel(value: string): string {
-  return value
-    .split(/[-_\s]+/u)
-    .filter(Boolean)
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
-    .join(" ");
-}
-
-export function parseAntigravityCliModelLabel(
-  value: string,
-): { model: string; effort?: string } | null {
-  const trimmed = value
-    .replace(/\x1b\[[0-9;]*m/g, "")
-    .trim()
-    .replace(/^(?:[*•-]\s+)+/u, "");
-  if (!trimmed) return null;
-  const match = trimmed.match(/^(.*?)\s+\(([^()]+)\)$/u);
-  if (!match?.[1] || !match[2]) return { model: trimmed };
-  return {
-    model: match[1].trim(),
-    effort: match[2].trim().toLowerCase(),
-  };
-}
-
-export function antigravityPromptCommandLineIssue(
-  prompt: string,
-  platform: NodeJS.Platform = process.platform,
-): string | null {
-  if (platform !== "win32" || prompt.length <= WINDOWS_PROMPT_MAX_CHARS) {
-    return null;
-  }
-  return `Antigravity prompts on Windows are limited to ${WINDOWS_PROMPT_MAX_CHARS.toLocaleString("en-US")} characters because the CLI accepts print-mode prompts as command-line arguments. Shorten the prompt or attach the content as files.`;
-}
-
-export function parseAntigravityModelLines(output: string): ProviderListModelsResult["models"] {
-  const groups = new Map<string, string[]>();
-  for (const line of output.split(/\r?\n/g)) {
-    const parsed = parseAntigravityCliModelLabel(line);
-    if (!parsed) continue;
-    const efforts = groups.get(parsed.model) ?? [];
-    if (parsed.effort && !efforts.includes(parsed.effort)) efforts.push(parsed.effort);
-    groups.set(parsed.model, efforts);
-  }
-  return [...groups.entries()].map(([model, discoveredEfforts]) => {
-    const efforts = discoveredEfforts.toSorted((left, right) => {
-      const leftIndex = EFFORT_ORDER.indexOf(left as (typeof EFFORT_ORDER)[number]);
-      const rightIndex = EFFORT_ORDER.indexOf(right as (typeof EFFORT_ORDER)[number]);
-      return (
-        (leftIndex < 0 ? EFFORT_ORDER.length : leftIndex) -
-        (rightIndex < 0 ? EFFORT_ORDER.length : rightIndex)
-      );
-    });
-    const defaultEffort = DEFAULT_EFFORT_BY_MODEL[model] ?? efforts[0];
-    return {
-      slug: model,
-      name: model,
-      ...(efforts.length > 0
-        ? {
-            supportedReasoningEfforts: efforts.map((effort) => ({
-              value: effort,
-              label: effortLabel(effort),
-            })),
-            ...(defaultEffort ? { defaultReasoningEffort: defaultEffort } : {}),
-          }
-        : {}),
-    };
-  });
-}
-
-export function resolveAntigravityCliModelLabel(
-  model: string,
-  options?: AntigravityModelOptions,
-  discoveredDefaultEffort?: string,
-): string {
-  const parsed = parseAntigravityCliModelLabel(model);
-  if (!parsed) return model;
-  if (parsed.effort) return model.trim();
-  const effort =
-    options?.reasoningEffort?.trim().toLowerCase() ??
-    discoveredDefaultEffort?.trim().toLowerCase() ??
-    DEFAULT_EFFORT_BY_MODEL[parsed.model];
-  return effort ? `${parsed.model} (${effortLabel(effort)})` : parsed.model;
-}
-
-function parseModelLines(output: string): ProviderListModelsResult["models"] {
-  return parseAntigravityModelLines(output);
-}
-
-function toolItemType(name: string): PendingTool["itemType"] {
-  if (name === "run_command") return "command_execution";
-  if (
-    name === "write_to_file" ||
-    name === "replace_file_content" ||
-    name === "multi_replace_file_content"
-  ) {
-    return "file_change";
-  }
-  if (name === "search_web" || name.startsWith("browser_")) return "web_search";
-  return "dynamic_tool_call";
-}
-
-function resultStreamKind(itemType: PendingTool["itemType"]) {
-  if (itemType === "command_execution") return "command_output" as const;
-  if (itemType === "file_change") return "file_change_output" as const;
-  return "unknown" as const;
-}
-
-function isToolResultStep(step: TranscriptStep): boolean {
-  return (
-    step.source === "MODEL" &&
-    step.type !== "PLANNER_RESPONSE" &&
-    step.type !== "CONVERSATION_HISTORY" &&
-    step.type !== "CHECKPOINT"
-  );
-}
-
-export function makeAntigravityRuntimeEventBase(input: {
-  readonly threadId: ThreadId;
-  readonly lifecycleGeneration?: string;
-  readonly eventId?: EventId;
-  readonly createdAt?: string;
-}) {
-  return {
-    eventId: input.eventId ?? EventId.makeUnsafe(crypto.randomUUID()),
-    provider: PROVIDER,
-    threadId: input.threadId,
-    createdAt: input.createdAt ?? new Date().toISOString(),
-    ...(input.lifecycleGeneration !== undefined
-      ? { lifecycleGeneration: input.lifecycleGeneration }
-      : {}),
-  };
-}
-
-type AntigravityChildProcess = ChildProcess & {
-  readonly stdout: NonNullable<ChildProcess["stdout"]>;
-  readonly stderr: NonNullable<ChildProcess["stderr"]>;
-};
-
-export interface AntigravityAdapterDependencies {
-  readonly ensurePlugin?: typeof ensureCapturePlugin;
-  readonly spawnProcess?: (
-    command: string,
-    args: readonly string[],
-    options: SpawnOptions,
-  ) => AntigravityChildProcess;
-}
-
-const makeAntigravityAdapter = (dependencies: AntigravityAdapterDependencies = {}) =>
-  Effect.gen(function* () {
-    const serverConfig = yield* ServerConfig;
+export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependencies = {}) {
+  return Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const serverConfig = yield* Effect.service(ServerConfig);
+    const toolImagesRoot = toolResultImagesRoot(serverConfig.stateDir);
     const agentGatewayCredentials = Option.getOrUndefined(
       yield* Effect.serviceOption(AgentGatewayCredentials),
     );
-    const eventQueue = yield* Queue.bounded<ProviderRuntimeEvent>(
+    const prepareAccountEnvironment = (
+      method: "session/start" | "session/load" | "model/list",
+      instanceId?: string,
+      environment?: Readonly<Record<string, string>>,
+    ) => {
+      const homeError = (cause: unknown) =>
+        new ProviderAdapterRequestError({
+          provider: PROVIDER,
+          method,
+          detail: `Failed to prepare the private provider account home. ${cause instanceof Error ? cause.message : String(cause)}`,
+          cause,
+        });
+      return Effect.gen(function* () {
+        const baseEnvironment = yield* Effect.try({
+          try: () =>
+            buildProviderProcessEnv({
+              driver: "antigravity",
+              instanceId,
+              environment,
+              homeDir: serverConfig.homeDir,
+              isolationRootDir: serverConfig.stateDir,
+            }),
+          catch: homeError,
+        });
+        if (environment !== undefined && baseEnvironment.HOME) {
+          yield* fileSystem
+            .makeDirectory(baseEnvironment.HOME, { recursive: true, mode: 0o700 })
+            .pipe(Effect.mapError(homeError));
+        }
+        return baseEnvironment;
+      });
+    };
+    const makeRuntime = dependencies.makeRuntime ?? makeAntigravityAcpRuntime;
+    const runHelper = dependencies.runHelper ?? runAntigravityHelperProcess;
+    const backgroundQuietMs = dependencies.backgroundQuietMs ?? ANTIGRAVITY_BACKGROUND_QUIET_MS;
+    const nativeEventLogger = dependencies.nativeEventLogger;
+
+    const sessions = new Map<ThreadId, AntigravitySessionContext>();
+    const sessionTeardownGate = makeSessionTeardownGate();
+    const defaultEffortByModel = new Map<string, string>();
+    const withThreadLock = yield* makeAcpThreadLock();
+    const runtimeEventPubSub = yield* PubSub.bounded<ProviderRuntimeEvent>(
       PROVIDER_ADAPTER_RUNTIME_EVENT_BUFFER_CAPACITY,
     );
-    const sessions = new Map<ThreadId, AntigravitySessionContext>();
-    const defaultEffortByModel = new Map(Object.entries(DEFAULT_EFFORT_BY_MODEL));
 
-    const eventIngress = yield* makeBoundedCallbackIngress<ProviderRuntimeEvent, never, never>(
-      (event) => Queue.offer(eventQueue, event).pipe(Effect.asVoid),
-      {
-        capacity: PROVIDER_ADAPTER_RUNTIME_EVENT_BUFFER_CAPACITY,
-        maxBufferedBytes: PROVIDER_RUNTIME_CALLBACK_BUFFER_MAX_BYTES,
-        terminalReserve: PROVIDER_RUNTIME_CALLBACK_TERMINAL_RESERVE,
-        isTerminal: isTerminalProviderRuntimeEvent,
-        sizeOf: providerRuntimeEventBytes,
-      },
+    // Snapshot images a tool returned so the transcript can show them under the tool row.
+    const offerRuntimeEvent = (
+      lifecycleGeneration: string | undefined,
+      event: ProviderRuntimeEvent,
+    ) =>
+      PubSub.publish(
+        runtimeEventPubSub,
+        stampAcpRuntimeEventLifecycleGeneration(
+          snapshotToolResultImagesInBackground(event, toolImagesRoot).event,
+          lifecycleGeneration,
+        ),
+      ).pipe(Effect.asVoid);
+
+    const { nowIso, makeEventStamp, logNative } = makeAcpSessionEvents<AntigravitySessionContext>(
+      PROVIDER,
+      nativeEventLogger,
+      (ctx, event) => offerRuntimeEvent(ctx.lifecycleGeneration, event),
     );
 
-    const offer = (event: ProviderRuntimeEvent) => {
-      eventIngress.offer(compactProviderRuntimeEventForIngress(event));
-    };
+    const requireSession = makeAcpSessionLookup(PROVIDER, sessions);
 
-    const base = (
-      context: AntigravitySessionContext,
-      options?: { includeTurn?: boolean; itemId?: RuntimeItemId },
-    ) => ({
-      ...makeAntigravityRuntimeEventBase({
-        threadId: context.session.threadId,
-        ...(context.lifecycleGeneration !== undefined
-          ? { lifecycleGeneration: context.lifecycleGeneration }
-          : {}),
-      }),
-      ...(options?.includeTurn !== false && context.activeTurnId
-        ? { turnId: context.activeTurnId }
-        : {}),
-      ...(options?.itemId ? { itemId: options.itemId } : {}),
-      ...(context.conversationId
-        ? { providerRefs: { providerThreadId: context.conversationId } }
-        : {}),
-    });
-
-    const raw = (messageType: string, payload: unknown) => ({
-      source: "antigravity.cli.event" as const,
-      messageType,
-      payload,
-    });
-
-    const requireSession = (
-      threadId: ThreadId,
-    ): Effect.Effect<AntigravitySessionContext, ProviderAdapterSessionNotFoundError> => {
-      const context = sessions.get(threadId);
-      return context
-        ? Effect.succeed(context)
-        : Effect.fail(new ProviderAdapterSessionNotFoundError({ provider: PROVIDER, threadId }));
-    };
-
-    const releaseTurnGatewayLease = (
-      context: AntigravitySessionContext,
-      lease: AgentGatewaySessionLease | undefined = context.gatewaySessionLease,
-    ): void => {
-      lease?.release();
-      if (context.gatewaySessionLease === lease) delete context.gatewaySessionLease;
-    };
-
-    const teardownActiveProcess = (
-      context: AntigravitySessionContext,
-      method: string,
-    ): Effect.Effect<void, ProviderAdapterRequestError> => {
-      const child = context.activeProcess;
-      if (!child) return Effect.void;
-      return Effect.tryPromise({
-        try: () => teardownChildProcessTree(child),
-        catch: (cause) =>
-          new ProviderAdapterRequestError({
-            provider: PROVIDER,
-            method,
-            detail: messageFromCause(cause, "Failed to stop the Antigravity process tree."),
-            cause,
-          }),
-      }).pipe(Effect.asVoid);
-    };
-
-    const currentTurn = (context: AntigravitySessionContext): StoredTurn | undefined =>
-      context.activeTurnId
-        ? context.turns.find((turn) => turn.id === context.activeTurnId)
-        : undefined;
-
-    const emitTextItem = (
-      context: AntigravitySessionContext,
-      step: TranscriptStep,
-      itemType: "assistant_message" | "reasoning",
-      streamKind: "assistant_text" | "reasoning_text",
-    ) => {
-      const content = trim(step.content);
-      if (!content) return;
-      const itemId = RuntimeItemId.makeUnsafe(
-        `antigravity-${context.activeTurnId ?? "turn"}-${step.step_index ?? crypto.randomUUID()}-${itemType}`,
-      );
-      offer({
-        ...base(context, { itemId }),
-        type: "item.started",
-        payload: {
-          itemType,
-          status: "inProgress",
-          title: itemType === "reasoning" ? "Reasoning" : "Assistant",
-        },
-        raw: raw(step.type ?? "transcript", step),
-      } satisfies ProviderRuntimeEvent);
-      offer({
-        ...base(context, { itemId }),
-        type: "content.delta",
-        payload: { streamKind, delta: content },
-        raw: raw(step.type ?? "transcript", step),
-      } satisfies ProviderRuntimeEvent);
-      offer({
-        ...base(context, { itemId }),
-        type: "item.completed",
-        payload: {
-          itemType,
-          status: "completed",
-          title: itemType === "reasoning" ? "Reasoning" : "Assistant",
-          ...(itemType === "reasoning" ? { detail: content } : {}),
-          data: step,
-        },
-        raw: raw(step.type ?? "transcript", step),
-      } satisfies ProviderRuntimeEvent);
-      if (itemType === "assistant_message") context.sawAssistant = true;
-    };
-
-    const processTranscriptStep = (context: AntigravitySessionContext, step: TranscriptStep) => {
-      const stepIndex = step.step_index;
-      if (typeof stepIndex !== "number" || context.processedSteps.has(stepIndex)) return;
-      context.processedSteps.add(stepIndex);
-      currentTurn(context)?.items.push(step);
-
-      if (step.type === "PLANNER_RESPONSE") {
-        const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
-        if (calls.length > 0) {
-          emitTextItem(context, step, "reasoning", "reasoning_text");
-          for (const [index, call] of calls.entries()) {
-            const name = trim(call.name) ?? "tool";
-            const itemId = RuntimeItemId.makeUnsafe(
-              `antigravity-${context.activeTurnId ?? "turn"}-${stepIndex}-tool-${index}`,
+    const stopSessionInternal = (
+      ctx: AntigravitySessionContext,
+      options?: {
+        readonly exitKind?: "graceful" | "error";
+        readonly reason?: string;
+        readonly continuationInvalid?: boolean;
+        readonly awaitTermination?: boolean;
+      },
+    ) =>
+      Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          if (!ctx.stopped) {
+            ctx.stopped = true;
+            sessionTeardownGate.track(ctx.threadId, ctx.teardownComplete);
+            yield* cancelAgentGatewayTurn(ctx.gatewaySessionLease, ctx.activeTurnId);
+            ctx.gatewaySessionLease?.release();
+            if (sessions.get(ctx.threadId) === ctx) {
+              sessions.delete(ctx.threadId);
+            }
+            yield* settleAcpPendingApprovalsAsCancelled(ctx.pendingApprovals);
+            yield* settleAcpPendingUserInputsAsEmptyAnswers(ctx.pendingUserInputs);
+            if (ctx.sessionConfigReady !== undefined) {
+              yield* Deferred.succeed(ctx.sessionConfigReady, undefined);
+              ctx.sessionConfigReady = undefined;
+            }
+            if (ctx.notificationFiber) {
+              yield* Fiber.interrupt(ctx.notificationFiber);
+            }
+            const completeTeardown = sessionTeardownGate.complete(
+              ctx.threadId,
+              ctx.teardownComplete,
             );
-            const itemType = toolItemType(name);
-            const pending = { itemId, itemType, name, args: call.args ?? {} } satisfies PendingTool;
-            context.pendingTools.push(pending);
-            offer({
-              ...base(context, { itemId }),
-              type: "item.started",
-              payload: {
-                itemType,
-                status: "inProgress",
-                title: name,
-                data: { name, args: pending.args },
-              },
-              raw: raw("tool-call", call),
-            } satisfies ProviderRuntimeEvent);
+            const teardown = Effect.gen(function* () {
+              yield* Effect.ignore(Scope.close(ctx.scope, Exit.void));
+              yield* offerRuntimeEvent(ctx.lifecycleGeneration, {
+                type: "session.exited",
+                ...(yield* makeEventStamp()),
+                provider: PROVIDER,
+                threadId: ctx.threadId,
+                payload: {
+                  exitKind: options?.exitKind ?? "graceful",
+                  ...(options?.reason ? { reason: options.reason } : {}),
+                  ...(options?.continuationInvalid ? { continuationInvalid: true } : {}),
+                },
+              });
+            }).pipe(Effect.ensuring(completeTeardown));
+            yield* forkDetachedTeardown(teardown);
           }
-        } else {
-          emitTextItem(context, step, "assistant_message", "assistant_text");
-        }
-        return;
-      }
+          if (options?.awaitTermination !== false) {
+            yield* restore(Deferred.await(ctx.teardownComplete));
+          }
+        }),
+      );
 
-      if (isToolResultStep(step)) {
-        const pending = context.pendingTools.shift();
-        if (!pending) return;
-        const content = typeof step.content === "string" ? step.content : "";
-        if (content) {
-          offer({
-            ...base(context, { itemId: pending.itemId }),
-            type: "content.delta",
-            payload: { streamKind: resultStreamKind(pending.itemType), delta: content },
-            raw: raw(step.type ?? "tool-result", step),
-          } satisfies ProviderRuntimeEvent);
-        }
-        offer({
-          ...base(context, { itemId: pending.itemId }),
-          type: "item.completed",
-          payload: {
-            itemType: pending.itemType,
-            status: step.status === "ERROR" ? "failed" : "completed",
-            title: pending.name,
-            data: { name: pending.name, args: pending.args, result: step },
-          },
-          raw: raw(step.type ?? "tool-result", step),
-        } satisfies ProviderRuntimeEvent);
-      }
-    };
+    const waitForQueuedTurnEventsDrained = (ctx: AntigravitySessionContext) =>
+      waitForAcpQueuedTurnEventsDrained({
+        sessionUpdatesEnqueuedCount: ctx.acp.sessionUpdatesEnqueuedCount,
+        sessionUpdatesProcessed: () => ctx.sessionUpdatesProcessed,
+        maxWaitMs: ANTIGRAVITY_TURN_SETTLE_DRAIN_MAX_WAIT_MS,
+        pollMs: ANTIGRAVITY_TURN_SETTLE_DRAIN_POLL_MS,
+      });
 
-    const readTranscript = async (context: AntigravitySessionContext) => {
-      if (!context.transcriptPath) return;
-      const isInitialRead = context.processedTranscriptPath !== context.transcriptPath;
-      if (isInitialRead) context.processedTranscriptBytes = 0;
-      let batch: Awaited<ReturnType<typeof readCompleteAntigravityLines>>;
-      try {
-        batch = await readCompleteAntigravityLines(
-          context.transcriptPath,
-          context.processedTranscriptBytes,
+    const withAcpTimeout = <A, E>(method: string, effect: Effect.Effect<A, E>) =>
+      effect.pipe(
+        Effect.timeoutOption(ANTIGRAVITY_ACP_REQUEST_TIMEOUT_MS),
+        Effect.flatMap(
+          Option.match({
+            onNone: () => Effect.fail(antigravityAcpTimeoutError(method)),
+            onSome: (value: A) => Effect.succeed(value),
+          }),
+        ),
+      );
+
+    const emitToolCall = (
+      ctx: AntigravitySessionContext,
+      toolCall: AcpToolCallState,
+      turnId: TurnId,
+      rawPayload: unknown,
+    ) =>
+      Effect.gen(function* () {
+        const children =
+          turnId === ctx.activeTurnId ? ctx.subagentChildren.get(toolCall.toolCallId) : undefined;
+        const enrichedCall =
+          children && children.length > 0
+            ? {
+                ...toolCall,
+                data: {
+                  ...toolCall.data,
+                  receiverAgents: children.map((child) => ({
+                    threadId: child.threadId,
+                    agentRole: child.role,
+                    prompt: child.prompt,
+                  })),
+                  agentStates: Object.fromEntries(
+                    children.map((child) => [
+                      child.threadId,
+                      {
+                        status: child.status ?? (child.atWork ? "running" : "unreported"),
+                        ...(child.latestUpdate ? { latestUpdate: child.latestUpdate } : {}),
+                      },
+                    ]),
+                  ),
+                },
+              }
+            : toolCall;
+        const editedCall = yield* withAntigravityEditDiff(enrichedCall, (path) =>
+          readAntigravityEditedFile(fileSystem, path, ctx.workspaceRoots),
         );
-      } catch {
-        return;
-      }
-      context.processedTranscriptBytes = batch.nextOffset;
-      context.processedTranscriptPath = context.transcriptPath;
-      const steps = batch.lines.flatMap((line) => {
-        try {
-          return [JSON.parse(line) as TranscriptStep];
-        } catch {
-          return [];
+        yield* offerRuntimeEvent(
+          ctx.lifecycleGeneration,
+          makeAcpToolCallEvent({
+            stamp: yield* makeEventStamp(),
+            provider: PROVIDER,
+            threadId: ctx.threadId,
+            turnId,
+            toolCall: scopeAcpToolCallStateForTurn(
+              PROVIDER,
+              turnId,
+              presentAntigravityToolCall(editedCall),
+            ),
+            rawPayload,
+          }),
+        );
+      });
+
+    const applyModelSelection = (
+      ctx: AntigravitySessionContext,
+      selection: { readonly model: string; readonly reasoningEffort?: string | undefined },
+    ) =>
+      Effect.gen(function* () {
+        const configError = (cause: Parameters<typeof mapAcpToAdapterError>[3]) =>
+          mapAcpToAdapterError(PROVIDER, ctx.threadId, "session/set_config_option", cause);
+        const setConfig = (id: string, value: string) =>
+          withAcpTimeout(
+            "session/set_config_option",
+            ctx.acp.setConfigOption(id, value).pipe(Effect.mapError(configError)),
+          );
+        const configOptions = yield* ctx.acp.getConfigOptions.pipe(Effect.mapError(configError));
+        const modelConfig = antigravityModelConfig(configOptions);
+        if (modelConfig) {
+          const { currentModelId } = readAntigravityConfigModels(modelConfig);
+          const choice = resolveAntigravityConfigModel(modelConfig, selection);
+          const { modelId } = choice;
+          if (!modelId) {
+            return yield* new ProviderAdapterValidationError({
+              provider: PROVIDER,
+              operation: "session/set_config_option",
+              issue: `Antigravity does not offer the model '${choice.label}'. Refresh the model list and pick an available model.`,
+            });
+          }
+          yield* Effect.gen(function* () {
+            const selectedConfig =
+              modelId === currentModelId
+                ? configOptions
+                : (yield* setConfig(modelConfig.id, modelId)).configOptions;
+            // A model switch replaces the thought-level choices. Validate the new model's menu.
+            const thoughtLevel = resolveAntigravityThoughtLevel(selectedConfig, choice);
+            if (thoughtLevel.kind === "set") {
+              yield* setConfig(thoughtLevel.configId, thoughtLevel.value);
+            } else if (thoughtLevel.kind === "unsupported") {
+              return yield* new ProviderAdapterValidationError({
+                provider: PROVIDER,
+                operation: "session/set_config_option",
+                issue: `Antigravity model '${selection.model}' does not offer '${thoughtLevel.effort}' as a thinking level.`,
+              });
+            }
+          }).pipe(
+            Effect.onError(() =>
+              Effect.gen(function* () {
+                const previousLevel = antigravityThoughtLevelConfig(configOptions);
+                if (modelId !== currentModelId) yield* setConfig(modelConfig.id, currentModelId);
+                if (previousLevel) yield* setConfig(previousLevel.id, previousLevel.currentValue);
+              }).pipe(
+                Effect.catch(() =>
+                  stopSessionInternal(ctx, {
+                    exitKind: "error",
+                    reason: "Antigravity could not restore the session's model settings.",
+                    awaitTermination: false,
+                  }),
+                ),
+              ),
+            ),
+          );
+          return modelId;
+        }
+
+        const label = resolveAntigravityCliModelLabel(
+          selection.model,
+          selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : undefined,
+          defaultEffortByModel.get(
+            `${ctx.session.providerInstanceId ?? PROVIDER}\0${selection.model}`,
+          ),
+        );
+        const choice = chooseAntigravityAcpModel(ctx.availableModels, label, ctx.appliedModelId);
+        switch (choice.kind) {
+          case "unavailable":
+            return yield* new ProviderAdapterValidationError({
+              provider: PROVIDER,
+              operation: "session/set_model",
+              issue: `Antigravity does not offer the model '${label}'. Refresh the model list and pick an available model.`,
+            });
+          case "model":
+            if (choice.modelId !== ctx.appliedModelId) {
+              yield* withAcpTimeout(
+                "session/set_model",
+                setAntigravityAcpModel(ctx.acp, ctx.acpSessionId, choice.modelId).pipe(
+                  Effect.mapError((cause) =>
+                    mapAcpToAdapterError(PROVIDER, ctx.threadId, "session/set_model", cause),
+                  ),
+                ),
+              );
+            }
+            return choice.modelId;
+          case "base": {
+            return yield* new ProviderAdapterValidationError({
+              provider: PROVIDER,
+              operation: "session/set_model",
+              issue: `Antigravity does not offer a selectable model for '${choice.baseName}'. Refresh the model list and pick an available model.`,
+            });
+          }
         }
       });
-      const latestUserIndex = isInitialRead
-        ? steps.reduce(
-            (latest, step) =>
-              step.type === "USER_INPUT" && typeof step.step_index === "number"
-                ? Math.max(latest, step.step_index)
-                : latest,
-            -1,
-          )
-        : -1;
-      for (const step of steps) {
-        if (typeof step.step_index === "number" && step.step_index > latestUserIndex) {
-          processTranscriptStep(context, step);
-        }
-      }
-    };
 
-    const markExistingTranscriptStepsProcessed = async (context: AntigravitySessionContext) => {
-      if (!context.transcriptPath) return;
-      try {
-        const batch = await readCompleteAntigravityLines(context.transcriptPath, 0);
-        context.processedTranscriptBytes = batch.nextOffset;
-        context.processedTranscriptPath = context.transcriptPath;
-      } catch {
-        return;
-      }
-    };
+    const settleTurn = (
+      ctx: AntigravitySessionContext,
+      turnId: TurnId,
+      initialOutcome: TurnOutcome,
+    ) =>
+      Effect.suspend(() => {
+        if (ctx.activeTurnId !== turnId || ctx.finishingTurnId === turnId)
+          return Effect.succeed(false);
+        ctx.finishingTurnId = turnId;
+        const outcome =
+          initialOutcome.state === "completed" && ctx.activeSteerCompletion
+            ? { ...initialOutcome, ...ctx.activeSteerCompletion }
+            : initialOutcome;
+        return Effect.gen(function* () {
+          yield* cancelAgentGatewayTurn(ctx.gatewaySessionLease, turnId);
+          yield* settleAcpPendingApprovalsAsCancelled(ctx.pendingApprovals);
+          if (!clearAcpActiveTurn(ctx, turnId)) return false;
+          ctx.backgroundWaitTurnId = undefined;
+          ctx.activeSteerCompletion = undefined;
+          ctx.runningToolCallIds.clear();
+          const completedCost = finalizeAcpActiveTurnCost(ctx);
+          ctx.turns.push({ id: turnId, items: [outcome.item] });
+          const { lastError: _lastError, ...sessionWithoutLastError } = ctx.session;
+          const updatedAt = yield* nowIso;
+          ctx.session =
+            outcome.state === "failed"
+              ? {
+                  ...sessionWithoutLastError,
+                  status: "error",
+                  updatedAt,
+                  ...(outcome.errorMessage ? { lastError: outcome.errorMessage } : {}),
+                }
+              : { ...sessionWithoutLastError, status: "ready", updatedAt };
+          const stamp = yield* makeEventStamp();
+          ctx.finishingTurnId = undefined;
+          yield* offerRuntimeEvent(ctx.lifecycleGeneration, {
+            type: "turn.completed",
+            ...stamp,
+            provider: PROVIDER,
+            threadId: ctx.threadId,
+            turnId,
+            payload: {
+              state: outcome.state,
+              stopReason: outcome.stopReason,
+              ...(outcome.errorMessage !== undefined ? { errorMessage: outcome.errorMessage } : {}),
+              ...(outcome.usage !== undefined ? { usage: outcome.usage } : {}),
+              ...completedCost,
+            },
+          } as ProviderRuntimeEvent);
+          return true;
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (ctx.finishingTurnId === turnId) ctx.finishingTurnId = undefined;
+            }),
+          ),
+        );
+      });
 
-    const pollHookFile = async (context: AntigravitySessionContext) => {
-      if (context.stopped) return;
-      if (!context.eventFile) return;
-      let batch: Awaited<ReturnType<typeof readCompleteAntigravityLines>>;
-      try {
-        batch = await readCompleteAntigravityLines(context.eventFile, context.processedHookBytes);
-      } catch {
-        return;
-      }
-      context.processedHookBytes = batch.nextOffset;
-      for (const line of batch.lines) {
-        const tab = line.indexOf("\t");
-        if (tab < 0) continue;
-        const eventName = line.slice(0, tab);
-        let payload: Record<string, unknown>;
-        try {
-          payload = JSON.parse(line.slice(tab + 1)) as Record<string, unknown>;
-        } catch {
-          continue;
+    const scanSubagentChildren = (ctx: AntigravitySessionContext, turnId: TurnId) =>
+      Effect.gen(function* () {
+        const children = yield* readAntigravityChildWork({
+          profile: ctx.antigravityProfile,
+          sessionId: ctx.acpSessionId,
+          toolCallIds: new Set(ctx.subagentCalls.keys()),
+        }).pipe(Effect.timeoutOption(1_000));
+        if (ctx.activeTurnId !== turnId || ctx.stopped || ctx.pendingTurnInterrupted) {
+          return undefined;
         }
-        const conversationId =
-          typeof payload.conversationId === "string" ? payload.conversationId : undefined;
-        const transcriptPath =
-          typeof payload.transcriptPath === "string" ? payload.transcriptPath : undefined;
-        const modelName = typeof payload.modelName === "string" ? payload.modelName : undefined;
-        const learnedConversation = conversationId && conversationId !== context.conversationId;
-        if (conversationId) context.conversationId = conversationId;
-        if (transcriptPath && transcriptPath !== context.transcriptPath) {
-          context.transcriptPath = transcriptPath;
-          context.processedTranscriptBytes = 0;
-          delete context.processedTranscriptPath;
+        const observed = Option.getOrUndefined(children);
+        if (!observed) return undefined;
+        const previous = ctx.subagentChildren;
+        ctx.subagentChildren = observed.children;
+        for (const [id, current] of observed.children) {
+          if (JSON.stringify(current) === JSON.stringify(previous.get(id))) continue;
+          const call = ctx.subagentCalls.get(id);
+          if (call) {
+            ctx.lastTurnActivityAt = Date.now();
+            yield* emitToolCall(ctx, call.toolCall, turnId, call.rawPayload);
+          }
         }
-        if (modelName) context.modelName = modelName;
-        if (learnedConversation) {
-          context.session = {
-            ...context.session,
-            resumeCursor: conversationId,
-            updatedAt: new Date().toISOString(),
-          };
-          offer({
-            ...base(context, { includeTurn: false }),
-            type: "thread.started",
-            payload: { providerThreadId: conversationId },
-            raw: raw(eventName, payload),
-          } satisfies ProviderRuntimeEvent);
+        return observed;
+      });
+
+    const forkAntigravityChildWorkObserver = (ctx: AntigravitySessionContext, turnId: TurnId) =>
+      Effect.gen(function* () {
+        while (ctx.activeTurnId === turnId && !ctx.stopped) {
+          yield* Effect.sleep(ANTIGRAVITY_CHILD_WORK_OBSERVE_INTERVAL_MS);
+          // The background wait scans on its own cadence once the prompt has returned.
+          if (ctx.backgroundWaitTurnId === turnId) return;
+          if (ctx.subagentCalls.size > 0) yield* scanSubagentChildren(ctx, turnId);
         }
-      }
-      await readTranscript(context);
-    };
+      }).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(ctx.scope));
+
+    const awaitBackgroundCommands = (
+      ctx: AntigravitySessionContext,
+      turnId: TurnId,
+      outcome: TurnOutcome,
+    ) =>
+      Effect.gen(function* () {
+        ctx.backgroundWaitTurnId = turnId;
+        const startedAt = Date.now();
+        let nextChildScanAt = startedAt;
+        let waking = false;
+        while (ctx.activeTurnId === turnId && !ctx.stopped) {
+          if (ctx.pendingTurnInterrupted) return;
+          if (Date.now() >= nextChildScanAt && ctx.subagentCalls.size > 0) {
+            const observed = yield* scanSubagentChildren(ctx, turnId);
+            nextChildScanAt = Date.now() + 1_000;
+            if (ctx.activeTurnId !== turnId || ctx.stopped || ctx.pendingTurnInterrupted) return;
+            if (observed) {
+              if (waking !== observed.waking) ctx.lastTurnActivityAt = Date.now();
+              waking = observed.waking;
+            }
+          }
+          const childrenAtWork = [...ctx.subagentChildren.values()].some((children) =>
+            children.some((child) => child.atWork),
+          );
+          const quietFor = Date.now() - (ctx.lastTurnActivityAt ?? startedAt);
+          if (ctx.pendingUserInputs.size > 0 || ctx.pendingApprovals.size > 0) {
+            yield* Effect.sleep(ANTIGRAVITY_BACKGROUND_POLL_MS);
+            continue;
+          }
+          if (
+            !waking &&
+            !childrenAtWork &&
+            ctx.runningToolCallIds.size === 0 &&
+            ctx.activeSteerRequests === 0 &&
+            quietFor >= backgroundQuietMs
+          ) {
+            yield* waitForQueuedTurnEventsDrained(ctx);
+            if (
+              !ctx.pendingTurnInterrupted &&
+              ctx.runningToolCallIds.size === 0 &&
+              ctx.activeSteerRequests === 0 &&
+              ctx.pendingUserInputs.size === 0 &&
+              ctx.pendingApprovals.size === 0 &&
+              Date.now() - (ctx.lastTurnActivityAt ?? startedAt) >= backgroundQuietMs
+            ) {
+              yield* settleTurn(ctx, turnId, outcome);
+              return;
+            }
+            continue;
+          }
+          if (
+            ctx.activeSteerRequests === 0 &&
+            Date.now() - startedAt >= ANTIGRAVITY_BACKGROUND_MAX_WAIT_MS
+          ) {
+            yield* Effect.logWarning("antigravity.acp.background_wait_expired", {
+              threadId: ctx.threadId,
+              turnId,
+              running: ctx.runningToolCallIds.size,
+            });
+            break;
+          }
+          yield* Effect.sleep(ANTIGRAVITY_BACKGROUND_POLL_MS);
+        }
+        yield* waitForQueuedTurnEventsDrained(ctx);
+        yield* settleTurn(ctx, turnId, outcome);
+      });
 
     const startSession: AntigravityAdapterShape["startSession"] = (input) =>
-      Effect.gen(function* () {
-        if (input.runtimeMode !== "full-access") {
-          return yield* new ProviderAdapterValidationError({
-            provider: PROVIDER,
-            operation: "session/start",
-            issue:
-              "Antigravity CLI print mode cannot pause for interactive approvals. Select Full access to use this provider.",
-          });
-        }
-        const binaryPath = trim(input.providerOptions?.antigravity?.binaryPath) ?? "agy";
-        yield* Effect.tryPromise({
-          try: () =>
-            (dependencies.ensurePlugin ?? ensureCapturePlugin)(
-              binaryPath,
-              agentGatewayCredentials?.stdioProxy,
-            ),
-          catch: (cause) =>
-            new ProviderAdapterRequestError({
+      withThreadLock(
+        input.threadId,
+        Effect.gen(function* () {
+          if (input.provider !== undefined && input.provider !== PROVIDER) {
+            return yield* new ProviderAdapterValidationError({
               provider: PROVIDER,
-              method: "plugin/install",
-              detail: messageFromCause(cause, "Failed to install the Synara capture hook."),
-              cause,
+              operation: "startSession",
+              issue: `Expected provider '${PROVIDER}' but received '${input.provider}'.`,
+            });
+          }
+          if (input.runtimeMode === "auto") {
+            return yield* new ProviderAdapterValidationError({
+              provider: PROVIDER,
+              operation: "session/start",
+              issue: unsupportedAutoRuntimeModeMessage(PROVIDER),
+            });
+          }
+          yield* sessionTeardownGate.awaitPending(input.threadId);
+          const cwd = resolveAcpSessionCwd(input.cwd, serverConfig);
+          if (cwd === undefined) {
+            return yield* new ProviderAdapterValidationError({
+              provider: PROVIDER,
+              operation: "startSession",
+              issue: "cwd is required and no server cwd fallback is available.",
+            });
+          }
+          const modelSelection =
+            input.modelSelection?.provider === PROVIDER ? input.modelSelection : undefined;
+          const providerOptions = input.providerOptions?.antigravity;
+          const baseEnvironment = yield* prepareAccountEnvironment(
+            "session/start",
+            input.providerInstanceId,
+            providerOptions?.environment,
+          );
+          const existing = sessions.get(input.threadId);
+          if (existing && !existing.stopped) {
+            yield* stopSessionInternal(existing);
+          }
+
+          const pendingApprovals = new Map<ApprovalRequestId, PendingApproval>();
+          const pendingUserInputs = new Map<ApprovalRequestId, PendingUserInput>();
+          const sessionScope = yield* Scope.make("sequential");
+          let sessionScopeTransferred = false;
+          const gatewaySessionLease = acquireAgentGatewaySessionLease(
+            agentGatewayCredentials,
+            input.threadId,
+            PROVIDER,
+            input,
+          );
+          yield* Effect.addFinalizer(() =>
+            sessionScopeTransferred ? Effect.void : Scope.close(sessionScope, Exit.void),
+          );
+          yield* Effect.addFinalizer(() =>
+            sessionScopeTransferred || !gatewaySessionLease
+              ? Effect.void
+              : Effect.sync(gatewaySessionLease.release),
+          );
+          let ctx!: AntigravitySessionContext;
+
+          const requestUserInput = (
+            questions: ReadonlyArray<UserInputQuestion>,
+            method: string,
+            params: unknown,
+            validate?: (answers: ProviderUserInputAnswers) => boolean,
+            approvesPlan?: (answers: ProviderUserInputAnswers) => boolean,
+          ) =>
+            Effect.uninterruptibleMask((restore) =>
+              Effect.gen(function* () {
+                const turnId = ctx?.activeTurnId;
+                const requestId = ApprovalRequestId.makeUnsafe(crypto.randomUUID());
+                const runtimeRequestId = RuntimeRequestId.makeUnsafe(requestId);
+                const answers = yield* Deferred.make<ProviderUserInputAnswers>();
+                if (
+                  ctx?.stopped ||
+                  ctx?.pendingTurnInterrupted ||
+                  ctx?.finishingTurnId !== undefined ||
+                  (validate && !turnId)
+                )
+                  return {};
+                pendingUserInputs.set(requestId, { answers });
+                yield* offerRuntimeEvent(input.lifecycleGeneration, {
+                  type: "user-input.requested",
+                  ...(yield* makeEventStamp()),
+                  provider: PROVIDER,
+                  threadId: input.threadId,
+                  turnId,
+                  requestId: runtimeRequestId,
+                  payload: { questions },
+                  raw: { source: "acp.jsonrpc", method, payload: params },
+                });
+                const result = yield* Effect.exit(restore(Deferred.await(answers)));
+                const resolved =
+                  Exit.isSuccess(result) && (validate?.(result.value) ?? true) ? result.value : {};
+                pendingUserInputs.delete(requestId);
+                yield* offerRuntimeEvent(input.lifecycleGeneration, {
+                  type: "user-input.resolved",
+                  ...(yield* makeEventStamp()),
+                  provider: PROVIDER,
+                  threadId: input.threadId,
+                  turnId,
+                  requestId: runtimeRequestId,
+                  payload: {
+                    answers: resolved,
+                    ...(approvesPlan?.(resolved) ? { planApproved: true } : {}),
+                  },
+                });
+                return resolved;
+              }),
+            );
+
+          const resumeSessionId = readAntigravityResumeSessionId(input.resumeCursor);
+          const antigravitySettings = {
+            ...(providerOptions?.binaryPath ? { binaryPath: providerOptions.binaryPath } : {}),
+            baseEnvironment,
+          };
+          const acp = yield* makeRuntime({
+            antigravitySettings,
+            childProcessSpawner,
+            cwd,
+            ...(input.additionalDirectories !== undefined
+              ? { additionalDirectories: input.additionalDirectories }
+              : {}),
+            ...(resumeSessionId ? { resumeSessionId } : {}),
+            clientCapabilities: { elicitation: { form: {} } },
+            clientInfo: { name: ACTIVE_AGENT_HOST_PROFILE.displayName, version: "0.0.0" },
+            ...(agentGatewayCredentials && gatewaySessionLease
+              ? {
+                  buildMcpServers: (initializeResult: Acp.InitializeResponse) =>
+                    buildAcpSynaraMcpServers({
+                      connection: gatewaySessionLease.connection,
+                      initializeResult,
+                      stdioProxy: agentGatewayCredentials.stdioProxy,
+                    }),
+                }
+              : {}),
+            ...makeAcpNativeLoggers({
+              nativeEventLogger,
+              provider: PROVIDER,
+              threadId: input.threadId,
             }),
+          }).pipe(
+            Effect.provideService(Scope.Scope, sessionScope),
+            Effect.mapError((cause) =>
+              mapAcpToAdapterError(PROVIDER, input.threadId, "session/start", cause),
+            ),
+          );
+          yield* startAgentGatewaySessionLeaseExitWatcher(gatewaySessionLease, acp.awaitExit);
+
+          yield* acp.handleRequestPermission((params) =>
+            Effect.gen(function* () {
+              const cancelled = { outcome: { outcome: "cancelled" as const } };
+              const turnId = ctx?.activeTurnId;
+              if (turnId === undefined || params.sessionId !== ctx.acpSessionId) return cancelled;
+              const ownsTurn = () => {
+                const toolOwner = ctx.toolCallOwners.get(params.toolCall.toolCallId);
+                return (
+                  ctx.activeTurnId === turnId &&
+                  (toolOwner === undefined || toolOwner.turnId === turnId) &&
+                  !ctx.pendingTurnInterrupted &&
+                  ctx.finishingTurnId === undefined &&
+                  !ctx.stopped
+                );
+              };
+              if (!ownsTurn()) return cancelled;
+              yield* logNative(input.threadId, "session/request_permission", params);
+              if (!ownsTurn()) return cancelled;
+              const nativeMode = yield* Effect.exit(readAntigravityPermissionMode(acp));
+              if (Exit.isFailure(nativeMode) || !ownsTurn()) return cancelled;
+              const planning =
+                nativeMode.value?.id === "plan" || ctx.activeInteractionMode === "plan";
+              const planRequest = antigravityPlanRequest(
+                params.toolCall,
+                gatewaySessionLease !== undefined,
+              );
+              const exitPlan = planning && planRequest === "exit";
+              if (
+                planning &&
+                new Set(params.options.map((option) => option.optionId.trim())).size !==
+                  params.options.length
+              )
+                return cancelled;
+              const once = params.options.filter(
+                (o) => o.kind === "allow_once" || o.kind === "reject_once",
+              );
+              if (exitPlan || params.toolCall.toolCallId.startsWith("interaction_")) {
+                const question = antigravityInteractionQuestion(
+                  exitPlan ? { ...params, options: once } : params,
+                );
+                if (!question) return cancelled;
+                ctx.lastTurnActivityAt = Date.now();
+                const answers = yield* requestUserInput(
+                  [question],
+                  "session/request_permission",
+                  params,
+                  (reply) =>
+                    Object.keys(reply).length === 1 &&
+                    typeof reply[question.id] === "string" &&
+                    question.options.some((option) => option.value === reply[question.id]),
+                  (reply) =>
+                    exitPlan &&
+                    ownsTurn() &&
+                    ctx.activeInteractionMode === "plan" &&
+                    once.some((o) => o.kind === "allow_once" && o.optionId === reply[question.id]),
+                );
+                ctx.lastTurnActivityAt = Date.now();
+                const optionId = answers[question.id];
+                if (
+                  exitPlan &&
+                  ownsTurn() &&
+                  once.some((o) => o.kind === "allow_once" && o.optionId === optionId)
+                )
+                  ctx.activeInteractionMode = "default";
+                return ownsTurn() && typeof optionId === "string"
+                  ? { outcome: { outcome: "selected" as const, optionId } }
+                  : cancelled;
+              }
+              // Full access may grant this call but must not install a lasting native rule.
+              const policyOptions = params.options.filter(
+                (option) => option.kind !== "allow_always",
+              );
+              const grant = once.find(
+                (option) => option.kind === "allow_once" && option.optionId.trim(),
+              );
+              if (
+                planning &&
+                grant &&
+                planRequest === "gateway" &&
+                input.autoApproveSynaraTools === true
+              ) {
+                return { outcome: { outcome: "selected" as const, optionId: grant.optionId } };
+              }
+              const promptForRead =
+                planning && grant && (planRequest === "read" || planRequest === "gateway");
+              const policyOutcome = promptForRead
+                ? undefined
+                : resolveAcpPermissionPolicy({
+                    autoApproveSynaraTools: input.autoApproveSynaraTools === true,
+                    gatewaySessionActive: gatewaySessionLease !== undefined,
+                    runtimeMode: grant ? ctx.session.runtimeMode : "approval-required",
+                    interactionMode: planning ? "plan" : ctx.activeInteractionMode,
+                    options: planning ? once : policyOptions,
+                    computerControlEnabled: ctx.enableComputerControl === true,
+                    activeTurn: true,
+                    toolCall: params.toolCall,
+                  });
+              if (policyOutcome !== undefined) {
+                return policyOutcome.outcome === "selected"
+                  ? {
+                      outcome: {
+                        outcome: "selected" as const,
+                        optionId: policyOutcome.optionId,
+                      },
+                    }
+                  : { outcome: { outcome: "cancelled" as const } };
+              }
+              const permissionRequest = parsePermissionRequest(params);
+              const requestId = ApprovalRequestId.makeUnsafe(crypto.randomUUID());
+              const runtimeRequestId = RuntimeRequestId.makeUnsafe(requestId);
+              const decision = yield* Deferred.make<ProviderApprovalDecision>();
+              if (!ownsTurn()) return cancelled;
+              pendingApprovals.set(requestId, { decision, kind: permissionRequest.kind });
+              return yield* Effect.gen(function* () {
+                yield* offerRuntimeEvent(
+                  input.lifecycleGeneration,
+                  makeAcpRequestOpenedEvent({
+                    stamp: yield* makeEventStamp(),
+                    provider: PROVIDER,
+                    threadId: input.threadId,
+                    turnId,
+                    requestId: runtimeRequestId,
+                    permissionRequest,
+                    detail: permissionRequest.detail ?? JSON.stringify(params).slice(0, 2000),
+                    args: params,
+                    source: "acp.jsonrpc",
+                    method: "session/request_permission",
+                    rawPayload: params,
+                  }),
+                );
+                const response = yield* Deferred.await(decision);
+                const stamp = yield* makeEventStamp();
+                const selectedOptionId = selectAcpPermissionOptionId(
+                  ownsTurn() ? response : "cancel",
+                  planning
+                    ? once
+                    : response === "accept"
+                      ? params.options.filter((option) => option.kind === "allow_once")
+                      : params.options,
+                );
+                yield* offerRuntimeEvent(
+                  input.lifecycleGeneration,
+                  makeAcpRequestResolvedEvent({
+                    stamp,
+                    provider: PROVIDER,
+                    threadId: input.threadId,
+                    turnId,
+                    requestId: runtimeRequestId,
+                    permissionRequest,
+                    decision: selectedOptionId === undefined ? "cancel" : response,
+                  }),
+                );
+                // Publishing can wait on subscribers. Stop must still cancel the ACP response.
+                return selectedOptionId === undefined || !ownsTurn()
+                  ? cancelled
+                  : { outcome: { outcome: "selected" as const, optionId: selectedOptionId } };
+              }).pipe(Effect.ensuring(Effect.sync(() => void pendingApprovals.delete(requestId))));
+            }),
+          );
+
+          yield* acp.handleElicitation((params) =>
+            Effect.gen(function* () {
+              yield* logNative(input.threadId, "session/elicitation", params);
+              if (!isFormElicitationRequest(params)) {
+                return { action: "decline" as const };
+              }
+              const mapping = { otherAnswerConvention: "antigravity" } as const;
+              const questions = elicitationQuestionsFromRequest(params, mapping);
+              if (questions.length === 0) {
+                return { action: "decline" as const };
+              }
+              const resolved = yield* requestUserInput(questions, "session/elicitation", params);
+              return elicitationResponseFromAnswers(params, resolved, mapping);
+            }),
+          );
+
+          const started = yield* acp.start().pipe(
+            Effect.mapError((cause) =>
+              mapAcpToAdapterError(PROVIDER, input.threadId, "session/start", cause),
+            ),
+            Effect.timeoutOption(ANTIGRAVITY_ACP_REQUEST_TIMEOUT_MS),
+            Effect.flatMap(
+              Option.match({
+                onNone: () => Effect.fail(antigravityAcpTimeoutError("session/start")),
+                onSome: Effect.succeed,
+              }),
+            ),
+          );
+          if (resumeSessionId !== undefined && started.sessionSetupMethod === "new") {
+            return yield* new ProviderAdapterRequestError({
+              provider: PROVIDER,
+              method: "session/resume",
+              detail:
+                "Antigravity could not resume the requested conversation. Synara refused the fresh fallback to avoid silently losing conversation context.",
+            });
+          }
+          if (gatewaySessionLease) {
+            yield* Effect.logDebug("antigravity.acp.gateway_configured", {
+              threadId: input.threadId,
+              setupMethod: started.sessionSetupMethod,
+              transport:
+                started.initializeResult.agentCapabilities?.mcpCapabilities?.http === true
+                  ? "http"
+                  : "stdio",
+            });
+          }
+
+          const models = readAntigravityAcpModels(started.sessionSetupResult);
+          const modelConfig = antigravityModelConfig(
+            started.sessionSetupResult.configOptions ?? [],
+          );
+          const sessionConfigReady = yield* Deferred.make<void>();
+          const teardownComplete = yield* Deferred.make<void>();
+          const now = yield* nowIso;
+          const sessionModel =
+            modelSelection?.model ??
+            modelConfig?.currentValue ??
+            sessionModelName(models.availableModels, models.currentModelId);
+          const session: ProviderSession = {
+            provider: PROVIDER,
+            ...(input.providerInstanceId ? { providerInstanceId: input.providerInstanceId } : {}),
+            status: "ready",
+            runtimeMode: input.runtimeMode,
+            supportsNativeTurnSteering: antigravitySupportsTurnSteering(started.initializeResult),
+            cwd,
+            ...(sessionModel ? { model: sessionModel } : {}),
+            threadId: input.threadId,
+            // A bare id keeps resume compatible with print-mode threads: agy
+            // uses one id for the conversation and its ACP session.
+            resumeCursor: started.sessionId,
+            createdAt: now,
+            updatedAt: now,
+          };
+
+          ctx = {
+            enableComputerControl: input.enableComputerControl === true,
+            ...(gatewaySessionLease ? { gatewaySessionLease } : {}),
+            threadId: input.threadId,
+            ...(input.lifecycleGeneration !== undefined
+              ? { lifecycleGeneration: input.lifecycleGeneration }
+              : {}),
+            session,
+            scope: sessionScope,
+            acp,
+            acpSessionId: started.sessionId,
+            antigravityProfile: resolveAntigravityProfile(
+              cwd,
+              buildAntigravityAcpSpawnInput(antigravitySettings, cwd).env ?? {},
+            ),
+            availableModels: models.availableModels,
+            appliedModelId: models.currentModelId,
+            notificationFiber: undefined,
+            pendingApprovals,
+            pendingUserInputs,
+            turns: [],
+            lastPlanFingerprint: undefined,
+            activeInteractionMode: undefined,
+            activeTurnId: undefined,
+            activeTurnHadAssistantContent: false,
+            activeAssistantItemsWithContent: new Set(),
+            activeTurnFailedToolDetail: undefined,
+            activePromptFiber: undefined,
+            activeSteerRequests: 0,
+            activeSteerCompletion: undefined,
+            lastTurnActivityAt: undefined,
+            finishingTurnId: undefined,
+            toolCallOwners: new Map(),
+            runningToolCallIds: new Set(),
+            workspaceRoots: [cwd, ...(input.additionalDirectories ?? [])],
+            subagentCalls: new Map(),
+            subagentChildren: new Map(),
+            backgroundWaitTurnId: undefined,
+            sessionConfigReady,
+            teardownComplete,
+            latestSessionCostUsd: undefined,
+            sessionUpdatesProcessed: 0,
+            turnStarting: false,
+            pendingTurnInterrupted: false,
+            stopped: false,
+          };
+
+          const activeTurnIdFor = (eventTag: string) =>
+            Effect.gen(function* () {
+              if (ctx.activeTurnId === undefined) {
+                yield* Effect.logDebug("antigravity.acp.runtime_event_suppressed", {
+                  threadId: ctx.threadId,
+                  eventTag,
+                  reason: "orphan-turn-event",
+                });
+              }
+              return ctx.activeTurnId;
+            });
+
+          const emitPlanUpdate = (turnId: TurnId, payload: AcpPlanUpdate, rawPayload: unknown) =>
+            Effect.gen(function* () {
+              yield* logNative(ctx.threadId, "session/update", rawPayload);
+              if (ctx.activeTurnId !== turnId || !acceptAcpPlanUpdate(ctx, payload)) return;
+              yield* offerRuntimeEvent(
+                ctx.lifecycleGeneration,
+                makeAcpPlanUpdatedEvent({
+                  stamp: yield* makeEventStamp(),
+                  provider: PROVIDER,
+                  threadId: ctx.threadId,
+                  turnId,
+                  payload,
+                  source: "acp.jsonrpc",
+                  method: "session/update",
+                  rawPayload,
+                }),
+              );
+            });
+
+          const handleEvent = (
+            event: Stream.Success<ReturnType<AcpSessionRuntimeShape["getEvents"]>>,
+          ) =>
+            Effect.gen(function* () {
+              if (event._tag !== "ToolCallUpdated" && isAcpTurnProgressEventTag(event._tag)) {
+                ctx.lastTurnActivityAt = Date.now();
+              }
+              switch (event._tag) {
+                case "ModeChanged":
+                case "AssistantItemStarted":
+                  return;
+                case "AssistantItemCompleted": {
+                  const turnId = yield* activeTurnIdFor(event._tag);
+                  if (turnId === undefined) return;
+                  const itemId = scopeAcpRuntimeItemIdForTurn(PROVIDER, turnId, event.itemId);
+                  if (!ctx.activeAssistantItemsWithContent.delete(itemId)) return;
+                  yield* offerRuntimeEvent(
+                    ctx.lifecycleGeneration,
+                    makeAcpAssistantItemEvent({
+                      stamp: yield* makeEventStamp(),
+                      provider: PROVIDER,
+                      threadId: ctx.threadId,
+                      turnId,
+                      itemId,
+                      lifecycle: "item.completed",
+                    }),
+                  );
+                  return;
+                }
+                case "PlanUpdated": {
+                  const turnId = yield* activeTurnIdFor(event._tag);
+                  if (turnId !== undefined)
+                    yield* emitPlanUpdate(turnId, event.payload, event.rawPayload);
+                  return;
+                }
+                case "ToolCallUpdated": {
+                  const nativeCallId = event.toolCall.toolCallId;
+                  const existingOwner = ctx.toolCallOwners.get(nativeCallId);
+                  if (existingOwner?.plan || isAntigravityUpdateStepsCall(event.toolCall)) {
+                    const turnId = existingOwner?.turnId ?? (yield* activeTurnIdFor(event._tag));
+                    if (turnId === undefined) return;
+                    const status = event.toolCall.status;
+                    const settled = status === "completed" || status === "failed";
+                    ctx.toolCallOwners.set(nativeCallId, { turnId, settled, plan: true });
+                    if (ctx.activeTurnId !== turnId) return;
+                    ctx.lastTurnActivityAt = Date.now();
+                    const plan = antigravityUpdateStepsPlan(event.toolCall);
+                    if (plan) yield* emitPlanUpdate(turnId, plan, event.rawPayload);
+                    return;
+                  }
+                  const preparedLaunch = asAntigravitySubagentCall(
+                    event.toolCall,
+                    ctx.subagentCalls.get(event.toolCall.toolCallId)?.toolCall,
+                  );
+                  const toolCall = preparedLaunch ?? event.toolCall;
+                  const owner = ctx.toolCallOwners.get(toolCall.toolCallId);
+                  const turnId = owner?.turnId ?? (yield* activeTurnIdFor(event._tag));
+                  if (turnId === undefined) return;
+                  const settled = toolCall.status === "completed" || toolCall.status === "failed";
+                  ctx.toolCallOwners.set(toolCall.toolCallId, { turnId, settled });
+                  if (turnId !== ctx.activeTurnId) {
+                    yield* logNative(ctx.threadId, "session/update", event.rawPayload);
+                    yield* emitToolCall(ctx, toolCall, turnId, event.rawPayload);
+                    return;
+                  }
+                  ctx.lastTurnActivityAt = Date.now();
+                  if (preparedLaunch) {
+                    ctx.subagentCalls.set(toolCall.toolCallId, {
+                      toolCall,
+                      rawPayload: event.rawPayload,
+                    });
+                  }
+                  if (settled) {
+                    ctx.runningToolCallIds.delete(toolCall.toolCallId);
+                  } else if (!isAntigravityDaemonToolCall(toolCall)) {
+                    ctx.runningToolCallIds.add(toolCall.toolCallId);
+                  }
+                  yield* logNative(ctx.threadId, "session/update", event.rawPayload);
+                  const failedToolDetail = readAcpFailedToolDetail(toolCall);
+                  if (failedToolDetail !== undefined) {
+                    ctx.activeTurnFailedToolDetail = failedToolDetail;
+                  }
+                  yield* emitToolCall(ctx, toolCall, turnId, event.rawPayload);
+                  return;
+                }
+                case "ContentDelta": {
+                  const turnId = yield* activeTurnIdFor(event._tag);
+                  if (turnId === undefined) return;
+                  yield* logNative(ctx.threadId, "session/update", event.rawPayload);
+                  const itemId = event.itemId
+                    ? scopeAcpRuntimeItemIdForTurn(PROVIDER, turnId, event.itemId)
+                    : undefined;
+                  if (event.streamKind !== "reasoning_text" && event.text.trim().length > 0) {
+                    ctx.activeTurnHadAssistantContent = true;
+                    if (itemId !== undefined) ctx.activeAssistantItemsWithContent.add(itemId);
+                  }
+                  yield* offerRuntimeEvent(
+                    ctx.lifecycleGeneration,
+                    makeAcpContentDeltaEvent({
+                      stamp: yield* makeEventStamp(),
+                      provider: PROVIDER,
+                      threadId: ctx.threadId,
+                      turnId,
+                      ...(itemId ? { itemId } : {}),
+                      text: event.text,
+                      ...(event.streamKind ? { streamKind: event.streamKind } : {}),
+                      rawPayload: event.rawPayload,
+                    }),
+                  );
+                  return;
+                }
+                case "UsageUpdated": {
+                  const turnId = yield* activeTurnIdFor(event._tag);
+                  if (turnId === undefined) return;
+                  yield* logNative(ctx.threadId, "session/update", event.rawPayload);
+                  recordAcpSessionCost(ctx, event.cost);
+                  yield* offerRuntimeEvent(
+                    ctx.lifecycleGeneration,
+                    makeAcpTokenUsageEvent({
+                      stamp: yield* makeEventStamp(),
+                      provider: PROVIDER,
+                      threadId: ctx.threadId,
+                      turnId,
+                      usage: event.usage,
+                      rawPayload: event.rawPayload,
+                    }),
+                  );
+                  return;
+                }
+              }
+            }).pipe(
+              // Count an event only after its handler ran, so the settle drain never observes updates still in flight.
+              Effect.ensuring(
+                Effect.sync(() => {
+                  ctx.sessionUpdatesProcessed += 1;
+                }),
+              ),
+            );
+
+          ctx.notificationFiber = yield* Stream.runDrain(
+            Stream.mapEffect(acp.getEvents(), handleEvent),
+          ).pipe(Effect.forkIn(sessionScope));
+          sessions.set(input.threadId, ctx);
+          sessionScopeTransferred = true;
+
+          yield* Effect.gen(function* () {
+            const configurationFiber = yield* acp.awaitLoadReplayReady.pipe(
+              Effect.mapError((cause) =>
+                mapAcpToAdapterError(PROVIDER, input.threadId, "session/load", cause),
+              ),
+              Effect.andThen(
+                modelSelection?.model
+                  ? applyModelSelection(ctx, {
+                      model: modelSelection.model,
+                      reasoningEffort: modelSelection.options?.reasoningEffort,
+                    }).pipe(
+                      Effect.map((modelId) => {
+                        ctx.appliedModelId = modelId;
+                      }),
+                    )
+                  : Effect.void,
+              ),
+              Effect.andThen(
+                Effect.gen(function* () {
+                  yield* Deferred.succeed(sessionConfigReady, undefined);
+                  ctx.sessionConfigReady = undefined;
+                }),
+              ),
+              Effect.onError((cause) =>
+                stopSessionInternal(ctx, {
+                  exitKind: "error",
+                  reason: Cause.pretty(cause),
+                  awaitTermination: false,
+                }),
+              ),
+              Effect.forkIn(ctx.scope),
+            );
+            yield* Fiber.join(configurationFiber).pipe(
+              Effect.timeoutOption(ANTIGRAVITY_STARTUP_CONFIG_MAX_WAIT_MS),
+            );
+            yield* offerRuntimeEvent(input.lifecycleGeneration, {
+              type: "session.started",
+              ...(yield* makeEventStamp()),
+              provider: PROVIDER,
+              threadId: input.threadId,
+              payload: { resume: started.initializeResult },
+            });
+            yield* offerRuntimeEvent(input.lifecycleGeneration, {
+              type: "session.state.changed",
+              ...(yield* makeEventStamp()),
+              provider: PROVIDER,
+              threadId: input.threadId,
+              payload: { state: "ready", reason: "Antigravity ACP session ready" },
+            });
+            yield* offerRuntimeEvent(input.lifecycleGeneration, {
+              type: "thread.started",
+              ...(yield* makeEventStamp()),
+              provider: PROVIDER,
+              threadId: input.threadId,
+              payload: { providerThreadId: started.sessionId },
+            });
+          }).pipe(
+            Effect.onExit((exit) =>
+              Exit.isSuccess(exit)
+                ? Effect.void
+                : Effect.ignore(stopSessionInternal(ctx, { awaitTermination: false })),
+            ),
+          );
+
+          // Once a prompt has returned, no pending prompt RPC will announce a lost ACP process.
+          yield* acp.awaitExit.pipe(
+            Effect.andThen(
+              Effect.gen(function* () {
+                if (
+                  ctx.stopped ||
+                  (ctx.activeTurnId !== undefined &&
+                    (ctx.pendingTurnInterrupted || ctx.backgroundWaitTurnId === undefined))
+                )
+                  return;
+                const turnId = ctx.backgroundWaitTurnId;
+                const reason = "Antigravity ACP exited while the session was open.";
+                if (turnId !== undefined) {
+                  yield* settleAcpPendingApprovalsAsCancelled(ctx.pendingApprovals);
+                  yield* settleAcpPendingUserInputsAsEmptyAnswers(ctx.pendingUserInputs);
+                  yield* settleTurn(ctx, turnId, {
+                    state: "failed",
+                    stopReason: null,
+                    errorMessage: reason,
+                    item: { prompt: turnId, exited: true },
+                  });
+                }
+                yield* stopSessionInternal(ctx, {
+                  exitKind: "error",
+                  reason,
+                  awaitTermination: false,
+                });
+              }),
+            ),
+            Effect.forkIn(sessionScope),
+          );
+          return session;
+        }).pipe(Effect.scoped),
+      );
+
+    const failTurnAsTimedOut = (ctx: AntigravitySessionContext, turnId: TurnId, idleMs: number) =>
+      Effect.gen(function* () {
+        const promptFiber = ctx.activePromptFiber;
+        const detail = `Antigravity stopped responding (no activity for ${Math.round(idleMs / 1000)}s); the turn was timed out.`;
+        const settled = yield* settleTurn(ctx, turnId, {
+          state: "failed",
+          stopReason: null,
+          errorMessage: detail,
+          item: { prompt: turnId, timedOut: true, idleMs },
         });
-        const existing = sessions.get(input.threadId);
-        if (existing) {
-          existing.stopped = true;
-          existing.interrupted = true;
-          yield* cancelAgentGatewayTurn(existing.gatewaySessionLease, existing.activeTurnId);
-          yield* teardownActiveProcess(existing, "session/restart");
-          releaseTurnGatewayLease(existing);
-        }
-        const now = new Date().toISOString();
-        const conversationId = resumeConversationId(input.resumeCursor);
-        const modelSelection =
-          input.modelSelection?.provider === PROVIDER ? input.modelSelection : undefined;
-        const model = modelSelection?.model ?? DEFAULT_MODEL;
-        const session: ProviderSession = {
-          provider: PROVIDER,
-          status: "ready",
-          runtimeMode: input.runtimeMode,
-          cwd: trim(input.cwd) ?? serverConfig.cwd,
-          model,
-          threadId: input.threadId,
-          ...(conversationId ? { resumeCursor: conversationId } : {}),
-          createdAt: now,
-          updatedAt: now,
-        };
-        const context: AntigravitySessionContext = {
-          session,
-          ...(input.lifecycleGeneration !== undefined
-            ? { lifecycleGeneration: input.lifecycleGeneration }
-            : {}),
-          binaryPath,
-          turns: [],
-          ...(conversationId ? { conversationId } : {}),
-          ...(modelSelection?.options ? { modelOptions: modelSelection.options } : {}),
-          ...(conversationId
-            ? { transcriptPath: transcriptPathForConversation(conversationId) }
-            : {}),
-          processedHookBytes: 0,
-          processedTranscriptBytes: 0,
-          processedSteps: new Set(),
-          pendingTools: [],
-          sawAssistant: false,
-          interrupted: false,
-          stopped: false,
-        };
-        sessions.set(input.threadId, context);
-        offer({
-          ...base(context, { includeTurn: false }),
-          type: "session.started",
-          payload: {
-            message: "Antigravity CLI session started",
-            ...(conversationId ? { resume: conversationId } : {}),
-          },
-        } satisfies ProviderRuntimeEvent);
-        offer({
-          ...base(context, { includeTurn: false }),
-          type: "thread.started",
-          payload: { ...(conversationId ? { providerThreadId: conversationId } : {}) },
-        } satisfies ProviderRuntimeEvent);
-        return session;
+        if (!settled) return;
+        yield* Effect.logWarning("antigravity.acp.turn_idle_timeout", {
+          threadId: ctx.threadId,
+          turnId,
+          idleMs,
+        });
+        yield* cancelTurnAndWait({
+          cancel: ctx.acp.cancel,
+          promptFiber,
+          graceMs: ANTIGRAVITY_CANCEL_GRACE_MS,
+        });
+        yield* stopSessionInternal(ctx, {
+          exitKind: "error",
+          reason: detail,
+          awaitTermination: false,
+        });
       });
 
-    const sendTurn: AntigravityAdapterShape["sendTurn"] = (input) =>
+    const buildPromptParts = (input: Parameters<AntigravityAdapterShape["sendTurn"]>[0]) =>
       Effect.gen(function* () {
-        const context = yield* requireSession(input.threadId);
-        if (context.activeProcess) {
-          return yield* new ProviderAdapterValidationError({
-            provider: PROVIDER,
-            operation: "turn/start",
-            issue: "An Antigravity turn is already active for this thread.",
-          });
-        }
-        const prompt = appendFileAttachmentsPromptBlock({
-          text: input.input,
+        const text = appendFileAttachmentsPromptBlock({
+          text: appendProviderReferencesPromptBlock({
+            text: trim(input.input),
+            mentions: input.mentions,
+          }),
           attachments: input.attachments,
           attachmentsDir: serverConfig.attachmentsDir,
           include: "all-files",
         });
-        const normalizedPrompt = trim(prompt);
-        if (!normalizedPrompt) {
+        const parts: Array<Acp.ContentBlock> = text ? [{ type: "text", text }] : [];
+        parts.push(
+          ...(yield* loadProviderPromptImageBlocks({
+            attachments: input.attachments,
+            attachmentsDir: serverConfig.attachmentsDir,
+            provider: PROVIDER,
+            method: "session/prompt",
+            readFile: fileSystem.readFile,
+          })),
+        );
+        if (parts.length === 0) {
           return yield* new ProviderAdapterValidationError({
             provider: PROVIDER,
-            operation: "turn/start",
-            issue: "A prompt or file attachment is required.",
+            operation: "session/prompt",
+            issue: "Turn requires non-empty text or attachments.",
           });
         }
-        const canBootstrapGateway = agentGatewayCredentials !== undefined;
-        const providerPrompt = buildAntigravityTurnPrompt(context, {
-          prompt: normalizedPrompt,
-          hasGatewaySessionLease: canBootstrapGateway,
-        });
-        const promptIssue = antigravityPromptCommandLineIssue(providerPrompt);
-        if (promptIssue) {
-          return yield* new ProviderAdapterValidationError({
-            provider: PROVIDER,
-            operation: "turn/start",
-            issue: promptIssue,
-          });
-        }
-        const turnId = TurnId.makeUnsafe(crypto.randomUUID());
-        const modelSelection =
-          input.modelSelection?.provider === PROVIDER ? input.modelSelection : undefined;
-        const model = modelSelection?.model ?? context.session.model ?? DEFAULT_MODEL;
-        const modelOptions = modelSelection?.options ?? context.modelOptions;
-        const cliModel = resolveAntigravityCliModelLabel(
-          model,
-          modelOptions,
-          defaultEffortByModel.get(model),
-        );
-        const runDir = yield* Effect.tryPromise({
-          try: () => fs.mkdtemp(path.join(os.tmpdir(), "synara-antigravity-")),
-          catch: (cause) =>
-            new ProviderAdapterRequestError({
-              provider: PROVIDER,
-              method: "turn/prepare",
-              detail: messageFromCause(cause, "Failed to prepare Antigravity turn files."),
-              cause,
-            }),
-        });
-        const eventFile = path.join(runDir, "hooks.ndjson");
-        const logFile = path.join(runDir, "agy.log");
-        yield* Effect.tryPromise({
-          try: () => fs.writeFile(eventFile, ""),
-          catch: (cause) =>
-            new ProviderAdapterRequestError({
-              provider: PROVIDER,
-              method: "turn/prepare",
-              detail: messageFromCause(cause, "Failed to create the Antigravity hook stream."),
-              cause,
-            }),
-        });
-        const gatewaySessionLease = acquireAgentGatewaySessionLease(
-          agentGatewayCredentials,
-          input.threadId,
-          PROVIDER,
-        );
-        const gatewayBootstrapToken = gatewaySessionLease?.issueStdioBootstrapToken?.();
-        if (gatewaySessionLease && !gatewayBootstrapToken) {
-          gatewaySessionLease.release();
-          yield* Effect.promise(() => fs.rm(runDir, { recursive: true, force: true }));
-          return yield* new ProviderAdapterRequestError({
-            provider: PROVIDER,
-            method: "turn/prepare",
-            detail: "The Synara gateway credential is no longer active for this provider turn.",
-          });
-        }
-        if (gatewaySessionLease) context.gatewaySessionLease = gatewaySessionLease;
-        context.activeTurnId = turnId;
-        context.activePrompt = providerPrompt;
-        if (modelOptions) {
-          context.modelOptions = modelOptions;
-        } else {
-          delete context.modelOptions;
-        }
-        context.eventFile = eventFile;
-        context.processedHookBytes = 0;
-        context.processedSteps.clear();
-        yield* Effect.promise(() => markExistingTranscriptStepsProcessed(context));
-        context.pendingTools = [];
-        context.sawAssistant = false;
-        context.interrupted = false;
-        context.turns.push({ id: turnId, items: [] });
-        context.session = {
-          ...context.session,
-          status: "running",
-          model,
-          activeTurnId: turnId,
-          updatedAt: new Date().toISOString(),
-        };
-        offer({
-          ...base(context),
-          type: "turn.started",
-          payload: { model },
-        } satisfies ProviderRuntimeEvent);
+        return parts;
+      });
 
-        const conversationId = context.conversationId;
-        const args: string[] = [
-          ...(conversationId ? ["--conversation", conversationId] : ["--new-project"]),
-          "--dangerously-skip-permissions",
-          "--model",
-          cliModel,
-          "--log-file",
-          logFile,
-          "--print-timeout",
-          PRINT_TIMEOUT,
-          "-p",
-          providerPrompt,
-        ];
-        let child: AntigravityChildProcess;
-        try {
-          const spawnProcess =
-            dependencies.spawnProcess ??
-            ((command: string, spawnArgs: readonly string[], options: SpawnOptions) =>
-              spawn(command, spawnArgs, options) as AntigravityChildProcess);
-          child = spawnProcess(context.binaryPath, args, {
-            cwd: context.session.cwd ?? serverConfig.cwd,
-            env: buildAntigravityTurnProcessEnvironment({
-              eventFile,
-              ...(gatewaySessionLease && gatewayBootstrapToken
-                ? {
-                    gatewayConnection: gatewaySessionLease.connection,
-                    gatewayBootstrapToken,
-                  }
-                : {}),
-            }),
-            stdio: ["ignore", "pipe", "pipe"],
-          });
-        } catch (cause) {
-          releaseTurnGatewayLease(context, gatewaySessionLease);
-          yield* Effect.promise(() => fs.rm(runDir, { recursive: true, force: true }));
-          return yield* new ProviderAdapterRequestError({
+    const startTurn = (
+      ctx: AntigravitySessionContext,
+      input: Parameters<AntigravityAdapterShape["sendTurn"]>[0],
+    ) =>
+      Effect.gen(function* () {
+        if (ctx.sessionConfigReady !== undefined) {
+          yield* Deferred.await(ctx.sessionConfigReady);
+        }
+        if (ctx.stopped) {
+          return yield* new ProviderAdapterSessionNotFoundError({
             provider: PROVIDER,
-            method: "turn/start",
-            detail: messageFromCause(cause, "Failed to launch Antigravity CLI."),
-            cause,
+            threadId: input.threadId,
           });
         }
-        context.activeProcess = child;
-        let stdout = "";
-        let stderr = "";
-        child.stdout.setEncoding("utf8");
-        child.stderr.setEncoding("utf8");
-        child.stdout.on("data", (chunk) => (stdout += chunk));
-        child.stderr.on("data", (chunk) => (stderr += chunk));
-        const timer = setInterval(() => void pollHookFile(context), POLL_INTERVAL_MS);
-        child.once("error", (cause) => {
-          clearInterval(timer);
-          if (sessions.get(input.threadId) !== context || context.activeProcess !== child) return;
-          offer({
-            ...base(context, { includeTurn: false }),
-            type: "runtime.error",
-            payload: {
-              message: messageFromCause(cause, "Failed to launch Antigravity CLI."),
-              class: "transport_error",
-            },
-            raw: raw("process-error", cause),
-          } satisfies ProviderRuntimeEvent);
+        const waitingTurnId = ctx.backgroundWaitTurnId;
+        if (waitingTurnId !== undefined) {
+          yield* settleTurn(ctx, waitingTurnId, {
+            state: "completed",
+            stopReason: "end_turn",
+            item: { prompt: waitingTurnId, supersededWhileWaiting: true },
+          });
+        }
+        if (ctx.activeTurnId !== undefined) {
+          return yield* new ProviderAdapterValidationError({
+            provider: PROVIDER,
+            operation: "sendTurn",
+            issue: "An Antigravity turn is already active for this thread.",
+          });
+        }
+        const turnModelSelection =
+          input.modelSelection?.provider === PROVIDER ? input.modelSelection : undefined;
+        if (turnModelSelection?.model) {
+          ctx.appliedModelId = yield* applyModelSelection(ctx, {
+            model: turnModelSelection.model,
+            reasoningEffort: turnModelSelection.options?.reasoningEffort,
+          });
+        }
+        const model = turnModelSelection?.model ?? ctx.session.model;
+
+        const promptParts = yield* buildPromptParts(input);
+        const nativeMode = yield* readAntigravityPermissionMode(ctx.acp).pipe(
+          Effect.mapError((error) =>
+            mapAcpToAdapterError(PROVIDER, ctx.threadId, "session/mode", error),
+          ),
+        );
+        const desiredMode =
+          input.interactionMode === "plan" && nativeMode?.supportsPlan ? "plan" : "default";
+        if (nativeMode && nativeMode.id !== "plan") ctx.ownsNativePlan = false;
+        if (
+          nativeMode &&
+          nativeMode.id !== desiredMode &&
+          (nativeMode.id !== "plan" || (ctx.ownsNativePlan && input.interactionMode !== "plan"))
+        ) {
+          if (nativeMode.configId === undefined) {
+            yield* withAcpTimeout(
+              "session/set_mode",
+              ctx.acp
+                .setMode(desiredMode, { legacy: true })
+                .pipe(
+                  Effect.mapError((error) =>
+                    mapAcpToAdapterError(PROVIDER, ctx.threadId, "session/set_mode", error),
+                  ),
+                ),
+            );
+          } else {
+            const config = yield* withAcpTimeout(
+              "session/set_config_option",
+              ctx.acp
+                .setConfigOption(nativeMode.configId, desiredMode)
+                .pipe(
+                  Effect.mapError((error) =>
+                    mapAcpToAdapterError(
+                      PROVIDER,
+                      ctx.threadId,
+                      "session/set_config_option",
+                      error,
+                    ),
+                  ),
+                ),
+            );
+            const mode = findSessionConfigOption(config.configOptions, nativeMode.configId);
+            if (mode?.type !== "select" || mode.currentValue !== desiredMode) {
+              return yield* new ProviderAdapterRequestError({
+                provider: PROVIDER,
+                method: "session/set_config_option",
+                detail: `Antigravity did not confirm the native ${desiredMode === "plan" ? "Plan" : "Default"} permission mode.`,
+              });
+            }
+          }
+          ctx.ownsNativePlan = desiredMode === "plan";
+        }
+        const harnessPolicy = takeAntigravitySynaraHarnessPolicyTextPart(
+          ctx,
+          ctx.gatewaySessionLease !== undefined,
+        );
+        if (harnessPolicy) {
+          promptParts.unshift(harnessPolicy);
+        }
+        if (ctx.stopped) {
+          return yield* new ProviderAdapterSessionNotFoundError({
+            provider: PROVIDER,
+            threadId: input.threadId,
+          });
+        }
+
+        const turnId = TurnId.makeUnsafe(crypto.randomUUID());
+        ctx.activeTurnId = turnId;
+        ctx.activeInteractionMode = input.interactionMode ?? "default";
+        ctx.activeTurnHadAssistantContent = false;
+        ctx.activeAssistantItemsWithContent.clear();
+        ctx.activeTurnFailedToolDetail = undefined;
+        for (const [toolCallId, owner] of ctx.toolCallOwners) {
+          if (owner.settled) ctx.toolCallOwners.delete(toolCallId);
+        }
+        ctx.runningToolCallIds.clear();
+        ctx.subagentCalls.clear();
+        ctx.subagentChildren = new Map();
+        ctx.lastPlanFingerprint = undefined;
+        ctx.lastTurnActivityAt = Date.now();
+        const { lastError: _lastError, ...sessionWithoutLastError } = ctx.session;
+        ctx.session = {
+          ...sessionWithoutLastError,
+          status: "running",
+          activeTurnId: turnId,
+          ...(model ? { model } : {}),
+          updatedAt: yield* nowIso,
+        };
+        yield* offerRuntimeEvent(ctx.lifecycleGeneration, {
+          type: "turn.started",
+          ...(yield* makeEventStamp()),
+          provider: PROVIDER,
+          threadId: input.threadId,
+          turnId,
+          payload: {
+            ...(model ? { model } : {}),
+            ...(ctx.session.supportsNativeTurnSteering !== undefined
+              ? { supportsNativeTurnSteering: ctx.session.supportsNativeTurnSteering }
+              : {}),
+          },
         });
-        child.once("close", (code, signal) => {
-          clearInterval(timer);
-          void (async () => {
-            if (sessions.get(input.threadId) !== context || context.activeProcess !== child) {
-              releaseTurnGatewayLease(context, gatewaySessionLease);
-              await fs.rm(runDir, { recursive: true, force: true }).catch(() => undefined);
-              return;
-            }
-            const completionBase = base(context);
-            const completedTurnId = context.activeTurnId;
-            await Effect.runPromise(cancelAgentGatewayTurn(gatewaySessionLease, completedTurnId));
-            // Each `agy -p` invocation owns a fresh gateway session. Revoke it as
-            // soon as that process exits, before post-processing or a later turn
-            // can begin, so an unconsumed bootstrap from this turn cannot cross
-            // into the next turn's authority.
-            releaseTurnGatewayLease(context, gatewaySessionLease);
-            await pollHookFile(context).catch(() => undefined);
-            if (!context.sawAssistant && stdout.trim()) {
-              emitTextItem(
-                context,
-                {
-                  step_index: Number.MAX_SAFE_INTEGER,
-                  type: "PRINT_OUTPUT",
-                  content: stdout.trim(),
-                },
-                "assistant_message",
-                "assistant_text",
-              );
-            }
-            const interrupted = context.interrupted || signal !== null;
-            const failed = !interrupted && (code ?? 1) !== 0;
-            if (failed && stderr.trim()) {
-              offer({
-                ...base(context, { includeTurn: false }),
-                type: "runtime.error",
-                payload: { message: stderr.trim(), class: "provider_error" },
-                raw: raw("stderr", { code, stderr }),
-              } satisfies ProviderRuntimeEvent);
-            }
-            delete context.activeProcess;
-            delete context.activeTurnId;
-            const {
-              activeTurnId: _activeTurnId,
-              lastError: _lastError,
-              ...inactiveSession
-            } = context.session;
-            context.session = {
-              ...inactiveSession,
-              status: failed ? "error" : "ready",
-              ...(context.conversationId ? { resumeCursor: context.conversationId } : {}),
-              updatedAt: new Date().toISOString(),
-              ...(failed
-                ? { lastError: stderr.trim() || `Antigravity CLI exited with code ${code ?? 1}.` }
-                : {}),
-            };
-            offer({
-              ...completionBase,
-              type: "turn.completed",
-              payload: interrupted
-                ? { state: "interrupted", stopReason: "interrupted" }
-                : failed
-                  ? {
-                      state: "failed",
-                      stopReason: "error",
-                      errorMessage:
-                        stderr.trim() || `Antigravity CLI exited with code ${code ?? 1}.`,
-                    }
-                  : { state: "completed", stopReason: "model_stop" },
-              raw: raw("process-exit", { code, signal, stdout, stderr }),
-            } satisfies ProviderRuntimeEvent);
-            await fs.rm(runDir, { recursive: true, force: true }).catch(() => undefined);
-          })();
-        });
+
+        ctx.activePromptFiber = yield* Effect.suspend(() =>
+          ctx.pendingTurnInterrupted || ctx.stopped
+            ? Effect.interrupt
+            : ctx.acp.prompt({ prompt: promptParts }),
+        ).pipe(
+          Effect.tapError((error) =>
+            error._tag !== "AcpTransportError" || ctx.pendingTurnInterrupted
+              ? Effect.void
+              : Effect.gen(function* () {
+                  const availableProfileBytes = yield* Effect.promise(() =>
+                    statfs(join(ctx.antigravityProfile, "antigravity-cli")).then(
+                      ({ bavail, bsize }) => bavail * bsize,
+                      () => null,
+                    ),
+                  ).pipe(Effect.timeoutOption(250), Effect.map(Option.getOrNull));
+                  yield* Effect.logWarning("antigravity.acp.prompt_transport_failed", {
+                    threadId: ctx.threadId,
+                    turnId,
+                    availableProfileBytes,
+                  });
+                }),
+          ),
+          Effect.mapError((error) =>
+            mapAcpToAdapterError(PROVIDER, input.threadId, "session/prompt", error),
+          ),
+          Effect.matchEffect({
+            onFailure: (error) =>
+              Effect.gen(function* () {
+                yield* waitForQueuedTurnEventsDrained(ctx);
+                if (ctx.pendingTurnInterrupted) return;
+                const contextOverflow = isAntigravityContextOverflow(error.message);
+                const errorMessage = contextOverflow
+                  ? ANTIGRAVITY_CONTEXT_OVERFLOW_MESSAGE
+                  : error.message;
+                const settled = yield* settleTurn(ctx, turnId, {
+                  state: "failed",
+                  stopReason: null,
+                  errorMessage,
+                  item: { prompt: promptParts, error },
+                });
+                // A failed prompt leaves the agy child unusable; drop it from
+                // routing so the next send recovers instead of reusing it.
+                // On context overflow the native conversation itself is dead,
+                // so the exit also tells ProviderService to drop its cursor.
+                if (settled) {
+                  yield* stopSessionInternal(ctx, {
+                    exitKind: "error",
+                    reason: errorMessage,
+                    ...(contextOverflow ? { continuationInvalid: true } : {}),
+                    awaitTermination: false,
+                  });
+                }
+              }),
+            onSuccess: (result) =>
+              Effect.gen(function* () {
+                yield* waitForQueuedTurnEventsDrained(ctx);
+                if (ctx.activeTurnId !== turnId || ctx.pendingTurnInterrupted) return;
+                const completion = classifyAcpPromptTurnCompletion({
+                  stopReason: result.stopReason,
+                  ...(ctx.activeTurnFailedToolDetail !== undefined
+                    ? { failedToolDetail: ctx.activeTurnFailedToolDetail }
+                    : {}),
+                });
+                const outcome: TurnOutcome = {
+                  state: completion.state,
+                  stopReason: result.stopReason ?? null,
+                  ...(completion.errorMessage !== undefined
+                    ? { errorMessage: completion.errorMessage }
+                    : {}),
+                  ...(result.usage ? { usage: result.usage } : {}),
+                  item: { prompt: promptParts, result },
+                };
+                if (
+                  completion.state === "completed" &&
+                  (ctx.runningToolCallIds.size > 0 ||
+                    ctx.activeSteerRequests > 0 ||
+                    ctx.subagentCalls.size > 0 ||
+                    ctx.pendingUserInputs.size > 0 ||
+                    ctx.pendingApprovals.size > 0)
+                ) {
+                  yield* awaitBackgroundCommands(ctx, turnId, outcome);
+                  return;
+                }
+                yield* settleTurn(ctx, turnId, outcome);
+              }),
+          }),
+          Effect.onInterrupt(() =>
+            settleTurn(ctx, turnId, {
+              state: "cancelled",
+              stopReason: "cancelled",
+              item: { prompt: promptParts, interrupted: true },
+            }).pipe(Effect.asVoid),
+          ),
+          Effect.ignoreCause({ log: true }),
+          Effect.forkIn(ctx.scope),
+        );
+
+        const idleTimeoutMs = turnIdleBudgetMs(dependencies, ANTIGRAVITY_TURN_IDLE_TIMEOUT_MS);
+        if (Number.isFinite(idleTimeoutMs)) {
+          yield* forkAcpAdapterTurnIdleWatchdog({
+            context: ctx,
+            turnId,
+            idleTimeoutMs,
+            currentIdleTimeoutMs: () =>
+              ctx.backgroundWaitTurnId === turnId || hasAntigravityBackgroundWork(ctx)
+                ? ANTIGRAVITY_BACKGROUND_MAX_WAIT_MS + idleTimeoutMs
+                : idleTimeoutMs,
+            checkIntervalMs: ANTIGRAVITY_TURN_WATCHDOG_INTERVAL_MS,
+            onIdleTimeout: (idleMs) => failTurnAsTimedOut(ctx, turnId, idleMs),
+          });
+          yield* forkAntigravityChildWorkObserver(ctx, turnId);
+        }
+
         return {
           threadId: input.threadId,
           turnId,
-          ...(context.conversationId ? { resumeCursor: context.conversationId } : {}),
+          ...(ctx.session.resumeCursor !== undefined
+            ? { resumeCursor: ctx.session.resumeCursor }
+            : {}),
         };
+      });
+
+    const sendTurn: AntigravityAdapterShape["sendTurn"] = (input) =>
+      Effect.gen(function* () {
+        const ctx = yield* requireSession(input.threadId);
+        if (
+          ctx.turnStarting ||
+          ctx.finishingTurnId !== undefined ||
+          (ctx.activeTurnId !== undefined && ctx.pendingTurnInterrupted)
+        ) {
+          return yield* new ProviderAdapterValidationError({
+            provider: PROVIDER,
+            operation: "sendTurn",
+            issue: "Another Antigravity turn is still starting for this thread.",
+          });
+        }
+        ctx.turnStarting = true;
+        ctx.pendingTurnInterrupted = false;
+        return yield* startTurn(ctx, input).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              ctx.turnStarting = false;
+            }),
+          ),
+        );
+      });
+
+    const steerTurn: NonNullable<AntigravityAdapterShape["steerTurn"]> = (input, options) =>
+      Effect.gen(function* () {
+        const ctx = yield* requireSession(input.threadId);
+        const turnId = ctx.activeTurnId;
+        const prompt = yield* buildPromptParts(input);
+        if (
+          ctx.session.supportsNativeTurnSteering !== true ||
+          turnId === undefined ||
+          ctx.activeTurnId !== turnId ||
+          (options?.expectedTurnId !== undefined && options.expectedTurnId !== turnId) ||
+          ctx.pendingTurnInterrupted ||
+          ctx.finishingTurnId !== undefined ||
+          ctx.stopped
+        ) {
+          return yield* new ProviderAdapterValidationError({
+            provider: PROVIDER,
+            operation: "turn/steer.stale",
+            issue: "Antigravity has no active turn that supports live steering.",
+          });
+        }
+        const reportDeliveryFailure = (detail: string) =>
+          options?.onSteerDeliveryFailure?.(detail) ??
+          Effect.gen(function* () {
+            yield* offerRuntimeEvent(ctx.lifecycleGeneration, {
+              type: "runtime.warning",
+              ...(yield* makeEventStamp()),
+              provider: PROVIDER,
+              threadId: ctx.threadId,
+              turnId,
+              payload: {
+                message: "Antigravity could not deliver the steering message.",
+                detail,
+              },
+            });
+          });
+        ctx.activeSteerRequests += 1;
+        ctx.lastTurnActivityAt = Date.now();
+        // Only the ACP call is interruptible so a rejected send can report its outcome.
+        yield* Effect.uninterruptibleMask((restore) =>
+          Effect.suspend(() =>
+            ctx.pendingTurnInterrupted ||
+            ctx.finishingTurnId !== undefined ||
+            ctx.stopped ||
+            ctx.activeTurnId !== turnId
+              ? reportDeliveryFailure("The active turn ended before the steering message was sent.")
+              : restore(ctx.acp.prompt({ prompt }, { continueActiveTurn: true })).pipe(
+                  Effect.tap((result) =>
+                    Effect.gen(function* () {
+                      if (result.stopReason !== "cancelled") return;
+                      yield* waitForQueuedTurnEventsDrained(ctx);
+                      if (
+                        ctx.activeTurnId !== turnId ||
+                        ctx.pendingTurnInterrupted ||
+                        ctx.finishingTurnId !== undefined ||
+                        ctx.stopped ||
+                        ctx.activeSteerCompletion?.state === "failed"
+                      )
+                        return;
+                      ctx.activeSteerCompletion = {
+                        ...classifyAcpPromptTurnCompletion({
+                          stopReason: result.stopReason,
+                          failedToolDetail: ctx.activeTurnFailedToolDetail,
+                        }),
+                        stopReason: result.stopReason,
+                      };
+                    }),
+                  ),
+                  Effect.catch((error) =>
+                    error._tag === "AcpRequestError" ||
+                    (!ctx.pendingTurnInterrupted && !ctx.stopped && ctx.activeTurnId === turnId)
+                      ? reportDeliveryFailure(error.message)
+                      : Effect.void,
+                  ),
+                ),
+          ),
+        ).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              ctx.activeSteerRequests -= 1;
+              if (ctx.activeTurnId === turnId) ctx.lastTurnActivityAt = Date.now();
+            }),
+          ),
+          Effect.forkIn(ctx.scope, { startImmediately: true }),
+        );
+        return { threadId: input.threadId, turnId, resumeCursor: ctx.acpSessionId };
       });
 
     const interruptTurn: AntigravityAdapterShape["interruptTurn"] = (threadId, turnId) =>
       Effect.gen(function* () {
-        const context = yield* requireSession(threadId);
-        if (turnId !== undefined && turnId !== context.activeTurnId) {
-          yield* Effect.logWarning("antigravity.stale_interrupt_ignored", {
-            threadId,
-            requestedTurnId: turnId,
-            activeTurnId: context.activeTurnId,
-          });
-          return;
-        }
-        const activeTurnId = turnId ?? context.activeTurnId;
+        const ctx = yield* requireSession(threadId);
+        if (turnId !== undefined && turnId !== ctx.activeTurnId) return;
+        if (ctx.finishingTurnId !== undefined) return;
+        if (!ctx.turnStarting && ctx.activeTurnId === undefined) return;
+        const activeTurnId = turnId ?? ctx.activeTurnId;
+        ctx.pendingTurnInterrupted = true;
         yield* withAgentGatewayTurnCancellation(
-          context.gatewaySessionLease,
+          ctx.gatewaySessionLease,
           activeTurnId,
           Effect.gen(function* () {
-            context.interrupted = true;
-            yield* teardownActiveProcess(context, "turn/interrupt");
+            yield* settleAcpPendingApprovalsAsCancelled(ctx.pendingApprovals);
+            yield* settleAcpPendingUserInputsAsEmptyAnswers(ctx.pendingUserInputs);
+            if (activeTurnId !== undefined && ctx.backgroundWaitTurnId === activeTurnId) {
+              // agy stops a session's background tasks when it closes, so settle the turn and close the session; the next message resumes it.
+              if (ctx.activeSteerRequests > 0) {
+                yield* ctx.acp.cancel.pipe(
+                  Effect.timeoutOption(ANTIGRAVITY_CANCEL_GRACE_MS),
+                  Effect.ignore,
+                );
+              }
+              yield* settleTurn(ctx, activeTurnId, {
+                state: "cancelled",
+                stopReason: "cancelled",
+                item: { prompt: activeTurnId, interrupted: true },
+              });
+              yield* stopSessionInternal(ctx, {
+                exitKind: "graceful",
+                reason: "Antigravity turn stopped; session closed to stop its background commands.",
+                awaitTermination: false,
+              });
+              return;
+            }
+            const result = yield* cancelTurnAndWait({
+              cancel: ctx.acp.cancel,
+              promptFiber: ctx.activePromptFiber,
+              graceMs: ANTIGRAVITY_CANCEL_GRACE_MS,
+            });
+            if (activeTurnId !== undefined) {
+              yield* settleTurn(ctx, activeTurnId, {
+                state: "cancelled",
+                stopReason: "cancelled",
+                item: { prompt: activeTurnId, interrupted: true },
+              });
+            }
+            if (
+              promptNeedsTeardown(result.prompt) ||
+              result.cancelRequest !== "sent" ||
+              ctx.activeSteerRequests > 0
+            ) {
+              yield* stopSessionInternal(ctx, {
+                exitKind: "error",
+                reason: "Antigravity did not stop the turn after cancellation.",
+                awaitTermination: false,
+              });
+            }
           }),
         );
       });
 
-    const unsupported = (threadId: ThreadId, method: string) =>
-      Effect.fail(
-        new ProviderAdapterRequestError({
-          provider: PROVIDER,
-          method,
-          detail: `Antigravity CLI print mode does not expose interactive requests for ${threadId}.`,
-        }),
-      );
-
-    const stopSession: AntigravityAdapterShape["stopSession"] = (threadId) =>
+    const respondToRequest: AntigravityAdapterShape["respondToRequest"] = (
+      threadId,
+      requestId,
+      decision,
+    ) =>
       Effect.gen(function* () {
-        const context = sessions.get(threadId);
-        if (!context) return;
-        context.stopped = true;
-        context.interrupted = true;
-        yield* cancelAgentGatewayTurn(context.gatewaySessionLease, context.activeTurnId);
-        yield* teardownActiveProcess(context, "session/stop");
-        releaseTurnGatewayLease(context);
-        sessions.delete(threadId);
-        offer({
-          ...base(context, { includeTurn: false }),
-          type: "session.exited",
-          payload: { reason: "stopped", exitKind: "graceful" },
-        } satisfies ProviderRuntimeEvent);
+        const ctx = yield* requireSession(threadId);
+        const pending = ctx.pendingApprovals.get(requestId);
+        if (!pending) {
+          return yield* new ProviderAdapterRequestError({
+            provider: PROVIDER,
+            method: "session/request_permission",
+            detail: `Unknown pending approval request: ${requestId}`,
+          });
+        }
+        yield* Deferred.succeed(pending.decision, decision);
       });
 
-    const snapshot = (context: AntigravitySessionContext): ProviderThreadSnapshot => ({
-      threadId: context.session.threadId,
-      ...(context.session.cwd ? { cwd: context.session.cwd } : {}),
-      turns: context.turns.map((turn) => ({ id: turn.id, items: [...turn.items] })),
-    });
+    const respondToUserInput: AntigravityAdapterShape["respondToUserInput"] = (
+      threadId,
+      requestId,
+      answers,
+    ) =>
+      Effect.gen(function* () {
+        const ctx = yield* requireSession(threadId);
+        const pending = ctx.pendingUserInputs.get(requestId);
+        if (!pending) {
+          return yield* new ProviderAdapterRequestError({
+            provider: PROVIDER,
+            method: "session/elicitation",
+            detail: `Unknown pending user-input request: ${requestId}`,
+          });
+        }
+        yield* Deferred.succeed(pending.answers, answers);
+      });
 
-    const rollbackThread: AntigravityAdapterShape["rollbackThread"] = (threadId, numTurns) =>
+    const readThread: AntigravityAdapterShape["readThread"] = (threadId) =>
       requireSession(threadId).pipe(
-        Effect.map((context) => {
-          context.turns.splice(Math.max(0, context.turns.length - Math.max(0, numTurns)));
-          // Antigravity has no rollback cursor; ProviderService will rebuild local context.
-          delete context.conversationId;
-          delete context.transcriptPath;
-          delete context.processedTranscriptPath;
-          context.processedTranscriptBytes = 0;
-          context.processedSteps.clear();
-          const { resumeCursor: _resumeCursor, ...sessionWithoutResume } = context.session;
-          context.session = sessionWithoutResume;
-          return snapshot(context);
+        Effect.map((ctx) => ({
+          threadId,
+          ...(ctx.session.cwd ? { cwd: ctx.session.cwd } : {}),
+          turns: snapshotProviderTurns(ctx.turns),
+        })),
+      );
+
+    /**
+     * The conversation as agy keeps it, turns made in the agy CLI included. A short-lived
+     * agy reopens it with `session/load`, which replays every message; a live session's
+     * `session/resume` replays nothing, so the chat's own process cannot answer this.
+     */
+    const readExternalThread: NonNullable<AntigravityAdapterShape["readExternalThread"]> = (
+      input,
+    ) =>
+      Effect.gen(function* () {
+        const conversationId = input.externalThreadId.trim();
+        const threadId = ThreadId.makeUnsafe(conversationId);
+        const providerOptions = input.providerOptions?.antigravity;
+        const baseEnvironment = yield* prepareAccountEnvironment(
+          "session/load",
+          input.providerInstanceId,
+          providerOptions?.environment,
+        );
+        const loadError = (cause: Parameters<typeof mapAcpToAdapterError>[3]) =>
+          mapAcpToAdapterError(PROVIDER, threadId, "session/load", cause);
+        const messages = yield* Effect.gen(function* () {
+          const cwd =
+            input.cwd ??
+            (yield* Effect.acquireRelease(
+              Effect.tryPromise({
+                try: () => mkdtemp(join(tmpdir(), "synara-agy-history-")),
+                catch: (cause) =>
+                  new ProviderAdapterRequestError({
+                    provider: PROVIDER,
+                    method: "session/load",
+                    detail: "Failed to create a folder for reading the Antigravity conversation.",
+                    cause,
+                  }),
+              }),
+              (directory) =>
+                Effect.promise(() =>
+                  rm(directory, { recursive: true, force: true }).catch(() => undefined),
+                ),
+            ));
+          const acp = yield* makeRuntime({
+            cwd,
+            childProcessSpawner,
+            resumeSessionId: conversationId,
+            preferSessionLoad: true,
+            antigravitySettings: {
+              ...(providerOptions?.binaryPath ? { binaryPath: providerOptions.binaryPath } : {}),
+              baseEnvironment: {
+                ...baseEnvironment,
+                AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+                NO_BROWSER: "true",
+              },
+            },
+            clientInfo: { name: ACTIVE_AGENT_HOST_PROFILE.displayName, version: "0.0.0" },
+          }).pipe(Effect.mapError(loadError));
+          const notifications: Array<Acp.SessionNotification> = [];
+          yield* acp.handleSessionUpdate((notification) =>
+            Effect.sync(() => {
+              if (notification.sessionId === conversationId) notifications.push(notification);
+            }),
+          );
+          yield* acp.handleRequestPermission(() =>
+            Effect.succeed({ outcome: { outcome: "cancelled" as const } }),
+          );
+          const started = yield* acp.start().pipe(
+            Effect.mapError(loadError),
+            Effect.timeoutOption(ANTIGRAVITY_ACP_REQUEST_TIMEOUT_MS),
+            Effect.flatMap(
+              Option.match({
+                onNone: () => Effect.fail(antigravityAcpTimeoutError("session/load")),
+                onSome: Effect.succeed,
+              }),
+            ),
+          );
+          if (started.sessionSetupMethod !== "load") {
+            return yield* new ProviderAdapterRequestError({
+              provider: PROVIDER,
+              method: "session/load",
+              detail:
+                "This version of Antigravity cannot replay a conversation (it does not offer session/load).",
+            });
+          }
+          // The runtime holds the replay back until its events have a reader, then opens once the
+          // updates go quiet; that point is the end of the replay this handler collected.
+          yield* Stream.runDrain(acp.getEvents()).pipe(Effect.forkScoped);
+          yield* acp.awaitLoadReplayReady.pipe(Effect.mapError(loadError));
+          return collectAcpReplayMessages(notifications);
+        }).pipe(Effect.scoped);
+        return {
+          threadId,
+          ...(input.cwd ? { cwd: input.cwd } : {}),
+          turns: acpReplayTurns(messages),
+        };
+      });
+
+    const rollbackThread: AntigravityAdapterShape["rollbackThread"] = (threadId) =>
+      Effect.gen(function* () {
+        yield* requireSession(threadId);
+        return yield* new ProviderAdapterValidationError({
+          provider: PROVIDER,
+          operation: "rollbackThread",
+          issue:
+            "Antigravity has no native rewind cursor; rollback restarts the session with retained transcript context.",
+        });
+      });
+
+    const stopSession: AntigravityAdapterShape["stopSession"] = (threadId) =>
+      withThreadLock(
+        threadId,
+        Effect.gen(function* () {
+          const ctx = sessions.get(threadId);
+          if (ctx !== undefined && !ctx.stopped) {
+            yield* stopSessionInternal(ctx);
+            return;
+          }
+          if (sessionTeardownGate.isPending(threadId)) {
+            yield* sessionTeardownGate.awaitPending(threadId);
+          }
         }),
       );
 
-    const listModels: NonNullable<AntigravityAdapterShape["listModels"]> = (input) =>
+    const listLegacyModels = (
+      input: Parameters<NonNullable<AntigravityAdapterShape["listModels"]>>[0],
+      baseEnvironment: NodeJS.ProcessEnv,
+    ) =>
       Effect.tryPromise({
         try: async () => {
-          const result = await runAntigravityHelperProcess(
-            trim(input.binaryPath) ?? "agy",
-            ["models"],
-            {
-              ...(input.cwd ? { cwd: input.cwd } : {}),
-              timeoutMs: MODEL_DISCOVERY_TIMEOUT_MS,
-            },
-          );
+          const result = await runHelper(trim(input.binaryPath) ?? "agy", ["models"], {
+            ...(input.cwd ? { cwd: input.cwd } : {}),
+            timeoutMs: ANTIGRAVITY_MODEL_DISCOVERY_TIMEOUT_MS,
+            baseEnvironment,
+          });
           if (result.code !== 0) throw new Error(result.stderr || "agy models failed");
-          const models = parseModelLines(result.stdout);
+          const models = parseAntigravityModelLines(result.stdout);
           for (const model of models) {
             if (model.defaultReasoningEffort) {
-              defaultEffortByModel.set(model.slug, model.defaultReasoningEffort);
+              defaultEffortByModel.set(
+                `${input.instanceId ?? PROVIDER}\0${model.slug}`,
+                model.defaultReasoningEffort,
+              );
             }
           }
           return {
@@ -1301,23 +2180,108 @@ const makeAntigravityAdapter = (dependencies: AntigravityAdapterDependencies = {
           new ProviderAdapterRequestError({
             provider: PROVIDER,
             method: "model/list",
-            detail: messageFromCause(cause, "Failed to list Antigravity models."),
+            detail:
+              cause instanceof Error && cause.message.trim()
+                ? cause.message
+                : "Failed to list Antigravity models.",
             cause,
           }),
       });
 
-    const stopAll = () =>
-      Effect.forEach([...sessions.keys()], (threadId) => stopSession(threadId), {
-        concurrency: "unbounded",
-        discard: true,
-      }).pipe(Effect.asVoid);
+    const listModels: NonNullable<AntigravityAdapterShape["listModels"]> = (input) =>
+      Effect.gen(function* () {
+        const baseEnvironment = yield* prepareAccountEnvironment(
+          "model/list",
+          input.instanceId,
+          input.environment,
+        );
+        // The catalog belongs to the account, not a project, so the session runs in an empty folder and every project shares one cached catalog.
+        const discovered = yield* Effect.gen(function* () {
+          const cwd = yield* Effect.acquireRelease(
+            Effect.tryPromise(() => mkdtemp(join(tmpdir(), "synara-agy-models-"))),
+            (directory) =>
+              Effect.promise(() =>
+                rm(directory, { recursive: true, force: true }).catch(() => undefined),
+              ),
+          );
+          const acp = yield* makeRuntime({
+            cwd,
+            childProcessSpawner,
+            antigravitySettings: {
+              ...(input.binaryPath ? { binaryPath: input.binaryPath } : {}),
+              baseEnvironment: {
+                ...baseEnvironment,
+                AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+                NO_BROWSER: "true",
+              },
+            },
+            clientInfo: { name: ACTIVE_AGENT_HOST_PROFILE.displayName, version: "0.0.0" },
+          });
+          yield* acp.handleRequestPermission(() =>
+            Effect.succeed({ outcome: { outcome: "cancelled" } }),
+          );
+          const started = yield* acp
+            .start()
+            .pipe(Effect.timeoutOption(ANTIGRAVITY_MODEL_DISCOVERY_TIMEOUT_MS));
+          if (Option.isNone(started)) return undefined;
+          const configOptions = yield* acp.getConfigOptions;
+          const modelConfig = antigravityModelConfig(configOptions);
+          if (!modelConfig) return undefined;
+          const modelOptions = flattenConfigOptions(modelConfig.options);
+          const descriptors = new Map<string, ReturnType<typeof buildAcpModelDescriptor>>();
+          // Overlapping changes can answer with another model's state, so a reply counts only if it names that model as current; others are reselected.
+          const readThoughtLevels = (
+            option: (typeof modelOptions)[number],
+            timeoutMs: number,
+          ): Effect.Effect<boolean> =>
+            acp.setConfigOption(modelConfig.id, option.value).pipe(
+              Effect.timeoutOption(timeoutMs),
+              Effect.orElseSucceed(() => Option.none()),
+              Effect.map((response) => {
+                const config = Option.getOrUndefined(response)?.configOptions;
+                if (!config || antigravityModelConfig(config)?.currentValue !== option.value) {
+                  return false;
+                }
+                descriptors.set(
+                  option.value,
+                  buildAcpModelDescriptor(option, antigravityThoughtLevelConfig(config)),
+                );
+                return true;
+              }),
+            );
+          yield* Effect.gen(function* () {
+            const read = yield* Effect.forEach(
+              modelOptions,
+              (option) => readThoughtLevels(option, ANTIGRAVITY_MODEL_LEVELS_TOGETHER_TIMEOUT_MS),
+              { concurrency: ANTIGRAVITY_MODEL_LEVELS_CONCURRENCY },
+            );
+            yield* Effect.forEach(
+              modelOptions.filter((_, index) => !read[index]),
+              (option) => readThoughtLevels(option, ANTIGRAVITY_MODEL_LEVELS_SINGLE_TIMEOUT_MS),
+              { discard: true },
+            );
+          }).pipe(Effect.timeoutOption(ANTIGRAVITY_MODEL_LEVELS_TIMEOUT_MS));
+          const models = modelOptions.map(
+            (option) => descriptors.get(option.value) ?? buildAcpModelDescriptor(option, undefined),
+          );
+          return {
+            models,
+            source: "antigravity.acp",
+            cached: false,
+          } satisfies ProviderListModelsResult;
+        }).pipe(
+          Effect.scoped,
+          Effect.orElseSucceed(() => undefined),
+        );
+        if (discovered) return discovered;
+        const { cwd: _projectCwd, ...accountInput } = input;
+        return yield* listLegacyModels(accountInput, baseEnvironment);
+      });
+
+    const stopAll = () => settleConcurrentTeardowns(sessions.values(), stopSessionInternal);
 
     yield* Effect.addFinalizer(() =>
-      stopAll().pipe(
-        Effect.ignore,
-        Effect.andThen(eventIngress.stop),
-        Effect.andThen(Queue.shutdown(eventQueue)),
-      ),
+      stopAll().pipe(Effect.tap(() => PubSub.shutdown(runtimeEventPubSub))),
     );
 
     return {
@@ -1326,18 +2290,25 @@ const makeAntigravityAdapter = (dependencies: AntigravityAdapterDependencies = {
         sessionModelSwitch: "restart-session",
         conversationRollback: "restart-session",
         supportsRuntimeModelList: true,
+        supportsTurnSteering: true,
         supportsLiveTurnDiffPatch: false,
       },
       startSession,
       sendTurn,
+      steerTurn,
       interruptTurn,
-      respondToRequest: (threadId) => unsupported(threadId, "request/respond"),
-      respondToUserInput: (threadId) => unsupported(threadId, "user-input/respond"),
+      respondToRequest,
+      respondToUserInput,
       stopSession,
       listSessions: () =>
-        Effect.sync(() => [...sessions.values()].map((context) => context.session)),
-      hasSession: (threadId) => Effect.sync(() => sessions.has(threadId)),
-      readThread: (threadId) => requireSession(threadId).pipe(Effect.map(snapshot)),
+        Effect.sync(() => Array.from(sessions.values(), (ctx) => ({ ...ctx.session }))),
+      hasSession: (threadId) =>
+        Effect.sync(() => {
+          const ctx = sessions.get(threadId);
+          return ctx !== undefined && !ctx.stopped;
+        }),
+      readThread,
+      readExternalThread,
       rollbackThread,
       stopAll,
       listModels,
@@ -1353,13 +2324,10 @@ const makeAntigravityAdapter = (dependencies: AntigravityAdapterDependencies = {
           supportsThreadCompaction: false,
           supportsThreadImport: false,
         } satisfies ProviderComposerCapabilities),
-      get streamEvents() {
-        return Stream.fromQueue(eventQueue);
-      },
+      ...freshMappedRuntimeEvents(Stream.fromPubSub(runtimeEventPubSub), "acp.jsonrpc"),
     } satisfies AntigravityAdapterShape;
   });
-
-export const AntigravityAdapterLive = Layer.effect(AntigravityAdapter, makeAntigravityAdapter());
+}
 
 export function makeAntigravityAdapterLive(dependencies: AntigravityAdapterDependencies = {}) {
   return Layer.effect(AntigravityAdapter, makeAntigravityAdapter(dependencies));

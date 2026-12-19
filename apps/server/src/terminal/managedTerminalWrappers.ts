@@ -1,7 +1,3 @@
-// FILE: managedTerminalWrappers.ts
-// Purpose: Create Superset-style managed command wrappers so terminal agent identity is canonical
-// and survives zsh startup that rewrites PATH.
-
 import fs from "node:fs";
 import path from "node:path";
 
@@ -29,6 +25,17 @@ export interface ManagedTerminalWrapperState {
   zshDir: string | null;
   targetPathByCliKind: Partial<Record<ManagedTerminalCliKind, string>>;
 }
+
+export interface ManagedTerminalProfile {
+  readonly instanceId?: string;
+  readonly commandName: string;
+  readonly targetPath: string;
+  readonly environment: Readonly<Record<string, string>>;
+  readonly isolateEnvironment: boolean;
+  readonly omittedSensitiveEnvironmentNames?: ReadonlyArray<string>;
+}
+
+const PROVIDER_PROFILE_MANIFEST_FILENAME = "provider-profiles.json";
 
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'\"'\"'`)}'`;
@@ -232,6 +239,91 @@ function buildWrapperScript(input: {
   ].join("\n");
 }
 
+const PROFILE_INHERITED_ENV_KEYS = [
+  "ALL_PROXY",
+  "CURL_CA_BUNDLE",
+  "COLORTERM",
+  "COMSPEC",
+  "SYSTEMROOT",
+  "WINDIR",
+  "PATHEXT",
+  "TEMP",
+  "TMP",
+  "FORCE_COLOR",
+  "GIT_SSL_CAINFO",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "LANG",
+  "LANGUAGE",
+  "LC_ALL",
+  "LOGNAME",
+  "NODE_EXTRA_CA_CERTS",
+  "NO_COLOR",
+  "NO_PROXY",
+  "no_proxy",
+  "PATH",
+  "REQUESTS_CA_BUNDLE",
+  "SHELL",
+  "SSL_CERT_DIR",
+  "SSL_CERT_FILE",
+  "SSH_AUTH_SOCK",
+  "TERM",
+  "TMPDIR",
+  "TZ",
+  "USER",
+  "XDG_RUNTIME_DIR",
+] as const;
+
+export function buildProviderProfileProcessEnv(
+  profile: ManagedTerminalProfile,
+  baseEnv: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  const inherited = profile.isolateEnvironment
+    ? Object.fromEntries(
+        Object.entries(baseEnv).filter(([key]) =>
+          PROFILE_INHERITED_ENV_KEYS.some((allowed) => allowed.toUpperCase() === key.toUpperCase()),
+        ),
+      )
+    : baseEnv;
+  return { ...inherited, ...profile.environment };
+}
+
+export function buildProviderProfileWrapperScript(profile: ManagedTerminalProfile): string {
+  const fixedEnvironment = Object.entries(profile.environment).toSorted(([left], [right]) =>
+    left.localeCompare(right),
+  );
+  const environmentArguments = profile.isolateEnvironment
+    ? [
+        "exec env -i \\",
+        ...PROFILE_INHERITED_ENV_KEYS.map((name) =>
+          [`  ${name}=\"\${${name}:-}\" `, "\\"].join(""),
+        ),
+        ...fixedEnvironment.map(([name, value]) =>
+          [`  ${name}=${shellQuote(value)} `, "\\"].join(""),
+        ),
+        `  ${shellQuote(profile.targetPath)} \"$@\"`,
+      ]
+    : [
+        ...fixedEnvironment.map(([name, value]) => `export ${name}=${shellQuote(value)}`),
+        `exec ${shellQuote(profile.targetPath)} \"$@\"`,
+      ];
+  return [
+    "#!/bin/sh",
+    `# Synara provider profile: ${profile.commandName}`,
+    ...(profile.omittedSensitiveEnvironmentNames?.length
+      ? [
+          `# Sensitive environment is intentionally not serialized: ${profile.omittedSensitiveEnvironmentNames.join(
+            ", ",
+          )}`,
+        ]
+      : []),
+    ...environmentArguments,
+    "",
+  ].join("\n");
+}
+
 function writeFileIfChanged(filePath: string, content: string, mode: number): void {
   const currentContent = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : null;
   if (currentContent !== content) {
@@ -239,18 +331,70 @@ function writeFileIfChanged(filePath: string, content: string, mode: number): vo
   }
   try {
     fs.chmodSync(filePath, mode);
+  } catch {}
+}
+
+function readProviderProfileManifest(rootDir: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(
+      fs.readFileSync(path.join(rootDir, PROVIDER_PROFILE_MANIFEST_FILENAME), "utf8"),
+    );
+    return Array.isArray(parsed)
+      ? parsed.filter(
+          (value): value is string =>
+            typeof value === "string" && /^[A-Za-z][A-Za-z0-9_-]{0,127}$/.test(value),
+        )
+      : [];
   } catch {
-    // Best effort.
+    return [];
   }
 }
 
-function buildManagedZshRc(quotedZshDir: string): string {
+function synchronizeProviderProfileWrappers(
+  rootDir: string,
+  profiles: ReadonlyArray<ManagedTerminalProfile>,
+): void {
+  const nextNames = new Set(profiles.map((profile) => profile.commandName));
+  for (const previousName of readProviderProfileManifest(rootDir)) {
+    if (nextNames.has(previousName)) continue;
+    try {
+      fs.unlinkSync(path.join(rootDir, previousName));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  for (const profile of profiles) {
+    writeFileIfChanged(
+      path.join(rootDir, profile.commandName),
+      buildProviderProfileWrapperScript(profile),
+      PRIVATE_EXECUTABLE_FILE_MODE,
+    );
+  }
+  writeFileIfChanged(
+    path.join(rootDir, PROVIDER_PROFILE_MANIFEST_FILENAME),
+    `${JSON.stringify([...nextNames].toSorted(), null, 2)}\n`,
+    PRIVATE_FILE_MODE,
+  );
+}
+
+function restoreZshDotDir(variable: "SYNARA_ORIGINAL_ZDOTDIR" | "_synara_user_zdotdir"): string {
+  return `if [[ -v ${variable} ]]; then
+  ZDOTDIR="\${${variable}}"
+else
+  unset ZDOTDIR
+fi
+`;
+}
+
+function sourceZshStartupFile(file: ".zshenv" | ".zprofile" | ".zshrc"): string {
+  return `[[ -f "\${ZDOTDIR-$HOME}/${file}" ]] && source "\${ZDOTDIR-$HOME}/${file}"
+`;
+}
+
+function buildManagedZshRc(): string {
   return `# Synara zsh rc wrapper
-_synara_home="\${SYNARA_ORIGINAL_ZDOTDIR:-$HOME}"
-export ZDOTDIR="$_synara_home"
-[[ -f "$_synara_home/.zshrc" ]] && source "$_synara_home/.zshrc"
-export ZDOTDIR=${quotedZshDir}
-if [ -n "\${SYNARA_MANAGED_BIN_DIR:-}" ] && [ -d "\${SYNARA_MANAGED_BIN_DIR}" ]; then
+${restoreZshDotDir("_synara_user_zdotdir")}unset _synara_user_zdotdir
+${sourceZshStartupFile(".zshrc")}if [ -n "\${SYNARA_MANAGED_BIN_DIR:-}" ] && [ -d "\${SYNARA_MANAGED_BIN_DIR}" ]; then
   case ":$PATH:" in
     *:\${SYNARA_MANAGED_BIN_DIR}:*) ;;
     *) export PATH="\${SYNARA_MANAGED_BIN_DIR}:$PATH" ;;
@@ -287,36 +431,34 @@ fi
 
 function ensureManagedZshWrappers(zshDir: string): void {
   ensurePrivateDirectorySync(zshDir);
-  const quotedZshDir = shellQuote(zshDir);
+  const continueToManagedRc = `if [[ -o interactive && -o rcs ]]; then
+  if [[ -v ZDOTDIR ]]; then
+    _synara_user_zdotdir="$ZDOTDIR"
+  else
+    unset _synara_user_zdotdir
+  fi
+  ZDOTDIR=${shellQuote(zshDir)}
+fi
+`;
   writeFileIfChanged(
     path.join(zshDir, ".zshenv"),
     `# Synara zsh env wrapper
-_synara_home="\${SYNARA_ORIGINAL_ZDOTDIR:-$HOME}"
-export ZDOTDIR="$_synara_home"
-[[ -f "$_synara_home/.zshenv" ]] && source "$_synara_home/.zshenv"
-export ZDOTDIR=${quotedZshDir}
-`,
+${restoreZshDotDir("SYNARA_ORIGINAL_ZDOTDIR")}unset SYNARA_ORIGINAL_ZDOTDIR
+${sourceZshStartupFile(".zshenv")}${continueToManagedRc}`,
     PRIVATE_FILE_MODE,
   );
   writeFileIfChanged(
     path.join(zshDir, ".zprofile"),
     `# Synara zsh profile wrapper
-_synara_home="\${SYNARA_ORIGINAL_ZDOTDIR:-$HOME}"
-export ZDOTDIR="$_synara_home"
-[[ -f "$_synara_home/.zprofile" ]] && source "$_synara_home/.zprofile"
-export ZDOTDIR=${quotedZshDir}
-`,
+${restoreZshDotDir("_synara_user_zdotdir")}${sourceZshStartupFile(".zprofile")}${continueToManagedRc}`,
     PRIVATE_FILE_MODE,
   );
-  writeFileIfChanged(
-    path.join(zshDir, ".zshrc"),
-    buildManagedZshRc(quotedZshDir),
-    PRIVATE_FILE_MODE,
-  );
+  writeFileIfChanged(path.join(zshDir, ".zshrc"), buildManagedZshRc(), PRIVATE_FILE_MODE);
 }
 
 export function prepareManagedTerminalWrappers(options: {
   baseEnv: NodeJS.ProcessEnv;
+  profiles?: ReadonlyArray<ManagedTerminalProfile>;
   rootDir: string;
   zshRootDir: string;
 }): ManagedTerminalWrapperState {
@@ -341,7 +483,10 @@ export function prepareManagedTerminalWrappers(options: {
     targetPathByCliKind[cliKind] = targetPath;
   }
 
-  if (Object.keys(targetPathByCliKind).length === 0) {
+  if (Object.keys(targetPathByCliKind).length === 0 && (options.profiles?.length ?? 0) === 0) {
+    if (fs.existsSync(options.rootDir)) {
+      synchronizeProviderProfileWrappers(options.rootDir, []);
+    }
     return {
       binDir: null,
       codexHomeDir: null,
@@ -384,6 +529,7 @@ export function prepareManagedTerminalWrappers(options: {
       PRIVATE_EXECUTABLE_FILE_MODE,
     );
   }
+  synchronizeProviderProfileWrappers(options.rootDir, options.profiles ?? []);
   ensureManagedZshWrappers(options.zshRootDir);
 
   return {
@@ -421,7 +567,7 @@ function applyManagedTerminalWrapperEnvState(
   return {
     ...env,
     SYNARA_MANAGED_BIN_DIR: wrapperState.binDir,
-    SYNARA_ORIGINAL_ZDOTDIR: env.ZDOTDIR ?? env.HOME ?? "",
+    ...(env.ZDOTDIR !== undefined ? { SYNARA_ORIGINAL_ZDOTDIR: env.ZDOTDIR } : {}),
     ...(wrapperState.zshDir ? { ZDOTDIR: wrapperState.zshDir } : {}),
     [envPathKey]: currentEntries.join(path.delimiter),
   };
@@ -439,11 +585,13 @@ export function applyManagedTerminalAgentWrapperEnv(
 
 export function prepareManagedTerminalAgentWrappers(options: {
   baseEnv: NodeJS.ProcessEnv;
+  profiles?: ReadonlyArray<ManagedTerminalProfile>;
   targetDir: string;
   zshDir: string;
 }): ManagedTerminalWrapperState {
   return prepareManagedTerminalWrappers({
     baseEnv: options.baseEnv,
+    ...(options.profiles ? { profiles: options.profiles } : {}),
     rootDir: options.targetDir,
     zshRootDir: options.zshDir,
   });

@@ -43,45 +43,48 @@ export function resolveFirstSendTarget(input: {
   activeProject: Project;
   chatWorkspaceRoot: string | null;
   createdAt: Date;
+  defaultModelSelection?: ModelSelection;
   isFirstMessage: boolean;
   isHomeChatContainer: boolean;
-  isStudioContainer: boolean;
+  isGroupContainer: boolean;
   projects: readonly Project[];
   selectedWorkspaceRoot: string | null;
   title: string;
   titleSeed: string;
 }): FirstSendTargetResolution {
+  const createDefaultModelSelection =
+    input.defaultModelSelection ??
+    ({
+      provider: "codex",
+      model: DEFAULT_MODEL_BY_PROVIDER.codex,
+    } satisfies ModelSelection);
   const {
     activeProject,
     chatWorkspaceRoot,
     createdAt,
     isFirstMessage,
     isHomeChatContainer,
-    isStudioContainer,
+    isGroupContainer,
     projects,
     selectedWorkspaceRoot,
     title,
     titleSeed,
   } = input;
 
-  if (!isFirstMessage || (!isHomeChatContainer && !isStudioContainer)) {
+  if (!isFirstMessage || (!isHomeChatContainer && !isGroupContainer)) {
     return {
       kind: "current",
       target: buildProjectTarget(activeProject),
     };
   }
 
-  // Studio chats never leave the Studio container: a picked folder stays attached to the
-  // thread as its workspace root instead of becoming (or joining) a Projects entry.
-  if (isStudioContainer) {
+  if (isGroupContainer) {
     return {
       kind: "current",
       target: buildProjectTarget(activeProject),
     };
   }
 
-  // Home-chat folder mentions intentionally escape the generic-chat workspace and become
-  // normal projects.
   if (!selectedWorkspaceRoot) {
     if (!chatWorkspaceRoot) {
       return {
@@ -102,10 +105,7 @@ export function resolveFirstSendTarget(input: {
         title,
         kind: "chat",
         createWorkspaceRootIfMissing: true,
-        defaultModelSelection: {
-          provider: "codex",
-          model: DEFAULT_MODEL_BY_PROVIDER.codex,
-        },
+        defaultModelSelection: createDefaultModelSelection,
       },
     };
   }
@@ -128,10 +128,7 @@ export function resolveFirstSendTarget(input: {
       title: buildProjectTitleFromWorkspaceRoot(selectedWorkspaceRoot),
       kind: "project",
       createWorkspaceRootIfMissing: false,
-      defaultModelSelection: {
-        provider: "codex",
-        model: DEFAULT_MODEL_BY_PROVIDER.codex,
-      },
+      defaultModelSelection: createDefaultModelSelection,
     },
   };
 }

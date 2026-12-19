@@ -1,13 +1,8 @@
-// FILE: BrowserPanel.logic.ts
-// Purpose: Holds address-bar rules plus renderer lifecycle guards for the in-app browser panel.
-// Layer: Component logic helper
-// Exports: address helpers, panel hide scheduling, and one-shot renderer-loss recovery
-// Depends on: shared browser URL rules, browser tab metadata, and thread-local browser history
-
 import {
   BROWSER_BLANK_URL,
   BROWSER_SEARCH_URL_PREFIX,
   normalizeBrowserUrlInput,
+  resolveFloatingBrowserGuestLayout,
 } from "@synara/shared/browserSession";
 import type {
   BrowserAnnotationEvent,
@@ -18,6 +13,34 @@ import type {
 } from "@synara/contracts";
 import type { BrowserHistoryEntry } from "../browserStateStore";
 import type { BrowserAnnotationDraft } from "../lib/browserAnnotations";
+import { resolveDesktopDipRectFromCssRect } from "@synara/shared/desktopChrome";
+
+export function resolveBrowserRuntimePresentation(input: {
+  native: boolean;
+  floating: boolean;
+  rect: { x: number; y: number; width: number; height: number };
+  desktopZoom: number;
+}) {
+  const { native, floating, rect, desktopZoom } = input;
+  const layout = floating ? resolveFloatingBrowserGuestLayout(rect) : null;
+  const scale = native && layout ? layout.scale : 1;
+  const bounds = resolveDesktopDipRectFromCssRect(
+    layout
+      ? {
+          x: rect.x + layout.x,
+          y: rect.y + layout.y,
+          width: layout.width * scale,
+          height: layout.height * scale,
+        }
+      : rect,
+    desktopZoom,
+  );
+  return {
+    surface: native ? ("native" as const) : ("renderer" as const),
+    bounds,
+    pageZoomFactor: native && floating ? scale * desktopZoom : 1,
+  };
+}
 
 const BROWSER_SUGGESTION_LIMIT = 6;
 
@@ -35,11 +58,7 @@ interface BrowserRendererLossHandlerInput<TRenderer> {
   readonly recover: (recovery: BrowserRendererRecovery) => void;
 }
 
-/**
- * Coalesces Electron's overlapping guest-loss signals into one renderer
- * replacement. The current-renderer guard also makes a queued event from an
- * older guest harmless after its successor has attached.
- */
+/** Electron can emit both render-process-gone and destroyed for one guest; the current-renderer guard makes a late older event harmless. */
 export function createBrowserRendererLossHandler<TRenderer>({
   renderer,
   rendererGeneration,
@@ -63,24 +82,51 @@ export function createBrowserRendererLossHandler<TRenderer>({
 }
 
 export interface BrowserPanelHideScheduler {
+  readonly acquire: (threadId: string) => () => void;
   readonly cancel: (threadId: string) => void;
   readonly schedule: (threadId: string, hide: () => void) => void;
 }
 
+export interface BrowserPanelRendererHandoff {
+  readonly trackDetach: (threadId: string, detach: Promise<unknown>) => void;
+  readonly waitForDetach: (threadId: string) => Promise<void>;
+}
+
+/** React can mount the replacement before the old IPC cleanup finishes; wait so the duplicate-runtime guard does not strand the guest. */
+export function createBrowserPanelRendererHandoff(): BrowserPanelRendererHandoff {
+  const pendingByThreadId = new Map<string, Promise<void>>();
+
+  function trackDetach(threadId: string, detach: Promise<unknown>): void {
+    const previous = pendingByThreadId.get(threadId);
+    const completion = Promise.all([previous ?? Promise.resolve(), detach]).then(
+      () => undefined,
+      () => undefined,
+    );
+    pendingByThreadId.set(threadId, completion);
+    void completion.then(() => {
+      if (pendingByThreadId.get(threadId) === completion) {
+        pendingByThreadId.delete(threadId);
+      }
+    });
+  }
+
+  function waitForDetach(threadId: string): Promise<void> {
+    return pendingByThreadId.get(threadId) ?? Promise.resolve();
+  }
+
+  return { trackDetach, waitForDetach };
+}
+
 type BrowserPanelHideTimer = ReturnType<typeof globalThis.setTimeout>;
 
-/**
- * Defers renderer teardown by one task so React StrictMode's development-only
- * setup/cleanup/setup cycle can cancel the passive hide before it reaches the
- * desktop human-control boundary. A real unmount has no matching setup and
- * therefore still calls hide on the next task.
- */
+/** Deferred one task so React StrictMode's dev setup/cleanup/setup can cancel the hide; a real unmount still hides on the next task. */
 export function createBrowserPanelHideScheduler(
   setTimer: (callback: () => void) => BrowserPanelHideTimer = (callback) =>
     globalThis.setTimeout(callback, 0),
   clearTimer: (timer: BrowserPanelHideTimer) => void = (timer) => globalThis.clearTimeout(timer),
 ): BrowserPanelHideScheduler {
   const pendingByThreadId = new Map<string, BrowserPanelHideTimer>();
+  const liveHostCountByThreadId = new Map<string, number>();
 
   function cancel(threadId: string): void {
     const pending = pendingByThreadId.get(threadId);
@@ -89,34 +135,71 @@ export function createBrowserPanelHideScheduler(
     clearTimer(pending);
   }
 
+  function acquire(threadId: string): () => void {
+    cancel(threadId);
+    liveHostCountByThreadId.set(threadId, (liveHostCountByThreadId.get(threadId) ?? 0) + 1);
+
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+
+      const nextCount = (liveHostCountByThreadId.get(threadId) ?? 1) - 1;
+      if (nextCount > 0) {
+        liveHostCountByThreadId.set(threadId, nextCount);
+      } else {
+        liveHostCountByThreadId.delete(threadId);
+      }
+    };
+  }
+
   function schedule(threadId: string, hide: () => void): void {
     cancel(threadId);
     const pending = setTimer(() => {
       if (pendingByThreadId.get(threadId) !== pending) return;
       pendingByThreadId.delete(threadId);
+      if ((liveHostCountByThreadId.get(threadId) ?? 0) > 0) return;
       hide();
     });
     pendingByThreadId.set(threadId, pending);
   }
 
-  return { cancel, schedule };
+  return { acquire, cancel, schedule };
 }
 
-/**
- * Electron guest surfaces can paint above React portals regardless of CSS
- * z-index. Hide the guest while browser-owned chrome or another app overlay is
- * open so that the DOM surface remains the topmost interactive layer.
- */
+/** Electron guest surfaces can paint above React portals regardless of z-index, so hide the guest while overlays are open. */
 export function shouldOccludeBrowserWebview(input: {
   showLocalServersHome: boolean;
   browserActionsMenuOpen: boolean;
   hasObscuringOverlay: boolean;
 }): boolean {
-  return (
-    input.showLocalServersHome ||
-    input.browserActionsMenuOpen ||
-    input.hasObscuringOverlay
-  );
+  return input.showLocalServersHome || input.browserActionsMenuOpen || input.hasObscuringOverlay;
+}
+
+/** elementsFromPoint continues past the surface into content behind it; only entries above the first surface entry may occlude. */
+export function hasObscuringHitStackElementAboveSurface<TElement>(
+  hitElements: readonly TElement[],
+  input: {
+    isSurfaceBoundary: (element: TElement) => boolean;
+    isNonObscuring: (element: TElement) => boolean;
+    isVisible: (element: TElement) => boolean;
+  },
+): boolean {
+  let hasVisibleElementAboveSurface = false;
+  for (const hitElement of hitElements) {
+    if (input.isSurfaceBoundary(hitElement)) {
+      return hasVisibleElementAboveSurface;
+    }
+    if (input.isNonObscuring(hitElement)) {
+      continue;
+    }
+    if (input.isVisible(hitElement)) {
+      hasVisibleElementAboveSurface = true;
+    }
+  }
+
+  // If the surface is absent from the hit stack the remaining entries are ambiguous, so do not hide the browser.
+  return false;
 }
 
 interface ResolveBrowserAddressSyncInput {
@@ -159,6 +242,10 @@ export interface BrowserChromeStatus {
   tone: "default" | "error";
   label: string;
 }
+
+export const BROWSER_CHROME_CONTROL_CLASS_NAME = "h-8 rounded-lg border text-ui leading-snug";
+export const BROWSER_CHROME_CONTROL_FILLED_CLASS_NAME =
+  "border-[color:var(--color-border)] bg-[var(--color-background-button-secondary)]";
 
 export function browserAnnotationDraftFromCommittedEvent(
   event: Extract<BrowserAnnotationEvent, { kind: "committed" }>,
@@ -290,10 +377,7 @@ export function browserAnnotationTheme(
   return {
     mode,
     accent: resolvedBrowserAnnotationColor(root, "--color-text-accent", fallback.accent),
-    // The overlay renders inside the guest page without the backdrop blur the
-    // composer sits on, so a translucent surface (--composer-surface is ~14%
-    // transparent in light mode) would let page content show through the cards.
-    // The opaque control token is the same fill without the glass assumption.
+    // The overlay renders in the guest page without backdrop blur, so the translucent composer surface would show page content through.
     surface: resolvedBrowserAnnotationColor(
       root,
       "--color-background-control-opaque",
@@ -346,7 +430,6 @@ export function formatBrowserAnnotationActionError(
   return "Couldn't start annotation mode. Try again.";
 }
 
-// Hides about:blank from the address bar so new tabs behave like real browsers.
 export function browserAddressDisplayValue(
   tab: Pick<BrowserTabState, "url"> | null | undefined,
 ): string {
@@ -354,11 +437,9 @@ export function browserAddressDisplayValue(
   return nextUrl === BROWSER_BLANK_URL ? "" : nextUrl;
 }
 
-// Component-facing alias for the shared desktop/web browser URL normalizer.
 export const normalizeBrowserAddressInput = normalizeBrowserUrlInput;
 
-// A raw file:// URL must never reach Electron's renderer-owned <webview>. Main translates it
-// to Synara's directory-scoped preview protocol after adopting the guest.
+// A raw file URL must never reach Electron's <webview>; main translates it to the preview protocol after adopting the guest.
 export function browserWebviewInitialUrl(url: string): string {
   try {
     return new URL(url).protocol === "file:" ? BROWSER_BLANK_URL : url;
@@ -395,7 +476,6 @@ function pushSuggestion(
   suggestions.push(suggestion);
 }
 
-// Builds browser-like suggestions from the typed query, open tabs, and recent history.
 export function buildBrowserAddressSuggestions(
   input: BuildBrowserAddressSuggestionsInput,
 ): BrowserAddressSuggestion[] {
@@ -456,7 +536,6 @@ export function buildBrowserAddressSuggestions(
   return suggestions.slice(0, BROWSER_SUGGESTION_LIMIT);
 }
 
-// Only shows transient browser state; the address field already reflects the active URL.
 export function resolveBrowserChromeStatus(input: {
   localError: string | null;
   threadLastError: string | null | undefined;
@@ -495,7 +574,6 @@ export function resolveBrowserChromeStatus(input: {
   return null;
 }
 
-// Decides when browser state should replace the visible address input.
 export function resolveBrowserAddressSync(
   input: ResolveBrowserAddressSyncInput,
 ): BrowserAddressSyncDecision {
@@ -532,4 +610,46 @@ export function resolveBrowserAddressSync(
     value: input.nextDisplayValue,
     syncedValue: input.nextDisplayValue,
   };
+}
+
+// Hidden keys carry a zoom token (`renderer:hidden:zoom-1`), so callers must not use endsWith(":hidden").
+export function isBrowserPanelBoundsHiddenKey(key: string): boolean {
+  return key.includes(":hidden");
+}
+
+export function applyBrowserWebviewPresentation(
+  stage: HTMLElement,
+  input: { floating: boolean; slotWidth: number; slotHeight: number },
+): void {
+  // Transforming the <webview> itself during drag/resize blacks the guest and can kill CDP, so scale a CSS stage around a 1280x800 guest.
+  if (!input.floating) {
+    stage.style.position = "absolute";
+    stage.style.inset = "0";
+    stage.style.left = "";
+    stage.style.top = "";
+    stage.style.width = "100%";
+    stage.style.height = "100%";
+    stage.style.transform = "";
+    stage.style.transformOrigin = "";
+    stage.style.borderRadius = "";
+    stage.style.clipPath = "";
+    stage.style.overflow = "hidden";
+    return;
+  }
+
+  const layout = resolveFloatingBrowserGuestLayout({
+    width: input.slotWidth,
+    height: input.slotHeight,
+  });
+  stage.style.position = "absolute";
+  stage.style.inset = "";
+  stage.style.left = `${layout.x}px`;
+  stage.style.top = `${layout.y}px`;
+  stage.style.width = `${layout.width}px`;
+  stage.style.height = `${layout.height}px`;
+  stage.style.transform = layout.scale === 1 ? "" : `scale(${layout.scale})`;
+  stage.style.transformOrigin = "top left";
+  stage.style.borderRadius = "10px";
+  stage.style.clipPath = "inset(0 round 10px)";
+  stage.style.overflow = "hidden";
 }

@@ -6,11 +6,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   DESKTOP_BACKEND_SHUTDOWN_PATH,
-  PosixBackendShutdownTimeoutError,
   retainLiveBackendAfterShutdownFailure,
   requireWindowsBackendExit,
   runAfterDesktopShutdown,
   shouldDeferDesktopWindowClose,
+  shouldHideMainWindowOnClose,
+  shutdownDesktopServices,
   startDesktopBackendShutdownRequest,
   stopPosixBackendAndWait,
   stopWindowsBackendAndWait,
@@ -94,33 +95,110 @@ describe("stopPosixBackendAndWait", () => {
     vi.useRealTimers();
   });
 
-  it("resolves only after the child exits", async () => {
+  it("requests graceful shutdown and resolves only after the child exits", async () => {
     const child = makeTestBackendShutdownProcess();
+    const pendingRequest = makePendingRequest(
+      Promise.resolve({ type: "response", statusCode: 202 }),
+    );
+    const startRequest = vi.fn(() => pendingRequest);
     const shutdown = stopPosixBackendAndWait({
       child,
+      backendHttpUrl: "http://127.0.0.1:3773",
+      shutdownToken: "desktop-only-token",
+      terminateDelayMs: 6_000,
       forceKillDelayMs: 8_000,
       timeoutMs: 10_000,
+      startRequest,
     });
 
-    expect(child.killSignals).toEqual(["SIGTERM"]);
-    await vi.advanceTimersByTimeAsync(7_999);
+    expect(startRequest).toHaveBeenCalledOnce();
+    expect(child.killSignals).toEqual([]);
+    await vi.advanceTimersByTimeAsync(5_999);
     await expectPromisePending(shutdown);
 
     child.exit(0);
 
     await expect(shutdown).resolves.toBeUndefined();
+    expect(child.killSignals).toEqual([]);
+    expect(pendingRequest.cancel).toHaveBeenCalledOnce();
+  });
+
+  it("retries transport failures while the backend is still starting", async () => {
+    const child = makeTestBackendShutdownProcess();
+    const failedRequest = makePendingRequest(Promise.resolve({ type: "error" }));
+    const acceptedRequest = makePendingRequest(
+      Promise.resolve({ type: "response", statusCode: 202 }),
+    );
+    const startRequest = vi
+      .fn()
+      .mockReturnValueOnce(failedRequest)
+      .mockImplementationOnce(() => {
+        child.exit(0);
+        return acceptedRequest;
+      });
+    const shutdown = stopPosixBackendAndWait({
+      child,
+      backendHttpUrl: "http://127.0.0.1:3773",
+      shutdownToken: "desktop-only-token",
+      terminateDelayMs: 6_000,
+      forceKillDelayMs: 8_000,
+      timeoutMs: 10_000,
+      startRequest,
+    });
+
+    await vi.advanceTimersByTimeAsync(249);
+    expect(startRequest).toHaveBeenCalledOnce();
+
+    await vi.advanceTimersByTimeAsync(1);
+
+    await expect(shutdown).resolves.toBeUndefined();
+    expect(startRequest).toHaveBeenCalledTimes(2);
+    expect(child.killSignals).toEqual([]);
+    expect(acceptedRequest.cancel).toHaveBeenCalledOnce();
+  });
+
+  it("stops retrying transport failures when TERM fallback begins", async () => {
+    const child = makeTestBackendShutdownProcess();
+    child.exitOnKill = true;
+    const startRequest = vi.fn(() => makePendingRequest(Promise.resolve({ type: "error" })));
+    const shutdown = stopPosixBackendAndWait({
+      child,
+      backendHttpUrl: "http://127.0.0.1:3773",
+      shutdownToken: "desktop-only-token",
+      terminateDelayMs: 600,
+      forceKillDelayMs: 800,
+      timeoutMs: 1_000,
+      startRequest,
+    });
+
+    await vi.advanceTimersByTimeAsync(599);
+    expect(startRequest).toHaveBeenCalledTimes(3);
+    expect(child.killSignals).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(1);
+
+    await expect(shutdown).resolves.toBeUndefined();
+    expect(startRequest).toHaveBeenCalledTimes(3);
     expect(child.killSignals).toEqual(["SIGTERM"]);
   });
 
-  it("force-kills a surviving child and still requires an exit event", async () => {
+  it("escalates from graceful shutdown to TERM and KILL while still requiring exit", async () => {
     const child = makeTestBackendShutdownProcess();
     const shutdown = stopPosixBackendAndWait({
       child,
+      backendHttpUrl: "http://127.0.0.1:3773",
+      shutdownToken: "desktop-only-token",
+      terminateDelayMs: 6_000,
       forceKillDelayMs: 8_000,
       timeoutMs: 10_000,
+      startRequest: () => makePendingRequest(),
     });
 
-    await vi.advanceTimersByTimeAsync(8_000);
+    await vi.advanceTimersByTimeAsync(5_999);
+    expect(child.killSignals).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(child.killSignals).toEqual(["SIGTERM"]);
+    await vi.advanceTimersByTimeAsync(2_000);
     expect(child.killSignals).toEqual(["SIGTERM", "SIGKILL"]);
     await expectPromisePending(shutdown);
 
@@ -132,8 +210,12 @@ describe("stopPosixBackendAndWait", () => {
     const child = makeTestBackendShutdownProcess();
     const shutdown = stopPosixBackendAndWait({
       child,
+      backendHttpUrl: "http://127.0.0.1:3773",
+      shutdownToken: "desktop-only-token",
+      terminateDelayMs: 6_000,
       forceKillDelayMs: 8_000,
       timeoutMs: 10_000,
+      startRequest: () => makePendingRequest(),
     });
 
     const rejection = expect(shutdown).rejects.toMatchObject({
@@ -149,14 +231,19 @@ describe("stopPosixBackendAndWait", () => {
     const child = makeTestBackendShutdownProcess();
     const input = {
       child,
+      backendHttpUrl: "http://127.0.0.1:3773",
+      shutdownToken: "desktop-only-token",
+      terminateDelayMs: 6_000,
       forceKillDelayMs: 8_000,
       timeoutMs: 10_000,
+      startRequest: vi.fn(() => makePendingRequest()),
     };
 
     const first = stopPosixBackendAndWait(input);
     const second = stopPosixBackendAndWait(input);
     expect(second).toBe(first);
-    expect(child.killSignals).toEqual(["SIGTERM"]);
+    expect(child.killSignals).toEqual([]);
+    expect(input.startRequest).toHaveBeenCalledOnce();
 
     child.exit(0);
     await expect(first).resolves.toBeUndefined();
@@ -168,6 +255,9 @@ describe("stopPosixBackendAndWait", () => {
     await expect(
       stopPosixBackendAndWait({
         child,
+        backendHttpUrl: "http://127.0.0.1:3773",
+        shutdownToken: "desktop-only-token",
+        terminateDelayMs: 8_000,
         forceKillDelayMs: 10_000,
         timeoutMs: 10_000,
       }),
@@ -175,17 +265,26 @@ describe("stopPosixBackendAndWait", () => {
     expect(child.killSignals).toEqual([]);
   });
 
-  it("exposes whether the force-kill attempt ran before timeout", async () => {
+  it("cancels a request created during a synchronous child-exit race", async () => {
     const child = makeTestBackendShutdownProcess();
+    const pendingRequest = makePendingRequest();
+
     const shutdown = stopPosixBackendAndWait({
       child,
+      backendHttpUrl: "http://127.0.0.1:3773",
+      shutdownToken: "desktop-only-token",
+      terminateDelayMs: 6_000,
       forceKillDelayMs: 8_000,
       timeoutMs: 10_000,
+      startRequest: () => {
+        child.exit(0);
+        return pendingRequest;
+      },
     });
 
-    const rejection = expect(shutdown).rejects.toBeInstanceOf(PosixBackendShutdownTimeoutError);
-    await vi.advanceTimersByTimeAsync(10_000);
-    await rejection;
+    await expect(shutdown).resolves.toBeUndefined();
+    expect(pendingRequest.cancel).toHaveBeenCalledOnce();
+    expect(child.killSignals).toEqual([]);
   });
 });
 
@@ -604,8 +703,82 @@ describe("runAfterDesktopShutdown", () => {
   });
 });
 
+describe("shutdownDesktopServices", () => {
+  it("still stops the backend and completes desktop teardown after native input stalls", async () => {
+    vi.useFakeTimers();
+    try {
+      const stopBackend = vi.fn(async () => {});
+      const disposeDesktop = vi.fn(async () => {});
+      const shutdown = shutdownDesktopServices({
+        suspendNativeInput: () => new Promise(() => {}),
+        stopBackend,
+        disposeDesktop,
+        auxiliaryTimeoutMs: 100,
+      });
+      const failure = expect(shutdown).rejects.toThrow("native input");
+      expect(stopBackend).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(100);
+      await failure;
+      expect(stopBackend).toHaveBeenCalledOnce();
+      expect(disposeDesktop).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("finishes with a timeout if desktop services stall after backend exit", async () => {
+    vi.useFakeTimers();
+    try {
+      const stopBackend = vi.fn(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      });
+      const disposeDesktop = vi.fn(() => new Promise<void>(() => {}));
+      const shutdown = shutdownDesktopServices({
+        suspendNativeInput: () => {},
+        stopBackend,
+        disposeDesktop,
+        auxiliaryTimeoutMs: 100,
+      });
+      const failure = expect(shutdown).rejects.toThrow("desktop services");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(disposeDesktop).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(200);
+      await failure;
+      expect(disposeDesktop).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("shouldHideMainWindowOnClose", () => {
+  const idle = {
+    platform: "darwin" as NodeJS.Platform,
+    quitting: false,
+    shutdownComplete: false,
+    updaterHandoffActive: false,
+    updaterInstallPreparing: false,
+  };
+
+  it("hides an ordinary close on macOS", () => {
+    expect(shouldHideMainWindowOnClose(idle)).toBe(true);
+  });
+
+  it("lets a quit, shutdown, or updater-owned close pass through", () => {
+    expect(shouldHideMainWindowOnClose({ ...idle, quitting: true })).toBe(false);
+    expect(shouldHideMainWindowOnClose({ ...idle, shutdownComplete: true })).toBe(false);
+    expect(shouldHideMainWindowOnClose({ ...idle, updaterHandoffActive: true })).toBe(false);
+    expect(shouldHideMainWindowOnClose({ ...idle, updaterInstallPreparing: true })).toBe(false);
+  });
+
+  it("closes on platforms that have nowhere to reopen the window", () => {
+    expect(shouldHideMainWindowOnClose({ ...idle, platform: "win32" })).toBe(false);
+    expect(shouldHideMainWindowOnClose({ ...idle, platform: "linux" })).toBe(false);
+  });
+});
+
 describe("shouldDeferDesktopWindowClose", () => {
-  it("keeps Windows windows alive until shutdown or updater handoff is proven", () => {
+  it("keeps Windows and Linux windows alive until shutdown or updater handoff is proven", () => {
     expect(
       shouldDeferDesktopWindowClose({
         platform: "win32",
@@ -619,7 +792,7 @@ describe("shouldDeferDesktopWindowClose", () => {
         shutdownComplete: false,
         updaterHandoffActive: false,
       }),
-    ).toBe(false);
+    ).toBe(true);
     expect(
       shouldDeferDesktopWindowClose({
         platform: "win32",

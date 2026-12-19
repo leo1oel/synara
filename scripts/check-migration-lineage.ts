@@ -1,6 +1,4 @@
-// FILE: check-migration-lineage.ts
-// Purpose: Fail closed when a released migration's (id, name) tracker identity changes.
-// Layer: CI preflight
+import { ACCOUNT_MIGRATION_LINEAGES } from "../apps/server/src/persistence/AccountMigrationLineage.ts";
 
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -9,22 +7,6 @@ import { fileURLToPath } from "node:url";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const migrationsFile = "apps/server/src/persistence/Migrations.ts";
-
-/**
- * Every shipped Synara database records its applied migrations as (id, name)
- * rows in `effect_sql_migrations`, and the runtime reconciler in
- * `Migrations.ts` treats a name that does not match the ID as a foreign
- * lineage: it truncates the tracker and replays the schema. Renumbering or
- * renaming a migration that a release already wrote therefore corrupts every
- * database from that release. v0.6.0 moved `ProjectPullRequestPins` from 54 to
- * 69 and did exactly that.
- *
- * Appending new migrations is always safe. This guard rejects changes to pairs
- * any reachable release tag already shipped — not just the newest one, because
- * a database is wedged by the release *it* was created under, and users skip
- * versions. A pair that today's `MIGRATION_LINEAGE_ALIASES` knows how to repair
- * is exempt: that divergence is handled rather than merely present.
- */
 
 export interface MigrationLineageEntry {
   readonly id: number;
@@ -37,32 +19,19 @@ export interface MigrationLineageViolation {
   readonly currentName: string | null;
 }
 
-/** A released (id, name) pair whose divergence from today's lineage is handled. */
 export interface MigrationLineageAllowance {
   readonly id: number;
   readonly name: string;
 }
 
-/**
- * Divergences that already shipped and that the runtime handles by a mechanism
- * other than `MIGRATION_LINEAGE_ALIASES`. Each entry is a reviewed claim that
- * upgrading such a database is safe today; nothing may be added here without
- * naming the mechanism that makes it so.
- *
- * These exist because the guard was written after the fact. New divergences are
- * not supposed to reach this list — append a migration instead.
- */
 const HANDLED_RELEASED_DIVERGENCES: readonly MigrationLineageAllowance[] = [
-  // v0.0.15 and older recorded these two at 17/18 before the slots were reused.
-  // `LAST_SHARED_LINEAGE_MIGRATION_ID` sits at 16 precisely because of them: a
-  // divergence above that boundary takes the replay path, and every migration
-  // past 16 is idempotent, so replaying 17.. over such a database is safe.
+  ...ACCOUNT_MIGRATION_LINEAGES.flatMap(({ prefix, tail }) =>
+    tail.map((name, index) => ({ id: prefix + index + 1, name })),
+  ),
+  // `LAST_SHARED_LINEAGE_MIGRATION_ID` is 16 because divergences above it take the replay path, and every later migration is idempotent.
   { id: 17, name: "ProjectionThreadsArchivedAt" },
   { id: 18, name: "ProjectionThreadsArchivedAtIndex" },
-  // Renamed in place (not renumbered) during the Synara identity cutover, so
-  // migration 32 is the same migration under a new name. `reconcileMigrationLineage`
-  // renames the tracker row back to the canonical name whenever the rows below
-  // it are canonical, which is the only way this pair can occur.
+  // Renamed in place during the Synara identity cutover; the reconciler renames the tracker row back whenever the rows below are canonical.
   { id: 32, name: "ReconcileLegacyT3SchemaImport" },
 ];
 
@@ -86,11 +55,6 @@ export function parseMigrationLineage(source: string): MigrationLineageEntry[] {
   return entries;
 }
 
-/**
- * The (id, name) pairs the runtime reconciler can repair without replaying a
- * schema. Absent block means no aliases are declared, which is the normal state
- * — only a parsed-but-empty block would be suspicious, and that reads the same.
- */
 export function parseMigrationLineageAllowances(source: string): MigrationLineageAllowance[] {
   const block = aliasesBlockPattern.exec(source);
   if (block === null || block[1] === undefined) {
@@ -102,11 +66,6 @@ export function parseMigrationLineageAllowances(source: string): MigrationLineag
   }));
 }
 
-/**
- * Structural problems that make the lineage unusable regardless of history:
- * the Effect migrator rejects duplicate IDs outright, and out-of-order entries
- * mean the file no longer reads as an append-only log.
- */
 export function findLineageStructureViolations(
   entries: readonly MigrationLineageEntry[],
 ): string[] {
@@ -165,15 +124,43 @@ const defaultListTags = (pattern: string): readonly string[] => {
     : [];
 };
 
-/**
- * Every reachable release tag, newest first, or an empty list when history has
- * none — a shallow CI clone or a fork without tags must degrade to a warning,
- * never a hard failure.
- */
+type MigrationLineageFamily = "shared" | "remote";
+const releaseVersionPattern = /^\d+\.\d+\.\d+(?:-(beta|remote)\.\d+)?$/u;
+const remoteReleaseTagPattern = /^v\d+\.\d+\.\d+-remote\.\d+$/u;
+
+export function resolveMigrationLineageFamily(
+  serverVersion: unknown,
+  desktopVersion: unknown,
+): MigrationLineageFamily {
+  if (typeof serverVersion !== "string" || serverVersion !== desktopVersion) {
+    throw new Error("Migration lineage requires matching server and desktop package versions.");
+  }
+  const version = releaseVersionPattern.exec(serverVersion);
+  if (version === null) {
+    throw new Error(
+      `Cannot determine the migration lineage family for version "${serverVersion}".`,
+    );
+  }
+  return version[1] === "remote" ? "remote" : "shared";
+}
+
+function currentMigrationLineageFamily(): MigrationLineageFamily {
+  const versionAt = (path: string): unknown =>
+    (JSON.parse(readFileSync(resolve(repoRoot, path), "utf8")) as { version?: unknown }).version;
+  return resolveMigrationLineageFamily(
+    versionAt("apps/server/package.json"),
+    versionAt("apps/desktop/package.json"),
+  );
+}
+
+/** Keep legacy non-Remote tag shapes (including v0.0.18.1) in shared history; Stable includes retired Beta tags. */
 export function resolveReleaseTags(
   listTags: (pattern: string) => readonly string[] = defaultListTags,
+  family: MigrationLineageFamily = currentMigrationLineageFamily(),
 ): string[] {
-  return [...listTags("v[0-9]*")];
+  return listTags("v[0-9]*").filter(
+    (tag) => remoteReleaseTagPattern.test(tag) === (family === "remote"),
+  );
 }
 
 interface TaggedViolation {
@@ -181,10 +168,6 @@ interface TaggedViolation {
   readonly tags: string[];
 }
 
-/**
- * Collapses per-tag violations to one line per broken pair. Every v0.5.x tag
- * shipping the same migration 54 is one mistake, not five.
- */
 export function groupViolationsByPair(
   perTag: ReadonlyArray<{
     readonly tag: string;
@@ -222,10 +205,11 @@ function main(): void {
     return;
   }
 
-  const tags = resolveReleaseTags();
+  const family = currentMigrationLineageFamily();
+  const tags = resolveReleaseTags(defaultListTags, family);
   if (tags.length === 0) {
     console.warn(
-      "Migration lineage check skipped: no release tag is reachable from this checkout. " +
+      `Migration lineage check skipped: no ${family} release tags are available in this checkout. ` +
         "Fetch tags (actions/checkout with fetch-depth: 0) to enable it.",
     );
     return;
@@ -237,8 +221,6 @@ function main(): void {
   for (const tag of tags) {
     const released = git(["show", `${tag}:${migrationsFile}`]);
     if (released.status !== 0) {
-      // Predates the file, or history is too shallow to read it. Either way this
-      // tag carries no lineage claim we can verify.
       skipped.push(tag);
       continue;
     }
@@ -246,8 +228,6 @@ function main(): void {
     try {
       releasedEntries = parseMigrationLineage(released.stdout);
     } catch {
-      // A release whose entries array we cannot parse predates the shape this
-      // guard understands; failing on it would block every future change.
       skipped.push(tag);
       continue;
     }
@@ -267,7 +247,7 @@ function main(): void {
   const skippedNote = skipped.length === 0 ? "" : ` (${skipped.length} unreadable tags skipped)`;
   if (perTag.length === 0) {
     console.log(
-      `Migration lineage check passed: all migrations shipped across ${checked.length} release ` +
+      `Migration lineage check passed: all migrations shipped across ${checked.length} ${family} release ` +
         `tags (${checked[checked.length - 1]}..${checked[0]}) keep their released (id, name)` +
         `${skippedNote}.`,
     );

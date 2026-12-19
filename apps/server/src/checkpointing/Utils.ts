@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Encoding } from "effect";
 import {
   CheckpointRef,
@@ -8,8 +9,10 @@ import {
   TurnId,
 } from "@synara/contracts";
 import { resolveThreadWorkspaceCwd as resolveSharedThreadWorkspaceCwd } from "@synara/shared/threadEnvironment";
+import { isWorkspaceRootWithin, workspaceRootsEqual } from "@synara/shared/threadWorkspace";
+import { ACTIVE_AGENT_HOST_PROFILE } from "../agentGateway/hostProfile.ts";
 
-export const CHECKPOINT_REFS_PREFIX = "refs/synara/checkpoints";
+export const CHECKPOINT_REFS_PREFIX = `refs/${ACTIVE_AGENT_HOST_PROFILE.id}/checkpoints`;
 
 const MANAGED_CHECKPOINT_REF_PATTERN =
   /^refs\/([A-Za-z0-9._-]+)\/checkpoints\/([A-Za-z0-9_-]+)\/(turn|message-start|turn-start|turn-live|revert-rescue)\/([A-Za-z0-9_-]+)$/;
@@ -85,20 +88,34 @@ export function checkpointRefForThreadTurnStartInManagedFamily(
   );
 }
 
-// Throwaway ref used to snapshot the working tree mid-turn so a live diff can be
-// computed against the turn-start baseline. It is captured, diffed, and deleted
-// on every live recompute; it never becomes a durable checkpoint.
-export function checkpointRefForThreadTurnLive(threadId: ThreadId, turnId: TurnId): CheckpointRef {
+// Paths the host (Lattice) wrote while this turn ran: a co-author's synced or
+// realtime edit, or the user's own save. Those edits land inside the turn's
+// diff, so file Undo refuses to reverse them. The ref points at a blob of
+// newline-separated workspace-relative paths, not a commit, and sits outside
+// the managed ref kinds so no checkpoint code mistakes it for a snapshot.
+export function checkpointRefForThreadTurnHostWrites(
+  threadId: ThreadId,
+  turnId: TurnId,
+): CheckpointRef {
   return CheckpointRef.makeUnsafe(
-    `${CHECKPOINT_REFS_PREFIX}/${Encoding.encodeBase64Url(threadId)}/turn-live/${Encoding.encodeBase64Url(turnId)}`,
+    `${CHECKPOINT_REFS_PREFIX}/${Encoding.encodeBase64Url(threadId)}/turn-host-writes/${Encoding.encodeBase64Url(turnId)}`,
   );
 }
 
-// Throwaway snapshot of the pre-revert working tree. A revert mutates two
-// systems that cannot commit together — the worktree and the provider
-// conversation — so the files are captured here first and restored from here if
-// the conversation rollback fails. Deleted once the revert commits; the token is
-// random so concurrent reverts on the same thread never share one.
+// A tool-completion revision keeps each published live preview immutable. The
+// latest ref remains until the next revision or terminal checkpoint is published.
+export function checkpointRefForThreadTurnLive(
+  threadId: ThreadId,
+  turnId: TurnId,
+  revision?: string,
+): CheckpointRef {
+  const suffix =
+    revision === undefined ? "" : `_${createHash("sha256").update(revision).digest("hex")}`;
+  return CheckpointRef.makeUnsafe(
+    `${CHECKPOINT_REFS_PREFIX}/${Encoding.encodeBase64Url(threadId)}/turn-live/${Encoding.encodeBase64Url(turnId)}${suffix}`,
+  );
+}
+
 export function checkpointRefForThreadRevertRescue(
   threadId: ThreadId,
   token: string,
@@ -108,19 +125,6 @@ export function checkpointRefForThreadRevertRescue(
   );
 }
 
-/**
- * Decide whether a project's `workspaceRoot` should be treated as a thread's
- * real, usable working directory.
- *
- * - `chat` projects are throwaway sandboxes with no durable working
- *   directory of their own: their `workspaceRoot` is not a real cwd until a
- *   worktree has actually been materialized for the thread, so it must be
- *   suppressed (treated as absent) until then.
- * - `studio` projects always have a real, durable cwd (the Studio root), so
- *   their `workspaceRoot` is used as-is, exactly like every other kind.
- * - Every other kind (including the default `project` kind, and an
- *   unresolved/undefined project) treats `workspaceRoot` as the real cwd.
- */
 export function resolveProjectCwdForKind(input: {
   readonly kind: ProjectKind | string | null | undefined;
   readonly workspaceRoot: string | null;
@@ -133,6 +137,7 @@ export function resolveProjectCwdForKind(input: {
 }
 
 export function resolveThreadWorkspaceCwd(input: {
+  readonly dedicatedChatWorkspaceParent?: string | undefined;
   readonly thread: {
     readonly projectId: ProjectId;
     readonly envMode?: "local" | "worktree" | undefined;
@@ -146,11 +151,19 @@ export function resolveThreadWorkspaceCwd(input: {
   }>;
 }): string | undefined {
   const project = input.projects.find((entry) => entry.id === input.thread.projectId);
-  const projectCwd = resolveProjectCwdForKind({
-    kind: project?.kind,
-    workspaceRoot: project?.workspaceRoot ?? null,
-    worktreePath: input.thread.worktreePath,
-  });
+  const parent = input.dedicatedChatWorkspaceParent;
+  const dedicatedChatWorkspace =
+    project?.kind === "chat" &&
+    parent !== undefined &&
+    isWorkspaceRootWithin(project.workspaceRoot, parent) &&
+    !workspaceRootsEqual(project.workspaceRoot, parent);
+  const projectCwd = dedicatedChatWorkspace
+    ? project.workspaceRoot
+    : resolveProjectCwdForKind({
+        kind: project?.kind,
+        workspaceRoot: project?.workspaceRoot ?? null,
+        worktreePath: input.thread.worktreePath,
+      });
   return (
     resolveSharedThreadWorkspaceCwd({
       projectCwd,

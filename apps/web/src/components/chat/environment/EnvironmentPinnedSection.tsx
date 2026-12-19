@@ -1,18 +1,12 @@
-// FILE: EnvironmentPinnedSection.tsx
-// Purpose: "Pinned" section of the Environment panel — a checklist of pinned assistant
-//          messages with jump-to-message navigation, done toggling (strikethrough),
-//          inline rename (double-click), and unpin. Pins are per-thread, server-synced.
-// Layer: Environment panel section
-
 import type { MessageId, PinnedMessage } from "@synara/contracts";
 import { displayLabelFor } from "~/pinnedMessages";
 
 import { EnvironmentEditableChecklistRow } from "./EnvironmentEditableChecklistRow";
 import { EnvironmentCollapsibleSection } from "./EnvironmentRow";
+import { useTranslation } from "~/i18n";
 
 interface EnvironmentPinnedSectionProps {
   pins: readonly PinnedMessage[];
-  /** Live text of pinned messages still present in the transcript (absent → unavailable). */
   messageTextById: ReadonlyMap<MessageId, string>;
   onJump: (messageId: MessageId) => void;
   onToggleDone: (messageId: MessageId) => void;
@@ -28,11 +22,13 @@ export function EnvironmentPinnedSection({
   onUnpin,
   onRename,
 }: EnvironmentPinnedSectionProps) {
+  const { t } = useTranslation();
+
   if (pins.length === 0) {
     return null;
   }
   return (
-    <EnvironmentCollapsibleSection label="Pinned">
+    <EnvironmentCollapsibleSection label={t("common:app_pinned")}>
       <ul className="flex flex-col">
         {pins.map((pin) => (
           <PinnedMessageRow
@@ -65,9 +61,12 @@ const PinnedMessageRow = function PinnedMessageRow({
   onUnpin: (messageId: MessageId) => void;
   onRename: (messageId: MessageId, label: string | null) => void;
 }) {
+  const { t } = useTranslation();
+
   const available = text !== undefined;
   const resolvedLabel = displayLabelFor(pin, text);
-  const displayLabel = resolvedLabel.length > 0 ? resolvedLabel : "(message unavailable)";
+  const displayLabel =
+    resolvedLabel.length > 0 ? resolvedLabel : t("chat:pinned_messageUnavailable");
 
   return (
     <EnvironmentEditableChecklistRow

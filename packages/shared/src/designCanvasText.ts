@@ -1,0 +1,375 @@
+import type { DesignLayer, DesignLayerAppliedEdit } from "@synara/contracts";
+import { DESIGN_VOID_TAGS, declaredStyles, designStyleKey } from "./designCanvasLayers";
+
+type Nodes = ReadonlyMap<string, DesignLayer>;
+type ElementLayer = Extract<DesignLayer, { type: "element" }>;
+export type DesignTextStylePatch = Readonly<Record<string, string | null>>;
+
+/** Only tags a layer can have: the importer stores `abbr`, `cite`, `q`, `time` as `span` and `legend` as `div`. */
+export const DESIGN_TEXT_TAGS: ReadonlySet<string> = new Set(
+  "a b blockquote button caption code dd dt em figcaption h1 h2 h3 h4 h5 h6 i label li mark p pre small span strong sub sup td th".split(
+    " ",
+  ),
+);
+const NOT_TEXT_TAGS = new Set(["img", "input", "br", "hr", "select", "textarea", "svg"]);
+const PLAIN_ONLY_TAGS = new Set(["option", "optgroup"]);
+
+export const DESIGN_TEXT_RANGE_PROPERTIES: ReadonlySet<string> = new Set([
+  "color",
+  "font",
+  "font-family",
+  "font-size",
+  "font-style",
+  "font-weight",
+  "letter-spacing",
+  "line-height",
+  "text-transform",
+  "text-decoration",
+  "text-decoration-line",
+  "text-decoration-style",
+  "text-decoration-color",
+  "text-decoration-thickness",
+  "text-decoration-skip-ink",
+  "text-underline-offset",
+  "text-underline-position",
+  "-webkit-text-stroke",
+  "-webkit-text-stroke-width",
+  "-webkit-text-stroke-color",
+  "paint-order",
+]);
+
+/** Decoration is drawn by the box that declares it, so a span cannot take it away. */
+export const DESIGN_TEXT_DECORATION_PROPERTIES: ReadonlySet<string> = new Set([
+  "text-decoration",
+  "text-decoration-line",
+  "text-decoration-style",
+  "text-decoration-color",
+  "text-decoration-thickness",
+  "text-decoration-skip-ink",
+  "text-underline-offset",
+  "text-underline-position",
+]);
+
+export const isDesignTextRangeProperty = (property: string) =>
+  DESIGN_TEXT_RANGE_PROPERTIES.has(designStyleKey(property));
+
+export function isDesignTextRangeStyle(style: string | undefined): boolean {
+  for (const property of declaredStyles(style ?? "").keys())
+    if (!DESIGN_TEXT_RANGE_PROPERTIES.has(property)) return false;
+  return true;
+}
+
+const textOf = (nodes: Nodes, node: ElementLayer) =>
+  node.children
+    .map((id) => {
+      const child = nodes.get(id);
+      return child?.type === "text" ? child.text : "";
+    })
+    .join("");
+
+export function isDesignTextRangeSpan(nodes: Nodes, id: string): boolean {
+  const node = nodes.get(id);
+  return (
+    node?.type === "element" &&
+    node.tag === "span" &&
+    Object.keys(node.attributes).every((name) => name === "style") &&
+    isDesignTextRangeStyle(node.attributes.style) &&
+    node.children.every((child) => nodes.get(child)?.type === "text")
+  );
+}
+
+export function designTextBlockKind(nodes: Nodes, id: string): "plain" | "rich" | null {
+  const node = nodes.get(id);
+  if (node?.type !== "element" || NOT_TEXT_TAGS.has(node.tag) || DESIGN_VOID_TAGS.has(node.tag))
+    return null;
+  if (node.children.length === 0) return DESIGN_TEXT_TAGS.has(node.tag) ? "plain" : null;
+  let ranges = 0;
+  let parts = 0;
+  for (const child of node.children) {
+    const layer = nodes.get(child);
+    if (layer?.type === "text") {
+      if (layer.text.trim()) parts++;
+      continue;
+    }
+    if (layer?.type !== "element" || !isDesignTextRangeSpan(nodes, child)) return null;
+    ranges++;
+    if (textOf(nodes, layer).trim()) parts++;
+  }
+  if (ranges === 0) return "plain";
+  if (parts < 2 || PLAIN_ONLY_TAGS.has(node.tag)) return null;
+  const display = declaredStyles(node.attributes.style ?? "").get("display") ?? "";
+  return /\b(?:flex|grid)\b/i.test(display) ? null : "rich";
+}
+
+export const isDesignTextBlock = (nodes: Nodes, id: string) =>
+  designTextBlockKind(nodes, id) !== null;
+
+export function canHoldDesignTextRanges(nodes: Nodes, id: string): boolean {
+  const node = nodes.get(id);
+  if (node?.type !== "element" || PLAIN_ONLY_TAGS.has(node.tag)) return false;
+  const display = declaredStyles(node.attributes.style ?? "").get("display") ?? "";
+  return !/\b(?:flex|grid)\b/i.test(display);
+}
+
+export function designTextRangeSpans(nodes: Nodes, id: string): string[] {
+  const node = nodes.get(id);
+  if (node?.type !== "element" || designTextBlockKind(nodes, id) !== "rich") return [];
+  return node.children.filter((child) => nodes.get(child)?.type === "element");
+}
+
+export type DesignTextRun = {
+  text: string;
+  style: string;
+  source?: string;
+};
+
+export function designTextRuns(nodes: Nodes, id: string): DesignTextRun[] {
+  const node = nodes.get(id);
+  if (node?.type !== "element") return [];
+  return node.children.flatMap((childId): DesignTextRun[] => {
+    const child = nodes.get(childId);
+    if (child?.type === "text") return [{ text: child.text, style: "" }];
+    if (child?.type !== "element") return [];
+    return [{ text: textOf(nodes, child), style: child.attributes.style ?? "", source: child.id }];
+  });
+}
+
+export const designTextBlockText = (nodes: Nodes, id: string) =>
+  designTextRuns(nodes, id)
+    .map((run) => run.text)
+    .join("");
+
+const serialize = (declarations: ReadonlyMap<string, string>) =>
+  [...declarations].map(([property, value]) => `${property}:${value}`).join(";");
+
+export function sameDesignTextStyle(a: string, b: string): boolean {
+  if (a === b) return true;
+  const left = declaredStyles(a);
+  const right = declaredStyles(b);
+  if (left.size !== right.size) return false;
+  for (const [property, value] of left) if (right.get(property) !== value) return false;
+  return true;
+}
+
+/** A declaration that is set moves last so it wins over a shorthand declared before it. */
+export function patchDesignTextStyle(style: string, patch: DesignTextStylePatch): string {
+  const declarations = declaredStyles(style);
+  for (const [property, value] of Object.entries(patch)) {
+    const key = designStyleKey(property);
+    declarations.delete(key);
+    if (value !== null && value.trim()) declarations.set(key, value.trim());
+  }
+  return serialize(declarations);
+}
+
+export const overlayDesignTextStyle = (outer: string, inner: string) =>
+  patchDesignTextStyle(outer, Object.fromEntries(declaredStyles(inner)));
+
+function rangeStyle(style: string): string {
+  const declarations = declaredStyles(style);
+  for (const property of declarations.keys())
+    if (!DESIGN_TEXT_RANGE_PROPERTIES.has(property)) declarations.delete(property);
+  return serialize(declarations);
+}
+
+export function normalizeDesignTextRuns(runs: readonly DesignTextRun[]): DesignTextRun[] {
+  const result: DesignTextRun[] = [];
+  for (const run of runs) {
+    if (!run.text) continue;
+    const style = isDesignTextRangeStyle(run.style) ? run.style : rangeStyle(run.style);
+    const own = declaredStyles(style).size > 0 ? style : "";
+    const last = result.at(-1);
+    if (last && sameDesignTextStyle(last.style, own)) {
+      last.text += run.text;
+      if (last.source === undefined && own && run.source !== undefined) last.source = run.source;
+      continue;
+    }
+    result.push({
+      text: run.text,
+      style: own,
+      ...(own && run.source !== undefined ? { source: run.source } : {}),
+    });
+  }
+  return result;
+}
+
+export function styleDesignTextRange(
+  runs: readonly DesignTextRun[],
+  start: number,
+  end: number,
+  patch: DesignTextStylePatch,
+): DesignTextRun[] {
+  const applied = Object.fromEntries(
+    Object.entries(patch).filter(([property]) => isDesignTextRangeProperty(property)),
+  );
+  const result: DesignTextRun[] = [];
+  let offset = 0;
+  for (const run of runs) {
+    const from = Math.max(0, start - offset);
+    const to = Math.min(run.text.length, end - offset);
+    offset += run.text.length;
+    if (from >= to) {
+      result.push(run);
+      continue;
+    }
+    const piece = (text: string, style: string) => {
+      if (text)
+        result.push({ text, style, ...(run.source !== undefined ? { source: run.source } : {}) });
+    };
+    piece(run.text.slice(0, from), run.style);
+    piece(run.text.slice(from, to), patchDesignTextStyle(run.style, applied));
+    piece(run.text.slice(to), run.style);
+  }
+  return normalizeDesignTextRuns(result);
+}
+
+export const styleDesignTextRuns = (runs: readonly DesignTextRun[], patch: DesignTextStylePatch) =>
+  styleDesignTextRange(runs, 0, Number.MAX_SAFE_INTEGER, patch);
+
+export function hoistDesignTextRuns(runs: readonly DesignTextRun[]): {
+  runs: DesignTextRun[];
+  style: ReadonlyMap<string, string> | null;
+} {
+  const normal = normalizeDesignTextRuns(runs);
+  const only = normal.length === 1 ? normal[0]! : null;
+  if (!only?.style) return { runs: normal, style: null };
+  return { runs: [{ text: only.text, style: "" }], style: declaredStyles(only.style) };
+}
+
+export function pushDownDesignTextStyle(
+  runs: readonly DesignTextRun[],
+  declarations: ReadonlyMap<string, string>,
+): DesignTextRun[] {
+  return normalizeDesignTextRuns(
+    runs.map((run) => {
+      const own = declaredStyles(run.style);
+      const added = new Map([...declarations].filter(([property]) => !own.has(property)));
+      return added.size === 0 ? run : { ...run, style: serialize(new Map([...added, ...own])) };
+    }),
+  );
+}
+
+const sameRuns = (a: readonly DesignTextRun[], b: readonly DesignTextRun[]) =>
+  a.length === b.length &&
+  a.every(
+    (run, index) => run.text === b[index]!.text && sameDesignTextStyle(run.style, b[index]!.style),
+  );
+
+export function designTextEditOperations(
+  nodes: Nodes,
+  containerId: string,
+  runs: readonly DesignTextRun[],
+  newId: () => string,
+): DesignLayerAppliedEdit[] | null {
+  const container = nodes.get(containerId);
+  if (container?.type !== "element") return null;
+  const desired = normalizeDesignTextRuns(runs);
+  if (sameRuns(desired, normalizeDesignTextRuns(designTextRuns(nodes, containerId)))) return null;
+  const children = container.children;
+  const position = new Map(children.map((id, index) => [id, index]));
+  const kept: (string | null)[] = desired.map(() => null);
+  let last = -1;
+  desired.forEach((run, index) => {
+    const at = run.source === undefined ? undefined : position.get(run.source);
+    if (!run.style || at === undefined || at <= last || !isDesignTextRangeSpan(nodes, run.source!))
+      return;
+    kept[index] = run.source!;
+    last = at;
+  });
+  let lower = -1;
+  desired.forEach((run, index) => {
+    const own = kept[index];
+    if (own) {
+      lower = position.get(own)!;
+      return;
+    }
+    if (run.style) return;
+    let upper = children.length;
+    for (let next = index + 1; next < desired.length; next++) {
+      const id = kept[next];
+      if (id && nodes.get(id)?.type === "element") {
+        upper = position.get(id)!;
+        break;
+      }
+    }
+    const reuse = children.findIndex(
+      (id, at) => at > lower && at < upper && nodes.get(id)?.type === "text",
+    );
+    if (reuse >= 0) {
+      kept[index] = children[reuse]!;
+      lower = reuse;
+    }
+  });
+  const operations: DesignLayerAppliedEdit[] = [];
+  const keptIds = new Set(kept.filter((id): id is string => id !== null));
+  for (const id of children) if (!keptIds.has(id)) operations.push({ type: "delete", nodeId: id });
+  desired.forEach((run, index) => {
+    const id = kept[index];
+    const node = id ? nodes.get(id) : undefined;
+    if (!node) return;
+    if (node.type === "text") {
+      if (node.text !== run.text)
+        operations.push({ type: "set_text", nodeId: node.id, text: run.text });
+      return;
+    }
+    if (!sameDesignTextStyle(node.attributes.style ?? "", run.style))
+      operations.push({
+        type: "set_attributes",
+        nodeId: node.id,
+        attributes: { style: run.style },
+      });
+    const [first, ...others] = node.children;
+    for (const other of others) operations.push({ type: "delete", nodeId: other });
+    const firstNode = first === undefined ? undefined : nodes.get(first);
+    if (firstNode?.type === "text") {
+      if (firstNode.text !== run.text)
+        operations.push({ type: "set_text", nodeId: firstNode.id, text: run.text });
+    } else {
+      const textId = newId();
+      operations.push({
+        type: "insert_layers",
+        parentId: node.id,
+        layers: { roots: [textId], nodes: [{ id: textId, type: "text", text: run.text }] },
+      });
+    }
+  });
+  let pending: { roots: string[]; nodes: DesignLayer[] } | null = null;
+  const flush = (beforeId?: string) => {
+    if (!pending) return;
+    operations.push({
+      type: "insert_layers",
+      parentId: containerId,
+      ...(beforeId === undefined ? {} : { beforeId }),
+      layers: pending,
+    });
+    pending = null;
+  };
+  desired.forEach((run, index) => {
+    const id = kept[index];
+    if (id) {
+      flush(id);
+      return;
+    }
+    pending ??= { roots: [], nodes: [] };
+    const textId = newId();
+    if (!run.style) {
+      pending.roots.push(textId);
+      pending.nodes.push({ id: textId, type: "text", text: run.text });
+      return;
+    }
+    const spanId = newId();
+    pending.roots.push(spanId);
+    pending.nodes.push(
+      {
+        id: spanId,
+        type: "element",
+        tag: "span",
+        attributes: { style: run.style },
+        children: [textId],
+      },
+      { id: textId, type: "text", text: run.text },
+    );
+  });
+  flush();
+  return operations;
+}

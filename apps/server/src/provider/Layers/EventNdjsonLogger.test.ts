@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { ThreadId } from "@synara/contracts";
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, it, vi } from "@effect/vitest";
 import { Effect } from "effect";
 
 import { makeEventNdjsonLogger } from "./EventNdjsonLogger.ts";
@@ -28,6 +28,38 @@ function parseLogLine(line: string) {
 }
 
 describe("EventNdjsonLogger", () => {
+  it.effect("writes image metadata without persisting model image bodies", () =>
+    Effect.gen(function* () {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "synara-provider-image-log-"));
+      try {
+        const logger = yield* makeEventNdjsonLogger(path.join(tempDir, "native.ndjson"), {
+          stream: "native",
+        });
+        assert.isDefined(logger);
+        if (!logger) return;
+        const data = Buffer.alloc(512 * 1024, 123).toString("base64");
+        const image = { type: "image", data, mimeType: "image/png" };
+        yield* logger.write({ content: [image] }, ThreadId.makeUnsafe("image-thread"));
+        yield* logger.close();
+        const line = fs.readFileSync(path.join(tempDir, "image-thread.log"), "utf8").trim();
+        const logged = JSON.parse(parseLogLine(line).payload);
+        assert.isBelow(line.length, 1000);
+        assert.deepEqual(logged.content, [
+          {
+            type: "image",
+            mimeType: "image/png",
+            synaraImageOmitted: true,
+            encodedLength: data.length,
+            byteLength: 512 * 1024,
+          },
+        ]);
+        assert.equal(image.data, data);
+      } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    }),
+  );
+
   it.effect("writes effect-style lines to thread-scoped files", () =>
     Effect.gen(function* () {
       const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "synara-provider-log-"));
@@ -169,6 +201,44 @@ describe("EventNdjsonLogger", () => {
           }
         }
       } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  it.effect("arms one-shot batch timers on demand and leaves zero timers when idle", () =>
+    Effect.gen(function* () {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "synara-provider-idle-log-"));
+      vi.useFakeTimers();
+      const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+      try {
+        const logger = yield* makeEventNdjsonLogger(path.join(tempDir, "native.ndjson"), {
+          stream: "native",
+          batchWindowMs: 200,
+        });
+        assert.isDefined(logger);
+        if (!logger) return;
+
+        assert.equal(setTimeoutSpy.mock.calls.length, 0);
+
+        yield* logger.write({ id: "evt-1" }, ThreadId.makeUnsafe("idle-thread"));
+        yield* logger.write({ id: "evt-2" }, ThreadId.makeUnsafe("idle-thread"));
+        assert.equal(setTimeoutSpy.mock.calls.length, 1);
+
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(200));
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(5_000));
+        assert.equal(setTimeoutSpy.mock.calls.length, 1);
+
+        const lines = fs
+          .readFileSync(path.join(tempDir, "idle-thread.log"), "utf8")
+          .trim()
+          .split("\n");
+        assert.equal(lines.length, 2);
+
+        yield* logger.close();
+      } finally {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
         fs.rmSync(tempDir, { recursive: true, force: true });
       }
     }),

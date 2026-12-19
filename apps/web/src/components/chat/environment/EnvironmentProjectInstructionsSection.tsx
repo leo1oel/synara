@@ -1,9 +1,4 @@
-// FILE: EnvironmentProjectInstructionsSection.tsx
-// Purpose: Environment-panel section for project-scoped instructions that seed thread notes.
-// Layer: Environment panel section
-// Exports: EnvironmentProjectInstructionsSection
-
-import { useEffect, useRef, useState, type ChangeEventHandler } from "react";
+import { useCallback, useEffect, useRef, useState, type ChangeEventHandler } from "react";
 import { THREAD_NOTES_MAX_CHARS, type ProjectId } from "@synara/contracts";
 
 import { Textarea } from "~/components/ui/textarea";
@@ -11,6 +6,7 @@ import { Button } from "~/components/ui/button";
 import { CopyIcon } from "~/lib/icons";
 
 import { EnvironmentCollapsibleSection } from "./EnvironmentRow";
+import { useTranslation } from "~/i18n";
 
 const PROJECT_INSTRUCTIONS_AUTOSAVE_DEBOUNCE_MS = 500;
 
@@ -20,7 +16,7 @@ interface PendingProjectInstructionsSave {
   readonly lastCommitted: string;
 }
 
-function useProjectInstructionsAutosave({
+export function useProjectInstructionsAutosave({
   projectId,
   instructions,
   onChange,
@@ -46,7 +42,7 @@ function useProjectInstructionsAutosave({
     onChangeRef.current = onChange;
   }, [onChange]);
 
-  const flush = () => {
+  const flush = useCallback(() => {
     if (debounceRef.current !== null) {
       window.clearTimeout(debounceRef.current);
       debounceRef.current = null;
@@ -60,7 +56,7 @@ function useProjectInstructionsAutosave({
     if (projectIdRef.current === pendingSave.projectId) {
       lastCommittedRef.current = pendingSave.value;
     }
-  };
+  }, []);
 
   useEffect(() => {
     const projectChanged = projectIdRef.current !== projectId;
@@ -143,25 +139,33 @@ export function EnvironmentProjectInstructionsSection({
   onInstructionsChange: (projectId: ProjectId, instructions: string) => void;
   onCopyToThreadNotes: () => void;
 }) {
+  const { t } = useTranslation();
+
   const autosave = useProjectInstructionsAutosave({
     projectId,
     instructions,
     onChange: onInstructionsChange,
   });
   const hasInstructions = autosave.value.trim().length > 0;
-  const copyLabel = threadNotes.trim().length === 0 ? "Copy to notepad" : "Append to notepad";
+  const copyLabel =
+    threadNotes.trim().length === 0
+      ? t("workspace:environment_copyToNotepad")
+      : t("workspace:environment_appendToNotepad");
 
   return (
-    <EnvironmentCollapsibleSection label="Project instructions" defaultOpen={hasInstructions}>
+    <EnvironmentCollapsibleSection
+      label={t("workspace:general_projectInstructions")}
+      defaultOpen={hasInstructions}
+    >
       <div className="flex flex-col gap-2 px-2 pb-1">
         <Textarea
           unstyled
-          className="relative inline-flex w-full rounded-lg border border-[color:var(--color-border-light)] bg-transparent text-[length:var(--app-font-size-ui,12px)] text-foreground transition-colors has-focus-visible:border-foreground/25 [&_[data-slot=textarea]]:px-3 [&_[data-slot=textarea]]:py-2"
+          className="relative inline-flex w-full rounded-lg border border-[color:var(--color-border-light)] bg-transparent text-ui text-foreground transition-colors has-focus-visible:border-[color:var(--color-border-heavy)] [&_[data-slot=textarea]]:px-3 [&_[data-slot=textarea]]:py-2"
           value={autosave.value}
           onChange={autosave.onChange}
           onFocus={autosave.onFocus}
           onBlur={autosave.onBlur}
-          placeholder="Architecture notes, conventions, repo links"
+          placeholder={t("workspace:architectureNotesConventionsRepoLinks")}
           maxLength={THREAD_NOTES_MAX_CHARS}
           disabled={!projectId}
         />

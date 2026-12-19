@@ -1,0 +1,899 @@
+import {
+  composerTurnMayHaveBeenSent,
+  dispatchOwnedComposerTurn,
+  rememberRestoredComposerTurn,
+} from "~/lib/composerTurnSettlement";
+
+import type {
+  ProjectId,
+  ProjectKind,
+  ProjectScript,
+  ProviderMentionReference,
+  ProviderSkillReference,
+} from "@synara/contracts";
+import {
+  DEFAULT_MODEL_BY_PROVIDER,
+  MessageId,
+  ProviderInteractionMode,
+  RuntimeMode,
+  ThreadId,
+  type ModelSelection,
+} from "@synara/contracts";
+import { buildTemporaryWorktreeBranchName } from "@synara/shared/git";
+import { getDefaultModel } from "@synara/shared/model";
+import { providerSupportsNativeTurnSteering } from "@synara/shared/providerMetadata";
+import { useCallback } from "react";
+import { promoteThreadCreate } from "~/lib/threadCreatePromotion";
+import { waitForDraftThreadDispatchToSettle } from "~/lib/draftThreadDispatch";
+import { runComposerSendOnce } from "~/lib/composerSendOwnership";
+import { ProviderHandoffBackgroundTasksError } from "~/lib/threadHandoff";
+import { newCommandId, randomUUID } from "~/lib/utils";
+import { readNativeApi } from "~/nativeApi";
+import { dispatchThreadNotes } from "~/pinnedMessages";
+import {
+  mergeProjectInstructionsIntoThreadNotes,
+  useProjectInstructionsStore,
+} from "~/projectInstructionsStore";
+import { dispatchThreadGoal } from "~/threadGoal";
+import { collapseExpandedComposerCursor, detectComposerTrigger } from "../../composer-logic";
+import {
+  useComposerDraftStore,
+  type ComposerDraftContent,
+  type DraftThreadEnvMode,
+  type QueuedComposerChatTurn,
+} from "../../composerDraftStore";
+import {
+  cloneComposerImageAttachment,
+  stageUploadComposerAttachments,
+} from "../../lib/composerSend";
+import {
+  armQueuedComposerSteerGate,
+  cancelQueuedComposerWorktreeHandoff,
+} from "../../lib/queuedComposerDrain";
+import { clearPendingTurnDispatch } from "../../pendingTurnDispatch";
+import { useStore } from "../../store";
+import { getThreadFromState } from "../../threadDerivation";
+import { buildModelSelection } from "../../providerModelOptions";
+import { type Thread } from "../../types";
+import {
+  WorktreeSetupCancelledError,
+  createdAtAfterProviderHandoff,
+  createWorktreeSetupResolution,
+  hasServerReceivedSentMessage,
+  resolveQueuedTurnDispatchSettings,
+  revokeUserMessagePreviewUrls,
+  runWorktreeCreationFlow,
+  threadSettingsDispatchFields,
+  turnNeedsProviderHandoff,
+  turnStartDispatchFields,
+  type TurnDispatchSettings,
+} from "../ChatView.logic";
+import type { ChatTurnSubmissionInput } from "./chatSendTypes";
+import { waitForSetupScriptTerminalActivity } from "./projectScriptRuntime";
+interface PreparedChatTurn {
+  nextThreadEnvMode: DraftThreadEnvMode;
+  nextThreadBranch: string | null;
+  nextThreadWorktreePath: string | null;
+  nextAssociatedWorktreePath: string | null;
+  nextAssociatedWorktreeBranch: string | null;
+  nextAssociatedWorktreeRef: string | null;
+  api: NonNullable<ReturnType<typeof readNativeApi>>;
+  targetProjectCwdForSend: string;
+  threadIdForSend: ThreadId;
+  worktreeSetupResolution: ReturnType<typeof createWorktreeSetupResolution> | null;
+  baseBranchForWorktree: string | null;
+  worktreeCopiesLocalChanges: boolean;
+  worktreeSetupScriptName: string | null;
+  selectedModelSelectionForSend: ModelSelection;
+  selectedModelForSend: string;
+  targetProjectDefaultModelSelectionForSend: ModelSelection | null;
+  targetProjectIdForSend: ProjectId;
+  title: string;
+  nextRuntimeModeForSend: RuntimeMode;
+  interactionModeForSend: ProviderInteractionMode;
+  nextThreadWorkingDirectory: string | null;
+  activeThread: Thread;
+  targetProjectKindForSend: ProjectKind;
+  setupScriptForWorktree: ProjectScript | null;
+  messageCreatedAt: string;
+  turnAttachmentsPromise: ReturnType<typeof stageUploadComposerAttachments>;
+  messageIdForSend: MessageId;
+  outgoingMessageText: string;
+  mentionedSkillsForSend: ProviderSkillReference[];
+  mentionedPluginMentionsForSend: ProviderMentionReference[];
+  dispatchMode: "queue" | "steer";
+  sourceProposedPlanForSend: QueuedComposerChatTurn["sourceProposedPlan"];
+  shouldResumeSettledLocalThread: boolean;
+  currentActiveGitBranchForSend: string | null;
+  queuedChatTurn: QueuedComposerChatTurn | null;
+  turnDispatchSettings: TurnDispatchSettings;
+  content: ComposerDraftContent;
+}
+type ChatTurnExecutionInput = Pick<
+  ChatTurnSubmissionInput,
+  | "prepareProviderHandoffForSend"
+  | "isServerThread"
+  | "setStoreThreadWorkspace"
+  | "localDispatchState"
+  | "createWorktreeMutation"
+  | "settings"
+  | "isLocalDraftThread"
+  | "threadNotes"
+  | "runProjectScript"
+  | "persistThreadSettingsForNextTurn"
+  | "rememberCustomBinaryPathForDispatch"
+  | "setSettledThreadBranchWarningDismissedThreadId"
+  | "setQueuedSteerGate"
+  | "threadId"
+  | "planSidebarDismissedForTurnRef"
+  | "setPlanSidebarOpen"
+  | "draftState"
+  | "setOptimisticUserMessages"
+  | "automationState"
+  | "composerReferences"
+  | "setThreadError"
+  | "sendInFlightRef"
+>;
+
+export function useChatTurnExecution(input: ChatTurnExecutionInput) {
+  const {
+    prepareProviderHandoffForSend,
+    isServerThread,
+    setStoreThreadWorkspace,
+    createWorktreeMutation,
+    settings: { fetchBeforeCreatingWorktree },
+    isLocalDraftThread,
+    threadNotes,
+    runProjectScript,
+    persistThreadSettingsForNextTurn,
+    rememberCustomBinaryPathForDispatch,
+    setSettledThreadBranchWarningDismissedThreadId,
+    setQueuedSteerGate,
+    threadId,
+    planSidebarDismissedForTurnRef,
+    setPlanSidebarOpen,
+    setOptimisticUserMessages,
+    setThreadError,
+    sendInFlightRef,
+  } = input;
+  const {
+    clearLocalDispatchWorktreeSetup,
+    beginLocalDispatch,
+    armLocalDispatchAckFallback,
+    failLocalDispatchWorktreeSetup,
+    worktreeSetupResolutionRef,
+    scheduleFailedWorktreeSetupDispatchReset,
+    resetLocalDispatch,
+  } = input.localDispatchState;
+  const {
+    setRestoredQueuedSourceProposedPlan,
+    promptRef,
+    setComposerCursor,
+    setComposerTrigger,
+    discardPromptHistoryNavigationForComposerMutation,
+  } = input.draftState;
+  const { activeThreadIdRef } = input.automationState;
+  const { updateSelectedComposerSkills, updateSelectedComposerMentions } = input.composerReferences;
+  const execute = useCallback(
+    async (preparedTurn: PreparedChatTurn): Promise<boolean> => {
+      let {
+        nextThreadEnvMode,
+        nextThreadBranch,
+        nextThreadWorktreePath,
+        nextAssociatedWorktreePath,
+        nextAssociatedWorktreeBranch,
+        nextAssociatedWorktreeRef,
+        api,
+        targetProjectCwdForSend,
+        threadIdForSend,
+        worktreeSetupResolution,
+        baseBranchForWorktree,
+        worktreeCopiesLocalChanges,
+        worktreeSetupScriptName,
+        selectedModelSelectionForSend,
+        selectedModelForSend,
+        targetProjectDefaultModelSelectionForSend,
+        targetProjectIdForSend,
+        title,
+        nextRuntimeModeForSend,
+        interactionModeForSend,
+        nextThreadWorkingDirectory,
+        activeThread,
+        targetProjectKindForSend,
+        setupScriptForWorktree,
+        messageCreatedAt,
+        turnAttachmentsPromise,
+        messageIdForSend,
+        outgoingMessageText,
+        mentionedSkillsForSend,
+        mentionedPluginMentionsForSend,
+        dispatchMode,
+        sourceProposedPlanForSend,
+        shouldResumeSettledLocalThread,
+        currentActiveGitBranchForSend,
+        queuedChatTurn,
+        turnDispatchSettings: preparedTurnDispatchSettings,
+        content,
+      } = preparedTurn;
+
+      const dispatchSettings = resolveQueuedTurnDispatchSettings(
+        preparedTurnDispatchSettings,
+        queuedChatTurn,
+      );
+      const settledDraftDispatch = await waitForDraftThreadDispatchToSettle(threadIdForSend);
+      if (
+        (settledDraftDispatch?.kind === "error" && settledDraftDispatch.outcomeUnknown) ||
+        (!queuedChatTurn &&
+          settledDraftDispatch?.kind === "dispatched" &&
+          !settledDraftDispatch.deferred)
+      ) {
+        await turnAttachmentsPromise.then(
+          (staged) => staged.cleanup(),
+          () => undefined,
+        );
+        sendInFlightRef.current = false;
+        worktreeSetupResolutionRef.current = null;
+        resetLocalDispatch();
+        if (activeThreadIdRef.current === threadIdForSend) {
+          setOptimisticUserMessages((messages) =>
+            messages.filter((message) => message.id !== messageIdForSend),
+          );
+        }
+        return false;
+      }
+      let promotion: Awaited<ReturnType<typeof promoteThreadCreate>> = "unavailable";
+      let createdWorktreeForSendPath: string | null = null;
+      let worktreeCopiesDependencies = false;
+      let switchedToLocalCheckout = false;
+      let turnStartSucceeded = false;
+      let setupCancelled = false;
+      let attemptedTurnStart = false;
+      let settledLocalBranchUpdatedForSend = false;
+      await (async () => {
+        const applyWorkLocallySwitch = async () => {
+          switchedToLocalCheckout = true;
+          nextThreadEnvMode = "local";
+          nextThreadBranch = null;
+          nextThreadWorktreePath = null;
+          nextAssociatedWorktreePath = null;
+          nextAssociatedWorktreeBranch = null;
+          nextAssociatedWorktreeRef = null;
+          const worktreePathToRemove = createdWorktreeForSendPath;
+          createdWorktreeForSendPath = null;
+          if (worktreePathToRemove) {
+            void api.git
+              .removeWorktree({
+                cwd: targetProjectCwdForSend,
+                path: worktreePathToRemove,
+                force: true,
+                reclaimTemporaryBranch: true,
+              })
+              .catch(() => undefined);
+          }
+          if (isServerThread || promotion !== "unavailable") {
+            await api.orchestration.dispatchCommand({
+              type: "thread.meta.update",
+              commandId: newCommandId(),
+              threadId: threadIdForSend,
+              envMode: "local",
+              branch: null,
+              worktreePath: null,
+              associatedWorktreePath: null,
+              associatedWorktreeBranch: null,
+              associatedWorktreeRef: null,
+            });
+            setStoreThreadWorkspace(threadIdForSend, {
+              envMode: "local",
+              branch: null,
+              worktreePath: null,
+              associatedWorktreePath: null,
+              associatedWorktreeBranch: null,
+              associatedWorktreeRef: null,
+            });
+          }
+          clearLocalDispatchWorktreeSetup();
+        };
+
+        const consumeWorktreeSetupResolution = async () => {
+          const action = worktreeSetupResolution?.action ?? null;
+          if (action === null || switchedToLocalCheckout) {
+            return;
+          }
+          if (action === "cancel") {
+            throw new WorktreeSetupCancelledError();
+          }
+          await applyWorkLocallySwitch();
+        };
+
+        const threadCreateModelSelection: ModelSelection = buildModelSelection(
+          selectedModelSelectionForSend.provider,
+          selectedModelSelectionForSend.model ||
+            selectedModelForSend ||
+            targetProjectDefaultModelSelectionForSend?.model ||
+            getDefaultModel(selectedModelSelectionForSend.provider) ||
+            DEFAULT_MODEL_BY_PROVIDER.codex,
+          selectedModelSelectionForSend.options,
+          selectedModelSelectionForSend.provider === "claudeAgent"
+            ? selectedModelSelectionForSend.supportsAutoMode
+            : undefined,
+          { instanceId: selectedModelSelectionForSend.instanceId },
+        );
+
+        if (isLocalDraftThread) {
+          const inheritedProjectInstructions =
+            useProjectInstructionsStore.getState().instructionsByProjectId[
+              targetProjectIdForSend
+            ] ?? "";
+          const inheritedThreadNotes = mergeProjectInstructionsIntoThreadNotes({
+            threadNotes,
+            projectInstructions: inheritedProjectInstructions,
+          });
+          promotion = await promoteThreadCreate(
+            {
+              type: "thread.create",
+              commandId: newCommandId(),
+              threadId: threadIdForSend,
+              projectId: targetProjectIdForSend,
+              title,
+              modelSelection: threadCreateModelSelection,
+              runtimeMode: nextRuntimeModeForSend,
+              interactionMode: interactionModeForSend,
+              envMode: nextThreadEnvMode,
+              branch: nextThreadBranch,
+              worktreePath: nextThreadWorktreePath,
+              workingDirectory: nextThreadWorkingDirectory,
+              associatedWorktreePath: nextAssociatedWorktreePath,
+              associatedWorktreeBranch: nextAssociatedWorktreeBranch,
+              associatedWorktreeRef: nextAssociatedWorktreeRef,
+              lastKnownPr: activeThread.lastKnownPr ?? null,
+              createdAt: messageCreatedAt,
+            },
+            api,
+          );
+          // `thread.create` does not carry notes, so seed the freshly created
+          // server thread's notepad with the inherited project instructions via a
+          // dedicated meta update. Best-effort: a failure here must not abort the turn.
+          if (inheritedThreadNotes !== threadNotes && inheritedThreadNotes.trim().length > 0) {
+            try {
+              await dispatchThreadNotes(threadIdForSend, inheritedThreadNotes);
+            } catch {}
+          }
+          const draftGoalForSend = activeThread.goal?.trim() ?? "";
+          if (draftGoalForSend.length > 0) {
+            try {
+              await dispatchThreadGoal(threadIdForSend, draftGoalForSend, {
+                startBehavior: "defer",
+              });
+            } catch {}
+          }
+          if (targetProjectKindForSend === "chat") {
+            await api.orchestration.dispatchCommand({
+              type: "project.meta.update",
+              commandId: newCommandId(),
+              projectId: targetProjectIdForSend,
+              title,
+            });
+          }
+        }
+
+        if (baseBranchForWorktree && worktreeSetupResolution) {
+          const worktreeProgressId = randomUUID();
+          const creationFlow = await runWorktreeCreationFlow({
+            progressId: worktreeProgressId,
+            subscribeToProgress: (listener) => api.git.onWorktreeSetupProgress(listener),
+            startCreation: () =>
+              createWorktreeMutation.mutateAsync({
+                cwd: targetProjectCwdForSend,
+                ref: baseBranchForWorktree,
+                newBranch: buildTemporaryWorktreeBranchName(),
+                progressId: worktreeProgressId,
+                seedDependencies: true,
+                startFromUpstream: fetchBeforeCreatingWorktree,
+                ...(worktreeCopiesLocalChanges ? { copyChangesFrom: targetProjectCwdForSend } : {}),
+              }),
+            resolution: worktreeSetupResolution,
+            onCreationStep: (stepId) => {
+              if (stepId === "copy-dependencies") worktreeCopiesDependencies = true;
+              beginLocalDispatch({
+                worktreeSetupStepId: stepId,
+                setupScriptName: worktreeSetupScriptName,
+                copyLocalChanges: worktreeCopiesLocalChanges,
+                copyDependencies: worktreeCopiesDependencies,
+              });
+            },
+            removeWorktree: (worktreePath) =>
+              api.git.removeWorktree({
+                cwd: targetProjectCwdForSend,
+                path: worktreePath,
+                force: true,
+                reclaimTemporaryBranch: true,
+              }),
+          });
+          if (creationFlow.outcome === "resolved") {
+            await consumeWorktreeSetupResolution();
+          } else {
+            const result = creationFlow.result;
+            beginLocalDispatch({
+              worktreeSetupStepId: "prepare-thread",
+              setupScriptName: worktreeSetupScriptName,
+              copyLocalChanges: worktreeCopiesLocalChanges,
+              copyDependencies: worktreeCopiesDependencies,
+            });
+            nextThreadBranch = result.worktree.branch;
+            nextThreadWorktreePath = result.worktree.path;
+            createdWorktreeForSendPath = result.worktree.path;
+            const nextAssociatedWorktree = {
+              associatedWorktreePath: result.worktree.path,
+              associatedWorktreeBranch: result.worktree.branch,
+              associatedWorktreeRef: result.worktree.ref,
+            };
+            nextAssociatedWorktreePath = nextAssociatedWorktree.associatedWorktreePath;
+            nextAssociatedWorktreeBranch = nextAssociatedWorktree.associatedWorktreeBranch;
+            nextAssociatedWorktreeRef = nextAssociatedWorktree.associatedWorktreeRef;
+            if (isServerThread || promotion !== "unavailable") {
+              await api.orchestration.dispatchCommand({
+                type: "thread.meta.update",
+                commandId: newCommandId(),
+                threadId: threadIdForSend,
+                envMode: "worktree",
+                branch: result.worktree.branch,
+                worktreePath: result.worktree.path,
+                associatedWorktreePath: nextAssociatedWorktree.associatedWorktreePath,
+                associatedWorktreeBranch: nextAssociatedWorktree.associatedWorktreeBranch,
+                associatedWorktreeRef: nextAssociatedWorktree.associatedWorktreeRef,
+              });
+              setStoreThreadWorkspace(threadIdForSend, {
+                branch: result.worktree.branch,
+                worktreePath: result.worktree.path,
+                ...nextAssociatedWorktree,
+              });
+            }
+          }
+        }
+
+        const setupScript = switchedToLocalCheckout ? null : setupScriptForWorktree;
+        if (setupScript) {
+          let shouldRunSetupScript = false;
+          if (isServerThread) {
+            shouldRunSetupScript = true;
+          } else {
+            if (promotion !== "unavailable") {
+              shouldRunSetupScript = true;
+            }
+          }
+          if (shouldRunSetupScript) {
+            beginLocalDispatch({
+              worktreeSetupStepId: "run-setup-action",
+              setupScriptName: setupScript.name,
+              copyLocalChanges: worktreeCopiesLocalChanges,
+              copyDependencies: worktreeCopiesDependencies,
+            });
+            const setupScriptOptions: Parameters<typeof runProjectScript>[1] = {
+              worktreePath: nextThreadWorktreePath,
+              rememberAsLastInvoked: false,
+              throwOnError: true,
+            };
+            if (nextThreadWorktreePath) {
+              setupScriptOptions.cwd = nextThreadWorktreePath;
+            }
+            const setupTerminal = await runProjectScript(setupScript, setupScriptOptions);
+            if (setupTerminal) {
+              const setupActivityAbortController = new AbortController();
+              const setupActivityWait = waitForSetupScriptTerminalActivity({
+                threadId: setupTerminal.threadId,
+                terminalId: setupTerminal.terminalId,
+                signal: setupActivityAbortController.signal,
+              });
+              await (
+                worktreeSetupResolution
+                  ? Promise.race([setupActivityWait, worktreeSetupResolution.promise])
+                  : setupActivityWait
+              ).finally(() => setupActivityAbortController.abort());
+            }
+          }
+        }
+        await consumeWorktreeSetupResolution();
+
+        const needsProviderHandoff =
+          isServerThread &&
+          turnNeedsProviderHandoff({
+            thread: activeThread,
+            modelSelection: dispatchSettings.modelSelection,
+          });
+        if (isServerThread) {
+          await persistThreadSettingsForNextTurn({
+            // The explicit handoff owns a provider switch; an ordinary metadata update first would erase its source and the server would reject it.
+            ...(needsProviderHandoff
+              ? {
+                  runtimeMode: dispatchSettings.runtimeMode,
+                  interactionMode: dispatchSettings.interactionMode,
+                }
+              : threadSettingsDispatchFields(dispatchSettings)),
+            threadId: threadIdForSend,
+            createdAt: messageCreatedAt,
+          });
+        }
+
+        const stagedTurnAttachments = await turnAttachmentsPromise;
+
+        if (
+          isServerThread &&
+          activeThread.settledAt != null &&
+          nextThreadEnvMode === "local" &&
+          nextThreadWorktreePath === null &&
+          nextThreadBranch !== activeThread.branch
+        ) {
+          await api.orchestration.dispatchCommand({
+            type: "thread.meta.update",
+            commandId: newCommandId(),
+            threadId: threadIdForSend,
+            envMode: "local",
+            branch: nextThreadBranch,
+            worktreePath: null,
+            associatedWorktreePath: nextAssociatedWorktreePath,
+            associatedWorktreeBranch: nextAssociatedWorktreeBranch,
+            associatedWorktreeRef: nextAssociatedWorktreeRef,
+          });
+          settledLocalBranchUpdatedForSend = true;
+          setStoreThreadWorkspace(threadIdForSend, {
+            envMode: "local",
+            branch: nextThreadBranch,
+            worktreePath: null,
+            associatedWorktreePath: nextAssociatedWorktreePath,
+            associatedWorktreeBranch: nextAssociatedWorktreeBranch,
+            associatedWorktreeRef: nextAssociatedWorktreeRef,
+          });
+        }
+        await consumeWorktreeSetupResolution();
+        if (needsProviderHandoff && prepareProviderHandoffForSend) {
+          await prepareProviderHandoffForSend(activeThread, dispatchSettings.modelSelection);
+          messageCreatedAt = createdAtAfterProviderHandoff({
+            activities: getThreadFromState(useStore.getState(), threadIdForSend)?.activities,
+            createdAt: messageCreatedAt,
+          });
+          if (activeThreadIdRef.current === threadIdForSend) {
+            setOptimisticUserMessages((messages) =>
+              messages.map((message) =>
+                message.id === messageIdForSend
+                  ? { ...message, createdAt: messageCreatedAt }
+                  : message,
+              ),
+            );
+          }
+        }
+        // Carry the expected message id so a snapshot rebuilt after an interim reset keeps the message-echo ack signal.
+        beginLocalDispatch({
+          expectedUserMessageId: messageIdForSend,
+          ...(baseBranchForWorktree && !switchedToLocalCheckout
+            ? {
+                worktreeSetupStepId: "start-session" as const,
+                setupScriptName: worktreeSetupScriptName,
+                copyLocalChanges: worktreeCopiesLocalChanges,
+                copyDependencies: worktreeCopiesDependencies,
+              }
+            : {}),
+        });
+        rememberCustomBinaryPathForDispatch({
+          threadId: threadIdForSend,
+          provider: dispatchSettings.modelSelection.provider,
+          providerInstanceId:
+            dispatchSettings.modelSelection.instanceId ?? dispatchSettings.modelSelection.provider,
+          providerOptions: dispatchSettings.providerOptions,
+        });
+        await stagedTurnAttachments.runWithDispatch(async (turnAttachments) => {
+          if (getThreadFromState(useStore.getState(), threadIdForSend)?.claudeCacheReview != null) {
+            throw new Error(
+              "Choose how to resume the held message before sending another message.",
+            );
+          }
+          attemptedTurnStart = true;
+          await dispatchOwnedComposerTurn(
+            api,
+            {
+              type: "thread.turn.start",
+              commandId: newCommandId(),
+              threadId: threadIdForSend,
+              message: {
+                messageId: messageIdForSend,
+                role: "user",
+                text: outgoingMessageText,
+                attachments: turnAttachments,
+                ...(mentionedSkillsForSend.length > 0 ? { skills: mentionedSkillsForSend } : {}),
+                ...(mentionedPluginMentionsForSend.length > 0
+                  ? { mentions: mentionedPluginMentionsForSend }
+                  : {}),
+              },
+              ...turnStartDispatchFields(dispatchSettings, dispatchMode),
+              ...(sourceProposedPlanForSend
+                ? { sourceProposedPlan: sourceProposedPlanForSend }
+                : {}),
+              createdAt: messageCreatedAt,
+            },
+            queuedChatTurn?.id,
+          );
+        });
+        turnStartSucceeded = true;
+        if (
+          shouldResumeSettledLocalThread &&
+          currentActiveGitBranchForSend !== null &&
+          nextThreadBranch === currentActiveGitBranchForSend
+        ) {
+          setSettledThreadBranchWarningDismissedThreadId(threadIdForSend);
+        }
+        armLocalDispatchAckFallback(threadIdForSend);
+        // Hold queued auto-dispatch through the steer's interrupt gap; the live session provider decides the interrupt path server-side.
+        const liveProviderForSteerGate =
+          activeThread?.session?.provider ?? selectedModelSelectionForSend.provider;
+        if (
+          dispatchMode === "steer" &&
+          !providerSupportsNativeTurnSteering(
+            liveProviderForSteerGate,
+            activeThread?.session?.supportsNativeTurnSteering,
+          )
+        ) {
+          const nextSteerGate = {
+            sawInterruptGap: false,
+            gapStartedAt: null,
+            armedActiveTurnId: activeThread?.session?.activeTurnId ?? null,
+          };
+          setQueuedSteerGate(nextSteerGate);
+          armQueuedComposerSteerGate(threadId, nextSteerGate);
+        }
+        if (sourceProposedPlanForSend) {
+          planSidebarDismissedForTurnRef.current = null;
+          setPlanSidebarOpen(true);
+        }
+        if (queuedChatTurn === null) {
+          (activeThreadIdRef.current === threadIdForSend
+            ? setRestoredQueuedSourceProposedPlan
+            : useComposerDraftStore.getState().setRestoredSourceProposedPlan)(
+            threadIdForSend,
+            null,
+          );
+        }
+      })().catch(async (err: unknown) => {
+        // The server already recorded this message; rolling back would delete the promoted thread and re-send the prompt from the composer.
+        if (
+          !turnStartSucceeded &&
+          hasServerReceivedSentMessage(
+            getThreadFromState(useStore.getState(), threadIdForSend),
+            messageIdForSend,
+          )
+        ) {
+          turnStartSucceeded = true;
+        }
+        setupCancelled = err instanceof WorktreeSetupCancelledError;
+        const turnUnsettled = attemptedTurnStart && composerTurnMayHaveBeenSent(err);
+        const canRollback = !turnStartSucceeded && !turnUnsettled;
+        await turnAttachmentsPromise.then(
+          (staged) => staged.cleanup(),
+          () => undefined,
+        );
+        if (!setupCancelled) {
+          failLocalDispatchWorktreeSetup();
+        }
+        if (canRollback) {
+          clearPendingTurnDispatch(threadIdForSend);
+        }
+        if (settledLocalBranchUpdatedForSend && canRollback) {
+          await api.orchestration
+            .dispatchCommand({
+              type: "thread.meta.update",
+              commandId: newCommandId(),
+              threadId: threadIdForSend,
+              envMode: "local",
+              branch: activeThread.branch,
+              worktreePath: null,
+              associatedWorktreePath: activeThread.associatedWorktreePath ?? null,
+              associatedWorktreeBranch: activeThread.associatedWorktreeBranch ?? null,
+              associatedWorktreeRef: activeThread.associatedWorktreeRef ?? null,
+            })
+            .then(
+              () =>
+                setStoreThreadWorkspace(threadIdForSend, {
+                  envMode: "local",
+                  branch: activeThread.branch,
+                  worktreePath: null,
+                  associatedWorktreePath: activeThread.associatedWorktreePath ?? null,
+                  associatedWorktreeBranch: activeThread.associatedWorktreeBranch ?? null,
+                  associatedWorktreeRef: activeThread.associatedWorktreeRef ?? null,
+                }),
+              () => undefined,
+            );
+        }
+        if (
+          promotion === "created" &&
+          canRollback &&
+          !baseBranchForWorktree &&
+          !hasServerReceivedSentMessage(
+            getThreadFromState(useStore.getState(), threadIdForSend),
+            messageIdForSend,
+          )
+        ) {
+          // This rollback cleans up a retryable draft promotion; do not tombstone the draft id.
+          await api.orchestration
+            .dispatchCommand({
+              type: "thread.delete",
+              commandId: newCommandId(),
+              threadId: threadIdForSend,
+            })
+            .catch(() => undefined);
+        }
+        if (createdWorktreeForSendPath && canRollback) {
+          const removed = await api.git
+            .removeWorktree({
+              cwd: targetProjectCwdForSend,
+              path: createdWorktreeForSendPath,
+              force: true,
+              reclaimTemporaryBranch: true,
+            })
+            .then(
+              () => true,
+              () => false,
+            );
+          if (removed && (isServerThread || promotion !== "unavailable")) {
+            await api.orchestration
+              .dispatchCommand({
+                type: "thread.meta.update",
+                commandId: newCommandId(),
+                threadId: threadIdForSend,
+                envMode: switchedToLocalCheckout ? "local" : "worktree",
+                branch: switchedToLocalCheckout ? null : baseBranchForWorktree,
+                worktreePath: null,
+                associatedWorktreePath: null,
+                associatedWorktreeBranch: null,
+                associatedWorktreeRef: null,
+              })
+              .then(
+                () =>
+                  setStoreThreadWorkspace(threadIdForSend, {
+                    envMode: switchedToLocalCheckout ? "local" : "worktree",
+                    branch: switchedToLocalCheckout ? null : baseBranchForWorktree,
+                    worktreePath: null,
+                    associatedWorktreePath: null,
+                    associatedWorktreeBranch: null,
+                    associatedWorktreeRef: null,
+                  }),
+                () => undefined,
+              );
+          }
+        }
+        const isFocusedSend = activeThreadIdRef.current === threadIdForSend;
+        if (queuedChatTurn !== null && !turnStartSucceeded && isFocusedSend) {
+          setOptimisticUserMessages((existing) => {
+            for (const message of existing) {
+              if (message.id === messageIdForSend) revokeUserMessagePreviewUrls(message);
+            }
+            const next = existing.filter((message) => message.id !== messageIdForSend);
+            return next.length === existing.length ? existing : next;
+          });
+        }
+        const retryDraft = useComposerDraftStore.getState().draftsByThreadId[threadIdForSend];
+        if (
+          queuedChatTurn === null &&
+          !turnStartSucceeded &&
+          (!retryDraft ||
+            (retryDraft.prompt.length === 0 &&
+              retryDraft.images.length === 0 &&
+              retryDraft.files.length === 0 &&
+              retryDraft.assistantSelections.length === 0 &&
+              retryDraft.browserAnnotations.length === 0 &&
+              retryDraft.fileComments.length === 0 &&
+              retryDraft.terminalContexts.length === 0 &&
+              retryDraft.pastedTexts.length === 0 &&
+              retryDraft.pullRequestContexts.length === 0))
+        ) {
+          if (isFocusedSend)
+            setOptimisticUserMessages((existing) => {
+              const removed = existing.filter((message) => message.id === messageIdForSend);
+              for (const message of removed) {
+                revokeUserMessagePreviewUrls(message);
+              }
+              const next = existing.filter((message) => message.id !== messageIdForSend);
+              return next.length === existing.length ? existing : next;
+            });
+          const draft = useComposerDraftStore.getState();
+          const { prompt } = content;
+          if (isFocusedSend) promptRef.current = prompt;
+          draft.setPrompt(threadIdForSend, prompt);
+          if (sourceProposedPlanForSend) {
+            const restore = isFocusedSend
+              ? setRestoredQueuedSourceProposedPlan
+              : draft.setRestoredSourceProposedPlan;
+            restore(threadIdForSend, {
+              threadId: threadIdForSend,
+              restoredPrompt: prompt,
+              sourceProposedPlan: sourceProposedPlanForSend,
+            });
+          }
+          if (isFocusedSend) {
+            setComposerCursor(collapseExpandedComposerCursor(prompt, prompt.length));
+            discardPromptHistoryNavigationForComposerMutation();
+          }
+          draft.addImages(threadIdForSend, content.images.map(cloneComposerImageAttachment));
+          draft.addFiles(threadIdForSend, content.files);
+          for (const selection of content.assistantSelections) {
+            draft.addAssistantSelection(threadIdForSend, selection);
+          }
+          draft.addBrowserAnnotations(threadIdForSend, content.browserAnnotations);
+          for (const comment of content.fileComments) {
+            draft.addFileComment(threadIdForSend, comment);
+          }
+          draft.addTerminalContexts(threadIdForSend, content.terminalContexts);
+          draft.addPastedTexts(threadIdForSend, content.pastedTexts);
+          for (const context of content.pullRequestContexts) {
+            draft.addPullRequestContext(threadIdForSend, context);
+          }
+          if (isFocusedSend) {
+            updateSelectedComposerSkills(content.skills);
+            updateSelectedComposerMentions(content.mentions);
+            setComposerTrigger(detectComposerTrigger(prompt, prompt.length));
+          } else {
+            draft.setSkills(threadIdForSend, content.skills);
+            draft.setMentions(threadIdForSend, content.mentions);
+          }
+          if (turnUnsettled) rememberRestoredComposerTurn(threadIdForSend, messageIdForSend);
+        }
+        if (!setupCancelled && !(err instanceof ProviderHandoffBackgroundTasksError)) {
+          setThreadError(
+            threadIdForSend,
+            err instanceof Error ? err.message : "Failed to send message.",
+          );
+        }
+      });
+      sendInFlightRef.current = false;
+      worktreeSetupResolutionRef.current = null;
+      if (!turnStartSucceeded) {
+        if (baseBranchForWorktree && (worktreeSetupResolution?.action ?? null) === null) {
+          scheduleFailedWorktreeSetupDispatchReset();
+        } else {
+          resetLocalDispatch();
+        }
+        if (setupCancelled) {
+          cancelQueuedComposerWorktreeHandoff(threadIdForSend, messageIdForSend);
+        }
+      }
+      return turnStartSucceeded;
+    },
+    [
+      isServerThread,
+      setStoreThreadWorkspace,
+      clearLocalDispatchWorktreeSetup,
+      createWorktreeMutation,
+      fetchBeforeCreatingWorktree,
+      beginLocalDispatch,
+      isLocalDraftThread,
+      threadNotes,
+      runProjectScript,
+      persistThreadSettingsForNextTurn,
+      rememberCustomBinaryPathForDispatch,
+      setSettledThreadBranchWarningDismissedThreadId,
+      armLocalDispatchAckFallback,
+      setQueuedSteerGate,
+      threadId,
+      planSidebarDismissedForTurnRef,
+      setPlanSidebarOpen,
+      setRestoredQueuedSourceProposedPlan,
+      failLocalDispatchWorktreeSetup,
+      setOptimisticUserMessages,
+      activeThreadIdRef,
+      promptRef,
+      setComposerCursor,
+      discardPromptHistoryNavigationForComposerMutation,
+      updateSelectedComposerSkills,
+      updateSelectedComposerMentions,
+      setComposerTrigger,
+      setThreadError,
+      sendInFlightRef,
+      worktreeSetupResolutionRef,
+      scheduleFailedWorktreeSetupDispatchReset,
+      resetLocalDispatch,
+      prepareProviderHandoffForSend,
+    ],
+  );
+  return useCallback(
+    (preparedTurn: PreparedChatTurn) =>
+      runComposerSendOnce(preparedTurn.threadIdForSend, () => execute(preparedTurn)),
+    [execute],
+  );
+}

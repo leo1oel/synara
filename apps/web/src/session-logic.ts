@@ -1,14 +1,20 @@
 import {
   type OrchestrationLatestTurn,
   type OrchestrationProposedPlanId,
+  type OrchestrationSessionStatus,
   type OrchestrationThreadActivity,
   type ProviderKind,
   type ThreadId,
   type TurnId,
 } from "@synara/contracts";
-import { PROVIDER_DESCRIPTORS } from "@synara/shared/providerMetadata";
+import { VISIBLE_PROVIDER_DESCRIPTORS } from "./betaFeatures";
 
-import { orderedActivities } from "./workLog";
+import {
+  canSessionFinishBackgroundTasks,
+  foldOutstandingBackgroundTaskIds,
+  isBackgroundTaskActivity,
+} from "@synara/shared/backgroundTasks";
+import { orderedActivities, parseTaskListTasks } from "./workLog";
 
 import type {
   ChatMessage,
@@ -26,20 +32,26 @@ export {
   type PendingUserInput,
 } from "./pendingInteractionDerivation";
 export {
+  deriveSubagentTaskEnds,
   deriveTimelineEntries,
   deriveWorkLogEntries,
   isFileChangeWorkLogEntry,
   isProviderFileEditWorkLogEntry,
   isRoutedSubagentWorkEntry,
+  isSubagentStateOnlyWorkEntry,
   omitRoutedSubagentWorkEntries,
   orderedActivities,
+  type SubagentTaskEnd,
   type TimelineEntry,
   type WorkLogAutomation,
   type WorkLogEntry,
   type WorkLogLiveActivity,
   type WorkLogLiveActivityState,
+  type WorkLogNestedToolCall,
   type WorkLogSubagent,
   type WorkLogSubagentAction,
+  type WorkLogSubagentRun,
+  type WorkLogSubagentRunMember,
   type WorkLogSynaraCreatedThread,
   type WorkLogSynaraThreadCreation,
 } from "./workLog";
@@ -50,7 +62,7 @@ export const PROVIDER_OPTIONS: Array<{
   value: ProviderPickerKind;
   label: string;
   available: boolean;
-}> = PROVIDER_DESCRIPTORS.map((descriptor) => ({
+}> = VISIBLE_PROVIDER_DESCRIPTORS.map((descriptor) => ({
   value: descriptor.kind,
   label: descriptor.displayName,
   available: descriptor.available,
@@ -84,21 +96,20 @@ export interface LatestProposedPlanState {
 function formatDuration(durationMs: number): string {
   if (!Number.isFinite(durationMs) || durationMs < 0) return "0ms";
   if (durationMs < 1_000) return `${Math.max(1, Math.round(durationMs))}ms`;
-  if (durationMs < 10_000) return `${(durationMs / 1_000).toFixed(1)}s`;
-  if (durationMs < 60_000) return `${Math.round(durationMs / 1_000)}s`;
-  const minutes = Math.floor(durationMs / 60_000);
-  const seconds = Math.round((durationMs % 60_000) / 1_000);
-  if (seconds === 0) return `${minutes}m`;
-  if (seconds === 60) return `${minutes + 1}m`;
-  return `${minutes}m ${seconds}s`;
+  if (durationMs < 9_950) return `${(durationMs / 1_000).toFixed(1)}s`;
+  if (durationMs < 59_500) return `${Math.round(durationMs / 1_000)}s`;
+  return formatClockDuration(Math.round(durationMs / 1_000) * 1_000);
 }
 
 export function formatClockDuration(durationMs: number): string {
   const elapsedSeconds = Math.max(0, Math.floor(durationMs / 1_000));
   if (elapsedSeconds < 60) return `${elapsedSeconds}s`;
 
-  const hours = Math.floor(elapsedSeconds / 3600);
-  const minutes = Math.floor((elapsedSeconds % 3600) / 60);
+  const days = Math.floor(elapsedSeconds / 86_400);
+  const hours = Math.floor((elapsedSeconds % 86_400) / 3_600);
+  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+
+  const minutes = Math.floor((elapsedSeconds % 3_600) / 60);
   const seconds = elapsedSeconds % 60;
   if (hours > 0) return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
   return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
@@ -129,6 +140,42 @@ type LatestTurnTiming = Pick<
   "turnId" | "state" | "startedAt" | "completedAt"
 >;
 type SessionActivityState = Pick<ThreadSession, "orchestrationStatus" | "activeTurnId">;
+type LatestTurnState = OrchestrationLatestTurn["state"] | null | undefined;
+
+export function isSessionOrLatestTurnRunning(
+  orchestrationStatus: OrchestrationSessionStatus | null | undefined,
+  latestTurnState: LatestTurnState,
+): boolean {
+  return orchestrationStatus === "running" || latestTurnState === "running";
+}
+
+export function isSessionOrLatestTurnStartingOrRunning(
+  orchestrationStatus: OrchestrationSessionStatus | null | undefined,
+  latestTurnState: LatestTurnState,
+): boolean {
+  return (
+    orchestrationStatus === "starting" ||
+    isSessionOrLatestTurnRunning(orchestrationStatus, latestTurnState)
+  );
+}
+
+export function isSessionOpenOrLatestTurnRunning(
+  orchestrationStatus: OrchestrationSessionStatus | null | undefined,
+  latestTurnState: LatestTurnState,
+): boolean {
+  return (
+    (orchestrationStatus != null &&
+      orchestrationStatus !== "idle" &&
+      orchestrationStatus !== "stopped") ||
+    latestTurnState === "running"
+  );
+}
+
+export function runningSessionActiveTurnId(
+  session: SessionActivityState | null | undefined,
+): TurnId | null {
+  return session?.orchestrationStatus === "running" ? (session.activeTurnId ?? null) : null;
+}
 
 export function isLatestTurnSettled(
   latestTurn: LatestTurnTiming | null,
@@ -154,14 +201,7 @@ export function hasLiveLatestTurn(
   return !isLatestTurnSettled(latestTurn, session);
 }
 
-/**
- * Pending approval / user-input requests are only actionable while the session
- * that raised them can still receive the answer. Once the session is closed or
- * errored the request is dead — status surfaces (sidebar pill, kanban column)
- * must not present the thread as awaiting action forever after a provider
- * crash. A thread with no session yet keeps the request actionable: the flag
- * can arrive ahead of the session snapshot.
- */
+/** A closed or errored session cannot receive answers; a thread with no session keeps requests actionable since the flag can arrive first. */
 export function canSessionAnswerPendingRequests(
   session: Pick<ThreadSession, "status"> | null | undefined,
 ): boolean {
@@ -171,34 +211,29 @@ export function canSessionAnswerPendingRequests(
   return session.status !== "closed" && session.status !== "error";
 }
 
-/**
- * Minimal view a session needs to expose to answer "is a turn live?": its status
- * label and its in-flight turn id. Kept structural (not `Pick<ThreadSession>`) so
- * the predicate also accepts the orchestration read-model session, whose status is
- * a wider union and whose `activeTurnId` is `TurnId | null` rather than
- * `TurnId | undefined`. Both shapes satisfy this.
- */
+/** Only a stop or exit ends the runtime: a failed turn reports error while the runtime and background subagents keep going. */
+export function isSessionRuntimeRetired(
+  status: OrchestrationSessionStatus | null | undefined,
+): boolean {
+  return status === "stopped";
+}
+
+export function isSessionAliveForSubagents(
+  status: OrchestrationSessionStatus | null | undefined,
+): boolean {
+  return status != null && !isSessionRuntimeRetired(status);
+}
+
+/** Structural, not Pick<ThreadSession>, so the orchestration read-model session (wider status union, activeTurnId TurnId | null) also fits. */
 type RunningTurnSessionView = {
   status: string;
   activeTurnId?: TurnId | null | undefined;
 };
 
-/**
- * A session is actively running a turn: it reports the `running` status and still
- * has an in-flight `activeTurnId`. This is the single rule for "there is live work
- * on this session right now" during read-model reconciliation. Thread lifecycle
- * cleanup is server-owned and intentionally does not use this predicate as a UI
- * gate.
- */
 export function isSessionRunningTurn<T extends RunningTurnSessionView>(
   session: T | null | undefined,
 ): session is T & { activeTurnId: TurnId } {
   return session != null && session.status === "running" && session.activeTurnId != null;
-}
-
-/** Thread-level form of {@link isSessionRunningTurn}: true while the thread's session has an in-flight turn. */
-export function isThreadRunningTurn(thread: Pick<Thread, "session">): boolean {
-  return isSessionRunningTurn(thread.session);
 }
 
 export function deriveActiveWorkStartedAt(
@@ -206,8 +241,7 @@ export function deriveActiveWorkStartedAt(
   session: SessionActivityState | null,
   sendStartedAt: string | null,
 ): string | null {
-  const runningTurnId =
-    session?.orchestrationStatus === "running" ? (session.activeTurnId ?? null) : null;
+  const runningTurnId = runningSessionActiveTurnId(session);
   if (runningTurnId !== null && runningTurnId === latestTurn?.turnId) {
     return latestTurn?.startedAt ?? sendStartedAt;
   }
@@ -225,33 +259,8 @@ function toActiveTaskListState(activity: OrchestrationThreadActivity): ActiveTas
     activity.payload && typeof activity.payload === "object"
       ? (activity.payload as Record<string, unknown>)
       : null;
-  const rawTasks = payload?.tasks;
-  if (!Array.isArray(rawTasks)) {
-    return null;
-  }
-  const tasks = rawTasks
-    .map((entry) => {
-      if (!entry || typeof entry !== "object") return null;
-      const record = entry as Record<string, unknown>;
-      if (typeof record.task !== "string") {
-        return null;
-      }
-      const status =
-        record.status === "completed" || record.status === "inProgress" ? record.status : "pending";
-      return {
-        task: record.task,
-        status,
-      };
-    })
-    .filter(
-      (
-        task,
-      ): task is {
-        task: string;
-        status: "pending" | "inProgress" | "completed";
-      } => task !== null,
-    );
-  if (rawTasks.length > 0 && tasks.length === 0) {
+  const tasks = parseTaskListTasks(payload);
+  if (!tasks) {
     return null;
   }
   return {
@@ -283,9 +292,6 @@ export function deriveActiveTaskListState(
     return currentTurnTaskList.tasks.length > 0 ? currentTurnTaskList : null;
   }
 
-  // Task lists describe work state beyond the lifetime of one provider turn. Keep the
-  // latest unfinished list visible after completion, abort, reload, and follow-up turns
-  // until the provider completes every task or sends an explicit empty snapshot.
   const latestPriorTaskList =
     allTaskListActivities.map(toActiveTaskListState).findLast((taskList) => taskList !== null) ??
     null;
@@ -302,13 +308,29 @@ export function deriveActiveTaskListState(
     : null;
 }
 
-// Counts still-running background work for the active turn so compact UI can surface agent activity.
-export function deriveActiveBackgroundTasksState(
+interface FoldedActiveTask {
+  taskType?: string | undefined;
+  isBackgrounded: boolean;
+  toolUseId?: string | undefined;
+  subagentType?: string | undefined;
+  workflowTaskId?: string | undefined;
+  turnId?: TurnId | null | undefined;
+}
+
+function taskPayloadString(
+  payload: Record<string, unknown> | null,
+  key: "taskType" | "toolUseId" | "subagentType" | "workflowTaskId",
+): string | undefined {
+  const value = payload?.[key];
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function foldActiveTasks(
   activities: ReadonlyArray<OrchestrationThreadActivity>,
   latestTurnId: TurnId | undefined,
-): ActiveBackgroundTasksState | null {
+): Map<string, FoldedActiveTask> {
   const ordered = orderedActivities(activities);
-  const activeTasks = new Map<string, { taskType?: string | undefined }>();
+  const activeTasks = new Map<string, FoldedActiveTask>();
 
   for (const activity of ordered) {
     if (
@@ -355,18 +377,46 @@ export function deriveActiveBackgroundTasksState(
         status === "paused"
       ) {
         activeTasks.delete(taskId);
+        continue;
+      }
+      const previous = activeTasks.get(taskId);
+      const isBackgrounded =
+        payload && typeof payload.isBackgrounded === "boolean"
+          ? payload.isBackgrounded
+          : (previous?.isBackgrounded ?? false);
+      const inTurn = !latestTurnId || !activity.turnId || activity.turnId === latestTurnId;
+      if (previous !== undefined || (isBackgrounded && inTurn)) {
+        activeTasks.set(taskId, {
+          ...previous,
+          isBackgrounded,
+          toolUseId: previous?.toolUseId ?? taskPayloadString(payload, "toolUseId"),
+          workflowTaskId: previous?.workflowTaskId ?? taskPayloadString(payload, "workflowTaskId"),
+          turnId: previous?.turnId ?? activity.turnId ?? null,
+        });
       }
       continue;
     }
 
     const previous = activeTasks.get(taskId);
-    const taskType = payload && typeof payload.taskType === "string" ? payload.taskType : undefined;
     activeTasks.set(taskId, {
-      taskType: taskType ?? previous?.taskType,
+      ...previous,
+      taskType: taskPayloadString(payload, "taskType") ?? previous?.taskType,
+      isBackgrounded: previous?.isBackgrounded ?? false,
+      toolUseId: previous?.toolUseId ?? taskPayloadString(payload, "toolUseId"),
+      subagentType: previous?.subagentType ?? taskPayloadString(payload, "subagentType"),
+      workflowTaskId: previous?.workflowTaskId ?? taskPayloadString(payload, "workflowTaskId"),
+      turnId: previous?.turnId ?? activity.turnId ?? null,
     });
   }
 
-  const activeTaskIds = [...activeTasks.entries()]
+  return activeTasks;
+}
+
+export function deriveActiveBackgroundTasksState(
+  activities: ReadonlyArray<OrchestrationThreadActivity>,
+  latestTurnId: TurnId | undefined,
+): ActiveBackgroundTasksState | null {
+  const activeTaskIds = [...foldActiveTasks(activities, latestTurnId).entries()]
     .filter(([, task]) => task.taskType !== "plan")
     .map(([taskId]) => taskId);
   return activeTaskIds.length > 0
@@ -374,8 +424,142 @@ export function deriveActiveBackgroundTasksState(
     : null;
 }
 
-// Keeps the UI "working" while the provider still has visible assistant text or
-// background-task updates to finish for the latest turn.
+/** Stale isBackgrounded rows from older turns or a dead session must not pin the thread, so return null without a latest turn or live session. */
+export function derivePendingBackgroundWork(input: {
+  activities: ReadonlyArray<OrchestrationThreadActivity>;
+  latestTurn: Pick<OrchestrationLatestTurn, "turnId"> | null | undefined;
+  session: Pick<ThreadSession, "orchestrationStatus"> | null | undefined;
+}): { count: number; taskIds: string[] } | null {
+  const latestTurnId = input.latestTurn?.turnId;
+  if (!latestTurnId) {
+    return null;
+  }
+  const sessionStatus = input.session?.orchestrationStatus;
+  if (sessionStatus === undefined || sessionStatus === "stopped" || sessionStatus === "error") {
+    return null;
+  }
+  const taskIds = [...foldActiveTasks(input.activities, latestTurnId).entries()]
+    .filter(([, task]) => task.isBackgrounded)
+    .map(([taskId]) => taskId);
+  return taskIds.length > 0 ? { count: taskIds.length, taskIds } : null;
+}
+
+export const isBackgroundWorkActivity = isBackgroundTaskActivity;
+
+export function deriveOutstandingBackgroundTaskIds(
+  activities: ReadonlyArray<OrchestrationThreadActivity>,
+): string[] {
+  return foldOutstandingBackgroundTaskIds(orderedActivities(activities));
+}
+
+export function countOutstandingBackgroundWork(input: {
+  activities: ReadonlyArray<OrchestrationThreadActivity>;
+  session: Pick<ThreadSession, "orchestrationStatus"> | null | undefined;
+}): number {
+  if (!canSessionFinishBackgroundTasks(input.session?.orchestrationStatus)) {
+    return 0;
+  }
+  return deriveOutstandingBackgroundTaskIds(input.activities).length;
+}
+
+export interface RunningSubagentTask {
+  taskId: string;
+  toolUseId: string | null;
+  resumed: boolean;
+}
+
+export interface RunningSubagentTasks {
+  running: ReadonlyArray<RunningSubagentTask>;
+  trackedKeys: ReadonlySet<string>;
+}
+
+export const NO_RUNNING_SUBAGENT_TASKS: RunningSubagentTasks = Object.freeze({
+  running: Object.freeze([]),
+  trackedKeys: new Set<string>(),
+});
+
+function isAgentTask(task: {
+  taskType?: string | undefined;
+  toolUseId?: string | undefined;
+  subagentType?: string | undefined;
+  workflowTaskId?: string | undefined;
+}): boolean {
+  if (task.workflowTaskId) return false;
+  if (task.taskType === "subagent") return true;
+  return (
+    task.toolUseId !== undefined &&
+    (task.taskType === "local_agent" || task.subagentType !== undefined)
+  );
+}
+
+/** A task with no spawning call counts only in the live turn: those adapters drop it next turn without reporting an end. */
+export function deriveRunningSubagentTasks(input: {
+  activities: ReadonlyArray<OrchestrationThreadActivity>;
+  liveTurnId: TurnId | null;
+  sessionStatus: OrchestrationSessionStatus | null | undefined;
+}): RunningSubagentTasks {
+  if (!isSessionAliveForSubagents(input.sessionStatus)) {
+    return NO_RUNNING_SUBAGENT_TASKS;
+  }
+  const trackedKeys = new Set<string>();
+  const keyByTaskId = new Map<string, string>();
+  const endedKeys = new Set<string>();
+  const resumedKeys = new Set<string>();
+  for (const activity of orderedActivities(input.activities)) {
+    const payload =
+      activity.payload && typeof activity.payload === "object"
+        ? (activity.payload as Record<string, unknown>)
+        : null;
+    const taskId = typeof payload?.taskId === "string" ? payload.taskId : null;
+    if (!taskId) continue;
+    if (activity.kind === "task.started") {
+      const task = {
+        taskType: taskPayloadString(payload, "taskType"),
+        toolUseId: taskPayloadString(payload, "toolUseId"),
+        subagentType: taskPayloadString(payload, "subagentType"),
+        workflowTaskId: taskPayloadString(payload, "workflowTaskId"),
+      };
+      if (!isAgentTask(task)) continue;
+      const key = task.toolUseId ?? taskId;
+      trackedKeys.add(key);
+      keyByTaskId.set(taskId, key);
+      if (endedKeys.has(key)) resumedKeys.add(key);
+      continue;
+    }
+    const status = typeof payload?.status === "string" ? payload.status : undefined;
+    const ended =
+      activity.kind === "task.completed" ||
+      (activity.kind === "task.updated" &&
+        (status === "completed" || status === "failed" || status === "killed"));
+    const key = keyByTaskId.get(taskId);
+    if (ended && key !== undefined) {
+      endedKeys.add(key);
+      resumedKeys.delete(key);
+    }
+  }
+  if (trackedKeys.size === 0) {
+    return NO_RUNNING_SUBAGENT_TASKS;
+  }
+  const running = new Map<string, RunningSubagentTask>();
+  for (const [taskId, task] of foldActiveTasks(input.activities, undefined)) {
+    if (!isAgentTask(task)) continue;
+    const counts =
+      task.toolUseId !== undefined ||
+      task.isBackgrounded ||
+      (input.liveTurnId !== null && task.turnId === input.liveTurnId);
+    if (!counts) continue;
+    const key = task.toolUseId ?? taskId;
+    if (!running.has(key)) {
+      running.set(key, {
+        taskId,
+        toolUseId: task.toolUseId ?? null,
+        resumed: resumedKeys.has(key),
+      });
+    }
+  }
+  return { running: [...running.values()], trackedKeys };
+}
+
 export function hasLiveTurnTailWork(input: {
   latestTurn: Pick<OrchestrationLatestTurn, "turnId" | "completedAt"> | null;
   messages: ReadonlyArray<Pick<ChatMessage, "role" | "streaming" | "turnId">>;
@@ -392,8 +576,6 @@ export function hasLiveTurnTailWork(input: {
       message.role === "assistant" && message.turnId === latestTurnId && message.streaming,
   );
   if (hasStreamingAssistantText) {
-    // Once the turn is terminal, a stale `streaming` flag should not keep the
-    // stop button/timer alive indefinitely.
     return input.latestTurn?.completedAt == null;
   }
 
@@ -409,6 +591,37 @@ export function hasLiveTurnTailWork(input: {
   }
 
   return false;
+}
+
+export interface LatestTurnLiveness {
+  /** A completed turn whose background work still runs is not settled. */
+  settled: boolean;
+  live: boolean;
+  activeTurnId: TurnId | null;
+  workStartedAt: string | null;
+}
+
+export function deriveLatestTurnLiveness(
+  input: Pick<Thread, "latestTurn" | "session" | "activities"> & {
+    messages: ReadonlyArray<Pick<ChatMessage, "role" | "streaming" | "turnId">>;
+  },
+): LatestTurnLiveness {
+  const { latestTurn, session } = input;
+  const hasLiveTail = hasLiveTurnTailWork(input);
+  const settled = isLatestTurnSettled(latestTurn, session) && !hasLiveTail;
+  const running = derivePhase(session) === "running";
+  return {
+    settled,
+    // isLatestTurnSettled treats a missing turn as unsettled, so only a started turn is live.
+    live: Boolean(latestTurn?.startedAt) && !settled,
+    // Claude clears the session's turn on every terminal event, so the latest turn stands in for it.
+    activeTurnId: settled ? null : (session?.activeTurnId ?? latestTurn?.turnId ?? null),
+    workStartedAt: hasLiveTail
+      ? (latestTurn?.startedAt ?? null)
+      : running
+        ? deriveActiveWorkStartedAt(latestTurn, session, null)
+        : null,
+  };
 }
 
 export function findLatestProposedPlan(

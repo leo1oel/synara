@@ -1,0 +1,201 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  isRunningChatForQuit,
+  listRunningChatsForQuit,
+  runningChatsQuitCopy,
+  stopRunningChatsForQuit,
+} from "./runningChatsQuitConfirmation";
+
+describe("running chats quit confirmation", () => {
+  it("treats running, connecting, and live-tail chats as in progress", () => {
+    expect(isRunningChatForQuit({ session: { status: "running" } })).toBe(true);
+    expect(isRunningChatForQuit({ session: { status: "connecting" } })).toBe(true);
+    expect(isRunningChatForQuit({ hasLiveTailWork: true, session: { status: "ready" } })).toBe(
+      true,
+    );
+    expect(isRunningChatForQuit({ session: { status: "ready" } })).toBe(false);
+    expect(isRunningChatForQuit({ session: null })).toBe(false);
+  });
+
+  it("counts a settled chat that still owns background work as in progress", () => {
+    expect(
+      isRunningChatForQuit({
+        pendingBackgroundWorkCount: 1,
+        hasLiveTailWork: false,
+        session: { status: "ready" },
+      }),
+    ).toBe(true);
+    expect(
+      isRunningChatForQuit({
+        pendingBackgroundWorkCount: 0,
+        hasLiveTailWork: false,
+        session: { status: "ready" },
+      }),
+    ).toBe(false);
+  });
+
+  it("deduplicates active chats and distinguishes background-only tasks", () => {
+    const running = { id: "a", title: "Running", session: { status: "running" } };
+    const background = { id: "b", title: "Background", pendingBackgroundWorkCount: 1 };
+    const chats = listRunningChatsForQuit([running, running, background]);
+
+    expect(chats).toEqual([
+      { id: "b", title: "Background", backgroundOnly: true },
+      { id: "a", title: "Running" },
+    ]);
+    expect(runningChatsQuitCopy(chats).resumeLabel).not.toBeNull();
+    expect(runningChatsQuitCopy(chats).backgroundWarning).not.toBeNull();
+    expect(runningChatsQuitCopy(chats.slice(0, 1)).resumeLabel).toBeNull();
+  });
+
+  it("interrupts running chats without waiting for them to settle", async () => {
+    const interrupted: string[] = [];
+    let settleInterrupt: (() => void) | undefined;
+    const hanging = new Promise<void>((resolve) => {
+      settleInterrupt = resolve;
+    });
+
+    const stopping = stopRunningChatsForQuit({
+      chats: [{ id: "a" }, { id: "b" }],
+      dispatchInterrupt: async (threadId) => {
+        interrupted.push(threadId);
+        if (threadId === "b") {
+          await hanging;
+        }
+      },
+    });
+
+    expect(interrupted).toEqual(["a", "b"]);
+    settleInterrupt?.();
+    await stopping;
+  });
+
+  it("still returns if interrupt dispatch fails", async () => {
+    await expect(
+      stopRunningChatsForQuit({
+        chats: [{ id: "a" }],
+        dispatchInterrupt: async () => {
+          throw new Error("rpc failed");
+        },
+      }),
+    ).resolves.toEqual({ quitRecorded: false });
+  });
+
+  it("lets the server record the quit and own the interrupts", async () => {
+    const prepared: ReadonlyArray<string>[] = [];
+    const interrupted: string[] = [];
+
+    await expect(
+      stopRunningChatsForQuit({
+        chats: [{ id: "a" }, { id: "b" }],
+        dispatchInterrupt: (threadId) => {
+          interrupted.push(threadId);
+        },
+        record: {
+          prepare: async (threadIds) => {
+            prepared.push(threadIds);
+          },
+        },
+      }),
+    ).resolves.toEqual({ quitRecorded: true });
+
+    expect(prepared).toEqual([["a", "b"]]);
+    expect(interrupted).toEqual([]);
+  });
+
+  it("falls back to plain interrupts when recording fails", async () => {
+    const interrupted: string[] = [];
+
+    await expect(
+      stopRunningChatsForQuit({
+        chats: [{ id: "a" }],
+        dispatchInterrupt: (threadId) => {
+          interrupted.push(threadId);
+        },
+        record: {
+          prepare: async () => {
+            throw new Error("rpc failed");
+          },
+        },
+      }),
+    ).resolves.toEqual({ quitRecorded: false });
+
+    expect(interrupted).toEqual(["a"]);
+  });
+
+  it("falls back to plain interrupts when recording does not ack in time, without waiting on them", async () => {
+    const interrupted: string[] = [];
+
+    await expect(
+      stopRunningChatsForQuit({
+        chats: [{ id: "a" }],
+        dispatchInterrupt: (threadId) => {
+          interrupted.push(threadId);
+          return new Promise(() => {});
+        },
+        record: {
+          prepare: () => new Promise(() => {}),
+          timeoutMs: 5,
+        },
+      }),
+    ).resolves.toEqual({ quitRecorded: false });
+
+    expect(interrupted).toEqual(["a"]);
+  });
+
+  it("does not issue a user Stop when a resume write completes late", async () => {
+    const interrupted: string[] = [];
+    let finishPrepare!: () => void;
+    const prepare = new Promise<void>((resolve) => {
+      finishPrepare = resolve;
+    });
+
+    await expect(
+      stopRunningChatsForQuit({
+        chats: [{ id: "a" }],
+        dispatchInterrupt: (threadId) => {
+          interrupted.push(threadId);
+        },
+        record: {
+          resume: true,
+          prepare: () => prepare,
+          timeoutMs: 5,
+        },
+      }),
+    ).resolves.toEqual({ quitRecorded: false });
+
+    expect(interrupted).toEqual([]);
+    finishPrepare();
+    await prepare;
+    await Promise.resolve();
+    expect(interrupted).toEqual([]);
+  });
+
+  it("survives an interrupt dispatcher that throws synchronously", async () => {
+    await expect(
+      stopRunningChatsForQuit({
+        chats: [{ id: "a" }],
+        dispatchInterrupt: () => {
+          throw new Error("sync failure");
+        },
+      }),
+    ).resolves.toEqual({ quitRecorded: false });
+  });
+
+  it("skips recording entirely when there is nothing running", async () => {
+    let prepared = false;
+    await expect(
+      stopRunningChatsForQuit({
+        chats: [],
+        dispatchInterrupt: () => {},
+        record: {
+          prepare: async () => {
+            prepared = true;
+          },
+        },
+      }),
+    ).resolves.toEqual({ quitRecorded: false });
+    expect(prepared).toBe(false);
+  });
+});

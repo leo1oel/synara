@@ -29,12 +29,6 @@ export const throwIfAborted = (signal?: AbortSignal): void => {
   if (signal?.aborted) throw abortReason(signal);
 };
 
-/**
- * Waits for an Electron operation to drain after cancellation. The public tool
- * call is raced at the host boundary, so callers still receive cancellation
- * immediately, while the per-tab lock remains held until Chromium has stopped
- * touching the shared renderer.
- */
 export const drainOnAbort = async <T>(
   operation: Promise<T>,
   signal?: AbortSignal,
@@ -52,9 +46,7 @@ export const drainOnAbort = async <T>(
         () => undefined,
         () => undefined,
       );
-    } catch {
-      // Cancellation cleanup is best-effort; the original operation is still drained.
-    }
+    } catch {}
   };
   signal.addEventListener("abort", handleAbort, { once: true });
   try {
@@ -66,9 +58,6 @@ export const drainOnAbort = async <T>(
     throw error;
   } finally {
     signal.removeEventListener("abort", handleAbort);
-    // A mutating command's compensating stop/release is part of draining the
-    // operation. Keep the internal tab lock until Chromium has acknowledged it,
-    // while the host's public abort race still rejects immediately.
     if (abortCleanup) await abortCleanup;
   }
 };
@@ -125,28 +114,31 @@ export const sendCdpCommand = async <Result = unknown>(
   ensureCdpAttached(runtime.webContents);
   try {
     const operation = runtime.webContents.debugger.sendCommand(method, params) as Promise<Result>;
-    return await drainOnAbort(
-      operation,
-      signal,
-      method === "Runtime.evaluate" || method === "Runtime.callFunctionOn"
-        ? () => {
-            if (runtime.webContents.isDestroyed() || !runtime.webContents.debugger.isAttached())
+    const terminatesJavaScript =
+      method === "Runtime.evaluate" || method === "Runtime.callFunctionOn";
+    const onAbort =
+      errorContext.onAbort || terminatesJavaScript
+        ? async () => {
+            await errorContext.onAbort?.();
+            if (
+              !terminatesJavaScript ||
+              runtime.webContents.isDestroyed() ||
+              !runtime.webContents.debugger.isAttached()
+            ) {
               return;
-            return runtime.webContents.debugger.sendCommand("Runtime.terminateExecution").then(
+            }
+            await runtime.webContents.debugger.sendCommand("Runtime.terminateExecution").then(
               () => undefined,
               () => undefined,
             );
           }
-        : errorContext.onAbort,
-    );
+        : undefined;
+    return await drainOnAbort(operation, signal, onAbort);
   } catch (error) {
     if (signal?.aborted) throw abortReason(signal);
     if (error instanceof BrowserAutomationHostError) throw error;
     if (errorContext.effectMayHaveCommitted) {
-      // Chromium accepted the command before the transport failure. Reissuing
-      // an arbitrary page function/evaluation could double-submit, double-click
-      // or duplicate another irreversible effect. Force observation and a new
-      // intention instead of presenting the failure as safely retryable.
+      // Chromium may have accepted the command before the transport failed; reissuing could double-submit, so force a new observation.
       browserHostError({ code: "BrowserAmbiguousResult", tabId: runtime.tabId as BrowserTabId });
     }
     browserHostError({
@@ -201,6 +193,7 @@ export const callFunctionOn = async <Result = unknown>(
     readonly returnByValue?: boolean | undefined;
     readonly arguments?: readonly unknown[] | undefined;
     readonly effectMayHaveCommitted?: boolean | undefined;
+    readonly onAbort?: (() => void | Promise<void>) | undefined;
     readonly signal?: AbortSignal | undefined;
   } = {},
 ): Promise<CdpRemoteObject & { readonly value?: Result }> => {
@@ -217,9 +210,8 @@ export const callFunctionOn = async <Result = unknown>(
     },
     options.signal,
     {
-      // callFunctionOn executes caller-supplied JavaScript. Default to the safe
-      // classification; observation-only callers can explicitly opt out.
       effectMayHaveCommitted: options.effectMayHaveCommitted ?? true,
+      onAbort: options.onAbort,
     },
   );
   throwIfAborted(options.signal);
@@ -253,8 +245,7 @@ export const observePage = async (
       { signal },
     ),
   ]);
-  // Promise.all would reject on the first aborted command and release the tab
-  // lock while its sibling CDP command was still running. Always drain both.
+  // Promise.all would reject on the first abort and free the tab lock while the sibling CDP command still runs.
   if (layoutResult.status === "rejected") throw layoutResult.reason;
   if (pageResult.status === "rejected") throw pageResult.reason;
   const layout = layoutResult.value;

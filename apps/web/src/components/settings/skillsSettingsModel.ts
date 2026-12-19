@@ -3,6 +3,7 @@
 // Layer: Settings UI logic
 // Exports: origin metadata, canonical skill grouping, and section ordering helpers.
 
+import { t } from "~/i18n";
 import type { ProviderKind, ProviderSkillDescriptor } from "@synara/contracts";
 import { PROVIDER_DISPLAY_NAMES } from "@synara/contracts";
 import { DEFAULT_PROVIDER_ORDER } from "~/providerOrdering";
@@ -21,7 +22,7 @@ export interface SettingsSkillSource {
 export interface SettingsSkillGroup {
   readonly key: string;
   readonly displayName: string;
-  readonly description: string;
+  readonly description?: string;
   readonly primarySkill: ProviderSkillDescriptor;
   readonly providers: ReadonlyArray<ProviderKind>;
   readonly sources: ReadonlyArray<SettingsSkillSource>;
@@ -37,41 +38,49 @@ export interface SettingsSkillSection {
 const SHARED_SKILLS_SECTION = "shared";
 const PERSONAL_ORIGIN = "personal";
 export const ORIGIN_SECTION_ORDER = [
+  "bundled",
   "synara",
   "codex",
   "claude",
   "cursor",
   "antigravity",
   "grok",
+  "factory",
   "droid",
-  "kilo",
   "opencode",
   "pi",
+  "devin",
+  "omp",
   "agents",
   "project",
 ] as const;
 export function skillOriginInfo(scope: string | undefined): SkillOriginInfo {
   switch (scope) {
+    case "bundled":
+      return { label: t("lattice:includedWithLattice"), provider: null };
     case "synara":
-      return { label: "Synara", provider: null };
+      return { label: t("lattice:installedByYou"), provider: null };
     case "codex":
       return { label: PROVIDER_DISPLAY_NAMES.codex, provider: "codex" };
     case "claude":
       return { label: PROVIDER_DISPLAY_NAMES.claudeAgent, provider: "claudeAgent" };
     case "cursor":
       return { label: PROVIDER_DISPLAY_NAMES.cursor, provider: "cursor" };
+    case "devin":
+      return { label: PROVIDER_DISPLAY_NAMES.devin, provider: "devin" };
     case "antigravity":
       return { label: PROVIDER_DISPLAY_NAMES.antigravity, provider: "antigravity" };
     case "grok":
       return { label: PROVIDER_DISPLAY_NAMES.grok, provider: "grok" };
+    case "factory":
     case "droid":
       return { label: PROVIDER_DISPLAY_NAMES.droid, provider: "droid" };
-    case "kilo":
-      return { label: PROVIDER_DISPLAY_NAMES.kilo, provider: "kilo" };
     case "opencode":
       return { label: PROVIDER_DISPLAY_NAMES.opencode, provider: "opencode" };
     case "pi":
       return { label: PROVIDER_DISPLAY_NAMES.pi, provider: "pi" };
+    case "omp":
+      return { label: PROVIDER_DISPLAY_NAMES.omp, provider: "omp" };
     case "agents":
       return { label: "Shared (.agents)", provider: null };
     case "project":
@@ -114,10 +123,13 @@ function sourceSortKey(source: SettingsSkillSource): string {
 }
 
 function sectionTitle(section: string): string {
-  if (section === SHARED_SKILLS_SECTION) {
-    return "Shared skills";
+  if (section === "bundled") {
+    return t("lattice:includedWithLattice");
   }
-  return `From ${skillOriginInfo(section).label}`;
+  if (section === SHARED_SKILLS_SECTION || section === "synara") {
+    return section === "synara" ? t("lattice:installedByYou") : t("lattice:sharedAcrossAgents");
+  }
+  return skillOriginInfo(section).label;
 }
 
 function sectionRank(section: string): number {
@@ -127,8 +139,6 @@ function sectionRank(section: string): number {
   return originRank(section);
 }
 
-// Creates one canonical row per normalized skill name. Duplicate provider copies
-// stay visible as sources instead of letting the first origin hide the rest.
 export function buildSettingsSkillGroups(
   skills: ReadonlyArray<ProviderSkillDescriptor>,
 ): SettingsSkillGroup[] {
@@ -158,14 +168,16 @@ export function buildSettingsSkillGroups(
           .flatMap((source) => providersForSkillOrigin(source.origin))
           .filter((provider, index, all) => all.indexOf(provider) === index),
       );
+      const sourceLabels = new Set(sources.map((source) => source.originInfo.label));
       const section =
-        sources.length > 1 ? SHARED_SKILLS_SECTION : (sources[0]?.origin ?? PERSONAL_ORIGIN);
-      const description =
-        primarySkill.interface?.shortDescription ?? primarySkill.description ?? "No description.";
+        sourceLabels.size > 1 ? SHARED_SKILLS_SECTION : (sources[0]?.origin ?? PERSONAL_ORIGIN);
+      const description = (
+        primarySkill.interface?.shortDescription ?? primarySkill.description
+      )?.trim();
       return {
         key,
         displayName: skillDisplayName(primarySkill),
-        description,
+        ...(description ? { description } : {}),
         primarySkill,
         providers,
         sources,
@@ -173,14 +185,14 @@ export function buildSettingsSkillGroups(
       } satisfies SettingsSkillGroup;
     })
     .filter((group): group is SettingsSkillGroup => group !== null)
-    .sort((left, right) => left.displayName.localeCompare(right.displayName));
+    .toSorted((left, right) => left.displayName.localeCompare(right.displayName));
 }
 
-export function buildSettingsSkillSections(
-  skills: ReadonlyArray<ProviderSkillDescriptor>,
+export function groupSettingsSkillsBySection(
+  groups: ReadonlyArray<SettingsSkillGroup>,
 ): SettingsSkillSection[] {
   const sections = new Map<string, SettingsSkillGroup[]>();
-  for (const group of buildSettingsSkillGroups(skills)) {
+  for (const group of groups) {
     sections.set(group.section, [...(sections.get(group.section) ?? []), group]);
   }
 
@@ -190,5 +202,14 @@ export function buildSettingsSkillSections(
       title: sectionTitle(key),
       groups,
     }))
-    .sort((left, right) => sectionRank(left.key) - sectionRank(right.key));
+    .toSorted((left, right) => sectionRank(left.key) - sectionRank(right.key));
 }
+
+export function buildSettingsSkillSections(
+  skills: ReadonlyArray<ProviderSkillDescriptor>,
+): SettingsSkillSection[] {
+  return groupSettingsSkillsBySection(buildSettingsSkillGroups(skills));
+}
+
+/** Upstream-compatible name for callers that already built the canonical groups. */
+export const buildSettingsSkillSectionsFromGroups = groupSettingsSkillsBySection;

@@ -1,7 +1,3 @@
-// FILE: outboundHttpPolicy.ts
-// Purpose: Defines runtime-neutral outbound URL, address, redirect, and JSON safety policy.
-// Layer: Shared security policy used by server and desktop transports
-
 import * as Net from "node:net";
 
 export type OutboundPolicyErrorCode =
@@ -22,6 +18,12 @@ export class OutboundPolicyError extends Error {
 }
 
 const blockedAddresses = new Net.BlockList();
+const ipv4MappedAddresses = new Net.BlockList();
+ipv4MappedAddresses.addSubnet("0.0.0.0", 0, "ipv4");
+
+// RFC 2544 range: fake-ip DNS modes (Clash/Mihomo, Surge) answer lookups from it and the issuing proxy intercepts the connection.
+const benchmarkAddresses = new Net.BlockList();
+benchmarkAddresses.addSubnet("198.18.0.0", 15, "ipv4");
 
 for (const [network, prefix] of [
   ["0.0.0.0", 8],
@@ -62,7 +64,7 @@ export function isPublicIpAddress(address: string): boolean {
     return !blockedAddresses.check(address, "ipv4");
   }
   if (family === 6) {
-    if (address.toLowerCase().startsWith("::ffff:")) return false;
+    if (ipv4MappedAddresses.check(address, "ipv6")) return false;
     return !blockedAddresses.check(address, "ipv6");
   }
   return false;
@@ -77,17 +79,52 @@ export function assertPublicIpAddress(address: string): void {
   }
 }
 
-export function normalizeOutboundOrigin(value: string | URL): string {
+export function assertExactLoopbackIpAddress(address: string, allowIpv4Subnet = false): void {
+  if (
+    address !== "127.0.0.1" &&
+    address.toLowerCase() !== "::1" &&
+    !(allowIpv4Subnet && Net.isIP(address) === 4 && address.startsWith("127."))
+  ) {
+    throw new OutboundPolicyError(
+      "private-address",
+      "Outbound loopback destination resolved to a non-loopback address.",
+    );
+  }
+}
+
+/** Stays on the shared blocklist; callers pinned to hard-coded origins can opt in per request since only the fake-ip proxy listens there. */
+export function isBenchmarkIpAddress(address: string): boolean {
+  return Net.isIP(address) === 4 && benchmarkAddresses.check(address, "ipv4");
+}
+
+function isExactLoopbackHostname(hostname: string, allowIpv4Subnet = false): boolean {
+  return (
+    hostname === "localhost" ||
+    hostname === "127.0.0.1" ||
+    hostname === "[::1]" ||
+    (allowIpv4Subnet && Net.isIP(hostname) === 4 && hostname.startsWith("127."))
+  );
+}
+
+export function normalizeOutboundOrigin(
+  value: string | URL,
+  options: { readonly allowLoopbackHttp?: boolean | "ipv4-subnet" } = {},
+): string {
   let url: URL;
   try {
     url = value instanceof URL ? value : new URL(value);
   } catch {
     throw new OutboundPolicyError("invalid-url", "Outbound destination is not a valid URL.");
   }
-  if (url.protocol !== "https:" || url.username || url.password) {
+  const allowedProtocol =
+    url.protocol === "https:" ||
+    (Boolean(options.allowLoopbackHttp) &&
+      url.protocol === "http:" &&
+      isExactLoopbackHostname(url.hostname, options.allowLoopbackHttp === "ipv4-subnet"));
+  if (!allowedProtocol || url.username || url.password) {
     throw new OutboundPolicyError(
       "invalid-url",
-      "Credential-bearing outbound destinations must use HTTPS without URL credentials.",
+      "Outbound destinations must use HTTPS without URL credentials unless loopback HTTP is explicitly allowed.",
     );
   }
   return url.origin;
@@ -96,6 +133,7 @@ export function normalizeOutboundOrigin(value: string | URL): string {
 export function assertOutboundUrlAllowed(input: {
   readonly url: string | URL;
   readonly allowedOrigins: ReadonlySet<string> | ReadonlyArray<string>;
+  readonly allowLoopbackHttp?: boolean | "ipv4-subnet";
 }): URL {
   let url: URL;
   try {
@@ -103,9 +141,12 @@ export function assertOutboundUrlAllowed(input: {
   } catch {
     throw new OutboundPolicyError("invalid-url", "Outbound destination is not a valid URL.");
   }
-  const origin = normalizeOutboundOrigin(url);
+  const options = { allowLoopbackHttp: input.allowLoopbackHttp ?? false };
+  const origin = normalizeOutboundOrigin(url, options);
   const allowedOrigins = new Set(
-    Array.from(input.allowedOrigins, (allowedOrigin) => normalizeOutboundOrigin(allowedOrigin)),
+    Array.from(input.allowedOrigins, (allowedOrigin) =>
+      normalizeOutboundOrigin(allowedOrigin, options),
+    ),
   );
   if (!allowedOrigins.has(origin)) {
     throw new OutboundPolicyError(

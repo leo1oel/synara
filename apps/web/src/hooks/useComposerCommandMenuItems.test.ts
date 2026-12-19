@@ -1,7 +1,13 @@
+import { ProjectId, ThreadId } from "@synara/contracts";
 import { describe, expect, it } from "vitest";
 
 import type { ComposerThreadMentionSource, Project } from "../types";
-import { buildThreadMentionComposerItems } from "./useComposerCommandMenuItems";
+import {
+  buildPaperMentionComposerItems,
+  buildConversationMentionItems,
+  buildMateMentionComposerItems,
+  buildThreadMentionComposerItems,
+} from "./useComposerCommandMenuItems";
 
 function project(id: string, kind: Project["kind"], name: string): Project {
   return {
@@ -45,7 +51,7 @@ describe("buildThreadMentionComposerItems", () => {
     project("studio", "studio", "Studio workspace"),
   ];
 
-  it("searches titles across project, chat, and studio sections and excludes the current thread", () => {
+  it("searches titles across project, chat, and group sections and excludes the current thread", () => {
     const items = buildThreadMentionComposerItems({
       projects,
       currentThreadId: "current",
@@ -72,12 +78,40 @@ describe("buildThreadMentionComposerItems", () => {
     expect(Object.fromEntries(items.map((item) => [item.id, item.description]))).toEqual({
       "thread:chat-thread": "Chats",
       "thread:project-thread": "Synara",
-      "thread:studio-thread": "Studio",
+      "thread:studio-thread": "Studio workspace",
     });
     expect(items.find((item) => item.id === "thread:studio-thread")).toMatchObject({
       provider: "claudeAgent",
       mention: { name: "Release artwork", path: "thread://studio-thread" },
     });
+  });
+
+  it("can restrict suggestions to the current project", () => {
+    const items = buildThreadMentionComposerItems({
+      projects,
+      currentThreadId: "current",
+      scopeProjectId: "project",
+      query: "history",
+      threads: [
+        thread({ id: "current", projectId: "project", title: "Current history" }),
+        thread({ id: "same-project", projectId: "project", title: "Project history" }),
+        thread({ id: "other-project", projectId: "chats", title: "Other history" }),
+      ],
+    });
+
+    expect(items.map((item) => item.id)).toEqual(["thread:same-project"]);
+  });
+
+  it("returns no chat suggestions while a scoped project is unresolved", () => {
+    const items = buildThreadMentionComposerItems({
+      projects,
+      currentThreadId: null,
+      scopeProjectId: null,
+      query: "",
+      threads: [thread({ id: "thread", projectId: "project", title: "History" })],
+    });
+
+    expect(items).toEqual([]);
   });
 
   it("caps the unfiltered list to the 20 most recent active threads", () => {
@@ -117,7 +151,7 @@ describe("buildThreadMentionComposerItems", () => {
     expect(items).toHaveLength(20);
   });
 
-  it("disambiguates duplicate titles with the project name so mention tokens stay unique", () => {
+  it("keeps duplicate-title mention tokens stable with display text", () => {
     const items = buildThreadMentionComposerItems({
       projects,
       currentThreadId: null,
@@ -135,6 +169,7 @@ describe("buildThreadMentionComposerItems", () => {
     expect(mentionNamesById["thread:in-project"]).toBe("Planning (Synara)");
     expect(mentionNamesById["thread:in-chats"]).toBe("Planning (Chats)");
     expect(mentionNamesById["thread:unique"]).toBe("Planning extras");
+    expect(items.find((item) => item.id === "thread:in-chats")?.description).toBe("Chats");
     expect(items.every((item) => item.label.startsWith("Planning"))).toBe(true);
   });
 
@@ -189,4 +224,144 @@ describe("buildThreadMentionComposerItems", () => {
     const names = items.map((item) => (item.type === "thread" ? item.mention.name : ""));
     expect(names).toEqual(["Release (aaaaaa)", "release (bbbbbb)"]);
   });
+});
+
+describe("buildPaperMentionComposerItems", () => {
+  const papers = Array.from({ length: 12 }, (_, index) => ({
+    title: index === 7 ? "Attention Is All You Need" : `Research Paper ${index}`,
+    arxivId: index === 7 ? "1706.03762" : `2401.${String(index).padStart(5, "0")}`,
+    citationKey: index === 7 ? "vaswani2017attention" : `author2026paper${index}`,
+    path:
+      index === 7
+        ? ".research/papers/1706.03762/paper.md"
+        : `.research/papers/2401.${String(index).padStart(5, "0")}/paper.md`,
+    view: "fulltext" as const,
+  }));
+
+  it("returns the full library so the fixed-height Papers viewport can scroll it", () => {
+    const items = buildPaperMentionComposerItems({ papers, query: "" });
+
+    expect(items).toHaveLength(12);
+    expect(items.every((item) => item.type === "paper")).toBe(true);
+  });
+
+  it("searches the full library by title, citation key, or paper id", () => {
+    expect(
+      buildPaperMentionComposerItems({ papers, query: "attention" }).map((item) => item.label),
+    ).toEqual(["Attention Is All You Need"]);
+    expect(
+      buildPaperMentionComposerItems({ papers, query: "vaswani2017" }).map((item) => item.label),
+    ).toEqual(["Attention Is All You Need"]);
+    expect(
+      buildPaperMentionComposerItems({ papers, query: "1706.03762" }).map((item) => item.label),
+    ).toEqual(["Attention Is All You Need"]);
+  });
+
+  it("keeps every title-search result and gives duplicate titles distinct mention names", () => {
+    const duplicatePapers = [
+      ...papers,
+      {
+        title: "Attention Is All You Need",
+        arxivId: "9999.00001",
+        citationKey: "anotherAttention",
+        path: ".research/papers/9999.00001/blog.md",
+        view: "blog" as const,
+      },
+    ];
+    const attentionItems = buildPaperMentionComposerItems({
+      papers: duplicatePapers,
+      query: "attention",
+    });
+    const broadItems = buildPaperMentionComposerItems({
+      papers: duplicatePapers,
+      query: "paper",
+    });
+
+    expect(attentionItems.map((item) => (item.type === "paper" ? item.mention.name : ""))).toEqual([
+      "Attention Is All You Need (vaswani2017attention)",
+      "Attention Is All You Need (anotherAttention)",
+    ]);
+    expect(broadItems).toHaveLength(11);
+  });
+});
+
+describe("buildMateMentionComposerItems", () => {
+  it("finds another Mate by name and disambiguates a chat sharing that name", () => {
+    const currentThreadId = ThreadId.makeUnsafe("current");
+    const items = buildMateMentionComposerItems({
+      mates: [
+        {
+          id: ProjectId.makeUnsafe("exclude"),
+          threadId: currentThreadId,
+          name: "Design current",
+          role: "Design",
+        },
+        {
+          id: ProjectId.makeUnsafe("mate-design"),
+          threadId: ThreadId.makeUnsafe("other"),
+          name: "Design Engineer",
+          role: "UI",
+        },
+      ],
+      currentThreadId,
+      query: "des",
+      otherMentionNames: new Set(["design engineer"]),
+    });
+    expect(items).toMatchObject([
+      {
+        type: "mate",
+        label: "Design Engineer",
+        description: "UI",
+        mention: { name: "Design Engineer (design)", path: "mate://mate-design" },
+      },
+    ]);
+  });
+});
+
+describe("buildConversationMentionItems", () => {
+  it.each(["Accessibility", ""])(
+    "reserves chat aliases hidden by search or limit (%s)",
+    (query) => {
+      const threadSources = {
+        projects: [project("p", "project", "Synara")],
+        threads: [
+          thread({ id: "design-chat", projectId: "p", title: "Design Engineer" }),
+          ...Array.from({ length: 20 }, (_, i) =>
+            thread({
+              id: `recent-${i}`,
+              projectId: "p",
+              title: `Recent chat ${i}`,
+              updatedAt: "2026-03-01T10:00:00.000Z",
+            }),
+          ),
+        ],
+        currentThreadId: "current",
+      };
+      const mates = [
+        {
+          id: ProjectId.makeUnsafe("mate-design"),
+          threadId: ThreadId.makeUnsafe("mate-chat"),
+          name: "Design Engineer",
+          role: "Accessibility",
+        },
+      ];
+      const input = {
+        threadSources,
+        mates,
+        otherMentionNames: new Set<string>(),
+      };
+      const first = buildConversationMentionItems({ ...input, query });
+      expect(first.some((item) => item.id === "thread:design-chat")).toBe(false);
+      const fresh = buildConversationMentionItems({ ...input, query: "Design Engineer" });
+      const mine = {
+        type: "mate",
+        mention: { name: "Design Engineer (design)", path: "mate://mate-design" },
+      };
+      expect(first.find((item) => item.type === "mate")).toMatchObject(mine);
+      expect(fresh.find((item) => item.type === "mate")).toMatchObject(mine);
+      expect(fresh.find((item) => item.id === "thread:design-chat")).toMatchObject({
+        mention: { name: "Design Engineer", path: "thread://design-chat" },
+      });
+    },
+  );
 });

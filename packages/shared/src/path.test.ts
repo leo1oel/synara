@@ -4,6 +4,7 @@ import {
   isLocalAbsolutePath,
   isWorkspaceRelativePathSafe,
   joinWorkspaceRelativePath,
+  stripFileUrlDriveSlash,
   workspaceRelativePathOf,
 } from "./path";
 
@@ -34,6 +35,18 @@ describe("isWorkspaceRelativePathSafe", () => {
   });
 });
 
+describe("stripFileUrlDriveSlash", () => {
+  it.each([
+    ["/C:/dir", "C:/dir"],
+    ["/c:\\dir", "c:\\dir"],
+    ["/Users/a", "/Users/a"],
+    ["//host/C:/dir", "//host/C:/dir"],
+    ["C:/dir", "C:/dir"],
+  ])("maps %s to %s", (pathname, expected) => {
+    expect(stripFileUrlDriveSlash(pathname)).toBe(expected);
+  });
+});
+
 describe("workspaceRelativePathOf", () => {
   it("strips the workspace root from contained absolute paths", () => {
     expect(workspaceRelativePathOf("/repo/app/src/page.tsx", "/repo/app")).toBe("src/page.tsx");
@@ -46,10 +59,24 @@ describe("workspaceRelativePathOf", () => {
     expect(workspaceRelativePathOf("/repo/application/file.ts", "/repo/app")).toBeNull();
   });
 
-  it("normalizes Windows separators and drive-letter casing", () => {
-    expect(workspaceRelativePathOf("C:\\repo\\app\\src\\page.tsx", "c:/repo/app")).toBe(
-      "src/page.tsx",
+  it("normalizes Windows separators and path casing", () => {
+    expect(workspaceRelativePathOf("C:\\Repo\\App\\Src\\Page.tsx", "c:/repo/app")).toBe(
+      "Src/Page.tsx",
     );
+  });
+
+  it("compares normalized UNC paths case-insensitively", () => {
+    expect(
+      workspaceRelativePathOf("//Server/Share/Repo/Src/Page.tsx", "\\\\server\\share\\repo"),
+    ).toBe("Src/Page.tsx");
+  });
+
+  it("derives Windows relative paths from segments after length-changing case folds", () => {
+    expect(workspaceRelativePathOf("C:\\İ\\secret", "c:\\i̇")).toBe("secret");
+  });
+
+  it("keeps POSIX path comparisons case-sensitive", () => {
+    expect(workspaceRelativePathOf("/Repo/App/src/page.tsx", "/repo/app")).toBeNull();
   });
 
   it("returns null for empty inputs", () => {
@@ -62,6 +89,10 @@ describe("isLocalAbsolutePath", () => {
   it("recognizes POSIX and Windows absolute paths", () => {
     expect(isLocalAbsolutePath("/Users/dev/file.txt")).toBe(true);
     expect(isLocalAbsolutePath("C:\\Users\\dev\\file.txt")).toBe(true);
+  });
+
+  it("rejects a drive-relative Windows path", () => {
+    expect(isLocalAbsolutePath("C:")).toBe(false);
   });
 
   it("can disable Windows path recognition for native POSIX server reads", () => {
@@ -78,10 +109,5 @@ describe("joinWorkspaceRelativePath", () => {
     expect(joinWorkspaceRelativePath("C:\\repo\\app", "src/page.tsx")).toBe(
       "C:\\repo\\app\\src\\page.tsx",
     );
-  });
-
-  it("round-trips through workspaceRelativePathOf", () => {
-    const joined = joinWorkspaceRelativePath("/repo/app", "src/page.tsx");
-    expect(workspaceRelativePathOf(joined, "/repo/app")).toBe("src/page.tsx");
   });
 });

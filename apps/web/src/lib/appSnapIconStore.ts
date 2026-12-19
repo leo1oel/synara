@@ -1,7 +1,4 @@
-// FILE: appSnapIconStore.ts
-// Purpose: Deduplicates native AppSnap icons outside localStorage.
-// Layer: Browser storage adapter
-// Depends on: IndexedDB structured-clone support.
+import { executionKey } from "./hosts/executionContext";
 
 import { awaitIdbRequest, openIndexedDbDatabase, waitForIdbTransaction } from "./indexedDb";
 
@@ -49,7 +46,7 @@ function normalizeIconDataUrl(value: unknown): string | null {
 
 function openAppSnapIconDatabase(): Promise<IDBDatabase> {
   return openIndexedDbDatabase({
-    name: DATABASE_NAME,
+    name: executionKey(DATABASE_NAME),
     version: DATABASE_VERSION,
     storeName: ICON_STORE_NAME,
     keyPath: "bundleIdentifier",

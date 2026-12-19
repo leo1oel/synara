@@ -1,16 +1,13 @@
-/**
- * Droid ACP support - builds the Factory Droid `droid exec --output-format acp` command and resolves auth.
- *
- * @module DroidAcpSupport
- */
 import { existsSync } from "node:fs";
 import * as nodeOs from "node:os";
 import * as nodePath from "node:path";
 
+import { resolveExecutable } from "@synara/shared/executable";
+import { supportsPosixPermissions } from "@synara/shared/filesystemPlatform";
 import {
   type DroidModelOptions,
   type ProviderListModelsResult,
-  type ProviderModelDescriptor,
+  type ProviderInteractionMode,
 } from "@synara/contracts";
 import { Effect, Layer, Scope, ServiceMap } from "effect";
 import * as AcpErrors from "./AcpErrors.ts";
@@ -24,10 +21,17 @@ import {
   type AcpSessionRuntimeShape,
   type AcpSpawnInput,
 } from "./AcpSessionRuntime.ts";
+import {
+  availableAuthMethodIds,
+  buildAcpModelDescriptor,
+  findSelectConfig,
+  flattenConfigOptions,
+} from "./AcpConfigOptions.ts";
 
 export interface DroidAcpRuntimeSettings {
   readonly appendSystemPrompt?: string;
   readonly binaryPath?: string;
+  readonly environment?: Readonly<Record<string, string>>;
   readonly model?: string;
   readonly reasoningEffort?: DroidModelOptions["reasoningEffort"];
 }
@@ -38,6 +42,8 @@ export interface DroidAcpRuntimeInput extends Omit<
 > {
   readonly childProcessSpawner: ChildProcessSpawner.ChildProcessSpawner["Service"];
   readonly droidSettings: DroidAcpRuntimeSettings | null | undefined;
+  /** Background discovery must never open Factory's device-pairing login. */
+  readonly allowDevicePairing?: boolean;
 }
 
 export interface DroidAcpModelSelectionErrorContext {
@@ -60,6 +66,22 @@ const DROID_API_KEY_AUTH_METHOD_ID = "factory-api-key";
 const DROID_DEVICE_PAIRING_AUTH_METHOD_ID = "device-pairing";
 const DROID_API_KEY_ENV_KEYS = ["FACTORY_API_KEY"] as const;
 
+/**
+ * True when Droid refused to reopen a session because it no longer has it.
+ *
+ * Droid answers `session/resume` and `session/load` this way when the session
+ * files are gone, which includes the "empty draft" sessions it deletes when a
+ * session that never received a message is closed (also when its ACP process
+ * exits).
+ */
+export function isDroidUnknownSessionError(error: unknown): error is AcpErrors.AcpRequestError {
+  return (
+    error instanceof AcpErrors.AcpRequestError &&
+    error.code === -32602 &&
+    /\bunknown session identifier\b/iu.test(error.errorMessage)
+  );
+}
+
 export function getDroidApiKeyEnv(env: NodeJS.ProcessEnv = process.env): string | undefined {
   for (const key of DROID_API_KEY_ENV_KEYS) {
     const value = env[key]?.trim();
@@ -74,26 +96,31 @@ export function hasDroidApiKeyEnv(env: NodeJS.ProcessEnv = process.env): boolean
   return getDroidApiKeyEnv(env) !== undefined;
 }
 
-/** Honors PATH first, then falls back to Factory's common `~/.local/bin` install location. */
-export function resolveDroidCliBinaryPath(binaryPath?: string | null): string {
+export interface DroidCliResolutionOptions {
+  readonly env?: NodeJS.ProcessEnv;
+  readonly platform?: NodeJS.Platform;
+  readonly homeDir?: string;
+  readonly pathExists?: (candidate: string) => boolean;
+}
+
+export function resolveDroidCliBinaryPath(
+  binaryPath?: string | null,
+  options: DroidCliResolutionOptions = {},
+): string {
   const configured = binaryPath?.trim();
   if (configured) {
     return configured;
   }
   const name = "droid";
-  const searchPath = process.env.PATH ?? "";
-  for (const directory of searchPath.split(nodePath.delimiter)) {
-    if (!directory.trim()) {
-      continue;
-    }
-    const candidate = nodePath.join(directory, name);
-    if (existsSync(candidate)) {
-      return candidate;
-    }
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const resolved = resolveExecutable(name, { platform, env });
+  if (resolved) {
+    return resolved;
   }
-  if (process.platform !== "win32") {
-    const localBin = nodePath.join(nodeOs.homedir(), ".local", "bin", name);
-    if (existsSync(localBin)) {
+  if (supportsPosixPermissions(platform)) {
+    const localBin = nodePath.join(options.homeDir ?? nodeOs.homedir(), ".local", "bin", name);
+    if ((options.pathExists ?? existsSync)(localBin)) {
       return localBin;
     }
   }
@@ -104,6 +131,10 @@ export function buildDroidAcpSpawnInput(
   droidSettings: DroidAcpRuntimeSettings | null | undefined,
   cwd: string,
 ): AcpSpawnInput {
+  const childEnvironment = {
+    ...process.env,
+    ...(droidSettings?.environment ?? {}),
+  };
   const args = ["exec", "--output-format", "acp"];
   const appendSystemPrompt = droidSettings?.appendSystemPrompt?.trim();
   if (appendSystemPrompt) {
@@ -119,26 +150,24 @@ export function buildDroidAcpSpawnInput(
   }
 
   return {
-    command: resolveDroidCliBinaryPath(droidSettings?.binaryPath),
+    command: resolveDroidCliBinaryPath(droidSettings?.binaryPath, { env: childEnvironment }),
     args,
     cwd,
-    env: buildProviderChildEnvironment({ provider: "droid" }),
+    env: buildProviderChildEnvironment({ provider: "droid", baseEnv: childEnvironment }),
   };
-}
-
-function availableAuthMethodIds(initializeResult: Acp.InitializeResponse): ReadonlySet<string> {
-  return new Set((initializeResult.authMethods ?? []).map((method) => method.id.trim()));
 }
 
 export const resolveDroidAcpAuthMethodId = (
   initializeResult: Acp.InitializeResponse,
+  environment: NodeJS.ProcessEnv = process.env,
+  allowDevicePairing = true,
 ): Effect.Effect<string, AcpErrors.AcpError> =>
   Effect.gen(function* () {
     const authMethodIds = availableAuthMethodIds(initializeResult);
-    if (hasDroidApiKeyEnv() && authMethodIds.has(DROID_API_KEY_AUTH_METHOD_ID)) {
+    if (hasDroidApiKeyEnv(environment) && authMethodIds.has(DROID_API_KEY_AUTH_METHOD_ID)) {
       return DROID_API_KEY_AUTH_METHOD_ID;
     }
-    if (authMethodIds.has(DROID_DEVICE_PAIRING_AUTH_METHOD_ID)) {
+    if (allowDevicePairing && authMethodIds.has(DROID_DEVICE_PAIRING_AUTH_METHOD_ID)) {
       return DROID_DEVICE_PAIRING_AUTH_METHOD_ID;
     }
     return yield* new AcpErrors.AcpRequestError({
@@ -159,7 +188,16 @@ export const makeDroidAcpRuntime = (
       AcpSessionRuntime.layer({
         ...input,
         spawn: buildDroidAcpSpawnInput(input.droidSettings, input.cwd),
-        resolveAuthMethodId: resolveDroidAcpAuthMethodId,
+        authPolicy: "on-demand",
+        resolveAuthMethodId: (initializeResult) =>
+          resolveDroidAcpAuthMethodId(
+            initializeResult,
+            {
+              ...process.env,
+              ...(input.droidSettings?.environment ?? {}),
+            },
+            input.allowDevicePairing,
+          ),
         authenticateMeta: { headless: true },
       }).pipe(
         Layer.provide(
@@ -170,15 +208,7 @@ export const makeDroidAcpRuntime = (
     return ServiceMap.getUnsafe(acpContext, AcpSessionRuntime);
   });
 
-/**
- * Applies the requested model and reasoning effort over ACP. `droid exec`
- * ignores `-m`/`-r` when running in ACP mode (the session inherits the user's
- * `~/.factory` settings defaults), so `session/set_config_option` is the only
- * mechanism that actually switches the session's model. The model is applied
- * first because it determines which reasoning-effort values are valid. The
- * shared runtime validates values against the advertised options and skips
- * the RPC when the current value already matches.
- */
+/** droid exec ignores -m/-r in ACP mode (session inherits ~/.factory defaults); session/set_config_option is the only way to switch model. */
 export function applyDroidAcpModelSelection<E>(input: {
   readonly runtime: Pick<AcpSessionRuntimeShape, "setConfigOption">;
   readonly model: string;
@@ -203,10 +233,9 @@ export function applyDroidAcpModelSelection<E>(input: {
   });
 }
 
-/** Applies Droid's native read-only spec mode before a Plan-mode prompt is dispatched. */
 export function applyDroidAcpInteractionMode<E>(input: {
   readonly runtime: Pick<AcpSessionRuntimeShape, "setConfigOption" | "setMode">;
-  readonly interactionMode?: "default" | "plan";
+  readonly interactionMode?: ProviderInteractionMode;
   readonly runtimeMode?: "approval-required" | "full-access";
   readonly mapError: (context: DroidAcpModeSelectionErrorContext) => E;
 }): Effect.Effect<void, E> {
@@ -224,67 +253,12 @@ export function applyDroidAcpInteractionMode<E>(input: {
   );
 }
 
-export function flattenDroidConfigOptions(
-  options: Acp.SessionConfigSelectOptions,
-): ReadonlyArray<Acp.SessionConfigSelectOption> {
-  return options.flatMap((entry) => ("options" in entry ? entry.options : [entry]));
-}
-
-function findDroidSelectConfig(
-  options: ReadonlyArray<Acp.SessionConfigOption>,
-  input: { readonly id: string; readonly category: string },
-): Extract<Acp.SessionConfigOption, { readonly type: "select" }> | undefined {
-  return options.find(
-    (option): option is Extract<Acp.SessionConfigOption, { readonly type: "select" }> =>
-      option.type === "select" && (option.id === input.id || option.category === input.category),
-  );
-}
-
-function droidModelDescriptor(
-  model: Acp.SessionConfigSelectOption,
-  reasoning: Extract<Acp.SessionConfigOption, { readonly type: "select" }> | undefined,
-): ProviderModelDescriptor {
-  const efforts = reasoning ? flattenDroidConfigOptions(reasoning.options) : [];
-  const optionDescriptors = reasoning
-    ? [
-        {
-          id: "reasoningEffort",
-          label: reasoning.name,
-          type: "select" as const,
-          options: efforts.map((effort) => ({
-            id: effort.value,
-            label: effort.name,
-            ...(effort.description ? { description: effort.description } : {}),
-          })),
-          ...(reasoning.currentValue ? { currentValue: reasoning.currentValue } : {}),
-        },
-      ]
-    : undefined;
-  return {
-    slug: model.value,
-    name: model.name,
-    ...(model.description ? { description: model.description } : {}),
-    supportedReasoningEfforts: efforts.map((effort) => ({
-      value: effort.value,
-      label: effort.name,
-      ...(effort.description ? { description: effort.description } : {}),
-    })),
-    ...(optionDescriptors ? { optionDescriptors } : {}),
-    supportsFastMode: false,
-    supportsThinkingToggle: false,
-  };
-}
-
-/**
- * Reads the model catalog from ACP and reselects each model so Droid returns that
- * model's current reasoning choices. Discovery runs in a disposable session.
- */
 export function discoverDroidAcpModels(
   runtime: Pick<AcpSessionRuntimeShape, "getConfigOptions" | "setConfigOption">,
 ): Effect.Effect<ProviderListModelsResult, AcpErrors.AcpError> {
   return Effect.gen(function* () {
     const initialOptions = yield* runtime.getConfigOptions;
-    const modelConfig = findDroidSelectConfig(initialOptions, {
+    const modelConfig = findSelectConfig(initialOptions, {
       id: DROID_MODEL_CONFIG_ID,
       category: "model",
     });
@@ -296,27 +270,26 @@ export function discoverDroidAcpModels(
     }
 
     const originalModel = modelConfig.currentValue;
-    const originalReasoning = findDroidSelectConfig(initialOptions, {
+    const originalReasoning = findSelectConfig(initialOptions, {
       id: DROID_REASONING_EFFORT_CONFIG_ID,
       category: "thought_level",
     })?.currentValue;
-    const models = flattenDroidConfigOptions(modelConfig.options);
+    const models = flattenConfigOptions(modelConfig.options);
     const descriptors = yield* Effect.forEach(
       models,
       (model) =>
         runtime.setConfigOption(modelConfig.id, model.value).pipe(
           Effect.andThen(runtime.getConfigOptions),
           Effect.map((updatedOptions) =>
-            droidModelDescriptor(
+            buildAcpModelDescriptor(
               model,
-              findDroidSelectConfig(updatedOptions, {
+              findSelectConfig(updatedOptions, {
                 id: DROID_REASONING_EFFORT_CONFIG_ID,
                 category: "thought_level",
               }),
             ),
           ),
-          // A newly announced model should remain selectable even if its option probe fails.
-          Effect.catch(() => Effect.succeed(droidModelDescriptor(model, undefined))),
+          Effect.catch(() => Effect.succeed(buildAcpModelDescriptor(model, undefined))),
         ),
       { concurrency: 1 },
     );

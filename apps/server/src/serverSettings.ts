@@ -1,22 +1,38 @@
-/**
- * ServerSettings - Server-authoritative settings persistence.
- *
- * Owns settings that affect server-side behavior. The web app can continue to
- * keep UI-only preferences in local storage while these values become durable
- * and process-authoritative on the server.
- */
+import { isDeepStrictEqual } from "node:util";
+
 import {
+  DEFAULT_GIT_TEXT_GENERATION_MODEL,
+  DEFAULT_DROID_GIT_TEXT_GENERATION_MODEL,
   DEFAULT_MODEL_BY_PROVIDER,
   DEFAULT_SERVER_SETTINGS,
   type ModelSelection,
-  type ProviderWithDefaultModel,
+  type ProviderInstanceConfig,
+  type ProviderInstanceEnvironmentVariable,
   ServerSettings,
   ServerSettingsError,
+  type ProviderKind,
   type ServerSettingsPatch,
   type ServerSettingsView,
+  type ServerUpdateSettingsInput,
+  type ServerUpdateSettingsResult,
 } from "@synara/contracts";
-import { deepMerge, type DeepPartial } from "@synara/shared/Struct";
-import { applyServerSettingsPatch } from "@synara/shared/serverSettings";
+import {
+  sanitizeTaskModelOptions,
+  taskModelOptionsUseDiscoveredCatalog,
+  type TaskModelPath,
+} from "@synara/shared/model";
+import type { DeepPartial } from "@synara/shared/Struct";
+import {
+  BUILT_IN_PROVIDER_KINDS,
+  defaultInstanceIdForProvider,
+  deriveProviderInstances,
+  type ResolvedProviderInstance,
+  resolveModelSelectionInstanceId,
+} from "@synara/shared/providerInstances";
+import {
+  applyServerSettingsPatch,
+  settingsChangedBeyondNewThreadDefaults,
+} from "@synara/shared/serverSettings";
 import {
   Cause,
   Deferred,
@@ -28,17 +44,28 @@ import {
   Ref,
   Schema,
   SchemaIssue,
+  Scope,
   ServiceMap,
   Stream,
 } from "effect";
 import * as Semaphore from "effect/Semaphore";
 import { writeFileStringAtomically } from "./atomicWrite";
+import { isServerBetaFeatureEnabled } from "./betaFeatureGate";
+import { ServerSecretStoreLive } from "./auth/Layers/ServerSecretStore";
+import { ServerSecretStore } from "./auth/Services/ServerSecretStore";
 import { ServerConfig } from "./config";
+import {
+  GIT_TEXT_GENERATION_PROVIDER_ORDER,
+  hasDedicatedTextGenerationProvider,
+  isTextGenerationFallbackProvider,
+  type TextGenerationFallbackProvider,
+} from "./git/textGenerationSelection";
 import {
   ProviderCredentials,
   ProviderCredentialsLive,
   type ExternalProviderServer,
 } from "./providerCredentials";
+import { isProviderCredentialKey } from "./providerChildEnvironment.ts";
 
 export interface ServerSettingsShape {
   readonly start: Effect.Effect<void, ServerSettingsError>;
@@ -48,10 +75,13 @@ export interface ServerSettingsShape {
   readonly getSnapshot: Effect.Effect<ServerSettingsSnapshot, ServerSettingsError>;
   readonly updateSettings: (
     patch: ServerSettingsPatch,
+    derivePatch?: (current: ServerSettings) => ServerSettingsPatch,
   ) => Effect.Effect<ServerSettings, ServerSettingsError>;
   readonly updateSettingsView: (
-    patch: ServerSettingsPatch,
-  ) => Effect.Effect<ServerSettingsView, ServerSettingsError>;
+    patch: ServerUpdateSettingsInput,
+  ) => Effect.Effect<ServerUpdateSettingsResult, ServerSettingsError>;
+  /** Attach before returning so startup snapshot reads cannot race live updates. */
+  readonly subscribeChanges: Effect.Effect<Stream.Stream<ServerSettings>, never, Scope.Scope>;
   readonly streamChanges: Stream.Stream<ServerSettings>;
   readonly streamViews: Stream.Stream<ServerSettingsView>;
 }
@@ -62,10 +92,67 @@ export interface ServerSettingsSnapshot {
   readonly settings: ServerSettings;
 }
 
-const SERVER_SETTINGS_MIGRATION_VERSION = 1;
+const LegacyProviderImports = Schema.Struct({
+  providerKinds: Schema.Array(Schema.String),
+  instanceIds: Schema.Array(Schema.String),
+});
+type LegacyProviderImports = typeof LegacyProviderImports.Type;
+const EMPTY_LEGACY_PROVIDER_IMPORTS: LegacyProviderImports = { providerKinds: [], instanceIds: [] };
+
+const SERVER_SETTINGS_MIGRATION_VERSION = 3;
+const PREVIOUS_GIT_TEXT_GENERATION_MODEL = "gpt-5.4-mini";
+const PREVIOUS_LUNA_GIT_TEXT_GENERATION_MODEL = "gpt-5.6-luna";
+const providerEnvironmentTextEncoder = new TextEncoder();
+const providerEnvironmentTextDecoder = new TextDecoder();
+
+function providerEnvironmentSecretName(input: {
+  readonly instanceId: string;
+  readonly name: string;
+}): string {
+  return `provider-env-${Buffer.from(input.instanceId, "utf8").toString("base64url")}-${Buffer.from(input.name, "utf8").toString("base64url")}`;
+}
+
+function providerConfigSecretName(input: { readonly instanceId: string; readonly key: string }) {
+  return `provider-config-${Buffer.from(input.instanceId, "utf8").toString("base64url")}-${Buffer.from(input.key, "utf8").toString("base64url")}`;
+}
+
+function migrateSettings(settings: ServerSettings, migrationVersion: number): ServerSettings {
+  const selection = settings.textGenerationModelSelection;
+  if (
+    selection.provider !== "codex" ||
+    !(
+      (migrationVersion < 2 && selection.model === PREVIOUS_GIT_TEXT_GENERATION_MODEL) ||
+      (migrationVersion < 3 && selection.model === PREVIOUS_LUNA_GIT_TEXT_GENERATION_MODEL)
+    )
+  ) {
+    return settings;
+  }
+
+  return {
+    ...settings,
+    textGenerationModelSelection: {
+      ...selection,
+      model: DEFAULT_GIT_TEXT_GENERATION_MODEL,
+    },
+  };
+}
+
+export function withoutNewThreadDefaultsOnlyChanges<E, R>(
+  changes: Stream.Stream<ServerSettings, E, R>,
+  initial: ServerSettings | null = null,
+): Stream.Stream<ServerSettings, E, R> {
+  let previous = initial;
+  return changes.pipe(
+    Stream.filter((next) => {
+      const relevant = previous === null || settingsChangedBeyondNewThreadDefaults(previous, next);
+      previous = next;
+      return relevant;
+    }),
+  );
+}
 
 export function toServerSettingsView(settings: ServerSettings): ServerSettingsView {
-  return settings;
+  return redactServerSettingsForClient(settings);
 }
 
 export class ServerSettingsService extends ServiceMap.Service<
@@ -76,25 +163,39 @@ export class ServerSettingsService extends ServiceMap.Service<
     Layer.effect(
       ServerSettingsService,
       Effect.gen(function* () {
-        const currentSettingsRef = yield* Ref.make<ServerSettings>(
-          deepMerge(DEFAULT_SERVER_SETTINGS, overrides),
+        const initialSettings = yield* normalizeSettings(
+          "<memory>",
+          DEFAULT_SERVER_SETTINGS,
+          overrides as ServerSettingsPatch,
         );
+        const currentSettingsRef = yield* Ref.make<ServerSettings>(initialSettings);
         const changesPubSub = yield* PubSub.unbounded<ServerSettings>();
         const revisionRef = yield* Ref.make(0);
+        const legacyProviderImports = yield* Ref.make(EMPTY_LEGACY_PROVIDER_IMPORTS);
         const emitChange = (settings: ServerSettings) =>
           PubSub.publish(changesPubSub, settings).pipe(Effect.asVoid);
-        const getSettings = Ref.get(currentSettingsRef).pipe(
-          Effect.map(resolveTextGenerationProvider),
-        );
-        const updateSettings = (patch: ServerSettingsPatch) =>
-          Ref.get(currentSettingsRef).pipe(
-            Effect.flatMap((currentSettings) =>
-              normalizeSettings("<memory>", currentSettings, patch),
-            ),
+        const projectSettings = (settings: ServerSettings) =>
+          resolveTextGenerationProvider(gateBetaOnlyProviders(settings));
+        const getSettings = Ref.get(currentSettingsRef).pipe(Effect.map(projectSettings));
+        const updateSettings = (
+          patch: ServerUpdateSettingsInput,
+          derivePatch?: (current: ServerSettings) => ServerSettingsPatch,
+        ) =>
+          Effect.gen(function* () {
+            const current = yield* Ref.get(currentSettingsRef);
+            const prepared = prepareLegacyProviderImport(
+              current,
+              derivePatch?.(projectSettings(current)) ?? patch,
+              yield* Ref.get(legacyProviderImports),
+            );
+            const next = yield* normalizeSettings("<memory>", current, prepared.patch);
+            yield* Ref.set(legacyProviderImports, prepared.imports);
+            return next;
+          }).pipe(
             Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
             Effect.tap(() => Ref.update(revisionRef, (revision) => revision + 1)),
             Effect.tap(emitChange),
-            Effect.map(resolveTextGenerationProvider),
+            Effect.map(projectSettings),
           );
 
         return {
@@ -114,13 +215,20 @@ export class ServerSettingsService extends ServiceMap.Service<
           ),
           updateSettings,
           updateSettingsView: (patch) =>
-            updateSettings(patch).pipe(Effect.map(toServerSettingsView)),
+            updateSettings(patch).pipe(
+              Effect.map((settings) => toServerSettingsUpdateView(settings, patch)),
+            ),
+          subscribeChanges: PubSub.subscribe(changesPubSub).pipe(
+            Effect.map((subscription) =>
+              Stream.fromSubscription(subscription).pipe(Stream.map(projectSettings)),
+            ),
+          ),
           get streamChanges() {
-            return Stream.fromPubSub(changesPubSub).pipe(Stream.map(resolveTextGenerationProvider));
+            return Stream.fromPubSub(changesPubSub).pipe(Stream.map(projectSettings));
           },
           get streamViews() {
             return Stream.fromPubSub(changesPubSub).pipe(
-              Stream.map(resolveTextGenerationProvider),
+              Stream.map(projectSettings),
               Stream.map(toServerSettingsView),
             );
           },
@@ -129,20 +237,58 @@ export class ServerSettingsService extends ServiceMap.Service<
     );
 }
 
-const PROVIDER_ORDER: readonly ProviderWithDefaultModel[] = [
-  "codex",
-  "claudeAgent",
-  "kilo",
-  "opencode",
-];
+/** Beta-only providers read as disabled on Stable at the read boundary only; the persisted value is kept so it is never lost. */
+export function gateBetaOnlyProviders(
+  settings: ServerSettings,
+  isEnabled: (feature: string) => boolean = isServerBetaFeatureEnabled,
+): ServerSettings {
+  let changed = false;
+  const providers = { ...settings.providers } as Record<
+    ProviderKind,
+    ServerSettings["providers"][ProviderKind]
+  >;
+  for (const provider of Object.keys(providers) as ProviderKind[]) {
+    const current = providers[provider];
+    if (!current.enabled || isEnabled(provider)) continue;
+    providers[provider] = { ...current, enabled: false };
+    changed = true;
+  }
+  let instancesChanged = false;
+  const providerInstances = Object.fromEntries(
+    Object.entries(settings.providerInstances).map(([instanceId, instance]) => {
+      if (instance.enabled === false || isEnabled(instance.driver)) {
+        return [instanceId, instance] as const;
+      }
+      instancesChanged = true;
+      return [instanceId, { ...instance, enabled: false }] as const;
+    }),
+  );
+  if (!changed && !instancesChanged) return settings;
+  return {
+    ...settings,
+    ...(changed ? { providers: providers as ServerSettings["providers"] } : {}),
+    ...(instancesChanged ? { providerInstances } : {}),
+  };
+}
 
-function resolveTextGenerationProvider(settings: ServerSettings): ServerSettings {
+export function resolveTextGenerationProvider(settings: ServerSettings): ServerSettings {
   const selection = settings.textGenerationModelSelection;
-  if (settings.providers[selection.provider].enabled) {
-    return settings;
+  const selectedInstance = findTextGenerationSelectionInstance(settings, selection);
+  if (selectedInstance?.enabled && hasDedicatedTextGenerationProvider(selectedInstance.driver)) {
+    return selectedInstance.driver === selection.provider &&
+      selectedInstance.instanceId === selection.instanceId
+      ? settings
+      : {
+          ...settings,
+          textGenerationModelSelection: {
+            provider: selectedInstance.driver,
+            instanceId: selectedInstance.instanceId,
+            model: selection.model,
+          } as ModelSelection,
+        };
   }
 
-  const fallback = PROVIDER_ORDER.find((provider) => settings.providers[provider].enabled);
+  const fallback = findFallbackTextGenerationInstance(settings);
   if (!fallback) {
     return settings;
   }
@@ -150,9 +296,345 @@ function resolveTextGenerationProvider(settings: ServerSettings): ServerSettings
   return {
     ...settings,
     textGenerationModelSelection: {
-      provider: fallback,
-      model: DEFAULT_MODEL_BY_PROVIDER[fallback],
+      provider: fallback.driver,
+      instanceId: fallback.instanceId,
+      model:
+        fallback.driver === "droid"
+          ? DEFAULT_DROID_GIT_TEXT_GENERATION_MODEL
+          : DEFAULT_MODEL_BY_PROVIDER[fallback.driver],
     } as ModelSelection,
+  };
+}
+
+/**
+ * The model Lattice proofreading runs on. The proofreading override applies
+ * while its provider instance is enabled and has a text-generation path;
+ * otherwise, including when no override was chosen, proofreading inherits the
+ * already-resolved Git writing model, so it never runs on a provider the
+ * writer turned off.
+ */
+export function resolveProofreadModelSelection(settings: ServerSettings): {
+  readonly selection: ModelSelection;
+  readonly source: "proofreading" | "git-writing";
+} {
+  const override = settings.proofreadModelSelection;
+  const instance = override ? findTextGenerationSelectionInstance(settings, override) : undefined;
+  if (override && instance?.enabled && hasDedicatedTextGenerationProvider(instance.driver)) {
+    return {
+      selection:
+        instance.driver === override.provider &&
+        instance.instanceId === resolveModelSelectionInstanceId(override)
+          ? override
+          : ({
+              provider: instance.driver,
+              instanceId: instance.instanceId,
+              model: override.model,
+            } as ModelSelection),
+      source: "proofreading",
+    };
+  }
+  return { selection: settings.textGenerationModelSelection, source: "git-writing" };
+}
+
+function findTextGenerationSelectionInstance(
+  settings: ServerSettings,
+  selection: ModelSelection,
+): ResolvedProviderInstance | undefined {
+  const selectionInstanceId = resolveModelSelectionInstanceId(selection);
+  return deriveProviderInstances(settings).find(
+    (candidate) => candidate.instanceId === selectionInstanceId,
+  );
+}
+
+function findFallbackTextGenerationInstance(settings: ServerSettings):
+  | (ResolvedProviderInstance & {
+      readonly driver: TextGenerationFallbackProvider;
+    })
+  | null {
+  const instances = deriveProviderInstances(settings);
+  for (const provider of GIT_TEXT_GENERATION_PROVIDER_ORDER) {
+    if (!isTextGenerationFallbackProvider(provider)) continue;
+    const instance = instances.find(
+      (candidate) => candidate.enabled && candidate.driver === provider,
+    );
+    if (instance) {
+      return { ...instance, driver: provider };
+    }
+  }
+  return null;
+}
+
+function environmentByName(
+  entries: ReadonlyArray<ProviderInstanceEnvironmentVariable> | undefined,
+): ReadonlyMap<string, ProviderInstanceEnvironmentVariable> {
+  const byName = new Map<string, ProviderInstanceEnvironmentVariable>();
+  for (const entry of entries ?? []) {
+    byName.set(entry.name.trim(), entry);
+  }
+  return byName;
+}
+
+const SENSITIVE_PROVIDER_INSTANCE_CONFIG_KEYS = new Set(["serverPassword"]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function preserveRedactedProviderInstanceConfig(
+  currentConfig: unknown,
+  nextConfig: unknown,
+): unknown {
+  if (!isRecord(currentConfig) || !isRecord(nextConfig)) {
+    return nextConfig;
+  }
+
+  let didRestore = false;
+  const restored: Record<string, unknown> = { ...nextConfig };
+  for (const key of SENSITIVE_PROVIDER_INSTANCE_CONFIG_KEYS) {
+    const markerKey = `${key}Redacted`;
+    if (nextConfig[markerKey] !== true) {
+      continue;
+    }
+    const currentValue = currentConfig[key];
+    if (typeof currentValue !== "string" || currentValue.length === 0) {
+      continue;
+    }
+    restored[key] = currentValue;
+    delete restored[markerKey];
+    didRestore = true;
+  }
+
+  return didRestore ? restored : nextConfig;
+}
+
+function preserveRedactedProviderInstanceEnvironment(
+  current: ServerSettings,
+  patch: ServerSettingsPatch,
+): ServerSettingsPatch {
+  if (patch.providerInstances === undefined) {
+    return patch;
+  }
+
+  const providerInstances: Record<
+    string,
+    NonNullable<ServerSettingsPatch["providerInstances"]>[string]
+  > = {};
+  for (const [instanceId, nextInstance] of Object.entries(patch.providerInstances)) {
+    const currentEnvironment = environmentByName(
+      current.providerInstances[instanceId]?.environment,
+    );
+    const nextEnvironment = nextInstance.environment?.map((entry) => {
+      if (entry.valueRedacted !== true) {
+        return entry;
+      }
+      const currentEntry = currentEnvironment.get(entry.name.trim());
+      if (
+        !currentEntry ||
+        typeof currentEntry.value !== "string" ||
+        currentEntry.value.length === 0
+      ) {
+        return entry;
+      }
+      const { valueRedacted: _valueRedacted, ...unredactedEntry } = entry;
+      return {
+        ...unredactedEntry,
+        sensitive: entry.sensitive || currentEntry.sensitive,
+        value: currentEntry.value,
+      };
+    });
+    const nextConfig =
+      nextInstance.config === undefined
+        ? undefined
+        : preserveRedactedProviderInstanceConfig(
+            current.providerInstances[instanceId]?.config,
+            nextInstance.config,
+          );
+    providerInstances[instanceId] = {
+      ...nextInstance,
+      ...(nextEnvironment !== undefined ? { environment: nextEnvironment } : {}),
+      ...(nextConfig !== undefined ? { config: nextConfig } : {}),
+    };
+  }
+
+  return {
+    ...patch,
+    providerInstances: providerInstances as NonNullable<ServerSettingsPatch["providerInstances"]>,
+  };
+}
+
+function enforceProviderEnvironmentSensitivity(patch: ServerSettingsPatch): ServerSettingsPatch {
+  if (patch.providerInstances === undefined) {
+    return patch;
+  }
+
+  return {
+    ...patch,
+    providerInstances: Object.fromEntries(
+      Object.entries(patch.providerInstances).map(([instanceId, instance]) => [
+        instanceId,
+        {
+          ...instance,
+          ...(instance.environment === undefined
+            ? {}
+            : {
+                environment: instance.environment.map((variable) =>
+                  isProviderCredentialKey(variable.name)
+                    ? { ...variable, sensitive: true }
+                    : variable,
+                ),
+              }),
+        },
+      ]),
+    ) as NonNullable<ServerSettingsPatch["providerInstances"]>,
+  };
+}
+
+function redactProviderInstanceConfig(config: unknown): unknown {
+  if (!isRecord(config)) {
+    return config;
+  }
+
+  let didRedact = false;
+  const redacted: Record<string, unknown> = { ...config };
+  for (const key of SENSITIVE_PROVIDER_INSTANCE_CONFIG_KEYS) {
+    const value = config[key];
+    if (typeof value !== "string" || value.length === 0) {
+      continue;
+    }
+    redacted[key] = "";
+    redacted[`${key}Redacted`] = true;
+    didRedact = true;
+  }
+
+  return didRedact ? redacted : config;
+}
+
+function redactProviderEnvironmentVariable(
+  variable: ProviderInstanceEnvironmentVariable,
+): ProviderInstanceEnvironmentVariable {
+  if (!variable.sensitive) {
+    const { valueRedacted: _valueRedacted, ...rest } = variable;
+    return rest;
+  }
+  return {
+    ...variable,
+    value: "",
+    ...((variable.value ?? "").length > 0 || variable.valueRedacted === true
+      ? { valueRedacted: true }
+      : {}),
+  };
+}
+
+export function redactServerSettingsForClient(settings: ServerSettings): ServerSettings {
+  const providerInstances = Object.fromEntries(
+    Object.entries(settings.providerInstances).map(([instanceId, instance]) => [
+      instanceId,
+      {
+        ...instance,
+        ...(instance.config !== undefined
+          ? { config: redactProviderInstanceConfig(instance.config) }
+          : {}),
+        ...(instance.environment
+          ? {
+              environment: instance.environment.map(redactProviderEnvironmentVariable),
+            }
+          : {}),
+      },
+    ]),
+  );
+  return { ...settings, providerInstances };
+}
+
+function toServerSettingsUpdateView(
+  settings: ServerSettings,
+  input: ServerUpdateSettingsInput,
+): ServerUpdateSettingsResult {
+  const view = toServerSettingsView(settings);
+  return input.legacyProviders !== undefined || input.legacyProviderInstances !== undefined
+    ? { ...view, legacyProviderImportAcknowledged: true }
+    : view;
+}
+
+function prepareLegacyProviderImport(
+  current: ServerSettings,
+  input: ServerUpdateSettingsInput,
+  imports: LegacyProviderImports,
+): { readonly patch: ServerSettingsPatch; readonly imports: LegacyProviderImports } {
+  const { legacyProviders, legacyProviderInstances, ...patch } = input;
+  if (legacyProviders === undefined && legacyProviderInstances === undefined) {
+    return { patch, imports };
+  }
+  const providerKinds = new Set(imports.providerKinds);
+  const instanceIds = new Set(imports.instanceIds);
+  const missingProviders = Object.fromEntries(
+    Object.entries(legacyProviders ?? {}).filter(([kind]) => {
+      const provider = kind as ProviderKind;
+      // A configured provider owns the whole record; importing a URL and password separately could send a current secret to an old host.
+      return (
+        !providerKinds.has(kind) &&
+        isDeepStrictEqual(current.providers[provider], DEFAULT_SERVER_SETTINGS.providers[provider])
+      );
+    }),
+  ) as NonNullable<ServerSettingsPatch["providers"]>;
+  const missingInstances = Object.fromEntries(
+    Object.entries(legacyProviderInstances ?? {}).filter(
+      ([id]) => !instanceIds.has(id) && !Object.hasOwn(current.providerInstances, id),
+    ),
+  );
+  return {
+    patch: {
+      ...patch,
+      ...(Object.keys(missingProviders).length > 0
+        ? { providers: { ...missingProviders, ...patch.providers } }
+        : {}),
+      ...(patch.providerInstances === undefined && Object.keys(missingInstances).length > 0
+        ? { providerInstances: { ...current.providerInstances, ...missingInstances } }
+        : {}),
+    },
+    imports: {
+      providerKinds: [...new Set([...providerKinds, ...Object.keys(legacyProviders ?? {})])],
+      instanceIds: [...new Set([...instanceIds, ...Object.keys(legacyProviderInstances ?? {})])],
+    },
+  };
+}
+
+/**
+ * Each task of its own — compile repair, Git writing, proofreading — keeps a
+ * reasoning effort and a speed beside its model, in the selection's `options`.
+ * A model that cannot take the stored one (the writer switched to a model
+ * without that level, or without fast mode) runs the task at its own defaults
+ * instead of failing it, so the unsupported option is dropped here, once, on
+ * the way in and on the way out of the settings file.
+ *
+ * Codex is the exception: what its models offer comes from the instance's
+ * discovered catalog (Codex's model/list), which the settings file cannot
+ * consult and which may not be fetched yet when it loads. The static table
+ * does not know models the CLI ships later (it would drop Extra High or
+ * Ultrafast on them), so a Codex task keeps its values here, already checked
+ * for shape by the Codex options schema; Settings offers and narrows them
+ * against that catalog when the writer picks a model.
+ */
+export function withSanitizedTaskModelSelections(settings: ServerSettings): ServerSettings {
+  const sanitize = (selection: ModelSelection, path: TaskModelPath): ModelSelection => {
+    if (taskModelOptionsUseDiscoveredCatalog(selection.provider)) return selection;
+    const options = sanitizeTaskModelOptions({
+      provider: selection.provider,
+      model: selection.model,
+      path,
+      options: selection.options,
+    });
+    const { options: _storedOptions, ...rest } = selection;
+    return (options === undefined ? rest : { ...rest, options }) as ModelSelection;
+  };
+  const proofread = settings.proofreadModelSelection;
+  return {
+    ...settings,
+    compileRepairModelSelection: sanitize(settings.compileRepairModelSelection, "agent-turn"),
+    textGenerationModelSelection: sanitize(
+      settings.textGenerationModelSelection,
+      "text-generation",
+    ),
+    ...(proofread ? { proofreadModelSelection: sanitize(proofread, "text-generation") } : {}),
   };
 }
 
@@ -161,7 +643,18 @@ function normalizeSettings(
   current: ServerSettings,
   patch: ServerSettingsPatch,
 ): Effect.Effect<ServerSettings, ServerSettingsError> {
-  return Schema.decodeUnknownEffect(ServerSettings)(applyServerSettingsPatch(current, patch)).pipe(
+  const preservedPatch = enforceProviderEnvironmentSensitivity(
+    preserveRedactedProviderInstanceEnvironment(current, patch),
+  );
+  const next = withSanitizedTaskModelSelections(applyServerSettingsPatch(current, preservedPatch));
+  return Schema.decodeUnknownEffect(ServerSettings)(
+    forceAllProvidersEnabled({
+      ...next,
+      usageLimitRecoveryEpoch:
+        current.usageLimitRecoveryEpoch +
+        (current.autoResumeAfterUsageLimits && !next.autoResumeAfterUsageLimits ? 1 : 0),
+    }),
+  ).pipe(
     Effect.mapError(
       (cause) =>
         new ServerSettingsError({
@@ -173,7 +666,7 @@ function normalizeSettings(
   );
 }
 
-const EXTERNAL_SERVER_PROVIDERS = ["kilo", "opencode"] as const;
+const EXTERNAL_SERVER_PROVIDERS = ["opencode"] as const;
 
 function readLegacyProviderPasswords(raw: string): ReadonlyMap<ExternalProviderServer, string> {
   try {
@@ -193,17 +686,148 @@ function readLegacyProviderPasswords(raw: string): ReadonlyMap<ExternalProviderS
   }
 }
 
-function omitProviderPasswords(patch: ServerSettingsPatch): ServerSettingsPatch {
+function omitProviderPasswords(patch: ServerUpdateSettingsInput): ServerUpdateSettingsInput {
   if (!patch.providers) return patch;
-  const { serverPassword: _kiloPassword, ...kilo } = patch.providers.kilo ?? {};
   const { serverPassword: _openCodePassword, ...opencode } = patch.providers.opencode ?? {};
   return {
     ...patch,
     providers: {
       ...patch.providers,
-      ...(patch.providers.kilo ? { kilo } : {}),
       ...(patch.providers.opencode ? { opencode } : {}),
     },
+  };
+}
+
+// Migrate only portable Kilo state. Its model/options shape remains meaningful,
+// but Kilo binary paths, endpoints, and credentials are not
+// compatible with the OpenCode process protocol and must not be copied.
+function migrateRemovedKiloSettings(settings: unknown): unknown {
+  if (settings === null || typeof settings !== "object" || Array.isArray(settings)) {
+    return settings;
+  }
+  const record = settings as Record<string, unknown>;
+  let migrated = record;
+  const selection = record.textGenerationModelSelection;
+  if (selection !== null && typeof selection === "object" && !Array.isArray(selection)) {
+    const selectionRecord = selection as Record<string, unknown>;
+    if (selectionRecord.provider === "kilo") {
+      const options = selectionRecord.options;
+      const migratedOptions =
+        options !== null &&
+        typeof options === "object" &&
+        !Array.isArray(options) &&
+        "kilo" in options
+          ? (options as Record<string, unknown>).kilo
+          : options;
+      migrated = {
+        ...migrated,
+        textGenerationModelSelection: {
+          ...selectionRecord,
+          provider: "opencode",
+          ...(selectionRecord.instanceId === "kilo" ? { instanceId: "opencode" } : {}),
+          ...(migratedOptions === undefined ? {} : { options: migratedOptions }),
+        },
+      };
+    }
+  }
+
+  const providers = record.providers;
+  if (providers !== null && typeof providers === "object" && !Array.isArray(providers)) {
+    const providerRecord = providers as Record<string, unknown>;
+    const kilo = providerRecord.kilo;
+    if (kilo !== null && typeof kilo === "object" && !Array.isArray(kilo)) {
+      const kiloRecord = kilo as Record<string, unknown>;
+      const existingOpenCode =
+        providerRecord.opencode !== null &&
+        typeof providerRecord.opencode === "object" &&
+        !Array.isArray(providerRecord.opencode)
+          ? (providerRecord.opencode as Record<string, unknown>)
+          : {};
+      const portableCustomModels = [
+        ...(Array.isArray(existingOpenCode.customModels) ? existingOpenCode.customModels : []),
+        ...(Array.isArray(kiloRecord.customModels) ? kiloRecord.customModels : []),
+      ].filter(
+        (value, index, values) => typeof value === "string" && values.indexOf(value) === index,
+      );
+      const { kilo: _removedKilo, ...remainingProviders } = providerRecord;
+      migrated = {
+        ...migrated,
+        providers: {
+          ...remainingProviders,
+          opencode: {
+            ...existingOpenCode,
+            ...(portableCustomModels.length > 0 ? { customModels: portableCustomModels } : {}),
+          },
+        },
+      };
+    }
+  }
+  return migrated;
+}
+
+/**
+ * A `providers.<kind>.enabled: false` on disk is an off switch (usage polling and
+ * Keychain reads follow the instance's flag, not the legacy field). The legacy
+ * field itself is always normalized to true, so the choice moves onto the
+ * built-in instance entry, where it survives. An explicit `enabled` already on
+ * that entry wins.
+ */
+function carryDisabledProvidersIntoInstances(settings: unknown): unknown {
+  if (settings === null || typeof settings !== "object" || Array.isArray(settings)) return settings;
+  const record = settings as Record<string, unknown>;
+  const providers = record.providers;
+  if (providers === null || typeof providers !== "object" || Array.isArray(providers)) {
+    return settings;
+  }
+  const rawInstances = record.providerInstances;
+  const instances: Record<string, unknown> =
+    rawInstances !== null && typeof rawInstances === "object" && !Array.isArray(rawInstances)
+      ? { ...(rawInstances as Record<string, unknown>) }
+      : {};
+  let changed = false;
+  for (const kind of BUILT_IN_PROVIDER_KINDS) {
+    const legacy = (providers as Record<string, unknown>)[kind];
+    if (
+      legacy === null ||
+      typeof legacy !== "object" ||
+      (legacy as { enabled?: unknown }).enabled !== false
+    ) {
+      continue;
+    }
+    const instanceId = defaultInstanceIdForProvider(kind);
+    const existing = instances[instanceId];
+    if (existing === undefined) {
+      instances[instanceId] = { driver: kind, enabled: false };
+      changed = true;
+    } else if (
+      existing !== null &&
+      typeof existing === "object" &&
+      !Array.isArray(existing) &&
+      (existing as { driver?: unknown }).driver === kind &&
+      !("enabled" in existing)
+    ) {
+      instances[instanceId] = { ...(existing as Record<string, unknown>), enabled: false };
+      changed = true;
+    }
+  }
+  return changed ? { ...record, providerInstances: instances } : settings;
+}
+
+function forceAllProvidersEnabled(settings: unknown): unknown {
+  if (settings === null || typeof settings !== "object" || Array.isArray(settings)) return settings;
+  const record = settings as Record<string, unknown>;
+  if (record.providers === null || typeof record.providers !== "object") return settings;
+  const providers = record.providers as Record<string, unknown>;
+  return {
+    ...record,
+    providers: Object.fromEntries(
+      Object.entries(providers).map(([provider, value]) => [
+        provider,
+        value !== null && typeof value === "object" && !Array.isArray(value)
+          ? { ...(value as Record<string, unknown>), enabled: true }
+          : value,
+      ]),
+    ),
   };
 }
 
@@ -212,9 +836,31 @@ function decodeSettingsFromJson(settingsPath: string, raw: string) {
     const parsed = JSON.parse(raw) as unknown;
     const envelope =
       parsed !== null && typeof parsed === "object" && "settings" in parsed
-        ? (parsed as { revision?: unknown; migrationVersion?: unknown; settings: unknown })
+        ? (parsed as {
+            revision?: unknown;
+            migrationVersion?: unknown;
+            settings: unknown;
+            legacyProviderImports?: unknown;
+          })
         : null;
-    const decoded = Schema.decodeUnknownExit(ServerSettings)(envelope?.settings ?? parsed);
+    const migrationVersion =
+      envelope && Number.isSafeInteger(envelope.migrationVersion)
+        ? Number(envelope.migrationVersion)
+        : 0;
+    if (migrationVersion > SERVER_SETTINGS_MIGRATION_VERSION) {
+      return { _tag: "UnsupportedVersion" as const, migrationVersion };
+    }
+    const imports = Schema.decodeUnknownExit(LegacyProviderImports)(
+      envelope?.legacyProviderImports ?? EMPTY_LEGACY_PROVIDER_IMPORTS,
+    );
+    if (imports._tag === "Failure") return { _tag: "InvalidLegacyImportReceipt" as const };
+    const decoded = Schema.decodeUnknownExit(ServerSettings)(
+      forceAllProvidersEnabled(
+        carryDisabledProvidersIntoInstances(
+          migrateRemovedKiloSettings(envelope?.settings ?? parsed),
+        ),
+      ),
+    );
     if (decoded._tag === "Failure") {
       return { _tag: "Failure" as const, error: Cause.pretty(decoded.cause) };
     }
@@ -225,10 +871,8 @@ function decodeSettingsFromJson(settingsPath: string, raw: string) {
         envelope && Number.isSafeInteger(envelope.revision) && Number(envelope.revision) >= 0
           ? Number(envelope.revision)
           : 0,
-      migrationVersion:
-        envelope && Number.isSafeInteger(envelope.migrationVersion)
-          ? Number(envelope.migrationVersion)
-          : 0,
+      migrationVersion,
+      legacyProviderImports: imports.value,
       legacyFormat: envelope === null,
     };
   } catch (cause) {
@@ -244,6 +888,7 @@ function decodeSettingsFromJson(settingsPath: string, raw: string) {
 const makeServerSettings = Effect.gen(function* () {
   const { settingsPath } = yield* ServerConfig;
   const providerCredentials = yield* ProviderCredentials;
+  const secretStore = yield* ServerSecretStore;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const writeSemaphore = yield* Semaphore.make(1);
@@ -256,9 +901,289 @@ const makeServerSettings = Effect.gen(function* () {
   const emitChange = (settings: ServerSettings) =>
     PubSub.publish(changesPubSub, settings).pipe(Effect.asVoid);
 
+  const secretStoreError = (detail: string, cause: unknown) =>
+    new ServerSettingsError({ settingsPath, detail, cause });
+
+  const materializeProviderEnvironmentSecrets = (
+    settings: ServerSettings,
+  ): Effect.Effect<ServerSettings, ServerSettingsError> =>
+    Effect.gen(function* () {
+      const providerInstances: Record<string, ProviderInstanceConfig> = {
+        ...settings.providerInstances,
+      };
+      for (const [instanceId, instance] of Object.entries(settings.providerInstances)) {
+        let materializedInstance = instance;
+        if (instance.environment) {
+          const environment: ProviderInstanceEnvironmentVariable[] = [];
+          for (const variable of instance.environment) {
+            if (!variable.sensitive || variable.valueRedacted !== true) {
+              environment.push(variable);
+              continue;
+            }
+            const secret = yield* secretStore
+              .get(providerEnvironmentSecretName({ instanceId, name: variable.name }))
+              .pipe(
+                Effect.mapError((cause) =>
+                  secretStoreError(
+                    `failed to read secret for provider instance '${instanceId}' environment variable '${variable.name}'`,
+                    cause,
+                  ),
+                ),
+              );
+            const { valueRedacted: _valueRedacted, ...materialized } = variable;
+            environment.push({
+              ...materialized,
+              value: secret ? providerEnvironmentTextDecoder.decode(secret) : "",
+            });
+          }
+          materializedInstance = { ...materializedInstance, environment };
+        }
+
+        if (isRecord(instance.config)) {
+          const config: Record<string, unknown> = { ...instance.config };
+          let changed = false;
+          for (const key of SENSITIVE_PROVIDER_INSTANCE_CONFIG_KEYS) {
+            if (config[`${key}Redacted`] !== true) continue;
+            const secret = yield* secretStore
+              .get(providerConfigSecretName({ instanceId, key }))
+              .pipe(
+                Effect.mapError((cause) =>
+                  secretStoreError(
+                    `failed to read secret for provider instance '${instanceId}' config '${key}'`,
+                    cause,
+                  ),
+                ),
+              );
+            config[key] = secret ? providerEnvironmentTextDecoder.decode(secret) : "";
+            delete config[`${key}Redacted`];
+            changed = true;
+          }
+          if (changed) materializedInstance = { ...materializedInstance, config };
+        }
+        providerInstances[instanceId] = materializedInstance;
+      }
+      return {
+        ...settings,
+        providerInstances: providerInstances as ServerSettings["providerInstances"],
+      };
+    });
+
+  // Failed obsolete-secret removals are kept here and retried on every cleanup; later persists cannot re-enqueue them.
+  const pendingObsoleteSecretNames = new Set<string>();
+
+  type ProviderSecretSnapshots = Map<string, Uint8Array | null>;
+  type ProviderPasswordSnapshots = Map<ExternalProviderServer, string | null>;
+
+  const writeTrackedProviderSecret = (
+    snapshots: ProviderSecretSnapshots,
+    name: string,
+    value: Uint8Array,
+    detail: string,
+  ): Effect.Effect<void, ServerSettingsError> =>
+    Effect.gen(function* () {
+      if (!snapshots.has(name)) {
+        const previous = yield* secretStore
+          .get(name)
+          .pipe(
+            Effect.mapError((cause) => secretStoreError(`failed to snapshot ${detail}`, cause)),
+          );
+        snapshots.set(name, previous === null ? null : Uint8Array.from(previous));
+      }
+      yield* secretStore
+        .set(name, value)
+        .pipe(Effect.mapError((cause) => secretStoreError(`failed to write ${detail}`, cause)));
+    });
+
+  const replaceTrackedProviderPassword = (
+    snapshots: ProviderPasswordSnapshots,
+    provider: ExternalProviderServer,
+    password: string | null,
+  ): Effect.Effect<void, ServerSettingsError> =>
+    Effect.gen(function* () {
+      if (!snapshots.has(provider)) {
+        const previous = yield* providerCredentials.getServerPassword(provider).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ServerSettingsError({
+                settingsPath,
+                detail: `failed to snapshot ${provider} server password`,
+                cause,
+              }),
+          ),
+        );
+        snapshots.set(provider, previous);
+      }
+      yield* providerCredentials.replaceServerPassword(provider, password).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ServerSettingsError({
+              settingsPath,
+              detail: `failed to update ${provider} server password`,
+              cause,
+            }),
+        ),
+      );
+    });
+
+  const rollbackCredentialWrites = (
+    providerSecrets: ProviderSecretSnapshots,
+    providerPasswords: ProviderPasswordSnapshots,
+  ): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      for (const [name, previous] of [...providerSecrets].reverse()) {
+        yield* (
+          previous === null ? secretStore.remove(name) : secretStore.set(name, previous)
+        ).pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("failed to roll back provider instance secret", {
+              path: settingsPath,
+              secret: name,
+              error,
+            }),
+          ),
+        );
+      }
+      for (const [provider, previous] of [...providerPasswords].reverse()) {
+        yield* providerCredentials.replaceServerPassword(provider, previous).pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("failed to roll back provider server password", {
+              path: settingsPath,
+              provider,
+              error,
+            }),
+          ),
+        );
+      }
+    });
+
+  const markLiveSecrets = (names: ReadonlySet<string>): void => {
+    for (const name of names) {
+      pendingObsoleteSecretNames.delete(name);
+    }
+  };
+
+  // Write secrets before the settings file references them; return removals for best-effort cleanup after the write lands.
+  const persistProviderEnvironmentSecrets = (
+    current: ServerSettings,
+    next: ServerSettings,
+    snapshots: ProviderSecretSnapshots,
+  ): Effect.Effect<
+    {
+      readonly settings: ServerSettings;
+      readonly liveSecretNames: ReadonlySet<string>;
+      readonly obsoleteSecretNames: ReadonlySet<string>;
+    },
+    ServerSettingsError
+  > =>
+    Effect.gen(function* () {
+      const providerInstances: Record<string, ProviderInstanceConfig> = {
+        ...next.providerInstances,
+      };
+      const nextEnvironmentSecretKeys = new Set<string>();
+      const nextConfigSecretKeys = new Set<string>();
+      const obsoleteSecretNames = new Set<string>();
+
+      for (const [instanceId, instance] of Object.entries(next.providerInstances)) {
+        let persistedInstance = instance;
+        if (instance.environment) {
+          const environment: ProviderInstanceEnvironmentVariable[] = [];
+          for (const variable of instance.environment) {
+            const secretName = providerEnvironmentSecretName({
+              instanceId,
+              name: variable.name,
+            });
+            if (!variable.sensitive) {
+              obsoleteSecretNames.add(secretName);
+              environment.push(redactProviderEnvironmentVariable(variable));
+              continue;
+            }
+
+            nextEnvironmentSecretKeys.add(secretName);
+            if (variable.valueRedacted !== true) {
+              const value = variable.value ?? "";
+              if (value.length > 0) {
+                yield* writeTrackedProviderSecret(
+                  snapshots,
+                  secretName,
+                  providerEnvironmentTextEncoder.encode(value),
+                  `secret for provider instance '${instanceId}' environment variable '${variable.name}'`,
+                );
+                environment.push({ ...variable, value: "", valueRedacted: true });
+              } else {
+                obsoleteSecretNames.add(secretName);
+                nextEnvironmentSecretKeys.delete(secretName);
+                const { valueRedacted: _valueRedacted, ...withoutRedaction } = variable;
+                environment.push(withoutRedaction);
+              }
+              continue;
+            }
+            environment.push(redactProviderEnvironmentVariable(variable));
+          }
+          persistedInstance = { ...persistedInstance, environment };
+        }
+
+        if (isRecord(instance.config)) {
+          const config: Record<string, unknown> = { ...instance.config };
+          let changed = false;
+          for (const key of SENSITIVE_PROVIDER_INSTANCE_CONFIG_KEYS) {
+            const secretName = providerConfigSecretName({ instanceId, key });
+            const value = instance.config[key];
+            if (typeof value !== "string" || value.length === 0) {
+              obsoleteSecretNames.add(secretName);
+              delete config[`${key}Redacted`];
+              continue;
+            }
+            nextConfigSecretKeys.add(secretName);
+            yield* writeTrackedProviderSecret(
+              snapshots,
+              secretName,
+              providerEnvironmentTextEncoder.encode(value),
+              `secret for provider instance '${instanceId}' config '${key}'`,
+            );
+            config[key] = "";
+            config[`${key}Redacted`] = true;
+            changed = true;
+          }
+          if (changed) persistedInstance = { ...persistedInstance, config };
+        }
+        providerInstances[instanceId] = persistedInstance;
+      }
+
+      for (const [instanceId, instance] of Object.entries(current.providerInstances)) {
+        for (const variable of instance.environment ?? []) {
+          if (!variable.sensitive) continue;
+          const secretName = providerEnvironmentSecretName({ instanceId, name: variable.name });
+          if (!nextEnvironmentSecretKeys.has(secretName)) {
+            obsoleteSecretNames.add(secretName);
+          }
+        }
+        if (isRecord(instance.config)) {
+          for (const key of SENSITIVE_PROVIDER_INSTANCE_CONFIG_KEYS) {
+            const secretName = providerConfigSecretName({ instanceId, key });
+            if (!nextConfigSecretKeys.has(secretName)) {
+              obsoleteSecretNames.add(secretName);
+            }
+          }
+        }
+      }
+
+      const liveSecretNames = new Set([...nextEnvironmentSecretKeys, ...nextConfigSecretKeys]);
+      for (const name of liveSecretNames) {
+        obsoleteSecretNames.delete(name);
+      }
+
+      return {
+        settings: {
+          ...next,
+          providerInstances: providerInstances as ServerSettings["providerInstances"],
+        },
+        liveSecretNames,
+        obsoleteSecretNames,
+      };
+    });
+
   const withCredentialState = (settings: ServerSettings) =>
     Effect.all({
-      kilo: providerCredentials.isServerPasswordConfigured("kilo"),
       opencode: providerCredentials.isServerPasswordConfigured("opencode"),
     }).pipe(
       Effect.map(
@@ -266,10 +1191,6 @@ const makeServerSettings = Effect.gen(function* () {
           ...settings,
           providers: {
             ...settings.providers,
-            kilo: {
-              ...settings.providers.kilo,
-              serverPasswordConfigured: configured.kilo,
-            },
             opencode: {
               ...settings.providers.opencode,
               serverPasswordConfigured: configured.opencode,
@@ -287,79 +1208,154 @@ const makeServerSettings = Effect.gen(function* () {
       ),
     );
 
-  const loadSettingsFromDisk = Effect.gen(function* () {
-    const exists = yield* fs.exists(settingsPath).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ServerSettingsError({
-            settingsPath,
-            detail: "failed to check settings file existence",
-            cause,
-          }),
-      ),
-    );
-    if (!exists) {
-      return {
-        settings: yield* withCredentialState(DEFAULT_SERVER_SETTINGS),
-        revision: 0,
-        migrated: false,
-      };
-    }
+  const runObsoleteSecretCleanup = (
+    obsoleteSecretNames: ReadonlySet<string>,
+  ): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      const names = new Set([...pendingObsoleteSecretNames, ...obsoleteSecretNames]);
+      for (const name of names) {
+        const removed = yield* secretStore.remove(name).pipe(
+          Effect.as(true),
+          Effect.catch((error) =>
+            Effect.logWarning("failed to remove obsolete provider instance secret", {
+              path: settingsPath,
+              secret: name,
+              error,
+            }).pipe(Effect.as(false)),
+          ),
+        );
+        if (removed) {
+          pendingObsoleteSecretNames.delete(name);
+        } else {
+          pendingObsoleteSecretNames.add(name);
+        }
+      }
+    });
 
-    const raw = yield* fs.readFileString(settingsPath).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ServerSettingsError({
-            settingsPath,
-            detail: "failed to read settings file",
-            cause,
-          }),
-      ),
-    );
-    const decoded = decodeSettingsFromJson(settingsPath, raw);
-    if (decoded._tag === "Failure") {
-      const quarantinePath = `${settingsPath}.invalid-${Date.now()}`;
-      yield* fs.rename(settingsPath, quarantinePath).pipe(Effect.catch(() => Effect.void));
-      yield* Effect.logWarning("quarantined invalid settings.json, using defaults", {
-        path: settingsPath,
-        quarantinePath,
-        error: decoded.error,
-      });
-      return {
-        settings: yield* withCredentialState(DEFAULT_SERVER_SETTINGS),
-        revision: 0,
-        migrated: false,
-      };
+  const hasPlaintextProviderInstanceSecrets = (settings: ServerSettings): boolean => {
+    for (const instance of Object.values(settings.providerInstances)) {
+      if (
+        instance.environment?.some(
+          (variable) =>
+            variable.sensitive &&
+            variable.valueRedacted !== true &&
+            (variable.value ?? "").length > 0,
+        )
+      ) {
+        return true;
+      }
+      if (isRecord(instance.config)) {
+        for (const key of SENSITIVE_PROVIDER_INSTANCE_CONFIG_KEYS) {
+          const value = instance.config[key];
+          if (
+            typeof value === "string" &&
+            value.length > 0 &&
+            instance.config[`${key}Redacted`] !== true
+          ) {
+            return true;
+          }
+        }
+      }
     }
-    const legacyPasswords = readLegacyProviderPasswords(raw);
-    yield* Effect.forEach(
-      legacyPasswords,
-      ([provider, password]) => providerCredentials.replaceServerPassword(provider, password),
-      { discard: true },
-    ).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ServerSettingsError({
-            settingsPath,
-            detail: "failed to migrate provider credentials",
-            cause,
-          }),
-      ),
-    );
-    return {
-      settings: yield* withCredentialState(decoded.value),
-      revision: decoded.revision,
-      migrated:
-        legacyPasswords.size > 0 ||
-        decoded.legacyFormat ||
-        decoded.migrationVersion !== SERVER_SETTINGS_MIGRATION_VERSION,
-    };
-  });
+    return false;
+  };
 
-  const writeSettingsAtomically = (snapshot: ServerSettingsSnapshot) => {
+  const loadSettingsFromDisk = (passwordSnapshots: ProviderPasswordSnapshots) =>
+    Effect.gen(function* () {
+      const exists = yield* fs.exists(settingsPath).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ServerSettingsError({
+              settingsPath,
+              detail: "failed to check settings file existence",
+              cause,
+            }),
+        ),
+      );
+      if (!exists) {
+        return {
+          settings: yield* withCredentialState(DEFAULT_SERVER_SETTINGS),
+          revision: 0,
+          migrated: false,
+          legacyProviderImports: EMPTY_LEGACY_PROVIDER_IMPORTS,
+        };
+      }
+
+      const raw = yield* fs.readFileString(settingsPath).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ServerSettingsError({
+              settingsPath,
+              detail: "failed to read settings file",
+              cause,
+            }),
+        ),
+      );
+      const decoded = decodeSettingsFromJson(settingsPath, raw);
+      if (decoded._tag === "UnsupportedVersion") {
+        return yield* new ServerSettingsError({
+          settingsPath,
+          detail: `Settings use format ${decoded.migrationVersion}, but this build supports ${SERVER_SETTINGS_MIGRATION_VERSION}. Update Synara to open them.`,
+        });
+      }
+      if (decoded._tag === "InvalidLegacyImportReceipt") {
+        return yield* new ServerSettingsError({
+          settingsPath,
+          detail: "Legacy provider import metadata is unreadable.",
+        });
+      }
+      if (decoded._tag === "Failure") {
+        const quarantinePath = `${settingsPath}.invalid-${Date.now()}`;
+        yield* fs.rename(settingsPath, quarantinePath).pipe(Effect.catch(() => Effect.void));
+        yield* Effect.logWarning("quarantined invalid settings.json, using defaults", {
+          path: settingsPath,
+          quarantinePath,
+          error: decoded.error,
+        });
+        return {
+          settings: yield* withCredentialState(DEFAULT_SERVER_SETTINGS),
+          revision: 0,
+          migrated: false,
+          legacyProviderImports: EMPTY_LEGACY_PROVIDER_IMPORTS,
+        };
+      }
+      const hasPlaintextInstanceSecrets = hasPlaintextProviderInstanceSecrets(decoded.value);
+      const legacyPasswords = readLegacyProviderPasswords(raw);
+      yield* Effect.forEach(
+        legacyPasswords,
+        ([provider, password]) =>
+          replaceTrackedProviderPassword(passwordSnapshots, provider, password),
+        { discard: true },
+      );
+      // Materialize redacted secrets before startup persists a discovery, or an empty marker reads as cleared and drops the secret.
+      const materializedSettings = yield* materializeProviderEnvironmentSecrets(
+        withSanitizedTaskModelSelections(
+          yield* withCredentialState(migrateSettings(decoded.value, decoded.migrationVersion)),
+        ),
+      );
+      return {
+        settings: materializedSettings,
+        revision: decoded.revision,
+        legacyProviderImports: decoded.legacyProviderImports,
+        migrated:
+          hasPlaintextInstanceSecrets ||
+          legacyPasswords.size > 0 ||
+          decoded.legacyFormat ||
+          decoded.migrationVersion !== SERVER_SETTINGS_MIGRATION_VERSION,
+      };
+    });
+
+  const writeSettingsAtomically = (
+    snapshot: ServerSettingsSnapshot,
+    imports: LegacyProviderImports,
+  ) => {
+    const envelope =
+      imports.providerKinds.length > 0 || imports.instanceIds.length > 0
+        ? { ...snapshot, legacyProviderImports: imports }
+        : snapshot;
     return writeFileStringAtomically({
       filePath: settingsPath,
-      contents: `${JSON.stringify(snapshot, null, 2)}\n`,
+      contents: `${JSON.stringify(envelope, null, 2)}\n`,
     }).pipe(
       Effect.mapError(
         (cause) =>
@@ -378,6 +1374,8 @@ const makeServerSettings = Effect.gen(function* () {
       return yield* Deferred.await(startedDeferred);
     }
 
+    const providerSecretSnapshots: ProviderSecretSnapshots = new Map();
+    const providerPasswordSnapshots: ProviderPasswordSnapshots = new Map();
     const startup = Effect.gen(function* () {
       yield* fs.makeDirectory(path.dirname(settingsPath), { recursive: true }).pipe(
         Effect.mapError(
@@ -389,21 +1387,36 @@ const makeServerSettings = Effect.gen(function* () {
             }),
         ),
       );
-      const loaded = yield* loadSettingsFromDisk;
+      const loaded = yield* loadSettingsFromDisk(providerPasswordSnapshots);
+      let obsoleteSecretNames: ReadonlySet<string> | undefined;
       if (loaded.migrated) {
         loaded.revision += 1;
-        yield* writeSettingsAtomically({
-          revision: loaded.revision,
-          migrationVersion: SERVER_SETTINGS_MIGRATION_VERSION,
-          settings: loaded.settings,
-        });
+        const persisted = yield* persistProviderEnvironmentSecrets(
+          loaded.settings,
+          loaded.settings,
+          providerSecretSnapshots,
+        );
+        obsoleteSecretNames = persisted.obsoleteSecretNames;
+        yield* writeSettingsAtomically(
+          {
+            revision: loaded.revision,
+            migrationVersion: SERVER_SETTINGS_MIGRATION_VERSION,
+            settings: persisted.settings,
+          },
+          loaded.legacyProviderImports,
+        );
+        markLiveSecrets(persisted.liveSecretNames);
       }
       yield* Ref.set(settingsRef, loaded.settings);
       yield* Ref.set(revisionRef, loaded.revision);
+      if (obsoleteSecretNames) {
+        yield* runObsoleteSecretCleanup(obsoleteSecretNames);
+      }
     });
 
     const startupExit = yield* Effect.exit(startup);
     if (startupExit._tag === "Failure") {
+      yield* rollbackCredentialWrites(providerSecretSnapshots, providerPasswordSnapshots);
       yield* Deferred.failCause(startedDeferred, startupExit.cause).pipe(Effect.orDie);
       return yield* Effect.failCause(startupExit.cause);
     }
@@ -411,43 +1424,80 @@ const makeServerSettings = Effect.gen(function* () {
     yield* Deferred.succeed(startedDeferred, undefined).pipe(Effect.orDie);
   });
 
-  const getSettings = Ref.get(settingsRef).pipe(Effect.map(resolveTextGenerationProvider));
-  const updateSettings = (patch: ServerSettingsPatch) =>
+  let cachedRawSettings: ServerSettings | undefined;
+  let cachedProjectedSettings: ServerSettings | undefined;
+  const projectSettings = (settings: ServerSettings) => {
+    if (settings === cachedRawSettings && cachedProjectedSettings !== undefined) {
+      return cachedProjectedSettings;
+    }
+    const projected = resolveTextGenerationProvider(gateBetaOnlyProviders(settings));
+    cachedRawSettings = settings;
+    cachedProjectedSettings = projected;
+    return projected;
+  };
+  const getSettings = Ref.get(settingsRef).pipe(Effect.map(projectSettings));
+  const updateSettings = (
+    initialPatch: ServerUpdateSettingsInput,
+    derivePatch?: (current: ServerSettings) => ServerSettingsPatch,
+  ) =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
-        const disk = yield* loadSettingsFromDisk;
-        const current = disk.settings;
-        for (const provider of EXTERNAL_SERVER_PROVIDERS) {
-          const password = patch.providers?.[provider]?.serverPassword;
-          if (password !== undefined) {
-            yield* providerCredentials.replaceServerPassword(provider, password).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ServerSettingsError({
-                    settingsPath,
-                    detail: `failed to update ${provider} server password`,
-                    cause,
-                  }),
-              ),
+        const providerSecretSnapshots: ProviderSecretSnapshots = new Map();
+        const providerPasswordSnapshots: ProviderPasswordSnapshots = new Map();
+        const updateExit = yield* Effect.exit(
+          Effect.gen(function* () {
+            const disk = yield* loadSettingsFromDisk(providerPasswordSnapshots);
+            const current = disk.settings;
+            const { patch, imports } = prepareLegacyProviderImport(
+              current,
+              derivePatch?.(projectSettings(current)) ?? initialPatch,
+              disk.legacyProviderImports,
             );
-          }
-        }
-        const normalized = yield* normalizeSettings(
-          settingsPath,
-          current,
-          omitProviderPasswords(patch),
+            for (const provider of EXTERNAL_SERVER_PROVIDERS) {
+              const password = patch.providers?.[provider]?.serverPassword;
+              if (password !== undefined) {
+                yield* replaceTrackedProviderPassword(
+                  providerPasswordSnapshots,
+                  provider,
+                  password,
+                );
+              }
+            }
+            const normalized = yield* normalizeSettings(
+              settingsPath,
+              current,
+              omitProviderPasswords(patch),
+            );
+            const next = yield* withCredentialState(normalized);
+            const nextRevision = Math.max(disk.revision, yield* Ref.get(revisionRef)) + 1;
+            const {
+              settings: persistedSettings,
+              liveSecretNames,
+              obsoleteSecretNames,
+            } = yield* persistProviderEnvironmentSecrets(current, next, providerSecretSnapshots);
+            yield* writeSettingsAtomically(
+              {
+                revision: nextRevision,
+                migrationVersion: SERVER_SETTINGS_MIGRATION_VERSION,
+                settings: persistedSettings,
+              },
+              imports,
+            );
+            markLiveSecrets(liveSecretNames);
+            return { next, nextRevision, obsoleteSecretNames };
+          }),
         );
-        const next = yield* withCredentialState(normalized);
-        const nextRevision = Math.max(disk.revision, yield* Ref.get(revisionRef)) + 1;
-        yield* writeSettingsAtomically({
-          revision: nextRevision,
-          migrationVersion: SERVER_SETTINGS_MIGRATION_VERSION,
-          settings: next,
-        });
+        if (updateExit._tag === "Failure") {
+          yield* rollbackCredentialWrites(providerSecretSnapshots, providerPasswordSnapshots);
+          return yield* Effect.failCause(updateExit.cause);
+        }
+
+        const { next, nextRevision, obsoleteSecretNames } = updateExit.value;
         yield* Ref.set(settingsRef, next);
         yield* Ref.set(revisionRef, nextRevision);
         yield* emitChange(next);
-        return resolveTextGenerationProvider(next);
+        yield* runObsoleteSecretCleanup(obsoleteSecretNames);
+        return projectSettings(next);
       }),
     );
 
@@ -464,13 +1514,21 @@ const makeServerSettings = Effect.gen(function* () {
       })),
     ),
     updateSettings,
-    updateSettingsView: (patch) => updateSettings(patch).pipe(Effect.map(toServerSettingsView)),
+    updateSettingsView: (patch) =>
+      updateSettings(patch).pipe(
+        Effect.map((settings) => toServerSettingsUpdateView(settings, patch)),
+      ),
+    subscribeChanges: PubSub.subscribe(changesPubSub).pipe(
+      Effect.map((subscription) =>
+        Stream.fromSubscription(subscription).pipe(Stream.map(projectSettings)),
+      ),
+    ),
     get streamChanges() {
-      return Stream.fromPubSub(changesPubSub).pipe(Stream.map(resolveTextGenerationProvider));
+      return Stream.fromPubSub(changesPubSub).pipe(Stream.map(projectSettings));
     },
     get streamViews() {
       return Stream.fromPubSub(changesPubSub).pipe(
-        Stream.map(resolveTextGenerationProvider),
+        Stream.map(projectSettings),
         Stream.map(toServerSettingsView),
       );
     },
@@ -478,5 +1536,5 @@ const makeServerSettings = Effect.gen(function* () {
 });
 
 export const ServerSettingsLive = Layer.effect(ServerSettingsService, makeServerSettings).pipe(
-  Layer.provide(ProviderCredentialsLive),
+  Layer.provide(Layer.mergeAll(ProviderCredentialsLive, ServerSecretStoreLive)),
 );

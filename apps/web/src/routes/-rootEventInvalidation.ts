@@ -1,15 +1,16 @@
-// FILE: -rootEventInvalidation.ts
-// Purpose: Classifies streamed orchestration events that invalidate shared query caches.
-// Layer: Root route utility
-// Exports: Event invalidation predicates for provider, project, Git, and Studio output caches.
-
 import {
   STUDIO_OUTPUTS_ACTIVITY_KIND,
   type OrchestrationEvent,
   type ThreadId,
 } from "@synara/contracts";
 import { resolveThreadWorkspaceCwd } from "@synara/shared/threadEnvironment";
+import type { QueryClient } from "@tanstack/react-query";
 
+import { providerQueryKeys } from "../lib/providerReactQuery";
+import {
+  invalidateSettledTurnProjectQueriesForCwds,
+  projectQueryKeys,
+} from "../lib/projectReactQuery";
 import type { AppState } from "../storeState";
 import { getThreadFromState } from "../threadDerivation";
 
@@ -19,12 +20,19 @@ const FILE_CHANGE_EVENT_TYPES = new Set<OrchestrationEvent["type"]>([
   "thread.conversation-rolled-back",
 ]);
 
+// Reverts and rollbacks rewrite the checkpoints diffs were read from; a finalized turn diff only adds one.
 export function shouldInvalidateProviderQueriesForEvent(event: OrchestrationEvent): boolean {
-  return FILE_CHANGE_EVENT_TYPES.has(event.type);
+  return event.type === "thread.reverted" || event.type === "thread.conversation-rolled-back";
+}
+
+export function getTurnDiffInvalidationThreadIdForEvent(
+  event: OrchestrationEvent,
+): ThreadId | null {
+  return event.type === "thread.turn-diff-completed" ? event.payload.threadId : null;
 }
 
 export function shouldInvalidateGitQueriesForEvent(event: OrchestrationEvent): boolean {
-  if (FILE_CHANGE_EVENT_TYPES.has(event.type)) {
+  if (FILE_CHANGE_EVENT_TYPES.has(event.type) || isPotentiallyFileMutatingToolCompletion(event)) {
     return true;
   }
 
@@ -46,13 +54,75 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-// Activities stream while a turn is still running; file-change tool calls are the
-// earliest signal that workspace files were touched. Invalidating the project
-// file queries on them lets the editor file tree and open file preview refresh
-// mid-turn instead of waiting for the turn diff to complete.
+function activityItemType(event: OrchestrationEvent): unknown {
+  if (event.type !== "thread.activity-appended") {
+    return null;
+  }
+  const payload = isRecord(event.payload.activity.payload) ? event.payload.activity.payload : null;
+  const data = payload && isRecord(payload.data) ? payload.data : null;
+  const item = data && isRecord(data.item) ? data.item : null;
+  return payload?.itemType ?? data?.itemType ?? item?.type ?? item?.kind;
+}
+
+// Shell commands are never listed: a read-looking command can still write, so commands keep refreshing.
+const READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "read",
+  "readfile",
+  "viewfile",
+  "grep",
+  "glob",
+  "ls",
+  "findfiles",
+  "searchfiles",
+  "websearch",
+  "webfetch",
+  "todoread",
+  "notebookread",
+]);
+const READ_ONLY_ACP_TOOL_KINDS: ReadonlySet<string> = new Set(["read", "search", "fetch", "think"]);
+
+function isKnownReadOnlyToolCompletion(event: OrchestrationEvent): boolean {
+  if (event.type !== "thread.activity-appended") {
+    return false;
+  }
+  const itemType = activityItemType(event);
+  if (itemType === "web_search" || itemType === "image_view") {
+    return true;
+  }
+  const payload = isRecord(event.payload.activity.payload) ? event.payload.activity.payload : null;
+  const data = payload && isRecord(payload.data) ? payload.data : null;
+  if (typeof data?.kind === "string" && READ_ONLY_ACP_TOOL_KINDS.has(data.kind)) {
+    return true;
+  }
+  // Exact names only: an MCP tool or anything unrecognized may write and stays a refresh trigger.
+  const toolName = data?.toolName ?? payload?.toolName;
+  return (
+    typeof toolName === "string" &&
+    READ_ONLY_TOOL_NAMES.has(toolName.toLowerCase().replace(/[^a-z]/g, ""))
+  );
+}
+
+function isPotentiallyFileMutatingToolCompletion(event: OrchestrationEvent): boolean {
+  if (
+    event.type !== "thread.activity-appended" ||
+    event.payload.activity.kind !== "tool.completed"
+  ) {
+    return false;
+  }
+  return !isKnownReadOnlyToolCompletion(event);
+}
+
+/** Tool completions only move the local working copy, so they skip the GitHub repository and pull request refresh. */
+export function isLocalGitActivityInvalidationEvent(event: OrchestrationEvent): boolean {
+  return isPotentiallyFileMutatingToolCompletion(event);
+}
+
 export function getProjectFileInvalidationThreadIdForEvent(
   event: OrchestrationEvent,
 ): ThreadId | null {
+  if (FILE_CHANGE_EVENT_TYPES.has(event.type)) {
+    return "threadId" in event.payload ? (event.payload.threadId as ThreadId) : null;
+  }
   if (event.type !== "thread.activity-appended") {
     return null;
   }
@@ -60,21 +130,20 @@ export function getProjectFileInvalidationThreadIdForEvent(
   if (!payload) {
     return null;
   }
-  const data = isRecord(payload.data) ? payload.data : null;
-  const item = data && isRecord(data.item) ? data.item : null;
-  const itemType = payload.itemType ?? data?.itemType ?? item?.type ?? item?.kind;
-  if (payload.requestKind === "file-change" || itemType === "file_change") {
+  if (
+    payload.requestKind === "file-change" ||
+    activityItemType(event) === "file_change" ||
+    isPotentiallyFileMutatingToolCompletion(event)
+  ) {
     return event.payload.threadId;
   }
   return null;
 }
 
-/** Invalidates one Studio output list after attribution or filesystem state changes. */
 export function getStudioOutputInvalidationThreadIdForEvent(
   event: OrchestrationEvent,
 ): ThreadId | null {
   if (event.type === "thread.activity-appended") {
-    // Server-side per-turn output capture is the authoritative attribution signal.
     if (event.payload.activity.kind === STUDIO_OUTPUTS_ACTIVITY_KIND) {
       return event.payload.threadId;
     }
@@ -110,4 +179,30 @@ export function resolveGitInvalidationCwdForThreadId(
     envMode: thread.envMode,
     worktreePath: thread.worktreePath,
   });
+}
+
+export function invalidateFinalizedTurnDiffQueries(
+  queryClient: QueryClient,
+  state: AppState,
+  threadIds: Iterable<ThreadId>,
+): boolean {
+  const cwds = new Set<string>();
+  let resolvedEveryThread = true;
+  for (const threadId of threadIds) {
+    void queryClient.invalidateQueries({
+      queryKey: [...providerQueryKeys.all, "checkpointDiff", threadId],
+    });
+    const cwd = resolveGitInvalidationCwdForThreadId(state, threadId);
+    if (cwd) {
+      cwds.add(cwd);
+    } else {
+      resolvedEveryThread = false;
+    }
+  }
+  if (!resolvedEveryThread) {
+    void queryClient.invalidateQueries({ queryKey: projectQueryKeys.all });
+    return false;
+  }
+  void invalidateSettledTurnProjectQueriesForCwds(queryClient, cwds);
+  return true;
 }

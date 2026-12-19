@@ -1,25 +1,5 @@
-// FILE: composerSlashCommands.ts
-// Purpose: Share Synara's built-in composer slash command names across web UI
-//          parsing and server-side profile stats backfills.
-// Layer: Shared runtime utility
-// Exports: command-name constants and normalization helpers.
-
-export const BUILT_IN_COMPOSER_SLASH_COMMANDS = [
-  "clear",
-  "compact",
-  "model",
-  "plan",
-  "default",
-  "review",
-  "fork",
-  "side",
-  "status",
-  "subagents",
-  "fast",
-  "export",
-  "feedback",
-  "automation",
-] as const;
+import { BUILT_IN_COMPOSER_SLASH_COMMANDS } from "@synara/contracts/composerSlashCommands";
+export { BUILT_IN_COMPOSER_SLASH_COMMANDS };
 
 export type BuiltInComposerSlashCommand = (typeof BUILT_IN_COMPOSER_SLASH_COMMANDS)[number];
 

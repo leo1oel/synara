@@ -1,10 +1,12 @@
-// FILE: useThreadHandoff.ts
-// Purpose: Creates provider-to-provider handoff threads from the active web state.
-// Layer: Web hook
-// Exports: useThreadHandoff
+import { useTranslation } from "~/i18n";
 
 import { useNavigate } from "@tanstack/react-router";
-import { type ProviderKind } from "@synara/contracts";
+import {
+  PROVIDER_DISPLAY_NAMES,
+  type ModelSelection,
+  type ProviderInstanceId,
+  type ProviderKind,
+} from "@synara/contracts";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { useProviderStatusesForLocalConfig } from "./useProviderStatusesForLocalConfig";
 import { useRefreshProviderStatusesNow } from "./useProviderStatusRefresh";
@@ -12,7 +14,9 @@ import {
   buildThreadHandoffImportedActivities,
   buildThreadHandoffImportedMessages,
   canCreateThreadHandoff,
-  resolveAvailableHandoffTargetProviders,
+  ProviderHandoffBackgroundTasksError,
+  type ProviderHandoffOutcome,
+  resolveProviderHandoffOutcome,
   resolveThreadHandoffModelSelection,
   resolveThreadHandoffTitle,
 } from "../lib/threadHandoff";
@@ -20,54 +24,151 @@ import { resolveProviderSendAvailabilityWithRefresh } from "../lib/providerAvail
 import { newCommandId, newThreadId } from "../lib/utils";
 import { readNativeApi } from "../nativeApi";
 import { useStore } from "../store";
+import { getThreadFromState } from "../threadDerivation";
 import { type Thread } from "../types";
 
+const PROVIDER_HANDOFF_OUTCOME_TIMEOUT_MS = 120_000;
+
+function waitForProviderHandoffOutcome(
+  threadId: Thread["id"],
+  commandId: string,
+): Promise<ProviderHandoffOutcome> {
+  const read = () =>
+    resolveProviderHandoffOutcome(getThreadFromState(useStore.getState(), threadId), commandId);
+  const initial = read();
+  if (initial.status !== "pending") {
+    return Promise.resolve(initial);
+  }
+  return new Promise((resolve) => {
+    const finish = (outcome: ProviderHandoffOutcome) => {
+      window.clearTimeout(timeout);
+      unsubscribe();
+      resolve(outcome);
+    };
+    const unsubscribe = useStore.subscribe(() => {
+      const outcome = read();
+      if (outcome.status !== "pending") {
+        finish(outcome);
+      }
+    });
+    const timeout = window.setTimeout(
+      () => finish({ status: "pending" }),
+      PROVIDER_HANDOFF_OUTCOME_TIMEOUT_MS,
+    );
+  });
+}
+
 export function useThreadHandoff() {
+  const { t } = useTranslation();
+
   const navigate = useNavigate();
   const projects = useStore((store) => store.projects);
   const syncServerShellSnapshot = useStore((store) => store.syncServerShellSnapshot);
   const providerStatuses = useProviderStatusesForLocalConfig();
   const refreshProviderStatuses = useRefreshProviderStatusesNow();
 
-  const createThreadHandoff = async (
+  const prepareThreadHandoff = async (
     thread: Thread,
     targetProvider: ProviderKind,
-  ): Promise<Thread["id"]> => {
+    targetProviderInstanceId?: ProviderInstanceId,
+  ) => {
     const api = readNativeApi();
     if (!api) {
-      throw new Error("Native API not found");
+      throw new Error(t("common:nativeAPINotFound"));
     }
 
     const project = projects.find((entry) => entry.id === thread.projectId);
     if (!project) {
-      throw new Error("Project not found for handoff thread.");
+      throw new Error(t("common:projectNotFoundForHandoffThread"));
     }
 
     if (!canCreateThreadHandoff({ thread })) {
-      throw new Error("This thread cannot be handed off yet.");
+      throw new Error(t("common:thisThreadCannotBeHandedOffYet"));
     }
+    const sourceProviderInstanceId =
+      thread.session?.providerInstanceId ??
+      thread.modelSelection.instanceId ??
+      thread.modelSelection.provider;
+    const targetInstanceId = targetProviderInstanceId ?? targetProvider;
     if (
-      !resolveAvailableHandoffTargetProviders(thread.modelSelection.provider).includes(
-        targetProvider,
-      )
+      targetProvider === thread.modelSelection.provider &&
+      targetInstanceId === sourceProviderInstanceId
     ) {
-      throw new Error("This handoff target is not available for the current thread.");
+      throw new Error(t("common:thisHandoffTargetIsNotAvailableForTheCurrent"));
     }
     const targetAvailability = await resolveProviderSendAvailabilityWithRefresh({
       provider: targetProvider,
+      ...(targetProviderInstanceId ? { instanceId: targetProviderInstanceId } : {}),
       statuses: providerStatuses,
       refreshStatuses: () => refreshProviderStatuses({ silent: true }),
     });
     if (!targetAvailability.usable) {
-      throw new Error(targetAvailability.unavailableReason);
+      throw new Error(
+        targetAvailability.usable
+          ? t("common:thisHandoffTargetIsNotAvailableForTheCurrent")
+          : targetAvailability.unavailableReason,
+      );
     }
+
+    const modelSelection = resolveThreadHandoffModelSelection({
+      sourceThread: thread,
+      targetProvider,
+      targetProviderInstanceId,
+      projectDefaultModelSelection: project.defaultModelSelection,
+      stickyModelSelectionByProvider:
+        useComposerDraftStore.getState().stickyModelSelectionByProvider,
+    });
+    return { api, modelSelection };
+  };
+
+  const continueThreadHandoff = async (
+    thread: Thread,
+    targetProvider: ProviderKind,
+    targetProviderInstanceId?: ProviderInstanceId,
+    explicitModelSelection?: ModelSelection,
+    options?: { readonly stopBackgroundTasks?: boolean },
+  ): Promise<void> => {
+    const prepared = await prepareThreadHandoff(thread, targetProvider, targetProviderInstanceId);
+    const modelSelection = explicitModelSelection ?? prepared.modelSelection;
+    const commandId = newCommandId();
+    useComposerDraftStore.getState().setModelSelectionAndSticky(thread.id, modelSelection);
+    await prepared.api.orchestration.dispatchCommand({
+      type: "thread.meta.update",
+      commandId,
+      threadId: thread.id,
+      modelSelection,
+      providerHandoff: true,
+      ...(options?.stopBackgroundTasks ? { providerHandoffStopsBackgroundTasks: true } : {}),
+    });
+    const outcome = await waitForProviderHandoffOutcome(thread.id, commandId);
+    const targetName = PROVIDER_DISPLAY_NAMES[targetProvider] ?? targetProvider;
+    if (outcome.status === "failed" && outcome.blockedByBackgroundTasks) {
+      throw new ProviderHandoffBackgroundTasksError(thread.modelSelection.provider, targetProvider);
+    }
+    if (outcome.status === "failed") {
+      throw new Error(t("common:couldNotStart", { value0: targetName, value1: outcome.detail }));
+    }
+    if (outcome.status === "pending") {
+      throw new Error(t("common:isStillStartingTryAgainOnceItIsReady", { value0: targetName }));
+    }
+  };
+
+  const createThreadHandoff = async (
+    thread: Thread,
+    targetProvider: ProviderKind,
+    targetProviderInstanceId?: ProviderInstanceId,
+  ): Promise<Thread["id"]> => {
+    const { api, modelSelection } = await prepareThreadHandoff(
+      thread,
+      targetProvider,
+      targetProviderInstanceId,
+    );
 
     const nextThreadId = newThreadId();
     const createdAt = new Date().toISOString();
     const importedMessages = buildThreadHandoffImportedMessages(thread);
     const importedActivities = buildThreadHandoffImportedActivities(thread);
-    const { copyTransferableComposerState, stickyModelSelectionByProvider } =
-      useComposerDraftStore.getState();
+    const { copyTransferableComposerState } = useComposerDraftStore.getState();
 
     await api.orchestration.dispatchCommand({
       type: "thread.handoff.create",
@@ -76,12 +177,7 @@ export function useThreadHandoff() {
       sourceThreadId: thread.id,
       projectId: thread.projectId,
       title: resolveThreadHandoffTitle(thread),
-      modelSelection: resolveThreadHandoffModelSelection({
-        sourceThread: thread,
-        targetProvider,
-        projectDefaultModelSelection: project.defaultModelSelection,
-        stickyModelSelectionByProvider,
-      }),
+      modelSelection,
       runtimeMode: thread.runtimeMode,
       interactionMode: thread.interactionMode,
       envMode: thread.envMode ?? (thread.worktreePath ? "worktree" : "local"),
@@ -120,6 +216,7 @@ export function useThreadHandoff() {
   };
 
   return {
+    continueThreadHandoff,
     createThreadHandoff,
   };
 }

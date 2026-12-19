@@ -1,0 +1,20 @@
+import type { ComponentProps } from "react";
+import { cn } from "~/lib/utils";
+import { hoverRevealShowClassName, type HoverActionsGroup } from "~/rowHoverReveal";
+
+export function RowHoverActions({
+  group,
+  className,
+  ...props
+}: ComponentProps<"div"> & { group: HoverActionsGroup }) {
+  return (
+    <div
+      {...props}
+      className={cn(
+        "absolute inset-y-0 right-0 my-auto inline-flex items-center",
+        hoverRevealShowClassName(group),
+        className,
+      )}
+    />
+  );
+}

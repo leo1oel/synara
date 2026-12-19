@@ -1,8 +1,3 @@
-// FILE: skillPromptInjection.test.ts
-// Purpose: Verifies which providers receive inlined portable skill instructions
-//          and that the inline text respects the turn character budget.
-// Layer: Server provider tests
-
 import { mkdtempSync, rmSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import * as os from "node:os";
@@ -12,6 +7,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   buildInlineSkillInstructions,
+  selectSkillsToInline,
   shouldInlineSkillForProvider,
 } from "./skillPromptInjection.ts";
 
@@ -20,13 +16,20 @@ const codexSkillPath = "/Users/me/.codex/skills/reviewer/SKILL.md";
 const claudeSkillPath = "/Users/me/.claude/skills/reviewer/SKILL.md";
 const cursorSkillPath = "/Users/me/.cursor/skills/reviewer/SKILL.md";
 const piSkillPath = "/Users/me/.pi/agent/skills/reviewer/SKILL.md";
+const devinSkillPath = "/Users/me/.config/devin/skills/reviewer/SKILL.md";
+const cognitionSkillPath = "/Users/me/.config/cognition/skills/reviewer/SKILL.md";
+const agentsSkillPath = "/Users/me/.agents/skills/reviewer/SKILL.md";
+const windsurfSkillPath = "/repo/.windsurf/skills/reviewer/SKILL.md";
+const codeiumSkillPath = "/Users/me/.codeium/windsurf/skills/reviewer/SKILL.md";
 
 describe("shouldInlineSkillForProvider", () => {
   it("skips codex-native and synara roots for codex but inlines foreign provider roots", () => {
-    // Codex loads .codex roots natively and ~/.synara/skills via the extra
-    // skill root registered at session start.
     expect(shouldInlineSkillForProvider("codex", synaraSkillPath)).toBe(false);
     expect(shouldInlineSkillForProvider("codex", codexSkillPath)).toBe(false);
+    expect(shouldInlineSkillForProvider("codex", agentsSkillPath)).toBe(false);
+    expect(shouldInlineSkillForProvider("codex", "/repo/.agents/skills/reviewer/SKILL.md")).toBe(
+      false,
+    );
     expect(shouldInlineSkillForProvider("codex", claudeSkillPath)).toBe(true);
     expect(shouldInlineSkillForProvider("codex", cursorSkillPath)).toBe(true);
   });
@@ -49,8 +52,25 @@ describe("shouldInlineSkillForProvider", () => {
     expect(shouldInlineSkillForProvider("pi", piSkillPath)).toBe(false);
   });
 
+  it("skips Devin-native skill roots and inlines foreign roots", () => {
+    for (const nativePath of [
+      devinSkillPath,
+      cognitionSkillPath,
+      agentsSkillPath,
+      windsurfSkillPath,
+      codeiumSkillPath,
+      claudeSkillPath,
+      "C:\\Users\\me\\AppData\\Roaming\\devin\\skills\\reviewer\\SKILL.md",
+    ]) {
+      expect(shouldInlineSkillForProvider("devin", nativePath)).toBe(false);
+    }
+    for (const foreignPath of [synaraSkillPath, codexSkillPath, cursorSkillPath, piSkillPath]) {
+      expect(shouldInlineSkillForProvider("devin", foreignPath)).toBe(true);
+    }
+  });
+
   it("always inlines for providers without native skill support", () => {
-    for (const provider of ["antigravity", "grok", "kilo", "opencode"] as const) {
+    for (const provider of ["antigravity", "grok", "opencode"] as const) {
       expect(shouldInlineSkillForProvider(provider, synaraSkillPath)).toBe(true);
       expect(shouldInlineSkillForProvider(provider, claudeSkillPath)).toBe(true);
     }
@@ -103,12 +123,130 @@ describe("buildInlineSkillInstructions", () => {
     }
   });
 
-  it("does not inline synara-rooted skills for codex (covered by the extra skill root)", async () => {
-    const text = await buildInlineSkillInstructions({
-      provider: "codex",
-      skills: [{ name: "reviewer", path: synaraSkillPath }],
-      maxChars: 10_000,
-    });
-    expect(text).toBe("");
+  it.each([".synara", ".agents"])(
+    "does not duplicate %s skill instructions loaded natively by Codex",
+    async (skillRoot) => {
+      const root = mkdtempSync(path.join(os.tmpdir(), "skill-native-"));
+      const skillDir = path.join(root, skillRoot, "skills", "reviewer");
+      try {
+        await mkdir(skillDir, { recursive: true });
+        const skillPath = path.join(skillDir, "SKILL.md");
+        await writeFile(skillPath, "# Reviewer\n\nAlways review carefully.");
+
+        const text = await buildInlineSkillInstructions({
+          provider: "codex",
+          skills: [{ name: "reviewer", path: skillPath }],
+          maxChars: 10_000,
+        });
+        expect(text).toBe("");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+});
+
+describe("buildInlineSkillInstructions for Claude's skills plugin", () => {
+  it("points a mentioned plugin-served skill at the Skill tool instead of pasting it again", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "skill-claude-plugin-"));
+    const bundledPath = path.join(root, "embedded_skills", "abstract-review", "SKILL.md");
+    const otherPath = path.join(root, "elsewhere", "reviewer", "SKILL.md");
+    try {
+      await mkdir(path.dirname(bundledPath), { recursive: true });
+      await mkdir(path.dirname(otherPath), { recursive: true });
+      await writeFile(bundledPath, "# Slides\n\nBUNDLED BODY");
+      await writeFile(otherPath, "# Reviewer\n\nOTHER BODY");
+
+      const text = await buildInlineSkillInstructions({
+        provider: "claudeAgent",
+        skills: [
+          { name: "abstract-review", path: bundledPath },
+          { name: "reviewer", path: otherPath },
+        ],
+        maxChars: 10_000,
+        nativelyServedSkills: new Map([[bundledPath, "lattice:abstract-review"]]),
+      });
+
+      // Served: one pointer naming what Claude lists, never the body.
+      expect(text).toContain('invoke="lattice:abstract-review"');
+      expect(text).toContain(`path=${JSON.stringify(bundledPath)}`);
+      expect(text).toContain("Skill tool");
+      expect(text).not.toContain("BUNDLED BODY");
+      // Not served (for example a skill Settings turned off): still inlined.
+      expect(text).toContain("OTHER BODY");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("inlines a bundled skill for Claude when this session's plugin does not serve it", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "skill-claude-unserved-"));
+    const bundledPath = path.join(root, "embedded_skills", "research-writing", "SKILL.md");
+    try {
+      await mkdir(path.dirname(bundledPath), { recursive: true });
+      await writeFile(bundledPath, "# Research\n\nRESEARCH BODY");
+
+      const text = await buildInlineSkillInstructions({
+        provider: "claudeAgent",
+        skills: [{ name: "research-writing", path: bundledPath }],
+        maxChars: 10_000,
+        nativelyServedSkills: new Map(),
+      });
+
+      expect(text).toContain("RESEARCH BODY");
+      expect(text).not.toContain("invoke=");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("selectSkillsToInline", () => {
+  const claudeSkill = { name: "reviewer", path: claudeSkillPath };
+  const sharedCodexSkill = { name: "check-code", path: codexSkillPath };
+
+  it("leaves a leading .claude skill to Claude Code's own /name loading", () => {
+    expect(
+      selectSkillsToInline({
+        provider: "claudeAgent",
+        skills: [claudeSkill],
+        providerInput: "/reviewer look at this diff",
+      }),
+    ).toEqual([]);
+  });
+
+  it.each([
+    ["mid-sentence", "Please run /reviewer on this diff"],
+    ["behind Synara's goal or project preamble", "<goal>Ship it</goal>\n\n/reviewer look"],
+  ])("inlines a .claude skill typed %s", (_case, providerInput) => {
+    expect(
+      selectSkillsToInline({ provider: "claudeAgent", skills: [claudeSkill], providerInput }),
+    ).toEqual([claudeSkill]);
+  });
+
+  it("inlines every Claude skill when native loading is not guaranteed", () => {
+    expect(
+      selectSkillsToInline({ provider: "claudeAgent", skills: [claudeSkill, sharedCodexSkill] }),
+    ).toEqual([claudeSkill, sharedCodexSkill]);
+  });
+
+  it("inlines a skill shared from another provider's folder even when it leads", () => {
+    expect(
+      selectSkillsToInline({
+        provider: "claudeAgent",
+        skills: [sharedCodexSkill, claudeSkill],
+        providerInput: "/check-code then /reviewer",
+      }),
+    ).toEqual([sharedCodexSkill, claudeSkill]);
+  });
+
+  it("keeps the path rule for other providers regardless of position", () => {
+    expect(
+      selectSkillsToInline({
+        provider: "codex",
+        skills: [claudeSkill, sharedCodexSkill],
+        providerInput: "/check-code",
+      }),
+    ).toEqual([claudeSkill]);
   });
 });

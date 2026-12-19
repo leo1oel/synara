@@ -1,7 +1,3 @@
-// FILE: EnvironmentEditableChecklistRow.tsx
-// Purpose: Shared editable checklist-row interaction for pinned messages and transcript markers.
-// Layer: Environment panel UI primitive
-
 import {
   useEffect,
   useRef,
@@ -9,9 +5,11 @@ import {
   type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
+  type RefObject,
 } from "react";
 
 import { Checkbox } from "~/components/ui/checkbox";
+import { FIELD_CONTROL_CLASS_NAME } from "~/components/ui/field-styles";
 import { IconButton } from "~/components/ui/icon-button";
 import { XIcon } from "~/lib/icons";
 import { cn } from "~/lib/utils";
@@ -39,6 +37,13 @@ interface EnvironmentEditableChecklistRowProps {
   onRename: (label: string | null) => void;
 }
 
+function clearScheduledTimeout(timeoutRef: RefObject<number | null>): void {
+  if (timeoutRef.current !== null) {
+    window.clearTimeout(timeoutRef.current);
+    timeoutRef.current = null;
+  }
+}
+
 export function EnvironmentEditableChecklistRow({
   checked,
   available,
@@ -64,19 +69,14 @@ export function EnvironmentEditableChecklistRow({
   const jumpClickTimeoutRef = useRef<number | null>(null);
   const suppressNextBlurCommitRef = useRef(false);
 
-  const clearScheduledJump = () => {
-    if (jumpClickTimeoutRef.current !== null) {
-      window.clearTimeout(jumpClickTimeoutRef.current);
-      jumpClickTimeoutRef.current = null;
-    }
-  };
+  const clearScheduledJump = () => clearScheduledTimeout(jumpClickTimeoutRef);
 
   useEffect(() => {
     if (editing) {
       inputRef.current?.select();
     }
   }, [editing]);
-  useEffect(() => () => clearScheduledJump(), [clearScheduledJump]);
+  useEffect(() => () => clearScheduledTimeout(jumpClickTimeoutRef), []);
 
   const beginEditing = () => {
     clearScheduledJump();
@@ -106,7 +106,8 @@ export function EnvironmentEditableChecklistRow({
   };
 
   const handleInputKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === "Enter") {
+    // An IME composing text owns Enter.
+    if (event.key === "Enter" && !event.nativeEvent.isComposing) {
       event.preventDefault();
       commitEditing();
     } else if (event.key === "Escape") {
@@ -160,7 +161,10 @@ export function EnvironmentEditableChecklistRow({
           onBlur={handleInputBlur}
           onKeyDown={handleInputKeyDown}
           placeholder={editPlaceholder}
-          className="min-w-0 flex-1 rounded border border-input bg-background px-1 py-0.5 text-[length:var(--app-font-size-ui,12px)] text-foreground outline-none focus-visible:border-ring"
+          className={cn(
+            FIELD_CONTROL_CLASS_NAME,
+            "min-w-0 flex-1 rounded-lg px-1.5 py-0.5 text-ui text-foreground outline-none",
+          )}
         />
       ) : (
         <button
@@ -171,13 +175,13 @@ export function EnvironmentEditableChecklistRow({
           aria-label={labelAriaLabel}
           title={labelTitle}
           className={cn(
-            "min-w-0 flex-1 truncate text-left text-[length:var(--app-font-size-ui,12px)] outline-none transition-colors",
+            "min-w-0 flex-1 truncate text-left text-ui outline-none transition-colors",
             checked
-              ? "text-muted-foreground/55 line-through"
+              ? "text-[var(--color-text-foreground-tertiary)] line-through"
               : "text-[var(--color-text-foreground)] hover:text-foreground",
             available
               ? "cursor-pointer hover:underline"
-              : "cursor-default text-muted-foreground/55",
+              : "cursor-default text-[var(--color-text-foreground-tertiary)]",
           )}
         >
           {displayLabel}

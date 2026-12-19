@@ -4,6 +4,10 @@ import { Cause, Deferred, Effect, Exit, Fiber, Option } from "effect";
 import type { ProjectionSnapshotQueryShape } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import type { AgentGatewayShape } from "./Services/AgentGateway.ts";
 import type { AgentGatewayCredentialsShape } from "./Services/AgentGatewayCredentials.ts";
+import type {
+  AgentGatewayCapability,
+  AgentGatewaySessionIdentity,
+} from "./Services/AgentGatewaySessionRegistry.ts";
 import { extractBearerToken } from "./bearerToken.ts";
 import {
   buildMcpInitializeResult,
@@ -13,17 +17,29 @@ import {
   JSON_RPC_INVALID_REQUEST,
   JSON_RPC_METHOD_NOT_FOUND,
   mcpToolResultError,
+  mcpToolResultJson,
   parseMcpMessage,
   type JsonRpcId,
   type JsonRpcRequest,
 } from "./protocol.ts";
+import { sanitizeToolInputSchema } from "./sanitizeToolInputSchema.ts";
 import {
+  filterToolsByCapability,
   GatewayToolError,
   gatewayToolErrorResult,
   type ToolContext,
   type ToolEntry,
 } from "./toolRuntime.ts";
 import { errorText } from "./toolInput.ts";
+import { ACTIVE_AGENT_HOST_PROFILE } from "./hostProfile.ts";
+import {
+  advertisesToolFallback,
+  CALL_TOOL_TOOL_NAME,
+  FIND_TOOLS_TOOL_NAME,
+  isToolFallbackName,
+  matchToolsForQuery,
+  TOOL_FALLBACK_DEFINITIONS,
+} from "./toolFallback.ts";
 
 const MCP_MAX_BATCH_MESSAGES = 50;
 
@@ -54,6 +70,22 @@ function invalidRequestResponse(
   };
 }
 
+type AgentGatewayAuthorityFailureCode = "revoked-token" | "thread-gone" | "provider-mismatch";
+
+function invalidSessionResponse(
+  code: AgentGatewayAuthorityFailureCode,
+  message: string,
+  retry: "reauthenticate" | "do-not-retry" | "re-lease",
+): { readonly status: number; readonly body: McpJsonRpcResponse } {
+  return {
+    status: 401,
+    body: {
+      ...jsonRpcError(null, JSON_RPC_INVALID_REQUEST, message),
+      data: { code, retry },
+    },
+  };
+}
+
 function requestIdKey(id: JsonRpcId): string {
   return `${typeof id}:${String(id)}`;
 }
@@ -66,12 +98,73 @@ export function makeAgentGatewayMcpTransport(input: {
   readonly requireThreadShell: (
     threadId: string,
   ) => Effect.Effect<OrchestrationThreadShell, unknown>;
+  readonly onCapabilityDenied?: (denial: {
+    readonly toolName: string;
+    readonly requiredCapability: string;
+    readonly callerThreadId: string;
+    readonly callerTurnId: string | null;
+  }) => Effect.Effect<void>;
+  readonly isComputerToolName?: (toolName: string) => boolean;
+  readonly computerControlCapability?: AgentGatewayCapability;
 }): AgentGatewayShape["handleMcpPost"] {
   const toolsByName = new Map(input.tools.map((tool) => [tool.definition.name, tool]));
-  const handleRequest = (request: JsonRpcRequest, context: Omit<ToolContext, "jsonRpcRequestId">) =>
+  const servedDefinitionByToolName = new Map<string, ToolEntry["definition"]>();
+  for (const tool of input.tools) {
+    servedDefinitionByToolName.set(tool.definition.name, {
+      ...tool.definition,
+      inputSchema: sanitizeToolInputSchema(tool.definition.inputSchema) as Record<string, unknown>,
+    });
+  }
+  // Lattice advertises exactly its allowlisted catalog: the find-and-call
+  // fallback (synara_find_tools / synara_call_tool) is neither listed nor callable.
+  const toolFallbackEnabled = ACTIVE_AGENT_HOST_PROFILE.id !== "lattice";
+  const servedDefinition = (tool: ToolEntry): ToolEntry["definition"] =>
+    servedDefinitionByToolName.get(tool.definition.name) ?? {
+      ...tool.definition,
+      inputSchema: sanitizeToolInputSchema(tool.definition.inputSchema) as Record<string, unknown>,
+    };
+  const listableDefinitions = (context: Omit<ToolContext, "jsonRpcRequestId">) =>
+    Effect.filter(
+      filterToolsByCapability(input.tools, context.callerCapabilities).filter(
+        (tool) => tool.discoveryOnly !== true && tool.unavailable?.() == null,
+      ),
+      (tool) =>
+        tool.advertisedTo
+          ? tool.advertisedTo(context).pipe(Effect.orElseSucceed(() => false))
+          : Effect.succeed(true),
+    ).pipe(Effect.map((tools) => tools.map(servedDefinition)));
+  const findTools = Effect.fnUntraced(function* (
+    args: Record<string, unknown>,
+    context: Omit<ToolContext, "jsonRpcRequestId">,
+  ) {
+    const definitions = yield* listableDefinitions(context);
+    const query = typeof args.query === "string" ? args.query.trim() : "";
+    if (query.length === 0) {
+      return mcpToolResultJson({ names: definitions.map((definition) => definition.name) });
+    }
+    const tools = matchToolsForQuery(definitions, query).map((definition) => ({
+      name: definition.name,
+      description: definition.description,
+      inputSchema: definition.inputSchema,
+    }));
+    return tools.length > 0
+      ? mcpToolResultJson({ tools })
+      : mcpToolResultError(
+          `No Synara tool matches "${query}". Call ${FIND_TOOLS_TOOL_NAME} without a query to list every name.`,
+        );
+  });
+  const handleRequest = (
+    request: JsonRpcRequest,
+    context: Omit<ToolContext, "jsonRpcRequestId">,
+    callerThreadPending: boolean,
+  ): Effect.Effect<McpJsonRpcResponse, unknown> =>
     Effect.gen(function* () {
       switch (request.method) {
         case "initialize":
+          yield* Effect.logDebug("agent_gateway.mcp.initialized", {
+            provider: context.callerProvider,
+            threadId: context.callerThreadId,
+          });
           return jsonRpcResult(
             request.id,
             buildMcpInitializeResult({
@@ -82,24 +175,57 @@ export function makeAgentGatewayMcpTransport(input: {
           );
         case "ping":
           return jsonRpcResult(request.id, {});
-        case "tools/list":
-          return jsonRpcResult(request.id, {
-            tools: input.tools.map((tool) => tool.definition),
+        case "tools/list": {
+          yield* Effect.logDebug("agent_gateway.mcp.catalog_served", {
+            provider: context.callerProvider,
+            threadId: context.callerThreadId,
           });
+          return jsonRpcResult(request.id, {
+            // The catalog itself is an authority boundary. In particular, an
+            // embedding host that did not grant device control must not teach
+            // the model that device_* tools exist and then rely only on a
+            // later tools/call refusal.
+            // Discovery-only tools stay callable by exact name — toolsByName
+            // is built from the unfiltered catalog — but do not advertise.
+            tools: [
+              ...(yield* listableDefinitions(context)),
+              // Clients that drop large tools get the find-and-call fallback; never under
+              // Lattice, whose catalog is exactly its allowlist (minimal harness).
+              ...(toolFallbackEnabled && advertisesToolFallback(context.callerProvider)
+                ? TOOL_FALLBACK_DEFINITIONS
+                : []),
+            ],
+          });
+        }
         case "tools/call": {
           const toolName = request.params.name;
           if (typeof toolName !== "string") {
             return jsonRpcError(request.id, JSON_RPC_INVALID_PARAMS, "Missing tool name.");
           }
-          const tool = toolsByName.get(toolName);
-          if (!tool) {
-            return jsonRpcError(request.id, JSON_RPC_INVALID_PARAMS, `Unknown tool "${toolName}".`);
-          }
-          const rawArgs = request.params.arguments;
-          const args = asRecord(rawArgs) ?? {};
-          const requiredCapability = tool.requiredCapability;
-          if (!context.callerCapabilities.has(requiredCapability)) {
+          // A pre-warmed draft has no thread for any tool to act on yet. Its
+          // first send creates the thread before the turn that can call tools,
+          // so this answers only a call that raced ahead of that send.
+          if (callerThreadPending) {
             return jsonRpcResult(
+              request.id,
+              gatewayToolErrorResult(
+                new GatewayToolError(
+                  "caller_thread_pending",
+                  "This chat has not been created yet. Tools become available once its first message is sent.",
+                  { callerThreadId: context.callerThreadId },
+                ),
+              ),
+            );
+          }
+          const readCallerAuthorityError = () =>
+            context.assertCallerTurnActive().pipe(
+              Effect.match({
+                onFailure: (error) => error,
+                onSuccess: () => null,
+              }),
+            );
+          const capabilityDeniedResult = (requiredCapability: string) =>
+            jsonRpcResult(
               request.id,
               gatewayToolErrorResult(
                 new GatewayToolError(
@@ -109,22 +235,103 @@ export function makeAgentGatewayMcpTransport(input: {
                 ),
               ),
             );
+          // The fallback is callable by every provider; it is only advertised
+          // to the ones that need it (toolFallback.ts).
+          if (toolFallbackEnabled && toolName === FIND_TOOLS_TOOL_NAME) {
+            return jsonRpcResult(
+              request.id,
+              yield* findTools(asRecord(request.params.arguments) ?? {}, context),
+            );
+          }
+          if (toolFallbackEnabled && toolName === CALL_TOOL_TOOL_NAME) {
+            const fallbackArgs = asRecord(request.params.arguments) ?? {};
+            const targetName = fallbackArgs.name;
+            if (typeof targetName !== "string" || targetName.trim().length === 0) {
+              return jsonRpcResult(
+                request.id,
+                mcpToolResultError(`${CALL_TOOL_TOOL_NAME} needs the exact tool name in "name".`),
+              );
+            }
+            if (isToolFallbackName(targetName)) {
+              return jsonRpcResult(
+                request.id,
+                mcpToolResultError(`${CALL_TOOL_TOOL_NAME} cannot call ${targetName}.`),
+              );
+            }
+            const dispatched = yield* handleRequest(
+              {
+                ...request,
+                params: { name: targetName, arguments: fallbackArgs.arguments ?? {} },
+              },
+              context,
+              callerThreadPending,
+            );
+            const dispatchError = asRecord(dispatched.error);
+            return dispatchError
+              ? jsonRpcResult(
+                  request.id,
+                  mcpToolResultError(
+                    `${String(dispatchError.message ?? "Tool call failed.")} Call ${FIND_TOOLS_TOOL_NAME} to list tool names.`,
+                  ),
+                )
+              : dispatched;
+          }
+          const tool = toolsByName.get(toolName);
+          if (!tool) {
+            const computerControlCapability = input.computerControlCapability;
+            if (
+              computerControlCapability === undefined ||
+              context.callerCapabilities.has(computerControlCapability) ||
+              input.isComputerToolName?.(toolName) !== true
+            ) {
+              return jsonRpcError(
+                request.id,
+                JSON_RPC_INVALID_PARAMS,
+                `Unknown tool "${toolName}".`,
+              );
+            }
+            const authorityError = yield* readCallerAuthorityError();
+            if (authorityError !== null) {
+              return jsonRpcResult(request.id, gatewayToolErrorResult(authorityError));
+            }
+            if (input.onCapabilityDenied) {
+              yield* input.onCapabilityDenied({
+                toolName,
+                requiredCapability: computerControlCapability,
+                callerThreadId: context.callerThreadId,
+                callerTurnId: context.callerTurnId,
+              });
+            }
+            return capabilityDeniedResult(computerControlCapability);
+          }
+          const unavailable = tool.unavailable?.();
+          if (unavailable) {
+            return jsonRpcResult(request.id, gatewayToolErrorResult(unavailable));
+          }
+          const rawArgs = request.params.arguments;
+          const args = asRecord(rawArgs) ?? {};
+          if (tool.requiresActiveTurn) {
+            const authorityError = yield* readCallerAuthorityError();
+            if (authorityError !== null) {
+              return jsonRpcResult(request.id, gatewayToolErrorResult(authorityError));
+            }
+          }
+          const requiredCapability = tool.requiredCapability;
+          if (!context.callerCapabilities.has(requiredCapability)) {
+            if (input.onCapabilityDenied) {
+              yield* input.onCapabilityDenied({
+                toolName,
+                requiredCapability,
+                callerThreadId: context.callerThreadId,
+                callerTurnId: context.callerTurnId,
+              });
+            }
+            return capabilityDeniedResult(requiredCapability);
           }
           const invocationContext: ToolContext = {
             ...context,
             jsonRpcRequestId: request.id,
           };
-          if (tool.requiresActiveTurn) {
-            const authorityError = yield* context.assertCallerTurnActive().pipe(
-              Effect.match({
-                onFailure: (error) => error,
-                onSuccess: () => null,
-              }),
-            );
-            if (authorityError !== null) {
-              return jsonRpcResult(request.id, gatewayToolErrorResult(authorityError));
-            }
-          }
           const result = yield* Effect.suspend(() => tool.handler(args, invocationContext)).pipe(
             Effect.catchDefect((defect) => Effect.succeed(mcpToolResultError(errorText(defect)))),
           );
@@ -141,29 +348,232 @@ export function makeAgentGatewayMcpTransport(input: {
 
   return (requestInput) =>
     Effect.gen(function* () {
+      // Every authorized request, pending draft or live thread, is served by
+      // the same batch handling; only the context and the pending flag differ.
+      const serveMessages = ({
+        callerSession,
+        context,
+        callerThreadPending,
+      }: {
+        readonly callerSession: AgentGatewaySessionIdentity;
+        readonly context: Omit<ToolContext, "jsonRpcRequestId">;
+        readonly callerThreadPending: boolean;
+      }) =>
+        Effect.gen(function* () {
+          const rawMessages = Array.isArray(requestInput.body)
+            ? requestInput.body
+            : [requestInput.body];
+          if (rawMessages.length === 0) {
+            return invalidRequestResponse(400, "Empty JSON-RPC batch.");
+          }
+          if (rawMessages.length > MCP_MAX_BATCH_MESSAGES) {
+            return invalidRequestResponse(
+              400,
+              `JSON-RPC batches may contain at most ${MCP_MAX_BATCH_MESSAGES} messages.`,
+            );
+          }
+          const parsedMessages = rawMessages.map(parseMcpMessage);
+          const requestIds = new Set<string>();
+          for (const parsed of parsedMessages) {
+            if (parsed.kind !== "request") continue;
+            const key = requestIdKey(parsed.request.id);
+            if (requestIds.has(key)) {
+              return invalidRequestResponse(
+                400,
+                `Duplicate JSON-RPC request id ${JSON.stringify(parsed.request.id)} in one batch.`,
+                parsed.request.id,
+              );
+            }
+            requestIds.add(key);
+          }
+          const responseSlots: McpResponseSlot[] = [];
+          const cancellationRequestIds: Array<string | number> = [];
+
+          // Start every request before awaiting any of them. Apart from avoiding
+          // head-of-line blocking for ordinary batches, this guarantees that a
+          // cancellation notification in the same batch can see its target even
+          // when the notification appears first.
+          for (const parsed of parsedMessages) {
+            switch (parsed.kind) {
+              case "request": {
+                const registered = yield* Deferred.make<void>();
+                let unregister: () => void = () => undefined;
+                let requestStarted = false;
+                let cancellationRequested = false;
+                const requestEffect = Deferred.await(registered).pipe(
+                  Effect.andThen(handleRequest(parsed.request, context, callerThreadPending)),
+                  Effect.catch((error) =>
+                    Effect.succeed(
+                      jsonRpcResult(parsed.request.id, mcpToolResultError(errorText(error))),
+                    ),
+                  ),
+                  Effect.ensuring(
+                    Effect.sync(() => {
+                      unregister();
+                    }),
+                  ),
+                );
+                const fiber = yield* requestEffect.pipe(
+                  Effect.forkChild({ startImmediately: true }),
+                );
+                unregister = input.credentials.registerInFlightRequest({
+                  sessionKey: callerSession.sessionKey,
+                  turnId: context.callerTurnId,
+                  requestId: parsed.request.id,
+                  cancel: () => {
+                    cancellationRequested = true;
+                    if (!requestStarted) return Promise.resolve();
+                    return new Promise<void>((resolve) => {
+                      // Avoid interrupting re-entrantly while an async Effect is
+                      // still installing its AbortController finalizer. The fiber
+                      // observer is the cleanup barrier returned to Stop.
+                      queueMicrotask(() => {
+                        if (fiber.pollUnsafe() !== undefined) {
+                          resolve();
+                          return;
+                        }
+                        fiber.addObserver(() => resolve());
+                        fiber.interruptUnsafe();
+                      });
+                    });
+                  },
+                });
+                if (cancellationRequested) {
+                  // A terminal-turn tombstone cancelled this request during
+                  // registration. The handler is still fenced behind `registered`,
+                  // so a direct interruption is safe and no browser work can start.
+                  fiber.interruptUnsafe();
+                } else {
+                  requestStarted = true;
+                  yield* Deferred.succeed(registered, undefined);
+                }
+                responseSlots.push({ kind: "request", fiber });
+                break;
+              }
+              case "notification": {
+                if (parsed.notification.method === "notifications/cancelled") {
+                  const cancelledId = parsed.notification.params.requestId;
+                  if (typeof cancelledId === "string" || typeof cancelledId === "number") {
+                    cancellationRequestIds.push(cancelledId);
+                  }
+                }
+                responseSlots.push({ kind: "none" });
+                break;
+              }
+              case "response":
+                responseSlots.push({ kind: "none" });
+                break;
+              case "invalid":
+                responseSlots.push({
+                  kind: "immediate",
+                  response: jsonRpcError(
+                    parsed.id,
+                    JSON_RPC_INVALID_REQUEST,
+                    "Invalid JSON-RPC message.",
+                  ),
+                });
+                break;
+            }
+          }
+
+          for (const cancelledId of cancellationRequestIds) {
+            input.credentials.cancelInFlightRequests({
+              sessionKey: callerSession.sessionKey,
+              requestId: cancelledId,
+            });
+          }
+
+          const resolvedResponses = yield* Effect.forEach(
+            responseSlots,
+            (slot) => {
+              if (slot.kind === "none") return Effect.succeed(null);
+              if (slot.kind === "immediate") return Effect.succeed(slot.response);
+              return Fiber.await(slot.fiber).pipe(
+                Effect.map((exit) =>
+                  Exit.match(exit, {
+                    onFailure: (cause) =>
+                      Cause.hasInterruptsOnly(cause)
+                        ? null
+                        : jsonRpcResult(null, mcpToolResultError(Cause.pretty(cause))),
+                    onSuccess: (response) => response,
+                  }),
+                ),
+              );
+            },
+            { concurrency: "unbounded" },
+          );
+          const responses = resolvedResponses.filter(
+            (response): response is McpJsonRpcResponse => response !== null,
+          );
+          if (responses.length === 0) return { status: 202 };
+          return {
+            status: 200,
+            body: Array.isArray(requestInput.body) ? responses : responses[0],
+          };
+        });
       const token = extractBearerToken(requestInput.authorizationHeader);
       const callerSession = token ? input.credentials.verifySession(token) : null;
       if (!token || !callerSession) {
-        return invalidRequestResponse(
-          401,
-          "caller_session_inactive: Missing, revoked, or invalid provider-session credential.",
+        return invalidSessionResponse(
+          "revoked-token",
+          "caller_session_inactive: Missing, revoked, or invalid provider-session credential. Do not retry with this token; revoke the lease and re-lease a fresh provider session.",
+          "reauthenticate",
         );
       }
       const callerThreadId = callerSession.threadId;
       const callerThread = yield* input.snapshotQuery
         .getThreadShellById(ThreadId.makeUnsafe(callerThreadId))
         .pipe(Effect.catch(() => Effect.succeed(Option.none())));
+      // A panel pre-warms Claude for a draft chat before its first send creates
+      // the thread, and Claude Code connects to this gateway once, at startup:
+      // a 401 then marks the server failed for the whole session, which the
+      // first send adopts. So the draft's own bearer may initialize and list
+      // its catalog before the thread exists; tool calls still wait for it.
+      // The registration names one thread, so no other session gains anything.
+      const callerThreadPending =
+        Option.isNone(callerThread) && input.credentials.isDraftThread?.(callerThreadId) === true;
+      if (callerThreadPending) {
+        return yield* serveMessages({
+          callerSession,
+          context: {
+            principal: {
+              kind: "provider-session",
+              sessionKey: callerSession.sessionKey,
+              threadId: callerThreadId,
+              provider: callerSession.provider,
+              turnId: null,
+            },
+            callerThreadId,
+            callerThreadLabel: null,
+            callerSessionKey: callerSession.sessionKey,
+            callerProvider: callerSession.provider,
+            callerCapabilities: callerSession.capabilities,
+            callerTurnId: null,
+            assertCallerTurnActive: () =>
+              Effect.fail(
+                new GatewayToolError(
+                  "caller_turn_inactive",
+                  `This ${ACTIVE_AGENT_HOST_PROFILE.displayName} write was rejected because its chat has not been created yet.`,
+                  { callerThreadId },
+                ),
+              ),
+          },
+          callerThreadPending,
+        });
+      }
       if (Option.isNone(callerThread)) {
-        return invalidRequestResponse(
-          401,
-          "Bearer token refers to a thread that no longer exists.",
+        return invalidSessionResponse(
+          "thread-gone",
+          "Bearer token refers to a thread that no longer exists. Do not retry; the thread is gone.",
+          "do-not-retry",
         );
       }
       const liveProvider = callerThread.value.session?.providerName;
       if ((liveProvider ?? callerThread.value.modelSelection.provider) !== callerSession.provider) {
-        return invalidRequestResponse(
-          401,
-          "caller_session_inactive: Provider session no longer owns this thread.",
+        return invalidSessionResponse(
+          "provider-mismatch",
+          "caller_session_inactive: Provider session no longer owns this thread. Do not retry with this token; re-lease thread ownership before calling again.",
+          "re-lease",
         );
       }
       const callerWriteAuthority =
@@ -176,7 +586,7 @@ export function makeAgentGatewayMcpTransport(input: {
             return yield* Effect.fail(
               new GatewayToolError(
                 "caller_turn_inactive",
-                "This Synara write was rejected because this credential had no write authority for the exact active turn when the MCP request arrived.",
+                `This ${ACTIVE_AGENT_HOST_PROFILE.displayName} write was rejected because this credential had no write authority for the exact active turn when the MCP request arrived.`,
                 {
                   callerThreadId,
                   latestTurnId: callerThread.value.latestTurn?.turnId ?? null,
@@ -188,7 +598,7 @@ export function makeAgentGatewayMcpTransport(input: {
             return yield* Effect.fail(
               new GatewayToolError(
                 "caller_session_inactive",
-                "This Synara write was rejected because its provider-session authority is no longer active.",
+                `This ${ACTIVE_AGENT_HOST_PROFILE.displayName} write was rejected because its provider-session authority is no longer active.`,
                 { callerThreadId },
               ),
             );
@@ -200,7 +610,7 @@ export function makeAgentGatewayMcpTransport(input: {
                 (error) =>
                   new GatewayToolError(
                     "caller_turn_inactive",
-                    "This Synara write was rejected because the caller thread could no longer be verified.",
+                    `This ${ACTIVE_AGENT_HOST_PROFILE.displayName} write was rejected because the caller thread could no longer be verified.`,
                     { callerThreadId, error: errorText(error) },
                   ),
               ),
@@ -212,7 +622,7 @@ export function makeAgentGatewayMcpTransport(input: {
             return yield* Effect.fail(
               new GatewayToolError(
                 "caller_turn_inactive",
-                "This Synara write was rejected because the turn that received this MCP request is no longer active. In-flight requests cannot inherit authority from a later turn.",
+                `This ${ACTIVE_AGENT_HOST_PROFILE.displayName} write was rejected because the turn that received this MCP request is no longer active. In-flight requests cannot inherit authority from a later turn.`,
                 {
                   callerThreadId,
                   authorizedTurnId: callerWriteAuthority.turnId,
@@ -232,160 +642,16 @@ export function makeAgentGatewayMcpTransport(input: {
           turnId: callerWriteAuthority?.turnId ?? null,
         },
         callerThreadId,
+        callerThreadLabel: callerThread.value.subagentNickname ?? callerThread.value.title ?? null,
         callerSessionKey: callerSession.sessionKey,
         callerProvider: callerSession.provider,
+        callerRuntimeMode:
+          callerThread.value.session?.runtimeMode ?? callerThread.value.runtimeMode,
         callerCapabilities: callerSession.capabilities,
         callerTurnId: callerWriteAuthority?.turnId ?? null,
         assertCallerTurnActive,
       };
 
-      const rawMessages = Array.isArray(requestInput.body)
-        ? requestInput.body
-        : [requestInput.body];
-      if (rawMessages.length === 0) {
-        return invalidRequestResponse(400, "Empty JSON-RPC batch.");
-      }
-      if (rawMessages.length > MCP_MAX_BATCH_MESSAGES) {
-        return invalidRequestResponse(
-          400,
-          `JSON-RPC batches may contain at most ${MCP_MAX_BATCH_MESSAGES} messages.`,
-        );
-      }
-      const parsedMessages = rawMessages.map(parseMcpMessage);
-      const requestIds = new Set<string>();
-      for (const parsed of parsedMessages) {
-        if (parsed.kind !== "request") continue;
-        const key = requestIdKey(parsed.request.id);
-        if (requestIds.has(key)) {
-          return invalidRequestResponse(
-            400,
-            `Duplicate JSON-RPC request id ${JSON.stringify(parsed.request.id)} in one batch.`,
-            parsed.request.id,
-          );
-        }
-        requestIds.add(key);
-      }
-      const responseSlots: McpResponseSlot[] = [];
-      const cancellationRequestIds: Array<string | number> = [];
-
-      // Start every request before awaiting any of them. Apart from avoiding
-      // head-of-line blocking for ordinary batches, this guarantees that a
-      // cancellation notification in the same batch can see its target even
-      // when the notification appears first.
-      for (const parsed of parsedMessages) {
-        switch (parsed.kind) {
-          case "request": {
-            const registered = yield* Deferred.make<void>();
-            let unregister: () => void = () => undefined;
-            let requestStarted = false;
-            let cancellationRequested = false;
-            const requestEffect = Deferred.await(registered).pipe(
-              Effect.andThen(handleRequest(parsed.request, context)),
-              Effect.catch((error) =>
-                Effect.succeed(
-                  jsonRpcResult(parsed.request.id, mcpToolResultError(errorText(error))),
-                ),
-              ),
-              Effect.ensuring(
-                Effect.sync(() => {
-                  unregister();
-                }),
-              ),
-            );
-            const fiber = yield* requestEffect.pipe(Effect.forkChild({ startImmediately: true }));
-            unregister = input.credentials.registerInFlightRequest({
-              sessionKey: callerSession.sessionKey,
-              turnId: context.callerTurnId,
-              requestId: parsed.request.id,
-              cancel: () => {
-                cancellationRequested = true;
-                if (!requestStarted) return Promise.resolve();
-                return new Promise<void>((resolve) => {
-                  // Avoid interrupting re-entrantly while an async Effect is
-                  // still installing its AbortController finalizer. The fiber
-                  // observer is the cleanup barrier returned to Stop.
-                  queueMicrotask(() => {
-                    if (fiber.pollUnsafe() !== undefined) {
-                      resolve();
-                      return;
-                    }
-                    fiber.addObserver(() => resolve());
-                    fiber.interruptUnsafe();
-                  });
-                });
-              },
-            });
-            if (cancellationRequested) {
-              // A terminal-turn tombstone cancelled this request during
-              // registration. The handler is still fenced behind `registered`,
-              // so a direct interruption is safe and no browser work can start.
-              fiber.interruptUnsafe();
-            } else {
-              requestStarted = true;
-              yield* Deferred.succeed(registered, undefined);
-            }
-            responseSlots.push({ kind: "request", fiber });
-            break;
-          }
-          case "notification": {
-            if (parsed.notification.method === "notifications/cancelled") {
-              const cancelledId = parsed.notification.params.requestId;
-              if (typeof cancelledId === "string" || typeof cancelledId === "number") {
-                cancellationRequestIds.push(cancelledId);
-              }
-            }
-            responseSlots.push({ kind: "none" });
-            break;
-          }
-          case "response":
-            responseSlots.push({ kind: "none" });
-            break;
-          case "invalid":
-            responseSlots.push({
-              kind: "immediate",
-              response: jsonRpcError(
-                parsed.id,
-                JSON_RPC_INVALID_REQUEST,
-                "Invalid JSON-RPC message.",
-              ),
-            });
-            break;
-        }
-      }
-
-      for (const cancelledId of cancellationRequestIds) {
-        input.credentials.cancelInFlightRequests({
-          sessionKey: callerSession.sessionKey,
-          requestId: cancelledId,
-        });
-      }
-
-      const resolvedResponses = yield* Effect.forEach(
-        responseSlots,
-        (slot) => {
-          if (slot.kind === "none") return Effect.succeed(null);
-          if (slot.kind === "immediate") return Effect.succeed(slot.response);
-          return Fiber.await(slot.fiber).pipe(
-            Effect.map((exit) =>
-              Exit.match(exit, {
-                onFailure: (cause) =>
-                  Cause.hasInterruptsOnly(cause)
-                    ? null
-                    : jsonRpcResult(null, mcpToolResultError(Cause.pretty(cause))),
-                onSuccess: (response) => response,
-              }),
-            ),
-          );
-        },
-        { concurrency: "unbounded" },
-      );
-      const responses = resolvedResponses.filter(
-        (response): response is McpJsonRpcResponse => response !== null,
-      );
-      if (responses.length === 0) return { status: 202 };
-      return {
-        status: 200,
-        body: Array.isArray(requestInput.body) ? responses : responses[0],
-      };
+      return yield* serveMessages({ callerSession, context, callerThreadPending: false });
     });
 }

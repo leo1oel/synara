@@ -1,49 +1,50 @@
-// FILE: MessagesTimeline.toolDetails.browser.tsx
-// Purpose: Browser regressions for inline tool-call detail expand/collapse motion.
-// Layer: Vitest browser tests
-
 import "../../index.css";
 
-import { TurnId } from "@synara/contracts";
+import { MessageId, TurnId } from "@synara/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { page } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
+import { deriveWorkLogToolDetails } from "../../lib/toolCallDetails";
 import { WorkspaceFileOpenerContext } from "../../lib/workspaceFileOpener";
 import { formatTimestamp } from "../../timestampFormat";
+import { deriveTimelineEntries, type TimelineEntry } from "../../workLog";
 import { MessagesTimeline } from "./MessagesTimeline";
 import { TimelineWorkEntryRow } from "./TimelineWorkEntryRow";
 
-function ToolDetailsTimeline() {
+function ToolDetailsTimeline({ entries }: { entries?: TimelineEntry[] }) {
   return (
     <MessagesTimeline
       hasMessages
-      isWorking={false}
-      activeTurnInProgress={false}
+      isWorking={entries !== undefined}
+      activeTurnInProgress={entries !== undefined}
       activeTurnStartedAt={null}
-      timelineEntries={[
-        {
-          id: "entry-command-details",
-          kind: "work",
-          createdAt: "2026-03-17T19:12:28.000Z",
-          entry: {
-            id: "work-command-details",
+      timelineEntries={
+        entries ?? [
+          {
+            id: "entry-command-details",
+            kind: "work",
             createdAt: "2026-03-17T19:12:28.000Z",
-            label: "Ran command",
-            tone: "tool",
-            itemType: "command_execution",
-            toolTitle: "Searched",
-            command: `rg -n "toolDetails" apps/web/src`,
-            toolDetails: {
-              kind: "command",
-              title: "Searched",
+            entry: {
+              id: "work-command-details",
+              createdAt: "2026-03-17T19:12:28.000Z",
+              label: "Ran command",
+              tone: "tool",
+              itemType: "command_execution",
+              toolTitle: "Searched",
               command: `rg -n "toolDetails" apps/web/src`,
-              output: {
-                stdout: "apps/web/src/session-logic.ts:55: toolDetails",
+              toolDetails: {
+                kind: "command",
+                title: "Searched",
+                command: `rg -n "toolDetails" apps/web/src`,
+                output: {
+                  stdout: "apps/web/src/session-logic.ts:55: toolDetails",
+                },
               },
             },
           },
-        },
-      ]}
+        ]
+      }
       turnDiffSummaryByAssistantMessageId={new Map()}
       nowIso="2026-03-17T19:12:30.000Z"
       expandedWorkGroups={{}}
@@ -61,8 +62,7 @@ function ToolDetailsTimeline() {
   );
 }
 
-function LiveActivityTimeline() {
-  const nowMs = Date.now();
+function LiveActivityTimeline({ nowMs }: { nowMs: number }) {
   return (
     <TimelineWorkEntryRow
       workEntry={{
@@ -100,6 +100,9 @@ function createTimelineHost(): HTMLDivElement {
   return host;
 }
 
+const fileChangeRow = () =>
+  document.querySelector<HTMLButtonElement>("[data-file-change-row='true']");
+
 async function settleLayout(): Promise<void> {
   await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
   await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
@@ -108,6 +111,186 @@ async function settleLayout(): Promise<void> {
 describe("MessagesTimeline tool details", () => {
   afterEach(() => {
     document.body.innerHTML = "";
+  });
+
+  it("preserves checkpoint revert progress and outcome labels", async () => {
+    const screen = await render(
+      <div style={{ width: 600, padding: 24 }}>
+        {["started", "succeeded", "failed"].map((status) => (
+          <TimelineWorkEntryRow
+            key={status}
+            workEntry={{
+              id: `revert-${status}`,
+              createdAt: "2026-09-20T16:48:57Z",
+              activityKind: `checkpoint.revert.${status}`,
+              label: `Checkpoint revert ${status === "succeeded" ? "completed" : status}`,
+              tone: status === "failed" ? "error" : "info",
+            }}
+            chatMetaFontSizePx={12}
+            textFontSizePx={13}
+            density="compact"
+            onImageExpand={() => {}}
+            markdownCwd={undefined}
+            timestampFormat="24-hour"
+          />
+        ))}
+      </div>,
+    );
+    await expect
+      .element(screen.getByText("Checkpoint revert started", { exact: true }))
+      .toBeVisible();
+    await expect
+      .element(screen.getByText("Checkpoint revert completed", { exact: true }))
+      .toBeVisible();
+    await expect
+      .element(screen.getByText("Checkpoint revert failed", { exact: true }))
+      .toBeVisible();
+    await page.screenshot();
+  });
+
+  it("keeps Monitor notices compact and exposes multiline output only on disclosure", async () => {
+    const screen = await render(
+      <TimelineWorkEntryRow
+        workEntry={{
+          id: "monitor-ci-failure",
+          createdAt: "2026-03-17T19:12:28.000Z",
+          label: "Monitor · CI checks failed",
+          detail: "Lint failed\nSecond diagnostic",
+          tone: "error",
+          monitorNotification: {
+            taskId: "ci",
+            name: "CI checks",
+            outcome: "failed",
+            output: "Lint failed\nSecond diagnostic",
+          },
+        }}
+        chatMetaFontSizePx={18}
+        textFontSizePx={22}
+        markdownCwd={undefined}
+        onImageExpand={() => {}}
+        timestampFormat="locale"
+      />,
+    );
+    const trigger = screen.getByRole("button", { name: "Monitor · CI checks failed" });
+    await expect.element(trigger).toHaveAttribute("aria-expanded", "false");
+    await expect.poll(() => document.querySelector("[data-tool-details-inline]")).toBeNull();
+    await trigger.click();
+    await expect.element(trigger).toHaveAttribute("aria-expanded", "true");
+    await expect.element(screen.getByText(/Lint failed\s+Second diagnostic/)).toBeVisible();
+    await expect
+      .element(screen.getByText(formatTimestamp("2026-03-17T19:12:28.000Z", "locale")))
+      .toBeVisible();
+    await trigger.click();
+    await expect.element(trigger).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("keeps historical tool disclosures above the next request after late updates", async () => {
+    const oldTurn = TurnId.makeUnsafe("old-tools");
+    const newTurn = TurnId.makeUnsafe("current-tools");
+    const entries = (late: boolean) =>
+      deriveTimelineEntries(
+        [
+          {
+            id: MessageId.makeUnsafe("old-user"),
+            role: "user",
+            text: "Earlier request",
+            createdAt: "2026-09-07T00:00:00Z",
+            streaming: false,
+          },
+          {
+            id: MessageId.makeUnsafe("old-answer"),
+            role: "assistant",
+            turnId: oldTurn,
+            text: "Earlier answer",
+            createdAt: "2026-09-07T00:01:00Z",
+            streaming: false,
+          },
+          {
+            id: MessageId.makeUnsafe("current-user"),
+            role: "user",
+            text: "Current request",
+            createdAt: "2026-09-07T00:02:00Z",
+            streaming: false,
+          },
+          {
+            id: MessageId.makeUnsafe("current-answer"),
+            role: "assistant",
+            turnId: newTurn,
+            text: "Current answer",
+            createdAt: "2026-09-07T00:02:01Z",
+            streaming: true,
+          },
+        ],
+        [],
+        [
+          ...Array.from({ length: 79 }, (_, index) => ({
+            id: `earlier-tool-${index}`,
+            turnId: oldTurn,
+            tone: "tool" as const,
+            label: "Earlier tool",
+            createdAt: late ? "2026-09-07T00:03:00Z" : "2026-09-07T00:00:30Z",
+          })),
+          {
+            id: "current-tool",
+            turnId: newTurn,
+            tone: "tool",
+            label: "Current tool",
+            toolStatus: "running",
+            createdAt: "2026-09-07T00:02:02Z",
+          },
+        ],
+      );
+    const host = createTimelineHost();
+    const screen = await render(<ToolDetailsTimeline entries={entries(false)} />, {
+      container: host,
+    });
+    try {
+      await screen.rerender(<ToolDetailsTimeline entries={entries(true)} />);
+      await settleLayout();
+      const boundary = host.querySelector('[data-message-id="current-user"]')!;
+      expect(boundary).not.toBeNull();
+      const rows = [...host.querySelectorAll("[data-timeline-row-kind]")];
+      const currentRows = rows.filter((row) =>
+        Boolean(boundary.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING),
+      );
+      const currentText = currentRows.map((row) => row.textContent).join(" ");
+      expect(currentText).toContain("Current tool");
+      expect(currentText).not.toMatch(/Earlier tool|Show .* more/);
+      const earlierRows = rows.filter((row) =>
+        Boolean(boundary.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_PRECEDING),
+      );
+      expect(earlierRows.length).toBeGreaterThan(0);
+      expect(earlierRows.some((row) => row.textContent?.includes("Earlier answer"))).toBe(true);
+    } finally {
+      await screen.unmount();
+      host.remove();
+    }
+  });
+
+  it("lists the MCP tools a Code Mode execute row ran", async () => {
+    const screen = await render(
+      <TimelineWorkEntryRow
+        workEntry={{
+          id: "work-code-mode",
+          createdAt: "2026-12-11T09:00:00.000Z",
+          label: "execute",
+          tone: "tool",
+          itemType: "dynamic_tool_call",
+          toolName: "execute",
+          toolTitle: "Searxng: Web Url Read",
+          nestedToolCalls: [{ tool: "searxng.web_url_read", status: "completed" }],
+        }}
+        chatMetaFontSizePx={18}
+        textFontSizePx={22}
+        markdownCwd={undefined}
+        onImageExpand={() => {}}
+        timestampFormat="locale"
+      />,
+    );
+    const trigger = screen.getByRole("button", { name: /Searxng: Web Url Read/ });
+    await trigger.click();
+    await expect.element(screen.getByText("Tool calls")).toBeVisible();
+    await expect.element(screen.getByText("searxng.web_url_read")).toBeVisible();
   });
 
   it("opens and closes command details with the shared disclosure motion", async () => {
@@ -191,20 +374,13 @@ describe("MessagesTimeline tool details", () => {
 
   it("keeps live activity compact and reveals technical metadata on demand", async () => {
     const host = createTimelineHost();
-    const screen = await render(<LiveActivityTimeline />, { container: host });
+    const screen = await render(<LiveActivityTimeline nowMs={Date.now()} />, { container: host });
 
     try {
-      expect(document.body.textContent ?? "").toContain("Running bun install");
-      expect(document.body.textContent ?? "").toContain("Active");
-      expect(document.body.textContent ?? "").toContain("2m 14s elapsed");
-      expect(document.body.textContent ?? "").toContain("42%");
-      expect(document.body.textContent ?? "").not.toContain("Resolving packages");
       const displayText = document.querySelector("[data-work-entry-display-text='true']");
-      const activityMeta = document.querySelector("[data-live-activity-meta='true']");
-      expect(displayText?.closest("p")).toBe(activityMeta?.closest("p"));
-      expect(displayText?.closest("p")?.textContent ?? "").toContain(
-        "Running bun install · Active",
-      );
+      expect(displayText?.closest("p")?.textContent ?? "").toBe("Running bun install");
+      expect(document.querySelector("[data-live-activity-meta='true']")).toBeNull();
+      expect(document.body.textContent ?? "").not.toContain("Resolving packages");
 
       const trigger = document.querySelector<HTMLButtonElement>(
         '[data-tool-detail-trigger="true"]',
@@ -215,53 +391,11 @@ describe("MessagesTimeline tool details", () => {
       await expect.poll(() => document.body.textContent ?? "").toContain("Resolving packages");
       expect(document.body.textContent ?? "").toContain("Activity");
       expect(document.body.textContent ?? "").toContain("Running tool");
+      expect(document.body.textContent ?? "").toMatch(/Elapsed\s*2m 1\ds/);
       expect(document.body.textContent ?? "").toContain("42%");
       for (const time of document.querySelectorAll<HTMLTimeElement>("time[datetime]")) {
         expect(time.textContent).toBe(formatTimestamp(time.dateTime, "24-hour"));
       }
-    } finally {
-      await screen.unmount();
-      host.remove();
-      await settleLayout();
-    }
-  });
-
-  it("states settled tool calls as a sentence without a lifecycle tail", async () => {
-    const host = createTimelineHost();
-    const screen = await render(
-      <TimelineWorkEntryRow
-        workEntry={{
-          id: "work-settled-command",
-          createdAt: "2026-03-17T19:12:28.000Z",
-          label: "Ran command",
-          tone: "tool",
-          itemType: "command_execution",
-          toolTitle: "Searched",
-          command: `rg -n "toolDetails" apps/web/src`,
-          liveActivity: {
-            state: "completed",
-            label: "Searched",
-            startedAt: "2026-03-17T19:12:28.000Z",
-            lastActivityAt: "2026-03-17T19:12:29.000Z",
-            elapsedSeconds: 1,
-          },
-        }}
-        chatMetaFontSizePx={12}
-        textFontSizePx={13}
-        density="compact"
-        onImageExpand={() => {}}
-        markdownCwd={undefined}
-        timestampFormat="locale"
-      />,
-      { container: host },
-    );
-
-    try {
-      const rowText = document.querySelector("[data-work-entry-display-text='true']")?.textContent;
-      expect(rowText).toBe("Searched for toolDetails in web/src");
-      expect(document.querySelector("[data-live-activity-meta='true']")).toBeNull();
-      expect(document.body.textContent ?? "").not.toContain("Completed");
-      expect(document.body.textContent ?? "").not.toContain("elapsed");
     } finally {
       await screen.unmount();
       host.remove();
@@ -306,7 +440,7 @@ describe("MessagesTimeline tool details", () => {
       expect(onOpenAgentActivity).toHaveBeenCalledWith("agent-live-activity");
       expect(document.querySelector("[data-tool-details-inline='true']")).toBeNull();
       expect(document.body.textContent ?? "").toContain("Agent task");
-      expect(document.body.textContent ?? "").toContain("Active");
+      expect(document.body.textContent ?? "").toContain("Subagent working");
     } finally {
       await screen.unmount();
       host.remove();
@@ -351,6 +485,66 @@ describe("MessagesTimeline tool details", () => {
       fileRow?.click();
       expect(onOpenTurnDiff).toHaveBeenCalledWith(turnId, "src/app.ts");
       expect(document.querySelector("[data-tool-details-inline='true']")).toBeNull();
+    } finally {
+      await screen.unmount();
+      host.remove();
+      await settleLayout();
+    }
+  });
+
+  it("shows an Antigravity edit's patch, or says the diff is unavailable", async () => {
+    const path = "/work/app/bench.ts";
+    const agyEditRow = (data: Record<string, unknown>) => {
+      const toolDetails = deriveWorkLogToolDetails({
+        label: "Edited",
+        itemType: "file_change",
+        changedFiles: [path],
+        payload: {
+          data: {
+            toolCallId: "call-edit",
+            kind: "edit",
+            rawInput: { _toolName: "edit_file", Path: path },
+            rawOutput: {},
+            content: [{ type: "diff", path }],
+            locations: [{ path }],
+            ...data,
+          },
+        },
+      });
+      return (
+        <TimelineWorkEntryRow
+          workEntry={{
+            id: "agy-edit",
+            createdAt: "2026-03-17T19:12:28.000Z",
+            label: "Edited",
+            tone: "tool",
+            itemType: "file_change",
+            changedFiles: [path],
+            ...(toolDetails ? { toolDetails } : {}),
+          }}
+          chatMetaFontSizePx={12}
+          textFontSizePx={13}
+          onImageExpand={() => {}}
+          markdownCwd={undefined}
+          timestampFormat="locale"
+        />
+      );
+    };
+    const patch = `--- ${path}\n+++ ${path}\n@@ -29,3 +29,3 @@\n line 29\n-line 30\n+line 30 changed\n line 31\n`;
+    const host = createTimelineHost();
+    const screen = await render(agyEditRow({ unifiedDiff: patch }), { container: host });
+    try {
+      expect(fileChangeRow()?.textContent).toMatch(/\+1.*-1|\+1.*−1/u);
+      fileChangeRow()?.click();
+      await expect.element(screen.getByText("@@ -29,3 +29,3 @@")).toBeVisible();
+      await expect.element(screen.getByText("+line 30 changed")).toBeVisible();
+
+      await screen.rerender(agyEditRow({ diffUnavailable: true }));
+      if (fileChangeRow()?.getAttribute("aria-expanded") !== "true") fileChangeRow()?.click();
+      await expect
+        .element(screen.getByText("Diff unavailable: the edit could not be placed in the file."))
+        .toBeVisible();
+      expect(document.body.textContent).not.toContain("+line 30 changed");
     } finally {
       await screen.unmount();
       host.remove();

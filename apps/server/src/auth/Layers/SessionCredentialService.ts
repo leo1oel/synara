@@ -29,6 +29,7 @@ import {
   type SessionCredentialServiceShape,
   type VerifiedSession,
 } from "../Services/SessionCredentialService";
+import { desktopInstallName } from "../installIdentity";
 import {
   base64UrlDecodeUtf8,
   base64UrlEncode,
@@ -123,13 +124,15 @@ export const makeSessionCredentialService = Effect.gen(function* () {
   const authSessions = yield* AuthSessionRepository;
   const signingSecret = yield* secretStore.getOrCreateRandom(SIGNING_SECRET_NAME, 32);
   const activeConnectionsRef = yield* Ref.make<ActiveConnections>(new Map());
-  // Tickets are an in-memory allowlist, not merely signed bearer claims. A restart
-  // intentionally invalidates every outstanding ticket, so an old signed value
-  // cannot become replayable when the process-local consumption ledger is lost.
+  // Tickets are an in-memory allowlist, so a restart invalidates them all and no old signed value can be replayed.
   const outstandingWebSocketTicketsRef = yield* Ref.make<OutstandingWebSocketTickets>(new Map());
   const activeConnectionsSemaphore = yield* Semaphore.make(1);
   const changesPubSub = yield* PubSub.unbounded<SessionCredentialChange>();
-  const cookieName = resolveSessionCookieName({ mode: serverConfig.mode, port: serverConfig.port });
+  const cookieName = resolveSessionCookieName({
+    mode: serverConfig.mode,
+    port: serverConfig.port,
+    installName: desktopInstallName(),
+  });
 
   const emitUpsert = (clientSession: AuthClientSession) =>
     PubSub.publish(changesPubSub, { type: "clientUpserted", clientSession }).pipe(Effect.asVoid);
@@ -331,6 +334,7 @@ export const makeSessionCredentialService = Effect.gen(function* () {
       yield* authSessions.create({
         sessionId,
         subject: claims.sub,
+        accessOrigin: input?.accessOrigin ?? null,
         role: claims.role,
         method: claims.method,
         client: {
@@ -403,6 +407,7 @@ export const makeSessionCredentialService = Effect.gen(function* () {
         expiresAt: DateTime.makeUnsafe(claims.exp),
         subject: claims.sub,
         role: claims.role,
+        accessOrigin: row.value.accessOrigin,
       } satisfies VerifiedSession;
     }).pipe(
       Effect.mapError((cause) =>
@@ -542,6 +547,7 @@ export const makeSessionCredentialService = Effect.gen(function* () {
             expiresAt: row.value.expiresAt,
             subject: row.value.subject,
             role: row.value.role,
+            accessOrigin: row.value.accessOrigin,
           } satisfies VerifiedSession;
         }),
       );
@@ -621,6 +627,42 @@ export const makeSessionCredentialService = Effect.gen(function* () {
         ),
       );
 
+  const runAuthenticatedWork: SessionCredentialServiceShape["runAuthenticatedWork"] = (
+    sessionId,
+    effect,
+  ) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        // Subscribe before checking durable authorization: a concurrent revoke must fail the check or arrive in this queue first.
+        const changes = yield* PubSub.subscribe(changesPubSub);
+        const session = yield* activeConnectionsSemaphore
+          .withPermit(loadActiveSession(sessionId))
+          .pipe(
+            Effect.mapError((cause) =>
+              toSessionCredentialError("Failed to authorize session work.", cause),
+            ),
+          );
+        if (Option.isNone(session))
+          return yield* toSessionCredentialError("Authenticated session is no longer active.");
+        const now = yield* Clock.currentTimeMillis;
+        const removed = Stream.fromSubscription(changes).pipe(
+          Stream.filter(
+            (change) => change.type === "clientRemoved" && change.sessionId === sessionId,
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+        );
+        const expiry = Effect.sleep(
+          Duration.millis(Math.max(0, DateTime.toEpochMillis(session.value.expiresAt) - now)),
+        );
+        return yield* effect.pipe(
+          Effect.raceFirst(
+            removed.pipe(Effect.raceFirst(expiry), Effect.andThen(Effect.interrupt)),
+          ),
+        );
+      }),
+    );
+
   const runAuthenticatedConnection: SessionCredentialServiceShape["runAuthenticatedConnection"] = (
     sessionId,
     effect,
@@ -668,6 +710,7 @@ export const makeSessionCredentialService = Effect.gen(function* () {
     },
     revoke,
     revokeAllExcept,
+    runAuthenticatedWork,
     runAuthenticatedConnection,
   } satisfies SessionCredentialServiceShape;
 });

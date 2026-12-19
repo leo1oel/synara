@@ -1,0 +1,135 @@
+import { CANVAS_DEFAULT_VIEWPORT, type CanvasPage, type DesignViewport } from "@synara/contracts";
+import { clampZoom } from "~/lib/designCanvas";
+import { executionStorage } from "~/lib/hosts/executionStorage";
+import { flushStorageBeforePageHide } from "~/lib/storage";
+
+const STORAGE_KEY = "synara:canvas-cameras:v1";
+const MAX_CAMERAS = 200;
+const WRITE_DELAY_MS = 300;
+
+export const canvasCameraKey = (workId: string, pageId: string) => `${workId}/${pageId}`;
+
+export type CanvasCamera = { key: string; viewport: DesignViewport; placed: boolean };
+
+const coordinate = (value: unknown) =>
+  typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= 1_000_000;
+
+function readAll(): Record<string, DesignViewport> {
+  try {
+    const parsed: unknown = JSON.parse(executionStorage.getItem(STORAGE_KEY) ?? "{}");
+    if (typeof parsed !== "object" || parsed === null) return {};
+    const cameras: Record<string, DesignViewport> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      const view = value as Partial<DesignViewport> | null;
+      if (view && coordinate(view.x) && coordinate(view.y) && coordinate(view.zoom))
+        cameras[key] = { x: view.x!, y: view.y!, zoom: clampZoom(view.zoom!) };
+    }
+    return cameras;
+  } catch {
+    return {};
+  }
+}
+
+const pending = new Map<string, DesignViewport>();
+let timer: ReturnType<typeof setTimeout> | undefined;
+let flushOnHide = false;
+
+export function flushCanvasCameras() {
+  clearTimeout(timer);
+  timer = undefined;
+  if (pending.size === 0) return;
+  const cameras = readAll();
+  for (const [key, viewport] of pending) {
+    delete cameras[key];
+    cameras[key] = viewport;
+  }
+  pending.clear();
+  const kept = Object.entries(cameras).slice(-MAX_CAMERAS);
+  try {
+    executionStorage.setItem(STORAGE_KEY, JSON.stringify(Object.fromEntries(kept)));
+  } catch {}
+}
+
+export function readCanvasCamera(key: string): DesignViewport | null {
+  return pending.get(key) ?? readAll()[key] ?? null;
+}
+
+export function saveCanvasCamera(key: string, viewport: DesignViewport) {
+  pending.set(key, { x: viewport.x, y: viewport.y, zoom: viewport.zoom });
+  if (!flushOnHide) {
+    flushOnHide = true;
+    flushStorageBeforePageHide(flushCanvasCameras);
+  }
+  clearTimeout(timer);
+  timer = setTimeout(flushCanvasCameras, WRITE_DELAY_MS);
+}
+
+const isDefaultViewport = (view: DesignViewport) =>
+  view.x === CANVAS_DEFAULT_VIEWPORT.x &&
+  view.y === CANVAS_DEFAULT_VIEWPORT.y &&
+  view.zoom === CANVAS_DEFAULT_VIEWPORT.zoom;
+
+export function openCanvasCamera(workId: string, page: Pick<CanvasPage, "id" | "viewport">) {
+  const key = canvasCameraKey(workId, page.id);
+  const stored = readCanvasCamera(key);
+  if (stored) return { key, viewport: stored, placed: true } satisfies CanvasCamera;
+  return {
+    key,
+    viewport: page.viewport,
+    placed: !isDefaultViewport(page.viewport),
+  } satisfies CanvasCamera;
+}
+
+const CAMERA_LIMIT = 1_000_000;
+
+export const boundCamera = (viewport: DesignViewport): DesignViewport => ({
+  ...viewport,
+  x: Math.max(-CAMERA_LIMIT, Math.min(CAMERA_LIMIT, viewport.x)),
+  y: Math.max(-CAMERA_LIMIT, Math.min(CAMERA_LIMIT, viewport.y)),
+});
+
+export type CanvasLiveCamera = {
+  get: () => DesignViewport;
+  preview: (viewport: DesignViewport) => void;
+  commit: () => void;
+  revert: () => void;
+  subscribe: (listener: (viewport: DesignViewport) => void) => () => void;
+  sync: (key: string, viewport: DesignViewport) => void;
+};
+
+export function createLiveCamera(
+  key: string,
+  viewport: DesignViewport,
+  save: (key: string, viewport: DesignViewport) => void,
+): CanvasLiveCamera {
+  let state = { key, viewport, saved: viewport, dirty: false };
+  const listeners = new Set<(viewport: DesignViewport) => void>();
+  const notify = () => {
+    for (const listener of listeners) listener(state.viewport);
+  };
+  return {
+    get: () => state.viewport,
+    preview: (next) => {
+      state = { ...state, viewport: boundCamera(next), dirty: true };
+      notify();
+    },
+    commit: () => {
+      if (!state.dirty) return;
+      state = { ...state, dirty: false };
+      save(state.key, state.viewport);
+    },
+    revert: () => {
+      state = { ...state, viewport: state.saved, dirty: false };
+      notify();
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    sync: (nextKey, next) => {
+      if (state.key !== nextKey && state.dirty) save(state.key, state.viewport);
+      state = { key: nextKey, viewport: next, saved: next, dirty: false };
+      notify();
+    },
+  };
+}

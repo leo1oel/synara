@@ -11,11 +11,12 @@ import {
   ProjectId,
   ThreadId,
 } from "@synara/contracts";
-import { page } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
 import { TraitsPicker } from "./TraitsPicker";
+import { ComposerEffortSliderCard } from "./ComposerEffortSliderCard";
 import {
   COMPOSER_DRAFT_STORAGE_KEY,
   ComposerThreadDraftState,
@@ -24,13 +25,13 @@ import {
   useEffectiveComposerModelState,
 } from "../../composerDraftStore";
 
-// ── Claude TraitsPicker tests ─────────────────────────────────────────
-
 const CLAUDE_THREAD_ID = ThreadId.makeUnsafe("thread-claude-traits");
 
 function ClaudeTraitsPickerHarness(props: {
   model: string;
   fallbackModelSelection: ModelSelection | null;
+  runtimeModel?: ProviderModelDescriptor;
+  slider?: boolean;
 }) {
   const prompt = useComposerThreadDraft(CLAUDE_THREAD_ID).prompt;
   const setPrompt = useComposerDraftStore((store) => store.setPrompt);
@@ -43,32 +44,37 @@ function ClaudeTraitsPickerHarness(props: {
       codex: [],
       claudeAgent: [],
       cursor: [],
+      devin: [],
       antigravity: [],
       grok: [],
       droid: [],
-      kilo: [],
       opencode: [],
       pi: [],
+      omp: [],
     },
   });
   const handlePromptChange = (nextPrompt: string) => {
     setPrompt(CLAUDE_THREAD_ID, nextPrompt);
   };
 
+  const Control = props.slider ? ComposerEffortSliderCard : TraitsPicker;
   return (
-    <TraitsPicker
+    <Control
       provider="claudeAgent"
       threadId={CLAUDE_THREAD_ID}
       model={selectedModel ?? props.model}
       prompt={prompt}
       modelOptions={modelOptions?.claudeAgent}
       onPromptChange={handlePromptChange}
+      {...(props.runtimeModel ? { runtimeModel: props.runtimeModel } : {})}
     />
   );
 }
 
 async function mountClaudePicker(props?: {
   model?: string;
+  runtimeModel?: ProviderModelDescriptor;
+  slider?: boolean;
   prompt?: string;
   options?: ClaudeModelOptions;
   fallbackModelOptions?: {
@@ -95,6 +101,7 @@ async function mountClaudePicker(props?: {
       terminalContexts: [],
       fileComments: [],
       pastedTexts: [],
+      pullRequestContexts: [],
       skills: [],
       mentions: [],
       queuedTurns: [],
@@ -130,7 +137,12 @@ async function mountClaudePicker(props?: {
         } satisfies ModelSelection)
       : null;
   const screen = await render(
-    <ClaudeTraitsPickerHarness model={model} fallbackModelSelection={fallbackModelSelection} />,
+    <ClaudeTraitsPickerHarness
+      model={model}
+      fallbackModelSelection={fallbackModelSelection}
+      {...(props?.runtimeModel ? { runtimeModel: props.runtimeModel } : {})}
+      {...(props?.slider ? { slider: true } : {})}
+    />,
     { container: host },
   );
 
@@ -156,18 +168,39 @@ describe("TraitsPicker (Claude)", () => {
     });
   });
 
-  it("shows the fast mode toggle in the Effort header for Opus", async () => {
-    await using _ = await mountClaudePicker();
-
-    await page.getByRole("button").click();
-
-    await vi.waitFor(() => {
-      expect(document.body.textContent ?? "").toContain("Effort");
-      expect(document.body.textContent ?? "").not.toContain("Speed");
-      const toggle = document.body.querySelector('[aria-label="Fast mode"]');
-      expect(toggle).not.toBeNull();
-      expect(toggle?.getAttribute("aria-pressed")).toBe("false");
+  it("keeps the existing slider behavior with native efforts and an old cached Default entry", async () => {
+    await using _ = await mountClaudePicker({
+      model: "runtime-fixture-model",
+      slider: true,
+      runtimeModel: {
+        slug: "runtime-fixture-model",
+        name: "Runtime fixture",
+        supportsThinkingToggle: false,
+        supportsFastMode: false,
+        supportedReasoningEfforts: [
+          { value: "default", label: "Default (CLI)" },
+          { value: "low", label: "Low" },
+          { value: "max", label: "Max" },
+        ],
+        defaultReasoningEffort: "default",
+      },
     });
+    const slider = page.getByRole("slider", { name: "Reasoning effort" });
+    await expect.element(slider).toHaveAttribute("max", "1");
+    await expect.element(slider).toHaveAttribute("aria-valuetext", "Low");
+    await slider.element().focus();
+    await userEvent.keyboard("{End}");
+    await expect.element(slider).toHaveAttribute("aria-valuetext", "Max");
+    expect(
+      useComposerDraftStore.getState().draftsByThreadId[CLAUDE_THREAD_ID]?.modelSelectionByProvider
+        .claudeAgent?.options,
+    ).toEqual({ effort: "max" });
+    await page.getByRole("button", { name: "Reset effort and speed" }).click();
+    await expect.element(slider).toHaveAttribute("aria-valuetext", "Low");
+    expect(
+      useComposerDraftStore.getState().draftsByThreadId[CLAUDE_THREAD_ID]?.modelSelectionByProvider
+        .claudeAgent?.options,
+    ).toEqual({ effort: "low" });
   });
 
   it("flips the fast mode toggle in place without closing the menu", async () => {
@@ -184,19 +217,6 @@ describe("TraitsPicker (Claude)", () => {
     });
   });
 
-  it("shows auto-compact budget controls for native-1M Claude models", async () => {
-    await using _ = await mountClaudePicker();
-
-    await page.getByRole("button").click();
-
-    await vi.waitFor(() => {
-      const text = document.body.textContent ?? "";
-      expect(text).toContain("Auto-compact");
-      expect(text).toContain("200k");
-      expect(text).toContain("1M");
-    });
-  });
-
   it("hides fast mode controls for non-Opus models", async () => {
     await using _ = await mountClaudePicker({ model: "claude-sonnet-4-6" });
 
@@ -205,37 +225,6 @@ describe("TraitsPicker (Claude)", () => {
     await vi.waitFor(() => {
       expect(document.body.textContent ?? "").toContain("Effort");
       expect(document.body.querySelector('[aria-label="Fast mode"]')).toBeNull();
-    });
-  });
-
-  it("shows only the provided effort options", async () => {
-    await using _ = await mountClaudePicker({
-      model: "claude-sonnet-4-6",
-    });
-
-    await page.getByRole("button").click();
-
-    await vi.waitFor(() => {
-      const text = document.body.textContent ?? "";
-      expect(text).toContain("Low");
-      expect(text).toContain("Medium");
-      expect(text).toContain("High");
-      expect(text).toContain("Max");
-      expect(text).toContain("Ultrathink");
-    });
-  });
-
-  it("shows Extra High for Claude Opus 4.7", async () => {
-    await using _ = await mountClaudePicker({
-      model: "claude-opus-4-7",
-    });
-
-    await page.getByRole("button").click();
-
-    await vi.waitFor(() => {
-      const text = document.body.textContent ?? "";
-      expect(text).toContain("Extra High");
-      expect(text).toContain("Max");
     });
   });
 
@@ -298,16 +287,31 @@ describe("TraitsPicker (Claude)", () => {
     });
   });
 
-  it("shows the non-default auto-compact budget in the trigger label", async () => {
-    await using _ = await mountClaudePicker({
-      model: "claude-opus-4-6",
-      options: { autoCompactWindow: "1m" },
-    });
-
-    await vi.waitFor(() => {
-      expect(document.body.textContent ?? "").toContain("1M");
-    });
-  });
+  it.each(["claude-opus-4-6", "claude-opus-4-6[1m]"])(
+    "selects Auto and preserves explicit budgets for %s",
+    async (model) => {
+      await using _ = await mountClaudePicker({ model });
+      await page.getByRole("button").click();
+      await expect
+        .element(page.getByRole("menuitemradio", { name: "Auto (Claude Code)" }))
+        .toHaveAttribute("aria-checked", "true");
+      await page.getByRole("menuitemradio", { name: "200k" }).click();
+      await page.getByRole("button").click();
+      await expect
+        .element(page.getByRole("menuitemradio", { name: "200k" }))
+        .toHaveAttribute("aria-checked", "true");
+      await page.getByRole("menuitemradio", { name: "1M" }).click();
+      await page.getByRole("button").click();
+      await expect
+        .element(page.getByRole("menuitemradio", { name: "1M" }))
+        .toHaveAttribute("aria-checked", "true");
+      await page.getByRole("menuitemradio", { name: "Auto (Claude Code)" }).click();
+      await page.getByRole("button").click();
+      await expect
+        .element(page.getByRole("menuitemradio", { name: "Auto (Claude Code)" }))
+        .toHaveAttribute("aria-checked", "true");
+    },
+  );
 
   it("keeps the Claude auto-compact budget per-thread instead of sticky", async () => {
     await using _ = await mountClaudePicker({
@@ -316,18 +320,14 @@ describe("TraitsPicker (Claude)", () => {
     });
 
     await page.getByRole("button").click();
-    await page.getByRole("menuitemradio", { name: "1M (model default)" }).click();
+    await page.getByRole("menuitemradio", { name: "1M" }).click();
 
-    // A 1M thread can grow far beyond the normal compaction point: keep the explicit
-    // thread choice, but never leak it into sticky defaults for future threads.
     const sticky = useComposerDraftStore.getState().stickyModelSelectionByProvider.claudeAgent;
     expect(sticky?.provider === "claudeAgent" ? sticky.options?.autoCompactWindow : undefined).toBe(
       undefined,
     );
   });
 });
-
-// ── Codex TraitsPicker tests ──────────────────────────────────────────
 
 async function mountCodexPicker(props: { model?: string; options?: CodexModelOptions }) {
   const threadId = ThreadId.makeUnsafe("thread-codex-traits");
@@ -345,6 +345,7 @@ async function mountCodexPicker(props: { model?: string; options?: CodexModelOpt
       terminalContexts: [],
       fileComments: [],
       pastedTexts: [],
+      pullRequestContexts: [],
       skills: [],
       mentions: [],
       queuedTurns: [],
@@ -405,22 +406,6 @@ describe("TraitsPicker (Codex)", () => {
     });
   });
 
-  it("shows the fast mode toggle in the Effort header", async () => {
-    await using _ = await mountCodexPicker({
-      options: { fastMode: false },
-    });
-
-    await page.getByRole("button").click();
-
-    await vi.waitFor(() => {
-      expect(document.body.textContent ?? "").toContain("Effort");
-      expect(document.body.textContent ?? "").not.toContain("Speed");
-      const toggle = document.body.querySelector('[aria-label="Fast mode"]');
-      expect(toggle).not.toBeNull();
-      expect(toggle?.getAttribute("aria-pressed")).toBe("false");
-    });
-  });
-
   it("shows Fast in the trigger label when fast mode is active", async () => {
     await using _ = await mountCodexPicker({
       options: { fastMode: true },
@@ -428,22 +413,6 @@ describe("TraitsPicker (Codex)", () => {
 
     await vi.waitFor(() => {
       expect(document.body.textContent ?? "").toMatch(/Medium\s*·\s*Fast/u);
-    });
-  });
-
-  it("shows only the provided effort options", async () => {
-    await using _ = await mountCodexPicker({
-      options: { fastMode: false },
-    });
-
-    await page.getByRole("button").click();
-
-    await vi.waitFor(() => {
-      const text = document.body.textContent ?? "";
-      expect(text).toContain("Low");
-      expect(text).toContain("Medium");
-      expect(text).toContain("High");
-      expect(text).toContain("Extra High");
     });
   });
 
@@ -478,16 +447,11 @@ describe("TraitsPicker (Codex)", () => {
       options: { fastMode: true },
     });
 
-    // The toggle flips in place: the menu stays open. (This harness passes
-    // `modelOptions` as a static prop, so the pressed state itself only
-    // re-renders in store-backed mounts like the Claude harness above.)
     await vi.waitFor(() => {
       expect(document.body.textContent ?? "").toContain("Effort");
     });
   });
 });
-
-// ── Cursor TraitsPicker tests ─────────────────────────────────────────
 
 async function mountCursorPicker(props: {
   runtimeModel: ProviderModelDescriptor;
@@ -598,8 +562,6 @@ describe("TraitsPicker (Cursor)", () => {
   });
 });
 
-// ── OpenCode TraitsPicker tests ───────────────────────────────────────
-
 const OPENCODE_THREAD_ID = ThreadId.makeUnsafe("thread-opencode-traits");
 const OPENCODE_RUNTIME_MODEL_WITH_REASONING: ProviderModelDescriptor = {
   slug: "openai/gpt-5.4",
@@ -645,12 +607,13 @@ function OpenCodeTraitsPickerHarness(props: {
       codex: [],
       claudeAgent: [],
       cursor: [],
+      devin: [],
       antigravity: [],
       grok: [],
       droid: [],
-      kilo: [],
       opencode: [],
       pi: [],
+      omp: [],
     },
   });
   const handlePromptChange = (nextPrompt: string) => {
@@ -688,6 +651,7 @@ async function mountOpenCodePicker(props?: {
       terminalContexts: [],
       fileComments: [],
       pastedTexts: [],
+      pullRequestContexts: [],
       skills: [],
       mentions: [],
       queuedTurns: [],
@@ -759,19 +723,6 @@ describe("TraitsPicker (OpenCode)", () => {
     await vi.waitFor(() => {
       expect(mounted.host.textContent ?? "").toBe("");
       expect(mounted.host.querySelector("button")).toBeNull();
-    });
-  });
-
-  it("shows the runtime default thinking level in the trigger label", async () => {
-    await using mounted = await mountOpenCodePicker({
-      model: "openai/gpt-5.4",
-      runtimeModel: OPENCODE_RUNTIME_MODEL_WITH_REASONING,
-    });
-
-    await vi.waitFor(() => {
-      const text = mounted.host.textContent ?? "";
-      expect(text).toContain("Medium");
-      expect(text).not.toMatch(/\bThinking\b/u);
     });
   });
 

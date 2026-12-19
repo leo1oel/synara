@@ -2,8 +2,7 @@
 // Purpose: Renders the floating toolbar for assistant transcript selections.
 // Layer: Chat transcript interaction UI
 
-import type { ReactNode } from "react";
-import { MessageCircleIcon, PencilIcon, TextWrapIcon } from "~/lib/icons";
+import { i18n, useTranslation } from "~/i18n";
 import { cn } from "~/lib/utils";
 import { ELEVATED_HOVER_SURFACE_CLASS_NAME } from "~/surfaceStyles";
 
@@ -11,29 +10,30 @@ interface TranscriptSelectionActionProps {
   left: number;
   top: number;
   placement: "top" | "bottom";
-  // Highlight/underline only make sense for transcript text; read-only code
-  // surfaces (file preview, diff view) omit them and get an add-only toolbar.
-  onHighlight?: (() => void) | undefined;
-  onUnderline?: (() => void) | undefined;
   onAddToChat: () => void;
+  onAddToSide?: (() => void) | undefined;
+  onAddToNewChat?: (() => void) | undefined;
+  sideDisabled?: boolean;
+  disabled?: boolean | undefined;
 }
 
 function TranscriptSelectionToolbarButton({
   label,
   onClick,
-  children,
+  disabled,
 }: {
   label: string;
   onClick: () => void;
-  children: ReactNode;
+  disabled?: boolean | undefined;
 }) {
   return (
     <button
       type="button"
       aria-label={label}
       title={label}
+      disabled={disabled}
       className={cn(
-        "pointer-events-auto inline-flex h-8 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-medium text-[var(--color-text-foreground)]",
+        "pointer-events-auto inline-flex h-6 items-center gap-1 rounded px-1.5 text-ui-xs leading-none font-medium text-[var(--color-text-foreground)]",
         ELEVATED_HOVER_SURFACE_CLASS_NAME,
       )}
       onMouseDown={(event) => {
@@ -46,40 +46,47 @@ function TranscriptSelectionToolbarButton({
         onClick();
       }}
     >
-      {children}
       <span>{label}</span>
     </button>
   );
 }
 
 export function TranscriptSelectionAction(props: TranscriptSelectionActionProps) {
+  const { t } = useTranslation();
+
   return (
     <div
       data-transcript-selection-action="true"
       className="pointer-events-none fixed z-50"
       style={{ left: props.left, top: props.top }}
       role="toolbar"
-      aria-label="Selection actions"
+      aria-label={t("chat:transcriptSelection_selectionActions")}
     >
       <div
         className={cn(
-          "pointer-events-auto inline-flex items-center gap-0.5 rounded-full border border-[color:var(--color-border)] bg-[var(--color-background-elevated-primary-opaque)] p-0.5 shadow-xl backdrop-blur-xl transition-transform duration-150 hover:scale-[1.01]",
+          "pointer-events-auto inline-flex items-center gap-px rounded-md border border-[color:var(--color-border)] bg-[var(--color-background-elevated-primary-opaque)] p-px shadow-md backdrop-blur-md",
           props.placement === "top" ? "origin-bottom" : "origin-top",
         )}
       >
-        {props.onHighlight ? (
-          <TranscriptSelectionToolbarButton label="Highlight" onClick={props.onHighlight}>
-            <PencilIcon className="size-3.5" />
-          </TranscriptSelectionToolbarButton>
+        <TranscriptSelectionToolbarButton
+          label={t("chat:addToChat")}
+          onClick={props.onAddToChat}
+          disabled={props.disabled}
+        />
+        {props.onAddToSide ? (
+          <TranscriptSelectionToolbarButton
+            label={t("chat:addToSide")}
+            onClick={props.onAddToSide}
+            disabled={props.disabled || props.sideDisabled}
+          />
         ) : null}
-        {props.onUnderline ? (
-          <TranscriptSelectionToolbarButton label="Underline" onClick={props.onUnderline}>
-            <TextWrapIcon className="size-3.5" />
-          </TranscriptSelectionToolbarButton>
+        {props.onAddToNewChat ? (
+          <TranscriptSelectionToolbarButton
+            label={t("chat:addToNewChat")}
+            onClick={props.onAddToNewChat}
+            disabled={props.disabled}
+          />
         ) : null}
-        <TranscriptSelectionToolbarButton label="Add to chat" onClick={props.onAddToChat}>
-          <MessageCircleIcon className="size-3.5" />
-        </TranscriptSelectionToolbarButton>
       </div>
     </div>
   );

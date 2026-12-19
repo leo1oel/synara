@@ -1,6 +1,7 @@
 // FILE: GeneratedMarkdownImage.tsx
 // Purpose: Renders Codex-generated images embedded in assistant markdown with
 //          loading skeleton, hover overlay (expand/download), and inline error card.
+//          The thumbnail size serves the image previews under tool-call rows.
 // Layer: Web chat presentation component
 // Exports: GeneratedMarkdownImage
 // Notes: Pure UI; loading state and the error card are shared with the editor
@@ -8,9 +9,19 @@
 //        <button> because it wires into class-based stylesheet selectors
 //        (`chat-generated-image__*`) rather than shadcn Button.
 
-import { type MouseEvent } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { type MouseEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 
 import { DownloadIcon, Loader2Icon, Maximize2 } from "~/lib/icons";
+import type { ProjectCreateLocalFilePreviewGrantResult } from "@synara/contracts";
+import { normalizeMarkdownImagePath } from "~/lib/localImageUrls";
+import { toAttachmentPreviewUrl } from "~/lib/wsHttpUrl";
+import {
+  fetchGrantedLocalImageUrl,
+  isLocalPreviewGrantUsable,
+  projectLocalPreviewGrantQueryOptions,
+  retryLocalPreviewGrant,
+} from "~/lib/projectReactQuery";
 
 import {
   LocalImageErrorCard,
@@ -18,12 +29,21 @@ import {
   useLocalImagePreview,
 } from "../LocalImagePreview";
 import type { ExpandedImagePreview } from "./ExpandedImagePreview";
+import { toastManager } from "../ui/toast";
+import { useTranslation } from "~/i18n";
 
 export interface GeneratedMarkdownImageProps {
   src: string;
   alt: string;
   cwd: string | undefined;
+  threadId?: string | null | undefined;
+  attachmentId?: string | undefined;
+  isLinked?: boolean;
+  /** `thumbnail` is the smaller frame used under tool-call rows. */
+  size?: "prose" | "thumbnail";
   onImageExpand?: ((preview: ExpandedImagePreview) => void) | undefined;
+  fallback?: ReactNode;
+  expandAriaLabel?: string | undefined;
 }
 
 function stopPropagation(event: MouseEvent<HTMLElement>) {
@@ -31,14 +51,134 @@ function stopPropagation(event: MouseEvent<HTMLElement>) {
 }
 
 export function GeneratedMarkdownImage(props: GeneratedMarkdownImageProps) {
+  const [retryRevision, setRetryRevision] = useState(0);
+  return (
+    <GeneratedMarkdownImageContent
+      key={JSON.stringify([
+        props.src,
+        props.cwd,
+        props.threadId,
+        props.attachmentId,
+        retryRevision,
+      ])}
+      {...props}
+      cacheKey={retryRevision || undefined}
+      onRetry={() => setRetryRevision((revision) => revision + 1)}
+    />
+  );
+}
+
+const retryGrant = (failureCount: number, error: unknown) =>
+  failureCount < 2 &&
+  typeof error === "object" &&
+  error !== null &&
+  "retryable" in error &&
+  error.retryable === true;
+
+function GeneratedMarkdownImageContent(
+  props: GeneratedMarkdownImageProps & {
+    cacheKey: number | undefined;
+    onRetry: () => void;
+  },
+) {
+  const { t } = useTranslation();
+
   const { src, alt, cwd, onImageExpand } = props;
+  const queryClient = useQueryClient();
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  // Managed attachments retain their opaque host-bound URL; never send them through local-file RPCs.
+  const resourceUrl = useMemo(
+    () =>
+      props.attachmentId
+        ? toAttachmentPreviewUrl(`/attachments/${encodeURIComponent(props.attachmentId)}`)
+        : undefined,
+    [props.attachmentId],
+  );
+  const sourcePath = resourceUrl ? null : normalizeMarkdownImagePath(src);
+  const [needsGrant, setNeedsGrant] = useState(false);
+  const [previewGrant, setPreviewGrant] = useState<ProjectCreateLocalFilePreviewGrantResult>();
+  const [renewingGrant, setRenewingGrant] = useState(false);
+  const canRenewLoadedPreview = useRef(false);
+  const grantOptions = projectLocalPreviewGrantQueryOptions({
+    path: sourcePath,
+    cwd,
+    threadId: props.threadId,
+    enabled: needsGrant && sourcePath !== null && previewGrant === undefined,
+    // An HTTP denial must not reuse a token invalidated by a server restart.
+    staleTime: 0,
+  });
+  const grantQuery = useQuery({
+    ...grantOptions,
+    retry: retryLocalPreviewGrant,
+    refetchInterval: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
+  useEffect(() => {
+    if (
+      needsGrant &&
+      previewGrant === undefined &&
+      !grantQuery.isFetching &&
+      grantQuery.isSuccess &&
+      isLocalPreviewGrantUsable(grantQuery.data)
+    ) {
+      // Freeze the loaded preview: another file pane may renew the same cache entry, which must not make historical chat images download again.
+      setPreviewGrant(grantQuery.data);
+    }
+  }, [needsGrant, previewGrant, grantQuery.data, grantQuery.isFetching, grantQuery.isSuccess]);
   const { previewUrl, downloadUrl, fileName, downloadName, status, imgProps } =
-    useLocalImagePreview({ src, cwd });
+    useLocalImagePreview({
+      src,
+      cwd,
+      canonicalPath: previewGrant?.canonicalPath,
+      resourceUrl,
+      cacheKey: props.cacheKey,
+      previewGrant: previewGrant?.grant,
+      onPreviewReady: () => {
+        canRenewLoadedPreview.current = true;
+      },
+      // A released offscreen preview can outlive its grant; renew once after real success, and a newly issued but unreadable grant needs Retry.
+      onPreviewError: () => {
+        if (sourcePath === null) return;
+        setNeedsGrant(true);
+        if (!previewGrant || !canRenewLoadedPreview.current) return;
+        canRenewLoadedPreview.current = false;
+        setRenewingGrant(true);
+        // Keep the frozen URL until fresh bytes are authorized; clearing it first could restore cached grant data or issue an ungranted request.
+        void queryClient
+          .fetchQuery({ ...grantOptions, retry: retryLocalPreviewGrant })
+          .then((grant) => {
+            if (mounted.current && isLocalPreviewGrantUsable(grant)) setPreviewGrant(grant);
+          })
+          .catch(() => {})
+          .finally(() => {
+            if (mounted.current) setRenewingGrant(false);
+          });
+      },
+    });
+  const resolvingGrant =
+    renewingGrant ||
+    (needsGrant &&
+      !previewGrant &&
+      (grantQuery.isFetching ||
+        (grantQuery.isSuccess && isLocalPreviewGrantUsable(grantQuery.data))));
+  const resolveGrantedUrl = async (download: boolean) => {
+    if (resourceUrl || !needsGrant || sourcePath === null)
+      return download ? downloadUrl : previewUrl;
+    return fetchGrantedLocalImageUrl(queryClient, { src, cwd, threadId: props.threadId, download });
+  };
   const accessibleName = alt?.trim() || "Generated image";
   const downloadImage = useLocalImageDownloadClick({
     downloadUrl,
     downloadName,
-    errorTitle: "Could not download generated image",
+    errorTitle: t("chat:generatedImage_couldNotDownload"),
+    resolveDownloadUrl: () => resolveGrantedUrl(true),
   });
 
   const expandImage = (event: MouseEvent<HTMLElement>) => {
@@ -46,13 +186,38 @@ export function GeneratedMarkdownImage(props: GeneratedMarkdownImageProps) {
     if (status === "error") {
       return;
     }
-    onImageExpand?.({
-      images: [{ src: previewUrl, name: fileName || accessibleName }],
-      index: 0,
-    });
+    if (!onImageExpand) return;
+    if (!needsGrant) {
+      onImageExpand({ images: [{ src: previewUrl, name: fileName || accessibleName }], index: 0 });
+      return;
+    }
+    void resolveGrantedUrl(false)
+      .then((url) => {
+        if (mounted.current) {
+          onImageExpand({ images: [{ src: url, name: fileName || accessibleName }], index: 0 });
+        }
+      })
+      .catch((error: unknown) => {
+        if (mounted.current) {
+          toastManager.add({
+            type: "error",
+            title: t("chat:couldNotOpenGeneratedImage"),
+            description: error instanceof Error ? error.message : t("chat:theFileMayBeUnavailable"),
+          });
+        }
+      });
   };
 
-  if (status === "error") {
+  if (props.isLinked) {
+    return (
+      <span className="chat-generated-image">
+        <img {...imgProps} alt={accessibleName} className="chat-generated-image__img" />
+      </span>
+    );
+  }
+
+  if (status === "error" && !resolvingGrant) {
+    if (props.fallback !== undefined) return props.fallback;
     return (
       <LocalImageErrorCard
         downloadUrl={downloadUrl}
@@ -60,19 +225,24 @@ export function GeneratedMarkdownImage(props: GeneratedMarkdownImageProps) {
         className="local-image-error--prose"
         downloadAriaLabel="Download generated image"
         onDownloadClick={downloadImage}
+        onRetry={props.onRetry}
       />
     );
   }
 
   return (
-    <span className="chat-generated-image" data-status={status}>
+    <span
+      className="chat-generated-image"
+      data-size={props.size === "thumbnail" ? "thumbnail" : undefined}
+      data-status={resolvingGrant ? "loading" : status}
+    >
       <button
         type="button"
         className="chat-generated-image__frame"
         onClick={expandImage}
-        aria-label="Expand generated image"
+        aria-label={props.expandAriaLabel ?? t("chat:generatedImage_expandImage")}
       >
-        {status === "loading" ? (
+        {status === "loading" || resolvingGrant ? (
           <span className="chat-generated-image__skeleton" aria-hidden="true">
             <Loader2Icon className="size-4 animate-spin opacity-60" />
           </span>
@@ -81,7 +251,7 @@ export function GeneratedMarkdownImage(props: GeneratedMarkdownImageProps) {
         <span className="chat-generated-image__overlay" aria-hidden="true">
           <span className="chat-generated-image__overlay-pill chat-generated-image__overlay-pill--expand">
             <Maximize2 className="size-3.5" />
-            <span>Expand</span>
+            <span>{t("chat:generatedImage_expand")}</span>
           </span>
         </span>
       </button>
@@ -91,11 +261,11 @@ export function GeneratedMarkdownImage(props: GeneratedMarkdownImageProps) {
         onClick={downloadImage}
         onMouseDown={stopPropagation}
         className="chat-generated-image__overlay-pill chat-generated-image__overlay-pill--download"
-        aria-label="Download generated image"
-        title="Download"
+        aria-label={t("chat:generatedImage_downloadImage")}
+        title={t("common:image_download")}
       >
         <DownloadIcon className="size-3.5" aria-hidden="true" />
-        <span>Download</span>
+        <span>{t("common:image_download")}</span>
       </a>
     </span>
   );

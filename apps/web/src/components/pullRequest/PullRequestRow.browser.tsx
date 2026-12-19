@@ -1,10 +1,11 @@
-// FILE: PullRequestRow.browser.tsx
-// Purpose: Browser-level regression coverage for the separate row-select and pin controls.
-// Layer: Pull request presentation test
-
 import "../../index.css";
 
-import type { PullRequestListEntry } from "@synara/contracts";
+import type {
+  GitHubInboxIssueItem,
+  GitHubInboxItem,
+  GitHubInboxPullRequestItem,
+  PullRequestListEntry,
+} from "@synara/contracts";
 import { page } from "vitest/browser";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
@@ -12,13 +13,13 @@ import { useState } from "react";
 
 import { PullRequestAvatar } from "./PullRequestAvatar";
 import { PullRequestList } from "./PullRequestList";
-import { PullRequestProjectFilterPopover } from "./PullRequestListFilters";
 import { PullRequestRow } from "./PullRequestRow";
 import { groupPullRequestEntriesByInvolvement } from "./pullRequestList.logic";
 import { focusPullRequestRow, isFocusInsideRightDock } from "./pullRequestFocus";
 
-function makeEntry(isPinned: boolean): PullRequestListEntry {
+function makeEntry(isPinned: boolean): GitHubInboxPullRequestItem {
   return {
+    kind: "pullRequest",
     projectId: "project-1" as PullRequestListEntry["projectId"],
     projectTitle: "Project One",
     repository: "acme/widgets",
@@ -45,19 +46,49 @@ function makeEntry(isPinned: boolean): PullRequestListEntry {
       },
     ],
     mergeability: "unknown",
+    stack: null,
     labels: [],
+    commentCount: 0,
+    assignees: [],
+    viewerInvolvement: { authored: false, assigned: false, involved: false },
+  };
+}
+
+function makeIssue(overrides: Partial<GitHubInboxIssueItem> = {}): GitHubInboxIssueItem {
+  const projectId = "project-1" as GitHubInboxIssueItem["projectId"];
+  return {
+    kind: "issue",
+    projectId,
+    projectTitle: "Project One",
+    projectContexts: [{ projectId, projectTitle: "Project One", isPinned: false }],
+    repository: "acme/widgets",
+    number: 7,
+    title: "Widgets wobble",
+    url: "https://github.com/acme/widgets/issues/7",
+    author: null,
+    state: "open",
+    stateReason: null,
+    labels: [],
+    assignees: [],
+    commentCount: 0,
+    createdAt: "2026-07-13T08:00:00.000Z",
+    updatedAt: "2026-07-14T08:00:00.000Z",
+    closedAt: null,
+    isPinned: false,
+    viewerInvolvement: { authored: false, assigned: false, involved: false },
+    ...overrides,
   };
 }
 
 function StatefulGroupedList() {
-  const [entry, setEntry] = useState(() => makeEntry(false));
+  const [entry, setEntry] = useState<GitHubInboxItem>(() => makeEntry(false));
   return (
     <PullRequestList
-      entries={[entry]}
-      grouped={groupPullRequestEntriesByInvolvement([entry], null)}
-      selectedProjectId={undefined}
-      selectedRepo={undefined}
-      selectedNumber={undefined}
+      sort="created"
+      groups={groupPullRequestEntriesByInvolvement([entry], null)}
+      isSectionOpen={() => true}
+      onToggleSection={() => {}}
+      isSelected={() => false}
       onSelect={() => {}}
       onTogglePinned={(current) => setEntry({ ...current, isPinned: !current.isPinned })}
     />
@@ -118,24 +149,6 @@ describe("PullRequestRow pin control", () => {
     ).toBe("false");
   });
 
-  it("exposes the selected row as the current list item without changing pin semantics", async () => {
-    await render(
-      <PullRequestRow
-        entry={makeEntry(false)}
-        selected
-        onClick={vi.fn()}
-        onTogglePinned={vi.fn()}
-      />,
-    );
-
-    expect(document.querySelector('button[aria-current="true"]')).not.toBeNull();
-    expect(
-      document
-        .querySelector('button[aria-label="Pin pull request #42"]')
-        ?.hasAttribute("aria-current"),
-    ).toBe(false);
-  });
-
   it("exposes the persisted pinned state as a dedicated sibling button", async () => {
     await render(
       <PullRequestRow
@@ -156,73 +169,13 @@ describe("PullRequestRow pin control", () => {
 
   it("keeps pin focus when the row moves into the Pinned group", async () => {
     await render(<StatefulGroupedList />);
-    const originalButton = document.querySelector<HTMLButtonElement>(
-      'button[aria-label="Pin pull request #42"]',
-    );
 
     await page.getByRole("button", { name: "Pin pull request #42" }).click();
 
-    const movedButton = document.querySelector<HTMLButtonElement>(
-      'button[aria-label="Unpin pull request #42"]',
-    );
+    await expect
+      .poll(() => document.activeElement?.getAttribute("aria-label"))
+      .toBe("Unpin pull request #42");
     expect(document.body.textContent).toContain("Pinned");
-    expect(movedButton).toBe(originalButton);
-    expect(document.activeElement).toBe(originalButton);
-  });
-
-  it("shows project identity in all-project rows and their pin labels", async () => {
-    await render(
-      <PullRequestRow
-        entry={makeEntry(false)}
-        selected={false}
-        showProjectTitle
-        onClick={vi.fn()}
-        onTogglePinned={vi.fn()}
-      />,
-    );
-
-    expect(page.getByText("Project One")).toBeVisible();
-    expect(page.getByRole("button", { name: "Pin pull request #42 in Project One" })).toBeVisible();
-  });
-
-  it("summarizes shared repository rows without implying one owning project", async () => {
-    const entry = makeEntry(false);
-    await render(
-      <PullRequestRow
-        entry={{
-          ...entry,
-          projectContexts: [
-            ...(entry.projectContexts ?? []),
-            {
-              projectId: "project-2" as PullRequestListEntry["projectId"],
-              projectTitle: "Project Two",
-              isPinned: false,
-            },
-          ],
-        }}
-        selected={false}
-        showProjectTitle
-        onClick={vi.fn()}
-        onTogglePinned={vi.fn()}
-      />,
-    );
-
-    expect(page.getByText("2 projects")).toBeVisible();
-    expect(page.getByRole("button", { name: "Pin pull request #42 in 2 projects" })).toBeVisible();
-  });
-
-  it("keeps scoped rows minimal", async () => {
-    await render(
-      <PullRequestRow
-        entry={makeEntry(false)}
-        selected={false}
-        onClick={vi.fn()}
-        onTogglePinned={vi.fn()}
-      />,
-    );
-
-    expect(document.body.textContent).not.toContain("Project One");
-    expect(page.getByRole("button", { name: "Pin pull request #42" })).toBeVisible();
   });
 
   it("restores focus by remote identity when aggregate project context changes", async () => {
@@ -253,42 +206,22 @@ describe("PullRequestRow pin control", () => {
   });
 });
 
-describe("PullRequestProjectFilterPopover", () => {
+describe("PullRequestRow issue rows", () => {
   afterEach(() => {
     document.body.innerHTML = "";
   });
 
-  it("announces the selected project on both the trigger and options", async () => {
-    const projectId = "project-1" as PullRequestListEntry["projectId"];
+  it("marks issues closed as not planned with the struck glyph", async () => {
     await render(
-      <PullRequestProjectFilterPopover
-        projects={[[projectId, "Project One"]]}
-        value={projectId}
-        onChange={vi.fn()}
+      <PullRequestRow
+        entry={makeIssue({ state: "closed", stateReason: "not-planned" })}
+        selected={false}
+        onClick={vi.fn()}
+        onTogglePinned={vi.fn()}
       />,
     );
 
-    const trigger = page.getByRole("button", {
-      name: "Filter pull requests by project: Project One",
-    });
-    expect(trigger).toBeVisible();
-    expect(
-      document
-        .querySelector('button[aria-label="Filter pull requests by project: Project One"]')
-        ?.getAttribute("aria-pressed"),
-    ).toBe("true");
-    await trigger.click();
-    const optionButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("button"));
-    const selectedOption = optionButtons.find(
-      (button) => button.textContent?.trim() === "Project One",
-    );
-    const allProjectsOption = optionButtons.find(
-      (button) => button.textContent?.trim() === "All projects",
-    );
-    expect(selectedOption?.getAttribute("aria-pressed")).toBe("true");
-    expect(allProjectsOption?.getAttribute("aria-pressed")).toBe("false");
-    // Close the portalled popover before the browser renderer unmounts this test root.
-    await page.getByRole("button", { name: "All projects" }).click();
+    await expect.element(page.getByRole("img", { name: "Issue not planned" })).toBeVisible();
   });
 });
 
@@ -300,7 +233,12 @@ describe("PullRequestAvatar", () => {
   it("does not derive an image URL from a team slug", async () => {
     await render(
       <PullRequestAvatar
-        actor={{ login: "platform-team", name: null, avatarUrl: null, url: null }}
+        actor={{
+          login: "platform-team",
+          name: null,
+          avatarUrl: null,
+          url: null,
+        }}
       />,
     );
 

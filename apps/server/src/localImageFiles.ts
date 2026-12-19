@@ -1,10 +1,12 @@
 // FILE: localImageFiles.ts
-// Purpose: Resolves local preview-file (image/PDF) requests without exposing arbitrary files.
+// Purpose: Resolves local preview-file (image/video/PDF) requests without exposing arbitrary files.
 // Layer: Server HTTP utility
 // Exports: local image route constants and allowlisted path resolver
-// Depends on: fs realpath/stat, Codex generated image roots, safe preview extensions
+// Depends on: fs realpath/stat, Codex generated image and tool-result image roots,
+//             safe preview extensions
 
 import crypto from "node:crypto";
+import { constants, type BigIntStats } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -13,23 +15,79 @@ import {
   LOCAL_IMAGE_ROUTE_PATH,
   isSupportedLocalImagePath,
   isSupportedLocalPreviewFilePath,
+  isSupportedLocalVideoPath,
 } from "@synara/shared/localPreviewFiles";
 import { SCRATCH_WORKSPACES_DIRNAME } from "@synara/shared/threadWorkspace";
 
-import { resolveCodexGeneratedImagesRoots } from "./codexGeneratedImages.ts";
+import {
+  type CodexGeneratedImageHomeCandidate,
+  resolveCodexGeneratedImageHomes,
+} from "./codexGeneratedImages.ts";
+import { resolveOutOfRootFileReference } from "./workspace/outOfRootFileReference.ts";
 
 export { LOCAL_IMAGE_ROUTE_PATH };
 
 export interface ResolvedLocalPreviewFile {
   readonly path: string;
   readonly fileName: string;
-  /** From the allowlist stat, so responses can set Content-Length without re-statting. */
   readonly sizeBytes: number;
+  readonly videoEtag?: string;
+}
+
+function videoFileEtag(stat: BigIntStats): string {
+  const fingerprint = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+  return `"${crypto.createHash("sha256").update(fingerprint).digest("hex")}"`;
+}
+
+export async function* readVersionedLocalVideo(
+  filePath: string,
+  etag: string,
+  offset: number,
+  length: number,
+): AsyncGenerator<Uint8Array> {
+  if (length === 0) return;
+  const file = await fs.open(
+    filePath,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  const checkVersion = async () => {
+    const stat = await file.stat({ bigint: true });
+    if (!stat.isFile() || videoFileEtag(stat) !== etag) {
+      throw new Error("The video changed during streaming.");
+    }
+  };
+  try {
+    // Verify the actual descriptor in case the path was replaced after resolution.
+    await checkVersion();
+    let remaining = length;
+    for await (const chunk of file.createReadStream({
+      start: offset,
+      end: offset + length - 1,
+      autoClose: false,
+    })) {
+      const bytes = chunk as Buffer;
+      remaining -= bytes.byteLength;
+      // Check before the last bytes so a changed representation cannot look complete.
+      if (remaining === 0) await checkVersion();
+      yield bytes;
+    }
+    if (remaining !== 0) throw new Error("The video ended before the requested range.");
+  } finally {
+    await file.close();
+  }
 }
 
 export interface LocalPreviewGrantResult {
   readonly grant: string;
   readonly expiresAt: string;
+  readonly canonicalPath: string;
+}
+
+export class LocalPreviewPathIsDirectoryError extends Error {
+  constructor(readonly requestedPath: string) {
+    super("This path is a folder, not a file.");
+    this.name = "LocalPreviewPathIsDirectoryError";
+  }
 }
 
 const LOCAL_PREVIEW_GRANT_TTL_MS = 2 * 60 * 1000;
@@ -65,7 +123,10 @@ export function resolveLocalPreviewGrantRealPath(input: {
 
 function isPathInside(candidate: string, root: string): boolean {
   const relative = path.relative(root, candidate);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  return (
+    relative === "" ||
+    (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+  );
 }
 
 async function realpathOrNull(candidate: string | undefined): Promise<string | null> {
@@ -87,9 +148,7 @@ async function findGitRoot(startPath: string): Promise<string | null> {
       if (stat.isDirectory() || stat.isFile()) {
         return current;
       }
-    } catch {
-      // Keep walking until we hit the filesystem root.
-    }
+    } catch {}
 
     const parent = path.dirname(current);
     if (parent === current) {
@@ -124,7 +183,11 @@ async function resolveWorkspaceRoot(cwd: string | null): Promise<string | null> 
 export async function resolveAllowedLocalPreviewFile(input: {
   readonly requestedPath: string | null;
   readonly cwd: string | null;
-  readonly codexHomePath?: string;
+  readonly codexHomePath?: CodexGeneratedImageHomeCandidate;
+  readonly codexHomePaths?: readonly CodexGeneratedImageHomeCandidate[];
+  readonly scratchWorkspacesRoot?: string;
+  /** Server-owned snapshots of images tools returned (provider/toolResultImages.ts). */
+  readonly toolImagesRoot?: string;
   readonly allowAbsoluteLocalPreviewFile?: boolean;
   readonly previewGrant?: string | null;
 }): Promise<ResolvedLocalPreviewFile | null> {
@@ -145,37 +208,34 @@ export async function resolveAllowedLocalPreviewFile(input: {
     return null;
   }
 
-  const stat = await fs.stat(realFilePath).catch(() => null);
+  const stat = await fs.stat(realFilePath, { bigint: true }).catch(() => null);
   if (!stat?.isFile()) {
     return null;
   }
+  const isVideo = isSupportedLocalVideoPath(realFilePath);
   const resolved: ResolvedLocalPreviewFile = {
     path: realFilePath,
     fileName: path.basename(realFilePath),
-    sizeBytes: stat.size,
+    sizeBytes: Number(stat.size),
+    ...(isVideo ? { videoEtag: videoFileEtag(stat) } : {}),
   };
 
-  // The workspace check covers the common case (file previews), so resolve it
-  // first and skip the broader root lookups entirely when it passes.
   const workspaceRoot = await resolveWorkspaceRoot(input.cwd);
   if (workspaceRoot !== null && isPathInside(realFilePath, workspaceRoot)) {
     return resolved;
   }
 
-  // Sessions that start before a project workspace exists run in per-thread
-  // scratch directories under the OS temp dir. Files agents create there are
-  // workspace-equivalent, so every preview type is servable from that root.
+  // Per-thread scratch dirs are workspace-equivalent; keep the former temp roots readable for older threads
   const tempRoots = await temporaryDirectoryRoots();
-  const scratchWorkspaceRoots = tempRoots.map((root) =>
-    path.join(root, SCRATCH_WORKSPACES_DIRNAME),
-  );
+  const configuredScratchRoot = await realpathOrNull(input.scratchWorkspacesRoot);
+  const scratchWorkspaceRoots = [
+    ...(configuredScratchRoot ? [configuredScratchRoot] : []),
+    ...tempRoots.map((root) => path.join(root, SCRATCH_WORKSPACES_DIRNAME)),
+  ];
   if (scratchWorkspaceRoots.some((root) => isPathInside(realFilePath, root))) {
     return resolved;
   }
 
-  // The in-app file panel may intentionally preview an absolute local path
-  // supplied by the agent (for example a file in Downloads). Keep this opt-in
-  // so other callers retain the narrower workspace/generated-image allowlist.
   if (
     input.allowAbsoluteLocalPreviewFile === true &&
     path.isAbsolute(requestedPath) &&
@@ -184,40 +244,107 @@ export async function resolveAllowedLocalPreviewFile(input: {
     return resolved;
   }
 
-  // The generated-image and temp-dir roots exist for agent-produced images in
-  // chat markdown; keep them image-only so they never serve documents.
-  if (!isSupportedLocalImagePath(realFilePath)) {
+  // Temp roots also serve agent recordings such as simulator-*.mp4; generated_images roots stay image-only
+  const isImage = isSupportedLocalImagePath(realFilePath);
+  if (!isImage && !isVideo) {
     return null;
   }
+  if (tempRoots.some((root) => isPathInside(realFilePath, root))) {
+    return resolved;
+  }
+  if (!isImage) {
+    return null;
+  }
+  // An empty array means no Codex homes are allowed; fall back to ambient CODEX_HOME only when no allowlist is provided.
+  const codexHomeCandidates =
+    input.codexHomePaths === undefined
+      ? [input.codexHomePath]
+      : input.codexHomePath === undefined
+        ? input.codexHomePaths
+        : [input.codexHomePath, ...input.codexHomePaths];
   const generatedImagesRoots = await Promise.all(
-    resolveCodexGeneratedImagesRoots(input.codexHomePath).map(realpathOrNull),
+    [...new Set(codexHomeCandidates.flatMap((home) => resolveCodexGeneratedImageHomes(home)))].map(
+      async (home) => {
+        const [realHome, realRoot] = await Promise.all([
+          realpathOrNull(home),
+          realpathOrNull(path.join(home, "generated_images")),
+        ]);
+        // A generated_images symlink must not turn a configured Codex home into an allowlist for an unrelated directory.
+        return realHome !== null && realRoot !== null && isPathInside(realRoot, realHome)
+          ? realRoot
+          : null;
+      },
+    ),
   ).then((roots) => roots.filter((root): root is string => root !== null));
+  const toolImagesRoot = await realpathOrNull(input.toolImagesRoot);
   const allowed =
     generatedImagesRoots.some((root) => isPathInside(realFilePath, root)) ||
-    tempRoots.some((root) => isPathInside(realFilePath, root));
+    (toolImagesRoot !== null && isPathInside(realFilePath, toolImagesRoot));
   return allowed ? resolved : null;
 }
 
 export async function createLocalPreviewGrant(input: {
   readonly requestedPath: string;
+  readonly cwd?: string;
+  readonly homeDir?: string;
+  readonly worktreeRoots?: readonly string[];
 }): Promise<LocalPreviewGrantResult> {
   const requestedPath = input.requestedPath.trim();
-  if (!requestedPath || requestedPath.includes("\0") || !path.isAbsolute(requestedPath)) {
-    throw new Error("Only absolute local files can be granted.");
+  if (!requestedPath || requestedPath.includes("\0")) {
+    throw new Error("Invalid local preview path.");
   }
 
-  const realFilePath = await realpathOrNull(path.resolve(requestedPath));
+  let realFilePath: string | null;
+  if (path.isAbsolute(requestedPath)) {
+    realFilePath = await realpathOrNull(path.resolve(requestedPath));
+  } else {
+    const realCwd =
+      input.cwd && path.isAbsolute(input.cwd) ? await realpathOrNull(input.cwd) : null;
+    if (!realCwd) {
+      throw new Error("Relative local files need an available workspace.");
+    }
+    const candidate = path.resolve(realCwd, requestedPath);
+    realFilePath = await realpathOrNull(candidate);
+    if (realFilePath !== null) {
+      let allowed = isPathInside(candidate, realCwd) && isPathInside(realFilePath, realCwd);
+      if (!allowed) {
+        const worktreeRoots = (
+          await Promise.all(
+            (input.worktreeRoots ?? []).filter((root) => path.isAbsolute(root)).map(realpathOrNull),
+          )
+        ).filter((root): root is string => root !== null);
+        // A forged .git pointer outside the registered checkout must not borrow another repository's roots; both paths stay confined.
+        allowed =
+          worktreeRoots.some((root) => isPathInside(realCwd, root)) &&
+          worktreeRoots.some(
+            (root) => isPathInside(candidate, root) && isPathInside(realFilePath!, root),
+          );
+      }
+      if (!allowed) {
+        throw new Error("Preview file is outside the workspace and registered worktrees.");
+      }
+    } else if (input.homeDir) {
+      realFilePath = await resolveOutOfRootFileReference({
+        workspaceRoot: realCwd,
+        relativePath: requestedPath,
+        homeDir: input.homeDir,
+      });
+    }
+  }
   if (!realFilePath) {
     throw new Error("Preview file not found.");
   }
   const stat = await fs.stat(realFilePath).catch(() => null);
+  if (stat?.isDirectory()) {
+    throw new LocalPreviewPathIsDirectoryError(realFilePath);
+  }
   if (!stat?.isFile()) {
-    throw new Error("Preview path is not a file.");
+    throw new Error("Preview file not found.");
   }
 
   const expiresAtMs = Date.now() + LOCAL_PREVIEW_GRANT_TTL_MS;
   const grant = crypto.randomUUID();
   localPreviewGrantByToken.set(grant, { realFilePath, expiresAtMs });
   pruneExpiredPreviewGrants();
-  return { grant, expiresAt: new Date(expiresAtMs).toISOString() };
+  return { grant, expiresAt: new Date(expiresAtMs).toISOString(), canonicalPath: realFilePath };
 }

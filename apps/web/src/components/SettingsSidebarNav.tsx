@@ -1,16 +1,11 @@
-// FILE: SettingsSidebarNav.tsx
-// Purpose: Settings section sidebar navigation with central icons and reference-style pill rows.
-//          Doubles as a settings search surface: typing swaps the section list for ranked
-//          row matches (same behavior as the editor file search), each jumping to its section.
-// Layer: UI component
-// Exports: SettingsSidebarNav
-
 import { type KeyboardEvent as ReactKeyboardEvent, useState } from "react";
 
 import { CentralIcon } from "~/lib/central-icons";
 import { cn } from "~/lib/utils";
+import { Badge } from "./ui/badge";
 import { SearchInput } from "./ui/search-input";
 import { SidebarLeadingIcon } from "./SidebarLeadingIcon";
+import { useKeepAwakeState } from "../hooks/useKeepAwakeState";
 import {
   SETTINGS_NAV_GROUPS,
   SETTINGS_NAV_ITEMS,
@@ -19,7 +14,9 @@ import {
 import {
   rankSettingsSearchEntries,
   settingsSearchEntryTarget,
+  settingsSearchEntryTitle,
   settingsSectionLabel,
+  type SettingsSearchContext,
   type SettingsSearchEntry,
 } from "../settingsSearchIndex";
 import {
@@ -37,8 +34,8 @@ import {
   SETTINGS_SIDEBAR_SECTION_CLASS_NAME,
   SETTINGS_SIDEBAR_SECTION_LABEL_CLASS_NAME,
 } from "../settingsSidebarNavStyles";
+import { useTranslation } from "~/i18n";
 
-// Cap the result list so a broad query stays a quick scan rather than a wall of rows.
 const SETTINGS_SEARCH_RESULTS_LIMIT = 12;
 
 const SETTINGS_SECTION_ICON_BY_ID = new Map<SettingsSectionId, string>(
@@ -51,8 +48,6 @@ function SettingsSearchResultRow(props: {
 }) {
   const { entry, onSelect } = props;
   const icon = SETTINGS_SECTION_ICON_BY_ID.get(entry.section) ?? "settings-gear-4";
-  // Mirrors the project header + nested thread layout: the section reuses the nav row
-  // (muted icon + label) and the matched setting sits below as an indented thread-style row.
   return (
     <li>
       <button
@@ -77,7 +72,7 @@ function SettingsSearchResultRow(props: {
         )}
         onClick={() => onSelect(entry)}
       >
-        <span className="min-w-0 truncate">{entry.title}</span>
+        <span className="min-w-0 truncate">{settingsSearchEntryTitle(entry)}</span>
       </button>
     </li>
   );
@@ -85,14 +80,21 @@ function SettingsSearchResultRow(props: {
 
 export function SettingsSidebarNav(props: {
   activeSection: SettingsSectionId;
-  onBack: () => void;
   onSelectSection: (section: SettingsSectionId, options?: { target?: string }) => void;
+  searchContext?: SettingsSearchContext | undefined;
+  accountsNeedingSignIn?: number | undefined;
 }) {
+  const { t } = useTranslation();
+  const keepAwakeAvailable = useKeepAwakeState()?.available === true;
+
   const { onSelectSection } = props;
   const [query, setQuery] = useState("");
   const trimmedQuery = query.trim();
   const isSearching = trimmedQuery.length > 0;
-  const results = rankSettingsSearchEntries(trimmedQuery, SETTINGS_SEARCH_RESULTS_LIMIT);
+  const results = rankSettingsSearchEntries(trimmedQuery, SETTINGS_SEARCH_RESULTS_LIMIT, {
+    ...props.searchContext,
+    keepAwakeAvailable,
+  });
 
   const handleSelectResult = (entry: SettingsSearchEntry) => {
     const target = settingsSearchEntryTarget(entry);
@@ -117,30 +119,15 @@ export function SettingsSidebarNav(props: {
 
   return (
     <div className="px-1.5 py-1.5">
-      <div className="mb-3">
-        <button
-          type="button"
-          className={cn(
-            SETTINGS_SIDEBAR_ITEM_CLASS_NAME,
-            SETTINGS_SIDEBAR_ROW_FILL_HOVER_CLASS_NAME,
-          )}
-          onClick={props.onBack}
-        >
-          <SidebarLeadingIcon size="sm" tone="text-inherit">
-            <CentralIcon name="arrow-left" className={SETTINGS_SIDEBAR_ICON_CLASS_NAME} />
-          </SidebarLeadingIcon>
-          <span className={SETTINGS_SIDEBAR_ITEM_LABEL_CLASS_NAME}>Back to app</span>
-        </button>
-      </div>
-
       <div className="mb-3 px-1">
         <SearchInput
+          shape="capsule"
           value={query}
           spellCheck={false}
           autoCorrect="off"
           autoCapitalize="off"
-          placeholder="Search settings..."
-          aria-label="Search settings"
+          placeholder={t("settings:settings_searchPlaceholder")}
+          aria-label={t("settings:searchSettings")}
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={handleSearchKeyDown}
         />
@@ -148,10 +135,12 @@ export function SettingsSidebarNav(props: {
 
       {isSearching ? (
         results.length === 0 ? (
-          <p className={SETTINGS_SIDEBAR_SECTION_LABEL_CLASS_NAME}>No matching settings.</p>
+          <p className={SETTINGS_SIDEBAR_SECTION_LABEL_CLASS_NAME}>
+            {t("settings:noMatchingSettings")}
+          </p>
         ) : (
           <ul
-            aria-label="Settings search results"
+            aria-label={t("settings:settings_searchResults")}
             className={cn("flex flex-col", SETTINGS_SIDEBAR_LIST_GAP_CLASS_NAME)}
           >
             {results.map((entry) => (
@@ -160,7 +149,7 @@ export function SettingsSidebarNav(props: {
           </ul>
         )
       ) : (
-        <nav aria-label="Settings sections" className="flex flex-col">
+        <nav aria-label={t("settings:settings_sections")} className="flex flex-col">
           {SETTINGS_NAV_GROUPS.map((group) => {
             const items = SETTINGS_NAV_ITEMS.filter((item) => item.group === group.id);
             if (items.length === 0) {
@@ -175,13 +164,17 @@ export function SettingsSidebarNav(props: {
               >
                 <h2
                   id={`settings-nav-${group.id}`}
-                  className={SETTINGS_SIDEBAR_SECTION_LABEL_CLASS_NAME}
+                  className={
+                    group.hideLabel ? "sr-only" : SETTINGS_SIDEBAR_SECTION_LABEL_CLASS_NAME
+                  }
                 >
-                  {group.label}
+                  {t(group.label)}
                 </h2>
                 <ul className={cn("flex flex-col", SETTINGS_SIDEBAR_LIST_GAP_CLASS_NAME)}>
                   {items.map((item) => {
                     const isActive = item.id === props.activeSection;
+                    const signInCount =
+                      item.id === "accounts" ? (props.accountsNeedingSignIn ?? 0) : 0;
                     return (
                       <li key={item.id}>
                         <button
@@ -202,8 +195,30 @@ export function SettingsSidebarNav(props: {
                             />
                           </SidebarLeadingIcon>
                           <span className={SETTINGS_SIDEBAR_ITEM_LABEL_CLASS_NAME}>
-                            {item.label}
+                            {t(item.label)}
                           </span>
+                          {item.badge ? (
+                            <Badge
+                              variant="outline"
+                              size="sm"
+                              className="ml-auto rounded-full px-1.5 font-normal text-muted-foreground"
+                            >
+                              {t(item.badge)}
+                            </Badge>
+                          ) : null}
+                          {signInCount > 0 ? (
+                            <Badge
+                              variant="warning"
+                              size="sm"
+                              className="ml-auto rounded-full px-1.5 font-normal tabular-nums"
+                              title={t("settings:accounts_needSignIn", { count: signInCount })}
+                              aria-label={t("settings:accounts_needSignIn", {
+                                count: signInCount,
+                              })}
+                            >
+                              {signInCount}
+                            </Badge>
+                          ) : null}
                         </button>
                       </li>
                     );

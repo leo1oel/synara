@@ -1,0 +1,204 @@
+import { parseDiffFromFile } from "@pierre/diffs";
+import type { EditorOptions } from "@pierre/diffs/edit";
+import { File, FileDiff } from "@pierre/diffs/react";
+import { normalizeLineEndings } from "@synara/shared/text";
+import { useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+
+import { buildDiffPanelUnsafeCSS, resolveDiffThemeName } from "~/lib/diffRendering";
+import { CodeEditBoundary } from "./CodeEditBoundary";
+import type { CodeDiffEditorPaneProps } from "./CodeDiffEditorPane";
+import type { CodeEditorPaneProps } from "./CodeEditorPane";
+import type { CodeEditHistoryControls, CodeEditHistoryState } from "./codeEditHistory";
+import { useCodeEditorSaveKeyDownHandler } from "./editorSaveShortcut";
+import {
+  createCodeEditHistoryControls,
+  readCodeEditHistoryState,
+  type PierreEditor,
+} from "./pierreEdit";
+
+export function usePierreEditorSessionOptions(input: {
+  onChange: (value: string) => void;
+  onHistoryChange?: ((history: CodeEditHistoryState) => void) | undefined;
+  historyControlsRef?: RefObject<CodeEditHistoryControls | null> | undefined;
+}): EditorOptions<undefined> {
+  const { onChange, onHistoryChange, historyControlsRef } = input;
+  const onChangeRef = useRef(onChange);
+  const onHistoryChangeRef = useRef(onHistoryChange);
+  useLayoutEffect(() => {
+    onChangeRef.current = onChange;
+    onHistoryChangeRef.current = onHistoryChange;
+  });
+  const editorRef = useRef<PierreEditor | null>(null);
+  const previousHistoryRef = useRef<CodeEditHistoryState | undefined>(undefined);
+
+  return useMemo(() => {
+    const publishHistory = (editor: PierreEditor) => {
+      const history = readCodeEditHistoryState(editor);
+      const previousHistory = previousHistoryRef.current;
+      if (
+        history.canUndo === previousHistory?.canUndo &&
+        history.canRedo === previousHistory?.canRedo
+      ) {
+        return;
+      }
+      previousHistoryRef.current = history;
+      onHistoryChangeRef.current?.(history);
+    };
+    return {
+      onAttach: (editor: PierreEditor) => {
+        editorRef.current = editor;
+        previousHistoryRef.current = undefined;
+        if (historyControlsRef) {
+          historyControlsRef.current = createCodeEditHistoryControls(editor);
+        }
+        publishHistory(editor);
+      },
+      onChange: (file: { contents: string }) => {
+        onChangeRef.current(file.contents);
+        const editor = editorRef.current;
+        if (editor) {
+          publishHistory(editor);
+        }
+      },
+    };
+  }, [historyControlsRef]);
+}
+
+export function PierreCodeEditorPane(props: CodeEditorPaneProps) {
+  const cacheKey = `edit:${props.fileName}:${props.valueVersion}`;
+  const [file, setFile] = useState(() => ({
+    name: props.fileName,
+    contents: props.value,
+    cacheKey,
+  }));
+  if (file.cacheKey !== cacheKey) {
+    setFile({ name: props.fileName, contents: props.value, cacheKey });
+  }
+  const editorOptions = usePierreEditorSessionOptions({
+    onChange: props.onChange,
+    onHistoryChange: props.onHistoryChange,
+    historyControlsRef: props.historyControlsRef,
+  });
+  const options = useMemo(
+    () => ({
+      theme: resolveDiffThemeName(props.resolvedTheme),
+      themeType: props.resolvedTheme,
+      unsafeCSS: buildDiffPanelUnsafeCSS(props.resolvedTheme),
+      disableFileHeader: true,
+      overflow: "scroll" as const,
+    }),
+    [props.resolvedTheme],
+  );
+
+  const saveKeyDownHandler = useCodeEditorSaveKeyDownHandler(props.onSave);
+  const content = useMemo(
+    () => <File file={file} options={options} edit editorOptions={editorOptions} />,
+    [file, options, editorOptions],
+  );
+
+  return (
+    <div
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+      data-synara-code-editor=""
+      onKeyDownCapture={saveKeyDownHandler}
+    >
+      <CodeEditBoundary>{content}</CodeEditBoundary>
+    </div>
+  );
+}
+
+export function PierreCodeDiffEditorPane(props: CodeDiffEditorPaneProps) {
+  const [originalTracker, setOriginalTracker] = useState({
+    contents: props.original,
+    version: 0,
+  });
+  if (originalTracker.contents !== props.original) {
+    setOriginalTracker({ contents: props.original, version: originalTracker.version + 1 });
+  }
+  const originalVersion = originalTracker.version;
+  const layout = props.renderSideBySide ? "split" : "unified";
+  const [parseGeneration, setParseGeneration] = useState({ layout, version: 0 });
+  if (parseGeneration.layout !== layout) {
+    setParseGeneration({ layout, version: parseGeneration.version + 1 });
+  }
+  const parseKey = `${props.fileName}\0${originalVersion}\0${props.modifiedVersion}\0${parseGeneration.version}`;
+  const [parseSource, setParseSource] = useState(() => ({
+    key: parseKey,
+    fileName: props.fileName,
+    original: props.original,
+    modified: props.modified,
+    originalVersion,
+    modifiedVersion: props.modifiedVersion,
+    parseVersion: parseGeneration.version,
+  }));
+  if (parseSource.key !== parseKey) {
+    setParseSource({
+      key: parseKey,
+      fileName: props.fileName,
+      original: props.original,
+      modified: props.modified,
+      originalVersion,
+      modifiedVersion: props.modifiedVersion,
+      parseVersion: parseGeneration.version,
+    });
+  }
+  const fileDiff = useMemo(
+    () =>
+      parseDiffFromFile(
+        {
+          name: parseSource.fileName,
+          contents: normalizeLineEndings(parseSource.original),
+          cacheKey: `diff-edit:${parseSource.fileName}:old:${parseSource.originalVersion}:${parseSource.parseVersion}`,
+        },
+        {
+          name: parseSource.fileName,
+          contents: normalizeLineEndings(parseSource.modified),
+          cacheKey: `diff-edit:${parseSource.fileName}:new:${parseSource.modifiedVersion}:${parseSource.parseVersion}`,
+        },
+      ),
+    [parseSource],
+  );
+  const editorOptions = usePierreEditorSessionOptions({
+    onChange: props.onChange,
+    onHistoryChange: props.onHistoryChange,
+    historyControlsRef: props.historyControlsRef,
+  });
+  const options = useMemo(
+    () => ({
+      theme: resolveDiffThemeName(props.resolvedTheme),
+      themeType: props.resolvedTheme,
+      unsafeCSS: buildDiffPanelUnsafeCSS(props.resolvedTheme),
+      diffStyle: props.renderSideBySide ? ("split" as const) : ("unified" as const),
+      lineDiffType: "word" as const,
+      disableFileHeader: true,
+      overflow: "scroll" as const,
+    }),
+    [props.renderSideBySide, props.resolvedTheme],
+  );
+  const saveKeyDownHandler = useCodeEditorSaveKeyDownHandler(props.onSave);
+  const content = useMemo(
+    () => (
+      <FileDiff
+        key={layout}
+        fileDiff={fileDiff}
+        options={options}
+        edit={!(props.readOnly ?? false)}
+        editorOptions={editorOptions}
+      />
+    ),
+    [layout, fileDiff, options, props.readOnly, editorOptions],
+  );
+
+  return (
+    <div
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+      data-synara-code-editor=""
+      onKeyDownCapture={saveKeyDownHandler}
+    >
+      <CodeEditBoundary>
+        {/* diffStyle is effectively mount-time config on FileDiff, so a layout switch must remount the instance. */}
+        {content}
+      </CodeEditBoundary>
+    </div>
+  );
+}

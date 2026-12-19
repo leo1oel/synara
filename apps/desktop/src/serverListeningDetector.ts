@@ -16,6 +16,7 @@ export class ServerListeningDetector {
       resolvePromise = resolve;
       rejectPromise = reject;
     });
+    void this.promise.catch(() => undefined);
 
     this.resolvePromise = () => {
       if (this.settled) {
@@ -48,6 +49,10 @@ export class ServerListeningDetector {
     if (this.buffer.length > MAX_BUFFER_CHARS) {
       this.buffer = this.buffer.slice(-MAX_BUFFER_CHARS);
     }
+  }
+
+  markReady(): void {
+    this.resolvePromise();
   }
 
   fail(error: unknown): void {

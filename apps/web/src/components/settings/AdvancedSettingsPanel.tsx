@@ -1,14 +1,14 @@
-// FILE: AdvancedSettingsPanel.tsx
-// Purpose: Own advanced settings state and workflows for auth, keybindings, and recovery.
-// Layer: Settings UI components
-// Exports: AdvancedSettingsPanel
-
+import { FOCUS_RING_CLASS_NAME } from "~/touchTargetStyles";
 import { useQuery } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useMemo, useState } from "react";
 
+import { useAppSettings } from "~/appSettings";
 import { logoutCurrentBrowserSession } from "~/authLogout";
+import { useFeatureTourStore } from "~/featureTour/store";
 import { APP_VERSION } from "~/branding";
 import { resolveAndPersistPreferredEditor } from "~/editorPreferences";
+import { BooleanSettingRow } from "~/components/settings/BooleanSettingRow";
 import { DisclosureChevron } from "~/components/ui/DisclosureChevron";
 import { DisclosureRegion } from "~/components/ui/DisclosureRegion";
 import { Button } from "~/components/ui/button";
@@ -21,38 +21,20 @@ import { useStore } from "~/store";
 import { createAllThreadsMessagelessSelector, createThreadShellsSelector } from "~/storeSelectors";
 import { useSettingsRestoreSignal } from "./SettingControls";
 import { SettingsRow, SettingsSection } from "./SettingsPanelPrimitives";
+import { useTranslation } from "~/i18n";
 
-export function AdvancedSettingsPanel(props: {
-  active: boolean;
-  onOpenReleaseHistory: () => void;
-  resetEpoch: number;
-}) {
+export function KeybindingsFileSettingsSection(props: { resetEpoch: number }) {
+  const { t } = useTranslation();
   const configQuery = useQuery(serverConfigQueryOptions());
-  const authSessionQuery = useQuery(serverAuthSessionQueryOptions());
-  const syncServerReadModel = useStore((store) => store.syncServerReadModel);
-  // Keep these subscriptions inside the only panel that uses recovery eligibility.
-  const threadShells = useStore(useMemo(() => createThreadShellsSelector(), []));
-  const allThreadsMessageless = useStore(useMemo(() => createAllThreadsMessagelessSelector(), []));
-  const projectCount = useStore((store) => store.projects.length);
-  const threadsHydrated = useStore((store) => store.threadsHydrated);
-
   const [isOpeningKeybindings, setIsOpeningKeybindings] = useState(false);
-  const [isRepairingLocalState, setIsRepairingLocalState] = useState(false);
-  const [isLoggingOut, setIsLoggingOut] = useState(false);
-  const [showRecoveryTools, setShowRecoveryTools] = useState(false);
   const [openKeybindingsError, setOpenKeybindingsError] = useState<string | null>(null);
 
   useSettingsRestoreSignal(props.resetEpoch, () => {
-    setShowRecoveryTools(false);
     setOpenKeybindingsError(null);
   });
 
   const keybindingsConfigPath = configQuery.data?.keybindingsConfigPath ?? null;
   const availableEditors = configQuery.data?.availableEditors;
-  const shouldOfferRecoveryTools = useMemo(() => {
-    if (!threadsHydrated || projectCount === 0) return false;
-    return threadShells.length === 0 || allThreadsMessageless;
-  }, [allThreadsMessageless, projectCount, threadShells.length, threadsHydrated]);
 
   const openKeybindingsFile = useCallback(() => {
     if (!keybindingsConfigPath) return;
@@ -60,7 +42,7 @@ export function AdvancedSettingsPanel(props: {
     setIsOpeningKeybindings(true);
     const editor = resolveAndPersistPreferredEditor(availableEditors ?? []);
     if (!editor) {
-      setOpenKeybindingsError("No available editors found.");
+      setOpenKeybindingsError(t("settings:common_noAvailableEditors"));
       setIsOpeningKeybindings(false);
       return;
     }
@@ -68,13 +50,142 @@ export function AdvancedSettingsPanel(props: {
       .shell.openInEditor(keybindingsConfigPath, editor)
       .catch((error) => {
         setOpenKeybindingsError(
-          error instanceof Error ? error.message : "Unable to open keybindings file.",
+          error instanceof Error ? error.message : t("settings:unableToOpenKeybindingsFile"),
         );
       })
       .finally(() => {
         setIsOpeningKeybindings(false);
       });
-  }, [availableEditors, keybindingsConfigPath]);
+  }, [availableEditors, keybindingsConfigPath, t]);
+
+  return (
+    <SettingsSection title="settings:shortcuts_keybindingsFile">
+      <SettingsRow
+        id="setting-keybindings"
+        title="common:advanced_keybindings"
+        description="settings:openThePersistedKeybindingsJsonFileToEditAdvanced"
+        status={
+          <>
+            <span className="block break-all font-mono text-ui-sm text-foreground">
+              {keybindingsConfigPath ?? t("settings:advanced_resolvingKeybindingsPath")}
+            </span>
+            {openKeybindingsError ? (
+              <span className="mt-1 block text-destructive">{openKeybindingsError}</span>
+            ) : (
+              <span className="mt-1 block">{t("settings:advanced_opensInEditor")}</span>
+            )}
+          </>
+        }
+        control={
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={!keybindingsConfigPath || isOpeningKeybindings}
+            onClick={openKeybindingsFile}
+          >
+            {isOpeningKeybindings
+              ? t("settings:advanced_opening")
+              : t("settings:advanced_openFile")}
+          </Button>
+        }
+      />
+    </SettingsSection>
+  );
+}
+
+export function AppTourSettingsRow() {
+  const { t } = useTranslation();
+  const navigate = useNavigate();
+  return (
+    <SettingsRow
+      id="setting-app-tour"
+      title="settings:appTour"
+      description="settings:appTourDescription"
+      control={
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => {
+            void navigate({ to: "/" }).then(() => useFeatureTourStore.getState().open());
+          }}
+        >
+          {t("settings:replayAppTour")}
+        </Button>
+      }
+    />
+  );
+}
+
+export function AboutSettingsSection(props: { onOpenReleaseHistory: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <SettingsSection title="settings:advanced_about">
+      <SettingsRow
+        id="setting-version"
+        title="settings:advanced_version"
+        description="settings:advanced_versionDescription"
+        control={
+          <code className="text-ui leading-snug font-medium text-muted-foreground">
+            {APP_VERSION}
+          </code>
+        }
+      />
+      <SettingsRow
+        id="setting-release-history"
+        title="common:advanced_releaseHistory"
+        description="settings:advanced_releaseHistoryDescription"
+        control={
+          <Button size="sm" variant="outline" onClick={props.onOpenReleaseHistory}>
+            {t("settings:advanced_viewReleaseHistory")}
+          </Button>
+        }
+      />
+    </SettingsSection>
+  );
+}
+
+function DesktopQuitSettingsSection() {
+  const binding = useAppSettings();
+
+  if (!window.desktopBridge) return null;
+
+  return (
+    <SettingsSection title="settings:advanced_preferences">
+      <BooleanSettingRow
+        {...binding}
+        id="setting-ask-before-quitting"
+        settingKey="askBeforeQuitting"
+        title="settings:quit_askBeforeQuitting"
+        description="settings:quit_askBeforeQuittingDescription"
+        resetLabel="settings:quit_askBeforeQuittingReset"
+        ariaLabel="settings:quit_askBeforeQuitting"
+      />
+    </SettingsSection>
+  );
+}
+
+export function AdvancedSettingsPanel(props: { active: boolean; resetEpoch: number }) {
+  const { t } = useTranslation();
+
+  const authSessionQuery = useQuery(serverAuthSessionQueryOptions());
+  const syncServerReadModel = useStore((store) => store.syncServerReadModel);
+  const threadShells = useStore(useMemo(() => createThreadShellsSelector(), []));
+  const allThreadsMessageless = useStore(useMemo(() => createAllThreadsMessagelessSelector(), []));
+  const projectCount = useStore((store) => store.projects.length);
+  const threadsHydrated = useStore((store) => store.threadsHydrated);
+
+  const [isRepairingLocalState, setIsRepairingLocalState] = useState(false);
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
+  const [showRecoveryTools, setShowRecoveryTools] = useState(false);
+
+  useSettingsRestoreSignal(props.resetEpoch, () => {
+    setShowRecoveryTools(false);
+  });
+
+  const shouldOfferRecoveryTools = useMemo(() => {
+    if (!threadsHydrated || projectCount === 0) return false;
+    return threadShells.length === 0 || allThreadsMessageless;
+  }, [allThreadsMessageless, projectCount, threadShells.length, threadsHydrated]);
 
   const repairLocalState = useCallback(async () => {
     if (isRepairingLocalState) return;
@@ -95,52 +206,53 @@ export function AdvancedSettingsPanel(props: {
         syncServerReadModel(snapshot);
         toastManager.add({
           type: "success",
-          title: "Local state repaired",
-          description: "Project indexes were rebuilt without clearing existing chats.",
+          title: t("settings:localStateRepaired"),
+          description: t("settings:projectIndexesWereRebuiltWithoutClearingExistingChats"),
         });
       })
       .catch((error: unknown) => {
         toastManager.add({
           type: "error",
-          title: "Repair failed",
-          description: error instanceof Error ? error.message : "Unable to repair local state.",
+          title: t("settings:advanced_repairFailed"),
+          description:
+            error instanceof Error ? error.message : t("settings:unableToRepairLocalState"),
         });
       })
       .finally(() => {
         setIsRepairingLocalState(false);
       });
-  }, [isRepairingLocalState, syncServerReadModel]);
+  }, [isRepairingLocalState, syncServerReadModel, t]);
 
   const logoutCurrentSession = useCallback(async () => {
     if (isLoggingOut) return;
     const api = readNativeApi() ?? ensureNativeApi();
     setIsLoggingOut(true);
     const result = await logoutCurrentBrowserSession({
-      confirm: () =>
-        api.dialogs.confirm(
-          "Sign out this browser?\n\nIts session and every live connection opened with it will be revoked.",
-        ),
+      confirm: () => api.dialogs.confirm(t("settings:signOutThisBrowserItsSessionAndEveryLive")),
       logout: () => api.server.logoutAuthSession(),
       navigate: (path) => window.location.assign(path),
       onError: (error) =>
         toastManager.add({
           type: "error",
-          title: "Sign out failed",
-          description: error instanceof Error ? error.message : "Unable to revoke this session.",
+          title: t("settings:signOutFailed"),
+          description:
+            error instanceof Error ? error.message : t("settings:unableToRevokeThisSession"),
         }),
     });
     if (result !== "redirecting") setIsLoggingOut(false);
-  }, [isLoggingOut]);
+  }, [isLoggingOut, t]);
 
   if (!props.active) return null;
 
   return (
     <div className="space-y-6">
+      <DesktopQuitSettingsSection />
       {authSessionQuery.data?.authenticated ? (
-        <SettingsSection title="Session">
+        <SettingsSection title="settings:session">
           <SettingsRow
-            title="This browser"
-            description="Revoke this browser session and close every live Synara connection it owns. A fresh pairing link is required to reconnect."
+            id="setting-this-browser"
+            title="settings:thisBrowser"
+            description="settings:revokeThisBrowserSessionAndCloseEveryLiveSynara"
             status={`Authenticated as ${authSessionQuery.data.role ?? "client"}.`}
             control={
               <Button
@@ -149,44 +261,18 @@ export function AdvancedSettingsPanel(props: {
                 disabled={isLoggingOut}
                 onClick={() => void logoutCurrentSession()}
               >
-                {isLoggingOut ? "Signing out..." : "Sign out"}
+                {isLoggingOut ? t("settings:signingOut") : t("settings:signOut")}
               </Button>
             }
           />
         </SettingsSection>
       ) : null}
 
-      <SettingsSection title="Developer tools">
+      <SettingsSection title="settings:advanced_developerTools">
         <SettingsRow
-          title="Keybindings"
-          description="Open the persisted `keybindings.json` file to edit advanced bindings directly."
-          status={
-            <>
-              <span className="block break-all font-mono text-[11px] text-foreground">
-                {keybindingsConfigPath ?? "Resolving keybindings path..."}
-              </span>
-              {openKeybindingsError ? (
-                <span className="mt-1 block text-destructive">{openKeybindingsError}</span>
-              ) : (
-                <span className="mt-1 block">Opens in your preferred editor.</span>
-              )}
-            </>
-          }
-          control={
-            <Button
-              size="xs"
-              variant="outline"
-              disabled={!keybindingsConfigPath || isOpeningKeybindings}
-              onClick={openKeybindingsFile}
-            >
-              {isOpeningKeybindings ? "Opening..." : "Open file"}
-            </Button>
-          }
-        />
-
-        <SettingsRow
-          title="Recovery tools"
-          description="Rebuild local project indexes without clearing existing chats when the local state gets out of sync."
+          id="setting-recovery-tools"
+          title="settings:advanced_recoveryTools"
+          description="settings:advanced_recoveryToolsDescription"
           status={
             shouldOfferRecoveryTools
               ? "Visible because projects exist but no chat history is currently available."
@@ -199,19 +285,26 @@ export function AdvancedSettingsPanel(props: {
               disabled={!shouldOfferRecoveryTools || isRepairingLocalState}
               onClick={() => void repairLocalState()}
             >
-              {isRepairingLocalState ? "Repairing..." : "Repair state"}
+              {isRepairingLocalState
+                ? t("settings:advanced_repairing")
+                : t("settings:advanced_repairState")}
             </Button>
           }
         >
           {shouldOfferRecoveryTools ? (
-            <div className="mt-3 border-t border-border/70 pt-3">
+            <div className="mt-3 border-t border-border pt-3">
               <button
                 type="button"
-                className="flex w-full items-center justify-between text-left"
+                className={cn(
+                  "flex w-full items-center justify-between rounded-sm text-left",
+                  FOCUS_RING_CLASS_NAME,
+                )}
                 aria-expanded={showRecoveryTools}
                 onClick={() => setShowRecoveryTools((current) => !current)}
               >
-                <span className="text-xs font-medium text-muted-foreground">What this does</span>
+                <span className="text-ui leading-snug font-medium text-muted-foreground">
+                  {t("settings:advanced_whatThisDoes")}
+                </span>
                 <DisclosureChevron
                   open={showRecoveryTools}
                   className="size-4 shrink-0 text-muted-foreground"
@@ -220,35 +313,15 @@ export function AdvancedSettingsPanel(props: {
               <DisclosureRegion
                 open={showRecoveryTools}
                 contentClassName={cn(
-                  "mt-3 px-3 py-3 text-xs text-muted-foreground",
+                  "mt-3 px-3 py-3 text-ui leading-snug text-muted-foreground",
                   SETTINGS_INSET_LIST_CLASS_NAME,
                 )}
               >
-                <div>
-                  Rebuilds local project indexes and refreshes project snapshots. Existing chats
-                  stay in place.
-                </div>
+                <div>{t("settings:advanced_recoveryDetail")}</div>
               </DisclosureRegion>
             </div>
           ) : null}
         </SettingsRow>
-      </SettingsSection>
-
-      <SettingsSection title="About">
-        <SettingsRow
-          title="Version"
-          description="Current application version."
-          control={<code className="text-xs font-medium text-muted-foreground">{APP_VERSION}</code>}
-        />
-        <SettingsRow
-          title="Release history"
-          description="A running log of every update, newest first. Same notes the post-update dialog shows, kept here so you can revisit them any time."
-          control={
-            <Button size="sm" variant="outline" onClick={props.onOpenReleaseHistory}>
-              View release history
-            </Button>
-          }
-        />
       </SettingsSection>
     </div>
   );

@@ -1,0 +1,149 @@
+import type { ComputerStatusResult } from "@synara/contracts";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+
+import {
+  AppSettingsSchema,
+  applyLocalAppSettingsPatch,
+  resolveAgentCursorColors,
+  type AppSettings,
+  type AppSettingsBinding,
+} from "~/appSettings";
+import { serverQueryKeys } from "~/lib/serverReactQuery";
+import { ComputerSettingsPanel } from "./ComputerSettingsPanel";
+
+vi.mock("~/components/ui/toast", () => ({ toastManager: { add: vi.fn() } }));
+
+function capabilities(overrides: Partial<ComputerStatusResult["capabilities"]> = {}) {
+  return {
+    windows: true,
+    windowBounds: true,
+    stacking: true,
+    capture: true,
+    input: true,
+    clipboard: true,
+    focus: true,
+    raise: true,
+    ghostCursor: true,
+    visibleDesktop: true,
+    ...overrides,
+  };
+}
+
+function status(overrides: Partial<ComputerStatusResult> = {}): ComputerStatusResult {
+  return {
+    computerId: "desktop",
+    availability: { kind: "available", backend: "mac" },
+    capabilities: capabilities(),
+    health: { status: "connected", consecutiveFailures: 0, reconnects: 0, captureAvailable: true },
+    ...overrides,
+  };
+}
+
+function binding(overrides: Partial<AppSettings> = {}): AppSettingsBinding {
+  return {
+    settings: { autoOpenComputerPane: true, computerControlEnabled: true, ...overrides },
+    defaults: { autoOpenComputerPane: true, computerControlEnabled: false },
+    updateSettings: vi.fn(),
+  } as unknown as AppSettingsBinding;
+}
+
+function render(input: {
+  readonly status?: ComputerStatusResult;
+  readonly active?: boolean;
+  readonly settings?: Partial<AppSettings>;
+}) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  if (input.status) queryClient.setQueryData(serverQueryKeys.computerStatus(), input.status);
+  return renderToStaticMarkup(
+    <QueryClientProvider client={queryClient}>
+      <ComputerSettingsPanel {...binding(input.settings)} active={input.active ?? true} />
+    </QueryClientProvider>,
+  );
+}
+
+describe("ComputerSettingsPanel", () => {
+  it("renders nothing while the panel is not the active one", () => {
+    expect(render({ status: status(), active: false })).toBe("");
+  });
+
+  it("keeps the surface calm while the desktop is ready", () => {
+    const markup = render({ status: status() });
+    expect(markup).toContain("Connected to the desktop");
+    expect(markup).not.toContain("Set up");
+    expect(markup).not.toContain("Refresh");
+    expect(markup).not.toContain("Background typing is limited");
+  });
+
+  it("asks to check access while nothing has confirmed the grants", () => {
+    const markup = render({
+      status: status({
+        health: {
+          status: "unavailable",
+          consecutiveFailures: 0,
+          reconnects: 0,
+          captureAvailable: false,
+        },
+      }),
+    });
+    expect(markup).toContain("Computer access has not been checked");
+    expect(markup).toContain("Set up");
+  });
+
+  it("names the withheld grants once and offers Set up", () => {
+    const markup = render({
+      status: status({
+        availability: {
+          kind: "permission-required",
+          missing: ["accessibility", "screenRecording"],
+          message: "macOS is asking for Accessibility.",
+          buildSignature: "adhoc",
+        },
+      }),
+    });
+    expect(markup).toContain("Computer control needs Accessibility and Screen Recording");
+    expect(markup).toContain("macOS is asking for Accessibility.");
+    expect(markup).toContain("Set up");
+    expect(markup.match(/Computer control needs/g) ?? []).toHaveLength(1);
+    expect(markup).not.toContain("not allowed yet");
+  });
+
+  describe("agent cursor colors", () => {
+    it("round-trips custom colors through the settings store", () => {
+      const defaults = AppSettingsSchema.makeUnsafe({});
+      expect(defaults.agentCursorColorMode).toBe("stock");
+      expect(defaults.agentCursorFillColor).toBe("");
+      expect(defaults.agentCursorRimColor).toBe("");
+      expect(resolveAgentCursorColors(defaults)).toBeNull();
+      expect(resolveAgentCursorColors(defaults, "#E86C00")).toEqual({
+        fill: "#e86c00",
+        shadow: "#e86c00",
+      });
+
+      const stored = applyLocalAppSettingsPatch(defaults, {
+        agentCursorColorMode: "custom",
+        agentCursorFillColor: "#AABBCC",
+        agentCursorRimColor: "not-a-color",
+      });
+      expect(stored.agentCursorColorMode).toBe("custom");
+      expect(stored.agentCursorFillColor).toBe("#aabbcc");
+      expect(stored.agentCursorRimColor).toBe("");
+      expect(resolveAgentCursorColors(stored)).toEqual({ fill: "#aabbcc" });
+      expect(resolveAgentCursorColors(stored, "#e86c00")).toEqual({
+        fill: "#aabbcc",
+        shadow: "#e86c00",
+      });
+
+      const backToStock = applyLocalAppSettingsPatch(stored, {
+        agentCursorColorMode: "stock",
+      });
+      expect(backToStock.agentCursorFillColor).toBe("#aabbcc");
+      expect(resolveAgentCursorColors(backToStock)).toBeNull();
+      expect(resolveAgentCursorColors(backToStock, "#e86c00")).toEqual({
+        fill: "#e86c00",
+        shadow: "#e86c00",
+      });
+    });
+  });
+});

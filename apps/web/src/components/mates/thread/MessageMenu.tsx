@@ -1,0 +1,182 @@
+// The right-click leaves the user's selection as it was: macOS Chrome would otherwise select the word under the pointer.
+
+import { useCallback, useMemo, useRef, useState, type MouseEvent } from "react";
+
+import { copyTextToClipboard } from "~/hooks/useCopyToClipboard";
+import { useTranslation } from "~/i18n";
+import { createClientPointMenuAnchor } from "~/lib/clientPointMenuAnchor";
+import { CopyIcon, ReplyIcon } from "~/lib/icons";
+import { cn } from "~/lib/utils";
+
+import { ComposerPickerMenuPopup } from "../../chat/ComposerPickerMenuPopup";
+import {
+  SIDEBAR_CONTEXT_MENU_ITEM_CLASS_NAME,
+  SIDEBAR_CONTEXT_MENU_PANEL_CLASS_NAME,
+  SidebarContextMenuIcon,
+} from "../../sidebarContextMenuStyles";
+import { toastManager } from "../../ui/toast";
+import { Menu, MenuGroup, MenuItem, MenuSeparator } from "../../ui/menu";
+
+export const QUICK_REACTIONS = ["👍", "👎", "❤️", "😂", "🎉"] as const;
+
+export interface SelectionLike {
+  readonly isCollapsed: boolean;
+  readonly rangeCount: number;
+  getRangeAt(index: number): { intersectsNode(node: Node): boolean };
+  toString(): string;
+}
+
+export function selectedTextIn(root: Node, selection: SelectionLike | null): string | null {
+  if (!selection || selection.isCollapsed) return null;
+  for (let index = 0; index < selection.rangeCount; index += 1) {
+    if (!selection.getRangeAt(index).intersectsNode(root)) continue;
+    const text = selection.toString();
+    return text.trim() ? text : null;
+  }
+  return null;
+}
+
+export interface MessageMenuMessage {
+  readonly messageId: string;
+  readonly who: string;
+  readonly words: string;
+}
+
+interface MessageMenuTarget extends MessageMenuMessage {
+  readonly position: { readonly x: number; readonly y: number };
+  readonly selection: string | null;
+}
+
+interface Press {
+  readonly row: Element;
+  readonly ranges: readonly Range[];
+  readonly text: string | null;
+}
+
+export interface MessageMenuHandlers {
+  readonly onMouseDown: (event: MouseEvent<HTMLElement>) => void;
+  readonly open: (event: MouseEvent<HTMLElement>, message: MessageMenuMessage) => void;
+}
+
+export function useMessageMenu() {
+  const [target, setTarget] = useState<MessageMenuTarget | null>(null);
+  const press = useRef<Press | null>(null);
+  const handlers = useMemo<MessageMenuHandlers>(
+    () => ({
+      onMouseDown: (event) => {
+        if (event.button !== 2 && !(event.button === 0 && event.ctrlKey)) return;
+        const selection = window.getSelection();
+        const ranges: Range[] = [];
+        for (let index = 0; index < (selection?.rangeCount ?? 0); index += 1) {
+          ranges.push(selection!.getRangeAt(index).cloneRange());
+        }
+        press.current = {
+          row: event.currentTarget,
+          ranges,
+          text: selectedTextIn(event.currentTarget, selection),
+        };
+      },
+      open: (event, message) => {
+        const row = event.currentTarget;
+        const pressed = press.current?.row === row ? press.current : null;
+        press.current = null;
+        if (event.target instanceof Element && event.target.closest("img")) return;
+        event.preventDefault();
+        const selection = window.getSelection();
+        if (pressed && selection) {
+          selection.removeAllRanges();
+          for (const range of pressed.ranges) selection.addRange(range);
+        }
+        setTarget({
+          ...message,
+          position: { x: event.clientX, y: event.clientY },
+          selection: pressed ? pressed.text : selectedTextIn(row, selection),
+        });
+      },
+    }),
+    [],
+  );
+  const close = useCallback(() => setTarget(null), []);
+  return { target, close, handlers };
+}
+
+const EMOJI_ROW_CLASS_NAME =
+  "flex items-center justify-between [--picker-option-min-h:2rem] [--picker-option-px:0px]";
+const EMOJI_ITEM_CLASS_NAME = "size-8 justify-center text-ui-lg leading-none";
+
+export function MessageMenu({
+  target,
+  yours,
+  onReact,
+  onReply,
+  onClose,
+}: {
+  readonly target: MessageMenuTarget;
+  readonly yours: readonly string[];
+  readonly onReact: ((messageId: string, emoji: string, on: boolean) => void) | null;
+  readonly onReply: (message: MessageMenuMessage) => void;
+  readonly onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  const anchor = useMemo(() => createClientPointMenuAnchor(target.position), [target.position]);
+  const hasWords = target.words.trim().length > 0;
+  const copy = () => {
+    void copyTextToClipboard(target.selection ?? target.words).catch((error: unknown) => {
+      toastManager.add({
+        type: "error",
+        title: t("mates:copyFailed"),
+        ...(error instanceof Error ? { description: error.message } : {}),
+      });
+    });
+  };
+  return (
+    <Menu open onOpenChange={(open) => !open && onClose()}>
+      <ComposerPickerMenuPopup
+        anchor={anchor}
+        align="start"
+        side="bottom"
+        sideOffset={0}
+        className={SIDEBAR_CONTEXT_MENU_PANEL_CLASS_NAME}
+      >
+        {onReact ? (
+          <MenuGroup aria-label={t("mates:react")} className={EMOJI_ROW_CLASS_NAME}>
+            {QUICK_REACTIONS.map((emoji) => {
+              const on = yours.includes(emoji);
+              return (
+                <MenuItem
+                  key={emoji}
+                  aria-label={
+                    on ? t("mates:takeBackReaction", { emoji }) : t("mates:reactWith", { emoji })
+                  }
+                  className={cn(
+                    EMOJI_ITEM_CLASS_NAME,
+                    on && "bg-[var(--color-background-button-secondary-hover)]",
+                  )}
+                  onClick={() => onReact(target.messageId, emoji, !on)}
+                >
+                  {emoji}
+                </MenuItem>
+              );
+            })}
+          </MenuGroup>
+        ) : null}
+        {onReact && hasWords ? <MenuSeparator /> : null}
+        {hasWords ? (
+          <MenuGroup>
+            <MenuItem
+              className={SIDEBAR_CONTEXT_MENU_ITEM_CLASS_NAME}
+              onClick={() => onReply(target)}
+            >
+              <SidebarContextMenuIcon icon={ReplyIcon} />
+              <span>{t("mates:reply")}</span>
+            </MenuItem>
+            <MenuItem className={SIDEBAR_CONTEXT_MENU_ITEM_CLASS_NAME} onClick={copy}>
+              <SidebarContextMenuIcon icon={CopyIcon} />
+              <span>{t("mates:copy")}</span>
+            </MenuItem>
+          </MenuGroup>
+        ) : null}
+      </ComposerPickerMenuPopup>
+    </Menu>
+  );
+}

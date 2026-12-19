@@ -1,11 +1,40 @@
+import { t } from "~/i18n";
 import type {
+  GitActionProgressPhase,
   GitRunStackedActionResult,
   GitStackedAction,
   GitStatusResult,
+  GitStatusWithPullRequest,
+  ThreadId,
 } from "@synara/contracts";
 import { isTemporaryWorktreeBranch, resolveUniqueSynaraBranchName } from "@synara/shared/git";
 
 export type GitActionIconName = "commit" | "push" | "pr";
+
+export function buildGitActionFailureToast(input: {
+  message: string;
+  phase: GitActionProgressPhase | null;
+  threadId: ThreadId | null;
+}) {
+  const titles: Record<GitActionProgressPhase, string> = {
+    branch: t("git:branchFailed"),
+    commit: t("git:commitFailed"),
+    push: t("git:pushFailed"),
+    pr: t("git:prFailed"),
+  };
+  return {
+    type: "error" as const,
+    title: input.phase ? titles[input.phase] : t("git:gitActionFailed"),
+    description: input.message,
+    timeout: 0,
+    data: {
+      ...(input.threadId ? { threadId: input.threadId } : {}),
+      copyText: input.message,
+    },
+  };
+}
+
+export type GitGlyphName = GitActionIconName | "sync" | "branch" | "view_pr";
 
 export type GitDialogAction = "commit" | "push" | "commit_push" | "create_pr";
 
@@ -108,37 +137,53 @@ export function buildGitActionProgressStages(input: {
 const withDescription = (title: string, description: string | undefined) =>
   description ? { title, description } : { title };
 
-// Shared PR eligibility for explicit menu/CTA paths; the primary quick action ranks separately.
-function canRunCreatePrAction(input: {
-  gitStatus: GitStatusResult | null;
+export type CreatePrExecution =
+  | { kind: "run_action"; action: "create_pr" | "commit_push_pr" }
+  | { kind: "open_pr" }
+  | { kind: "unavailable"; hint: string };
+
+export function resolveCreatePrExecution(input: {
+  gitStatus: GitStatusWithPullRequest | null;
   isBusy: boolean;
   isDefaultBranch: boolean;
   hasOriginRemote: boolean;
   defaultBranchName?: string | null | undefined;
-}): boolean {
+}): CreatePrExecution {
   const { gitStatus, isBusy, isDefaultBranch, hasOriginRemote, defaultBranchName } = input;
-  if (!gitStatus) return false;
+  if (isBusy) return { kind: "unavailable", hint: "Git action in progress." };
+  if (!gitStatus) return { kind: "unavailable", hint: "Git status is unavailable." };
+  if (gitStatus.pr?.state === "open") return { kind: "open_pr" };
+  if (gitStatus.branch === null) {
+    return { kind: "unavailable", hint: "Detached HEAD: checkout a branch before creating a PR." };
+  }
 
-  const hasBranch = gitStatus.branch !== null;
-  const hasChanges = gitStatus.hasWorkingTreeChanges;
-  const hasOpenPr = gitStatus.pr?.state === "open";
-  const isBehind = gitStatus.behindCount > 0;
-  const canPushWithoutUpstream = hasOriginRemote && !gitStatus.hasUpstream;
+  const isAhead = gitStatus.aheadCount > 0;
+  if (gitStatus.behindCount > 0) {
+    return {
+      kind: "unavailable",
+      hint: isAhead
+        ? "Branch has diverged from upstream. Rebase/merge first."
+        : "Branch is behind upstream. Pull before creating a PR.",
+    };
+  }
+  if (!gitStatus.hasUpstream && !hasOriginRemote) {
+    return { kind: "unavailable", hint: 'Add an "origin" remote before creating a PR.' };
+  }
+
+  if (gitStatus.hasWorkingTreeChanges) {
+    return { kind: "run_action", action: "commit_push_pr" };
+  }
+
   const canCreateCleanPublishedPr =
     !isDefaultBranch &&
     gitStatus.hasUpstream &&
     gitStatus.upstreamBranch !== null &&
     !tracksDefaultUpstream(gitStatus, defaultBranchName);
+  if (isAhead || canCreateCleanPublishedPr) {
+    return { kind: "run_action", action: "create_pr" };
+  }
 
-  return (
-    !isBusy &&
-    hasBranch &&
-    !hasChanges &&
-    !hasOpenPr &&
-    !isBehind &&
-    (canCreateCleanPublishedPr ||
-      (gitStatus.aheadCount > 0 && (gitStatus.hasUpstream || canPushWithoutUpstream)))
-  );
+  return { kind: "unavailable", hint: CREATE_PR_UNAVAILABLE_HINT };
 }
 
 function extractTrackedBranchName(upstreamBranch: string | null | undefined): string | null {
@@ -147,14 +192,125 @@ function extractTrackedBranchName(upstreamBranch: string | null | undefined): st
   return branchName.length > 0 ? branchName : null;
 }
 
+export function resolveCreatePrBaseBranch(
+  gitStatus: GitStatusWithPullRequest | null,
+  defaultBranchName?: string | null,
+): string {
+  if (gitStatus?.configuredPrBaseBranch) {
+    return gitStatus.configuredPrBaseBranch;
+  }
+  const trackedBranchName = extractTrackedBranchName(gitStatus?.upstreamBranch);
+  if (gitStatus?.hasUpstream && trackedBranchName && trackedBranchName !== gitStatus.branch) {
+    return trackedBranchName;
+  }
+  return defaultBranchName ?? "main";
+}
+
 function tracksDefaultUpstream(
-  gitStatus: GitStatusResult,
+  gitStatus: GitStatusWithPullRequest,
   defaultBranchName?: string | null,
 ): boolean {
   const trackedBranchName = extractTrackedBranchName(gitStatus.upstreamBranch);
   if (!trackedBranchName) return false;
   if (defaultBranchName) return trackedBranchName === defaultBranchName;
   return FALLBACK_DEFAULT_BRANCH_NAMES.has(trackedBranchName);
+}
+
+export interface GitDialogContext {
+  gitStatus: GitStatusWithPullRequest | null;
+  isBusy: boolean;
+  isDefaultBranch: boolean;
+  hasOriginRemote: boolean;
+  defaultBranchName?: string | null | undefined;
+}
+
+export interface CreatePrDialogRuntimeStatus {
+  gitStatus: GitStatusWithPullRequest | null;
+  isDefaultBranch: boolean;
+  statusOverride: GitStatusWithPullRequest | null;
+}
+
+/** A post-push toast carries a synthetic status; keep the stale object as a freshness marker so it wins until a new live object arrives. */
+export function resolveCreatePrDialogRuntimeStatus(input: {
+  liveGitStatus: GitStatusWithPullRequest | null;
+  statusOverride: GitStatusWithPullRequest | null;
+  statusOverrideSource: GitStatusWithPullRequest | null;
+  isDefaultBranch: boolean;
+  isDefaultBranchOverride: boolean | null;
+}): CreatePrDialogRuntimeStatus {
+  const liveStatusIsKnownStale =
+    input.liveGitStatus !== null && input.liveGitStatus === input.statusOverrideSource;
+  if (input.liveGitStatus && !liveStatusIsKnownStale) {
+    return {
+      gitStatus: input.liveGitStatus,
+      isDefaultBranch: input.isDefaultBranch,
+      statusOverride: null,
+    };
+  }
+  return {
+    gitStatus: input.statusOverride,
+    isDefaultBranch: input.isDefaultBranchOverride ?? input.isDefaultBranch,
+    statusOverride: input.statusOverride,
+  };
+}
+
+export function resolveCreatePrDialogExecution(
+  context: GitDialogContext,
+  includeLocalChanges: boolean,
+): CreatePrExecution {
+  const { gitStatus } = context;
+  if (!gitStatus || includeLocalChanges || !gitStatus.hasWorkingTreeChanges) {
+    return resolveCreatePrExecution(context);
+  }
+  return resolveCreatePrExecution({
+    ...context,
+    gitStatus: { ...gitStatus, hasWorkingTreeChanges: false },
+  });
+}
+
+export interface CreatePrDialogView {
+  branchName: string | null;
+  baseBranchName: string;
+  isNewBranch: boolean;
+  willCreateFeatureBranch: boolean;
+  showCommitToggle: boolean;
+  insertions: number;
+  deletions: number;
+}
+
+export function resolveCreatePrDialogView(context: GitDialogContext): CreatePrDialogView {
+  const gitStatus = context.gitStatus;
+  return {
+    branchName: gitStatus?.branch ?? null,
+    baseBranchName: resolveCreatePrBaseBranch(gitStatus, context.defaultBranchName),
+    isNewBranch: context.isDefaultBranch || gitStatus?.hasUpstream !== true,
+    willCreateFeatureBranch: context.isDefaultBranch,
+    showCommitToggle: gitStatus?.hasWorkingTreeChanges === true,
+    insertions: gitStatus?.workingTree.insertions ?? 0,
+    deletions: gitStatus?.workingTree.deletions ?? 0,
+  };
+}
+
+export type CreatePrBrowserPreparation =
+  | { kind: "run_action"; action: "commit_push" | "push" }
+  | { kind: "open_compare" }
+  | { kind: "open_pr" }
+  | { kind: "unavailable"; hint: string };
+
+export function resolveCreatePrBrowserPreparation(
+  context: GitDialogContext,
+  includeLocalChanges: boolean,
+): CreatePrBrowserPreparation {
+  const execution = resolveCreatePrDialogExecution(context, includeLocalChanges);
+  if (execution.kind !== "run_action") return execution;
+  if (execution.action === "commit_push_pr") {
+    return { kind: "run_action", action: "commit_push" };
+  }
+  const gitStatus = context.gitStatus;
+  if (!gitStatus?.hasUpstream || gitStatus.aheadCount > 0) {
+    return { kind: "run_action", action: "push" };
+  }
+  return { kind: "open_compare" };
 }
 
 export function summarizeGitResult(result: GitRunStackedActionResult): {
@@ -188,7 +344,7 @@ export function summarizeGitResult(result: GitRunStackedActionResult): {
 }
 
 export function buildMenuItems(
-  gitStatus: GitStatusResult | null,
+  gitStatus: GitStatusWithPullRequest | null,
   isBusy: boolean,
   hasOriginRemote = true,
   isDefaultBranch = false,
@@ -215,7 +371,7 @@ export function buildMenuItems(
     !isBehind &&
     (hasChanges || gitStatus.aheadCount > 0) &&
     (gitStatus.hasUpstream || canPushWithoutUpstream);
-  const canCreatePr = canRunCreatePrAction({
+  const prExecution = resolveCreatePrExecution({
     gitStatus,
     isBusy,
     isDefaultBranch,
@@ -264,7 +420,7 @@ export function buildMenuItems(
       : {
           id: "pr",
           label: "Create PR",
-          disabled: !canCreatePr,
+          disabled: prExecution.kind !== "run_action",
           icon: "pr",
           kind: "open_dialog",
           dialogAction: "create_pr",
@@ -272,8 +428,190 @@ export function buildMenuItems(
   ];
 }
 
+export function resolveGitMenuActionDisabledReason(input: {
+  item: GitActionMenuItem;
+  gitStatus: GitStatusWithPullRequest | null;
+  isBusy: boolean;
+  hasOriginRemote: boolean;
+  isDefaultBranch: boolean;
+  defaultBranchName: string | null | undefined;
+}): string | null {
+  const { item, gitStatus, isBusy, hasOriginRemote, isDefaultBranch, defaultBranchName } = input;
+  if (!item.disabled) return null;
+  if (isBusy) return "Git action in progress.";
+  if (!gitStatus) return "Git status is unavailable.";
+
+  const hasBranch = gitStatus.branch !== null;
+  const hasChanges = gitStatus.hasWorkingTreeChanges;
+  const hasOpenPr = gitStatus.pr?.state === "open";
+  const isAhead = gitStatus.aheadCount > 0;
+  const isBehind = gitStatus.behindCount > 0;
+  const action = item.dialogAction ?? item.id;
+
+  if (action === "commit") {
+    if (!hasChanges) {
+      return "Worktree is clean. Make changes before committing.";
+    }
+    return "Commit is currently unavailable.";
+  }
+
+  if (action === "push") {
+    if (!hasBranch) {
+      return "Detached HEAD: checkout a branch before pushing.";
+    }
+    if (hasChanges) {
+      return "Commit or stash local changes before pushing.";
+    }
+    if (isBehind) {
+      return "Branch is behind upstream. Pull/rebase before pushing.";
+    }
+    if (!gitStatus.hasUpstream && !hasOriginRemote) {
+      return 'Add an "origin" remote before pushing.';
+    }
+    if (!isAhead) {
+      return "No local commits to push.";
+    }
+    return "Push is currently unavailable.";
+  }
+
+  if (action === "commit_push") {
+    if (!hasBranch) {
+      return "Detached HEAD: checkout a branch before committing and pushing.";
+    }
+    if (isBehind) {
+      return "Branch is behind upstream. Pull/rebase before committing and pushing.";
+    }
+    if (!gitStatus.hasUpstream && !hasOriginRemote) {
+      return 'Add an "origin" remote before committing and pushing.';
+    }
+    if (!hasChanges && !isAhead) {
+      return "No local changes or commits to push.";
+    }
+    return "Commit & push is currently unavailable.";
+  }
+
+  if (hasOpenPr) {
+    return "View PR is currently unavailable.";
+  }
+  const prExecution = resolveCreatePrExecution({
+    gitStatus,
+    isBusy,
+    isDefaultBranch,
+    hasOriginRemote,
+    defaultBranchName,
+  });
+  if (prExecution.kind === "unavailable") {
+    return prExecution.hint;
+  }
+  return "Create PR is currently unavailable.";
+}
+
+export type GitCommitDialogActionId = "commit_new_branch" | "commit" | "commit_push" | "create_pr";
+
+export interface GitCommitDialogAction {
+  id: GitCommitDialogActionId;
+  label: string;
+  icon: GitGlyphName;
+  action: "commit" | "push" | "commit_push" | "create_pr";
+  featureBranch: boolean;
+  disabled: boolean;
+  disabledReason: string | null;
+}
+
+const NO_FILE_SELECTION_HINT = "Select at least one file to commit.";
+
+export function resolveCommitDialogActions(input: {
+  context: GitDialogContext;
+  hasFileSelection: boolean;
+}): GitCommitDialogAction[] {
+  const { gitStatus, isBusy, isDefaultBranch, hasOriginRemote, defaultBranchName } = input.context;
+  const menuItems = buildMenuItems(
+    gitStatus,
+    isBusy,
+    hasOriginRemote,
+    isDefaultBranch,
+    defaultBranchName,
+  );
+  const commitItem = menuItems.find((item) => item.id === "commit") ?? null;
+  const pushItem =
+    menuItems.find((item) => item.id === "commit_push") ??
+    menuItems.find((item) => item.id === "push") ??
+    null;
+  const reasonInput = {
+    gitStatus,
+    isBusy,
+    hasOriginRemote,
+    isDefaultBranch,
+    defaultBranchName,
+  };
+
+  const resolveRowState = (item: GitActionMenuItem | null, gateOnSelection: boolean) => {
+    if (!item) {
+      return {
+        disabled: true,
+        disabledReason: isBusy ? "Git action in progress." : "Git status is unavailable.",
+      };
+    }
+    if (item.disabled) {
+      return {
+        disabled: true,
+        disabledReason: resolveGitMenuActionDisabledReason({ item, ...reasonInput }),
+      };
+    }
+    if (gateOnSelection && !input.hasFileSelection) {
+      return { disabled: true, disabledReason: NO_FILE_SELECTION_HINT };
+    }
+    return { disabled: false, disabledReason: null };
+  };
+
+  const prExecution = resolveCreatePrExecution({
+    gitStatus,
+    isBusy,
+    isDefaultBranch,
+    hasOriginRemote,
+    defaultBranchName,
+  });
+  const pushCommits = pushItem?.dialogAction !== "push";
+
+  return [
+    {
+      id: "commit_new_branch",
+      label: "Commit on new branch",
+      icon: "branch",
+      action: "commit",
+      featureBranch: true,
+      ...resolveRowState(commitItem, true),
+    },
+    {
+      id: "commit",
+      label: "Commit",
+      icon: "commit",
+      action: "commit",
+      featureBranch: false,
+      ...resolveRowState(commitItem, true),
+    },
+    {
+      id: "commit_push",
+      label: pushItem?.label ?? "Commit & push",
+      icon: "push",
+      action: pushItem?.dialogAction === "push" ? "push" : "commit_push",
+      featureBranch: false,
+      ...resolveRowState(pushItem, pushCommits),
+    },
+    {
+      id: "create_pr",
+      label: prExecution.kind === "open_pr" ? "View PR" : "Create PR",
+      icon: prExecution.kind === "open_pr" ? "view_pr" : "pr",
+      action: "create_pr",
+      featureBranch: false,
+      disabled: prExecution.kind === "unavailable",
+      disabledReason: prExecution.kind === "unavailable" ? prExecution.hint : null,
+    },
+  ];
+}
+
 export function resolveQuickAction(
-  gitStatus: GitStatusResult | null,
+  gitStatus: GitStatusWithPullRequest | null,
   isBusy: boolean,
   isDefaultBranch = false,
   hasOriginRemote = true,
@@ -431,28 +769,41 @@ export function resolveQuickAction(
   };
 }
 
+/** Guards stale dispatches from surfaces that resolved their action earlier; the menu path resolves the full chain separately. */
 export function resolveCreatePrActionAvailability(input: {
-  gitStatus: GitStatusResult | null;
+  gitStatus: GitStatusWithPullRequest | null;
   isDefaultBranch?: boolean;
   hasOriginRemote?: boolean;
   defaultBranchName?: string | null | undefined;
 }): { canRun: boolean; hint: string | null } {
-  const canRun = canRunCreatePrAction({
+  const execution = resolveCreatePrExecution({
     gitStatus: input.gitStatus,
     isBusy: false,
     isDefaultBranch: input.isDefaultBranch ?? false,
     hasOriginRemote: input.hasOriginRemote ?? true,
     defaultBranchName: input.defaultBranchName,
   });
+  const canRun = execution.kind === "run_action" && execution.action === "create_pr";
+  const hint = (() => {
+    if (canRun) return null;
+    if (execution.kind === "unavailable") return execution.hint;
+    if (execution.kind === "open_pr") {
+      return "A pull request is already open for this branch.";
+    }
+    if (execution.kind === "run_action" && execution.action === "commit_push_pr") {
+      return "Commit local changes before creating a PR.";
+    }
+    return CREATE_PR_UNAVAILABLE_HINT;
+  })();
 
   return {
     canRun,
-    hint: canRun ? null : CREATE_PR_UNAVAILABLE_HINT,
+    hint,
   };
 }
 
 export function resolvePullActionAvailability(input: {
-  gitStatus: GitStatusResult | null;
+  gitStatus: GitStatusWithPullRequest | null;
   isBusy: boolean;
 }): { canRun: boolean; hint: string | null } {
   const { gitStatus, isBusy } = input;
@@ -473,8 +824,7 @@ export function resolvePullActionAvailability(input: {
   return { canRun: true, hint: null };
 }
 
-/** Environment panel should promote Pull while it is available or already running. */
-export function shouldShowEnvironmentPanelPullRow(input: {
+export function shouldPromotePullAction(input: {
   quickAction: GitQuickAction;
   isPullRunning: boolean;
 }): boolean {
@@ -483,9 +833,22 @@ export function shouldShowEnvironmentPanelPullRow(input: {
   );
 }
 
+export interface PromotedPullPresentation {
+  label: string;
+}
+
+/** resolveQuickAction collapses to a disabled Commit hint while any git action runs, so do not use that label while Pull is promoted. */
+export function resolvePromotedPullPresentation(input: {
+  quickAction: GitQuickAction;
+  isPullRunning: boolean;
+}): PromotedPullPresentation | null {
+  if (!shouldPromotePullAction(input)) return null;
+  return { label: input.isPullRunning ? "Pulling..." : "Pull" };
+}
+
 export function shouldOfferCreateBranchPrompt(input: {
   activeWorktreePath: string | null;
-  gitStatus: Pick<GitStatusResult, "branch" | "hasUpstream"> | null;
+  gitStatus: Pick<GitStatusWithPullRequest, "branch" | "hasUpstream"> | null;
   createBranchFlowCompleted?: boolean;
 }): boolean {
   if (!input.activeWorktreePath) return false;
@@ -547,14 +910,13 @@ export function resolveDefaultBranchActionDialogCopy(input: {
 
 export function resolveLiveThreadBranchUpdate(input: {
   threadBranch: string | null;
-  gitStatus: GitStatusResult | null;
+  gitStatus: GitStatusWithPullRequest | null;
 }): { branch: string | null } | null {
   if (!input.gitStatus) {
     return null;
   }
 
-  // Branch list not ready yet — don't treat "status arrived first" as out-of-sync
-  // or we permanently invalidate and show "Refreshing git status...".
+  // Branch list not ready: do not treat "status arrived first" as out-of-sync or the status is invalidated forever.
   if (input.threadBranch === null) {
     return null;
   }
@@ -581,5 +943,4 @@ export function resolveLiveThreadBranchUpdate(input: {
   };
 }
 
-// Re-export from shared for backwards compatibility in this module's exports
 export { resolveAutoFeatureBranchName } from "@synara/shared/git";

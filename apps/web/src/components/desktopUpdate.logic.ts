@@ -1,8 +1,3 @@
-// FILE: desktopUpdate.logic.ts
-// Purpose: Maps desktop updater state into sidebar button actions, copy, and variants.
-// Layer: Web UI state helper
-// Depends on: Desktop update IPC contracts.
-
 import type { DesktopUpdateActionResult, DesktopUpdateState } from "@synara/contracts";
 
 export type DesktopUpdateButtonAction = "check" | "download" | "install" | "none";
@@ -10,6 +5,9 @@ export type DesktopUpdateButtonAction = "check" | "download" | "install" | "none
 export function resolveDesktopUpdateButtonAction(
   state: DesktopUpdateState,
 ): DesktopUpdateButtonAction {
+  if (state.status === "error" && state.errorContext === "install" && !state.canRetry) {
+    return "none";
+  }
   if (
     state.status === "idle" ||
     state.status === "checking" ||
@@ -46,15 +44,14 @@ export function resolveDesktopUpdateButtonAction(
 
 export function shouldShowDesktopUpdateButton(state: DesktopUpdateState | null): boolean {
   if (!state?.enabled) return false;
-  // Only show the button when there's actually something to do:
-  // a version being prepared, a downloaded update to install, or a retryable error.
-  // Update checks stay background-only so periodic polling never flashes sidebar UI.
   const action = resolveDesktopUpdateButtonAction(state);
   return (
     state.status === "available" ||
     state.status === "downloading" ||
     state.status === "downloaded" ||
-    (state.status === "error" && state.errorContext !== "check" && action !== "none")
+    (state.status === "error" &&
+      state.errorContext !== "check" &&
+      (action !== "none" || (state.errorContext === "install" && Boolean(state.downloadedVersion))))
   );
 }
 
@@ -64,95 +61,13 @@ export function shouldShowArm64IntelBuildWarning(state: DesktopUpdateState | nul
 
 export function isDesktopUpdateButtonDisabled(state: DesktopUpdateState | null): boolean {
   return (
+    (state?.status === "error" && state.errorContext === "install" && !state.canRetry) ||
     state?.status === "downloading" ||
     state?.status === "checking" ||
     (state?.status === "available" && state.errorContext !== "download")
   );
 }
 
-export interface DesktopUpdateButtonPresentation {
-  label: string;
-  secondaryLabel: string | null;
-}
-
-export function getDesktopUpdateButtonPresentation(
-  state: DesktopUpdateState | null,
-  options?: { installing?: boolean },
-): DesktopUpdateButtonPresentation {
-  if (options?.installing) {
-    return {
-      label: "Updating...",
-      secondaryLabel: null,
-    };
-  }
-
-  if (!state) {
-    return {
-      label: "Update",
-      secondaryLabel: null,
-    };
-  }
-
-  if (state.status === "checking") {
-    return {
-      label: "Checking...",
-      secondaryLabel: null,
-    };
-  }
-
-  if (state.status === "downloading") {
-    return {
-      label: "Preparing",
-      secondaryLabel: null,
-    };
-  }
-
-  const action = resolveDesktopUpdateButtonAction(state);
-  if (action === "download") {
-    if (state.errorContext === "download" || state.errorContext === "install") {
-      return {
-        label: "Retry",
-        secondaryLabel: null,
-      };
-    }
-    return {
-      label: "Preparing",
-      secondaryLabel: null,
-    };
-  }
-  if (action === "install") {
-    if (state.errorContext === "install") {
-      return {
-        label: "Retry",
-        secondaryLabel: null,
-      };
-    }
-    return {
-      label: "Update",
-      secondaryLabel: null,
-    };
-  }
-  if (action === "check") {
-    return {
-      label: "Check updates",
-      secondaryLabel: null,
-    };
-  }
-  return {
-    label: "Update",
-    secondaryLabel: null,
-  };
-}
-
-export function getDesktopUpdateButtonLabel(state: DesktopUpdateState | null): string {
-  return getDesktopUpdateButtonPresentation(state).label;
-}
-
-/**
- * Clamped, integer download percentage to surface on the update button while a
- * download is in flight. Returns null outside the downloading state or when the
- * updater has not reported a finite percentage yet.
- */
 export function getDesktopUpdateDownloadPercent(state: DesktopUpdateState | null): number | null {
   if (!state || state.status !== "downloading") return null;
   const percent = state.downloadPercent;
@@ -181,6 +96,9 @@ export function getDesktopUpdateButtonTooltip(
 ): string {
   if (options?.installing) {
     return "Applying update...";
+  }
+  if (state.status === "error" && state.errorContext === "install" && !state.canRetry) {
+    return state.message ?? "Fully quit and reopen Synara before retrying the update.";
   }
   if (state.status === "idle") {
     return "Check for updates";
@@ -239,9 +157,16 @@ export function shouldToastDesktopUpdateActionResult(result: DesktopUpdateAction
   return result.accepted && !result.completed;
 }
 
-// A download/install request can resolve to "up-to-date" when the offered version
-// turned out not to be newer (stale updater state). That is not an error, so the UI
-// should show an informational notice instead of silently resetting the button.
+// installUpdate resolves when the quit-and-install handoff starts while the updater still reports downloaded; install is in flight.
+export function isDesktopUpdateInstallInFlight(result: DesktopUpdateActionResult): boolean {
+  return (
+    result.accepted &&
+    !result.completed &&
+    result.state.status === "downloaded" &&
+    result.state.errorContext !== "install"
+  );
+}
+
 export function getDesktopUpdateAlreadyCurrentNotice(
   result: DesktopUpdateActionResult,
 ): string | null {
@@ -251,44 +176,14 @@ export function getDesktopUpdateAlreadyCurrentNotice(
   return `You're already on the latest version (${result.state.currentVersion}).`;
 }
 
-export function shouldHighlightDesktopUpdateError(state: DesktopUpdateState | null): boolean {
-  if (!state) return false;
-  return state.errorContext === "download" || state.errorContext === "install";
-}
-
 export function shouldRecommendManualDesktopDownload(state: DesktopUpdateState | null): boolean {
   return Boolean(state && state.installFailureCount >= 2 && state.releaseUrl);
 }
 
-// Stable identity for an in-app update failure, used to avoid toasting the same
-// download/install error twice (e.g. once from the click handler and again when
-// the install watchdog pushes the recovered state). Returns null for states that
-// have no actionable manual-download fallback (checks, successes, in-progress).
 export function getDesktopUpdateErrorSignature(state: DesktopUpdateState | null): string | null {
   if (!state || (state.errorContext !== "download" && state.errorContext !== "install")) {
     return null;
   }
   const version = state.downloadedVersion ?? state.availableVersion ?? "";
   return `${state.errorContext}:${version}:${state.installFailureCount}:${state.message ?? ""}`;
-}
-
-export type DesktopUpdateButtonVariant = "installing" | "ready" | "progress" | "error" | "info";
-
-/**
- * Resolve the severity/color variant for the update button.
- *
- * A failed install keeps `status === "downloaded"` (with `errorContext === "install"`),
- * so the error state must be evaluated before the happy "downloaded"/"downloading"
- * states — otherwise a failed install would render with the green "ready" color while
- * its label says "Retry".
- */
-export function getDesktopUpdateButtonVariant(
-  state: DesktopUpdateState | null,
-  options?: { installing?: boolean },
-): DesktopUpdateButtonVariant {
-  if (options?.installing) return "installing";
-  if (shouldHighlightDesktopUpdateError(state)) return "error";
-  if (state?.status === "downloaded") return "ready";
-  if (state?.status === "downloading") return "progress";
-  return "info";
 }

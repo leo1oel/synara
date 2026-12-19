@@ -8,19 +8,19 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 
 import { executableCandidates, hasPathSeparator } from "../executableLookup.ts";
+import {
+  CLI_VERSION_PATTERN,
+  compareParsedCliVersions,
+  normalizeCliVersion,
+  splitPrerelease,
+  type ParsedCliVersion,
+} from "./cliVersion.ts";
 
 const LATEST_VERSION_CACHE_TTL_MS = 60 * 60 * 1_000;
 const LATEST_VERSION_TIMEOUT_MS = 4_000;
 const PROVIDER_UPDATE_ACTION_MESSAGE = "Install the update now or review provider settings.";
 
-type ProviderInstallSource = "npm" | "bun" | "pnpm" | "homebrew" | "native" | "unknown";
-
-interface ParsedSemver {
-  readonly major: number;
-  readonly minor: number;
-  readonly patch: number;
-  readonly prerelease: ReadonlyArray<string>;
-}
+export type ProviderInstallSource = "npm" | "bun" | "pnpm" | "homebrew" | "native" | "unknown";
 
 export interface ProviderLatestVersionSource {
   readonly kind: "npm" | "homebrew";
@@ -46,7 +46,6 @@ export interface ProviderMaintenanceCommandAction {
   readonly executable: string;
   readonly args: ReadonlyArray<string>;
   readonly lockKey: string;
-  /** Put the selected provider binary's directory first so its package manager matches. */
   readonly pathPrepend?: string;
 }
 
@@ -73,7 +72,6 @@ export interface PackageManagedProviderMaintenanceDefinition {
     readonly args: (installSource: ProviderInstallSource) => ReadonlyArray<string>;
     readonly lockKey: string;
     readonly strategy: "always" | "matching-path";
-    /** Explicit source for native installs. Null delegates update truth to the provider CLI. */
     readonly latestVersionSource?: ProviderLatestVersionSource | null;
     readonly excludedInstallSources?: ReadonlyArray<ProviderInstallSource>;
     readonly isCommandPath?: (commandPath: string) => boolean;
@@ -84,6 +82,20 @@ const latestVersionCache = new Map<
   string,
   { readonly expiresAt: number; readonly version: string | null }
 >();
+
+/** V2 ships under different packages; never suggest a V1 package for a V2 binary. */
+export function withOpenCodeMaintenanceVersion(
+  definition: PackageManagedProviderMaintenanceDefinition,
+  version: string | null | undefined,
+): PackageManagedProviderMaintenanceDefinition {
+  if (definition.provider !== "opencode" || !version?.startsWith("2.")) return definition;
+  return {
+    ...definition,
+    npmPackageName: "@opencode/cli",
+    latestVersionSource: { kind: "npm", name: "@opencode/cli" },
+    homebrew: { name: "anomalyco/tap/opencode-v2", kind: "formula" },
+  };
+}
 const SEMVER_NUMBER_SEGMENT = /^\d+$/;
 
 function nonEmptyString(value: unknown): string | null {
@@ -91,21 +103,11 @@ function nonEmptyString(value: unknown): string | null {
 }
 
 function normalizeSemverVersion(version: string): string {
-  const [main, prerelease] = version.trim().replace(/^v/, "").split("-", 2);
-  const segments = (main ?? "")
-    .split(".")
-    .map((segment) => segment.trim())
-    .filter((segment) => segment.length > 0);
-
-  if (segments.length === 2) {
-    segments.push("0");
-  }
-
-  return prerelease ? `${segments.join(".")}-${prerelease}` : segments.join(".");
+  return normalizeCliVersion(version.trim().replace(/^v/, ""));
 }
 
-function parseSemver(value: string): ParsedSemver | null {
-  const [main = "", prerelease] = normalizeSemverVersion(value).split("-", 2);
+function parseSemver(value: string): ParsedCliVersion | null {
+  const { main, prerelease } = splitPrerelease(normalizeSemverVersion(value));
   const segments = main.split(".");
   if (segments.length !== 3) {
     return null;
@@ -135,22 +137,6 @@ function parseSemver(value: string): ParsedSemver | null {
   };
 }
 
-function comparePrereleaseIdentifier(left: string, right: string): number {
-  const leftNumeric = SEMVER_NUMBER_SEGMENT.test(left);
-  const rightNumeric = SEMVER_NUMBER_SEGMENT.test(right);
-
-  if (leftNumeric && rightNumeric) {
-    return Number.parseInt(left, 10) - Number.parseInt(right, 10);
-  }
-  if (leftNumeric) {
-    return -1;
-  }
-  if (rightNumeric) {
-    return 1;
-  }
-  return left.localeCompare(right);
-}
-
 export function compareSemverVersions(left: string, right: string): number {
   const parsedLeft = parseSemver(left);
   const parsedRight = parseSemver(right);
@@ -158,45 +144,11 @@ export function compareSemverVersions(left: string, right: string): number {
     return left.localeCompare(right);
   }
 
-  if (parsedLeft.major !== parsedRight.major) {
-    return parsedLeft.major - parsedRight.major;
-  }
-  if (parsedLeft.minor !== parsedRight.minor) {
-    return parsedLeft.minor - parsedRight.minor;
-  }
-  if (parsedLeft.patch !== parsedRight.patch) {
-    return parsedLeft.patch - parsedRight.patch;
-  }
-  if (parsedLeft.prerelease.length === 0 && parsedRight.prerelease.length === 0) {
-    return 0;
-  }
-  if (parsedLeft.prerelease.length === 0) {
-    return 1;
-  }
-  if (parsedRight.prerelease.length === 0) {
-    return -1;
-  }
-
-  const length = Math.max(parsedLeft.prerelease.length, parsedRight.prerelease.length);
-  for (let index = 0; index < length; index += 1) {
-    const leftIdentifier = parsedLeft.prerelease[index];
-    const rightIdentifier = parsedRight.prerelease[index];
-    if (leftIdentifier === undefined) {
-      return -1;
-    }
-    if (rightIdentifier === undefined) {
-      return 1;
-    }
-    const comparison = comparePrereleaseIdentifier(leftIdentifier, rightIdentifier);
-    if (comparison !== 0) {
-      return comparison;
-    }
-  }
-  return 0;
+  return compareParsedCliVersions(parsedLeft, parsedRight);
 }
 
 export function parseGenericCliVersion(output: string): string | null {
-  const match = output.match(/\bv?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)\b/);
+  const match = CLI_VERSION_PATTERN.exec(output);
   return match?.[1] ? normalizeSemverVersion(match[1]) : null;
 }
 
@@ -204,17 +156,8 @@ export function normalizeCommandPath(commandPath: string): string {
   return commandPath.replaceAll("\\", "/").toLowerCase();
 }
 
-/**
- * npm resolves its global prefix from the `node` binary that runs it, not from
- * npm's own location, so a bare `npm install -g` can write to a different
- * install tree than the one the detected provider binary lives in (e.g. a
- * Homebrew-prefix install checked by Synara while nvm's node makes npm install
- * into nvm's prefix). Derive the prefix that owns the detected binary so the
- * update can pin it explicitly.
- */
+/** npm resolves its global prefix from the node that runs it, so a bare npm install -g can hit another tree; pin the owning prefix. */
 export function deriveNpmGlobalPrefix(commandPath: string): string | null {
-  // normalizeCommandPath preserves length, so indices map back onto the
-  // original string, keeping its casing and separators intact.
   const normalized = normalizeCommandPath(commandPath);
   const unixIndex = normalized.indexOf("/lib/node_modules/");
   if (unixIndex > 0) {
@@ -411,8 +354,6 @@ function makeNativeProviderMaintenanceCapabilities(
   return makeProviderMaintenanceCapabilities({
     provider: definition.provider,
     packageName: installSource === "homebrew" ? null : definition.npmPackageName,
-    // Prefer explicit upstream metadata for channels like third-party Homebrew taps,
-    // then fall back to the package manager channel when its public API is usable.
     latestVersionSource: resolveLatestVersionSourceForInstallSource(definition, installSource),
     updateExecutable: executable ?? definition.nativeUpdate.executable,
     updateArgs: definition.nativeUpdate.args(installSource),
@@ -428,6 +369,10 @@ function detectInstallSource(
   if (definition.nativeUpdate?.isCommandPath?.(commandPath)) {
     return "native";
   }
+  return detectPackageManagerInstallSource(commandPath);
+}
+
+export function detectPackageManagerInstallSource(commandPath: string): ProviderInstallSource {
   if (isBunGlobalCommandPath(commandPath)) {
     return "bun";
   }
@@ -449,7 +394,6 @@ function makeProviderMaintenanceForInstallSource(input: {
   readonly homebrewPackage?: ProviderHomebrewPackageDefinition | null;
   readonly executable?: string | null;
   readonly pathPrepend?: string | null;
-  /** Path that matched install-source detection, used to pin the install tree. */
   readonly commandPath?: string | null;
 }): ProviderMaintenanceCapabilities {
   const { definition, installSource, homebrewPackage, executable, pathPrepend, commandPath } =
@@ -623,13 +567,7 @@ export const resolveProviderMaintenanceCapabilitiesEffect = Effect.fn(
     });
   }
 
-  // Existence, not executability: this is locating an installation to report on, so an
-  // extensionless Windows file still counts even though nothing could spawn it directly.
-  //
-  // `options.env` is used whole, with no per-key fallback to `process.env`. An earlier version
-  // read `options.env.PATH ?? process.env.PATH`, which could report a provider as installed
-  // because *this* process can see it while the child environment we were asked about cannot.
-  // The production caller passes `buildProviderChildEnvironment(...)`, which always carries PATH.
+  // options.env is used whole, with no process.env fallback, or a provider could be reported installed only because this process sees it.
   for (const candidate of executableCandidates(binaryPath, {
     ...(options?.platform === undefined ? {} : { platform: options.platform }),
     ...(options?.env === undefined ? {} : { env: options.env }),
@@ -650,9 +588,12 @@ export const resolveProviderMaintenanceCapabilitiesEffect = Effect.fn(
     });
   }
 
-  return resolvePackageManagedProviderMaintenance(definition, {
-    ...options,
-    binaryPath,
+  // A provider may ship an SDK inside Synara while its standalone CLI is absent
+  // (Pi is the main example). Do not advertise a native "update" command that
+  // cannot be spawned, and do not treat one-click update as one-click install.
+  return makeManualOnlyProviderMaintenanceCapabilities({
+    provider: definition.provider,
+    packageName: definition.npmPackageName,
   });
 });
 
@@ -692,9 +633,6 @@ export function createProviderVersionAdvisory(input: {
     status: advisory.status,
     currentVersion: input.currentVersion,
     latestVersion,
-    // Knowable when a registry can be queried, or when a latest version was already
-    // resolved. Self-updating CLIs satisfy neither, so their status is pinned to
-    // "unknown" and must not be presented as "an update is waiting".
     latestVersionKnowable: capabilities.latestVersionSource !== null || latestVersion !== null,
     updateCommand: capabilities.update?.command ?? null,
     canUpdate: capabilities.update !== null,
@@ -786,7 +724,7 @@ export const enrichProviderStatusWithVersionAdvisory = Effect.fn(
     return {
       ...status,
       versionAdvisory: createProviderVersionAdvisory({
-        provider: status.provider,
+        provider: maintenanceCapabilities.provider,
         currentVersion: status.version ?? null,
         checkedAt: status.checkedAt,
         maintenanceCapabilities,
@@ -798,7 +736,7 @@ export const enrichProviderStatusWithVersionAdvisory = Effect.fn(
   return {
     ...status,
     versionAdvisory: createProviderVersionAdvisory({
-      provider: status.provider,
+      provider: maintenanceCapabilities.provider,
       currentVersion: status.version,
       latestVersion,
       checkedAt: DateTime.formatIso(yield* DateTime.now),

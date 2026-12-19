@@ -1,7 +1,3 @@
-// FILE: useThreadActivationController.ts
-// Purpose: Centralize sidebar thread activation side effects around the pure activation policy.
-// Exports: useThreadActivationController
-
 import type { useNavigate } from "@tanstack/react-router";
 import type { ThreadId } from "@synara/contracts";
 import type { LastThreadRoute } from "../chatRouteRestore";
@@ -17,12 +13,13 @@ import {
   resolvePreferredSplitForCommand,
   resolveThreadCommandActivation,
 } from "../threadActivation.logic";
+import { isSidechatThread } from "@synara/shared/sidechatThread";
 
 type Navigate = ReturnType<typeof useNavigate>;
 type ThreadTerminalStateById = Parameters<typeof selectThreadTerminalState>[0];
 type SidebarThreadActivationSummary = Pick<
   SidebarThreadSummary,
-  "id" | "projectId" | "sidechatSourceThreadId"
+  "id" | "projectId" | "sidechatSourceThreadId" | "sidechatContext"
 >;
 
 export type ThreadActivationControllerInput = {
@@ -45,7 +42,6 @@ export type ThreadActivationControllerInput = {
   terminalStateByThreadId: ThreadTerminalStateById;
 };
 
-// Runs the complete sidebar activation side-effect chain for one thread intent.
 export function activateThreadFromSidebarIntent(
   input: ThreadActivationControllerInput,
   threadId: ThreadId,
@@ -76,7 +72,6 @@ export function activateThreadFromSidebarIntent(
     return;
   }
 
-  // Active split wins first; otherwise every persisted split block can restore deterministically.
   const preferredSplitCandidate = resolvePreferredSplitForCommand({
     activeSplitView,
     splitViewsById,
@@ -89,8 +84,8 @@ export function activateThreadFromSidebarIntent(
   const preferredSplit =
     preferredSplitCandidate &&
     preferredSplitView &&
-    resolveSplitViewThreadIds(preferredSplitView).some(
-      (paneThreadId) => sidebarThreadSummaryById[paneThreadId]?.sidechatSourceThreadId,
+    resolveSplitViewThreadIds(preferredSplitView).some((paneThreadId) =>
+      isSidechatThread(sidebarThreadSummaryById[paneThreadId] ?? {}),
     )
       ? null
       : preferredSplitCandidate;
@@ -144,6 +139,7 @@ function resolveSidechatDockActivation(
     targetThread: SidebarThreadActivationSummary | undefined;
   },
 ): { threadId: ThreadId; sourceThreadId: ThreadId } | null {
+  // Only a forked sidechat has a source thread whose dock hosts it; a standalone one has no host thread.
   if (!options.targetThread?.sidechatSourceThreadId) {
     return null;
   }
@@ -157,8 +153,6 @@ function resolveSidechatDockActivation(
   };
 }
 
-// Sidechat rows always target the source thread's dock, matching where sidechats
-// are created and avoiding a second, conflicting split-view navigation model.
 function activateSidechatDock(
   input: ThreadActivationControllerInput,
   activation: {
@@ -192,7 +186,6 @@ function activateSidechatDock(
   });
 }
 
-// Opens the target as a single chat while preserving chat-vs-terminal entry point.
 function activateThreadSingle(input: ThreadActivationControllerInput, threadId: ThreadId): void {
   if (!input.sidebarThreadSummaryById[threadId]) return;
 

@@ -1,22 +1,22 @@
-// FILE: AcpAdapterSessionSupport.ts
-// Purpose: Shares ACP adapter bookkeeping that is independent of a provider's transport details.
-// Layer: Provider ACP adapter support
-// Exports: provider-independent ACP session bookkeeping and turn-local item scoping helpers.
-
 import * as nodePath from "node:path";
+import { isObject } from "effect/Predicate";
 
 import type {
   ProviderApprovalDecision,
+  ProviderKind,
+  ThreadId,
   ProviderInteractionMode,
   ProviderSession,
   ProviderUserInputAnswers,
   RuntimeMode,
   TurnId,
 } from "@synara/contracts";
-import { Deferred, Effect, Option, Semaphore, SynchronizedRef } from "effect";
+import { Deferred, Effect, Option, Scope, Semaphore, SynchronizedRef } from "effect";
 import type * as Acp from "@agentclientprotocol/sdk";
 
+import { ProviderAdapterSessionNotFoundError } from "../Errors.ts";
 import type { AcpSessionMode, AcpSessionModeState, AcpToolCallState } from "./AcpRuntimeModel.ts";
+import { forkAcpTurnIdleWatchdog } from "./AcpTurnIdleWatchdog.ts";
 
 export interface AcpSessionModeAliases {
   readonly plan: ReadonlyArray<string>;
@@ -61,7 +61,6 @@ function isAcpPlanMode(mode: AcpSessionMode, planAliases: ReadonlyArray<string>)
   return findAcpModeByAliases([mode], planAliases) !== undefined;
 }
 
-/** Omitted turn modes are normal execution turns, never inherited Plan turns. */
 export function resolveAcpTurnInteractionMode(
   interactionMode: ProviderInteractionMode | undefined,
 ): ProviderInteractionMode {
@@ -100,11 +99,22 @@ export function resolveRequestedAcpSessionModeId(input: {
   );
 }
 
+export function makeAcpSessionLookup<Session extends { readonly stopped: boolean }>(
+  provider: ProviderKind,
+  sessions: ReadonlyMap<ThreadId, Session>,
+) {
+  return (threadId: ThreadId): Effect.Effect<Session, ProviderAdapterSessionNotFoundError> => {
+    const session = sessions.get(threadId);
+    return session && !session.stopped
+      ? Effect.succeed(session)
+      : Effect.fail(new ProviderAdapterSessionNotFoundError({ provider, threadId }));
+  };
+}
+
 export interface AcpThreadLock {
   <A, E, R>(threadId: string, effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R>;
 }
 
-// Serializes lifecycle mutations per thread while allowing unrelated ACP sessions to proceed.
 export function makeAcpThreadLock(): Effect.Effect<AcpThreadLock> {
   return SynchronizedRef.make(new Map<string, Semaphore.Semaphore>()).pipe(
     Effect.map((locksRef) => {
@@ -131,7 +141,6 @@ export function makeAcpThreadLock(): Effect.Effect<AcpThreadLock> {
   );
 }
 
-// Resolves outstanding permission requests before an ACP child is closed.
 export function settleAcpPendingApprovalsAsCancelled(
   pendingApprovals: ReadonlyMap<
     unknown,
@@ -145,7 +154,6 @@ export function settleAcpPendingApprovalsAsCancelled(
   );
 }
 
-// Resolves outstanding elicitation requests so shutdown cannot strand their handlers.
 export function settleAcpPendingUserInputsAsEmptyAnswers(
   pendingUserInputs: ReadonlyMap<
     unknown,
@@ -159,7 +167,6 @@ export function settleAcpPendingUserInputsAsEmptyAnswers(
   );
 }
 
-// Accepts only finite, non-negative USD totals from ACP cost notifications.
 export function readAcpUsdCost(cost: Acp.Cost | null | undefined): number | undefined {
   if (!cost || cost.currency.toUpperCase() !== "USD" || !Number.isFinite(cost.amount)) {
     return undefined;
@@ -185,6 +192,65 @@ export function finalizeAcpActiveTurnCost(context: { latestSessionCostUsd: numbe
     : {};
 }
 
+export function waitForAcpQueuedTurnEventsDrained(input: {
+  readonly sessionUpdatesEnqueuedCount: Effect.Effect<number>;
+  readonly sessionUpdatesProcessed: () => number;
+  readonly maxWaitMs: number;
+  readonly pollMs: number;
+}): Effect.Effect<void> {
+  return Effect.gen(function* () {
+    const target = yield* input.sessionUpdatesEnqueuedCount;
+    const startedAt = Date.now();
+    while (input.sessionUpdatesProcessed() < target && Date.now() - startedAt < input.maxWaitMs) {
+      yield* Effect.sleep(input.pollMs);
+    }
+  });
+}
+
+export function readAcpTurnOutcomeAfterDrain(
+  context: {
+    readonly activeTurnHadAssistantContent: boolean;
+    readonly activeTurnFailedToolDetail: string | undefined;
+  },
+  drained: Effect.Effect<void>,
+) {
+  return Effect.map(drained, () => ({
+    hadAssistantContent: context.activeTurnHadAssistantContent,
+    failedToolDetail: context.activeTurnFailedToolDetail,
+  }));
+}
+
+export function forkAcpAdapterTurnIdleWatchdog(input: {
+  readonly context: {
+    readonly scope: Scope.Closeable;
+    readonly pendingApprovals: { readonly size: number };
+    readonly pendingUserInputs: { readonly size: number };
+    activeTurnId: TurnId | undefined;
+    lastTurnActivityAt: number | undefined;
+    stopped: boolean;
+  };
+  readonly turnId: TurnId;
+  readonly idleTimeoutMs: number;
+  readonly currentIdleTimeoutMs?: () => number;
+  readonly checkIntervalMs: number;
+  readonly onIdleTimeout: (idleMs: number) => Effect.Effect<void>;
+}) {
+  const { context } = input;
+  return forkAcpTurnIdleWatchdog({
+    idleTimeoutMs: input.idleTimeoutMs,
+    ...(input.currentIdleTimeoutMs ? { currentIdleTimeoutMs: input.currentIdleTimeoutMs } : {}),
+    checkIntervalMs: input.checkIntervalMs,
+    scope: context.scope,
+    isTurnActive: () => context.activeTurnId === input.turnId && !context.stopped,
+    isAwaitingHuman: () => context.pendingApprovals.size > 0 || context.pendingUserInputs.size > 0,
+    lastActivityAt: () => context.lastTurnActivityAt ?? Date.now(),
+    touchActivity: () => {
+      context.lastTurnActivityAt = Date.now();
+    },
+    onIdleTimeout: input.onIdleTimeout,
+  });
+}
+
 export function withAcpPlanModePrompt(input: {
   readonly text: string;
   readonly interactionMode?: ProviderInteractionMode;
@@ -198,19 +264,54 @@ export function withAcpPlanModePrompt(input: {
   return text.length > 0 ? `${input.promptPrefix}\n\nUser request:\n${text}` : input.promptPrefix;
 }
 
-export function resolveAcpSessionCwd(input: {
-  readonly inputCwd: string | undefined;
-  readonly serverCwd: string;
-  readonly homeDir: string;
-  readonly sessionCwd?: string | undefined;
-}): string | undefined {
-  const requestedCwd = input.inputCwd?.trim() || input.sessionCwd?.trim();
-  if (requestedCwd) {
-    return nodePath.resolve(requestedCwd);
-  }
+export function resolveAcpSessionCwd(
+  inputCwd: string | undefined,
+  server: { readonly cwd: string; readonly homeDir: string },
+  sessionCwd?: string,
+): string | undefined {
+  const cwd = inputCwd?.trim() || sessionCwd?.trim() || server.cwd.trim() || server.homeDir.trim();
+  return cwd ? nodePath.resolve(cwd) : undefined;
+}
 
-  const fallbackCwd = input.serverCwd.trim() || input.homeDir.trim();
-  return fallbackCwd ? nodePath.resolve(fallbackCwd) : undefined;
+export function readAcpResumeSessionId(cursor: unknown, version: number): string | undefined {
+  if (!isObject(cursor) || cursor.schemaVersion !== version) return undefined;
+  return typeof cursor.sessionId === "string" ? cursor.sessionId.trim() || undefined : undefined;
+}
+
+export function setAcpDiscoveryCacheEntry<T>(cache: Map<string, T>, key: string, value: T): void {
+  cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > 16) {
+    const oldest = cache.keys().next();
+    if (oldest.done) break;
+    cache.delete(oldest.value);
+  }
+}
+
+export function isRenderableAcpAssistantDelta(input: {
+  readonly streamKind?: string | undefined;
+  readonly text: string;
+}): boolean {
+  return input.streamKind !== "reasoning_text" && input.text.trim().length > 0;
+}
+
+// Droid and OMP expose the parent Task but not its child session's progress.
+export function isAcpNestedTaskToolCall(toolCall: AcpToolCallState): boolean {
+  if (toolCall.title?.trim().toLowerCase() === "task") return true;
+  const rawInput = toolCall.data.rawInput;
+  return (
+    typeof rawInput === "object" &&
+    rawInput !== null &&
+    "subagent_type" in rawInput &&
+    typeof rawInput.subagent_type === "string"
+  );
+}
+
+export function shouldIgnoreAcpInterrupt(
+  requested: TurnId | undefined,
+  active: TurnId | undefined,
+): boolean {
+  return requested !== undefined && requested !== active;
 }
 
 export function clearAcpActiveTurn<PromptFiber, InteractionMode>(
@@ -248,7 +349,6 @@ export function scopeAcpRuntimeItemIdForTurn(
   return `${provider}:${turnId}:${itemId}`;
 }
 
-// Preserves the provider-native tool id while making the public runtime id turn-local.
 export function scopeAcpToolCallStateForTurn(
   provider: string,
   turnId: TurnId,

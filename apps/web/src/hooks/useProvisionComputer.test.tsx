@@ -1,0 +1,191 @@
+import type { ComputerProvisionResult, ComputerStatusResult } from "@synara/contracts";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { serverQueryKeys } from "~/lib/serverReactQuery";
+import { useProvisionComputer } from "./useProvisionComputer";
+
+const provisionComputer = vi.hoisted(() => vi.fn());
+const toastAdd = vi.hoisted(() => vi.fn());
+
+vi.mock("~/lib/serverReactQuery", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("~/lib/serverReactQuery")>();
+  return { ...actual, provisionComputer };
+});
+
+vi.mock("~/components/ui/toast", () => ({ toastManager: { add: toastAdd } }));
+
+function status(overrides: Partial<ComputerStatusResult> = {}): ComputerStatusResult {
+  return {
+    computerId: "desktop",
+    availability: { kind: "available" },
+    capabilities: {
+      windows: true,
+      windowBounds: true,
+      stacking: true,
+      capture: true,
+      input: true,
+      clipboard: true,
+      focus: true,
+      raise: true,
+      ghostCursor: true,
+      visibleDesktop: true,
+    },
+    health: { status: "connected", consecutiveFailures: 0, reconnects: 0, captureAvailable: true },
+    ...overrides,
+  };
+}
+
+function blockedStatus(): ComputerStatusResult {
+  return status({
+    availability: {
+      kind: "permission-required",
+      missing: ["accessibility"],
+      message: "macOS is asking for Accessibility.",
+      buildSignature: "adhoc",
+    },
+  });
+}
+
+function mountProvisionHook(
+  queryClient: QueryClient,
+  options?: Parameters<typeof useProvisionComputer>[0],
+): ReturnType<typeof useProvisionComputer> {
+  const captured: { current: ReturnType<typeof useProvisionComputer> | null } = { current: null };
+  function Probe() {
+    captured.current = useProvisionComputer(options);
+    return <span />;
+  }
+  renderToStaticMarkup(
+    <QueryClientProvider client={queryClient}>
+      <Probe />
+    </QueryClientProvider>,
+  );
+  if (!captured.current) throw new Error("useProvisionComputer probe did not render.");
+  return captured.current;
+}
+
+function createQueryClient() {
+  return new QueryClient({ defaultOptions: { queries: { retry: false } } });
+}
+
+function reset() {
+  provisionComputer.mockReset();
+  toastAdd.mockReset();
+}
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe("useProvisionComputer", () => {
+  it("keeps a newer native grant when the initiating RPC returns an older missing status", async () => {
+    reset();
+    vi.stubGlobal("window", { desktopBridge: { appSnap: {} } });
+    const queryClient = createQueryClient();
+    const newer = status();
+    queryClient.setQueryData(serverQueryKeys.computerStatus(), newer);
+    const invalidation = vi.spyOn(queryClient, "invalidateQueries");
+    provisionComputer.mockResolvedValue({ summary: "Still missing.", status: blockedStatus() });
+    mountProvisionHook(queryClient, { notify: true }).provision();
+    await vi.waitFor(() => expect(invalidation).toHaveBeenCalledOnce());
+    expect(queryClient.getQueryData(serverQueryKeys.computerStatus())).toEqual(newer);
+    expect(toastAdd).toHaveBeenCalledTimes(1);
+  });
+
+  it("writes the refreshed status the call returned straight into the cache", async () => {
+    reset();
+    const result: ComputerProvisionResult = { summary: "Granted.", status: status() };
+    provisionComputer.mockResolvedValue(result);
+    const queryClient = createQueryClient();
+
+    mountProvisionHook(queryClient).provision();
+
+    await vi.waitFor(() => {
+      expect(queryClient.getQueryData(serverQueryKeys.computerStatus())).toEqual(result.status);
+    });
+    expect(provisionComputer).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs onReady when the desktop came back with nothing left to set up", async () => {
+    reset();
+    provisionComputer.mockResolvedValue({ summary: "Granted.", status: status() });
+    const onReady = vi.fn();
+
+    mountProvisionHook(createQueryClient(), { onReady }).provision();
+
+    await vi.waitFor(() => expect(onReady).toHaveBeenCalledTimes(1));
+  });
+
+  it("leaves onReady alone when a grant is still missing", async () => {
+    reset();
+    const result: ComputerProvisionResult = { summary: "Still missing.", status: blockedStatus() };
+    provisionComputer.mockResolvedValue(result);
+    const onReady = vi.fn();
+    const queryClient = createQueryClient();
+
+    mountProvisionHook(queryClient, { onReady }).provision();
+
+    await vi.waitFor(() => {
+      expect(queryClient.getQueryData(serverQueryKeys.computerStatus())).toEqual(result.status);
+    });
+    expect(onReady).not.toHaveBeenCalled();
+  });
+
+  it("stays silent unless the surface asked to be notified", async () => {
+    reset();
+    provisionComputer.mockResolvedValue({ summary: "Granted.", status: status() });
+    const queryClient = createQueryClient();
+
+    mountProvisionHook(queryClient).provision();
+
+    await vi.waitFor(() => {
+      expect(queryClient.getQueryData(serverQueryKeys.computerStatus())).toBeDefined();
+    });
+    expect(toastAdd).not.toHaveBeenCalled();
+  });
+
+  it("raises the opening toast before the call, then one for the outcome", async () => {
+    reset();
+    provisionComputer.mockResolvedValue({ summary: "Granted.", status: status() });
+
+    mountProvisionHook(createQueryClient(), {
+      notify: true,
+      missing: ["accessibility"],
+    }).provision();
+
+    expect(toastAdd).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(toastAdd).toHaveBeenCalledTimes(2));
+  });
+
+  it("reports a failed provision and writes nothing to the cache", async () => {
+    reset();
+    provisionComputer.mockRejectedValue(new Error("no toolchain"));
+    const queryClient = createQueryClient();
+
+    mountProvisionHook(queryClient, { notify: true }).provision();
+
+    await vi.waitFor(() => expect(toastAdd).toHaveBeenCalledTimes(2));
+    expect(queryClient.getQueryData(serverQueryKeys.computerStatus())).toBeUndefined();
+  });
+
+  it("shares pending setup across surfaces before either component rerenders", async () => {
+    reset();
+    let finish!: (result: ComputerProvisionResult) => void;
+    provisionComputer.mockImplementation(
+      () =>
+        new Promise<ComputerProvisionResult>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const queryClient = createQueryClient();
+    const card = mountProvisionHook(queryClient, { notify: true });
+    const settings = mountProvisionHook(queryClient, { notify: true });
+    card.provision();
+    settings.provision();
+    card.provision();
+    await vi.waitFor(() => expect(provisionComputer).toHaveBeenCalledOnce());
+    expect(toastAdd).toHaveBeenCalledOnce();
+    finish({ summary: "Ready.", status: status() });
+    await vi.waitFor(() => expect(queryClient.isMutating()).toBe(0));
+  });
+});

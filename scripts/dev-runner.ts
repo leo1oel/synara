@@ -12,11 +12,18 @@ import {
   optionalBooleanFlag,
   type BooleanFlagInput,
 } from "@synara/shared/cli";
+import {
+  SYNARA_DESKTOP_BUNDLE_ID_ENV,
+  SYNARA_DEVELOPMENT_BUNDLE_ID,
+  resolveSynaraDesktopFlavor,
+  synaraDesktopIdentity,
+} from "@synara/shared/desktopIdentity";
 import { applyShellEnvironmentHydrationMarker } from "@synara/shared/shell";
 import { Config, Data, Effect, Hash, Layer, Logger, Option, Path, Schema } from "effect";
 import * as ConfigProvider from "effect/ConfigProvider";
 import { Argument, Command, Flag } from "effect/unstable/cli";
 import { ChildProcess } from "effect/unstable/process";
+import { WINDOWS_CMD_SHIM_SHELL } from "./lib/windows-cmd-shim.ts";
 
 const BASE_SERVER_PORT = 3773;
 const BASE_WEB_PORT = 5733;
@@ -26,7 +33,6 @@ const MAX_PORT = 65535;
 export const DEFAULT_SYNARA_HOME = Effect.map(Effect.service(Path.Path), (path) =>
   path.join(homedir(), ".synara"),
 );
-
 const MODE_ARGS = {
   dev: [
     "run",
@@ -130,7 +136,11 @@ export function resolveOffset(config: {
   return { offset, source: `hashed SYNARA_DEV_INSTANCE=${seed}` };
 }
 
-function resolveBaseDir(baseDir: string | undefined): Effect.Effect<string, never, Path.Path> {
+function resolveBaseDir(
+  baseDir: string | undefined,
+  mode: DevMode,
+  requestedDesktopFlavor?: string | undefined,
+): Effect.Effect<string, never, Path.Path> {
   return Effect.gen(function* () {
     const path = yield* Path.Path;
     const configured = baseDir?.trim();
@@ -139,6 +149,13 @@ function resolveBaseDir(baseDir: string | undefined): Effect.Effect<string, neve
       return path.resolve(configured);
     }
 
+    if (mode === "dev:desktop") {
+      const flavor = resolveSynaraDesktopFlavor({
+        isDevelopment: true,
+        requestedFlavor: requestedDesktopFlavor,
+      });
+      return path.join(homedir(), synaraDesktopIdentity(flavor).defaultHomeDirectoryName);
+    }
     return yield* DEFAULT_SYNARA_HOME;
   });
 }
@@ -175,10 +192,9 @@ export function createDevRunnerEnv({
   return Effect.gen(function* () {
     const serverPort = port ?? BASE_SERVER_PORT + serverOffset;
     const webPort = BASE_WEB_PORT + webOffset;
-    const resolvedBaseDir = yield* resolveBaseDir(synaraHome);
+    const resolvedBaseDir = yield* resolveBaseDir(synaraHome, mode, baseEnv.SYNARA_DESKTOP_FLAVOR);
     const configuredHost = host ?? "127.0.0.1";
-    // Brackets are URL syntax, not valid listen-host syntax. Keep the bind host
-    // portable while adding brackets back only when constructing an IPv6 URL.
+    // Brackets are URL syntax, not valid listen-host syntax: bind without them and add them back only for IPv6 URLs.
     const serverHost = configuredHost.replace(/^\[([^\]]+)\]$/, "$1");
     const clientHost =
       serverHost === "0.0.0.0" ? "127.0.0.1" : serverHost === "::" ? "::1" : serverHost;
@@ -209,11 +225,7 @@ export function createDevRunnerEnv({
         output.PATH = augmentedPath;
       }
     }
-    // The dev runner itself is launched from the user's terminal environment.
-    // Tell the child server not to synchronously source the login shell again:
-    // that duplicate probe can block listening for the full timeout when a
-    // shell plugin hangs. An empty inherited PATH remains unmarked so the
-    // server still performs its normal recovery.
+    // Tell the child server not to source the login shell again: a duplicate probe can block listening for the full timeout if a plugin hangs.
     applyShellEnvironmentHydrationMarker(output, inheritedPathIsUsable);
 
     if (authToken !== undefined) {
@@ -248,6 +260,11 @@ export function createDevRunnerEnv({
     if (mode === "dev:server" || mode === "dev:web") {
       output.SYNARA_MODE = "web";
       delete output.SYNARA_DESKTOP_WS_URL;
+    }
+
+    // A web-mode server has no desktop shell to name its flavor, so name it Dev; an unknown host fails closed.
+    if (mode !== "dev:desktop") {
+      output[SYNARA_DESKTOP_BUNDLE_ID_ENV] ??= SYNARA_DEVELOPMENT_BUNDLE_ID;
     }
 
     return output;
@@ -491,11 +508,8 @@ export function runDevRunnerWithInput(input: DevRunnerCliInput) {
         stderr: "inherit",
         env,
         extendEnv: false,
-        // Windows needs shell mode to resolve .cmd shims (e.g. bun.cmd).
-        shell: process.platform === "win32",
-        // Keep turbo in the same process group so terminal signals (Ctrl+C)
-        // reach it directly. Effect defaults to detached: true on non-Windows,
-        // which would put turbo in a new group and require manual forwarding.
+        shell: WINDOWS_CMD_SHIM_SHELL,
+        // Keep turbo in the same process group so Ctrl+C reaches it; Effect defaults to detached: true on non-Windows.
         detached: false,
         forceKillAfter: "1500 millis",
       },

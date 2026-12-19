@@ -14,7 +14,11 @@ import {
 
 import type { PersistedServerRuntimeState } from "../serverRuntimeState.ts";
 import { ensurePrivateDirectorySync } from "../privatePathPermissions.ts";
-import { computeExternalMcpRuntimeProof, runtimeProofsMatch } from "./runtimeProof.ts";
+import {
+  computeExternalMcpRuntimeProof,
+  EXTERNAL_MCP_RUNTIME_CHALLENGE_HEADER,
+  runtimeProofsMatch,
+} from "./runtimeProof.ts";
 
 const CLIENT_STORE_VERSION = 1;
 const CLIENT_STORE_DIRECTORY = path.join("mcp", "credentials");
@@ -27,10 +31,7 @@ const RUNTIME_STATE_RELATIVE_PATHS = [
   path.join("userdata", "server-runtime.json"),
   path.join("dev", "server-runtime.json"),
 ] as const;
-const WINDOWS_TRUSTED_RUNTIME_ACL_SIDS = new Set([
-  "S-1-5-18", // LocalSystem
-  "S-1-5-32-544", // Builtin Administrators
-]);
+const WINDOWS_TRUSTED_RUNTIME_ACL_SIDS = new Set(["S-1-5-18", "S-1-5-32-544"]);
 const WINDOWS_RUNTIME_ACL_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
   "$target = $env:SYNARA_RUNTIME_ACL_TARGET",
@@ -148,7 +149,11 @@ export function externalMcpClientStorePath(baseDir: string, integrationId: strin
   return path.join(baseDir, CLIENT_STORE_DIRECTORY, `${safeIntegrationId(integrationId)}.json`);
 }
 
-function parseRuntimeState(raw: string, sourcePath: string): PersistedServerRuntimeState {
+function parseRuntimeState(
+  raw: string,
+  sourcePath: string,
+  options: { readonly requireLoopback: boolean },
+): PersistedServerRuntimeState {
   try {
     const state = JSON.parse(raw) as Partial<PersistedServerRuntimeState>;
     if (
@@ -163,8 +168,11 @@ function parseRuntimeState(raw: string, sourcePath: string): PersistedServerRunt
       throw new Error("invalid runtime-state shape");
     }
     const origin = new URL(state.origin);
+    if (origin.protocol !== "http:") {
+      throw new Error("runtime origin is not HTTP");
+    }
     if (
-      origin.protocol !== "http:" ||
+      options.requireLoopback &&
       !["127.0.0.1", "localhost", "[::1]", "::1"].includes(origin.hostname)
     ) {
       throw new Error("runtime origin is not loopback HTTP");
@@ -287,14 +295,17 @@ function readPrivateRuntimeState(sourcePath: string): string {
   }
 }
 
-export function discoverExternalMcpRuntime(baseDir: string): {
+function discoverRunningRuntime(
+  baseDir: string,
+  options: { readonly requireLoopback: boolean },
+): {
   readonly state: PersistedServerRuntimeState;
   readonly sourcePath: string;
 } {
   const candidates = RUNTIME_STATE_RELATIVE_PATHS.flatMap((relativePath) => {
     const sourcePath = path.join(baseDir, relativePath);
     if (!fs.existsSync(sourcePath)) return [];
-    const state = parseRuntimeState(readPrivateRuntimeState(sourcePath), sourcePath);
+    const state = parseRuntimeState(readPrivateRuntimeState(sourcePath), sourcePath, options);
     return processIsAlive(state.pid) ? [{ state, sourcePath }] : [];
   });
   if (candidates.length === 0) {
@@ -308,6 +319,20 @@ export function discoverExternalMcpRuntime(baseDir: string): {
     );
   }
   return candidates[0]!;
+}
+
+export function discoverServerRuntime(baseDir: string): {
+  readonly state: PersistedServerRuntimeState;
+  readonly sourcePath: string;
+} {
+  return discoverRunningRuntime(baseDir, { requireLoopback: false });
+}
+
+export function discoverExternalMcpRuntime(baseDir: string): {
+  readonly state: PersistedServerRuntimeState;
+  readonly sourcePath: string;
+} {
+  return discoverRunningRuntime(baseDir, { requireLoopback: true });
 }
 
 function assertPrivateFile(filePath: string): void {
@@ -324,8 +349,7 @@ function assertPrivateFile(filePath: string): void {
 
 function writePrivateJson(filePath: string, value: unknown): void {
   const directory = path.dirname(filePath);
-  // Validate both private directory levels with O_NOFOLLOW before writing.
-  // A pre-existing baseDir/mcp or leaf symlink must never redirect secrets.
+  // Validate both private directory levels with O_NOFOLLOW: a pre-existing symlink must never redirect secrets.
   ensurePrivateDirectorySync(path.dirname(directory));
   ensurePrivateDirectorySync(directory);
   const tempPath = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
@@ -545,8 +569,8 @@ export async function readExternalMcpResponseText(
   }
 }
 
-export async function verifyExternalMcpRuntime(
-  runtime: ReturnType<typeof discoverExternalMcpRuntime>,
+async function verifyPersistedServerRuntime(
+  runtime: ReturnType<typeof discoverServerRuntime>,
   fetchImpl: ExternalMcpFetch,
 ): Promise<void> {
   const nonce = randomBytes(24).toString("base64url");
@@ -555,8 +579,10 @@ export async function verifyExternalMcpRuntime(
     new URL("/api/mcp/external/runtime-challenge", runtime.state.origin),
     {
       method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ nonce }),
+      headers: {
+        [EXTERNAL_MCP_RUNTIME_CHALLENGE_HEADER]: nonce,
+        Accept: "application/json",
+      },
     },
     RUNTIME_CHALLENGE_TIMEOUT_MS,
   );
@@ -575,9 +601,23 @@ export async function verifyExternalMcpRuntime(
     !runtimeProofsMatch(expected, body.proof)
   ) {
     throw new ExternalMcpBridgeError(
-      "The loopback endpoint did not prove it is the Synara process named by the private runtime-state file.",
+      "The server endpoint did not prove it is the Synara process named by the private runtime-state file.",
     );
   }
+}
+
+export async function verifyServerRuntime(
+  runtime: ReturnType<typeof discoverServerRuntime>,
+  fetchImpl: ExternalMcpFetch,
+): Promise<void> {
+  await verifyPersistedServerRuntime(runtime, fetchImpl);
+}
+
+export async function verifyExternalMcpRuntime(
+  runtime: ReturnType<typeof discoverExternalMcpRuntime>,
+  fetchImpl: ExternalMcpFetch,
+): Promise<void> {
+  await verifyPersistedServerRuntime(runtime, fetchImpl);
 }
 
 export function requestTimeoutForBody(body: string): number {
@@ -602,8 +642,6 @@ export function requestTimeoutForBody(body: string): number {
         typeof requestedWaitMs === "number" && Number.isFinite(requestedWaitMs)
           ? Math.min(EXTERNAL_MCP_MAX_WAIT_MS, Math.max(0, requestedWaitMs))
           : EXTERNAL_MCP_DEFAULT_WAIT_MS;
-      // The HTTP gateway processes batch entries sequentially, so each wait
-      // contributes to the request's total server-side duration.
       serverWorkMs += waitMs;
     }
     return Math.max(REQUEST_TIMEOUT_MS, serverWorkMs + 5_000);
@@ -860,9 +898,7 @@ export async function serveExternalMcpStdio(input: {
         try {
           JSON.parse(responseText);
           return responseText.trim();
-        } catch {
-          // Fall through to a transport error that preserves request ids.
-        }
+        } catch {}
       }
       const message = `Synara external MCP request failed with HTTP ${response.status}.`;
       await emit(stderr, `[synara mcp] ${message}\n`);

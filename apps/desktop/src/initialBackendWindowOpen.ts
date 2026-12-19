@@ -1,8 +1,3 @@
-// FILE: initialBackendWindowOpen.ts
-// Purpose: Coordinates first packaged-window reveal without waiting on backend readiness.
-// Layer: Desktop startup utility
-// Exports: openInitialBackendWindow
-
 export type BackendWindowReadySource = "listening" | "http";
 
 export interface InitialBackendWindowOpenOptions {
@@ -20,14 +15,16 @@ export interface InitialBackendWindowOpenOptions {
 }
 
 export function openInitialBackendWindow(options: InitialBackendWindowOpenOptions): void {
-  if (options.isDevelopment || options.baseUrl.length === 0 || options.hasExistingWindow()) {
+  if (options.baseUrl.length === 0) {
     return;
   }
 
-  // The packaged renderer is served from local files, so surface the window
-  // while the backend finishes startup instead of leaving macOS menu-bar-only.
-  options.createWindow();
-  options.writeLog("bootstrap main window created");
+  if (!options.hasExistingWindow()) {
+    options.createWindow();
+    options.writeLog(
+      options.isDevelopment ? "bootstrap dev window created" : "bootstrap main window created",
+    );
+  }
 
   if (options.getReadinessInFlight() !== null) {
     return;
@@ -45,7 +42,7 @@ export function openInitialBackendWindow(options: InitialBackendWindowOpenOption
       options.writeLog(
         `bootstrap backend readiness warning message=${options.formatErrorMessage(error)}`,
       );
-      options.warn("[desktop] backend readiness check timed out during packaged bootstrap", error);
+      options.warn("[desktop] backend readiness observation ended before startup completed", error);
     })
     .finally(() => {
       if (options.getReadinessInFlight() === nextOpen) {

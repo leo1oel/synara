@@ -1,0 +1,73 @@
+import { useEffect, useRef, useState } from "react";
+import { useTranslation } from "~/i18n";
+import { clampZoom } from "~/lib/designCanvas";
+import { cn } from "~/lib/utils";
+import { inputControlClassName } from "../../ui/input";
+import { INSPECTOR_INPUT_CLASS_NAME } from "../inspector/InspectorControls";
+
+const percentOf = (zoom: number) => String(Math.round(zoom * 100));
+
+export function CanvasZoomField({
+  zoom,
+  onZoom,
+  autoFocus = false,
+  className,
+}: {
+  zoom: number;
+  onZoom: (zoom: number) => void;
+  autoFocus?: boolean;
+  className?: string;
+}) {
+  const { t } = useTranslation();
+  const input = useRef<HTMLInputElement>(null);
+  const [draft, setDraft] = useState(() => percentOf(zoom));
+  const [editing, setEditing] = useState(false);
+  const value = editing ? draft : percentOf(zoom);
+  useEffect(() => {
+    if (!autoFocus) return;
+    const frame = requestAnimationFrame(() => {
+      input.current?.focus({ preventScroll: true });
+      input.current?.select();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [autoFocus]);
+  const commit = () => {
+    const percent = Number.parseFloat(draft.replace(",", "."));
+    setEditing(false);
+    if (Number.isFinite(percent) && percent > 0) onZoom(clampZoom(percent / 100));
+  };
+  return (
+    <label className={cn(inputControlClassName("sm"), "gap-1 px-2", className)}>
+      <input
+        ref={input}
+        value={value}
+        inputMode="decimal"
+        aria-label={t("workspace:canvasZoomLevel")}
+        className={INSPECTOR_INPUT_CLASS_NAME}
+        onFocus={() => {
+          setDraft(percentOf(zoom));
+          setEditing(true);
+        }}
+        onChange={(event) => {
+          setEditing(true);
+          setDraft(event.target.value.replace(/[^0-9.,]/g, ""));
+        }}
+        onBlur={() => setEditing(false)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            event.stopPropagation();
+            commit();
+            return;
+          }
+          // Arrows and Escape reach the menu; every other key is typing and must not reach its typeahead.
+          if (event.key !== "Escape" && event.key !== "ArrowDown" && event.key !== "ArrowUp")
+            event.stopPropagation();
+        }}
+      />
+      <span aria-hidden className="shrink-0 text-muted-foreground">
+        %
+      </span>
+    </label>
+  );
+}

@@ -1,19 +1,13 @@
-/**
- * AgentGatewayCredentialsLive - Live layer for agent gateway credentials.
- *
- * Issues opaque in-memory credentials. Tokens live for the provider session,
- * can be revoked independently, and intentionally do not survive a Synara
- * restart.
- *
- * @module agentGateway/Layers/AgentGatewayCredentials
- */
 import { randomUUID } from "node:crypto";
 
+import type { ProviderKind } from "@synara/contracts";
+import { providerSupportsMcpConnectors } from "@synara/shared/mcpConnectors";
 import { Effect, Layer } from "effect";
 
 import { ServerConfig } from "../../config.ts";
 import { formatHostForUrl, isWildcardHost } from "../../startupAccess.ts";
 import {
+  type AgentGatewayConnectorRegistration,
   AgentGatewayCredentials,
   type AgentGatewayCredentialsShape,
 } from "../Services/AgentGatewayCredentials.ts";
@@ -23,6 +17,11 @@ import { ensureAgentGatewayStdioProxyScript } from "../stdioProxyScript.ts";
 import { AgentGatewaySessionRegistryLive } from "./AgentGatewaySessionRegistry.ts";
 
 export const AGENT_GATEWAY_MCP_PATH = "/mcp";
+export const AGENT_GATEWAY_CONNECTORS_PATH = `${AGENT_GATEWAY_MCP_PATH}/connectors`;
+
+export function agentGatewayConnectorUrl(mcpEndpointUrl: string, connectorId: string): string {
+  return `${mcpEndpointUrl}/connectors/${encodeURIComponent(connectorId)}`;
+}
 
 interface AgentGatewayEndpoint {
   readonly url: string;
@@ -69,9 +68,34 @@ export function makeAgentGatewayStdioBootstrapRegistry(input: {
   };
 }
 
-// Providers run as local child processes, so they must target a host the HTTP
-// server actually listens on. Wildcard binds cover loopback; an explicit host
-// (e.g. `::1` or a LAN address) does not, so reuse it verbatim.
+export function makeAgentGatewayConnectorRegistry(input: {
+  readonly sessionIsActive: (token: string) => boolean;
+}) {
+  let registrations: ReadonlyArray<AgentGatewayConnectorRegistration> = [];
+  const grants = new Map<string, ReadonlySet<string>>();
+  return {
+    set: (next: ReadonlyArray<AgentGatewayConnectorRegistration>) => {
+      registrations = [...next];
+    },
+    grant: (
+      token: string,
+      provider: ProviderKind,
+    ): ReadonlyArray<AgentGatewayConnectorRegistration> => {
+      const granted = providerSupportsMcpConnectors(provider) ? registrations : [];
+      if (granted.length > 0) {
+        grants.set(token, new Set(granted.map((registration) => registration.connectorId)));
+      }
+      return granted;
+    },
+    canUse: (token: string, connectorId: string): boolean =>
+      input.sessionIsActive(token) && (grants.get(token)?.has(connectorId) ?? false),
+    revokeSession: (token: string) => {
+      grants.delete(token);
+    },
+  };
+}
+
+// Providers are local children: wildcard binds cover loopback but an explicit host (`::1`, LAN) does not.
 export function resolveAgentGatewayEndpointHost(configHost: string | undefined): string {
   if (configHost === undefined || isWildcardHost(configHost)) {
     return "127.0.0.1";
@@ -99,6 +123,7 @@ export const makeAgentGatewayCredentials = Effect.gen(function* () {
   const config = yield* ServerConfig;
   const sessionRegistry = yield* AgentGatewaySessionRegistry;
   const inFlightRequests = makeAgentGatewayInFlightRequestRegistry();
+  const draftThreadIds = new Set<string>();
 
   const endpoint = makeAgentGatewayEndpoint(config.host, config.port);
   const stdioProxyScriptPath = yield* ensureAgentGatewayStdioProxyScript(config.stateDir);
@@ -106,10 +131,15 @@ export const makeAgentGatewayCredentials = Effect.gen(function* () {
     sessionIsActive: (token) => sessionRegistry.verify(token) !== null,
   });
 
+  const connectors = makeAgentGatewayConnectorRegistry({
+    sessionIsActive: (token) => sessionRegistry.verify(token) !== null,
+  });
+
   const issueSessionToken: AgentGatewayCredentialsShape["issueSessionToken"] = (
     threadId,
     provider,
-  ) => sessionRegistry.issue(threadId, provider).token;
+    options,
+  ) => sessionRegistry.issue(threadId, provider, options).token;
 
   const verifySessionToken: AgentGatewayCredentialsShape["verifySessionToken"] = (token) =>
     sessionRegistry.verify(token)?.threadId ?? null;
@@ -117,6 +147,7 @@ export const makeAgentGatewayCredentials = Effect.gen(function* () {
   const revokeSessionToken = (token: string): void => {
     const session = sessionRegistry.verify(token);
     sessionRegistry.revoke(token);
+    connectors.revokeSession(token);
     stdioBootstraps.revokeSession(token);
     if (session) inFlightRequests.revokeSession(session.sessionKey);
   };
@@ -145,8 +176,7 @@ export const makeAgentGatewayCredentials = Effect.gen(function* () {
   const retireSessionTurn: AgentGatewayCredentialsShape["retireSessionTurn"] = (token, turnId) => {
     const session = sessionRegistry.verify(token);
     if (!session) return Promise.resolve();
-    // Retire synchronously before exposing the asynchronous drain barrier.
-    // Requests racing the terminal event can no longer bind this bearer to B.
+    // Retire synchronously before the async drain so racing requests cannot bind this bearer to the next turn.
     sessionRegistry.retireWriteAuthority(token, turnId);
     return inFlightRequests.cancelTurn(session.sessionKey, turnId).settled;
   };
@@ -167,15 +197,33 @@ export const makeAgentGatewayCredentials = Effect.gen(function* () {
     cancelInFlightRequests: inFlightRequests.cancel,
     cancelSessionTurnRequests,
     retireSessionTurn,
+    listRetiredWriteAuthorities: sessionRegistry.listRetiredWriteAuthorities,
     revokeSessionToken,
-    connectionForThread: (threadId, provider) => ({
-      url: endpoint.url,
-      bearerToken: issueSessionToken(threadId, provider),
-    }),
+    registerDraftThread: (threadId) => {
+      draftThreadIds.add(threadId);
+    },
+    releaseDraftThread: (threadId) => {
+      draftThreadIds.delete(threadId);
+    },
+    isDraftThread: (threadId) => draftThreadIds.has(threadId),
+    connectionForThread: (threadId, provider, options) => {
+      const bearerToken = issueSessionToken(threadId, provider, options);
+      const granted = connectors.grant(bearerToken, provider).map((registration) => ({
+        name: registration.name,
+        url: agentGatewayConnectorUrl(endpoint.url, registration.connectorId),
+      }));
+      return {
+        url: endpoint.url,
+        bearerToken,
+        ...(granted.length > 0 ? { connectors: granted } : {}),
+      };
+    },
     stdioProxy: {
       command: process.execPath,
       args: [stdioProxyScriptPath],
     },
+    setConnectorServers: connectors.set,
+    canUseConnector: connectors.canUse,
   } satisfies AgentGatewayCredentialsShape;
 });
 
@@ -184,6 +232,4 @@ export const AgentGatewayCredentialsLive = Layer.effect(
   makeAgentGatewayCredentials,
 ).pipe(Layer.provide(AgentGatewaySessionRegistryLive));
 
-// Single shared composition so every consumer (HTTP gateway, provider
-// adapters) reuses the same memoized in-memory session registry.
 export const AgentGatewayCredentialsWithSecretsLive = AgentGatewayCredentialsLive.pipe(Layer.orDie);

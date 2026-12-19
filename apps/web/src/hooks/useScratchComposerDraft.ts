@@ -1,0 +1,133 @@
+import type { ModelSlug, ProviderInstanceId, ProviderKind, ThreadId } from "@synara/contracts";
+import { getDefaultModel } from "@synara/shared/model";
+import { useCallback, useEffect, useMemo, useState } from "react";
+
+import {
+  getProviderInstanceOptions,
+  newChatDefaultInstanceIdFor,
+  resolveSelectableProviderInstanceId,
+  type AppSettings,
+  type NewChatDefault,
+} from "../appSettings";
+import { newThreadId } from "~/lib/utils";
+import {
+  providerInstanceModelSelectionKey,
+  useComposerDraftStore,
+  useComposerThreadDraft,
+} from "../composerDraftStore";
+import { buildModelSelection, type ProviderOptions } from "../providerModelOptions";
+
+export function useScratchComposerDraft(input: {
+  readonly newChatDefault: NewChatDefault;
+  readonly settings: Pick<
+    AppSettings,
+    "codexAccounts" | "codexHomePath" | "providerInstances" | "selectedCodexAccountId"
+  >;
+  readonly initialPrompt?: string;
+}) {
+  const [scratchThreadId] = useState<ThreadId>(() => newThreadId());
+  const [initialPrompt] = useState(input.initialPrompt ?? "");
+  useEffect(() => {
+    const store = useComposerDraftStore.getState();
+    store.applyStickyState(scratchThreadId);
+    if (initialPrompt.length > 0) store.setPrompt(scratchThreadId, initialPrompt);
+    return () => {
+      useComposerDraftStore.getState().clearDraftThread(scratchThreadId);
+    };
+  }, [initialPrompt, scratchThreadId]);
+
+  const scratchDraft = useComposerThreadDraft(scratchThreadId);
+  const stickyActiveProvider = useComposerDraftStore((state) => state.stickyActiveProvider);
+  const stickyModelSelectionByProvider = useComposerDraftStore(
+    (state) => state.stickyModelSelectionByProvider,
+  );
+  const activeProviderInstanceId = scratchDraft.activeProvider ?? stickyActiveProvider;
+  const providerInstances = useMemo(
+    () => getProviderInstanceOptions(input.settings),
+    [input.settings],
+  );
+  const selectedProvider: ProviderKind =
+    (activeProviderInstanceId
+      ? (scratchDraft.modelSelectionByProvider[activeProviderInstanceId]?.provider ??
+        stickyModelSelectionByProvider[activeProviderInstanceId]?.provider ??
+        providerInstances.find((instance) => instance.instanceId === activeProviderInstanceId)
+          ?.provider)
+      : null) ?? input.newChatDefault.defaultProvider;
+  const selectedProviderInstanceId: ProviderInstanceId = resolveSelectableProviderInstanceId(
+    input.settings,
+    selectedProvider,
+    activeProviderInstanceId ??
+      newChatDefaultInstanceIdFor(input.newChatDefault, selectedProvider, null) ??
+      Object.values(scratchDraft.modelSelectionByProvider).find(
+        (selection) => selection?.provider === selectedProvider,
+      )?.instanceId ??
+      Object.values(stickyModelSelectionByProvider).find(
+        (selection) => selection?.provider === selectedProvider,
+      )?.instanceId,
+  );
+  const selectionKey = providerInstanceModelSelectionKey(
+    selectedProvider,
+    selectedProviderInstanceId,
+  );
+  const draftModelSelection =
+    scratchDraft.modelSelectionByProvider[selectionKey] ??
+    stickyModelSelectionByProvider[selectionKey];
+  const selectedModel: ModelSlug | null =
+    draftModelSelection?.model ?? getDefaultModel(selectedProvider);
+
+  const setPrompt = useCallback(
+    (nextPrompt: string) => {
+      useComposerDraftStore.getState().setPrompt(scratchThreadId, nextPrompt);
+    },
+    [scratchThreadId],
+  );
+
+  const handleProviderModelChange = useCallback(
+    (
+      provider: ProviderKind,
+      model: ModelSlug,
+      instanceId?: ProviderInstanceId,
+      supportsAutoMode?: boolean,
+      options?: ProviderOptions,
+    ) => {
+      useComposerDraftStore.getState().setModelSelectionAndSticky(
+        scratchThreadId,
+        buildModelSelection(provider, model, options, supportsAutoMode, {
+          instanceId: instanceId ?? provider,
+        }),
+      );
+    },
+    [scratchThreadId],
+  );
+
+  return {
+    scratchThreadId,
+    scratchDraft,
+    prompt: scratchDraft.prompt,
+    setPrompt,
+    selectedProvider,
+    selectedProviderInstanceId,
+    selectedModel,
+    selectedProviderModelOptions: draftModelSelection?.options,
+    selectedModelSupportsAutoMode:
+      draftModelSelection?.provider === "claudeAgent"
+        ? draftModelSelection.supportsAutoMode
+        : undefined,
+    handleProviderModelChange,
+  };
+}
+
+export type ScratchComposerDraft = ReturnType<typeof useScratchComposerDraft>;
+
+export type ScratchModelDraft = Pick<
+  ScratchComposerDraft,
+  | "scratchThreadId"
+  | "prompt"
+  | "setPrompt"
+  | "selectedProviderInstanceId"
+  | "selectedProvider"
+  | "selectedModel"
+  | "selectedModelSupportsAutoMode"
+  | "selectedProviderModelOptions"
+  | "handleProviderModelChange"
+>;

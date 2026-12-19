@@ -1,20 +1,22 @@
-// FILE: projectCreation.test.ts
-// Purpose: Verifies shared project creation and duplicate-project recovery.
-// Layer: Web helper tests
-// Depends on: projectCreation helper plus mocked NativeApi orchestration calls.
-
 import {
   type NativeApi,
   type OrchestrationShellSnapshot,
   type ProjectId,
+  ProviderInstanceId,
   SpaceId,
 } from "@synara/contracts";
+import { getDefaultModel } from "@synara/shared/model";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { newChatDefaultForProvider } from "../appSettings";
 import { useSpacesUiStore } from "../spacesUiStore";
-import { createOrRecoverProjectFromPath } from "./projectCreation";
+import {
+  createOrRecoverProjectFromPath,
+  PROJECT_CREATE_MULTI_FOLDER_DUPLICATE_ERROR,
+} from "./projectCreation";
 
 const NOW_ISO = "2026-06-26T20:00:00.000Z";
+const CODEX_NEW_CHAT_DEFAULT = newChatDefaultForProvider("codex");
 const WORKSPACE_ROOT = "/Users/tester/Developer/synara";
 
 function makeProject(id: string, workspaceRoot = WORKSPACE_ROOT) {
@@ -58,6 +60,21 @@ describe("createOrRecoverProjectFromPath", () => {
     useSpacesUiStore.getState().setActiveSpaceId(null);
   });
 
+  it("uses the explicit project name without changing the selected folder", async () => {
+    const dispatchCommand = vi.fn().mockResolvedValue({ sequence: 2 });
+    await createOrRecoverProjectFromPath({
+      api: makeApi(dispatchCommand),
+      newChatDefault: CODEX_NEW_CHAT_DEFAULT,
+      workspaceRoot: WORKSPACE_ROOT,
+      name: "  My workspace  ",
+      maxAttempts: 1,
+      loadSnapshot: async () => null,
+    });
+    expect(dispatchCommand).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "My workspace", workspaceRoot: WORKSPACE_ROOT }),
+    );
+  });
+
   it("dispatches project.create and returns the synced project", async () => {
     let createdProjectId: ProjectId | null = null;
     const dispatchCommand = vi.fn(async (command: { projectId?: ProjectId }) => {
@@ -68,6 +85,7 @@ describe("createOrRecoverProjectFromPath", () => {
       makeSnapshot(createdProjectId ? [makeProject(createdProjectId)] : []),
     );
 
+    // Lattice's embedded entry point passes no new-chat default, so discovery picks the model.
     const result = await createOrRecoverProjectFromPath({
       api: makeApi(dispatchCommand),
       workspaceRoot: WORKSPACE_ROOT,
@@ -81,6 +99,7 @@ describe("createOrRecoverProjectFromPath", () => {
         title: "synara",
         workspaceRoot: WORKSPACE_ROOT,
         createWorkspaceRootIfMissing: false,
+        defaultModelSelection: null,
       }),
     );
     expect(createdProjectId).not.toBeNull();
@@ -102,15 +121,117 @@ describe("createOrRecoverProjectFromPath", () => {
 
     const result = await createOrRecoverProjectFromPath({
       api: makeApi(dispatchCommand),
+      newChatDefault: CODEX_NEW_CHAT_DEFAULT,
       workspaceRoot: WORKSPACE_ROOT,
+      reuseExistingWorkspaceRoot: true,
       loadSnapshot,
     });
 
+    expect(dispatchCommand).toHaveBeenCalledWith(
+      expect.objectContaining({
+        reuseExistingWorkspaceRoot: true,
+      }),
+    );
     expect(result).toMatchObject({
       projectId: existingProject.id,
       project: existingProject,
       created: false,
     });
+  });
+
+  it("dispatches the extra folders of a multi-folder project", async () => {
+    let createdProjectId: ProjectId | null = null;
+    const dispatchCommand = vi.fn(async (command: { projectId?: ProjectId }) => {
+      createdProjectId = command.projectId ?? null;
+      return { sequence: 2 };
+    });
+
+    await createOrRecoverProjectFromPath({
+      api: makeApi(dispatchCommand),
+      newChatDefault: CODEX_NEW_CHAT_DEFAULT,
+      workspaceRoot: WORKSPACE_ROOT,
+      additionalFolders: ["/Users/tester/Developer/api", " "],
+      loadSnapshot: async () =>
+        makeSnapshot(createdProjectId ? [makeProject(createdProjectId)] : []),
+    });
+
+    expect(dispatchCommand).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "project.create",
+        workspaceRoot: WORKSPACE_ROOT,
+        additionalFolders: ["/Users/tester/Developer/api"],
+      }),
+    );
+  });
+
+  it("refuses to reopen an existing project for a multi-folder create", async () => {
+    const dispatchCommand = vi.fn(async () => {
+      throw new Error(
+        "Orchestration command invariant failed (project.create): Project 'project-existing' already uses workspace root '/Users/tester/Developer/synara'.",
+      );
+    });
+
+    await expect(
+      createOrRecoverProjectFromPath({
+        api: makeApi(dispatchCommand),
+        newChatDefault: CODEX_NEW_CHAT_DEFAULT,
+        workspaceRoot: WORKSPACE_ROOT,
+        additionalFolders: ["/Users/tester/Developer/api"],
+        loadSnapshot: async () => makeSnapshot([makeProject("project-existing")]),
+      }),
+    ).rejects.toThrow(PROJECT_CREATE_MULTI_FOLDER_DUPLICATE_ERROR);
+  });
+
+  it("seeds the new project's default model selection with the default account", async () => {
+    let createdProjectId: ProjectId | null = null;
+    const dispatchCommand = vi.fn(async (command: { projectId?: ProjectId }) => {
+      createdProjectId = command.projectId ?? null;
+      return { sequence: 2 };
+    });
+
+    await createOrRecoverProjectFromPath({
+      api: makeApi(dispatchCommand),
+      workspaceRoot: WORKSPACE_ROOT,
+      newChatDefault: {
+        defaultProvider: "devin",
+        defaultProviderInstanceId: ProviderInstanceId.makeUnsafe("devin_work"),
+      },
+      loadSnapshot: async () =>
+        makeSnapshot(createdProjectId ? [makeProject(createdProjectId)] : []),
+    });
+
+    expect(dispatchCommand).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "project.create",
+        defaultModelSelection: { provider: "devin", instanceId: "devin_work", model: "adaptive" },
+      }),
+    );
+  });
+
+  it("falls back to the Codex default model when the persisted default provider is OMP", async () => {
+    let createdProjectId: ProjectId | null = null;
+    const dispatchCommand = vi.fn(async (command: { projectId?: ProjectId }) => {
+      createdProjectId = command.projectId ?? null;
+      return { sequence: 2 };
+    });
+
+    await createOrRecoverProjectFromPath({
+      api: makeApi(dispatchCommand),
+      workspaceRoot: WORKSPACE_ROOT,
+      newChatDefault: newChatDefaultForProvider("omp"),
+      loadSnapshot: async () =>
+        makeSnapshot(createdProjectId ? [makeProject(createdProjectId)] : []),
+    });
+
+    expect(dispatchCommand).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "project.create",
+        defaultModelSelection: {
+          provider: "codex",
+          model: getDefaultModel("codex"),
+        },
+      }),
+    );
   });
 
   it("preserves an optimistically selected space before the shell snapshot catches up", async () => {
@@ -124,6 +245,7 @@ describe("createOrRecoverProjectFromPath", () => {
 
     await createOrRecoverProjectFromPath({
       api: makeApi(dispatchCommand),
+      newChatDefault: CODEX_NEW_CHAT_DEFAULT,
       workspaceRoot: WORKSPACE_ROOT,
       loadSnapshot: async () =>
         makeSnapshot(createdProjectId ? [makeProject(createdProjectId)] : []),

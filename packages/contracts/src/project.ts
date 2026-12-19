@@ -4,7 +4,9 @@ import {
   PositiveInt,
   ProcessEnvRecord,
   ProjectId,
+  ThreadId,
   TrimmedNonEmptyString,
+  TrimmedString,
 } from "./baseSchemas";
 
 const PROJECT_SEARCH_ENTRIES_MAX_LIMIT = 200;
@@ -14,14 +16,23 @@ const PROJECT_READ_FILE_PATH_MAX_LENGTH = 2048;
 const PROJECT_READ_FILE_MAX_BYTES = 1_000_000;
 const PROJECT_DIRECTORY_LIST_MAX_DEPTH = 32;
 const PROJECT_SCRIPT_DISCOVERY_MAX_DEPTH = 3;
+export const PROJECT_RESOLVE_WORKSPACE_FILE_REFERENCES_MAX_PATHS = 128;
 const ProjectEntryKind = Schema.Literals(["file", "directory"]);
 
-export const ProjectKind = Schema.Literals(["project", "chat", "studio"]);
+export const ProjectFileEncoding = Schema.Literals(["utf8", "utf8-bom"]);
+export type ProjectFileEncoding = typeof ProjectFileEncoding.Type;
+
+export const ProjectFileLineEnding = Schema.Literals(["lf", "crlf", "cr", "mixed"]);
+export type ProjectFileLineEnding = typeof ProjectFileLineEnding.Type;
+
+export const ProjectKind = Schema.Literals(["project", "chat", "studio", "group"]);
 export type ProjectKind = typeof ProjectKind.Type;
 
 export const ProjectSearchEntriesInput = Schema.Struct({
   cwd: TrimmedNonEmptyString,
-  query: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
+  // Composer `@` opens with an empty query and shows a shallow initial file
+  // list. Content search keeps its separate non-empty/minimum-length contract.
+  query: TrimmedString.check(Schema.isMaxLength(256)),
   limit: PositiveInt.check(Schema.isLessThanOrEqualTo(PROJECT_SEARCH_ENTRIES_MAX_LIMIT)),
   kind: Schema.optional(ProjectEntryKind),
 });
@@ -100,6 +111,44 @@ export const ProjectSearchEntriesResult = Schema.Struct({
 });
 export type ProjectSearchEntriesResult = typeof ProjectSearchEntriesResult.Type;
 
+export const PROJECT_SEARCH_CONTENT_MAX_LIMIT = 100;
+export const PROJECT_SEARCH_CONTENT_MIN_QUERY_LENGTH = 2;
+export const PROJECT_SEARCH_CONTENT_MAX_LINE_LENGTH = 1024;
+
+export const ProjectSearchContentInput = Schema.Struct({
+  cwd: TrimmedNonEmptyString,
+  query: TrimmedNonEmptyString.check(Schema.isMaxLength(256)).check(
+    Schema.isMinLength(PROJECT_SEARCH_CONTENT_MIN_QUERY_LENGTH),
+  ),
+  limit: Schema.optional(
+    PositiveInt.check(Schema.isLessThanOrEqualTo(PROJECT_SEARCH_CONTENT_MAX_LIMIT)),
+  ),
+});
+export type ProjectSearchContentInput = typeof ProjectSearchContentInput.Type;
+
+export const ProjectContentMatch = Schema.Struct({
+  path: TrimmedNonEmptyString,
+  lineNumber: PositiveInt,
+  lineText: Schema.String.check(Schema.isMaxLength(PROJECT_SEARCH_CONTENT_MAX_LINE_LENGTH)),
+});
+export type ProjectContentMatch = typeof ProjectContentMatch.Type;
+
+export const ProjectSearchContentResult = Schema.Struct({
+  matches: Schema.Array(ProjectContentMatch),
+  truncated: Schema.Boolean,
+});
+export type ProjectSearchContentResult = typeof ProjectSearchContentResult.Type;
+
+export const ProjectPrewarmSearchIndexInput = Schema.Struct({
+  cwd: TrimmedNonEmptyString,
+});
+export type ProjectPrewarmSearchIndexInput = typeof ProjectPrewarmSearchIndexInput.Type;
+
+export const ProjectPrewarmSearchIndexResult = Schema.Struct({
+  started: Schema.Boolean,
+});
+export type ProjectPrewarmSearchIndexResult = typeof ProjectPrewarmSearchIndexResult.Type;
+
 export const ProjectSearchLocalEntriesInput = Schema.Struct({
   rootPath: TrimmedNonEmptyString,
   query: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
@@ -128,11 +177,15 @@ export const ProjectWriteFileInput = Schema.Struct({
   cwd: TrimmedNonEmptyString,
   relativePath: TrimmedNonEmptyString.check(Schema.isMaxLength(PROJECT_FILE_PATH_MAX_LENGTH)),
   contents: Schema.String.check(Schema.isMaxLength(PROJECT_READ_FILE_MAX_BYTES)),
+  expectedVersion: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
+  encoding: Schema.optional(ProjectFileEncoding),
+  lineEnding: Schema.optional(ProjectFileLineEnding),
 });
 export type ProjectWriteFileInput = typeof ProjectWriteFileInput.Type;
 
 export const ProjectWriteFileResult = Schema.Struct({
   relativePath: TrimmedNonEmptyString,
+  version: TrimmedNonEmptyString,
 });
 export type ProjectWriteFileResult = typeof ProjectWriteFileResult.Type;
 
@@ -150,15 +203,51 @@ export const ProjectReadFileResult = Schema.Struct({
   relativePath: TrimmedNonEmptyString,
   contents: Schema.String,
   truncated: Schema.Boolean,
+  version: Schema.NullOr(TrimmedNonEmptyString),
+  encoding: Schema.NullOr(ProjectFileEncoding),
+  lineEnding: Schema.NullOr(ProjectFileLineEnding),
+  /** True when the requested path itself is a symbolic link; reads follow it, writes must not edit through it. */
+  symlink: Schema.optional(Schema.Boolean),
 });
 export type ProjectReadFileResult = typeof ProjectReadFileResult.Type;
 
-// Locates a chat file reference that failed to read inside the workspace root:
-// the server retries the workspace-relative path against ancestor directories
-// of the root (bounded to the user's home directory) and returns the absolute
-// path of the real file, or null when no candidate exists. Reading the located
-// file still goes through the preview-grant flow — this method never returns
-// file contents.
+export const ProjectWatchFileInput = Schema.Struct({
+  cwd: TrimmedNonEmptyString,
+  relativePath: TrimmedNonEmptyString.check(Schema.isMaxLength(PROJECT_READ_FILE_PATH_MAX_LENGTH)),
+});
+export type ProjectWatchFileInput = typeof ProjectWatchFileInput.Type;
+
+export const ProjectFileChangeEvent = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("changed"),
+    relativePath: TrimmedNonEmptyString,
+    mtimeMs: Schema.Number,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("deleted"),
+    relativePath: TrimmedNonEmptyString,
+  }),
+]);
+export type ProjectFileChangeEvent = typeof ProjectFileChangeEvent.Type;
+
+export const ProjectResolveWorkspaceFileReferencesInput = Schema.Struct({
+  cwd: TrimmedNonEmptyString,
+  relativePaths: Schema.Array(
+    TrimmedNonEmptyString.check(Schema.isMaxLength(PROJECT_READ_FILE_PATH_MAX_LENGTH)),
+  ).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(PROJECT_RESOLVE_WORKSPACE_FILE_REFERENCES_MAX_PATHS),
+  ),
+});
+export type ProjectResolveWorkspaceFileReferencesInput =
+  typeof ProjectResolveWorkspaceFileReferencesInput.Type;
+
+export const ProjectResolveWorkspaceFileReferencesResult = Schema.Struct({
+  relativePaths: Schema.Array(Schema.NullOr(TrimmedNonEmptyString)),
+});
+export type ProjectResolveWorkspaceFileReferencesResult =
+  typeof ProjectResolveWorkspaceFileReferencesResult.Type;
+
 export const ProjectResolveOutOfRootFileReferenceInput = Schema.Struct({
   cwd: TrimmedNonEmptyString,
   relativePath: TrimmedNonEmptyString.check(Schema.isMaxLength(PROJECT_READ_FILE_PATH_MAX_LENGTH)),
@@ -172,8 +261,21 @@ export const ProjectResolveOutOfRootFileReferenceResult = Schema.Struct({
 export type ProjectResolveOutOfRootFileReferenceResult =
   typeof ProjectResolveOutOfRootFileReferenceResult.Type;
 
+export const ProjectResolveEntryInput = Schema.Struct({
+  path: TrimmedNonEmptyString.check(Schema.isMaxLength(PROJECT_READ_FILE_PATH_MAX_LENGTH)),
+  cwd: Schema.optional(TrimmedNonEmptyString),
+});
+export type ProjectResolveEntryInput = typeof ProjectResolveEntryInput.Type;
+
+export const ProjectResolveEntryResult = Schema.Struct({
+  kind: Schema.Literals(["file", "directory", "missing"]),
+});
+export type ProjectResolveEntryResult = typeof ProjectResolveEntryResult.Type;
+
 export const ProjectCreateLocalFilePreviewGrantInput = Schema.Struct({
   path: TrimmedNonEmptyString.check(Schema.isMaxLength(PROJECT_READ_FILE_PATH_MAX_LENGTH)),
+  cwd: Schema.optional(TrimmedNonEmptyString),
+  threadId: Schema.optional(ThreadId),
 });
 export type ProjectCreateLocalFilePreviewGrantInput =
   typeof ProjectCreateLocalFilePreviewGrantInput.Type;
@@ -181,15 +283,10 @@ export type ProjectCreateLocalFilePreviewGrantInput =
 export const ProjectCreateLocalFilePreviewGrantResult = Schema.Struct({
   grant: TrimmedNonEmptyString,
   expiresAt: TrimmedNonEmptyString,
+  canonicalPath: Schema.optional(TrimmedNonEmptyString),
 });
 export type ProjectCreateLocalFilePreviewGrantResult =
   typeof ProjectCreateLocalFilePreviewGrantResult.Type;
-// ── Dev Server Process Manager ───────────────────────────────────────
-//
-// Dev servers are first-class background processes owned by the server and
-// keyed by project id, fully decoupled from chat threads. The server tracks
-// their lifecycle and broadcasts changes over the `project.devServerEvent`
-// push channel so every client stays in sync across reconnects.
 
 export const ProjectDevServerStatus = Schema.Literals(["starting", "running"]);
 export type ProjectDevServerStatus = typeof ProjectDevServerStatus.Type;

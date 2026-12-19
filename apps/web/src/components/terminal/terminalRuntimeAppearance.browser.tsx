@@ -1,12 +1,8 @@
-// FILE: terminalRuntimeAppearance.browser.ts
-// Purpose: Verifies terminal theme colors resolve from live browser CSS variables.
-// Layer: Browser rendering tests for terminal runtime appearance
-
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
-  getTerminalBoldFontWeight,
-  getTerminalFontWeight,
+  getTerminalMinimumContrastRatio,
+  isTerminalBackgroundTranslucent,
   terminalThemeFromApp,
 } from "./terminalRuntimeAppearance";
 
@@ -57,8 +53,41 @@ describe("terminalThemeFromApp", () => {
     expect(theme.selectionBackground).toMatch(/^rgba\(\d+, \d+, \d+, 0\.\d+\)$/);
   });
 
-  it("keeps terminal text intentionally lighter than bold shell output", () => {
-    expect(getTerminalFontWeight()).toBe(300);
-    expect(getTerminalBoldFontWeight()).toBe(500);
+  it("clears the background, and flags it for transparency, on a glass window", () => {
+    root.style.setProperty("--color-token-terminal-background", "#0f0f11");
+    expect(isTerminalBackgroundTranslucent(terminalThemeFromApp())).toBe(false);
+
+    root.style.setProperty("--app-terminal-surface", "transparent");
+    const theme = terminalThemeFromApp();
+
+    expect(theme.background).toBe("rgba(15, 15, 17, 0)");
+    expect(isTerminalBackgroundTranslucent(theme)).toBe(true);
+  });
+
+  it("re-resolves terminal palette and derived colors when theme variables change", () => {
+    root.classList.add("dark");
+    root.style.setProperty("--color-token-terminal-ansi-cyan", "#111111");
+    root.style.setProperty("--color-text-accent", "#112233");
+
+    expect(terminalThemeFromApp().cyan).toBe("rgb(17, 17, 17)");
+    const firstSelection = terminalThemeFromApp().selectionBackground;
+
+    root.style.setProperty("--color-token-terminal-ansi-cyan", "#222222");
+    expect(terminalThemeFromApp().cyan).toBe("rgb(34, 34, 34)");
+
+    root.style.setProperty("--color-text-accent", "#445566");
+    const nextSelection = terminalThemeFromApp().selectionBackground;
+    expect(nextSelection).not.toBe(firstSelection);
+    expect(nextSelection).toMatch(/^rgba\(\d+, \d+, \d+, 0\.\d+\)$/);
+  });
+});
+
+describe("getTerminalMinimumContrastRatio", () => {
+  it("raises text contrast only on a light terminal", () => {
+    root.classList.remove("dark");
+    expect(getTerminalMinimumContrastRatio()).toBe(4.5);
+
+    root.classList.add("dark");
+    expect(getTerminalMinimumContrastRatio()).toBe(1);
   });
 });

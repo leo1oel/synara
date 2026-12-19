@@ -1,14 +1,10 @@
-// FILE: providerUpdates.ts
-// Purpose: Shared provider-update filtering and refresh cadence for global toasts and settings.
-// Layer: Web settings/notification utility
-// Exports: update candidate helpers, notification keys, and auto-refresh timing.
-
 import {
   PROVIDER_DISPLAY_NAMES,
   type ProviderKind,
   type ServerProviderStatus,
   type ServerSettings,
 } from "@synara/contracts";
+import { isProviderKind } from "./providerOrdering";
 
 export const PROVIDER_UPDATE_INITIAL_REFRESH_DELAY_MS = 10_000;
 export const PROVIDER_UPDATE_REFRESH_INTERVAL_MS = 60 * 60 * 1_000;
@@ -55,7 +51,7 @@ type ProviderUpdateFilterInput = {
   readonly providers: ReadonlyArray<ServerProviderStatus>;
   readonly hiddenProviders?: ReadonlyArray<ProviderKind>;
   readonly serverSettings?:
-    | Pick<ServerSettings, "providers" | "enableProviderUpdateChecks">
+    | Pick<ServerSettings, "providers" | "providerInstances" | "enableProviderUpdateChecks">
     | null
     | undefined;
   readonly oneClickOnly?: boolean;
@@ -66,7 +62,7 @@ type ProviderUpdateVisibilityInput = {
   readonly hiddenProviders?: ReadonlyArray<ProviderKind>;
   readonly hiddenProviderSet?: ReadonlySet<ProviderKind>;
   readonly serverSettings?:
-    | Pick<ServerSettings, "providers" | "enableProviderUpdateChecks">
+    | Pick<ServerSettings, "providers" | "providerInstances" | "enableProviderUpdateChecks">
     | null
     | undefined;
   readonly oneClickOnly?: boolean;
@@ -76,48 +72,65 @@ export function isProviderUpdateActive(provider: ServerProviderStatus): boolean 
   return provider.updateState?.status === "queued" || provider.updateState?.status === "running";
 }
 
-// A provider whose latest version Synara cannot look up (self-updating CLIs such as
-// `cursor-agent`) is permanently "unknown". Treating that as an update prompt made its
-// row nag forever, so those providers get the update offered as a manual action instead.
 export function isProviderLatestVersionKnowable(provider: ServerProviderStatus): boolean {
   return provider.versionAdvisory?.latestVersionKnowable !== false;
 }
 
 export function shouldOfferProviderUpdateAction(provider: ServerProviderStatus): boolean {
+  if (provider.provider === "pi") return false;
   const advisory = provider.versionAdvisory;
   return (
+    provider.available === true &&
+    typeof provider.version === "string" &&
+    provider.version.trim().length > 0 &&
     advisory?.canUpdate === true &&
+    advisory.currentVersion !== null &&
     advisory.updateCommand !== null &&
     (advisory.status === "behind_latest" || advisory.status === "unknown")
   );
 }
 
-// Header affordance: reserved for providers Synara can actually assert are outdated.
 export function shouldPromptProviderUpdate(provider: ServerProviderStatus): boolean {
   return shouldOfferProviderUpdateAction(provider) && isProviderLatestVersionKnowable(provider);
 }
 
 function isProviderEnabled(
-  provider: ProviderKind,
-  serverSettings: Pick<ServerSettings, "providers"> | null | undefined,
+  provider: ServerProviderStatus,
+  serverSettings: Pick<ServerSettings, "providers" | "providerInstances"> | null | undefined,
 ): boolean {
   if (!serverSettings) {
     return false;
   }
-  return serverSettings.providers[provider]?.enabled !== false;
+  const driver = provider.driver ?? provider.provider;
+  if (!isProviderKind(driver) || serverSettings.providers[driver]?.enabled === false) {
+    return false;
+  }
+  const instanceId = provider.instanceId ?? provider.provider;
+  const instance = serverSettings.providerInstances[instanceId];
+  if (instance) {
+    const config = instance.config;
+    const configEnabled =
+      config && typeof config === "object" && !Array.isArray(config)
+        ? (config as Record<string, unknown>).enabled
+        : undefined;
+    return instance.enabled !== false && configEnabled !== false;
+  }
+  return true;
 }
 
-// Central visibility gate used by both global toasts and Settings update rows.
 export function shouldShowProviderUpdateStatus(input: ProviderUpdateVisibilityInput): boolean {
   const advisory = input.provider.versionAdvisory;
   const hiddenProviderSet = input.hiddenProviderSet ?? new Set(input.hiddenProviders ?? []);
+  const driver = input.provider.driver ?? input.provider.provider;
   if (
+    input.provider.provider === "pi" ||
     !advisory ||
     input.serverSettings?.enableProviderUpdateChecks === false ||
     advisory.status !== "behind_latest" ||
     advisory.latestVersion === null ||
-    hiddenProviderSet.has(input.provider.provider) ||
-    !isProviderEnabled(input.provider.provider, input.serverSettings)
+    !isProviderKind(driver) ||
+    hiddenProviderSet.has(driver) ||
+    !isProviderEnabled(input.provider, input.serverSettings)
   ) {
     return false;
   }
@@ -157,7 +170,10 @@ export function providerUpdateNotificationKey(
 ): string | null {
   const parts = providers
     .map((provider) =>
-      [provider.provider, provider.versionAdvisory?.latestVersion ?? "unknown"].join(":"),
+      [
+        provider.instanceId ?? provider.provider,
+        provider.versionAdvisory?.latestVersion ?? "unknown",
+      ].join(":"),
     )
     .toSorted();
 

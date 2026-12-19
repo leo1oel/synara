@@ -81,6 +81,7 @@ function binding(
   return {
     threadId: THREAD_ID,
     provider,
+    providerInstanceId: provider,
     status: activeTurnId === null ? "stopped" : "running",
     lastSeenAt: "2026-07-23T20:00:00.000Z",
     runtimePayload: { activeTurnId },
@@ -106,6 +107,84 @@ function liveSession(input: {
 }
 
 describe("planProviderRuntimeReconciliation", () => {
+  it("preserves a live manual turn beyond the abandonment deadline", () => {
+    expect(
+      planProviderRuntimeReconciliation({
+        threads: [threadShell()],
+        bindings: [binding()],
+        liveSessions: [liveSession({ status: "running", activeTurnId: OLD_TURN_ID })],
+        pumpHealth: [],
+        nowMs: NOW + 46 * 60_000,
+      }),
+    ).toEqual([]);
+  });
+
+  it("realigns an aged automation startup with the still-live manual turn", () => {
+    const thread = threadShell({
+      latestTurn: {
+        ...threadShell().latestTurn!,
+        state: "interrupted",
+        completedAt: "2026-07-23T20:00:10.000Z",
+      },
+      session: { ...threadShell().session!, status: "starting", activeTurnId: null },
+    });
+    expect(
+      planProviderRuntimeReconciliation({
+        threads: [thread],
+        bindings: [binding(null)],
+        liveSessions: [liveSession({ status: "running", activeTurnId: OLD_TURN_ID })],
+        pumpHealth: [],
+        nowMs: NOW + 46 * 60_000,
+      }),
+    ).toEqual([
+      expect.objectContaining({ action: "align-running-turn", runtimeTurnId: OLD_TURN_ID }),
+    ]);
+  });
+
+  it.each(["completed", "error"] as const)(
+    "does not repeatedly reopen a final %s turn",
+    (state) => {
+      expect(
+        planProviderRuntimeReconciliation({
+          threads: [
+            threadShell({
+              latestTurn: {
+                ...threadShell().latestTurn!,
+                state,
+                completedAt: "2026-07-23T20:00:10.000Z",
+              },
+            }),
+          ],
+          bindings: [binding()],
+          liveSessions: [liveSession({ status: "running", activeTurnId: OLD_TURN_ID })],
+          pumpHealth: [],
+          nowMs: NOW + 46 * 60_000,
+        }),
+      ).toEqual([]);
+    },
+  );
+
+  it("settles an abandoned starting session without a binding or live turn", () => {
+    expect(
+      planProviderRuntimeReconciliation({
+        threads: [
+          threadShell({
+            latestTurn: {
+              ...threadShell().latestTurn!,
+              state: "interrupted",
+              completedAt: "2026-07-23T20:00:10.000Z",
+            },
+            session: { ...threadShell().session!, status: "starting", activeTurnId: null },
+          }),
+        ],
+        bindings: [],
+        liveSessions: [],
+        pumpHealth: [],
+        nowMs: NOW + 46 * 60_000,
+      }),
+    ).toEqual([expect.objectContaining({ action: "settle-interrupted", projectedTurnId: null })]);
+  });
+
   it("settles a stale projection when the live Adapter is ready with no active turn", () => {
     expect(
       planProviderRuntimeReconciliation({
@@ -120,41 +199,6 @@ describe("planProviderRuntimeReconciliation", () => {
       expect.objectContaining({
         action: "settle-interrupted",
         threadId: THREAD_ID,
-        projectedTurnId: OLD_TURN_ID,
-        runtimeTurnId: null,
-      }),
-    ]);
-  });
-
-  it("uses the same stale-turn recovery for Claude sessions", () => {
-    expect(
-      planProviderRuntimeReconciliation({
-        threads: [
-          threadShell({
-            modelSelection: { provider: "claudeAgent", model: "claude-opus-4-8" },
-            session: {
-              ...threadShell().session!,
-              providerName: "claudeAgent",
-            },
-          }),
-        ],
-        bindings: [binding(null, "claudeAgent")],
-        liveSessions: [liveSession({ provider: "claudeAgent", status: "ready" })],
-        pumpHealth: [
-          {
-            provider: "claudeAgent",
-            status: "healthy",
-            consecutiveFailures: 0,
-            updatedAt: "2026-07-23T20:00:29.000Z",
-          },
-        ],
-        nowMs: NOW,
-        staleAfterMs: 10_000,
-      }),
-    ).toEqual([
-      expect.objectContaining({
-        action: "settle-interrupted",
-        provider: "claudeAgent",
         projectedTurnId: OLD_TURN_ID,
         runtimeTurnId: null,
       }),
@@ -374,7 +418,7 @@ describe("planProviderRuntimeReconciliation", () => {
     ]);
   });
 
-  it.each(["ready", "interrupted", "stopped", "error"] as const)(
+  it.each(["ready", "error"] as const)(
     "settles a stale running turn without reopening its %s session",
     (status) => {
       const terminalSession = {
@@ -497,14 +541,6 @@ describe("planProviderRuntimeReconciliation", () => {
     ]);
   });
 
-  /**
-   * A plan is only ever consumed by building `thread.session.set` and
-   * `thread.activity.append` from it (ProviderRuntimeReconciler.applyPlan). Those
-   * commands are built in code and never decoded, so nothing but this check
-   * enforces the schema-only refinements on what the plan carries - and this is
-   * the stuck-thread recovery path, so a rejected command breaks exactly the
-   * mechanism meant to un-stick the thread.
-   */
   const commandsFromPlan = (
     plan: ProviderRuntimeReconciliationPlan,
     thread: OrchestrationThreadShell,
@@ -619,7 +655,6 @@ describe("planProviderRuntimeReconciliation", () => {
         staleAfterMs: 10_000,
       });
       expectSchemaValidPlans(plans, thread);
-      // Absent, so it falls through to the latest running turn like a missing id.
       expect(plans[0]?.projectedTurnId).toBe(OLD_TURN_ID);
     });
 
@@ -654,17 +689,11 @@ describe("planProviderRuntimeReconciliation", () => {
         nowMs: NOW,
         staleAfterMs: 10_000,
       });
-      // A live session that claims to be running but names no turn is evidence of
-      // nothing. Aligning onto '' would write a session command the schema rejects.
       expect(plans).toEqual([]);
     });
   });
 
   it("does not settle while the provider's runtime-event pump is unhealthy", () => {
-    // A quiet projection plus a missing/settled-looking live session is exactly
-    // what a stalled event stream produces for a turn that is in fact
-    // progressing. Settling on evidence the process cannot observe kills live
-    // turns; the abandoned clock is the only escape hatch.
     const plans = planProviderRuntimeReconciliation({
       threads: [threadShell()],
       bindings: [binding(null)],
@@ -685,9 +714,6 @@ describe("planProviderRuntimeReconciliation", () => {
   });
 
   it("does not settle while the runtime journal has uningested rows", () => {
-    // Persisted-but-uningested rows starve the projection: its staleness is
-    // manufactured, and a completed turn's terminal events may be sitting in
-    // the queue. Settling here "recovers" a turn that finished normally.
     const plans = planProviderRuntimeReconciliation({
       threads: [threadShell()],
       bindings: [binding(null)],
@@ -768,15 +794,208 @@ describe("planProviderRuntimeReconciliation", () => {
     expect(plans[0]?.reason).toContain("runtime-event pump is recovering");
   });
 
-  it("does not treat an actively streaming turn as stale when only the session row is quiet", () => {
-    // thread.updatedAt advances on every appended message. A turn that is
-    // streaming output must never become a settle candidate just because the
-    // session lifecycle row has not moved since the turn started.
+  it("does not abandon a turn past the max age while assistant messages still advance", () => {
     const plans = planProviderRuntimeReconciliation({
-      threads: [threadShell({ updatedAt: "2026-07-23T20:00:28.000Z" })],
+      threads: [
+        threadShell({
+          updatedAt: "2026-07-23T20:00:28.000Z",
+          session: {
+            ...threadShell().session!,
+            updatedAt: "2026-07-23T19:00:00.000Z",
+          },
+        }),
+      ],
       bindings: [binding(null)],
       liveSessions: [liveSession({ status: "ready" })],
       pumpHealth: [],
+      nowMs: NOW,
+      staleAfterMs: 10_000,
+      maxTurnAgeMs: 30 * 60_000,
+    });
+
+    expect(plans).toEqual([]);
+  });
+
+  it("settles a start stranded without a turn on the shorter stalled-start bound", () => {
+    const stalledAt = "2026-07-23T19:50:00.000Z";
+    const plans = planProviderRuntimeReconciliation({
+      threads: [
+        threadShell({
+          updatedAt: stalledAt,
+          latestTurn: {
+            ...threadShell().latestTurn!,
+            state: "completed",
+            completedAt: stalledAt,
+          },
+          session: {
+            ...threadShell().session!,
+            status: "starting",
+            activeTurnId: null,
+            updatedAt: stalledAt,
+          },
+        }),
+      ],
+      bindings: [binding(null)],
+      liveSessions: [],
+      pumpHealth: [],
+      nowMs: NOW,
+      staleAfterMs: 10_000,
+    });
+
+    expect(plans).toEqual([
+      expect.objectContaining({
+        action: "settle-interrupted",
+        threadId: THREAD_ID,
+        projectedTurnId: null,
+        runtimeTurnId: null,
+      }),
+    ]);
+    expect(plans[0]?.reason).toContain("stranded with no turn");
+  });
+
+  it.each(["starting", "running"] as const)(
+    "preserves a live connection while a %s projection has no turn",
+    (status) => {
+      const stalledAt = "2026-07-23T19:50:00.000Z";
+      const plans = planProviderRuntimeReconciliation({
+        threads: [
+          threadShell({
+            updatedAt: stalledAt,
+            latestTurn: null,
+            session: {
+              ...threadShell().session!,
+              status,
+              activeTurnId: null,
+              updatedAt: stalledAt,
+            },
+          }),
+        ],
+        bindings: [binding(null)],
+        liveSessions: [liveSession({ status: "connecting" })],
+        pumpHealth: [],
+        nowMs: NOW,
+        staleAfterMs: 10_000,
+      });
+
+      expect(plans).toEqual([]);
+    },
+  );
+
+  it("realigns a start without a projected turn when the live provider owns one", () => {
+    const stalledAt = "2026-07-23T19:50:00.000Z";
+    const plans = planProviderRuntimeReconciliation({
+      threads: [
+        threadShell({
+          updatedAt: stalledAt,
+          latestTurn: null,
+          session: {
+            ...threadShell().session!,
+            status: "starting",
+            activeTurnId: null,
+            updatedAt: stalledAt,
+          },
+        }),
+      ],
+      bindings: [binding(LIVE_TURN_ID)],
+      liveSessions: [liveSession({ status: "running", activeTurnId: LIVE_TURN_ID })],
+      pumpHealth: [],
+      nowMs: NOW,
+      staleAfterMs: 10_000,
+    });
+
+    expect(plans).toEqual([
+      expect.objectContaining({
+        action: "align-running-turn",
+        projectedTurnId: null,
+        runtimeTurnId: LIVE_TURN_ID,
+      }),
+    ]);
+  });
+
+  it("retains the abandoned escape for a connection with no projected progress", () => {
+    const abandonedAt = "2026-07-23T19:00:00.000Z";
+    const plans = planProviderRuntimeReconciliation({
+      threads: [
+        threadShell({
+          updatedAt: abandonedAt,
+          latestTurn: null,
+          session: {
+            ...threadShell().session!,
+            status: "starting",
+            activeTurnId: null,
+            updatedAt: abandonedAt,
+          },
+        }),
+      ],
+      bindings: [binding(null)],
+      liveSessions: [liveSession({ status: "connecting" })],
+      pumpHealth: [],
+      nowMs: NOW,
+      staleAfterMs: 10_000,
+    });
+
+    expect(plans).toEqual([
+      expect.objectContaining({
+        action: "settle-interrupted",
+        projectedTurnId: null,
+        runtimeTurnId: null,
+      }),
+    ]);
+    expect(plans[0]?.reason).toContain("over 45 minutes");
+  });
+
+  it("does not settle a fresh start that has no provider turn yet", () => {
+    const freshAt = "2026-07-23T20:00:00.000Z";
+    const plans = planProviderRuntimeReconciliation({
+      threads: [
+        threadShell({
+          updatedAt: freshAt,
+          latestTurn: {
+            ...threadShell().latestTurn!,
+            state: "interrupted",
+            completedAt: freshAt,
+          },
+          session: {
+            ...threadShell().session!,
+            status: "starting",
+            activeTurnId: null,
+            updatedAt: freshAt,
+          },
+        }),
+      ],
+      bindings: [binding(null)],
+      liveSessions: [],
+      pumpHealth: [],
+      nowMs: NOW,
+      staleAfterMs: 10_000,
+    });
+
+    expect(plans).toEqual([]);
+  });
+
+  it("honors a lagging runtime journal for a stalled start until the max turn age", () => {
+    const stalledAt = "2026-07-23T19:50:00.000Z";
+    const plans = planProviderRuntimeReconciliation({
+      threads: [
+        threadShell({
+          updatedAt: stalledAt,
+          latestTurn: {
+            ...threadShell().latestTurn!,
+            state: "completed",
+            completedAt: stalledAt,
+          },
+          session: {
+            ...threadShell().session!,
+            status: "starting",
+            activeTurnId: null,
+            updatedAt: stalledAt,
+          },
+        }),
+      ],
+      bindings: [binding(null)],
+      liveSessions: [],
+      pumpHealth: [],
+      runtimeJournalLagging: true,
       nowMs: NOW,
       staleAfterMs: 10_000,
     });

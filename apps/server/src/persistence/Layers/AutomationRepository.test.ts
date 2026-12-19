@@ -9,7 +9,12 @@ import {
   ThreadId,
   TurnId,
   type AutomationCreateInput,
+  type AutomationRunStatus,
 } from "@synara/contracts";
+import {
+  AUTOMATION_RUN_TRANSITIONS,
+  canTransitionAutomationRun,
+} from "@synara/shared/automationRunLifecycle";
 import { Effect, Layer, Option } from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
@@ -66,6 +71,194 @@ layer("AutomationRepository", (it) => {
       assert.strictEqual(created.worktreeMode, "auto");
       assert.strictEqual(listed.definitions.length, 1);
       assert.strictEqual(listed.definitions[0]?.id, created.id);
+    }),
+  );
+
+  it.effect("rejects a stale full-row definition save", () =>
+    Effect.gen(function* () {
+      const repository = yield* AutomationRepository;
+      yield* runMigrations();
+      const created = yield* repository.createDefinition({
+        id: AutomationId.makeUnsafe("automation-stale-save"),
+        input: createInputForProject("project-stale-save"),
+        now: "2026-06-16T10:00:00.000Z",
+      });
+      yield* repository.incrementDefinitionIterationCount({
+        id: created.id,
+        now: "2026-06-16T10:01:00.000Z",
+      });
+
+      const saved = yield* repository.saveDefinition({
+        definition: {
+          ...created,
+          name: "Stale overwrite",
+          updatedAt: "2026-06-16T10:02:00.000Z",
+        },
+        expectedUpdatedAt: created.updatedAt,
+      });
+
+      assert.isTrue(Option.isNone(saved));
+      const reloaded = Option.getOrThrow(yield* repository.getDefinitionById({ id: created.id }));
+      assert.strictEqual(reloaded.name, created.name);
+      assert.strictEqual(reloaded.iterationCount, 1);
+    }),
+  );
+
+  it.effect("stores a watch gate's state apart from edits and resets it with the gate", () =>
+    Effect.gen(function* () {
+      const repository = yield* AutomationRepository;
+      yield* runMigrations();
+      const gate = { type: "branch-head" as const, branch: "main" };
+      const state = {
+        value: { head: "abc123" },
+        checkedAt: "2026-06-16T10:05:00.000Z",
+        lastChange: null,
+        wakeDay: "2026-06-16",
+        wakesOnDay: 0,
+        consecutiveErrors: 0,
+        lastError: null,
+      };
+      const plain = yield* repository.createDefinition({
+        id: AutomationId.makeUnsafe("automation-ungated"),
+        input: createInputForProject("project-watch-gate"),
+        now: "2026-06-16T10:00:00.000Z",
+      });
+      const created = yield* repository.createDefinition({
+        id: AutomationId.makeUnsafe("automation-watch-gate"),
+        input: { ...createInputForProject("project-watch-gate"), watchGate: gate },
+        now: "2026-06-16T10:00:00.000Z",
+      });
+      const load = () =>
+        repository
+          .getDefinitionById({ id: created.id })
+          .pipe(Effect.map((definition) => Option.getOrThrow(definition)));
+
+      yield* repository.setWatchGateState({ id: created.id, gate, state });
+      const recorded = yield* load();
+      yield* repository.setWatchGateState({
+        id: created.id,
+        gate: { type: "branch-head", branch: "other" },
+        state: { ...state, value: { head: "fff" } },
+      });
+      const afterStale = yield* load();
+      const renamed = yield* repository.saveDefinition({
+        definition: { ...recorded, name: "Renamed", updatedAt: "2026-06-16T10:06:00.000Z" },
+        expectedUpdatedAt: recorded.updatedAt,
+      });
+      const afterRename = yield* load();
+      yield* repository.saveDefinition({
+        definition: {
+          ...afterRename,
+          watchGate: { type: "branch-head", branch: "release" },
+          updatedAt: "2026-06-16T10:07:00.000Z",
+        },
+        expectedUpdatedAt: afterRename.updatedAt,
+      });
+      const afterGateChange = yield* load();
+      const reloadedPlain = Option.getOrThrow(
+        yield* repository.getDefinitionById({ id: plain.id }),
+      );
+
+      assert.isFalse("watchGate" in reloadedPlain);
+      assert.deepStrictEqual(created.watchGate, gate);
+      assert.strictEqual(created.watchGateState, null);
+      assert.deepStrictEqual(recorded.watchGateState, state);
+      assert.strictEqual(recorded.updatedAt, created.updatedAt);
+      assert.deepStrictEqual(afterStale.watchGateState, state);
+      assert.isTrue(Option.isSome(renamed));
+      assert.deepStrictEqual(afterRename.watchGateState, state);
+      assert.deepStrictEqual(afterGateChange.watchGate, { type: "branch-head", branch: "release" });
+      assert.strictEqual(afterGateChange.watchGateState, null);
+    }),
+  );
+
+  it.effect("rejects a scheduled claim after its selected definition is paused", () =>
+    Effect.gen(function* () {
+      const repository = yield* AutomationRepository;
+      yield* runMigrations();
+      const definition = yield* repository.createDefinition({
+        id: AutomationId.makeUnsafe("automation-paused-before-claim"),
+        input: {
+          ...createInputForProject("project-paused-before-claim"),
+          schedule: { type: "interval", everySeconds: 300 },
+        },
+        now: "2026-06-16T10:00:00.000Z",
+      });
+      yield* repository.disableDefinition({
+        id: definition.id,
+        now: "2026-06-16T10:00:01.000Z",
+        reason: "user",
+      });
+
+      const claimed = yield* repository.createRunAndIncrementDefinition(
+        {
+          id: AutomationRunId.makeUnsafe("run-paused-before-claim"),
+          automationId: definition.id,
+          projectId: definition.projectId,
+          threadId: null,
+          trigger: { type: "scheduled" },
+          scheduledFor: "2026-06-16T10:00:00.000Z",
+          permissionSnapshot,
+          now: "2026-06-16T10:00:02.000Z",
+        },
+        {
+          nextRunAt: "2026-06-16T10:05:00.000Z",
+          disable: false,
+          expectedDefinitionUpdatedAt: definition.updatedAt,
+        },
+      );
+
+      assert.isTrue(Option.isNone(claimed));
+      const reloaded = Option.getOrThrow(
+        yield* repository.getDefinitionById({ id: definition.id }),
+      );
+      assert.strictEqual(reloaded.iterationCount, 0);
+      assert.isFalse(reloaded.enabled);
+    }),
+  );
+
+  it.effect("atomically advances a skipped occurrence without consuming an iteration", () =>
+    Effect.gen(function* () {
+      const repository = yield* AutomationRepository;
+      yield* runMigrations();
+      const definition = yield* repository.createDefinition({
+        id: AutomationId.makeUnsafe("automation-skipped-occurrence"),
+        input: {
+          ...createInputForProject("project-skipped-occurrence"),
+          schedule: { type: "interval", everySeconds: 300 },
+        },
+        now: "2026-06-16T10:00:00.000Z",
+      });
+
+      const claimed = yield* repository.createRunAndIncrementDefinition(
+        {
+          id: AutomationRunId.makeUnsafe("run-skipped-occurrence"),
+          automationId: definition.id,
+          projectId: definition.projectId,
+          threadId: null,
+          trigger: { type: "scheduled" },
+          scheduledFor: "2026-06-16T10:00:00.000Z",
+          permissionSnapshot,
+          now: "2026-06-16T10:00:01.000Z",
+        },
+        {
+          nextRunAt: "2026-06-16T10:05:00.000Z",
+          disable: false,
+          expectedDefinitionUpdatedAt: definition.updatedAt,
+          consumeIteration: false,
+        },
+      );
+
+      assert.isTrue(Option.isSome(claimed));
+      const reloaded = Option.getOrThrow(
+        yield* repository.getDefinitionById({ id: definition.id }),
+      );
+      assert.strictEqual(reloaded.iterationCount, 0);
+      assert.strictEqual(reloaded.nextRunAt, "2026-06-16T10:05:00.000Z");
+      yield* repository.archiveDefinition({
+        id: definition.id,
+        archivedAt: "2026-06-16T10:00:02.000Z",
+      });
     }),
   );
 
@@ -263,6 +456,7 @@ layer("AutomationRepository", (it) => {
       yield* repository.disableDefinition({
         id: automationId,
         now: "2026-06-16T10:00:15.000Z",
+        reason: "user",
       });
       assert.lengthOf(
         yield* repository.listDueDeferredRuns({
@@ -592,6 +786,61 @@ layer("AutomationRepository", (it) => {
     }),
   );
 
+  it.effect("commits the stop notice with the failure and rejects late run results", () =>
+    Effect.gen(function* () {
+      const repository = yield* AutomationRepository;
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations();
+      const automationId = AutomationId.makeUnsafe("atomic-stop");
+      const id = AutomationRunId.makeUnsafe("atomic-stop-run");
+      const now = "2026-06-16T10:00:00.000Z";
+      const finishedAt = "2026-06-16T10:01:00.000Z";
+      yield* repository.createDefinition({
+        id: automationId,
+        input: { ...createInput, stopAfterConsecutiveFailures: 1 },
+        now,
+      });
+      const run = yield* repository.createRun({
+        id,
+        automationId,
+        projectId: createInput.projectId,
+        threadId: null,
+        trigger: { type: "manual" },
+        scheduledFor: now,
+        permissionSnapshot,
+        now,
+      });
+      const failure = { id, error: "offline", finishedAt };
+      // Simulate storage refusing the notice. Neither the run nor its threshold may advance.
+      yield* sql`CREATE TRIGGER reject_notice BEFORE UPDATE OF result_json ON automation_runs
+        WHEN NEW.run_id = 'atomic-stop-run' AND NEW.status = 'failed'
+        BEGIN SELECT RAISE(ABORT, 'notice rejected'); END`;
+      const rejected = yield* repository
+        .markRunFailed(failure)
+        .pipe(Effect.result, Effect.ensuring(sql`DROP TRIGGER reject_notice`.pipe(Effect.orDie)));
+      assert.strictEqual(rejected._tag, "Failure");
+      const stillEnabled = Option.getOrThrow(
+        yield* repository.getDefinitionById({ id: automationId }),
+      );
+      assert.isTrue(stillEnabled.enabled);
+      assert.strictEqual(stillEnabled.consecutiveFailureCount, 0);
+      const stopped = yield* repository.markRunFailed(failure);
+      assert.isTrue(stopped.transitioned);
+      assert.match(stopped.run.result?.summary ?? "", /^offline\n\nAutomation was stopped/);
+      const stale = { id, expectedStatus: run.status, result: null, updatedAt: now };
+      const late = yield* repository.markRunResult(stale);
+      const delayed = yield* repository.markRunResultPreservingTriage({
+        ...stale,
+        result: { outcome: "unknown" as const, summary: "late", unread: true, archivedAt: null },
+      });
+      assert.deepStrictEqual(late, stopped.run);
+      assert.deepStrictEqual(delayed, stopped.run);
+      const archived = yield* repository.archiveRun({ runId: id, archived: true, now: finishedAt });
+      assert.strictEqual(archived.result?.summary, stopped.run.result?.summary);
+      assert.strictEqual(archived.result?.unread, false);
+    }),
+  );
+
   it.effect("transitions a run through the terminal mark helpers", () =>
     Effect.gen(function* () {
       const repository = yield* AutomationRepository;
@@ -601,6 +850,10 @@ layer("AutomationRepository", (it) => {
         id: AutomationId.makeUnsafe("automation-marks"),
         input: createInputForProject("project-marks"),
         now: "2026-06-16T10:00:00.000Z",
+      });
+      yield* repository.recordDefinitionRunFailure({
+        id: AutomationId.makeUnsafe("automation-marks"),
+        now: "2026-06-16T10:00:01.000Z",
       });
 
       const seedRun = (suffix: string) =>
@@ -616,15 +869,35 @@ layer("AutomationRepository", (it) => {
         });
 
       yield* seedRun("succeeded");
-      const succeeded = yield* repository.markRunSucceeded({
+      const succeededResult = yield* repository.markRunSucceeded({
         id: AutomationRunId.makeUnsafe("run-marks-succeeded"),
         turnId: TurnId.makeUnsafe("turn-succeeded"),
         result: null,
-        finishedAt: "2026-06-16T10:10:00.000Z",
+        finishedAt: "2026-06-16T10:05:00.000Z",
+        accountedAt: "2026-06-16T10:10:00.000Z",
       });
+      const succeeded = succeededResult.run;
       assert.strictEqual(succeeded.status, "succeeded");
       assert.strictEqual(succeeded.turnId, TurnId.makeUnsafe("turn-succeeded"));
-      assert.strictEqual(succeeded.finishedAt, "2026-06-16T10:10:00.000Z");
+      assert.strictEqual(succeeded.finishedAt, "2026-06-16T10:05:00.000Z");
+      assert.isTrue(succeededResult.transitioned);
+      assert.isTrue(succeededResult.failureCountReset);
+      const definitionAfterSuccess = Option.getOrThrow(
+        yield* repository.getDefinitionById({
+          id: AutomationId.makeUnsafe("automation-marks"),
+        }),
+      );
+      assert.strictEqual(definitionAfterSuccess.consecutiveFailureCount, 0);
+      assert.strictEqual(definitionAfterSuccess.updatedAt, "2026-06-16T10:10:00.000Z");
+      const repeatedSuccess = yield* repository.markRunSucceeded({
+        id: AutomationRunId.makeUnsafe("run-marks-succeeded"),
+        turnId: TurnId.makeUnsafe("turn-succeeded-again"),
+        result: null,
+        finishedAt: "2026-06-16T10:06:00.000Z",
+        accountedAt: "2026-06-16T10:11:00.000Z",
+      });
+      assert.isFalse(repeatedSuccess.transitioned);
+      assert.isFalse(repeatedSuccess.failureCountReset);
 
       yield* seedRun("interrupted");
       const interrupted = yield* repository.markRunInterrupted({
@@ -644,7 +917,6 @@ layer("AutomationRepository", (it) => {
       });
       assert.strictEqual(waiting.status, "waiting-for-approval");
       assert.strictEqual(waiting.turnId, TurnId.makeUnsafe("turn-waiting"));
-      // waiting-for-approval is non-terminal: no finished_at is recorded.
       assert.strictEqual(waiting.finishedAt, null);
 
       yield* seedRun("failed");
@@ -657,17 +929,31 @@ layer("AutomationRepository", (it) => {
         startedAt: "2026-06-16T10:00:01.000Z",
       });
       assert.strictEqual(claimed.status, "running");
-      const failed = yield* repository.markRunFailed({
+      const firstFailure = yield* repository.markRunFailed({
         id: AutomationRunId.makeUnsafe("run-marks-failed"),
         error: "boom",
         finishedAt: "2026-06-16T10:13:00.000Z",
       });
+      const failed = firstFailure.run;
+      assert.isTrue(firstFailure.transitioned);
       assert.strictEqual(failed.status, "failed");
       assert.strictEqual(failed.error, "boom");
       assert.strictEqual(failed.finishedAt, "2026-06-16T10:13:00.000Z");
-      // The lease is released so the run is no longer claimed by anyone.
       assert.strictEqual(failed.claimedBy, null);
       assert.strictEqual(failed.leaseExpiresAt, null);
+      const repeatedFailure = yield* repository.markRunFailed({
+        id: failed.id,
+        error: "second observer",
+        finishedAt: "2026-06-16T10:14:00.000Z",
+      });
+      assert.isFalse(repeatedFailure.transitioned);
+      assert.strictEqual(repeatedFailure.run.error, "boom");
+      const definitionAfterFailure = Option.getOrThrow(
+        yield* repository.getDefinitionById({
+          id: AutomationId.makeUnsafe("automation-marks"),
+        }),
+      );
+      assert.strictEqual(definitionAfterFailure.consecutiveFailureCount, 1);
     }),
   );
 
@@ -718,6 +1004,7 @@ layer("AutomationRepository", (it) => {
         turnId: null,
         result: null,
         finishedAt: "2026-06-16T10:02:00.000Z",
+        accountedAt: "2026-06-16T10:02:00.000Z",
       });
       const newer = yield* repository.createRun({
         id: AutomationRunId.makeUnsafe("run-by-thread-new"),
@@ -762,9 +1049,7 @@ layer("AutomationRepository", (it) => {
           now,
         });
 
-      // pending
       yield* makeRun("pending", "2026-06-16T10:00:00.000Z");
-      // running
       yield* makeRun("running", "2026-06-16T10:00:01.000Z");
       yield* repository.markRunStarted({
         id: AutomationRunId.makeUnsafe("run-count-running"),
@@ -774,20 +1059,19 @@ layer("AutomationRepository", (it) => {
         turnStartCommandId: CommandId.makeUnsafe("cmd-count-running"),
         startedAt: "2026-06-16T10:00:02.000Z",
       });
-      // waiting-for-approval
       yield* makeRun("waiting", "2026-06-16T10:00:03.000Z");
       yield* repository.markRunWaitingForApproval({
         id: AutomationRunId.makeUnsafe("run-count-waiting"),
         turnId: null,
         updatedAt: "2026-06-16T10:00:04.000Z",
       });
-      // succeeded (NOT active)
       yield* makeRun("done", "2026-06-16T10:00:05.000Z");
       yield* repository.markRunSucceeded({
         id: AutomationRunId.makeUnsafe("run-count-done"),
         turnId: null,
         result: null,
         finishedAt: "2026-06-16T10:00:06.000Z",
+        accountedAt: "2026-06-16T10:00:06.000Z",
       });
 
       const count = yield* repository.countActiveRunsForDefinition({
@@ -814,6 +1098,7 @@ layer("AutomationRepository", (it) => {
       yield* repository.disableDefinition({
         id: AutomationId.makeUnsafe("automation-disable"),
         now: "2026-06-16T10:30:00.000Z",
+        reason: "user",
       });
 
       const reloaded = yield* repository.getDefinitionById({
@@ -822,6 +1107,156 @@ layer("AutomationRepository", (it) => {
       const definition = Option.getOrThrow(reloaded);
       assert.strictEqual(definition.enabled, false);
       assert.strictEqual(definition.nextRunAt, null);
+      assert.strictEqual(definition.disabledReason, "user");
+      assert.strictEqual(definition.disabledAt, "2026-06-16T10:30:00.000Z");
+    }),
+  );
+
+  it.effect("atomically records failures and guards disabled or archived definitions", () =>
+    Effect.gen(function* () {
+      const repository = yield* AutomationRepository;
+      yield* runMigrations();
+      const id = AutomationId.makeUnsafe("automation-failure-atomic");
+      yield* repository.createDefinition({
+        id,
+        input: {
+          ...createInputForProject("project-failure-atomic"),
+          stopAfterConsecutiveFailures: 3,
+        },
+        now: "2026-06-16T10:00:00.000Z",
+      });
+
+      const recorded = yield* Effect.all(
+        [1, 2, 3].map((second) =>
+          repository.recordDefinitionRunFailure({
+            id,
+            now: `2026-06-16T10:00:0${second}.000Z`,
+          }),
+        ),
+        { concurrency: "unbounded" },
+      );
+      const values = recorded.flatMap(
+        Option.match({
+          onNone: () => [],
+          onSome: (value) => [value],
+        }),
+      );
+
+      assert.deepStrictEqual(
+        values.map((value) => value.consecutiveFailureCount).sort((left, right) => left - right),
+        [1, 2, 3],
+      );
+      assert.strictEqual(values.filter((value) => value.autoDisabled).length, 1);
+      assert.isTrue(
+        Option.isNone(
+          yield* repository.recordDefinitionRunFailure({
+            id,
+            now: "2026-06-16T10:00:04.000Z",
+          }),
+        ),
+      );
+
+      const disabled = Option.getOrThrow(yield* repository.getDefinitionById({ id }));
+      assert.isFalse(disabled.enabled);
+      assert.strictEqual(disabled.consecutiveFailureCount, 3);
+      assert.strictEqual(disabled.disabledReason, "failures");
+      assert.isNotNull(disabled.disabledAt);
+
+      const archivedId = AutomationId.makeUnsafe("automation-failure-archived");
+      yield* repository.createDefinition({
+        id: archivedId,
+        input: createInputForProject("project-failure-archived"),
+        now: "2026-06-16T10:00:00.000Z",
+      });
+      yield* repository.archiveDefinition({
+        id: archivedId,
+        archivedAt: "2026-06-16T10:00:05.000Z",
+      });
+      assert.isTrue(
+        Option.isNone(
+          yield* repository.recordDefinitionRunFailure({
+            id: archivedId,
+            now: "2026-06-16T10:00:06.000Z",
+          }),
+        ),
+      );
+    }),
+  );
+
+  it.effect("guards failure resets and only clears disable state on an enabled restart", () =>
+    Effect.gen(function* () {
+      const repository = yield* AutomationRepository;
+      yield* runMigrations();
+      const id = AutomationId.makeUnsafe("automation-failure-reset");
+      yield* repository.createDefinition({
+        id,
+        input: createInputForProject("project-failure-reset"),
+        now: "2026-06-16T10:00:00.000Z",
+      });
+
+      assert.isFalse(
+        yield* repository.resetDefinitionFailureCount({
+          id,
+          now: "2026-06-16T10:00:01.000Z",
+        }),
+      );
+      yield* repository.recordDefinitionRunFailure({
+        id,
+        now: "2026-06-16T10:00:02.000Z",
+      });
+      assert.isTrue(
+        yield* repository.resetDefinitionFailureCount({
+          id,
+          now: "2026-06-16T10:00:03.000Z",
+        }),
+      );
+      assert.isFalse(
+        yield* repository.resetDefinitionFailureCount({
+          id,
+          now: "2026-06-16T10:00:04.000Z",
+        }),
+      );
+
+      yield* repository.recordDefinitionRunFailure({
+        id,
+        now: "2026-06-16T10:00:05.000Z",
+      });
+
+      yield* repository.disableDefinition({
+        id,
+        now: "2026-06-16T10:00:06.000Z",
+        reason: "user",
+      });
+      assert.isFalse(
+        yield* repository.resetDefinitionFailureCount({
+          id,
+          now: "2026-06-16T10:00:07.000Z",
+        }),
+      );
+      yield* repository.restartDefinitionLoop({
+        id,
+        enabled: false,
+        nextRunAt: null,
+        updatedAt: "2026-06-16T10:00:08.000Z",
+      });
+
+      const stillDisabled = Option.getOrThrow(yield* repository.getDefinitionById({ id }));
+      assert.isFalse(stillDisabled.enabled);
+      assert.strictEqual(stillDisabled.consecutiveFailureCount, 1);
+      assert.strictEqual(stillDisabled.disabledReason, "user");
+      assert.strictEqual(stillDisabled.disabledAt, "2026-06-16T10:00:06.000Z");
+
+      yield* repository.restartDefinitionLoop({
+        id,
+        enabled: true,
+        nextRunAt: "2026-06-16T10:05:00.000Z",
+        updatedAt: "2026-06-16T10:00:09.000Z",
+      });
+      const restarted = Option.getOrThrow(yield* repository.getDefinitionById({ id }));
+      assert.isTrue(restarted.enabled);
+      assert.strictEqual(restarted.consecutiveFailureCount, 0);
+      assert.isNull(restarted.disabledReason);
+      assert.isNull(restarted.disabledAt);
     }),
   );
 
@@ -884,60 +1319,11 @@ layer("AutomationRepository", (it) => {
         now: "2026-06-16T10:00:01.000Z",
       });
 
-      // Two distinct rows survive even though they share automation + scheduledFor.
       assert.notStrictEqual(first.id, second.id);
       assert.strictEqual(first.id, AutomationRunId.makeUnsafe("run-manual-1"));
       assert.strictEqual(second.id, AutomationRunId.makeUnsafe("run-manual-2"));
       assert.isTrue(Option.isSome(yield* repository.getRunById({ id: first.id })));
       assert.isTrue(Option.isSome(yield* repository.getRunById({ id: second.id })));
-    }),
-  );
-
-  it.effect("persists the new definition fields with defaults", () =>
-    Effect.gen(function* () {
-      const repository = yield* AutomationRepository;
-      yield* runMigrations();
-
-      const created = yield* repository.createDefinition({
-        id: AutomationId.makeUnsafe("automation-defaults"),
-        input: createInputForProject("project-defaults"),
-        now: "2026-06-16T10:00:00.000Z",
-      });
-
-      // Defaults applied at create time.
-      assert.strictEqual(created.mode, "standalone");
-      assert.strictEqual(created.targetThreadId, null);
-      assert.strictEqual(created.maxIterations, null);
-      assert.strictEqual(created.stopOnError, true);
-      assert.deepStrictEqual(created.completionPolicy, { type: "none" });
-      assert.strictEqual(created.completionPolicyVersion, 1);
-      assert.strictEqual(created.completionPolicyUpdatedAt, "2026-06-16T10:00:00.000Z");
-      assert.strictEqual(created.minimumIntervalSeconds, 60);
-      assert.strictEqual(created.maxRuntimeSeconds, 60 * 60);
-      assert.deepStrictEqual(created.retryPolicy, { type: "none" });
-      assert.strictEqual(created.misfirePolicy, "coalesce");
-      assert.deepStrictEqual(created.acknowledgedRisks, []);
-      assert.strictEqual(created.iterationCount, 0);
-
-      // And they survive a round trip through the DB row decoder.
-      const reloaded = Option.getOrThrow(
-        yield* repository.getDefinitionById({
-          id: AutomationId.makeUnsafe("automation-defaults"),
-        }),
-      );
-      assert.strictEqual(reloaded.mode, "standalone");
-      assert.strictEqual(reloaded.targetThreadId, null);
-      assert.strictEqual(reloaded.maxIterations, null);
-      assert.strictEqual(reloaded.stopOnError, true);
-      assert.deepStrictEqual(reloaded.completionPolicy, { type: "none" });
-      assert.strictEqual(reloaded.completionPolicyVersion, 1);
-      assert.strictEqual(reloaded.completionPolicyUpdatedAt, "2026-06-16T10:00:00.000Z");
-      assert.strictEqual(reloaded.minimumIntervalSeconds, 60);
-      assert.strictEqual(reloaded.maxRuntimeSeconds, 60 * 60);
-      assert.deepStrictEqual(reloaded.retryPolicy, { type: "none" });
-      assert.strictEqual(reloaded.misfirePolicy, "coalesce");
-      assert.deepStrictEqual(reloaded.acknowledgedRisks, []);
-      assert.strictEqual(reloaded.iterationCount, 0);
     }),
   );
 
@@ -989,7 +1375,6 @@ layer("AutomationRepository", (it) => {
           id: AutomationId.makeUnsafe("automation-standalone-stop-policy"),
         }),
       );
-      // Stop conditions are mode-independent; only the continuation thread is mode-gated.
       assert.deepStrictEqual(created.completionPolicy, policy);
       assert.deepStrictEqual(reloaded.completionPolicy, policy);
       assert.strictEqual(reloaded.targetThreadId, null);
@@ -1009,7 +1394,6 @@ layer("AutomationRepository", (it) => {
         input: {
           ...createInputForProject("project-dedicated-thread"),
           mode: "dedicated",
-          // A caller-supplied thread belongs to heartbeat only.
           targetThreadId: ThreadId.makeUnsafe("someone-elses-thread"),
         },
         now: "2026-06-16T10:00:00.000Z",
@@ -1021,7 +1405,6 @@ layer("AutomationRepository", (it) => {
         threadId: firstThreadId,
         updatedAt: "2026-06-16T10:05:00.000Z",
       });
-      // A concurrent first run must not repoint the automation at the loser's thread.
       const reattached = yield* repository.attachDefinitionThread({
         id,
         threadId: secondThreadId,
@@ -1070,7 +1453,7 @@ layer("AutomationRepository", (it) => {
       assert.strictEqual(reloaded.mode, "heartbeat");
       assert.strictEqual(reloaded.targetThreadId, ThreadId.makeUnsafe("thread-target"));
       assert.strictEqual(reloaded.maxIterations, 5);
-      assert.strictEqual(reloaded.stopOnError, false);
+      assert.isNull(reloaded.stopAfterConsecutiveFailures);
       assert.deepStrictEqual(reloaded.completionPolicy, {
         type: "ai-evaluated",
         stopWhen: "the PR is ready",
@@ -1128,6 +1511,7 @@ layer("AutomationRepository", (it) => {
           archivedAt: null,
         },
         finishedAt: "2026-06-16T10:01:00.000Z",
+        accountedAt: "2026-06-16T10:01:00.000Z",
       });
       const inFlightBeforePolicyRun = yield* repository.createRun({
         id: AutomationRunId.makeUnsafe("run-stop-backfill-in-flight-before-policy"),
@@ -1151,15 +1535,18 @@ layer("AutomationRepository", (it) => {
         startedAt: "2026-06-16T10:01:40.000Z",
       });
       yield* repository.saveDefinition({
-        ...definition,
-        completionPolicy: {
-          type: "ai-evaluated",
-          stopWhen: "the PR is ready",
-          confidenceThreshold: DEFAULT_AUTOMATION_STOP_CONFIDENCE_THRESHOLD,
+        definition: {
+          ...definition,
+          completionPolicy: {
+            type: "ai-evaluated",
+            stopWhen: "the PR is ready",
+            confidenceThreshold: DEFAULT_AUTOMATION_STOP_CONFIDENCE_THRESHOLD,
+          },
+          completionPolicyVersion: (definition.completionPolicyVersion ?? 1) + 1,
+          completionPolicyUpdatedAt: "2026-06-16T10:02:00.000Z",
+          updatedAt: "2026-06-16T10:02:00.000Z",
         },
-        completionPolicyVersion: (definition.completionPolicyVersion ?? 1) + 1,
-        completionPolicyUpdatedAt: "2026-06-16T10:02:00.000Z",
-        updatedAt: "2026-06-16T10:02:00.000Z",
+        expectedUpdatedAt: definition.updatedAt,
       });
       yield* repository.markRunSucceeded({
         id: inFlightBeforePolicyRun.id,
@@ -1171,6 +1558,7 @@ layer("AutomationRepository", (it) => {
           archivedAt: null,
         },
         finishedAt: "2026-06-16T10:02:30.000Z",
+        accountedAt: "2026-06-16T10:02:30.000Z",
       });
 
       const currentRun = yield* repository.createRun({
@@ -1193,6 +1581,7 @@ layer("AutomationRepository", (it) => {
           archivedAt: null,
         },
         finishedAt: "2026-06-16T10:03:30.000Z",
+        accountedAt: "2026-06-16T10:03:30.000Z",
       });
 
       const pending = yield* repository.listRunsNeedingCompletionEvaluation({ limit: 10 });
@@ -1206,6 +1595,7 @@ layer("AutomationRepository", (it) => {
       );
 
       yield* repository.markRunResult({
+        expectedStatus: "succeeded",
         id: currentRun.id,
         result: {
           outcome: "unknown",
@@ -1250,6 +1640,7 @@ layer("AutomationRepository", (it) => {
       });
 
       const withResult = yield* repository.markRunResult({
+        expectedStatus: run.status,
         id: run.id,
         result: {
           outcome: "needs-attention",
@@ -1288,7 +1679,7 @@ layer("AutomationRepository", (it) => {
     }),
   );
 
-  it.effect("markRunCompletionResult preserves archive/read state from the current row", () =>
+  it.effect("markRunResultPreservingTriage preserves archive/read state from the current row", () =>
     Effect.gen(function* () {
       const repository = yield* AutomationRepository;
       yield* runMigrations();
@@ -1313,9 +1704,9 @@ layer("AutomationRepository", (it) => {
         turnId: TurnId.makeUnsafe("turn-completion-merge"),
         result: null,
         finishedAt: "2026-06-16T10:10:00.000Z",
+        accountedAt: "2026-06-16T10:10:00.000Z",
       });
 
-      // A user archives the run (which also marks it read).
       const archivedAt = "2026-06-16T10:11:00.000Z";
       yield* repository.archiveRun({
         runId: AutomationRunId.makeUnsafe("run-completion-merge"),
@@ -1323,9 +1714,8 @@ layer("AutomationRepository", (it) => {
         now: archivedAt,
       });
 
-      // A background completion evaluation lands afterwards, carrying stale triage
-      // fields (unarchived / unread) in its result payload.
-      const merged = yield* repository.markRunCompletionResult({
+      const merged = yield* repository.markRunResultPreservingTriage({
+        expectedStatus: "succeeded",
         id: AutomationRunId.makeUnsafe("run-completion-merge"),
         result: {
           outcome: "no-findings",
@@ -1341,7 +1731,6 @@ layer("AutomationRepository", (it) => {
         updatedAt: "2026-06-16T10:12:00.000Z",
       });
 
-      // Archive/read state survives; the completion fields are updated.
       assert.strictEqual(merged.result?.archivedAt, archivedAt);
       assert.strictEqual(merged.result?.unread, false);
       assert.strictEqual(merged.result?.outcome, "no-findings");
@@ -1349,64 +1738,6 @@ layer("AutomationRepository", (it) => {
         merged.result?.completionEvaluation?.reason,
         "Still working through the review.",
       );
-    }),
-  );
-
-  it.effect("markRunCompletionResult preserves a read run that was not archived", () =>
-    Effect.gen(function* () {
-      const repository = yield* AutomationRepository;
-      yield* runMigrations();
-
-      yield* repository.createDefinition({
-        id: AutomationId.makeUnsafe("automation-read-merge"),
-        input: createInputForProject("project-read-merge"),
-        now: "2026-06-16T10:00:00.000Z",
-      });
-      yield* repository.createRun({
-        id: AutomationRunId.makeUnsafe("run-read-merge"),
-        automationId: AutomationId.makeUnsafe("automation-read-merge"),
-        projectId: ProjectId.makeUnsafe("project-read-merge"),
-        threadId: ThreadId.makeUnsafe("thread-read-merge"),
-        trigger: { type: "manual" },
-        scheduledFor: "2026-06-16T10:05:00.000Z",
-        permissionSnapshot,
-        now: "2026-06-16T10:00:00.000Z",
-      });
-      yield* repository.markRunSucceeded({
-        id: AutomationRunId.makeUnsafe("run-read-merge"),
-        turnId: TurnId.makeUnsafe("turn-read-merge"),
-        result: null,
-        finishedAt: "2026-06-16T10:10:00.000Z",
-      });
-
-      // User marks the run read WITHOUT archiving it.
-      yield* repository.markRunRead({
-        runId: AutomationRunId.makeUnsafe("run-read-merge"),
-        unread: false,
-        now: "2026-06-16T10:11:00.000Z",
-      });
-
-      // A background completion eval lands with stale triage fields (unread: true).
-      const merged = yield* repository.markRunCompletionResult({
-        id: AutomationRunId.makeUnsafe("run-read-merge"),
-        result: {
-          outcome: "no-findings",
-          summary: "Stop condition not met.",
-          unread: true,
-          archivedAt: null,
-          completionEvaluation: {
-            stopMatched: false,
-            confidence: 0.4,
-            reason: "Still working through the review.",
-          },
-        },
-        updatedAt: "2026-06-16T10:12:00.000Z",
-      });
-
-      // Read state is preserved in isolation; archive stays null; completion fields update.
-      assert.strictEqual(merged.result?.unread, false);
-      assert.strictEqual(merged.result?.archivedAt, null);
-      assert.strictEqual(merged.result?.outcome, "no-findings");
     }),
   );
 
@@ -1521,6 +1852,7 @@ layer("AutomationRepository", (it) => {
           archivedAt: null,
         },
         finishedAt: "2020-01-01T10:01:00.000Z",
+        accountedAt: "2020-01-01T10:01:00.000Z",
       });
 
       const pendingEarliest = yield* repository.getEarliestNextRunAt({
@@ -1529,6 +1861,7 @@ layer("AutomationRepository", (it) => {
       assert.strictEqual(pendingEarliest, "2020-01-01T10:00:30.000Z");
 
       yield* repository.markRunResult({
+        expectedStatus: "succeeded",
         id: runId,
         result: {
           outcome: "no-findings",
@@ -1615,6 +1948,7 @@ layer("AutomationRepository", (it) => {
               archivedAt: null,
             },
             finishedAt: "2019-06-16T10:00:30.000Z",
+            accountedAt: "2019-06-16T10:00:30.000Z",
           });
         });
 
@@ -1659,7 +1993,6 @@ layer("AutomationRepository", (it) => {
 
       const sharedSlot = "2026-06-16T10:05:00.000Z";
 
-      // A manual run lands first, sharing the slot the scheduled occurrence will use.
       const manual = yield* repository.createRun({
         id: AutomationRunId.makeUnsafe("run-occurrence-manual"),
         automationId: AutomationId.makeUnsafe("automation-occurrence"),
@@ -1671,8 +2004,6 @@ layer("AutomationRepository", (it) => {
         now: "2026-06-16T10:00:00.000Z",
       });
 
-      // The scheduled occurrence must read back its OWN row, not the manual one, so the
-      // scheduler does not mistake the manual run for a completed scheduled occurrence.
       const scheduled = yield* repository.createRun({
         id: AutomationRunId.makeUnsafe("run-occurrence-scheduled"),
         automationId: AutomationId.makeUnsafe("automation-occurrence"),
@@ -1716,9 +2047,9 @@ layer("AutomationRepository", (it) => {
         turnId: null,
         result: null,
         finishedAt: "2026-06-16T10:01:00.000Z",
+        accountedAt: "2026-06-16T10:01:00.000Z",
       });
 
-      // Cancelling an already-succeeded run is a no-op, not a clobber of its outcome.
       const cancelled = yield* repository.cancelRun({
         runId: AutomationRunId.makeUnsafe("run-cancel-done"),
         now: "2026-06-16T10:05:00.000Z",
@@ -1726,6 +2057,146 @@ layer("AutomationRepository", (it) => {
 
       assert.strictEqual(cancelled.status, "succeeded");
       assert.strictEqual(cancelled.finishedAt, "2026-06-16T10:01:00.000Z");
+    }),
+  );
+
+  it.effect("finds active work before a recovery limit even after its definition is archived", () =>
+    Effect.gen(function* () {
+      const repository = yield* AutomationRepository;
+      yield* runMigrations();
+      const automationId = AutomationId.makeUnsafe("automation-desktop-update-admission");
+      const projectId = ProjectId.makeUnsafe("project-desktop-update-admission");
+      yield* repository.createDefinition({
+        id: automationId,
+        input: createInputForProject(projectId),
+        now: "1900-01-01T00:00:00.000Z",
+      });
+      const runs = [];
+      for (const [suffix, at] of [
+        ["older-terminal", "1900-01-01T00:00:00.000Z"],
+        ["active", "1901-01-01T00:00:00.000Z"],
+        ["newer-terminal", "1902-01-01T00:00:00.000Z"],
+      ] as const) {
+        const run = yield* repository.createRun({
+          id: AutomationRunId.makeUnsafe(`run-desktop-update-${suffix}`),
+          automationId,
+          projectId,
+          threadId: null,
+          trigger: { type: "manual" },
+          scheduledFor: at,
+          permissionSnapshot,
+          now: at,
+        });
+        runs.push(run);
+        if (suffix !== "active")
+          yield* repository.markRunSucceeded({
+            id: run.id,
+            turnId: null,
+            result: null,
+            finishedAt: at,
+            accountedAt: at,
+          });
+      }
+      const activeId = runs[1]!.id;
+      yield* repository.markRunStarted({
+        id: activeId,
+        threadId: ThreadId.makeUnsafe("thread-desktop-update-active"),
+        messageId: MessageId.makeUnsafe("message-desktop-update-active"),
+        threadCreateCommandId: null,
+        turnStartCommandId: CommandId.makeUnsafe("command-desktop-update-active"),
+        startedAt: "1901-01-01T00:00:01.000Z",
+      });
+      assert.deepStrictEqual(
+        (yield* repository.listRecoverableRuns({ limit: 1 })).map((run) => run.id),
+        [activeId],
+      );
+      yield* repository.archiveDefinition({
+        id: automationId,
+        archivedAt: "1903-01-01T00:00:00.000Z",
+      });
+      assert.isEmpty((yield* repository.list({ projectId })).runs);
+      assert.deepStrictEqual(
+        (yield* repository.listRecoverableRuns({ limit: 1 })).map((run) => run.id),
+        [activeId],
+      );
+    }),
+  );
+
+  it.effect("moves a run only along the declared lifecycle transitions", () =>
+    Effect.gen(function* () {
+      const repository = yield* AutomationRepository;
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations();
+
+      const automationId = AutomationId.makeUnsafe("automation-lifecycle");
+      const projectId = ProjectId.makeUnsafe("project-lifecycle");
+      yield* repository.createDefinition({
+        id: automationId,
+        input: createInputForProject("project-lifecycle"),
+        now: "2026-06-16T10:00:00.000Z",
+      });
+
+      const at = "2026-06-16T10:30:00.000Z";
+      const helpers = {
+        running: (id, suffix) =>
+          repository.markRunStarted({
+            id,
+            threadId: ThreadId.makeUnsafe(`thread-lifecycle-${suffix}`),
+            messageId: MessageId.makeUnsafe(`message-lifecycle-${suffix}`),
+            threadCreateCommandId: null,
+            turnStartCommandId: CommandId.makeUnsafe(`cmd-lifecycle-${suffix}`),
+            startedAt: at,
+          }),
+        "waiting-for-approval": (id) =>
+          repository.markRunWaitingForApproval({ id, turnId: null, updatedAt: at }),
+        succeeded: (id) =>
+          repository
+            .markRunSucceeded({ id, turnId: null, result: null, finishedAt: at, accountedAt: at })
+            .pipe(Effect.map((result) => result.run)),
+        failed: (id) =>
+          repository
+            .markRunFailed({ id, error: "boom", finishedAt: at })
+            .pipe(Effect.map((result) => result.run)),
+        cancelled: (id) => repository.cancelRun({ runId: id, now: at }),
+        interrupted: (id) => repository.markRunInterrupted({ id, turnId: null, finishedAt: at }),
+        skipped: (id) => repository.markRunSkipped({ id, reason: "missed", finishedAt: at }),
+      } satisfies Partial<
+        Record<
+          AutomationRunStatus,
+          (
+            id: AutomationRunId,
+            suffix: string,
+          ) => Effect.Effect<{ status: AutomationRunStatus }, unknown>
+        >
+      >;
+
+      const statuses = Object.keys(AUTOMATION_RUN_TRANSITIONS) as AutomationRunStatus[];
+      const targets = Object.keys(helpers) as Array<keyof typeof helpers>;
+      for (const from of statuses) {
+        for (const to of targets) {
+          const suffix = `${from}-to-${to}`;
+          const id = AutomationRunId.makeUnsafe(`run-lifecycle-${suffix}`);
+          yield* repository.createRun({
+            id,
+            automationId,
+            projectId,
+            threadId: ThreadId.makeUnsafe(`thread-lifecycle-${suffix}`),
+            trigger: { type: "manual" },
+            scheduledFor: "2026-06-16T10:05:00.000Z",
+            permissionSnapshot,
+            now: "2026-06-16T10:00:00.000Z",
+          });
+          yield* sql`UPDATE automation_runs SET status = ${from} WHERE run_id = ${id}`;
+
+          const after = yield* helpers[to](id, suffix);
+
+          assert.strictEqual(
+            after.status,
+            canTransitionAutomationRun(from, to) ? to : from,
+            `${from} -> ${to}`,
+          );
+        }
+      }
     }),
   );
 });

@@ -1,14 +1,11 @@
-// FILE: storageOriginMigration.ts
-// Purpose: Imports Synara browser state before renderer stores hydrate after a desktop origin move.
-
 import type { SynaraStorageSnapshot } from "@synara/contracts";
 
 const MAX_SNAPSHOT_ENTRIES = 2_048;
-const MAX_SNAPSHOT_KEY_LENGTH = 512;
+export const MAX_SNAPSHOT_KEY_LENGTH = 512;
 const MAX_SNAPSHOT_VALUE_LENGTH = 16 * 1024 * 1024;
 const MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024;
 
-function isCanonicalStorageKey(key: string): boolean {
+export function isCanonicalStorageKey(key: string): boolean {
   return key.startsWith("synara:") || key.startsWith("synara.");
 }
 
@@ -63,9 +60,7 @@ export function bootstrapSynaraStorageOriginMigration(): void {
     if (snapshot && importSynaraStorageSnapshot(snapshot)) {
       void bridge.acknowledgeSnapshot().catch(() => undefined);
     }
-  } catch {
-    // Keep the snapshot for a later retry if preload or storage is unavailable.
-  }
+  } catch {}
 }
 
 bootstrapSynaraStorageOriginMigration();

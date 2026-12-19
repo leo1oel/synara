@@ -1,7 +1,4 @@
-// FILE: splitViewStore.ts
-// Purpose: Persists split chat surfaces as a recursive pane tree (depth-cap 2 = up to 2x2 grid).
-// Layer: UI state store
-// Exports: pane/split types, tree-aware selectors, and id-based mutation helpers used by sidebar and route surfaces
+import { executionStorage } from "./lib/hosts/executionStorage";
 
 import { type ProjectId, type ThreadId, type TurnId } from "@synara/contracts";
 import { create } from "zustand";
@@ -25,7 +22,6 @@ import {
 export type SplitViewId = string;
 export type PaneId = string;
 export type SplitDirection = "horizontal" | "vertical";
-// "first" maps to the top/left side of a split; "second" maps to the bottom/right side.
 export type SplitDropSide = "first" | "second";
 
 export interface SplitViewPanePanelState {
@@ -47,7 +43,6 @@ export interface SplitNode {
   kind: "split";
   id: PaneId;
   direction: SplitDirection;
-  // first = left (horizontal) | top (vertical); second = right | bottom.
   first: Pane;
   second: Pane;
   ratio: number;
@@ -112,10 +107,7 @@ interface SplitViewStore {
   setHasHydrated: (hasHydrated: boolean) => void;
 }
 
-// Keep the v1 suffix stable while using the Synara namespace; legacy
-// `synara:*` and `synara:*` keys are copied over by
-// `storageKeyMigration` before this store hydrates, so older payloads still
-// flow through the v1 -> v2 schema migration below.
+// Legacy keys are copied over by storageKeyMigration before this store hydrates, so older payloads still go through the v1 to v2 migration.
 const SPLIT_VIEW_STORAGE_KEY = "synara:split-view-state:v1";
 const SPLIT_VIEW_STORAGE_VERSION = 2;
 const DEFAULT_RATIO = 0.5;
@@ -294,7 +286,6 @@ function updateSplitView(
   };
 }
 
-// Re-anchor only to threads that are not already the source of another split view.
 function resolveNextSourceThreadId(input: {
   root: Pane;
   splitViewId: SplitViewId;
@@ -310,10 +301,6 @@ function resolveNextSourceThreadId(input: {
   return null;
 }
 
-// --- selectors ---
-
-// Returns the threadId of the focused leaf, falling back to the first non-empty leaf when the
-// focused pane is empty (so the UI never shows an "empty" thread when something is open elsewhere).
 export function resolveSplitViewFocusedThreadId(splitView: SplitView): ThreadId | null {
   const focused = findLeafPaneById(splitView.root, splitView.focusedPaneId);
   if (focused?.threadId) {
@@ -325,7 +312,6 @@ export function resolveSplitViewFocusedThreadId(splitView: SplitView): ThreadId 
   return null;
 }
 
-// Strict variant: returns the focused leaf's threadId without any fallback (used for routing handoff).
 export function resolveSplitViewFocusedPaneThreadId(splitView: SplitView): ThreadId | null {
   return findLeafPaneById(splitView.root, splitView.focusedPaneId)?.threadId ?? null;
 }
@@ -352,38 +338,6 @@ export function selectSplitView(splitViewId: SplitViewId | null) {
   return (store: SplitViewStore) =>
     splitViewId ? (store.splitViewsById[splitViewId] ?? null) : null;
 }
-
-// Deterministic membership lookup: restore only if a thread has one clear split,
-// or if it is the source thread of one split. Ambiguous non-source membership
-// falls back to single-chat instead of guessing by recency.
-export function resolvePreferredSplitViewIdForThread(input: {
-  splitViewsById: Record<SplitViewId, SplitView | undefined>;
-  splitViewIdBySourceThreadId: Record<string, SplitViewId | undefined>;
-  threadId: ThreadId | null;
-}): SplitViewId | null {
-  if (!input.threadId) {
-    return null;
-  }
-
-  const matchingSplitViews = Object.values(input.splitViewsById)
-    .filter((splitView): splitView is SplitView => splitView !== undefined)
-    .filter((splitView) =>
-      collectLeaves(splitView.root).some((leaf) => leaf.threadId === input.threadId),
-    );
-
-  const sourceSplitViewId = input.splitViewIdBySourceThreadId[input.threadId] ?? null;
-  if (
-    sourceSplitViewId &&
-    matchingSplitViews.some((splitView) => splitView.id === sourceSplitViewId)
-  ) {
-    return sourceSplitViewId;
-  }
-
-  const onlyMatchingSplitView = matchingSplitViews.length === 1 ? matchingSplitViews[0] : null;
-  return onlyMatchingSplitView?.id ?? null;
-}
-
-// --- store ---
 
 export const useSplitViewStore = create<SplitViewStore>()(
   persist(
@@ -741,7 +695,7 @@ export const useSplitViewStore = create<SplitViewStore>()(
     {
       name: SPLIT_VIEW_STORAGE_KEY,
       version: SPLIT_VIEW_STORAGE_VERSION,
-      storage: createJSONStorage(() => localStorage),
+      storage: createJSONStorage(() => executionStorage),
       partialize: (state) => ({
         splitViewsById: state.splitViewsById,
         splitViewIdBySourceThreadId: state.splitViewIdBySourceThreadId,
@@ -756,8 +710,6 @@ export const useSplitViewStore = create<SplitViewStore>()(
           state?.setHasHydrated(true);
         };
       },
-      // Pre-v2 storage used a flat left/right pane shape. We migrate any persisted state to the
-      // tree shape; if migration cannot recover anything, we silently drop it instead of crashing.
       migrate: (persistedState, version) => {
         if (version >= SPLIT_VIEW_STORAGE_VERSION) {
           return persistedState as SplitViewStoreState;

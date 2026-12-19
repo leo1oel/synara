@@ -1,23 +1,21 @@
-/**
- * GitHubCli - Effect service contract for `gh` process interactions.
- *
- * Provides thin command execution helpers used by Git workflow orchestration.
- *
- * @module GitHubCli
- */
 import { ServiceMap } from "effect";
 import type { Effect } from "effect";
 import type {
+  GitHubInboxState,
+  GitHubInboxSort,
+  GitHubIssueState,
+  GitHubIssueStateReason,
   GitPullRequestCheck,
   GitPullRequestComment,
   PullRequestActor,
   PullRequestCheck,
   PullRequestComment,
   PullRequestCommit,
-  PullRequestInvolvement,
   PullRequestLabel,
   PullRequestMergeCapabilities,
   PullRequestMergeMethod,
+  PullRequestStack,
+  PullRequestStackSummary,
   PullRequestState,
 } from "@synara/contracts";
 
@@ -29,8 +27,8 @@ import type { GitHubCliError } from "../Errors.ts";
  * {@link GitHubPullRequestSummary} — one source so call sites and tests cannot drift.
  *
  * Note: `mergeable` is computed lazily by GitHub (it answers UNKNOWN while recomputing),
- * so list calls may pay a small extra API cost for it. The remote-status cache bounds
- * that cost; if status polling ever feels slow, this field is the first suspect.
+ * so list calls may pay a small extra API cost for it. The branch-PR cache bounds
+ * that cost; local git status is served independently of this lookup.
  */
 export const PULL_REQUEST_SUMMARY_JSON_FIELDS =
   "number,title,url,baseRefName,headRefName,state,mergedAt,isDraft,mergeable,additions,deletions,changedFiles,isCrossRepository,headRepository,headRepositoryOwner,updatedAt";
@@ -50,7 +48,6 @@ export interface GitHubPullRequestSummary {
   readonly isCrossRepository?: boolean;
   readonly headRepositoryNameWithOwner?: string | null;
   readonly headRepositoryOwnerLogin?: string | null;
-  /** ISO timestamp of the last PR update; used to rank multiple PRs for one branch. */
   readonly updatedAt?: string | null;
 }
 
@@ -82,12 +79,77 @@ export interface GitHubPullRequestListItem {
   readonly reviewRequestLogins: ReadonlyArray<string>;
   readonly labels: ReadonlyArray<PullRequestLabel>;
   readonly mergeability: "mergeable" | "conflicting" | "unknown";
+  readonly stack: PullRequestStackSummary | null;
 }
 
-/** Internal list result retaining the raw array cardinality before malformed entries are dropped. */
-export interface GitHubPullRequestListBatch {
-  readonly entries: ReadonlyArray<GitHubPullRequestListItem>;
-  readonly rawCount: number;
+export interface GitHubInboxPullRequest extends GitHubPullRequestListItem {
+  readonly commentCount: number;
+  readonly assignees: ReadonlyArray<PullRequestActor>;
+  /** The head commit's combined check state; null without checks. */
+  readonly checksState?: "pending" | "success" | "failure" | null;
+}
+
+export interface GitHubInboxIssue {
+  readonly number: number;
+  readonly title: string;
+  readonly url: string;
+  readonly author: PullRequestActor | null;
+  readonly state: GitHubIssueState;
+  readonly stateReason: GitHubIssueStateReason | null;
+  readonly labels: ReadonlyArray<PullRequestLabel>;
+  readonly assignees: ReadonlyArray<PullRequestActor>;
+  readonly commentCount: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly closedAt: string | null;
+}
+
+export type GitHubInboxRemoteItem =
+  | { readonly kind: "pullRequest"; readonly item: GitHubInboxPullRequest }
+  | { readonly kind: "issue"; readonly item: GitHubInboxIssue };
+
+export interface GitHubGraphQlRateLimit {
+  readonly cost: number;
+  readonly remaining: number;
+  readonly resetAt: string;
+}
+
+export interface GitHubRepositoryInboxSnapshot {
+  readonly viewer: string;
+  readonly pullRequests: ReadonlyArray<GitHubInboxPullRequest>;
+  readonly issues: ReadonlyArray<GitHubInboxIssue>;
+  readonly truncatedPullRequests: boolean;
+  readonly truncatedIssues: boolean;
+  readonly totalPullRequests: number;
+  readonly totalIssues: number;
+  readonly involvedNumbers: ReadonlyArray<number>;
+  readonly reviewRequestedNumbers: ReadonlyArray<number>;
+  readonly reviewRequestedCount: number;
+  readonly rateLimit: GitHubGraphQlRateLimit | null;
+}
+
+export type GitHubRepositoryInboxLists = Omit<GitHubRepositoryInboxSnapshot, "involvedNumbers">;
+
+export interface GitHubRepositoryInboxInvolvement {
+  readonly items: ReadonlyArray<GitHubInboxRemoteItem>;
+  readonly involvedNumbers: ReadonlyArray<number>;
+  readonly totalCount?: number;
+  readonly nextCursor?: string | null;
+  readonly rateLimit: GitHubGraphQlRateLimit | null;
+}
+
+export type GitHubRepositoryChangeProbe =
+  | { readonly changed: false }
+  | { readonly changed: true; readonly etag: string | null };
+
+export type GitHubRepositoryInboxLookup =
+  | { readonly _tag: "found"; readonly item: GitHubInboxRemoteItem }
+  | { readonly _tag: "not-found" };
+
+export interface GitHubIssueDetailData extends GitHubInboxIssue {
+  readonly body: string;
+  readonly comments: ReadonlyArray<PullRequestComment>;
+  readonly commentsTruncated: boolean;
 }
 
 export interface GitHubPullRequestDetailData {
@@ -119,20 +181,18 @@ export interface GitHubPullRequestDetailData {
   readonly commits: ReadonlyArray<PullRequestCommit>;
 }
 
-/**
- * GitHubCliShape - Service API for executing GitHub CLI commands.
- */
 export interface GitHubCliShape {
-  /**
-   * Execute a GitHub CLI command and return full process output.
-   */
+  readonly withRead: <A, E, R>(
+    effect: Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E | GitHubCliError, R>;
+
   readonly execute: (input: {
     readonly cwd: string;
     readonly args: ReadonlyArray<string>;
     readonly timeoutMs?: number;
     readonly maxBufferBytes?: number;
     readonly outputMode?: "error" | "truncate";
-    /** Piped to the child's stdin — for payloads that must never appear in argv. */
+    readonly allowNonZeroExit?: boolean;
     readonly stdin?: string;
     readonly env?: NodeJS.ProcessEnv;
     readonly onStdoutChunk?: (chunk: string) => void;
@@ -143,42 +203,58 @@ export interface GitHubCliShape {
     readonly cwd: string;
   }) => Effect.Effect<string, GitHubCliError>;
 
-  readonly listRepositoryPullRequests: (input: {
+  readonly listRepositoryInbox: (input: {
     readonly cwd: string;
     readonly repository: string;
-    readonly state: PullRequestState;
-    readonly involvement: PullRequestInvolvement;
-    readonly viewer: string;
-    readonly limit?: number;
-  }) => Effect.Effect<GitHubPullRequestListBatch, GitHubCliError>;
+    readonly state: GitHubInboxState;
+    readonly sort?: GitHubInboxSort;
+  }) => Effect.Effect<GitHubRepositoryInboxLists, GitHubCliError>;
 
-  /**
-   * Fetch one pull request in the list-item shape (`gh pr view --json <list fields>`).
-   * Used to restore pinned PRs that fall outside the capped list results.
-   */
-  readonly getPullRequestListItem: (input: {
+  readonly listRepositoryInboxInvolvement: (input: {
+    readonly cwd: string;
+    readonly repository: string;
+    readonly state: GitHubInboxState;
+    readonly sort?: GitHubInboxSort;
+    readonly exactInvolvement?: "authored" | "reviewRequested";
+    readonly cursor?: string;
+  }) => Effect.Effect<GitHubRepositoryInboxInvolvement, GitHubCliError>;
+
+  readonly probeRepositoryInboxChanges: (input: {
+    readonly cwd: string;
+    readonly repository: string;
+    readonly etag: string | null;
+  }) => Effect.Effect<GitHubRepositoryChangeProbe, GitHubCliError>;
+
+  readonly getRepositoryInboxItems: (input: {
+    readonly cwd: string;
+    readonly repository: string;
+    readonly numbers: ReadonlyArray<number>;
+  }) => Effect.Effect<ReadonlyMap<number, GitHubRepositoryInboxLookup>, GitHubCliError>;
+
+  readonly getIssueDetail: (input: {
     readonly cwd: string;
     readonly repository: string;
     readonly number: number;
-  }) => Effect.Effect<GitHubPullRequestListItem, GitHubCliError>;
+  }) => Effect.Effect<GitHubIssueDetailData, GitHubCliError>;
 
-  /**
-   * List open PR numbers for which GitHub's review-requested search matches the viewer. Unlike
-   * `pr view` reviewRequests, this authoritative search includes requests to teams the viewer
-   * belongs to. Used sparingly to verify pinned PRs beyond the normal list cap.
-   */
-  readonly listReviewRequestedPullRequestNumbers: (input: {
+  readonly commentOnIssue: (input: {
     readonly cwd: string;
     readonly repository: string;
-    readonly viewer: string;
-    readonly limit?: number;
-  }) => Effect.Effect<ReadonlyArray<number>, GitHubCliError>;
+    readonly number: number;
+    readonly body: string;
+  }) => Effect.Effect<void, GitHubCliError>;
 
   readonly getPullRequestDetail: (input: {
     readonly cwd: string;
     readonly repository: string;
     readonly number: number;
   }) => Effect.Effect<GitHubPullRequestDetailData, GitHubCliError>;
+
+  readonly getPullRequestStack: (input: {
+    readonly cwd: string;
+    readonly repository: string;
+    readonly number: number;
+  }) => Effect.Effect<PullRequestStack | null, GitHubCliError>;
 
   readonly getRepositoryMergeCapabilities: (input: {
     readonly cwd: string;
@@ -195,13 +271,16 @@ export interface GitHubCliShape {
     readonly cwd: string;
     readonly repository: string;
     readonly number: number;
-    readonly action: "merge" | "ready" | "draft" | "close" | "reopen";
+    readonly action: "merge" | "ready" | "draft" | "close" | "reopen" | "approve";
     readonly mergeMethod?: PullRequestMergeMethod;
+  }) => Effect.Effect<{ readonly mergeOutcome: "merged" | "enqueued" | null }, GitHubCliError>;
+
+  readonly updatePullRequestBranch: (input: {
+    readonly cwd: string;
+    readonly repository: string;
+    readonly number: number;
   }) => Effect.Effect<void, GitHubCliError>;
 
-  /**
-   * Post an issue comment on a pull request as the authenticated gh user.
-   */
   readonly commentOnPullRequest: (input: {
     readonly cwd: string;
     readonly repository: string;
@@ -209,37 +288,31 @@ export interface GitHubCliShape {
     readonly body: string;
   }) => Effect.Effect<void, GitHubCliError>;
 
-  /**
-   * List open pull requests for a head branch.
-   */
+  readonly editPullRequestTitle: (input: {
+    readonly cwd: string;
+    readonly repository: string;
+    readonly number: number;
+    readonly title: string;
+  }) => Effect.Effect<void, GitHubCliError>;
+
   readonly listOpenPullRequests: (input: {
     readonly cwd: string;
     readonly headSelector: string;
     readonly limit?: number;
   }) => Effect.Effect<ReadonlyArray<GitHubPullRequestSummary>, GitHubCliError>;
 
-  /**
-   * List pull requests for a head branch in any state (open, closed, merged).
-   * Used to resolve the branch's most relevant PR when no open PR exists.
-   */
   readonly listPullRequests: (input: {
     readonly cwd: string;
     readonly headSelector: string;
     readonly limit?: number;
   }) => Effect.Effect<ReadonlyArray<GitHubPullRequestSummary>, GitHubCliError>;
 
-  /**
-   * Resolve a pull request by URL, number, or branch-ish identifier.
-   */
   readonly getPullRequest: (input: {
     readonly cwd: string;
     readonly reference: string;
+    readonly background?: boolean;
   }) => Effect.Effect<GitHubPullRequestSummary, GitHubCliError>;
 
-  /**
-   * Resolve a pull request together with its CI checks (check runs + commit statuses)
-   * in a single `gh pr view` call, so snapshot polling pays one process/API round trip.
-   */
   readonly getPullRequestWithChecks: (input: {
     readonly cwd: string;
     readonly reference: string;
@@ -247,15 +320,11 @@ export interface GitHubCliShape {
     {
       readonly summary: GitHubPullRequestSummary;
       readonly checks: ReadonlyArray<GitPullRequestCheck>;
+      readonly headSha: string | null;
     },
     GitHubCliError
   >;
 
-  /**
-   * List the root comments of unresolved review threads for a pull request.
-   * Owner/repo are passed explicitly (parsed from the PR URL) so fork checkouts whose
-   * remotes point at a different repository still query the repo that owns the PR.
-   */
   readonly getPullRequestReviewComments: (input: {
     readonly cwd: string;
     readonly host: string;
@@ -264,35 +333,24 @@ export interface GitHubCliShape {
     readonly number: number;
   }) => Effect.Effect<GitHubPullRequestReviewCommentsResult, GitHubCliError>;
 
-  /**
-   * Resolve clone URLs for a GitHub repository.
-   */
   readonly getRepositoryCloneUrls: (input: {
     readonly cwd: string;
     readonly repository: string;
   }) => Effect.Effect<GitHubRepositoryCloneUrls, GitHubCliError>;
 
-  /**
-   * Create a pull request from branch context and body file.
-   */
   readonly createPullRequest: (input: {
     readonly cwd: string;
     readonly baseBranch: string;
     readonly headSelector: string;
     readonly title: string;
     readonly bodyFile: string;
+    readonly draft?: boolean;
   }) => Effect.Effect<void, GitHubCliError>;
 
-  /**
-   * Resolve repository default branch through GitHub metadata.
-   */
   readonly getDefaultBranch: (input: {
     readonly cwd: string;
   }) => Effect.Effect<string | null, GitHubCliError>;
 
-  /**
-   * Checkout a pull request into the current repository worktree.
-   */
   readonly checkoutPullRequest: (input: {
     readonly cwd: string;
     readonly reference: string;
@@ -300,9 +358,6 @@ export interface GitHubCliShape {
   }) => Effect.Effect<void, GitHubCliError>;
 }
 
-/**
- * GitHubCli - Service tag for GitHub CLI process execution.
- */
 export class GitHubCli extends ServiceMap.Service<GitHubCli, GitHubCliShape>()(
   "synara/git/Services/GitHubCli",
 ) {}

@@ -1,12 +1,10 @@
-// FILE: canary.ts
-// Purpose: Maintains and launches an isolated, frozen Synara Canary checkout.
-// Layer: Local developer tooling
-
 import { spawn, spawnSync } from "node:child_process";
+import * as Crypto from "node:crypto";
 import * as FS from "node:fs";
 import * as OS from "node:os";
 import * as Path from "node:path";
 import { fileURLToPath } from "node:url";
+import { WINDOWS_CMD_SHIM_SHELL } from "./lib/windows-cmd-shim.ts";
 
 export type CanaryCommand = "setup" | "update" | "start" | "stop" | "status" | "rollback";
 
@@ -84,27 +82,26 @@ export function resolveCanaryRef(input: ParsedCanaryArgs, trackedRef: string | n
 }
 
 export function canaryCloneArgs(originUrl: string, source: string): ReadonlyArray<string> {
-  // The cleanliness guard runs immediately after cloning. A --no-checkout clone
-  // reports every tracked file as deleted, so it is indistinguishable from a
-  // user-modified managed checkout at that point.
+  // The cleanliness guard runs right after cloning, and a --no-checkout clone looks like a user-modified checkout.
   return ["clone", "--", originUrl, source];
 }
 
-export function canaryStartArgs(): ReadonlyArray<string> {
-  // Invoke the desktop launcher directly. `bun run --cwd apps/desktop start`
-  // adds a short-lived package-script process in front of the launcher, so the
-  // PID persisted by Canary goes stale while Electron is still running. The
-  // direct launcher remains alive for Electron's lifetime and also preserves
-  // Canary's flavor, home, updater policy, and commit identity.
+function canaryStartArgs(): ReadonlyArray<string> {
+  // Run the launcher directly: `bun run` adds a short-lived wrapper process, so the PID Canary persists goes stale.
   return ["apps/desktop/scripts/start-electron.mjs"];
 }
 
-function run(command: string, args: ReadonlyArray<string>, cwd: string): void {
+function run(
+  command: string,
+  args: ReadonlyArray<string>,
+  cwd: string,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
   const result = spawnSync(command, [...args], {
     cwd,
-    env: process.env,
+    env,
     stdio: "inherit",
-    shell: process.platform === "win32",
+    shell: WINDOWS_CMD_SHIM_SHELL,
   });
   if (result.error) throw result.error;
   if (result.status !== 0) {
@@ -117,7 +114,7 @@ function capture(command: string, args: ReadonlyArray<string>, cwd: string): str
     cwd,
     env: process.env,
     encoding: "utf8",
-    shell: process.platform === "win32",
+    shell: WINDOWS_CMD_SHIM_SHELL,
   });
   if (result.error) throw result.error;
   if (result.status !== 0) {
@@ -172,7 +169,23 @@ function isRunning(pid: number): boolean {
   }
 }
 
+function escapeExtendedRegex(value: string): string {
+  return value.replace(/[\\^$.*+?()[\]{}|]/gu, "\\$&");
+}
+
+/** macOS LaunchServices parents the app to launchd in its own process group, so match its main process by executable path. */
+export function canaryAppCommandPattern(source: string): string {
+  const desktop = Path.join(source, "apps/desktop");
+  const runtime = escapeExtendedRegex(Path.join(desktop, ".electron-runtime"));
+  const main = escapeExtendedRegex(Path.join(desktop, "dist-electron/main.js"));
+  return `^${runtime}/[^/]+\\.app/Contents/MacOS/Electron ${main}( |$)`;
+}
+
 function stopCanary(paths: CanaryPaths): void {
+  if (process.platform === "darwin" && FS.existsSync(paths.source)) {
+    const pattern = canaryAppCommandPattern(FS.realpathSync(paths.source));
+    spawnSync("pkill", ["-TERM", "-f", "--", pattern], { stdio: "ignore" });
+  }
   const pid = readPid(paths);
   if (pid === null || !isRunning(pid)) {
     FS.rmSync(paths.pid, { force: true });
@@ -226,9 +239,113 @@ function checkout(paths: CanaryPaths, commit: string): void {
   run("git", ["checkout", "--detach", "--force", commit], paths.source);
 }
 
+function readJsonFile(path: string): Record<string, unknown> | null {
+  try {
+    return JSON.parse(FS.readFileSync(path, "utf8")) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+const RUSTUP_DIST_URL = "https://static.rust-lang.org/rustup/dist";
+const CURL_HTTPS_ARGS = [
+  "--fail",
+  "--silent",
+  "--show-error",
+  "--location",
+  "--proto",
+  "=https",
+  "--tlsv1.2",
+] as const;
+
+function canaryRustEnvironment(paths: CanaryPaths): NodeJS.ProcessEnv {
+  const rustDirectory = Path.join(Path.dirname(paths.source), "rust");
+  const cargoHome = Path.join(rustDirectory, "cargo");
+  return {
+    ...process.env,
+    RUSTUP_HOME: Path.join(rustDirectory, "rustup"),
+    CARGO_HOME: cargoHome,
+    CARGO_TARGET_DIR: Path.join(rustDirectory, "target"),
+    PATH: `${Path.join(cargoHome, "bin")}${Path.delimiter}${process.env.PATH ?? ""}`,
+  };
+}
+
+function ensureCanaryRustToolchain(rustVersion: string, env: NodeJS.ProcessEnv): void {
+  const probe = spawnSync("rustc", ["--version"], { env, encoding: "utf8" });
+  if (probe.status === 0 && probe.stdout.startsWith(`rustc ${rustVersion} `)) return;
+  const cargoBin = Path.join(String(env.CARGO_HOME), "bin");
+  if (!FS.existsSync(Path.join(cargoBin, "rustup"))) {
+    const target = process.arch === "arm64" ? "aarch64-apple-darwin" : "x86_64-apple-darwin";
+    // rustup-init is a multicall binary that dispatches on its own file name, so keep that exact name in a private directory.
+    const installerDirectory = FS.mkdtempSync(Path.join(OS.tmpdir(), "synara-canary-rustup-"));
+    const installer = Path.join(installerDirectory, "rustup-init");
+    try {
+      console.log(`[canary] Installing Canary's own Rust ${rustVersion} toolchain...`);
+      run(
+        "curl",
+        [...CURL_HTTPS_ARGS, "--output", installer, `${RUSTUP_DIST_URL}/${target}/rustup-init`],
+        OS.tmpdir(),
+      );
+      const expected = capture(
+        "curl",
+        [...CURL_HTTPS_ARGS, `${RUSTUP_DIST_URL}/${target}/rustup-init.sha256`],
+        OS.tmpdir(),
+      ).split(/\s+/u)[0];
+      const actual = Crypto.createHash("sha256").update(FS.readFileSync(installer)).digest("hex");
+      if (actual !== expected) throw new Error("rustup-init checksum mismatch.");
+      FS.chmodSync(installer, 0o755);
+      run(
+        installer,
+        ["-y", "--no-modify-path", "--profile", "minimal", "--default-toolchain", rustVersion],
+        OS.tmpdir(),
+        env,
+      );
+    } finally {
+      FS.rmSync(installerDirectory, { recursive: true, force: true });
+    }
+    return;
+  }
+  run("rustup", ["toolchain", "install", rustVersion, "--profile", "minimal"], OS.tmpdir(), env);
+  run("rustup", ["default", rustVersion], OS.tmpdir(), env);
+}
+
+function provisionComputerDriver(paths: CanaryPaths): void {
+  if (process.platform !== "darwin") return;
+  const driverDirectory = Path.join(paths.source, "apps/desktop/resources/cua-driver");
+  const release = readJsonFile(
+    Path.join(paths.source, "packages/shared/src/cuaDriverRelease.json"),
+  );
+  const provenance = readJsonFile(Path.join(driverDirectory, "provenance.json"));
+  if (
+    release &&
+    provenance &&
+    FS.existsSync(Path.join(driverDirectory, "cua-driver")) &&
+    provenance.source === release.source &&
+    provenance.nativeRevision === release.nativeRevision
+  ) {
+    return;
+  }
+  try {
+    if (typeof release?.rustVersion !== "string") {
+      throw new Error("cuaDriverRelease.json does not pin a Rust version.");
+    }
+    const env = canaryRustEnvironment(paths);
+    ensureCanaryRustToolchain(release.rustVersion, env);
+    console.log("[canary] Compiling the Computer driver; the first build takes a few minutes...");
+    run("node", ["apps/desktop/scripts/provision-cua-driver.mjs"], paths.source, env);
+  } catch (error) {
+    console.warn(
+      `[canary] Computer use is unavailable in this build: the Cua driver could not be provisioned (${
+        error instanceof Error ? error.message : String(error)
+      }). Run canary:update again to retry.`,
+    );
+  }
+}
+
 function build(paths: CanaryPaths): void {
   run("bun", ["install", "--frozen-lockfile"], paths.source);
   run("bun", ["run", "build:desktop"], paths.source);
+  provisionComputerDriver(paths);
   run("bun", ["run", "release:smoke"], paths.source);
 }
 
@@ -274,7 +391,7 @@ function startCanary(paths: CanaryPaths): void {
       env,
       detached: true,
       stdio: ["ignore", logDescriptor, logDescriptor],
-      shell: process.platform === "win32",
+      shell: WINDOWS_CMD_SHIM_SHELL,
     });
     if (child.pid === undefined) {
       throw new Error("Synara Canary failed to return a process id.");

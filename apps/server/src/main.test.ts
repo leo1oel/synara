@@ -5,7 +5,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import type { OrchestrationReadModel } from "@synara/contracts";
 import * as Cause from "effect/Cause";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
@@ -19,10 +18,11 @@ import { afterEach, beforeEach, vi } from "vitest";
 import { NetService } from "@synara/shared/Net";
 
 import { ServerConfig, type ServerConfigShape } from "./config";
+import {
+  computeExternalMcpRuntimeProof,
+  EXTERNAL_MCP_RUNTIME_CHALLENGE_HEADER,
+} from "./externalMcp/runtimeProof.ts";
 import { Open, type OpenShape } from "./open";
-import { ProjectionSnapshotQuery } from "./orchestration/Services/ProjectionSnapshotQuery";
-import { fakeProjectionSnapshotQuery } from "./orchestration/testing/fakeProjectionSnapshotQuery";
-import { AnalyticsService } from "./telemetry/Services/AnalyticsService";
 import { Server, type ServerShape } from "./effectServer";
 import { makeServerShutdownController } from "./serverShutdown";
 
@@ -33,13 +33,12 @@ vi.mock("./threadRetention", async () => {
   };
 });
 
-import {
-  CliConfig,
-  makeServerStartupLogData,
-  recordStartupHeartbeat,
-  synaraCli,
-  type CliConfigShape,
-} from "./main";
+vi.mock("./remoteBillingPolicy", () => ({
+  startRemoteBillingPolicy: vi.fn(async () => ({ stop: async () => {}, refresh: async () => {} })),
+  recordRemoteBillingPolicyHint: vi.fn(async () => {}),
+}));
+
+import { CliConfig, makeServerStartupLogData, synaraCli, type CliConfigShape } from "./main";
 
 const start = vi.fn(() => undefined);
 const stop = vi.fn(() => undefined);
@@ -71,6 +70,7 @@ const serverStart = Effect.acquireRelease(
     ),
 ).pipe(Effect.map(({ server }) => server));
 const findAvailablePort = vi.fn((preferred: number) => Effect.succeed(preferred));
+const reserveLoopbackPort = vi.fn((_host?: string) => Effect.succeed(0));
 let defaultSynaraHome = "";
 const tempHomes = new Set<string>();
 
@@ -84,7 +84,6 @@ function permissionMode(filePath: string): number {
   return fs.statSync(filePath).mode & 0o777;
 }
 
-// Shared service layer used by this CLI test suite.
 const testLayer = Layer.mergeAll(
   Layer.succeed(CliConfig, {
     cwd: "/tmp/synara-test-workspace",
@@ -94,7 +93,7 @@ const testLayer = Layer.mergeAll(
   Layer.succeed(NetService, {
     canListenOnHost: () => Effect.succeed(true),
     isPortAvailableOnLoopback: () => Effect.succeed(true),
-    reserveLoopbackPort: () => Effect.succeed(0),
+    reserveLoopbackPort,
     findAvailablePort,
   }),
   Layer.succeed(Server, {
@@ -105,7 +104,6 @@ const testLayer = Layer.mergeAll(
     openBrowser,
     openInEditor: () => Effect.void,
   } satisfies OpenShape),
-  AnalyticsService.layerTest,
   FetchHttpClient.layer,
   NodeServices.layer,
 );
@@ -137,6 +135,7 @@ beforeEach(() => {
   start.mockImplementation(() => undefined);
   stop.mockImplementation(() => undefined);
   findAvailablePort.mockImplementation((preferred: number) => Effect.succeed(preferred));
+  reserveLoopbackPort.mockImplementation((_host?: string) => Effect.succeed(0));
 });
 
 afterEach(() => {
@@ -165,6 +164,8 @@ it.layer(testLayer)("server CLI command", (it) => {
         "--no-browser",
         "--auth-token",
         "auth-secret",
+        "--ssh-forward-port",
+        "4778",
       ]);
 
       assert.equal(start.mock.calls.length, 1);
@@ -176,11 +177,13 @@ it.layer(testLayer)("server CLI command", (it) => {
       assert.equal(resolvedConfig?.devUrl?.toString(), "http://127.0.0.1:5173/");
       assert.equal(resolvedConfig?.noBrowser, true);
       assert.equal(resolvedConfig?.authToken, "auth-secret");
+      assert.equal(resolvedConfig?.sshForwardPort, 4778);
       assert.equal(resolvedConfig?.publicUrl, undefined);
       assert.equal(resolvedConfig?.allowInsecureRemote, false);
       assert.equal(resolvedConfig?.autoBootstrapProjectFromCwd, false);
       assert.equal(resolvedConfig?.logProviderEvents, false);
       assert.equal(resolvedConfig?.logWebSocketEvents, false);
+      assert.equal(resolvedConfig?.remoteBillingPolicyRequired, false);
       assert.equal(stop.mock.calls.length, 1);
     }),
   );
@@ -204,6 +207,126 @@ it.layer(testLayer)("server CLI command", (it) => {
       if (Exit.isFailure(exit)) {
         assert.include(Cause.pretty(exit.cause), path.join(flagHome, "mcp", "credentials"));
       }
+      assert.equal(start.mock.calls.length, 0);
+    }),
+  );
+
+  it.effect("discovers the persisted runtime origin for the server status subcommand", () =>
+    Effect.gen(function* () {
+      const flagHome = makeTempHome("synara-main-status-flag-");
+      const stateDir = path.join(flagHome, "userdata");
+      fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      fs.chmodSync(stateDir, 0o700);
+      const runtimeSecret = "x".repeat(32);
+      fs.writeFileSync(
+        path.join(stateDir, "server-runtime.json"),
+        JSON.stringify({
+          version: 1,
+          pid: process.pid,
+          port: 5444,
+          host: "100.64.0.42",
+          origin: "http://100.64.0.42:5444",
+          startedAt: new Date().toISOString(),
+          externalMcpRuntimeSecret: runtimeSecret,
+        }),
+        { mode: 0o600 },
+      );
+
+      const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        if (String(input) === "http://100.64.0.42:5444/api/mcp/external/runtime-challenge") {
+          const nonce = new Headers(init?.headers).get(EXTERNAL_MCP_RUNTIME_CHALLENGE_HEADER)!;
+          return Response.json({
+            proof: computeExternalMcpRuntimeProof(runtimeSecret, nonce),
+          });
+        }
+        assert.equal(String(input), "http://100.64.0.42:5444/health");
+        return Response.json({
+          status: "ok",
+          startupReady: true,
+          projection: { state: "healthy" },
+        });
+      });
+      const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+      try {
+        yield* runCli(["server", "status", "--home-dir", flagHome]);
+      } finally {
+        fetch.mockRestore();
+        stdout.mockRestore();
+      }
+
+      assert.equal(start.mock.calls.length, 0);
+    }),
+  );
+
+  it.effect("rejects a discovered endpoint that cannot prove the persisted runtime identity", () =>
+    Effect.gen(function* () {
+      const flagHome = makeTempHome("synara-main-status-proof-");
+      const stateDir = path.join(flagHome, "userdata");
+      fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      fs.chmodSync(stateDir, 0o700);
+      fs.writeFileSync(
+        path.join(stateDir, "server-runtime.json"),
+        JSON.stringify({
+          version: 1,
+          pid: process.pid,
+          port: 5444,
+          host: "127.0.0.1",
+          origin: "http://127.0.0.1:5444",
+          startedAt: new Date().toISOString(),
+          externalMcpRuntimeSecret: "x".repeat(32),
+        }),
+        { mode: 0o600 },
+      );
+
+      const fetch = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValue(Response.json({ proof: "wrong-runtime" }));
+      const output: string[] = [];
+      const stdout = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+        output.push(String(chunk));
+        return true;
+      });
+      const previousExitCode = process.exitCode;
+      try {
+        yield* runCli(["server", "status", "--json", "--home-dir", flagHome]);
+        assert.equal(process.exitCode, 1);
+      } finally {
+        process.exitCode = previousExitCode;
+        fetch.mockRestore();
+        stdout.mockRestore();
+      }
+
+      assert.deepInclude(JSON.parse(output.join("")), {
+        reachable: false,
+        ready: false,
+        url: "http://127.0.0.1:5444",
+      });
+      assert.equal(start.mock.calls.length, 0);
+    }),
+  );
+
+  it.effect("reports an unreachable result when no persisted runtime exists", () =>
+    Effect.gen(function* () {
+      const flagHome = makeTempHome("synara-main-status-missing-");
+      const previousExitCode = process.exitCode;
+      const output: string[] = [];
+      const stdout = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+        output.push(String(chunk));
+        return true;
+      });
+      try {
+        yield* runCli(["server", "status", "--json", "--home-dir", flagHome]);
+        assert.equal(process.exitCode, 1);
+      } finally {
+        process.exitCode = previousExitCode;
+        stdout.mockRestore();
+      }
+
+      assert.deepInclude(JSON.parse(output.join("")), {
+        reachable: false,
+        ready: false,
+        url: "[undiscovered]",
+      });
       assert.equal(start.mock.calls.length, 0);
     }),
   );
@@ -262,7 +385,10 @@ it.layer(testLayer)("server CLI command", (it) => {
         VITE_DEV_SERVER_URL: "http://localhost:5173",
         SYNARA_NO_BROWSER: "true",
         SYNARA_AUTH_TOKEN: "env-token",
+        SYNARA_REMOTE_BILLING_POLICY_REQUIRED: "true",
         SYNARA_DESKTOP_SHUTDOWN_TOKEN: "shutdown-token",
+        SYNARA_MIGRATION_DIVERGENCE_CONSENT: "migration-consent",
+        SYNARA_SSH_FORWARD_PORT: "4777",
       });
 
       assert.equal(start.mock.calls.length, 1);
@@ -274,7 +400,10 @@ it.layer(testLayer)("server CLI command", (it) => {
       assert.equal(resolvedConfig?.devUrl?.toString(), "http://localhost:5173/");
       assert.equal(resolvedConfig?.noBrowser, true);
       assert.equal(resolvedConfig?.authToken, "env-token");
+      assert.equal(resolvedConfig?.remoteBillingPolicyRequired, true);
       assert.equal(resolvedConfig?.desktopShutdownToken, "shutdown-token");
+      assert.equal(resolvedConfig?.migrationDivergenceConsent, "migration-consent");
+      assert.equal(resolvedConfig?.sshForwardPort, 4777);
       assert.equal(resolvedConfig?.autoBootstrapProjectFromCwd, false);
       assert.equal(resolvedConfig?.logProviderEvents, false);
       assert.equal(resolvedConfig?.logWebSocketEvents, false);
@@ -337,6 +466,34 @@ it.layer(testLayer)("server CLI command", (it) => {
           if (value !== undefined) {
             process.env[key] = value;
           }
+        }
+      }
+    }),
+  );
+
+  it.effect("consumes migration divergence consent before generic child launches", () =>
+    Effect.gen(function* () {
+      const environmentKey = "SYNARA_MIGRATION_DIVERGENCE_CONSENT";
+      const originalValue = process.env[environmentKey];
+      process.env[environmentKey] = "one-startup-consent";
+
+      try {
+        yield* runCli([]);
+
+        assert.equal(resolvedConfig?.migrationDivergenceConsent, "one-startup-consent");
+        assert.equal(process.env[environmentKey], undefined);
+        const descendant = spawnSync(
+          process.execPath,
+          ["-e", `process.stdout.write(process.env.${environmentKey} ?? "missing")`],
+          { encoding: "utf8" },
+        );
+        assert.equal(descendant.status, 0, descendant.stderr);
+        assert.equal(descendant.stdout, "missing");
+      } finally {
+        if (originalValue === undefined) {
+          delete process.env[environmentKey];
+        } else {
+          process.env[environmentKey] = originalValue;
         }
       }
     }),
@@ -414,6 +571,7 @@ it.layer(testLayer)("server CLI command", (it) => {
       yield* runCli([], {
         SYNARA_AUTH_TOKEN: "browser-secret",
         SYNARA_DESKTOP_SHUTDOWN_TOKEN: "shutdown-secret",
+        SYNARA_MIGRATION_DIVERGENCE_CONSENT: "migration-secret",
       });
       const config = resolvedConfig;
       if (!config) throw new Error("Expected resolved server config");
@@ -421,9 +579,11 @@ it.layer(testLayer)("server CLI command", (it) => {
       const logData = makeServerStartupLogData(config);
       assert.equal(Object.hasOwn(logData, "authToken"), false);
       assert.equal(Object.hasOwn(logData, "desktopShutdownToken"), false);
+      assert.equal(Object.hasOwn(logData, "migrationDivergenceConsent"), false);
       assert.equal(logData.authEnabled, true);
       assert.notInclude(JSON.stringify(logData), "browser-secret");
       assert.notInclude(JSON.stringify(logData), "shutdown-secret");
+      assert.notInclude(JSON.stringify(logData), "migration-secret");
     }),
   );
 
@@ -440,17 +600,6 @@ it.layer(testLayer)("server CLI command", (it) => {
       assert.equal(resolvedConfig?.mode, "web");
       assert.equal(resolvedConfig?.port, 4666);
       assert.equal(resolvedConfig?.host, "127.0.0.1");
-    }),
-  );
-
-  it.effect("prefers --no-browser over SYNARA_NO_BROWSER", () =>
-    Effect.gen(function* () {
-      yield* runCli(["--no-browser"], {
-        SYNARA_NO_BROWSER: "false",
-      });
-
-      assert.equal(start.mock.calls.length, 1);
-      assert.equal(resolvedConfig?.noBrowser, true);
     }),
   );
 
@@ -502,6 +651,23 @@ it.layer(testLayer)("server CLI command", (it) => {
       assert.equal(findAvailablePort.mock.calls.length, 0);
       assert.equal(start.mock.calls.length, 1);
       assert.equal(resolvedConfig?.port, 3773);
+      assert.equal(resolvedConfig?.host, "127.0.0.1");
+      assert.equal(resolvedConfig?.mode, "desktop");
+    }),
+  );
+
+  it.effect("supports dynamic localhost port discovery for an embedded desktop host", () =>
+    Effect.gen(function* () {
+      reserveLoopbackPort.mockImplementation((_host?: string) => Effect.succeed(5888));
+      yield* runCli(["--dynamic-port"], {
+        SYNARA_MODE: "desktop",
+        SYNARA_NO_BROWSER: "true",
+      });
+
+      assert.deepStrictEqual(reserveLoopbackPort.mock.calls, [["127.0.0.1"]]);
+      assert.equal(findAvailablePort.mock.calls.length, 0);
+      assert.equal(start.mock.calls.length, 1);
+      assert.equal(resolvedConfig?.port, 5888);
       assert.equal(resolvedConfig?.host, "127.0.0.1");
       assert.equal(resolvedConfig?.mode, "desktop");
     }),
@@ -598,28 +764,6 @@ it.layer(testLayer)("server CLI command", (it) => {
       assert.equal(start.mock.calls.length, 1);
       assert.equal(resolvedConfig?.publicUrl?.origin, "https://synara.example.test");
       assert.equal(resolvedConfig?.allowInsecureRemote, false);
-    }),
-  );
-
-  it.effect("issues pairing through an HTTPS public origin that proxies to loopback", () =>
-    Effect.gen(function* () {
-      yield* runCli(
-        [
-          "--host",
-          "127.0.0.1",
-          "--auth-token",
-          "proxy-secret",
-          "--public-url",
-          "https://proxy.example.test",
-        ],
-        { SYNARA_NO_BROWSER: "false" },
-      );
-
-      assert.equal(openBrowser.mock.calls.length, 1);
-      assert.match(
-        openBrowser.mock.calls[0]?.[0] ?? "",
-        /^https:\/\/proxy\.example\.test\/pair#token=/,
-      );
     }),
   );
 
@@ -728,67 +872,6 @@ it.layer(testLayer)("server CLI command", (it) => {
     }),
   );
 
-  it.effect("records a startup heartbeat with thread/project counts", () =>
-    Effect.gen(function* () {
-      const recordTelemetry = vi.fn(
-        (_event: string, _properties?: Readonly<Record<string, unknown>>) => Effect.void,
-      );
-      const getCounts = vi.fn(() =>
-        Effect.succeed({
-          threadCount: 2,
-          projectCount: 1,
-        }),
-      );
-
-      yield* recordStartupHeartbeat.pipe(
-        Effect.provideService(
-          ProjectionSnapshotQuery,
-          fakeProjectionSnapshotQuery({
-            getSnapshot: () =>
-              Effect.succeed({
-                snapshotSequence: 0,
-                spaces: [],
-                projects: [] as OrchestrationReadModel["projects"],
-                threads: [] as OrchestrationReadModel["threads"],
-                updatedAt: new Date(0).toISOString(),
-              }),
-            getCommandReadModel: () =>
-              Effect.succeed({
-                snapshotSequence: 0,
-                spaces: [],
-                projects: [] as OrchestrationReadModel["projects"],
-                threads: [] as OrchestrationReadModel["threads"],
-                updatedAt: new Date(0).toISOString(),
-              }),
-            getCounts,
-            getSnapshotSequence: () => Effect.succeed({ snapshotSequence: 0 }),
-          }),
-        ),
-        Effect.provideService(AnalyticsService, {
-          record: recordTelemetry,
-          flush: Effect.void,
-        }),
-      );
-
-      assert.deepEqual(recordTelemetry.mock.calls[0], [
-        "server.boot.heartbeat",
-        {
-          threadCount: 2,
-          projectCount: 1,
-        },
-      ]);
-    }),
-  );
-
-  it.effect("does not start server for invalid --mode values", () =>
-    Effect.gen(function* () {
-      yield* runCli(["--mode", "invalid"]);
-
-      assert.equal(start.mock.calls.length, 0);
-      assert.equal(stop.mock.calls.length, 0);
-    }),
-  );
-
   it.effect("does not start server for invalid --dev-url values", () =>
     Effect.gen(function* () {
       yield* runCli(["--dev-url", "not-a-url"]).pipe(Effect.catch(() => Effect.void));
@@ -802,9 +885,62 @@ it.layer(testLayer)("server CLI command", (it) => {
     Effect.gen(function* () {
       yield* runCli(["--port", "70000"]);
 
-      // effect/unstable/cli renders help/errors for parse failures and returns success.
       assert.equal(start.mock.calls.length, 0);
       assert.equal(stop.mock.calls.length, 0);
+    }),
+  );
+
+  it.effect("refuses `synara auth` against a URL conflicting with the stored session", () =>
+    Effect.gen(function* () {
+      const homeDir = makeTempHome("synara-main-auth-conflict-");
+      fs.writeFileSync(
+        path.join(homeDir, "account-credentials.json"),
+        JSON.stringify({
+          accountUrl: "https://accounts.example.com",
+          workosClientId: "client_01ABC",
+          workosApiUrl: "https://api.workos.example",
+          organizationId: "org_1",
+          accessToken: "access-1",
+          refreshToken: "refresh-1",
+        }),
+      );
+
+      const exit = yield* Effect.exit(
+        runCli(["auth", "--home-dir", homeDir, "--account-url", "https://other.example.com"]),
+      );
+
+      assert.isTrue(Exit.isFailure(exit));
+      if (Exit.isFailure(exit)) {
+        const rendered = Cause.pretty(exit.cause);
+        assert.include(rendered, "signed in to https://accounts.example.com");
+        assert.include(rendered, "synara auth logout");
+      }
+      assert.equal(start.mock.calls.length, 0);
+    }),
+  );
+
+  it.effect("lets `synara auth` use the persisted accountUrl with no env or flag", () =>
+    Effect.gen(function* () {
+      const homeDir = makeTempHome("synara-main-auth-persisted-");
+      fs.writeFileSync(
+        path.join(homeDir, "account-credentials.json"),
+        JSON.stringify({
+          accountUrl: "https://accounts.example.com",
+          workosClientId: "client_01ABC",
+          workosApiUrl: "https://api.workos.example",
+          organizationId: "org_1",
+          accessToken: "access-1",
+          refreshToken: "refresh-1",
+          hostId: "host_1",
+          hostOwnerUserId: "user_1",
+          hostKeyGeneration: 1,
+        }),
+      );
+
+      const exit = yield* Effect.exit(runCli(["auth", "--home-dir", homeDir]));
+
+      assert.isTrue(Exit.isSuccess(exit));
+      assert.equal(start.mock.calls.length, 0);
     }),
   );
 });

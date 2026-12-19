@@ -1,15 +1,19 @@
-import { randomUUID } from "node:crypto";
-import { constants as NodeFsConstants } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { constants as NodeFsConstants, type BigIntStats } from "node:fs";
 import * as NodeFs from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import { isLocalAbsolutePath } from "@synara/shared/path";
+import { normalizeLineEndings } from "@synara/shared/text";
 import { Effect, Layer, Path } from "effect";
 
 import { resolveLocalPreviewGrantRealPath } from "../../localImageFiles";
 import {
+  WorkspaceFileConflictError,
+  WorkspaceFileDeletedError,
   WorkspaceFileSystem,
   WorkspaceFileSystemError,
+  WorkspacePathIsDirectoryError,
   type WorkspaceFileSystemShape,
 } from "../Services/WorkspaceFileSystem";
 import { WorkspaceEntries } from "../Services/WorkspaceEntries";
@@ -21,7 +25,41 @@ import {
   resolveRealPathWithinRoot,
 } from "../realPathContainment";
 
+// A FIFO open is not cancellable and can strand Node's fs workers; POSIX rejects special files after a nonblocking open.
+const READ_FILE_FLAGS =
+  NodeFsConstants.O_RDONLY | (process.platform === "win32" ? 0 : NodeFsConstants.O_NONBLOCK);
 const DEFAULT_READ_FILE_MAX_BYTES = 1_000_000;
+const UTF8_BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+
+function fileVersion(bytes: Uint8Array): string {
+  return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+}
+
+function detectLineEnding(contents: string): "lf" | "crlf" | "cr" | "mixed" {
+  const crlfCount = contents.match(/\r\n/g)?.length ?? 0;
+  const lfCount = contents.match(/(?<!\r)\n/g)?.length ?? 0;
+  const crCount = contents.match(/\r(?!\n)/g)?.length ?? 0;
+  const styles = Number(crlfCount > 0) + Number(lfCount > 0) + Number(crCount > 0);
+  if (styles > 1) return "mixed";
+  if (crlfCount > 0) return "crlf";
+  if (crCount > 0) return "cr";
+  return "lf";
+}
+
+function encodeWorkspaceText(
+  contents: string,
+  encoding: "utf8" | "utf8-bom",
+  lineEnding: "lf" | "crlf" | "cr",
+): Buffer {
+  const normalizedContents = normalizeLineEndings(contents);
+  const encodedContents = Buffer.from(
+    lineEnding === "lf"
+      ? normalizedContents
+      : normalizedContents.replaceAll("\n", lineEnding === "crlf" ? "\r\n" : "\r"),
+    "utf8",
+  );
+  return encoding === "utf8-bom" ? Buffer.concat([UTF8_BOM, encodedContents]) : encodedContents;
+}
 
 function isBinaryLike(bytes: Uint8Array): boolean {
   return bytes.includes(0);
@@ -31,16 +69,70 @@ function isFileNotFoundError(cause: unknown): boolean {
   return (cause as NodeJS.ErrnoException | null)?.code === "ENOENT";
 }
 
-async function writeFileStringAtomically(
+function sameFileState(left: BigIntStats, right: BigIntStats): boolean {
+  return (
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.size === right.size &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs
+  );
+}
+
+async function readCurrentFileVersion(
   workspaceRoot: string,
   filePath: string,
-  contents: string,
+): Promise<{ readonly version: string; readonly stat: BigIntStats }> {
+  const handle = await NodeFs.open(filePath, READ_FILE_FLAGS).catch((cause: unknown) => {
+    if (isFileNotFoundError(cause)) {
+      throw new WorkspaceFileDeletedError({ cwd: workspaceRoot, relativePath: filePath });
+    }
+    throw cause;
+  });
+  try {
+    const beforeReadStat = await handle.stat({ bigint: true });
+    if (!beforeReadStat.isFile()) throw new Error("Path is not a file.");
+    const buffer = Buffer.alloc(DEFAULT_READ_FILE_MAX_BYTES + 1);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    const afterReadStat = await handle.stat({ bigint: true });
+    const pathStat = await NodeFs.stat(filePath, { bigint: true }).catch((cause: unknown) => {
+      if (isFileNotFoundError(cause)) {
+        throw new WorkspaceFileDeletedError({ cwd: workspaceRoot, relativePath: filePath });
+      }
+      throw cause;
+    });
+    if (
+      !afterReadStat.isFile() ||
+      bytesRead > DEFAULT_READ_FILE_MAX_BYTES ||
+      afterReadStat.size !== BigInt(bytesRead) ||
+      !sameFileState(beforeReadStat, afterReadStat) ||
+      !sameFileState(afterReadStat, pathStat)
+    ) {
+      throw new WorkspaceFileConflictError({ cwd: workspaceRoot, relativePath: filePath });
+    }
+    return { version: fileVersion(buffer.subarray(0, bytesRead)), stat: afterReadStat };
+  } finally {
+    await handle.close();
+  }
+}
+
+async function writeFileAtomically(
+  workspaceRoot: string,
+  filePath: string,
+  contents: Uint8Array,
+  expectedVersion?: string,
 ): Promise<void> {
   const realRoot = await NodeFs.realpath(workspaceRoot);
   const targetStat = await NodeFs.stat(filePath).catch((cause: unknown) => {
     if (isFileNotFoundError(cause)) return null;
     throw cause;
   });
+  if (expectedVersion !== undefined && targetStat === null) {
+    throw new WorkspaceFileDeletedError({ cwd: workspaceRoot, relativePath: filePath });
+  }
+  if (expectedVersion !== undefined) {
+    await NodeFs.access(filePath, NodeFsConstants.W_OK);
+  }
   const mode = targetStat === null ? 0o666 : targetStat.mode & 0o777;
   const temporaryPath = NodePath.join(
     NodePath.dirname(filePath),
@@ -52,8 +144,7 @@ async function writeFileStringAtomically(
     null;
 
   try {
-    // O_EXCL prevents a pre-existing link at the temporary name. O_NOFOLLOW is
-    // an additional POSIX safeguard; Windows does not implement it reliably.
+    // O_EXCL prevents a pre-existing link at the temp name; O_NOFOLLOW is an extra POSIX safeguard Windows does not implement reliably.
     const noFollow = process.platform === "win32" ? 0 : NodeFsConstants.O_NOFOLLOW;
     handle = await NodeFs.open(
       temporaryPath,
@@ -78,21 +169,15 @@ async function writeFileStringAtomically(
     }
     temporaryIdentity = { dev: temporaryHandleStat.dev, ino: temporaryHandleStat.ino };
     if (targetStat !== null) {
-      // open(2) always filters its requested mode through the process umask.
-      // Replacement writes must restore the existing file's exact permission
-      // bits through the already-validated descriptor before it is renamed.
+      // open(2) filters the requested mode through umask, so replacement writes restore the existing file's permission bits before rename.
       await handle.chmod(mode);
     }
-    await handle.writeFile(contents, "utf8");
+    await handle.writeFile(contents);
     await handle.sync();
     await handle.close();
     handle = undefined;
 
-    // Node does not expose portable openat/renameat APIs. Re-check the parent
-    // immediately before rename to narrow the remaining directory-swap race.
-    // Eliminating that final path-based rename race would require a native
-    // descriptor-relative rename primitive; do not weaken these checks as a
-    // substitute for one.
+    // Node has no portable openat/renameat; re-check the parent before rename to narrow the swap race, and do not weaken these checks.
     const realParent = await resolveRealPathWithinRoot(realRoot, NodePath.dirname(filePath));
     const realTemporaryPathBeforeRename = await resolveRealPathWithinRoot(realRoot, temporaryPath);
     const temporaryPathStatBeforeRename = await NodeFs.stat(temporaryPath);
@@ -104,6 +189,23 @@ async function writeFileStringAtomically(
       temporaryPathStatBeforeRename.ino !== temporaryIdentity.ino
     ) {
       throw new Error("Write target parent escaped the workspace root.");
+    }
+    if (expectedVersion !== undefined) {
+      const current = await readCurrentFileVersion(workspaceRoot, filePath);
+      if (current.version !== expectedVersion) {
+        throw new WorkspaceFileConflictError({ cwd: workspaceRoot, relativePath: filePath });
+      }
+      const finalTargetStat = await NodeFs.stat(filePath, { bigint: true }).catch(
+        (cause: unknown) => {
+          if (isFileNotFoundError(cause)) {
+            throw new WorkspaceFileDeletedError({ cwd: workspaceRoot, relativePath: filePath });
+          }
+          throw cause;
+        },
+      );
+      if (!sameFileState(current.stat, finalTargetStat)) {
+        throw new WorkspaceFileConflictError({ cwd: workspaceRoot, relativePath: filePath });
+      }
     }
     await NodeFs.rename(temporaryPath, filePath);
   } catch (cause) {
@@ -128,10 +230,6 @@ async function writeFileStringAtomically(
   }
 }
 
-// Outcome of canonicalizing a requested path against the workspace root:
-// "resolved" means the file exists inside the root, "outside" means it exists
-// but escapes the root (rejected), and "missing" means it does not exist (so a
-// bare/partial reference can fall back to the workspace index).
 type RealPathResolution =
   | { readonly status: "resolved"; readonly realPath: string }
   | { readonly status: "outside" }
@@ -142,9 +240,6 @@ export const makeWorkspaceFileSystem = Effect.gen(function* () {
   const workspacePaths = yield* WorkspacePaths;
   const workspaceEntries = yield* WorkspaceEntries;
 
-  // Canonicalize a workspace-relative path and classify the outcome. ENOENT is
-  // surfaced as "missing" (not a hard failure) so callers can attempt the
-  // bare/partial-reference fallback; other realpath failures still error.
   const resolveInRootRealPath = (relativePath: string, absolutePath: string, cwd: string) =>
     Effect.tryPromise({
       try: async (): Promise<RealPathResolution> => {
@@ -223,11 +318,6 @@ export const makeWorkspaceFileSystem = Effect.gen(function* () {
           input.cwd,
         );
 
-        // References often carry only a file's basename or a partial tail (e.g.
-        // `chatReferences.test.ts` for `apps/web/src/lib/chatReferences.test.ts`),
-        // which resolves to a non-existent path under the root. Fall back to a
-        // unique match in the tracked workspace index so the in-app viewer can
-        // still open it; ambiguous names stay unresolved and surface the error.
         if (resolution.status === "missing") {
           const fallbackRelativePath = yield* workspaceEntries
             .resolveFileBySuffix({ cwd: input.cwd, relativePath: input.relativePath })
@@ -277,13 +367,25 @@ export const makeWorkspaceFileSystem = Effect.gen(function* () {
         realPath = resolution.realPath;
       }
 
-      // Stat through the open handle so the size and the bytes come from the
-      // same file even if the path is swapped between the two calls.
+      const symlink = yield* Effect.promise(() =>
+        NodeFs.lstat(target.absolutePath).then(
+          (stat) => stat.isSymbolicLink(),
+          () => false,
+        ),
+      );
+
+      // Stat through the open handle so size and bytes come from the same file even if the path is swapped between calls.
       const { bytes, fileSize } = yield* Effect.tryPromise({
         try: async () => {
-          const handle = await NodeFs.open(realPath, "r");
+          const handle = await NodeFs.open(realPath, READ_FILE_FLAGS);
           try {
             const fileInfo = await handle.stat();
+            if (fileInfo.isDirectory()) {
+              throw new WorkspacePathIsDirectoryError({
+                cwd: input.cwd,
+                relativePath: input.relativePath,
+              });
+            }
             if (!fileInfo.isFile()) {
               throw new Error("Path is not a file.");
             }
@@ -299,13 +401,20 @@ export const makeWorkspaceFileSystem = Effect.gen(function* () {
           }
         },
         catch: (cause) =>
-          new WorkspaceFileSystemError({
-            cwd: input.cwd,
-            relativePath: input.relativePath,
-            operation: "workspaceFileSystem.readFile",
-            detail: cause instanceof Error ? cause.message : String(cause),
-            cause,
-          }),
+          cause instanceof WorkspacePathIsDirectoryError
+            ? cause
+            : (cause as NodeJS.ErrnoException | null)?.code === "EISDIR"
+              ? new WorkspacePathIsDirectoryError({
+                  cwd: input.cwd,
+                  relativePath: input.relativePath,
+                })
+              : new WorkspaceFileSystemError({
+                  cwd: input.cwd,
+                  relativePath: input.relativePath,
+                  operation: "workspaceFileSystem.readFile",
+                  detail: cause instanceof Error ? cause.message : String(cause),
+                  cause,
+                }),
       });
 
       if (isBinaryLike(bytes)) {
@@ -317,10 +426,42 @@ export const makeWorkspaceFileSystem = Effect.gen(function* () {
         });
       }
 
+      if (fileSize > bytes.length) {
+        return {
+          relativePath: target.relativePath,
+          contents: bytes.toString("utf8"),
+          truncated: true,
+          version: null,
+          encoding: null,
+          lineEnding: null,
+          symlink,
+        };
+      }
+
+      const hasUtf8Bom = bytes.length >= UTF8_BOM.length && bytes.subarray(0, 3).equals(UTF8_BOM);
+      const textBytes = hasUtf8Bom ? bytes.subarray(UTF8_BOM.length) : bytes;
+      let decodedContents: string;
+      try {
+        decodedContents = new TextDecoder("utf-8", { fatal: true }).decode(textBytes);
+      } catch (cause) {
+        return yield* new WorkspaceFileSystemError({
+          cwd: input.cwd,
+          relativePath: input.relativePath,
+          operation: "workspaceFileSystem.readFile",
+          detail: "File encoding is not supported for text editing.",
+          cause,
+        });
+      }
+      const lineEnding = detectLineEnding(decodedContents);
+
       return {
         relativePath: target.relativePath,
-        contents: bytes.toString("utf8"),
-        truncated: fileSize > bytes.length,
+        contents: normalizeLineEndings(decodedContents),
+        truncated: false,
+        version: fileVersion(bytes),
+        encoding: hasUtf8Bom ? "utf8-bom" : "utf8",
+        lineEnding,
+        symlink,
       };
     },
   );
@@ -333,18 +474,50 @@ export const makeWorkspaceFileSystem = Effect.gen(function* () {
       relativePath: input.relativePath,
     });
 
+    const guardedWrite = input.expectedVersion !== undefined;
+    const textFormat =
+      input.encoding !== undefined && input.lineEnding !== undefined && input.lineEnding !== "mixed"
+        ? { encoding: input.encoding, lineEnding: input.lineEnding }
+        : null;
+    if (guardedWrite && textFormat === null) {
+      return yield* new WorkspaceFileSystemError({
+        cwd: input.cwd,
+        relativePath: input.relativePath,
+        operation: "workspaceFileSystem.writeFile",
+        detail: "Guarded text saves require a supported encoding and consistent line endings.",
+      });
+    }
+    const bytes = textFormat
+      ? encodeWorkspaceText(input.contents, textFormat.encoding, textFormat.lineEnding)
+      : Buffer.from(input.contents, "utf8");
+    if (guardedWrite && bytes.length > DEFAULT_READ_FILE_MAX_BYTES) {
+      return yield* new WorkspaceFileSystemError({
+        cwd: input.cwd,
+        relativePath: input.relativePath,
+        operation: "workspaceFileSystem.writeFile",
+        detail: "The edited file is too large to save from Explorer.",
+      });
+    }
+
     yield* Effect.tryPromise({
       try: async () => {
-        const initialRealTarget = await prepareRealPathForWriteWithinRoot(
-          input.cwd,
-          target.absolutePath,
-        );
+        const initialRealTarget = guardedWrite
+          ? await resolveRealPathWithinRoot(input.cwd, target.absolutePath).catch(
+              (cause: unknown) => {
+                if (isFileNotFoundError(cause)) {
+                  throw new WorkspaceFileDeletedError({
+                    cwd: input.cwd,
+                    relativePath: input.relativePath,
+                  });
+                }
+                throw cause;
+              },
+            )
+          : await prepareRealPathForWriteWithinRoot(input.cwd, target.absolutePath);
         if (initialRealTarget === null) {
           return "outside" as const;
         }
 
-        // Re-resolve after parent creation so existing targets and any links
-        // introduced concurrently are canonicalized before replacement.
         const finalRealTarget = await resolveRealPathForCreateWithinRoot(
           input.cwd,
           target.absolutePath,
@@ -353,17 +526,24 @@ export const makeWorkspaceFileSystem = Effect.gen(function* () {
           return "outside" as const;
         }
 
-        await writeFileStringAtomically(input.cwd, finalRealTarget, input.contents);
+        await writeFileAtomically(input.cwd, finalRealTarget, bytes, input.expectedVersion);
         return "written" as const;
       },
-      catch: (cause) =>
-        new WorkspaceFileSystemError({
+      catch: (cause) => {
+        if (
+          cause instanceof WorkspaceFileConflictError ||
+          cause instanceof WorkspaceFileDeletedError
+        ) {
+          return cause;
+        }
+        return new WorkspaceFileSystemError({
           cwd: input.cwd,
           relativePath: input.relativePath,
           operation: "workspaceFileSystem.writeFile",
           detail: cause instanceof Error ? cause.message : String(cause),
           cause,
-        }),
+        });
+      },
     }).pipe(
       Effect.flatMap((result) =>
         result === "outside"
@@ -377,7 +557,7 @@ export const makeWorkspaceFileSystem = Effect.gen(function* () {
       ),
     );
     yield* workspaceEntries.invalidate(input.cwd);
-    return { relativePath: target.relativePath };
+    return { relativePath: target.relativePath, version: fileVersion(bytes) };
   });
 
   return { readFile, writeFile } satisfies WorkspaceFileSystemShape;

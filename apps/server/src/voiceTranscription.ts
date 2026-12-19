@@ -1,27 +1,21 @@
-// FILE: voiceTranscription.ts
-// Purpose: Validates Remodex-style WAV payloads and proxies them to ChatGPT transcription.
-// Layer: Server utility
-// Exports: transcribeVoiceWithChatGptSession
-// Depends on: ChatGPT session auth supplied by Codex app-server callers.
-
 import { Buffer } from "node:buffer";
 
 import type {
   ServerVoiceTranscriptionInput,
   ServerVoiceTranscriptionResult,
 } from "@synara/contracts";
-import { SERVER_VOICE_TRANSCRIPTION_MAX_AUDIO_BYTES } from "@synara/contracts";
+import {
+  SERVER_VOICE_TRANSCRIPTION_MAX_AUDIO_BYTES,
+  SERVER_VOICE_TRANSCRIPTION_MAX_CLIP_DURATION_MS,
+} from "@synara/contracts";
 import { requestChatGptVoiceTranscription } from "@synara/shared/chatGptVoiceTranscription";
 import { decodeOutboundJson, type OutboundHttpResponse } from "@synara/shared/outboundHttp";
-
-const MAX_DURATION_MS = 120_000;
 
 export interface ChatGptVoiceAuthContext {
   readonly token: string;
   readonly transcriptionUrl?: string;
 }
 
-// Validate the captured WAV clip and retry once if the ChatGPT session needs a refresh.
 export async function transcribeVoiceWithChatGptSession(input: {
   readonly request: ServerVoiceTranscriptionInput;
   readonly resolveAuth: (refreshToken: boolean) => Promise<ChatGptVoiceAuthContext>;
@@ -69,7 +63,6 @@ export async function transcribeVoiceWithChatGptSession(input: {
   return { text };
 }
 
-// Keep the server-side contract strict so the private backend only sees normalized clips.
 function decodeVoiceAudio(input: ServerVoiceTranscriptionInput): Buffer {
   if (input.mimeType !== "audio/wav") {
     throw new Error("Only WAV audio is supported for voice transcription.");
@@ -80,7 +73,7 @@ function decodeVoiceAudio(input: ServerVoiceTranscriptionInput): Buffer {
   if (input.durationMs <= 0) {
     throw new Error("Voice messages must include a positive duration.");
   }
-  if (input.durationMs > MAX_DURATION_MS) {
+  if (input.durationMs > SERVER_VOICE_TRANSCRIPTION_MAX_CLIP_DURATION_MS) {
     throw new Error("Voice messages are limited to 120 seconds.");
   }
 
@@ -90,7 +83,8 @@ function decodeVoiceAudio(input: ServerVoiceTranscriptionInput): Buffer {
   }
 
   const audioBuffer = Buffer.from(normalizedBase64, "base64");
-  if (!audioBuffer.length || audioBuffer.toString("base64") !== normalizedBase64) {
+  // isLikelyBase64 pins the alphabet; comparing decoded to implied length catches truncation without re-encoding ~13 MB.
+  if (!audioBuffer.length || audioBuffer.length !== expectedBase64DecodedLength(normalizedBase64)) {
     throw new Error("The recorded audio could not be decoded.");
   }
   if (audioBuffer.length > SERVER_VOICE_TRANSCRIPTION_MAX_AUDIO_BYTES) {
@@ -131,9 +125,7 @@ function readTranscriptionErrorMessage(response: OutboundHttpResponse): string {
     if (providerMessage) {
       errorMessage = providerMessage;
     }
-  } catch {
-    // Keep the generic status-based message when the provider body is empty or invalid.
-  }
+  } catch {}
 
   if (response.status === 401 || response.status === 403) {
     return "Your ChatGPT login has expired. Sign in again.";
@@ -148,7 +140,12 @@ function normalizeBase64(value: string): string | null {
 }
 
 function isLikelyBase64(value: string): boolean {
-  return /^[A-Za-z0-9+/]+={0,2}$/.test(value);
+  return value.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(value);
+}
+
+function expectedBase64DecodedLength(value: string): number {
+  const padding = value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0;
+  return (value.length / 4) * 3 - padding;
 }
 
 function isLikelyWavBuffer(buffer: Buffer): boolean {

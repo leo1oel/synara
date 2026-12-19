@@ -1,8 +1,3 @@
-// FILE: toolOutputSummary.ts
-// Purpose: Produces compact display summaries from provider tool rawOutput payloads.
-// Layer: Shared runtime utility
-// Exports: summarizeToolRawOutput, countTextLines
-
 import { pluralize } from "./text";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -15,11 +10,34 @@ function firstTextLine(value: unknown): string | undefined {
   return firstLine || undefined;
 }
 
+export function stripTrailingToolExitCode(value: string): {
+  output: string | null;
+  exitCode?: number;
+} {
+  // Match only the final marker: searching from every whitespace position is quadratic when the suffix is missing.
+  const markerIndex = value.lastIndexOf("<");
+  const match =
+    markerIndex < 0 ? null : /^<exited with exit code (\d+)>\s*$/i.exec(value.slice(markerIndex));
+  if (!match) {
+    return { output: value.trim().length > 0 ? value : null };
+  }
+  const output = value.slice(0, markerIndex).trimEnd();
+  const exitCode = Number.parseInt(match[1]!, 10);
+  return {
+    output: output.trim().length > 0 ? output : null,
+    ...(Number.isInteger(exitCode) ? { exitCode } : {}),
+  };
+}
+
 export function countTextLines(content: string): number {
   if (content.length === 0) {
     return 0;
   }
-  return content.replace(/\r?\n$/, "").split(/\r?\n/).length;
+  let lines = content.endsWith("\n") ? 0 : 1;
+  for (let index = content.indexOf("\n"); index >= 0; index = content.indexOf("\n", index + 1)) {
+    lines += 1;
+  }
+  return lines;
 }
 
 export function summarizeToolRawOutput(rawOutput: unknown): string | undefined {

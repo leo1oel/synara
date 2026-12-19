@@ -1,17 +1,10 @@
-// FILE: useKanbanTaskComposerMenu.ts
-// Purpose: Wires kanban composer menu discovery to editor insertion/key handling.
-// Layer: Kanban UI hook
-// Exports: useKanbanTaskComposerMenu
-
 import type {
   ModelSlug,
-  ProviderAgentDescriptor,
   ProviderInteractionMode,
+  ProviderInstanceId,
   ProviderKind,
   ProviderMentionReference,
   ProviderSkillReference,
-  ProviderStartOptions,
-  ThreadId,
 } from "@synara/contracts";
 import {
   useEffect,
@@ -31,11 +24,16 @@ import {
   type ComposerTrigger,
 } from "~/composer-logic";
 import type { TerminalContextDraft } from "~/lib/terminalContext";
-import type { ProviderModelOption } from "../../providerModelOptions";
-import { useKanbanTaskComposerDiscovery } from "./useKanbanTaskComposerDiscovery";
+import {
+  useKanbanTaskComposerDiscovery,
+  type UseKanbanTaskComposerDiscoveryInput,
+} from "./useKanbanTaskComposerDiscovery";
 import { useKanbanTaskComposerEditor } from "./useKanbanTaskComposerEditor";
 
-interface UseKanbanTaskComposerMenuInput {
+interface UseKanbanTaskComposerMenuInput extends Omit<
+  UseKanbanTaskComposerDiscoveryInput,
+  "composerTrigger"
+> {
   readonly prompt: string;
   readonly promptRef: MutableRefObject<string>;
   readonly setPrompt: (nextPrompt: string) => void;
@@ -44,21 +42,11 @@ interface UseKanbanTaskComposerMenuInput {
   readonly composerTerminalContexts: readonly TerminalContextDraft[];
   readonly composerSkills: readonly ProviderSkillReference[];
   readonly composerMentions: readonly ProviderMentionReference[];
-  readonly scratchThreadId: ThreadId;
-  readonly selectedProvider: ProviderKind;
-  readonly modelOptionsByProvider: Record<
-    ProviderKind,
-    ReadonlyArray<ProviderModelOption & { isCustom?: boolean }>
-  >;
-  readonly selectedRuntimeAgents: readonly ProviderAgentDescriptor[];
-  readonly selectedProjectCwd: string | null;
-  readonly serverCwd: string | null;
-  readonly serverHomeDir: string | null;
-  readonly providerOptionsForDispatch: ProviderStartOptions | undefined;
-  readonly hiddenProviders: readonly ProviderKind[];
-  readonly providerOrder: readonly ProviderKind[];
-  readonly piAgentDir: string | null;
-  readonly handleProviderModelChange: (provider: ProviderKind, model: ModelSlug) => void;
+  readonly handleProviderModelChange: (
+    provider: ProviderKind,
+    model: ModelSlug,
+    instanceId?: ProviderInstanceId,
+  ) => void;
   readonly setInteractionMode: Dispatch<SetStateAction<ProviderInteractionMode>>;
   readonly onCreate: () => void;
 }
@@ -75,15 +63,6 @@ export function useKanbanTaskComposerMenu(input: UseKanbanTaskComposerMenuInput)
     composerMentions,
     scratchThreadId,
     selectedProvider,
-    modelOptionsByProvider,
-    selectedRuntimeAgents,
-    selectedProjectCwd,
-    serverCwd,
-    serverHomeDir,
-    providerOptionsForDispatch,
-    hiddenProviders,
-    providerOrder,
-    piAgentDir,
     handleProviderModelChange,
     setInteractionMode,
     onCreate,
@@ -91,7 +70,6 @@ export function useKanbanTaskComposerMenu(input: UseKanbanTaskComposerMenuInput)
   const [composerCursorState, setComposerCursor] = useState(() =>
     collapseExpandedComposerCursor(prompt, prompt.length),
   );
-  // Clamped at read time so a prompt change never needs a state-syncing effect.
   const composerCursor = clampCollapsedComposerCursor(prompt, composerCursorState);
   const [composerTrigger, setComposerTrigger] = useState<ComposerTrigger | null>(() =>
     detectComposerTrigger(prompt, prompt.length),
@@ -108,20 +86,7 @@ export function useKanbanTaskComposerMenu(input: UseKanbanTaskComposerMenuInput)
     localFolderBrowseRootPath,
     composerMenuItems,
     isComposerMenuLoading,
-  } = useKanbanTaskComposerDiscovery({
-    composerTrigger,
-    selectedProvider,
-    modelOptionsByProvider,
-    selectedRuntimeAgents,
-    selectedProjectCwd,
-    serverCwd,
-    serverHomeDir,
-    scratchThreadId,
-    providerOptionsForDispatch,
-    hiddenProviders,
-    providerOrder,
-    piAgentDir,
-  });
+  } = useKanbanTaskComposerDiscovery({ ...input, composerTrigger });
   const activeComposerMenuItem =
     composerMenuItems.find((item) => item.id === composerHighlightedItemId) ??
     composerMenuItems[0] ??

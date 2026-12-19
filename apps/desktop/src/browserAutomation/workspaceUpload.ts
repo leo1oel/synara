@@ -6,10 +6,10 @@ import type { BrowserTabId, BrowserUploadInput, BrowserUploadOutput } from "@syn
 import { app, type WebContents } from "electron";
 
 import type { BrowserAutomationVisibleRuntime } from "../browserManager";
-import { callFunctionOn, sendCdpCommand, throwIfAborted } from "./cdpRuntime";
+import { throwIfAborted } from "./cdpRuntime";
 import { browserHostError } from "./hostErrors";
-import type { BrowserSnapshotHandle } from "./semanticSnapshot";
-import { releaseBrowserTarget, resolveBrowserTarget } from "./targets";
+import { runBetterwright } from "./betterwrightRuntime";
+import { betterwrightLocator } from "./betterwrightLocator";
 
 const MAX_UPLOAD_FILE_BYTES = 2_147_483_647;
 const DEFAULT_MAX_UPLOAD_INVOCATION_BYTES = 256 * 1024 * 1024;
@@ -73,7 +73,6 @@ let stagingBasePromise: Promise<string> | undefined;
 const testConfigurations = new WeakMap<WebContents, WorkspaceUploadTestConfiguration>();
 const testStagingBasePromises = new Map<string, Promise<string>>();
 
-/** Test-only injection for a sandbox-safe fake Electron userData root and small quota fixtures. */
 export const configureWorkspaceUploadForTests = (
   webContents: WebContents,
   configuration: WorkspaceUploadTestConfiguration,
@@ -174,11 +173,6 @@ const inspectWorkspaceUploadFiles = async (
   return { canonicalRoot, files };
 };
 
-/**
- * Resolve both the workspace and every requested file through the filesystem.
- * Checking the lexical candidate and final real path prevents `..`, absolute
- * paths and symlink/junction escapes on every supported platform.
- */
 export const resolveWorkspaceUploadFiles = async (
   workspaceRoot: string | null | undefined,
   paths: readonly string[],
@@ -216,9 +210,6 @@ const initializeStagingBase = async (userDataRoot: string): Promise<string> => {
   await mkdir(privateRuntimeRoot, { recursive: true, mode: 0o700 });
   await verifyPrivateDirectory(privateRuntimeRoot);
 
-  // A prior process may have crashed while Chromium still held staged paths.
-  // The application is single-instance per userData root, so replacing this
-  // private subtree once per process deterministically removes those leftovers.
   const stagingBase = join(privateRuntimeRoot, STAGING_DIRECTORY_NAME);
   await rm(stagingBase, { recursive: true, force: true });
   await mkdir(stagingBase, { mode: 0o700 });
@@ -306,8 +297,6 @@ const removeReservedDirectoryFromDisk = async (
     releaseAccounting(state, accounting);
     return true;
   } catch {
-    // Keep failed removals charged. This intentionally fails closed: a later
-    // upload cannot amplify disk or inode use merely because cleanup failed.
     return false;
   }
 };
@@ -328,8 +317,6 @@ const removeRetainedDirectory = (
       }
       return true;
     } catch {
-      // Leave both the entry and its accounting in place so a later lifecycle
-      // cleanup can retry without ever freeing quota for files still on disk.
       return false;
     }
   })();
@@ -470,9 +457,6 @@ const copyVerifiedFile = async (
       uploadError("BrowserUploadFileUnsupported");
     }
 
-    // The descriptor, not the mutable workspace path, is the source of every
-    // byte passed to Chromium. Rechecking the live path catches parent or final
-    // component swaps that happened while the descriptor was being opened.
     const livePath = await realpath(file.path);
     const liveStatus = await stat(livePath);
     if (livePath !== file.path || !hasSameFileIdentity(openedStatus, liveStatus)) {
@@ -554,59 +538,17 @@ const stageWorkspaceUploadFiles = async (
   }
 };
 
-interface FileInputDetails {
-  readonly ok?: boolean;
-  readonly enabled?: boolean;
-  readonly multiple?: boolean;
-}
-
-const FILE_INPUT_DETAILS_FUNCTION = String.raw`function() {
-  if (!(this instanceof HTMLInputElement) || String(this.type).toLowerCase() !== "file") {
-    return { ok: false };
-  }
-  let disabled = this.disabled === true || String(this.getAttribute("aria-disabled") || "").toLowerCase() === "true";
-  try { disabled ||= this.matches(":disabled"); } catch {}
-  return { ok: true, enabled: !disabled, multiple: this.multiple === true };
-}`;
-
 export const uploadBrowserFiles = async (
   runtime: BrowserAutomationVisibleRuntime,
   input: BrowserUploadInput,
-  snapshot: BrowserSnapshotHandle | undefined,
   workspaceRoot: string | null | undefined,
   signal?: AbortSignal,
 ): Promise<BrowserUploadOutput> => {
-  const resolved = await resolveBrowserTarget(runtime, input.target, snapshot, {
-    requireVisible: false,
-    signal,
-  });
   let staged: StagedWorkspaceUpload | undefined;
   let untrackedStagingDirectory: string | undefined;
   let reservation: StagedUploadReservation | undefined;
   try {
-    if (!resolved.objectId) {
-      browserHostError({
-        code: "BrowserTargetNotFound",
-        retryable: false,
-        phase: "target",
-        effectMayHaveCommitted: false,
-        tabId: runtime.tabId as BrowserTabId,
-      });
-    }
-    const details = await callFunctionOn<FileInputDetails>(
-      runtime,
-      resolved.objectId,
-      FILE_INPUT_DETAILS_FUNCTION,
-      { effectMayHaveCommitted: false, signal },
-    );
-    if (!details.value?.ok) browserHostError({ code: "BrowserInputUnsupported" });
-    if (!details.value.enabled) {
-      browserHostError({ code: "BrowserTargetNotEnabled", tabId: runtime.tabId as BrowserTabId });
-    }
     const inspected = await inspectWorkspaceUploadFiles(workspaceRoot, input.paths, signal);
-    if (!details.value.multiple && inspected.files.length !== 1) {
-      browserHostError({ code: "BrowserInputUnsupported" });
-    }
     const uploadBytes = cumulativeUploadBytes(runtime.webContents, inspected.files);
     reservation = reserveStagedUpload(runtime.webContents, uploadBytes, inspected.files.length);
     staged = await stageWorkspaceUploadFiles(
@@ -617,29 +559,54 @@ export const uploadBrowserFiles = async (
     );
     throwIfAborted(signal);
 
-    // Retain the private staged copies before issuing the command. A failed CDP
-    // response can still mean the effect committed, so once Chromium has seen
-    // these paths they live until the document navigates or its WebContents is
-    // destroyed. This path is isolated from workspace-sandboxed providers;
-    // full-access mode is deliberately a trusted same-user filesystem mode.
     if (!retainReservedDirectory(runtime.webContents, reservation, staged.directory)) {
       untrackedStagingDirectory = staged.directory;
     }
+    const retainedDirectory = staged.directory;
     const filesForChromium = staged.files.map((file) => file.path);
     staged = undefined;
-    await sendCdpCommand(
-      runtime,
-      "DOM.setFileInputFiles",
-      {
-        objectId: resolved.objectId,
-        files: filesForChromium,
-      },
-      signal,
-      { effectMayHaveCommitted: true },
-    );
+    const result = await runBetterwright<{
+      code?:
+        | "BrowserInputUnsupported"
+        | "BrowserTargetNotFound"
+        | "BrowserTargetAmbiguous"
+        | "BrowserTargetNotEnabled";
+    }>({
+      home: join(app.getPath("userData"), "browser-engine"),
+      contents: runtime.webContents,
+      expectAgentInput: runtime.expectAgentInput,
+      uploadFiles: filesForChromium,
+      signal: signal ?? new AbortController().signal,
+      timeoutMs: input.timeoutMs ?? 15_000,
+      code: `const target = ${betterwrightLocator(input.target)};
+const count = await target.count();
+if (count !== 1) return {code: count === 0 ? "BrowserTargetNotFound" : "BrowserTargetAmbiguous"};
+const details = await target.evaluate(element => ({
+  file: element instanceof HTMLInputElement && element.type === "file",
+  disabled: element.matches(":disabled") || String(element.getAttribute("aria-disabled") || "").toLowerCase() === "true",
+  multiple: element.multiple === true
+}));
+if (!details.file || (!details.multiple && ${filesForChromium.length} !== 1)) return {code: "BrowserInputUnsupported"};
+if (details.disabled) return {code: "BrowserTargetNotEnabled"};
+await target.setInputFiles(${JSON.stringify(filesForChromium)});
+return {};`,
+    });
+    if (result.code) {
+      const state = reservation?.state;
+      const accounting = state?.directories.get(retainedDirectory);
+      if (state && accounting)
+        await removeRetainedDirectory(state, retainedDirectory, accounting).catch(() => {});
+      browserHostError({
+        code: result.code,
+        tabId: runtime.tabId as BrowserTabId,
+        phase: "input",
+        retryable: false,
+        effectMayHaveCommitted: false,
+      });
+    }
     return {
       tabId: runtime.tabId as BrowserTabId,
-      target: resolved.info,
+      target: {},
       files: inspected.files.map(({ name, byteLength }) => ({ name, byteLength })),
     };
   } finally {
@@ -651,10 +618,5 @@ export const uploadBrowserFiles = async (
     } else if (reservation && !reservation.settled) {
       releaseUnusedReservation(reservation);
     }
-    // Once the command was attempted, real Electron WebContents cleanup is
-    // owned by its lifecycle because the selection may already have committed
-    // despite a transport error. Synthetic runtimes without lifecycle events
-    // cannot retain a usable selection and are cleaned here.
-    await releaseBrowserTarget(runtime, resolved, signal);
   }
 };

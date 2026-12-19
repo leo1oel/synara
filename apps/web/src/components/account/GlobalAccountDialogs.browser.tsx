@@ -1,0 +1,132 @@
+import "../../index.css";
+
+import type { AccountMe, AccountProfile } from "@synara/contracts";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { page } from "vitest/browser";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { render } from "vitest-browser-react";
+
+const accountApi = vi.hoisted(() => ({
+  status: vi.fn(),
+  sendOtp: vi.fn(),
+  authenticateOtp: vi.fn(),
+  beginSso: vi.fn(),
+  completeSso: vi.fn(),
+  cancelSso: vi.fn(),
+  updateProfile: vi.fn(),
+  signOut: vi.fn(),
+  openVerificationUrl: vi.fn(),
+}));
+
+vi.mock("~/nativeApi", () => ({
+  ensureNativeApi: () => ({ account: accountApi }),
+  readNativeApi: () => ({ account: accountApi }),
+}));
+
+const profileCapability = vi.hoisted(() => ({ enabled: true }));
+vi.mock("~/lib/hosts/executionContext", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/lib/hosts/executionContext")>()),
+  readExecutionContext: () => ({
+    controller: { capabilities: { accountProfileSync: profileCapability.enabled } },
+  }),
+}));
+
+import { invalidateAccountStatus } from "~/lib/accountReactQuery";
+import { useAccountDialogStore } from "./accountDialogStore";
+import { GlobalAccountDialogs } from "./GlobalAccountDialogs";
+
+function makeMe(profile: AccountProfile | null): AccountMe {
+  return {
+    id: "user_1",
+    name: "Ada Lovelace",
+    email: "ada@example.com",
+    organization: { id: "org_1", name: "Ada's Workspace" },
+    profile,
+  };
+}
+
+const PROFILE: AccountProfile = {
+  handle: "ada",
+  displayName: "Ada Lovelace",
+  avatarColor: "#5A8DEE",
+} as AccountProfile;
+
+async function enterStuckSsoWait() {
+  accountApi.beginSso.mockResolvedValue({
+    ssoId: "sso_1",
+    authorizeUrl: "https://auth.example.com/authorize?provider=GoogleOAuth",
+  });
+  accountApi.openVerificationUrl.mockResolvedValue(undefined);
+  accountApi.cancelSso.mockResolvedValue(undefined);
+  accountApi.completeSso.mockImplementation(() => new Promise(() => {}));
+  await page.getByRole("button", { name: "Continue with Google" }).click();
+  await expect.element(page.getByText("Waiting for your browser…")).toBeVisible();
+}
+
+function renderDialogs() {
+  accountApi.status.mockResolvedValue({ state: "signed-out" });
+  useAccountDialogStore.setState({ view: "sign-in" });
+  const queryClient = new QueryClient();
+  const result = render(
+    <QueryClientProvider client={queryClient}>
+      <GlobalAccountDialogs />
+    </QueryClientProvider>,
+  );
+  return { result, queryClient };
+}
+
+describe("GlobalAccountDialogs — status-authoritative dismissal", () => {
+  afterEach(() => {
+    vi.clearAllMocks();
+    profileCapability.enabled = true;
+    useAccountDialogStore.setState({ view: "closed" });
+  });
+
+  it("keeps onboarding closed when the server has not enabled profile sync", async () => {
+    profileCapability.enabled = false;
+    const { queryClient } = renderDialogs();
+    accountApi.status.mockResolvedValue({ state: "signed-in", me: makeMe(null) });
+    await invalidateAccountStatus(queryClient);
+    await vi.waitFor(() => expect(useAccountDialogStore.getState().view).toBe("closed"));
+  });
+
+  it("closes the stuck waiting dialog when status reports signed-in with a profile", async () => {
+    const { queryClient } = renderDialogs();
+    await enterStuckSsoWait();
+
+    accountApi.status.mockResolvedValue({ state: "signed-in", me: makeMe(PROFILE) });
+    await invalidateAccountStatus(queryClient);
+
+    await vi.waitFor(() => {
+      expect(useAccountDialogStore.getState().view).toBe("closed");
+    });
+    await vi.waitFor(() => {
+      expect(page.getByText("Waiting for your browser…").elements()).toHaveLength(0);
+    });
+  });
+
+  it("advances the stuck waiting dialog to onboarding when the profile is null", async () => {
+    const { queryClient } = renderDialogs();
+    await enterStuckSsoWait();
+
+    accountApi.status.mockResolvedValue({ state: "signed-in", me: makeMe(null) });
+    await invalidateAccountStatus(queryClient);
+
+    await vi.waitFor(() => {
+      expect(useAccountDialogStore.getState().view).toBe("onboarding");
+    });
+    await expect.element(page.getByText("Set up your profile")).toBeVisible();
+  });
+
+  it("does not reopen after an explicit close while signed out", async () => {
+    const { queryClient } = renderDialogs();
+    await page.getByRole("button", { name: "Not now" }).click();
+    await vi.waitFor(() => {
+      expect(useAccountDialogStore.getState().view).toBe("closed");
+    });
+
+    await invalidateAccountStatus(queryClient);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(useAccountDialogStore.getState().view).toBe("closed");
+  });
+});

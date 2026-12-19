@@ -1,7 +1,3 @@
-// FILE: WorkspaceFilePreview.relocation.browser.tsx
-// Purpose: Browser regressions for out-of-root preview relocation and revalidation.
-// Layer: Focused component integration tests
-
 import "../index.css";
 
 import type { NativeApi } from "@synara/contracts";
@@ -135,6 +131,67 @@ it("returns to a newly created workspace file after relocation", async () => {
     await vi.waitFor(() => expect(resolveOutOfRootFileReference).toHaveBeenCalledTimes(2));
     await vi.waitFor(() => expect(document.body.textContent).toContain("workspace contents"));
     expect(document.body.textContent).not.toContain("external contents");
+  } finally {
+    restoreNativeApi();
+  }
+});
+
+it("routes an absolute directory grant failure to onOpenDirectory", async () => {
+  const workspaceRoot = "/Users/tester/projects/app";
+  const directoryPath = `${workspaceRoot}/src`;
+  const createLocalFilePreviewGrant = vi.fn().mockRejectedValue({
+    code: "LOCAL_PREVIEW_PATH_IS_DIRECTORY",
+    message: "This path is a folder, not a file.",
+  });
+  const onOpenDirectory = vi.fn().mockResolvedValue(true);
+  const restoreNativeApi = installNativeApi({
+    projects: { createLocalFilePreviewGrant },
+  } as unknown as NativeApi);
+
+  try {
+    await render(
+      <QueryClientProvider client={makeQueryClient()}>
+        <WorkspaceFilePreview
+          workspaceRoot={workspaceRoot}
+          filePath={directoryPath}
+          onOpenDirectory={onOpenDirectory}
+        />
+      </QueryClientProvider>,
+    );
+
+    await vi.waitFor(() => expect(onOpenDirectory).toHaveBeenCalledWith(directoryPath));
+    expect(document.body.textContent).not.toContain("An error occurred in Effect.tryPromise");
+  } finally {
+    restoreNativeApi();
+  }
+});
+
+it("routes a workspace directory read failure to onOpenDirectory", async () => {
+  const workspaceRoot = "/Users/tester/projects/app";
+  const directoryPath = "src/components";
+  const readFile = vi.fn().mockRejectedValue({
+    code: "WORKSPACE_PATH_IS_DIRECTORY",
+    message: "This path is a folder, not a file.",
+  });
+  const resolveOutOfRootFileReference = vi.fn().mockResolvedValue({ fullPath: null });
+  const onOpenDirectory = vi.fn().mockResolvedValue(true);
+  const restoreNativeApi = installNativeApi({
+    projects: { readFile, resolveOutOfRootFileReference },
+  } as unknown as NativeApi);
+
+  try {
+    await render(
+      <QueryClientProvider client={makeQueryClient()}>
+        <WorkspaceFilePreview
+          workspaceRoot={workspaceRoot}
+          filePath={directoryPath}
+          onOpenDirectory={onOpenDirectory}
+        />
+      </QueryClientProvider>,
+    );
+
+    await vi.waitFor(() => expect(onOpenDirectory).toHaveBeenCalledWith(directoryPath));
+    expect(resolveOutOfRootFileReference).not.toHaveBeenCalled();
   } finally {
     restoreNativeApi();
   }

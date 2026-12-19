@@ -1,14 +1,9 @@
-// FILE: ComposerLocalDirectoryMenu.tsx
-// Purpose: Render the inline composer popup used for browsing local files and folders after `@local`.
-// Layer: Chat composer UI
-// Depends on: the same Command primitives used by ComposerCommandMenu so both pickers share chrome.
-
 import type { ProjectFileSystemEntry, ProjectLocalSearchEntry } from "@synara/contracts";
 import type { Ref } from "react";
 import { useEffect, useImperativeHandle, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useDebouncedValue } from "@tanstack/react-pacer";
-import { ArrowUpIcon, FileIcon } from "~/lib/icons";
+import { ArrowUpIcon, FileIcon, FolderIcon } from "~/lib/icons";
 import { expandLocalFolderPath } from "~/lib/localFolderMentions";
 import { projectSearchLocalEntriesQueryOptions } from "~/lib/projectReactQuery";
 import { readNativeApi } from "~/nativeApi";
@@ -17,7 +12,6 @@ import {
   ELEVATED_HOVER_SURFACE_CLASS_NAME,
   ELEVATED_HOVER_SURFACE_RAISED_TEXT_CLASS_NAME,
 } from "~/surfaceStyles";
-import { FolderClosed } from "../FolderClosed";
 import {
   Command,
   CommandGroup,
@@ -30,16 +24,13 @@ import {
   COMPOSER_COMMAND_MENU_SURFACE_CLASS_NAME,
   COMPOSER_PICKER_MENU_POPUP_BODY_CLASS_NAME,
 } from "./composerPickerStyles";
+import { useTranslation, t } from "~/i18n";
 
 type EntriesByPath = Record<string, readonly ProjectFileSystemEntry[] | undefined>;
 
-// Delay search requests until the user stops typing — keeps chat input smooth
-// because every keystroke reshapes mentionQuery in the parent.
 const LOCAL_SEARCH_DEBOUNCE_MS = 220;
 const LOCAL_SEARCH_MIN_QUERY_LENGTH = 2;
 
-/** Row skin shared by every menu entry (use-this-folder, search hit, directory child), so
- *  keyboard highlight and pointer hover land on the same surface. */
 function directoryMenuRowClassName(isHighlighted: boolean): string {
   return cn(
     "cursor-pointer select-none gap-2 rounded-lg px-2 py-1",
@@ -49,9 +40,8 @@ function directoryMenuRowClassName(isHighlighted: boolean): string {
   );
 }
 
-/** Compact icon/text affordance in the menu header (go up, use this folder). */
 const DIRECTORY_MENU_HEADER_ACTION_CLASS_NAME = cn(
-  "shrink-0 rounded-md text-muted-foreground/70",
+  "shrink-0 rounded-md text-[var(--color-text-foreground-tertiary)]",
   ELEVATED_HOVER_SURFACE_RAISED_TEXT_CLASS_NAME,
 );
 
@@ -106,8 +96,6 @@ function deriveDirectoryAndFilter(mentionQuery: string): { directory: string; fi
   }
   const before = mentionQuery.slice(0, slashIndex);
   const after = mentionQuery.slice(slashIndex + 1);
-  // `/foo` (root) and `C:/foo` (drive) and `~/foo` (home) share a rule:
-  // the separator itself is the directory, everything before stays part of the root label.
   if (before === "" || /^[A-Za-z]:$/.test(before) || before === "~") {
     return { directory: mentionQuery.slice(0, slashIndex + 1), filter: after };
   }
@@ -126,8 +114,6 @@ function isRootDirectory(directoryPath: string): boolean {
   return false;
 }
 
-// Effect/fs errors come through with deep stack traces and absolute internal paths.
-// Surface a short, user-friendly reason so the popover stays tidy on missing/denied paths.
 function summarizeDirectoryLoadError(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error ?? "");
   if (/ENOENT|no such file or directory/i.test(raw)) {
@@ -150,11 +136,11 @@ export function ComposerLocalDirectoryMenu(props: {
   onNavigateFolder: (absolutePath: string) => void;
   handleRef?: Ref<ComposerLocalDirectoryMenuHandle>;
 }) {
+  const { t } = useTranslation();
+
   const { mentionQuery, rootLabel, homeDir, onSelectEntry, onNavigateFolder, handleRef } = props;
   const [entriesByPath, setEntriesByPath] = useState<EntriesByPath>({});
   const [loadingPaths, setLoadingPaths] = useState<ReadonlySet<string>>(() => new Set());
-  // Error keyed to the directory it was produced for: navigating away derives
-  // straight back to null with no state-resetting effect.
   const [errorState, setErrorState] = useState<{ dir: string; message: string } | null>(null);
   const [highlightState, setHighlightState] = useState<{
     dir: string;
@@ -167,31 +153,25 @@ export function ComposerLocalDirectoryMenu(props: {
 
   const expandedDirectory = expandLocalFolderPath(directory, homeDir);
 
-  // `~/...` paths can't be listed before homeDir is available from the server config.
   const isAwaitingHomeDir =
     (directory === "~" || directory.startsWith("~/") || directory.startsWith("~\\")) &&
     (!homeDir || homeDir.trim().length === 0);
 
   const errorMessage =
     errorState !== null && errorState.dir === expandedDirectory ? errorState.message : null;
-  const setErrorMessage = (message: string | null) =>
-    setErrorState(message === null ? null : { dir: expandedDirectory, message });
 
-  // Cache by the expanded absolute path so `~/Documents` and `/Users/me/Documents`
-  // share one entry instead of double-listing.
   useEffect(() => {
     if (!expandedDirectory) return;
     if (isAwaitingHomeDir) return;
     if (entriesByPath[expandedDirectory] !== undefined) return;
     if (loadingPaths.has(expandedDirectory)) return;
-    // Timeout-0 keeps every state write asynchronous (no wasted pre-paint
-    // render), which also keeps this component eligible for React Compiler.
+    // Timeout-0 keeps state writes asynchronous (no pre-paint render) and the component eligible for React Compiler.
     let cancelled = false;
     const timeoutId = window.setTimeout(() => {
       if (cancelled) return;
       const api = readNativeApi();
       if (!api) {
-        setErrorMessage("App is still connecting. Try again in a moment.");
+        setErrorState({ dir: expandedDirectory, message: t("chat:projectPicker_connecting") });
         return;
       }
 
@@ -206,7 +186,7 @@ export function ComposerLocalDirectoryMenu(props: {
         })
         .catch((error) => {
           setEntriesByPath((current) => ({ ...current, [expandedDirectory]: [] }));
-          setErrorMessage(summarizeDirectoryLoadError(error));
+          setErrorState({ dir: expandedDirectory, message: summarizeDirectoryLoadError(error) });
         })
         .finally(() => {
           setLoadingPaths((current) => {
@@ -220,15 +200,13 @@ export function ComposerLocalDirectoryMenu(props: {
       cancelled = true;
       window.clearTimeout(timeoutId);
     };
-  }, [entriesByPath, expandedDirectory, isAwaitingHomeDir, loadingPaths]);
+  }, [entriesByPath, expandedDirectory, isAwaitingHomeDir, loadingPaths, t]);
 
   const rawEntries = entriesByPath[expandedDirectory];
   const isLoading = loadingPaths.has(expandedDirectory);
 
   const normalizedFilter = filter.trim();
   const lowerFilter = normalizedFilter.toLowerCase();
-  // Dotfiles are hidden by default, but unhide them as soon as the user opts
-  // in by typing a leading `.` - devs want `.config`/`.ssh` to be reachable.
   const includeDotfiles = normalizedFilter.startsWith(".");
   const folders: ProjectFileSystemEntry[] = [];
   const files: ProjectFileSystemEntry[] = [];
@@ -241,15 +219,11 @@ export function ComposerLocalDirectoryMenu(props: {
     else files.push(entry);
   }
 
-  // Only offer "Use this folder" as a keyboard-accessible row when the user has
-  // navigated past the root - the root itself never makes sense as a mention.
   const currentFolderRow: VisibleRow | null =
     !isRootDirectory(directory) && filter.trim().length === 0
       ? { kind: "use-current", separator: detectPathSeparator(directory) }
       : null;
 
-  // Debounce the raw filter so keystrokes don't fan out into fuzzy-search RPCs.
-  // The local listing still reacts immediately because it reads from `filter`.
   const [debouncedFilter] = useDebouncedValue(filter, {
     wait: LOCAL_SEARCH_DEBOUNCE_MS,
   });
@@ -290,9 +264,6 @@ export function ComposerLocalDirectoryMenu(props: {
   for (const entry of files) visibleRows.push({ kind: "entry", entry });
   for (const entry of searchRows) visibleRows.push({ kind: "search", entry });
 
-  // Highlight keyed to the (directory, filter) it was set under, clamped to
-  // the row count — navigation or filtering derives back to 0 in the same
-  // render, with no state-syncing effects.
   const rawHighlightedIndex =
     highlightState !== null && highlightState.dir === directory && highlightState.filter === filter
       ? highlightState.index
@@ -319,13 +290,9 @@ export function ComposerLocalDirectoryMenu(props: {
 
   const handleActivateEntry = (entry: ProjectFileSystemEntry) => {
     if (entry.kind === "directory") {
-      // Preserve the `~` prefix while the user keeps drilling in - the typed
-      // composer text stays short until they commit a final selection.
       const displayPath = joinDirectoryPath(directory, entry.name);
       onNavigateFolder(displayPath);
     } else {
-      // Commit with the fully expanded absolute path so the server receives
-      // a stable reference even if the user originally typed `~/`.
       const absolute = joinDirectoryPath(expandedDirectory, entry.name);
       void onSelectEntry(absolute, entry);
     }
@@ -399,7 +366,7 @@ export function ComposerLocalDirectoryMenu(props: {
           {parent ? (
             <button
               type="button"
-              aria-label="Go up one directory"
+              aria-label={t("chat:localDirectory_goUpDirectory")}
               onMouseDown={(event) => event.preventDefault()}
               onClick={handleGoUp}
               className={cn(
@@ -410,9 +377,9 @@ export function ComposerLocalDirectoryMenu(props: {
               <ArrowUpIcon className="size-3.5" />
             </button>
           ) : (
-            <FolderClosed className="size-3.5 shrink-0 text-muted-foreground/70" />
+            <FolderIcon className="size-3.5 shrink-0 text-[var(--color-text-foreground-tertiary)]" />
           )}
-          <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-foreground/80">
+          <span className="min-w-0 flex-1 truncate text-ui-sm font-medium text-muted-foreground">
             {headerLabel}
           </span>
           {!isRootDirectory(directory) ? (
@@ -420,9 +387,9 @@ export function ComposerLocalDirectoryMenu(props: {
               type="button"
               onMouseDown={(event) => event.preventDefault()}
               onClick={handleSelectCurrentDirectory}
-              className={cn(DIRECTORY_MENU_HEADER_ACTION_CLASS_NAME, "px-1.5 py-0.5 text-[10.5px]")}
+              className={cn(DIRECTORY_MENU_HEADER_ACTION_CLASS_NAME, "px-1.5 py-0.5 text-ui-xs")}
             >
-              Use this folder
+              {t("chat:localDirectory_useThisFolder")}
             </button>
           ) : null}
         </div>
@@ -489,8 +456,8 @@ export function ComposerLocalDirectoryMenu(props: {
                   <CommandSeparator className="my-0.5" />
                 ) : null}
                 <CommandGroup>
-                  <CommandGroupLabel className="px-2 pt-1.5 pb-1 text-[10px] font-semibold text-muted-foreground/55">
-                    Matches deeper
+                  <CommandGroupLabel className="px-2 pt-1.5 pb-1 text-ui-xs font-semibold text-[var(--color-text-foreground-tertiary)]">
+                    {t("chat:localDirectory_matchesDeeper")}
                   </CommandGroupLabel>
                   {searchRows.map((entry, searchIndex) => {
                     const absoluteIndex = searchRowStartIndex + searchIndex;
@@ -512,24 +479,28 @@ export function ComposerLocalDirectoryMenu(props: {
           </CommandList>
         </div>
         {isAwaitingHomeDir ? (
-          <p className="px-2 py-1.5 text-muted-foreground/50 text-[11px]">
-            Waiting for home directory from server…
+          <p className="px-2 py-1.5 text-[var(--color-text-foreground-tertiary)] text-ui-sm">
+            {t("chat:waitingForHomeDirectoryFromServer")}
           </p>
         ) : isLoading && visibleCount === 0 ? (
-          <p className="px-2 py-1.5 text-muted-foreground/50 text-[11px]">Loading local files…</p>
+          <p className="px-2 py-1.5 text-[var(--color-text-foreground-tertiary)] text-ui-sm">
+            {t("chat:loadingLocalFiles")}
+          </p>
         ) : errorMessage ? (
-          <p className="px-2 py-1.5 text-destructive/80 text-[11px]">{errorMessage}</p>
+          <p className="px-2 py-1.5 text-destructive/80 text-ui-sm">{errorMessage}</p>
         ) : isSearchPending ? (
-          <p className="px-2 py-1.5 text-muted-foreground/50 text-[11px]">
-            Searching nested files…
+          <p className="px-2 py-1.5 text-[var(--color-text-foreground-tertiary)] text-ui-sm">
+            {t("chat:searchingNestedFiles")}
           </p>
         ) : visibleCount === 0 ? (
-          <p className="px-2 py-1.5 text-muted-foreground/50 text-[11px]">
-            {filter.trim().length > 0 ? "No matches." : "No files or folders here."}
+          <p className="px-2 py-1.5 text-[var(--color-text-foreground-tertiary)] text-ui-sm">
+            {filter.trim().length > 0
+              ? t("chat:localDirectory_noMatches")
+              : t("chat:localDirectory_noFilesOrFolders")}
           </p>
         ) : searchQuery.data?.truncated ? (
-          <p className="px-2 py-1 text-muted-foreground/40 text-[10.5px]">
-            Showing top matches. Keep typing to narrow.
+          <p className="px-2 py-1 text-[var(--color-text-foreground-tertiary)] text-ui-xs">
+            {t("chat:localDirectory_showingTopMatches")}
           </p>
         ) : null}
       </div>
@@ -544,6 +515,8 @@ function UseCurrentFolderRow(props: {
   onHighlight: (index: number) => void;
   onActivate: () => void;
 }) {
+  const { t } = useTranslation();
+
   const { directoryLabel, index, isHighlighted, onHighlight, onActivate } = props;
   return (
     <CommandItem
@@ -558,12 +531,14 @@ function UseCurrentFolderRow(props: {
       }}
       onClick={onActivate}
     >
-      <FolderClosed className="size-3.5 text-muted-foreground/60" />
+      <FolderIcon className="size-3.5 text-[var(--color-text-foreground-tertiary)]" />
       <div className="min-w-0 flex flex-1 items-center gap-1.5 overflow-hidden">
-        <span className="shrink-0 text-[11.5px] font-medium text-foreground/80">
-          Use this folder
+        <span className="shrink-0 text-ui-sm font-medium text-muted-foreground">
+          {t("chat:localDirectory_useThisFolder")}
         </span>
-        <span className="truncate text-[11px] text-muted-foreground/55">{directoryLabel}</span>
+        <span className="truncate text-ui-sm text-[var(--color-text-foreground-tertiary)]">
+          {directoryLabel}
+        </span>
       </div>
     </CommandItem>
   );
@@ -573,12 +548,10 @@ function buildSearchRowSubtitle(entry: ProjectLocalSearchEntry, rootPath: string
   const parent = entry.parentPath ?? "";
   if (!parent) return "";
   if (rootPath.length > 0 && parent.startsWith(rootPath)) {
-    // Strip the root prefix so long absolute paths don't eat the row; leave a leading
-    // separator so the relative hop stays readable (e.g. `/src/components`).
     const relative = parent.slice(rootPath.length);
     if (relative.length === 0) return "";
     if (relative.startsWith("/") || relative.startsWith("\\")) return relative;
-    return `/${relative}`;
+    return t("chat:symbol", { value0: relative });
   }
   return parent;
 }
@@ -609,16 +582,16 @@ function LocalSearchRow(props: {
       onClick={() => onActivate(entry)}
     >
       {isDirectory ? (
-        <FolderClosed className="size-3.5 text-muted-foreground/60" />
+        <FolderIcon className="size-3.5 text-[var(--color-text-foreground-tertiary)]" />
       ) : (
-        <FileIcon className="size-3.5 text-muted-foreground/60" />
+        <FileIcon className="size-3.5 text-[var(--color-text-foreground-tertiary)]" />
       )}
       <div className="min-w-0 flex flex-1 items-center gap-3">
-        <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium text-foreground/80">
+        <span className="min-w-0 flex-1 truncate text-ui-sm font-medium text-muted-foreground">
           {entry.name}
         </span>
         {subtitle ? (
-          <span className="shrink-0 max-w-[60%] truncate pl-2 text-right text-[10.5px] text-muted-foreground/42">
+          <span className="shrink-0 max-w-[60%] truncate pl-2 text-right text-ui-xs text-[var(--color-text-foreground-tertiary)]">
             {subtitle}
           </span>
         ) : null}
@@ -651,12 +624,12 @@ function LocalEntryRow(props: {
       onClick={() => onActivate(entry)}
     >
       {isDirectory ? (
-        <FolderClosed className="size-3.5 text-muted-foreground/60" />
+        <FolderIcon className="size-3.5 text-[var(--color-text-foreground-tertiary)]" />
       ) : (
-        <FileIcon className="size-3.5 text-muted-foreground/60" />
+        <FileIcon className="size-3.5 text-[var(--color-text-foreground-tertiary)]" />
       )}
       <div className="min-w-0 flex flex-1 items-center gap-1.5 overflow-hidden">
-        <span className="truncate text-[11.5px] font-medium text-foreground/80">{entry.name}</span>
+        <span className="truncate text-ui-sm font-medium text-muted-foreground">{entry.name}</span>
       </div>
     </CommandItem>
   );

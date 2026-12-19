@@ -1,19 +1,48 @@
-// FILE: main.ts
-// Purpose: Starts the Electron shell, backend process, native menus, IPC bridges, and updater.
-// Layer: Desktop main process
-// Depends on: Electron, backend startup helpers, browser manager, and update runtime.
+import { importElectronUpdater } from "./electronUpdaterModule";
+import {
+  attachDesktopUpdateControl,
+  DESKTOP_UPDATE_IPC_ENV,
+  supportsDesktopUpdateControl,
+} from "./desktopUpdateControl";
+import { registerRemoteResourceBroker, REMOTE_RESOURCE_SCHEME } from "./remoteResourceBroker";
+import { showDiagnosticStartupDialog } from "./startupDiagnosticDialog";
+import { t } from "./i18n";
+import { attachAppSubframeNavigationGuard } from "./subframeNavigationGuard";
+import { CuaDriverHost, sweepOrphanedCuaDriversInBackground } from "./cuaDriverHost";
+import {
+  backendCompileCacheEnv,
+  pruneBackendCompileCaches,
+  resolveBackendCompileCacheDir,
+} from "./backendCompileCache";
+import { createLinuxCuaDriverHost } from "./linuxCuaDriverHost";
+import { LinuxEscapeKillSwitchMonitor, linuxEscapeSession } from "./linuxEscapeKillSwitchMonitor";
+import { ComputerFrameTap } from "./computerFrameTap";
+import { ComputerShield } from "./computerShield";
+import { ProductAnalytics } from "./productAnalytics";
+import { attachBackendReliability } from "./backendReliability";
+import { attachProductAnalyticsIpc } from "./productAnalyticsIpc";
+import { parseAttentionBadgeCount, resolveAppBadgeCount } from "./appBadge";
+import { readNotificationIconDataUrl } from "./notificationIcon";
+import { createDesktopNotificationRetainer } from "./notificationRetention";
+import { registerComputerDesktopLifecycle } from "./computerDesktopLifecycle";
+import { COMPUTER_PERMISSION_KINDS } from "@synara/shared/computerGrants";
+import { CUA_HOST_SOCKET_ENV } from "@synara/shared/cuaDriverProtocol";
+import { MODEL_SCREEN_IMAGE_MAX_DIMENSION } from "@synara/shared/modelImageBudget";
+import { spawnProcessSync } from "@synara/shared/processRuntime";
 
 import * as ChildProcess from "node:child_process";
 import * as Crypto from "node:crypto";
 import * as FS from "node:fs";
+import * as Http from "node:http";
+import * as Net from "node:net";
 import * as OS from "node:os";
 import * as Path from "node:path";
-// Electron-only builtin that sees app.asar as a real file instead of a virtual
-// directory — required to stat the archive itself for swap detection.
+// Electron-only builtin that sees app.asar as a real file, needed to stat the archive itself for swap detection.
 import * as OriginalFS from "original-fs";
 
 import {
   app,
+  autoUpdater as nativeAutoUpdater,
   BrowserWindow,
   clipboard,
   dialog,
@@ -24,49 +53,78 @@ import {
   nativeImage,
   nativeTheme,
   protocol,
+  powerMonitor,
+  powerSaveBlocker,
   screen,
+  safeStorage,
   session,
   shell,
   systemPreferences,
 } from "electron";
+import { configureDesktopElectronNetwork } from "./configureElectronNetwork";
+import { getBetterwrightNetworkGuard } from "./browserAutomation/betterwrightNetworkGuard";
 import type {
   BrowserWindowConstructorOptions,
   FileFilter,
   IpcMainEvent,
+  IpcMainInvokeEvent,
   MenuItemConstructorOptions,
+  MessageBoxOptions,
 } from "electron";
-import * as Effect from "effect/Effect";
 import type {
   DesktopTheme,
   DesktopUpdateActionResult,
   DesktopUpdateState,
+  DesktopWindowButtonLayout,
+  DesktopWindowState,
+  DesktopWindowTranslucency,
 } from "@synara/contracts";
-import {
-  autoUpdater,
-  BaseUpdater,
-  CancellationToken,
-  type UpdateDownloadedEvent,
-} from "electron-updater";
+import { DESKTOP_MINI_CHAT_WINDOW_NAME } from "@synara/contracts";
+import type { CancellationToken, UpdateDownloadedEvent } from "electron-updater";
 
-import type { ContextMenuItem } from "@synara/contracts";
+import { buildContextMenuTemplate } from "./contextMenuTemplate";
+import {
+  createContextMenuIconWireCache,
+  createNotificationIconWireCache,
+  sliceTightUint8Array,
+  type DesktopNotificationWireInput,
+} from "./ipcWireCodec";
 import { isKeyboardShortcutsHelpChord } from "@synara/shared/browserShortcuts";
 import { getMacTrafficLightPosition } from "@synara/shared/desktopChrome";
+import { formatBytes } from "@synara/shared/formatBytes";
+import { DEVICE_HELPER_SOURCE_DIR_ENV } from "@synara/shared/deviceHelperCache";
 import {
-  SYNARA_DESKTOP_UPDATE_CHANNEL,
-  resolveSynaraDesktopFlavor,
+  desktopUpdateChannel,
+  SYNARA_DESKTOP_SMOKE_USER_DATA_ENV,
+  SYNARA_DESKTOP_BUNDLE_ID_ENV,
+  SYNARA_SOURCE_DESKTOP_BUILD_MARKER,
+  canOverrideDesktopSmokeUserData,
+  resolveSynaraDesktopRuntimeFlavor,
   synaraDesktopIdentity,
+  synaraSourceDesktopIdentity,
 } from "@synara/shared/desktopIdentity";
-import { NetService } from "@synara/shared/Net";
 import { applyShellEnvironmentHydrationMarker } from "@synara/shared/shell";
 import { RotatingFileSink } from "@synara/shared/logging";
+import {
+  MIGRATION_DIVERGENCE_CONSENT_ENV,
+  MIGRATION_RUNTIME_SOURCE_DIGEST_ENV,
+  type MigrationRuntimeIdentityMismatch,
+  type MigrationSchemaTooNewStartupBlock,
+} from "@synara/shared/migrationRecovery";
 import { ensureStaticSnapshot, findAsarArchivePath } from "@synara/shared/staticSnapshot";
-import { isBackendReadinessAborted, waitForHttpReady } from "./backendReadiness";
+import {
+  BackendReadinessAbortedError,
+  isBackendReadinessAborted,
+  waitForHttpReady,
+} from "./backendReadiness";
 import { resolveBackendNodeArgs } from "./backendNodeOptions";
 import {
   retainLiveBackendAfterShutdownFailure,
   requireWindowsBackendExit,
   runAfterDesktopShutdown,
+  shutdownDesktopServices,
   shouldDeferDesktopWindowClose,
+  shouldHideMainWindowOnClose,
   stopPosixBackendAndWait,
   stopWindowsBackendAndWait,
 } from "./backendShutdown";
@@ -77,17 +135,61 @@ import {
   isWatchableBundlePath,
   type BundleSignature,
 } from "./bundleSwapDetection";
-import { waitForBackendStartupReady } from "./backendStartupReadiness";
+import {
+  isBackendStartupReadyResponse,
+  monitorBackendStartupHealth,
+  waitForBackendStartupReady,
+} from "./backendStartupReadiness";
+import { BetaDiagnostics, type BetaDiagnosticsEventName } from "./betaDiagnostics";
+import { attachBetaRendererDiagnostics } from "./betaRendererDiagnostics";
 import { showDesktopConfirmDialog } from "./confirmDialog";
+import {
+  desktopAppIconResourceName,
+  isSelectableDesktopAppIcon,
+  readDesktopAppIconPreference,
+  type SelectableDesktopAppIcon,
+  shouldUpdateDesktopAppIcon,
+  usesMacBundleAppIcon,
+  writeDesktopAppIconPreference,
+} from "./desktopAppIcon";
+import {
+  applyWindowsTaskbarIcon,
+  collectWindowsShortcutPaths,
+  nextWindowsShellIconCacheKey,
+  resolveWindowsShellIconCacheDirectory,
+  syncWindowsShortcutIcons,
+  windowsShellIconContentKey,
+  windowsShellIconCachePath,
+} from "./windowsTaskbarIcon";
+import {
+  applyWindowsShellAppUserModel,
+  ensureWindowsShellAppUserModelHelper,
+  nativeWindowHandleToHwnd,
+} from "./windowsShellAppUserModel";
+import { createExclusiveApplyQueue } from "./exclusiveApplyQueue";
+import { extractIcoPngImages, toWindowsShellIco } from "./windowsShellIco";
 import {
   makeUpdateInstallPreparationCoordinator,
   type UpdateInstallPreparationAttempt,
 } from "./updateInstallPreparation";
 import {
+  makeDeferredDesktopQuitIntentCoordinator,
+  settleDeferredDesktopQuitAfterUpdaterFailure,
+} from "./desktopQuitIntent";
+import {
+  makeRunningChatsQuitGuard,
+  parseQuitConfirmationReference,
+  shouldPromptForRunningChatsBeforeQuit,
+} from "./runningChatsQuitGuard";
+import { installShutdownSignalHandlers } from "./shutdownSignals";
+import {
+  hasVerifiedDesktopMigrationRestore,
   hasPendingDesktopMigrationRecovery,
+  invalidMigrationStartupRecoveryChoices,
   requiresDesktopMigrationRecovery,
   recoverDesktopMigrationIfRequired,
   resolveDesktopMigrationRecoveryPaths,
+  resolveDesktopMigrationRestoreCandidate,
   restoreDesktopMigrationBackup,
   type DesktopMigrationRecoveryDecision,
   type DesktopMigrationRecoveryOutcome,
@@ -101,9 +203,25 @@ import {
   serializeLaunchVersionRecord,
   shouldRefreshIconCache,
 } from "./macIconCacheRefresh";
+import { persistMacAppIcon } from "./macAppIcon";
+import {
+  linuxDataHome,
+  persistLinuxAppIcon,
+  resolveLinuxDesktopIconName,
+  syncLinuxAppImageDesktopEntry,
+} from "./linuxAppIcon";
+import {
+  MAC_WINDOW_VIBRANCY,
+  createWindowMaterialApplier,
+  parseDesktopWindowMaterial,
+  parseHyprlandBlurEnabled,
+  resolveDesktopWindowTranslucency,
+  type WindowMaterialAddon,
+} from "./windowMaterial";
 import { collectMacUpdateDiagnostics } from "./macUpdateDiagnostics";
 import { openInitialBackendWindow } from "./initialBackendWindowOpen";
 import { isTrustedMediaPermissionRequest } from "./mediaPermissions";
+import { isClipboardWritePermission } from "./clipboardPermissions";
 import {
   installResumableUpdateDownloader,
   type ResumableDownloaderTarget,
@@ -120,26 +238,40 @@ import {
 import { captureBackendProcessOutput } from "./backendProcessOutput";
 import { syncShellEnvironment } from "./syncShellEnvironment";
 import {
+  embeddedDesktopMigrationRuntimeSourceDigest,
+  inspectDesktopMigrationRuntimeIdentity,
+} from "./migrationBundleIdentity";
+import { MigrationConsentHandoff } from "./migrationConsentHandoff";
+import {
   RENDERER_MAX_AUTOMATIC_RELOADS,
   RendererCrashPolicy,
   type RendererCrashResponse,
 } from "./rendererCrashRecovery";
 import {
   type DownloadProgressSample,
+  canCheckForDesktopUpdates,
   getAutoUpdateDisabledReason,
   getDownloadStallTimeoutMessage,
   hasDownloadProgressAdvanced,
   isExpectedStalledDownloadCancellationError,
+  isUpdateVersionAllowedForFlavor,
   isUpdateVersionNewer,
   shouldBroadcastDownloadProgress,
+  shouldAcceptAvailableUpdate,
   shouldCheckForUpdatesOnForeground,
 } from "./updateState";
 import { registerDesktopVoiceTranscriptionHandler } from "./voiceTranscription";
 import {
   applyDesktopPhysicalZoomAction,
+  DEFAULT_DESKTOP_MENU_ACCELERATORS,
+  type DesktopMenuAccelerators,
   resolveDesktopMenuAccelerator,
   resolveDesktopPhysicalZoomAction,
+  resolveDesktopZoomShortcutAction,
   resolveKeyboardShortcutsMenuAccelerator,
+  resolveMatesMenuAccelerator,
+  resolveReportedMenuAccelerators,
+  sameDesktopMenuAccelerators,
   shouldUseNativeZoomMenuRoles,
 } from "./menuShortcuts";
 import {
@@ -152,6 +284,7 @@ import {
   reduceDesktopUpdateStateOnDownloadStart,
   reduceDesktopUpdateStateOnInstallFailure,
   reduceDesktopUpdateStateOnInstallRestartFailure,
+  reduceDesktopUpdateStateOnInstallStart,
   reduceDesktopUpdateStateOnNoUpdate,
   reduceDesktopUpdateStateOnUpdateAvailable,
 } from "./updateMachine";
@@ -179,7 +312,17 @@ import {
 } from "./updateArtifactIdentity";
 import { buildGitHubReleasesPageUrl, resolveGitHubUpdateSource } from "./githubUpdateFeed";
 import { isArm64HostRunningIntelBuild, resolveDesktopRuntimeInfo } from "./runtimeArch";
+import { MacUpdateInstallHandoff } from "./macUpdateInstallHandoff";
 import { BROWSER_SESSION_PARTITION, DesktopBrowserManager } from "./browserManager";
+import { BrowserSessionRestore } from "./browserAutomation/browserSessionRestore";
+import { createCookieSessionBackend } from "./browserAutomation/electronCookieSession";
+import { BrowserVault } from "./browserAutomation/browserVault";
+import { BrowserVaultCapture } from "./browserAutomation/browserVaultCapture";
+import { registerBrowserVaultIpc } from "./browserVaultIpc";
+import { registerSafariAccessIpc } from "./safariAccessIpc";
+import { showInFileManager } from "./showInFileManager";
+import { BrowserCookieImport } from "./browserAutomation/browserCookieImport";
+import { shutdownBrowserServices } from "./browserAutomation/browserShutdown";
 import {
   registerBrowserIpcHandlers,
   sendBrowserAnnotationEvent,
@@ -197,8 +340,27 @@ import {
   resolveDesktopAppDataBase,
   resolveDesktopUserDataPath,
 } from "./desktopUserDataProfile";
-import { isBrokenPipeError } from "./desktopProcessErrors";
+import { handleDesktopStdioError, isBrokenPipeError } from "./desktopProcessErrors";
 import { createDesktopStaticProtocolResolver } from "./desktopStaticProtocol";
+import {
+  readCustomTitleBarSettings,
+  resolveDesktopCustomTitleBarState,
+  resolveDesktopTitleBarFrameOptions,
+  writeCustomTitleBarPreference,
+} from "./desktopCustomTitleBar";
+import { readLinuxWindowButtonLayout } from "./linuxWindowButtonLayout";
+import { resolveHyprlandWindowControls } from "./hyprlandWindowControls";
+import {
+  normalizeAgentCursorStylePreference,
+  readAgentCursorPreference,
+  writeAgentCursorPreference,
+} from "./agentCursorPreference";
+import {
+  createKeepAwakeController,
+  type KeepAwakeController,
+  readKeepAwakePreference,
+  writeKeepAwakePreference,
+} from "./keepAwake";
 import {
   readDesktopWindowState,
   resolveVisibleWindowBounds,
@@ -211,46 +373,114 @@ import {
 } from "./desktopStorageMigration";
 import { DESKTOP_IPC_CHANNELS } from "./ipcChannels";
 import { DesktopAppSnapManager } from "./appSnapManager";
+import { notifyBackendComputerEmergencyStop } from "./computerEmergencyStopNotice";
+import { EscapeKillSwitchMonitor } from "./escapeKillSwitchMonitor";
+import {
+  AudioLevelMonitor,
+  listAudioInputDevices,
+  MAX_MICROPHONE_ID_LENGTH,
+} from "./audioLevelMonitor";
+import {
+  AUDIO_TRAIL_BETA_FEATURE,
+  isBetaFeatureEnabled,
+  MATES_BETA_FEATURE,
+  NOTCH_ISLAND_BETA_FEATURE,
+} from "@synara/shared/betaFeatures";
+import {
+  createNotchIslandController,
+  NotchIslandHost,
+  type NotchIslandController,
+  readNotchIslandPreference,
+  writeNotchIslandPreference,
+} from "./notchIsland";
+import {
+  attachMiniChatWindow,
+  MINI_CHAT_COMPACT_SIZE,
+  resolveMiniChatWindowOptions,
+  setMiniChatCompact,
+  setMiniChatCompactHeight,
+} from "./miniChatWindow";
+import {
+  EMPTY_NOTCH_ISLAND_SNAPSHOT,
+  sanitizeNotchIslandChat,
+  sanitizeNotchIslandSnapshot,
+} from "./notchIslandSnapshot";
+import { isQuickChatAvailable } from "@synara/shared/quickChat";
+import { QuickChatController, quickChatWindowBounds } from "./quickChatShortcut";
 import { hardenBrowserAnnotationWebviewPreferences } from "./browserAnnotations/webviewSecurity";
 import { LOCAL_HTML_PREVIEW_SCHEME } from "./localHtmlPreviewProtocol";
 import {
+  APP_SNAP_SETTINGS_PANE_URLS,
   registerAppSnapIpcHandlers,
   sendAppSnapCaptured,
   sendAppSnapError,
+  sendAppSnapPermissionGuideState,
   sendAppSnapState,
 } from "./appSnapIpc";
 
-// Capture the real archive identity before any explicit app.asar lookup. Static
-// snapshotting and the runtime watcher both use this same generation as their
-// baseline, so a replacement during startup cannot silently become "normal."
+const requestedSourceBuildMarker = process.env.SYNARA_SOURCE_DESKTOP_BUILD_MARKER;
+if (
+  requestedSourceBuildMarker !== undefined &&
+  requestedSourceBuildMarker !== SYNARA_SOURCE_DESKTOP_BUILD_MARKER
+) {
+  throw new Error("The source desktop launcher and built main are incompatible. Rebuild Synara.");
+}
+
 const startupBundleIdentity = captureStartupBundleIdentity();
 
-// Deliberately still on the pre-`whenReady()` path. On posix it is normally a cache read
-// (see `createCachedLoginShellEnvironmentReader`); only a first launch, a changed shell
-// startup file, or an aged-out entry pays the ~1s login-shell probe again.
-// The reads a few lines below decide where this install's data lives, and two of them
-// depend on what this probe brings in: `resolveUserDataPath()` takes the Electron profile
-// directory from XDG_CONFIG_HOME on Linux, which the login-shell probe captures, and
-// `BASE_DIR` prefers SYNARA_HOME, which the Windows registry read hydrates whenever the
-// user set it persistently. Resolving either against an unhydrated environment would
-// silently relocate an existing user's profile and data directory.
-// (The probe also carries PATH, SSH_AUTH_SOCK and HOMEBREW_* for later provider spawns.
-// APPDATA on Windows is inherited from the process env, not hydrated here.)
+// Keep this before whenReady(): XDG_CONFIG_HOME and SYNARA_HOME come from this probe and an unhydrated env would relocate the user's profile.
 const shellEnvironmentSync = syncShellEnvironment();
 
 const IPC = DESKTOP_IPC_CHANNELS;
 const MAX_CLIPBOARD_IMAGE_DATA_URL_LENGTH = 16 * 1024 * 1024;
-const isDevelopment = Boolean(process.env.VITE_DEV_SERVER_URL);
-const desktopFlavor = resolveSynaraDesktopFlavor({
+const { synaraDesktopFlavor: packagedDesktopFlavor, synaraCommitHash } = app.isPackaged
+  ? (JSON.parse(FS.readFileSync(Path.join(app.getAppPath(), "package.json"), "utf8")) as {
+      synaraDesktopFlavor?: unknown;
+      synaraCommitHash?: unknown;
+    })
+  : {};
+const isSourceDesktopBuild =
+  requestedSourceBuildMarker === SYNARA_SOURCE_DESKTOP_BUILD_MARKER &&
+  packagedDesktopFlavor === undefined;
+const isDevelopment =
+  (!app.isPackaged || isSourceDesktopBuild) && Boolean(process.env.VITE_DEV_SERVER_URL);
+const desktopFlavor = resolveSynaraDesktopRuntimeFlavor({
+  isPackaged: app.isPackaged,
   isDevelopment,
+  packagedFlavor: packagedDesktopFlavor,
   requestedFlavor: process.env.SYNARA_DESKTOP_FLAVOR,
+  allowDevelopmentOverride: isSourceDesktopBuild,
 });
-const desktopIdentity = synaraDesktopIdentity(desktopFlavor);
+const desktopIdentity = isSourceDesktopBuild
+  ? synaraSourceDesktopIdentity(synaraDesktopIdentity(desktopFlavor))
+  : synaraDesktopIdentity(desktopFlavor);
+// Remote ignores SYNARA_HOME so a globally exported Stable home cannot make it open and migrate Stable's database.
 const BASE_DIR =
-  process.env.SYNARA_HOME?.trim() ||
+  (desktopFlavor === "remote"
+    ? process.env.SYNARA_REMOTE_HOME?.trim()
+    : process.env.SYNARA_HOME?.trim()) ||
   Path.join(OS.homedir(), desktopIdentity.defaultHomeDirectoryName);
 const STATE_DIR = Path.join(BASE_DIR, "userdata");
 const DESKTOP_WINDOW_STATE_PATH = Path.join(STATE_DIR, "desktop-window-state.json");
+const DESKTOP_APP_ICON_PATH = Path.join(STATE_DIR, "desktop-app-icon");
+const DESKTOP_CUSTOM_TITLE_BAR_PATH = Path.join(STATE_DIR, "desktop-custom-title-bar.json");
+function translateAutoUpdateDisabledReason(reason: string): string {
+  const keys: Readonly<Record<string, string>> = {
+    "Automatic updates are not available because no update feed is configured.":
+      "desktop:automaticUpdatesAreNotAvailableBecauseNoUpdateFeed",
+    "Automatic updates are only available in packaged production builds.":
+      "desktop:automaticUpdatesAreOnlyAvailableInPackagedProductionBuilds",
+    "Automatic updates are disabled by the SYNARA_DISABLE_AUTO_UPDATE setting.":
+      "desktop:automaticUpdatesAreDisabledByTheSYNARADISABLEAUTO",
+    "Automatic updates on Linux require running the AppImage build.":
+      "desktop:automaticUpdatesOnLinuxRequireRunningTheAppImageBuild",
+  };
+  return keys[reason] ? t(keys[reason]) : reason;
+}
+
+const AGENT_CURSOR_PREFERENCE_PATH = Path.join(STATE_DIR, "agent-cursor-colors.json");
+const KEEP_AWAKE_PREFERENCE_PATH = Path.join(STATE_DIR, "keep-awake.json");
+const NOTCH_ISLAND_PREFERENCE_PATH = Path.join(STATE_DIR, "notch-island.json");
 const DESKTOP_SCHEME = desktopIdentity.scheme;
 const ROOT_DIR = Path.resolve(__dirname, "../../..");
 const APP_DISPLAY_NAME = desktopIdentity.displayName;
@@ -263,40 +493,105 @@ const BACKEND_LOG_FILE_NAME = "server-child.log";
 const LOG_FILE_MAX_BYTES = 10 * 1024 * 1024;
 const LOG_FILE_MAX_FILES = 10;
 const APP_RUN_ID = Crypto.randomBytes(6).toString("hex");
+const PRODUCT_ANALYTICS_STARTUP_AT = performance.now();
 const DESKTOP_BACKEND_SHUTDOWN_TOKEN = Crypto.randomBytes(32).toString("hex");
 const DESKTOP_BROWSER_HOST_CAPABILITY = Crypto.randomBytes(32).toString("base64url");
 const DESKTOP_BROWSER_HOST_CAPABILITY_FD = 3;
-// Electron's single-instance lock is scoped through userData on Windows/Linux.
-// Set the flavor-specific profile first so Stable, Dev, and Canary never contend
-// for the same lock even when they use the same Electron executable.
+// Electron's single-instance lock is scoped via userData on Windows/Linux; set the flavor profile first so flavors never contend.
 const userDataPath = resolveUserDataPath();
 app.setPath("userData", userDataPath);
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
+
+const productAnalytics = new ProductAnalytics({
+  homeDir: BASE_DIR,
+  channel: desktopFlavor === "remote" ? "remote" : "stable",
+  appVersion: app.getVersion(),
+  platform: process.platform,
+  defaultEnabled: desktopFlavor === "production" || desktopFlavor === "remote",
+});
+if (hasSingleInstanceLock) productAnalytics.initialize();
+
+const betaDiagnostics =
+  desktopFlavor === "remote"
+    ? new BetaDiagnostics({
+        homeDir: BASE_DIR,
+        flavor: desktopFlavor,
+        isEnabled: () => productAnalytics.getState().enabled,
+        appVersion: app.getVersion(),
+        platform: process.platform,
+        arch: process.arch,
+        sampleMemory: () => {
+          const counters = { mainRssMb: 0, rendererRssMb: 0, gpuRssMb: 0, utilityRssMb: 0 };
+          for (const metric of app.getAppMetrics()) {
+            const mib = metric.memory.workingSetSize / 1024;
+            switch (metric.type) {
+              case "Browser":
+                counters.mainRssMb += mib;
+                break;
+              case "Tab":
+                counters.rendererRssMb += mib;
+                break;
+              case "GPU":
+                counters.gpuRssMb += mib;
+                break;
+              case "Utility":
+                counters.utilityRssMb += mib;
+                break;
+            }
+          }
+          return counters;
+        },
+      })
+    : null;
+productAnalytics.onChange((enabled) => {
+  if (enabled) betaDiagnostics?.resumeSharing();
+  else betaDiagnostics?.discardQueue();
+});
+
+const trackBetaDiagnostics = (
+  event: BetaDiagnosticsEventName,
+  payload: Parameters<BetaDiagnostics["track"]>[1],
+): void => {
+  betaDiagnostics?.track(event, payload);
+};
+
+process.stdout.on("error", handleDesktopStdioError);
+process.stderr.on("error", handleDesktopStdioError);
+
+process.on("uncaughtExceptionMonitor", (error: unknown) => {
+  if (!isBrokenPipeError(error)) {
+    productAnalytics.track({ event: "app.crash", outcome: "failed" });
+    productAnalytics.trackReliability({ code: "app.main_unhandled" });
+  }
+  betaDiagnostics?.trackError("main", error);
+});
+
 const AUTO_UPDATE_STARTUP_DELAY_MS = 15_000;
 const AUTO_UPDATE_POLL_INTERVAL_MS = 4 * 60 * 60 * 1000;
 const AUTO_UPDATE_FOREGROUND_RECHECK_MIN_INTERVAL_MS = 5 * 60 * 1000;
 const AUTO_UPDATE_FOREGROUND_RECHECK_MIN_BACKGROUND_MS = 30 * 1000;
 const AUTO_UPDATE_CHECK_TIMEOUT_MS = 45 * 1000;
 const AUTO_UPDATE_DOWNLOAD_STALL_TIMEOUT_MS = 60 * 1000;
-// Upper bound on how long we wait for electron-updater to release a cancelled
-// download before allowing a retry, so a wedged updater promise can't block updates.
 const AUTO_UPDATE_DOWNLOAD_SETTLE_TIMEOUT_MS = 20 * 1000;
 const AUTO_UPDATE_STALLED_DOWNLOAD_CANCELLATION_SUPPRESSION_MS = 2 * 60 * 1000;
-// How long we give quitAndInstall() to actually quit/relaunch the app before we
-// conclude the OS installer never started (unsigned/quarantined build, read-only
-// install dir, blocked NSIS run) and surface the manual-download fallback.
 const AUTO_UPDATE_INSTALL_WATCHDOG_MS = 15 * 1000;
 const AUTO_UPDATE_DIAGNOSTICS_TIMEOUT_MS = 2_800;
-// User-driven like the menu and renderer reasons, so it must not be filtered
-// out by the automatic-activity suppression a previous install failure arms.
+// The OS key store can pend forever on an unanswered securityd prompt; startup must not wait, since session cookies are disposable.
+const BROWSER_SESSION_RESTORE_TIMEOUT_MS = 5_000;
+const BROWSER_SESSION_CHECKPOINT_TIMEOUT_MS = 2_000;
 const UPDATE_CHECK_REASON_MIGRATION_RECOVERY = "migration recovery";
 const UPDATE_INSTALL_MARKER_FILE_NAME = "pending-update-install.json";
 const BACKEND_FORCE_KILL_DELAY_MS = 8_000;
 const BACKEND_SHUTDOWN_TIMEOUT_MS = 10_000;
+const DESKTOP_AUXILIARY_SHUTDOWN_TIMEOUT_MS = 5_000;
+const POSIX_BACKEND_TERMINATE_DELAY_MS = 15_000;
+const POSIX_BACKEND_FORCE_KILL_DELAY_MS = 18_000;
+const POSIX_BACKEND_SHUTDOWN_TIMEOUT_MS = 20_000;
 const BACKEND_MAX_OLD_SPACE_ENV_KEYS = ["SYNARA_BACKEND_MAX_OLD_SPACE_MB"] as const;
-const DESKTOP_UPDATE_ALLOW_PRERELEASE = false;
+const DESKTOP_UPDATE_ALLOW_PRERELEASE = desktopFlavor === "remote";
 const BROWSER_PERF_SAMPLE_INTERVAL_MS = 5_000;
 const DESKTOP_MENU_ZOOM_FACTOR_STEP = 1.1;
+let desktopMenuAccelerators: DesktopMenuAccelerators = DEFAULT_DESKTOP_MENU_ACCELERATORS;
 const DESKTOP_MENU_MIN_ZOOM_FACTOR = 0.25;
 const DESKTOP_MENU_MAX_ZOOM_FACTOR = 5;
 const SYNARA_BROWSER_LABEL = "Synara browser";
@@ -305,20 +600,21 @@ const browserPerfLoggingEnabled = process.env.SYNARA_BROWSER_PERF === "1";
 type DesktopUpdateErrorContext = DesktopUpdateState["errorContext"];
 
 let mainWindow: BrowserWindow | null = null;
+let cancelPendingMainWindowHide: (() => void) | null = null;
+let customTitleBarActive = false;
+let roundedCornersActive = true;
+let windowButtonLayoutRead: Promise<DesktopWindowButtonLayout | null> | null = null;
 let backendProcess: ChildProcess.ChildProcess | null = null;
 let backendPort = 0;
 let backendAuthToken = "";
 let backendHttpUrl = "";
 let backendWsUrl = "";
 let backendReadinessAbortController: AbortController | null = null;
+let desktopWindowIpcReady = false;
 let backendInitialWindowOpenInFlight: Promise<void> | null = null;
-// Guards every blocking backend-lifecycle dialog (startup block, give-up) so a
-// crash loop can never stack modal windows on top of each other.
 let backendLifecycleDialogInFlight: Promise<void> | null = null;
 let backendListeningDetector: ServerListeningDetector | null = null;
 const backendSupervision = new BackendSupervisionPolicy();
-// Survives window recreation on purpose: a renderer that keeps dying must not refill
-// its reload budget just because the crash produced a new window.
 const rendererCrashPolicy = new RendererCrashPolicy();
 let rendererCrashDialogInFlight: Promise<void> | null = null;
 let lastBackendFailureDetail: string | null = null;
@@ -326,20 +622,41 @@ let restartTimer: ReturnType<typeof setTimeout> | null = null;
 let isQuitting = false;
 let isUpdaterInstallPreparing = false;
 let isUpdaterQuitAndInstallInFlight = false;
+let updaterWindowToRestore: BrowserWindow | null = null;
 const updateInstallPreparation = makeUpdateInstallPreparationCoordinator();
+const deferredDesktopQuitIntent = makeDeferredDesktopQuitIntentCoordinator();
+const runningChatsQuitGuard = makeRunningChatsQuitGuard();
 let desktopShutdownPromise: Promise<void> | null = null;
-let desktopStartupBlockedForMigrationRecovery = false;
+let desktopStartupBlockedForDatabaseRestore = false;
+const migrationConsentHandoff = new MigrationConsentHandoff();
 let desktopShutdownComplete = false;
 let desktopProtocolRegistered = false;
-let aboutCommitHashCache: string | null | undefined;
 let appUpdateYmlCache: Record<string, string> | null | undefined;
 let desktopLogSink: RotatingFileSink | null = null;
 let backendLogSink: RotatingFileSink | null = null;
 let restoreStdIoCapture: (() => void) | null = null;
 let unreadBackgroundNotificationCount = 0;
+let attentionBadgeCount = 0;
+const desktopNotificationRetainer = createDesktopNotificationRetainer<Notification>();
 let browserPerfInterval: ReturnType<typeof setInterval> | null = null;
 const annotationGuestPreload = Path.join(__dirname, "guestPreload.js");
+const browserOsKeyStore = {
+  available: async () => {
+    await app.whenReady();
+    return (
+      safeStorage.isEncryptionAvailable() &&
+      (process.platform !== "linux" || safeStorage.getSelectedStorageBackend() !== "basic_text")
+    );
+  },
+  encrypt: (value: string) => safeStorage.encryptString(value),
+  decrypt: (value: Buffer) => safeStorage.decryptString(value),
+};
+const browserVault = new BrowserVault(Path.join(BASE_DIR, "browser-vault"), browserOsKeyStore);
+let browserSessionRestore: BrowserSessionRestore | undefined;
+const browserVaultCapture = new BrowserVaultCapture(browserVault);
 const browserManager = new DesktopBrowserManager({
+  onRuntimeReady: (runtime) => browserVaultCapture.register(runtime),
+  onHumanControl: (threadId) => browserVaultCapture.noteHumanActivity(threadId),
   annotationPreloadPath: annotationGuestPreload,
   beforeInputEvent: (event, input) => {
     if (
@@ -366,7 +683,11 @@ const browserManager = new DesktopBrowserManager({
     }
 
     const target = resolveMenuTargetWindow()?.webContents;
-    return target ? handleDesktopPhysicalZoomShortcut(event, input, target) : false;
+    if (!target) return false;
+    return (
+      handleDesktopPhysicalZoomShortcut(event, input, target) ||
+      handleDesktopZoomShortcut(event, input, target)
+    );
   },
 });
 let browserHostPipeServer: BrowserHostPipeServer | null = null;
@@ -413,12 +734,15 @@ function startBrowserPerformanceLogging(): void {
   browserPerfInterval.unref();
 }
 
-async function ensureBrowserHostPipeServer(): Promise<void> {
+async function ensureBrowserHostPipeServer(browserSessionReady?: Promise<void>): Promise<void> {
   if (browserHostPipeServer || !SYNARA_BROWSER_HOST_PIPE_PATH) {
     return;
   }
   const server = new BrowserHostPipeServer(browserManager, {
+    vault: browserVault,
+    vaultCapture: browserVaultCapture,
     capability: DESKTOP_BROWSER_HOST_CAPABILITY,
+    ...(browserSessionReady ? { browserSessionReady } : {}),
     requestOpenPanel: (threadId) => {
       if (!threadId) return;
       mainWindow?.webContents.send(IPC.browser.requestOpenPanel, { threadId });
@@ -435,7 +759,11 @@ const desktopRuntimeInfo = resolveDesktopRuntimeInfo({
   runningUnderArm64Translation: app.runningUnderARM64Translation === true,
 });
 const initialUpdateState = (): DesktopUpdateState =>
-  createInitialDesktopUpdateState(app.getVersion(), desktopRuntimeInfo);
+  createInitialDesktopUpdateState(
+    app.getVersion(),
+    desktopRuntimeInfo,
+    desktopFlavor === "development" ? "production" : desktopFlavor,
+  );
 
 function logTimestamp(): string {
   return new Date().toISOString();
@@ -506,19 +834,26 @@ function getSafeTheme(rawTheme: unknown): DesktopTheme | null {
   return null;
 }
 
-function getDesktopWindowState(window: BrowserWindow): {
-  isMaximized: boolean;
-  isFullscreen: boolean;
-} {
+const HYPRLAND_STATE_REFRESH_DELAY_MS = 150;
+const hyprlandWindowControls = resolveHyprlandWindowControls({
+  platform: process.platform,
+  env: process.env,
+  pid: process.pid,
+});
+
+async function readWindowControlState(window: BrowserWindow): Promise<DesktopWindowState> {
+  const hyprlandIsMaximized = await hyprlandWindowControls?.readIsMaximized();
   return {
-    isMaximized: window.isMaximized(),
+    isMaximized: hyprlandIsMaximized ?? window.isMaximized(),
     isFullscreen: window.isFullScreen(),
   };
 }
 
 function emitDesktopWindowState(window: BrowserWindow | null = mainWindow): void {
   if (!window || window.isDestroyed()) return;
-  window.webContents.send(IPC.windowState, getDesktopWindowState(window));
+  void readWindowControlState(window).then((state) => {
+    if (!window.isDestroyed()) window.webContents.send(IPC.windowState, state);
+  });
 }
 
 function isSaveFileInput(input: unknown): input is {
@@ -553,17 +888,155 @@ function isSaveFileInput(input: unknown): input is {
   });
 }
 
+let desktopHttpRuntimePromise: Promise<void> | null = null;
+function ensureDesktopHttpRuntime(): Promise<void> {
+  desktopHttpRuntimePromise ??= import("./httpRuntime").then(() => undefined);
+  return desktopHttpRuntimePromise;
+}
+
+type ElectronUpdaterModule = typeof import("electron-updater");
+let loadedElectronUpdater: ElectronUpdaterModule | null = null;
+let electronUpdaterModulePromise: Promise<ElectronUpdaterModule> | null = null;
+
+function loadElectronUpdater(): Promise<ElectronUpdaterModule> {
+  if (loadedElectronUpdater) {
+    return Promise.resolve(loadedElectronUpdater);
+  }
+  electronUpdaterModulePromise ??= importElectronUpdater().then((module) => {
+    loadedElectronUpdater = module;
+    return module;
+  });
+  return electronUpdaterModulePromise;
+}
+
+let autoUpdaterConfigurationPromise: Promise<void> | null = null;
+function ensureAutoUpdaterConfigured(): Promise<void> {
+  autoUpdaterConfigurationPromise ??= configureAutoUpdater().catch((error: unknown) => {
+    if (!updaterConfigured) autoUpdaterConfigurationPromise = null;
+    throw error;
+  });
+  return autoUpdaterConfigurationPromise;
+}
+
+function reserveLoopbackPort(host = "127.0.0.1"): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const probe = Net.createServer();
+    let settled = false;
+    const settleResolve = (port: number) => {
+      if (settled) return;
+      settled = true;
+      resolve(port);
+    };
+    const settleReject = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+    probe.once("error", settleReject);
+    probe.listen(0, host, () => {
+      const address = probe.address();
+      const port = typeof address === "object" && address !== null ? address.port : 0;
+      probe.close(() => {
+        if (port > 0) {
+          settleResolve(port);
+          return;
+        }
+        settleReject(new Error("Failed to reserve loopback port"));
+      });
+    });
+  });
+}
+
+const loopbackHttpFetch: typeof fetch = (input, init) =>
+  new Promise<Response>((resolve, reject) => {
+    const url = new URL(
+      typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+    );
+    const signal = init?.signal ?? undefined;
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error("Aborted"));
+      return;
+    }
+    const req = Http.request(
+      {
+        hostname: url.hostname,
+        port: url.port,
+        path: `${url.pathname}${url.search}`,
+        method: init?.method ?? "GET",
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          cleanup();
+          const headers = new Headers();
+          for (const [key, value] of Object.entries(res.headers)) {
+            if (Array.isArray(value)) {
+              for (const entry of value) headers.append(key, entry);
+            } else if (value !== undefined) {
+              headers.set(key, value);
+            }
+          }
+          resolve(
+            new Response(Buffer.concat(chunks), {
+              status: res.statusCode ?? 500,
+              headers,
+            }),
+          );
+        });
+        res.on("error", (error) => {
+          cleanup();
+          reject(error);
+        });
+      },
+    );
+    const onAbort = () => {
+      req.destroy(signal?.reason instanceof Error ? signal.reason : new Error("Aborted"));
+    };
+    const cleanup = () => {
+      signal?.removeEventListener("abort", onAbort);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    req.on("error", (error) => {
+      cleanup();
+      reject(error);
+    });
+    req.end();
+  });
+
 async function waitForBackendHttpReady(
   baseUrl: string,
-  options?: Parameters<typeof waitForHttpReady>[1],
+  options?: Parameters<typeof waitForHttpReady>[1] & { readonly initialDelayMs?: number },
 ): Promise<void> {
   cancelBackendReadinessWait();
   const controller = new AbortController();
   backendReadinessAbortController = controller;
 
   try {
+    const initialDelayMs = options?.initialDelayMs ?? 0;
+    if (initialDelayMs > 0) {
+      await new Promise<void>((resolve, reject) => {
+        if (controller.signal.aborted) {
+          reject(new BackendReadinessAbortedError());
+          return;
+        }
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(new BackendReadinessAbortedError());
+        };
+        const timer = setTimeout(() => {
+          controller.signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, initialDelayMs);
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+    if (controller.signal.aborted) {
+      throw new BackendReadinessAbortedError();
+    }
     await waitForHttpReady(baseUrl, {
       ...options,
+      fetchImpl: loopbackHttpFetch,
       signal: controller.signal,
     });
   } finally {
@@ -579,14 +1052,17 @@ function cancelBackendReadinessWait(): void {
 }
 
 async function reserveBackendEndpoint(reason: string): Promise<void> {
-  backendPort = await Effect.service(NetService).pipe(
-    Effect.flatMap((net) => net.reserveLoopbackPort()),
-    Effect.provide(NetService.layer),
-    Effect.runPromise,
-  );
+  backendPort = await reserveLoopbackPort();
   backendHttpUrl = `http://127.0.0.1:${backendPort}`;
   backendWsUrl = `ws://127.0.0.1:${backendPort}/?token=${encodeURIComponent(backendAuthToken)}`;
   process.env.SYNARA_DESKTOP_WS_URL = backendWsUrl;
+  if (app.isReady()) {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        win.webContents.send(IPC.wsUrl, backendWsUrl);
+      }
+    }
+  }
   writeDesktopLogHeader(`${reason} resolved backend endpoint port=${backendPort}`);
 }
 
@@ -596,30 +1072,22 @@ async function waitForBackendWindowReady(baseUrl: string): Promise<"listening" |
     waitForHttpReady: () =>
       waitForBackendHttpReady(baseUrl, {
         path: "/health",
-        timeoutMs: 60_000,
-        isReady: async (response) => {
-          if (!response.ok) {
-            return false;
-          }
-          try {
-            const payload = (await response.json()) as {
-              startupReady?: unknown;
-            };
-            return payload.startupReady === true;
-          } catch {
-            return false;
-          }
-        },
+        initialDelayMs: 250,
+        intervalMs: 25,
+        // Large projection catch-up can outlive a minute, so the child supervisor, not a timeout, owns the terminal condition.
+        timeoutMs: null,
+        isReady: isBackendStartupReadyResponse,
       }),
     cancelHttpWait: cancelBackendReadinessWait,
   });
 }
 
 function ensureInitialBackendWindowOpen(baseUrl: string): void {
+  if (!desktopWindowIpcReady || isQuitting || desktopStartupBlockedForDatabaseRestore) return;
   openInitialBackendWindow({
     isDevelopment,
     baseUrl,
-    hasExistingWindow: () => (mainWindow ?? BrowserWindow.getAllWindows()[0] ?? null) !== null,
+    hasExistingWindow: () => (mainWindow ?? appWindows()[0] ?? null) !== null,
     createWindow: () => {
       mainWindow = createWindow();
     },
@@ -699,16 +1167,17 @@ function initializePackagedLogging(): void {
       filePath: Path.join(LOG_DIR, DESKTOP_LOG_FILE_NAME),
       maxBytes: LOG_FILE_MAX_BYTES,
       maxFiles: LOG_FILE_MAX_FILES,
+      keepFileOpen: true,
     });
     backendLogSink = new RotatingFileSink({
       filePath: Path.join(LOG_DIR, BACKEND_LOG_FILE_NAME),
       maxBytes: LOG_FILE_MAX_BYTES,
       maxFiles: LOG_FILE_MAX_FILES,
+      keepFileOpen: true,
     });
     installStdIoCapture();
     writeDesktopLogHeader(`runtime log capture enabled logDir=${LOG_DIR}`);
   } catch (error) {
-    // Logging setup should never block app startup.
     console.error("[desktop] failed to initialize packaged logging", error);
   }
 }
@@ -737,6 +1206,74 @@ function getDestructiveMenuIcon(): Electron.NativeImage | undefined {
     return undefined;
   }
 }
+const CONTEXT_MENU_ICON_DATA_URL_PREFIX = "data:image/png;base64,";
+const CONTEXT_MENU_ICON_MAX_DATA_URL_LENGTH = 64_000;
+const CONTEXT_MENU_ICON_MAX_BYTES = 48_000;
+const NOTIFICATION_ICON_MAX_BYTES = Math.floor((512 * 1024 * 3) / 4);
+const contextMenuIconCachesBySender = new Map<
+  number,
+  ReturnType<typeof createContextMenuIconWireCache<Electron.NativeImage>>
+>();
+const notificationIconCachesBySender = new Map<
+  number,
+  ReturnType<typeof createNotificationIconWireCache<Electron.NativeImage>>
+>();
+
+function getContextMenuIconCacheForSender(sender: Electron.WebContents) {
+  const existing = contextMenuIconCachesBySender.get(sender.id);
+  if (existing) return existing;
+  const created = createContextMenuIconWireCache<Electron.NativeImage>((pngBytes) => {
+    if (process.platform !== "darwin" || pngBytes.byteLength > CONTEXT_MENU_ICON_MAX_BYTES) {
+      return undefined;
+    }
+    const icon = nativeImage.createFromBuffer(Buffer.from(pngBytes), { scaleFactor: 2 });
+    if (icon.isEmpty()) return undefined;
+    icon.setTemplateImage(true);
+    return icon;
+  });
+  contextMenuIconCachesBySender.set(sender.id, created);
+  sender.once("destroyed", () => {
+    created.clear();
+    contextMenuIconCachesBySender.delete(sender.id);
+  });
+  return created;
+}
+
+function getNotificationIconCacheForSender(sender: Electron.WebContents) {
+  const existing = notificationIconCachesBySender.get(sender.id);
+  if (existing) return existing;
+  const created = createNotificationIconWireCache<Electron.NativeImage>((pngBytes) => {
+    const icon = nativeImage.createFromBuffer(Buffer.from(pngBytes));
+    return icon.isEmpty() ? undefined : icon;
+  }, NOTIFICATION_ICON_MAX_BYTES);
+  notificationIconCachesBySender.set(sender.id, created);
+  sender.once("destroyed", () => {
+    created.clear();
+    notificationIconCachesBySender.delete(sender.id);
+  });
+  return created;
+}
+
+// NSMenu sizes to its widest title and Electron has no minimum width; trailing em spaces pad macOS context menus.
+const MAC_CONTEXT_MENU_LABEL_TRAILING_PADDING = "\u2003\u2003";
+
+function resolveContextMenuIcon(
+  sender: Electron.WebContents,
+  item: {
+    readonly iconCacheKey?: unknown;
+    readonly iconPngBytes?: unknown;
+    readonly iconDataUrl?: unknown;
+  },
+): Electron.NativeImage | undefined {
+  if (process.platform !== "darwin") return undefined;
+  if (
+    typeof item.iconDataUrl === "string" &&
+    item.iconDataUrl.length > CONTEXT_MENU_ICON_MAX_DATA_URL_LENGTH
+  ) {
+    return undefined;
+  }
+  return getContextMenuIconCacheForSender(sender).resolve(item);
+}
 let updatePollTimer: ReturnType<typeof setInterval> | null = null;
 let updateStartupTimer: ReturnType<typeof setTimeout> | null = null;
 let updateCheckInFlight = false;
@@ -764,6 +1301,16 @@ let downloadedUpdateArtifact: {
 let downloadedUpdateIdentityTask: Promise<void> | null = null;
 let activeUpdateInstallHandoff: UpdateInstallHandoffExpectation | null = null;
 const pendingUpdateCacheClearQueue = new PendingUpdateCacheClearQueue();
+const macUpdateInstallHandoff =
+  process.platform === "darwin" ? new MacUpdateInstallHandoff(nativeAutoUpdater) : null;
+
+function isMacUpdateShuttingDown(): boolean {
+  return macUpdateInstallHandoff !== null && isQuitting && isUpdaterInstallPreparing;
+}
+
+function getUpdaterInstallBlockedReason(): string | null {
+  return macUpdateInstallHandoff?.blockedReason ?? null;
+}
 
 function resolveUpdaterErrorContext(): DesktopUpdateErrorContext {
   if (isUpdaterInstallPreparing || isUpdaterQuitAndInstallInFlight) return "install";
@@ -774,7 +1321,9 @@ function resolveUpdaterErrorContext(): DesktopUpdateErrorContext {
 
 function clearUpdaterInstallInFlightAfterError(input?: {
   readonly preservePendingPreparation?: boolean;
+  readonly error?: Error;
 }): boolean {
+  macUpdateInstallHandoff?.cancel(input?.error);
   const preparationCancelled = updateInstallPreparation.cancel();
   if (preparationCancelled && input?.preservePendingPreparation) {
     return true;
@@ -787,6 +1336,47 @@ function clearUpdaterInstallInFlightAfterError(input?: {
   activeUpdateInstallHandoff = null;
   isQuitting = false;
   return preparationCancelled;
+}
+
+function deferDesktopQuitUntilUpdaterSettles(reason: string): void {
+  const deferred = deferredDesktopQuitIntent.defer(reason);
+  writeDesktopLogHeader(
+    deferred
+      ? `${reason} deferred until updater install preparation settles`
+      : `${reason} waiting for previously deferred quit after updater install preparation`,
+  );
+}
+
+function replayDeferredDesktopQuitAfterUpdaterSettles(): boolean {
+  const outcome = settleDeferredDesktopQuitAfterUpdaterFailure(deferredDesktopQuitIntent, {
+    replayQuit: (intent) => {
+      writeDesktopLogHeader(`${intent.reason} replaying deferred quit after updater settled`);
+      requestGracefulAppQuit(intent.reason);
+    },
+    resumeApp: () => undefined,
+  });
+  return outcome !== "resumed-app";
+}
+
+function recoverDesktopAfterUpdaterInstallFailure(): void {
+  const windowToRestore = updaterWindowToRestore;
+  updaterWindowToRestore = null;
+  if (replayDeferredDesktopQuitAfterUpdaterSettles()) return;
+
+  if (desktopShutdownPromise !== null || isQuitting) {
+    return;
+  }
+
+  startBackend();
+  if (windowToRestore?.isDestroyed()) {
+    ensureInitialBackendWindowOpen(backendHttpUrl);
+  } else {
+    if (windowToRestore === mainWindow) {
+      cancelPendingMainWindowHide?.();
+    }
+    windowToRestore?.showInactive();
+  }
+  scheduleUpdatePoll();
 }
 
 function clearUpdateInstallWatchdogTimer(): void {
@@ -857,11 +1447,7 @@ async function logMacUpdateDiagnostics(context: string): Promise<void> {
   }
 }
 
-// quitAndInstall() is a fire-and-forget void call with no success signal: when
-// the OS installer silently fails the app never quits and the user is left with
-// no feedback (the "update doesn't work for some people" report). If the process
-// is still alive after the watchdog window, recover and surface an actionable
-// install failure so the UI can offer the manual-download fallback.
+// quitAndInstall gives no success signal; if the app is still alive after the watchdog, offer the manual-download fallback.
 function armInstallWatchdog(): void {
   clearUpdateInstallWatchdogTimer();
   updateInstallWatchdogTimer = setTimeout(() => {
@@ -871,13 +1457,6 @@ function armInstallWatchdog(): void {
     }
     const failedHandoff = activeUpdateInstallHandoff;
     clearUpdaterInstallInFlightAfterError();
-    // The backend was already stopped before quitAndInstall(); since the app is
-    // not actually quitting, bring it back so the recovered app is functional
-    // (renderer reconnects) instead of a zombie window with a dead backend.
-    startBackend();
-    // Polling was stopped before the install attempt; resume it so background
-    // update checks keep running after this recovery.
-    scheduleUpdatePoll();
     const consecutiveFailures = recordInstallMarkerFailure(new Date().toISOString(), failedHandoff);
     setUpdateState({
       ...reduceDesktopUpdateStateOnInstallFailure(
@@ -889,10 +1468,21 @@ function armInstallWatchdog(): void {
     console.error(
       "[desktop-updater] quitAndInstall did not exit the app within the watchdog window; surfacing manual-download fallback.",
     );
+    recoverDesktopAfterUpdaterInstallFailure();
   }, AUTO_UPDATE_INSTALL_WATCHDOG_MS);
 }
 
 protocol.registerSchemesAsPrivileged([
+  {
+    scheme: REMOTE_RESOURCE_SCHEME,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true,
+    },
+  },
   {
     scheme: DESKTOP_SCHEME,
     privileges: {
@@ -900,6 +1490,8 @@ protocol.registerSchemesAsPrivileged([
       secure: true,
       supportFetchAPI: true,
       corsEnabled: true,
+      // Chromium only code-caches http(s) by default; this lets V8 persist bytecode for the scheme so cold launches skip recompiling.
+      codeCache: true,
     },
   },
   {
@@ -919,11 +1511,6 @@ function resolveAppRoot(): string {
   return app.getAppPath();
 }
 
-/**
- * Read the baked-in app-update.yml config (if applicable). The file ships inside
- * the package and never changes at runtime, so the parsed result is cached to keep
- * repeated callers off the synchronous-FS path on the main thread.
- */
 function readAppUpdateYml(): Record<string, string> | null {
   if (appUpdateYmlCache !== undefined) {
     return appUpdateYmlCache;
@@ -934,14 +1521,10 @@ function readAppUpdateYml(): Record<string, string> | null {
 
 function parseAppUpdateYml(): Record<string, string> | null {
   try {
-    // electron-updater reads from process.resourcesPath in packaged builds,
-    // or dev-app-update.yml via app.getAppPath() in dev.
     const ymlPath = app.isPackaged
       ? Path.join(process.resourcesPath, "app-update.yml")
       : Path.join(app.getAppPath(), "dev-app-update.yml");
     const raw = FS.readFileSync(ymlPath, "utf-8");
-    // The YAML is simple key-value pairs — avoid pulling in a YAML parser by
-    // doing a line-based parse (fields: provider, owner, repo, releaseType, …).
     const entries: Record<string, string> = {};
     for (const line of raw.split("\n")) {
       const match = line.match(/^(\w+):\s*(.+)$/);
@@ -964,21 +1547,6 @@ function normalizeCommitHash(value: unknown): string | null {
   return trimmed.slice(0, COMMIT_HASH_DISPLAY_LENGTH).toLowerCase();
 }
 
-function resolveEmbeddedCommitHash(): string | null {
-  const packageJsonPath = Path.join(resolveAppRoot(), "package.json");
-  if (!FS.existsSync(packageJsonPath)) {
-    return null;
-  }
-
-  try {
-    const raw = FS.readFileSync(packageJsonPath, "utf8");
-    const parsed = JSON.parse(raw) as { synaraCommitHash?: unknown };
-    return normalizeCommitHash(parsed.synaraCommitHash);
-  } catch {
-    return null;
-  }
-}
-
 declare const __SYNARA_WINDOWS_UPDATER_PUBLISHER__: string;
 
 function resolveEmbeddedWindowsPublisherSubjects(): string[] {
@@ -988,28 +1556,6 @@ function resolveEmbeddedWindowsPublisherSubjects(): string[] {
 
   const subject = __SYNARA_WINDOWS_UPDATER_PUBLISHER__.trim();
   return subject ? [subject] : [];
-}
-
-function resolveAboutCommitHash(): string | null {
-  if (aboutCommitHashCache !== undefined) {
-    return aboutCommitHashCache;
-  }
-
-  const envCommitHash = normalizeCommitHash(process.env.SYNARA_COMMIT_HASH);
-  if (envCommitHash) {
-    aboutCommitHashCache = envCommitHash;
-    return aboutCommitHashCache;
-  }
-
-  // Only packaged builds are required to expose commit metadata.
-  if (!app.isPackaged) {
-    aboutCommitHashCache = null;
-    return aboutCommitHashCache;
-  }
-
-  aboutCommitHashCache = resolveEmbeddedCommitHash();
-
-  return aboutCommitHashCache;
 }
 
 function resolveBackendEntry(): string {
@@ -1023,6 +1569,62 @@ function resolveBackendCwd(): string {
   return OS.homedir();
 }
 
+async function requireCurrentDesktopMigrationBundle(): Promise<boolean> {
+  try {
+    const mismatch = inspectDesktopMigrationRuntimeIdentity({
+      appRoot: resolveAppRoot(),
+      isPackaged: app.isPackaged,
+      embeddedDigest: embeddedDesktopMigrationRuntimeSourceDigest(),
+    });
+    if (!mismatch) return true;
+    startDesktopShellSetup();
+    return rejectDesktopMigrationBundleMismatch(mismatch);
+  } catch (error) {
+    startDesktopShellSetup();
+    return rejectUnverifiableDesktopMigrationBundle(error);
+  }
+}
+
+async function rejectUnverifiableDesktopMigrationBundle(error: unknown): Promise<false> {
+  productAnalytics.trackReliability({ code: "migration.startup_blocked" });
+  const message = formatErrorMessage(error);
+  writeDesktopLogHeader(`migration bundle source check failed message=${message}`);
+  await dialog.showMessageBox({
+    type: "error",
+    title: t("desktop:synaraCouldNotVerifyItsServerBuild"),
+    message: t("desktop:theMigrationSourceCouldNotBeCheckedSafely"),
+    detail: t("desktop:rebuildWithBunRunBuildDesktopBeforeStartingSynara", { value0: message }),
+    buttons: [t("desktop:quit3")],
+    defaultId: 0,
+    noLink: true,
+  });
+  requestGracefulAppQuit("migration bundle source check failed");
+  return false;
+}
+
+async function rejectDesktopMigrationBundleMismatch(
+  mismatch: MigrationRuntimeIdentityMismatch,
+): Promise<false> {
+  productAnalytics.trackReliability({ code: "migration.startup_blocked" });
+  writeDesktopLogHeader(
+    `migration bundle source mismatch expected=${mismatch.expectedDigest} actual=${mismatch.actualDigest}`,
+  );
+  await dialog.showMessageBox({
+    type: "error",
+    title: t("desktop:synaraSServerBuildIsStale"),
+    message: t("desktop:theBuiltMigrationCodeDoesNotMatchThisCheckout"),
+    detail: t("desktop:expectedButTheDesktopBundleContainsRebuildWithBun", {
+      value0: mismatch.expectedDigest,
+      value1: mismatch.actualDigest,
+    }),
+    buttons: [t("desktop:quit3")],
+    defaultId: 0,
+    noLink: true,
+  });
+  requestGracefulAppQuit("stale migration bundle");
+  return false;
+}
+
 function desktopMigrationRecoveryPaths(): DesktopMigrationRecoveryPaths {
   return resolveDesktopMigrationRecoveryPaths({
     baseDir: BASE_DIR,
@@ -1033,12 +1635,8 @@ function desktopMigrationRecoveryPaths(): DesktopMigrationRecoveryPaths {
 
 function isDesktopMigrationRecoveryPending(): boolean {
   try {
-    // Deliberately not "a marker exists": while the backend still has resume
-    // attempts left, a failed start is an ordinary restart, not a recovery
-    // prompt. Escalating early would bury the self-heal under a dialog.
     return requiresDesktopMigrationRecovery(desktopMigrationRecoveryPaths());
   } catch (error) {
-    // An unreadable marker path must not break crash supervision.
     writeDesktopLogHeader(
       `migration recovery marker check failed message=${formatErrorMessage(error)}`,
     );
@@ -1046,26 +1644,26 @@ function isDesktopMigrationRecoveryPending(): boolean {
   }
 }
 
-/** Joins user-facing options as "a, b or c". */
 function formatRecoveryOptionList(options: ReadonlyArray<string>): string {
   if (options.length <= 1) return options[0] ?? "";
-  return `${options.slice(0, -1).join(", ")} or ${options[options.length - 1]}`;
+  return t("desktop:or", {
+    value0: options.slice(0, -1).join(", "),
+    value1: options[options.length - 1],
+  });
 }
 
 async function handleDesktopMigrationRecovery(): Promise<DesktopMigrationRecoveryOutcome> {
   const paths = desktopMigrationRecoveryPaths();
-  desktopStartupBlockedForMigrationRecovery = true;
+  desktopStartupBlockedForDatabaseRestore = true;
   const outcome = await recoverDesktopMigrationIfRequired({
-    // The gate opens only once the backend has spent its resume budget, while
-    // the post-restore verification checks the marker file itself.
     requiresRecovery: () => requiresDesktopMigrationRecovery(paths),
     markerRemains: () => hasPendingDesktopMigrationRecovery(paths),
     choose: async ({ previousFailure }) => {
-      // The user is here because Synara cannot open its database, so the
-      // in-app update button is unreachable by definition. A newer build is
-      // often the actual fix, and this dialog is the only surface left to
-      // offer it from: installing it in place when the updater can reach the
-      // feed, and handing over the download page otherwise.
+      startDesktopShellSetup();
+      await ensureAutoUpdaterConfigured();
+      productAnalytics.trackReliability({
+        code: previousFailure === null ? "migration.startup_blocked" : "migration.recovery_failed",
+      });
       const releaseUrl = updateState.releaseUrl;
       const canInstallUpdate = canInstallUpdateFromRecovery();
       const restoreFailed = previousFailure?.attempt === "restore";
@@ -1076,33 +1674,39 @@ async function handleDesktopMigrationRecovery(): Promise<DesktopMigrationRecover
       }> = [
         restoreFailed
           ? {
-              label: "Try restore again",
-              detail: "retry the verified backup restore",
+              label: t("desktop:tryRestoreAgain"),
+              detail: t("desktop:retryTheVerifiedBackupRestore"),
               decision: "restore",
             }
           : {
-              label: "Restore backup and restart",
-              detail: "restore the verified pre-migration backup and restart",
+              label: t("desktop:restoreBackupAndRestart"),
+              detail: t("desktop:restoreTheVerifiedPreMigrationBackupAndRestart"),
               decision: "restore",
             },
       ];
       if (canInstallUpdate) {
         choices.push({
-          label: "Update Synara and restart",
-          detail: "install the newest Synara release, which may already contain the fix",
+          label: t("desktop:updateSynaraAndRestart"),
+          detail: t("desktop:installTheNewestSynaraReleaseWhichMayAlreadyContain"),
           decision: "install-update",
         });
       }
       if (releaseUrl !== null) {
         choices.push({
-          label: "Download latest release",
-          detail: `${canInstallUpdate ? "download that release" : "download the latest Synara release"} in a browser`,
+          label: t("desktop:downloadLatestRelease"),
+          detail: t("desktop:inABrowser", {
+            value0: t(
+              canInstallUpdate
+                ? "desktop:downloadThatRelease"
+                : "desktop:downloadTheLatestSynaraRelease",
+            ),
+          }),
           decision: "open-release-page",
         });
       }
       choices.push({
-        label: "Quit",
-        detail: "quit without opening the database",
+        label: t("desktop:quit3"),
+        detail: t("desktop:quitWithoutOpeningTheDatabase"),
         decision: "quit",
       });
 
@@ -1111,17 +1715,20 @@ async function handleDesktopMigrationRecovery(): Promise<DesktopMigrationRecover
         type: previousFailure === null ? "warning" : "error",
         title:
           previousFailure === null
-            ? "Synara needs to recover its database"
+            ? t("desktop:synaraNeedsToRecoverItsDatabase")
             : restoreFailed
-              ? "Migration recovery failed"
-              : "Synara could not update itself",
+              ? t("desktop:migrationRecoveryFailed")
+              : t("desktop:synaraCouldNotUpdateItself"),
         message:
           previousFailure === null
-            ? "Synara stopped a database migration before it could finish safely."
+            ? t("desktop:synaraStoppedADatabaseMigrationBeforeItCouldFinish")
             : restoreFailed
-              ? "The saved database backup could not be restored."
-              : "The newest Synara release could not be installed.",
-        detail: `${previousFailure === null ? "" : `${previousFailure.message}\n\n`}You can ${options}. No provider or chat process will start until recovery succeeds.`,
+              ? t("desktop:theSavedDatabaseBackupCouldNotBeRestored")
+              : t("desktop:theNewestSynaraReleaseCouldNotBeInstalled"),
+        detail: t("desktop:youCanNoProviderOrChatProcessWillStart", {
+          value0: previousFailure === null ? "" : `${previousFailure.message}\n\n`,
+          value1: options,
+        }),
         buttons: choices.map((choice) => choice.label),
         defaultId: 0,
         cancelId: choices.length - 1,
@@ -1148,7 +1755,7 @@ async function handleDesktopMigrationRecovery(): Promise<DesktopMigrationRecover
     log: writeDesktopLogHeader,
   });
   if (outcome === "continue") {
-    desktopStartupBlockedForMigrationRecovery = false;
+    desktopStartupBlockedForDatabaseRestore = false;
   }
   return outcome;
 }
@@ -1171,7 +1778,6 @@ function resolveDesktopStaticDir(): string | null {
 
 interface ServedStaticRoot {
   readonly dir: string;
-  /** True when serving a real-disk snapshot instead of reading through the asar. */
   readonly snapshotted: boolean;
 }
 
@@ -1200,12 +1806,7 @@ class BundleChangedDuringStartupError extends Error {
 
 let servedStaticRootCache: ServedStaticRoot | null | undefined;
 
-// Serving static assets straight out of app.asar is vulnerable to the archive
-// being replaced beneath the running app (Electron caches the header per process,
-// so every later read returns bytes from the wrong offsets). Extract the client
-// to a per-archive snapshot on real disk and serve that instead — both for the
-// synara:// protocol here and, via SYNARA_STATIC_DIR, for the backend's HTTP static
-// route. Memoized so one app run serves one coherent asset generation.
+// Reading app.asar breaks when it is replaced (Electron caches the header per process); serve a per-archive disk snapshot instead.
 function resolveServedStaticRoot(): ServedStaticRoot | null {
   if (servedStaticRootCache === undefined) {
     servedStaticRootCache = computeServedStaticRoot();
@@ -1220,7 +1821,6 @@ function computeServedStaticRoot(): ServedStaticRoot | null {
   }
   const archivePath = findAsarArchivePath(sourceDir);
   if (!archivePath) {
-    // Plain-directory client (dev, unpacked build): real files already survive swaps.
     return { dir: sourceDir, snapshotted: false };
   }
   const startupArchiveSignature =
@@ -1264,15 +1864,11 @@ function computeServedStaticRoot(): ServedStaticRoot | null {
 
   const currentArchiveSignature = readBundleSignature(archivePath);
   if (!isBundleStable(archiveSignature, currentArchiveSignature)) {
-    // A newly-created snapshot may contain reads from both archive generations.
-    // Never leave it behind for a future launch to reuse.
+    // A new snapshot may contain reads from both archive generations; never leave it behind for a future launch to reuse.
     if (!snapshot.reused) {
       try {
         FS.rmSync(snapshot.dir, { recursive: true, force: true });
-      } catch {
-        // The signature changes the snapshot key, so failed cleanup is disk waste
-        // rather than a path the replacement generation can accidentally reuse.
-      }
+      } catch {}
     }
     throw new BundleChangedDuringStartupError({
       bundlePath: archivePath,
@@ -1295,22 +1891,22 @@ function handleFatalStartupError(stage: string, error: unknown): void {
   console.error(`[desktop] fatal startup error (${stage})`, error);
   if (!isQuitting) {
     isQuitting = true;
-    dialog.showErrorBox("Synara failed to start", `Stage: ${stage}\n${message}${detail}`);
+    dialog.showErrorBox(
+      t("desktop:synaraFailedToStart"),
+      t("desktop:stage", {
+        value0: stage,
+        value1: message,
+        value2: detail,
+      }),
+    );
   }
-  if (process.platform === "win32") {
-    requestGracefulAppQuit(`fatal startup (${stage})`);
-    return;
-  }
-  stopBackend();
-  restoreStdIoCapture?.();
-  app.quit();
+  requestGracefulAppQuit(`fatal startup (${stage})`);
 }
 
 function registerDesktopProtocol(): void {
   if (isDevelopment || desktopProtocolRegistered) return;
 
-  // An unreadable first observation cannot be replaced by a later baseline:
-  // Electron may already hold the header for the generation that disappeared.
+  // An unreadable first observation cannot be replaced by a later baseline: Electron may hold the vanished generation's header.
   if (startupBundleIdentity && !startupBundleIdentity.signature) {
     throw new BundleChangedDuringStartupError({
       bundlePath: startupBundleIdentity.path,
@@ -1329,23 +1925,26 @@ function registerDesktopProtocol(): void {
   const resolveStaticRequest = createDesktopStaticProtocolResolver(staticRoot);
 
   protocol.registerFileProtocol(DESKTOP_SCHEME, (request, callback) => {
-    callback(resolveStaticRequest(request.url));
+    callback(resolveStaticRequest(request.url, request.method));
   });
 
   desktopProtocolRegistered = true;
 }
 
 function dispatchMenuAction(action: string): void {
-  const existingWindow =
-    BrowserWindow.getFocusedWindow() ?? mainWindow ?? BrowserWindow.getAllWindows()[0];
+  if (isQuitting || isMacUpdateShuttingDown()) return;
+  const existingWindow = resolveMenuTargetWindow();
   const targetWindow = existingWindow ?? createWindow();
   if (!existingWindow) {
     mainWindow = targetWindow;
   }
 
   const send = () => {
-    if (targetWindow.isDestroyed()) return;
+    if (targetWindow.isDestroyed() || isQuitting || isMacUpdateShuttingDown()) return;
     targetWindow.webContents.send(IPC.menuAction, action);
+    if (targetWindow === mainWindow) {
+      cancelPendingMainWindowHide?.();
+    }
     if (!targetWindow.isVisible()) {
       targetWindow.show();
     }
@@ -1360,8 +1959,11 @@ function dispatchMenuAction(action: string): void {
   send();
 }
 
+// Menu actions belong to the app window: the mini chat has no page of its own.
 function resolveMenuTargetWindow(): BrowserWindow | null {
-  return BrowserWindow.getFocusedWindow() ?? mainWindow ?? BrowserWindow.getAllWindows()[0] ?? null;
+  const focused = BrowserWindow.getFocusedWindow();
+  const focusedAppWindow = focused && isAppWindow(focused) ? focused : null;
+  return focusedAppWindow ?? mainWindow ?? appWindows()[0] ?? null;
 }
 
 function sendDesktopZoomFactor(webContents: Electron.WebContents): void {
@@ -1400,8 +2002,31 @@ function handleDesktopPhysicalZoomShortcut(
 
 function attachDesktopPhysicalZoomShortcuts(window: BrowserWindow): void {
   window.webContents.on("before-input-event", (event, input) => {
-    handleDesktopPhysicalZoomShortcut(event, input, window.webContents);
+    if (handleDesktopPhysicalZoomShortcut(event, input, window.webContents)) return;
+    handleDesktopZoomShortcut(event, input, window.webContents);
   });
+}
+
+function handleDesktopZoomShortcut(
+  event: Electron.Event,
+  input: Electron.Input,
+  target: Electron.WebContents,
+): boolean {
+  const action = resolveDesktopZoomShortcutAction(process.platform, input);
+  if (!action || target.isDestroyed()) {
+    return false;
+  }
+
+  event.preventDefault();
+  if (action === "resetZoom") {
+    target.setZoomFactor(1);
+  } else {
+    adjustWebContentsZoom(
+      target,
+      action === "zoomIn" ? DESKTOP_MENU_ZOOM_FACTOR_STEP : 1 / DESKTOP_MENU_ZOOM_FACTOR_STEP,
+    );
+  }
+  return true;
 }
 
 function resetWindowZoomFromMenu(): void {
@@ -1414,8 +2039,6 @@ function adjustWindowZoomFromMenu(multiplier: number): void {
   adjustWebContentsZoom(webContents, multiplier);
 }
 
-// A configured app-update.yml (or the mock-updates flag) is the prerequisite for any
-// auto-update activity; centralized so the menu and the enable check stay in lockstep.
 function hasConfiguredUpdateFeed(): boolean {
   return readAppUpdateYml() !== null || Boolean(process.env.SYNARA_DESKTOP_MOCK_UPDATES);
 }
@@ -1438,15 +2061,15 @@ function handleCheckForUpdatesMenuClick(): void {
     console.info("[desktop-updater] Manual update check requested, but updates are disabled.");
     void dialog.showMessageBox({
       type: "info",
-      title: "Updates unavailable",
-      message: "Automatic updates are not available right now.",
-      detail: disabledReason,
-      buttons: ["OK"],
+      title: t("desktop:updatesUnavailable"),
+      message: t("desktop:automaticUpdatesAreNotAvailableRightNow"),
+      detail: translateAutoUpdateDisabledReason(disabledReason),
+      buttons: [t("desktop:common_ok")],
     });
     return;
   }
 
-  if (!BrowserWindow.getAllWindows().length) {
+  if (!appWindows().length) {
     mainWindow = createWindow();
   }
   void checkForUpdatesFromMenu();
@@ -1458,31 +2081,33 @@ async function checkForUpdatesFromMenu(): Promise<void> {
   if (updateState.status === "up-to-date") {
     void dialog.showMessageBox({
       type: "info",
-      title: "You're up to date!",
-      message: `Synara ${updateState.currentVersion} is currently the newest version available.`,
-      buttons: ["OK"],
+      title: t("desktop:youReUpToDate"),
+      message: t("desktop:synaraIsCurrentlyTheNewestVersionAvailable", {
+        value0: updateState.currentVersion,
+      }),
+      buttons: [t("desktop:common_ok")],
     });
   } else if (updateState.status === "downloading" || updateState.status === "available") {
     void dialog.showMessageBox({
       type: "info",
-      title: "Update found",
-      message: "Synara is preparing the update in the background.",
-      buttons: ["OK"],
+      title: t("desktop:updateFound"),
+      message: t("desktop:synaraIsPreparingTheUpdateInTheBackground"),
+      buttons: [t("desktop:common_ok")],
     });
   } else if (updateState.status === "downloaded") {
     void dialog.showMessageBox({
       type: "info",
-      title: "Update ready",
-      message: "Click Update in the sidebar when you’re ready to restart and install it.",
-      buttons: ["OK"],
+      title: t("desktop:desktopUpdate_updateReady"),
+      message: t("desktop:clickUpdateInTheSidebarWhenYouReReady"),
+      buttons: [t("desktop:common_ok")],
     });
   } else if (updateState.status === "error") {
     void dialog.showMessageBox({
       type: "warning",
-      title: "Update check failed",
-      message: "Could not check for updates.",
-      detail: updateState.message ?? "An unknown error occurred. Please try again later.",
-      buttons: ["OK"],
+      title: t("desktop:updateCheckFailed"),
+      message: t("desktop:couldNotCheckForUpdates"),
+      detail: updateState.message ?? t("desktop:anUnknownErrorOccurredPleaseTryAgainLater"),
+      buttons: [t("desktop:common_ok")],
     });
   }
 }
@@ -1491,8 +2116,9 @@ function configureApplicationMenu(): void {
   const template: MenuItemConstructorOptions[] = [];
   const keyboardShortcutsAccelerator = resolveKeyboardShortcutsMenuAccelerator(process.platform);
   const acceleratorProps = (
-    accelerator: MenuItemConstructorOptions["accelerator"],
+    accelerator: MenuItemConstructorOptions["accelerator"] | null,
   ): Pick<MenuItemConstructorOptions, "accelerator"> => {
+    if (!accelerator) return {};
     const resolved = resolveDesktopMenuAccelerator(process.platform, accelerator);
     return resolved ? { accelerator: resolved } : {};
   };
@@ -1504,13 +2130,13 @@ function configureApplicationMenu(): void {
         { role: "zoomOut" },
       ]
     : [
-        { label: "Reset Zoom", click: () => resetWindowZoomFromMenu() },
+        { label: t("desktop:resetZoom"), click: () => resetWindowZoomFromMenu() },
         {
-          label: "Zoom In",
+          label: t("desktop:zoomIn"),
           click: () => adjustWindowZoomFromMenu(DESKTOP_MENU_ZOOM_FACTOR_STEP),
         },
         {
-          label: "Zoom Out",
+          label: t("desktop:zoomOut"),
           click: () => adjustWindowZoomFromMenu(1 / DESKTOP_MENU_ZOOM_FACTOR_STEP),
         },
       ];
@@ -1521,12 +2147,12 @@ function configureApplicationMenu(): void {
       submenu: [
         { role: "about" },
         {
-          label: "Check for Updates...",
+          label: t("desktop:checkForUpdates"),
           click: () => handleCheckForUpdatesMenuClick(),
         },
         { type: "separator" },
         {
-          label: "Settings...",
+          label: t("desktop:settings"),
           accelerator: "CmdOrCtrl+,",
           click: () => dispatchMenuAction("open-settings"),
         },
@@ -1544,13 +2170,13 @@ function configureApplicationMenu(): void {
 
   template.push(
     {
-      label: "File",
+      label: t("desktop:file"),
       submenu: [
         ...(process.platform === "darwin"
           ? []
           : [
               {
-                label: "Settings...",
+                label: t("desktop:settings"),
                 ...acceleratorProps("CmdOrCtrl+,"),
                 click: () => dispatchMenuAction("open-settings"),
               },
@@ -1561,22 +2187,22 @@ function configureApplicationMenu(): void {
     },
     { role: "editMenu" },
     {
-      label: "View",
+      label: t("desktop:diff_view"),
       submenu: [
         {
-          label: "New Terminal Tab",
-          ...acceleratorProps("CmdOrCtrl+T"),
+          label: t("desktop:newTerminalTab"),
+          ...acceleratorProps(desktopMenuAccelerators["terminal.new"]),
           click: () => dispatchMenuAction("new-terminal-tab"),
         },
         { type: "separator" },
         {
-          label: "Toggle Sidebar",
-          ...acceleratorProps("CmdOrCtrl+B"),
+          label: t("desktop:toggleSidebar"),
+          ...acceleratorProps(desktopMenuAccelerators["sidebar.toggle"]),
           click: () => dispatchMenuAction("toggle-sidebar"),
         },
         {
-          label: "Toggle Browser",
-          ...acceleratorProps("CmdOrCtrl+Shift+B"),
+          label: t("desktop:toggleBrowser"),
+          ...acceleratorProps(desktopMenuAccelerators["browser.toggle"]),
           click: () => dispatchMenuAction("toggle-browser"),
         },
         { type: "separator" },
@@ -1589,18 +2215,41 @@ function configureApplicationMenu(): void {
         { role: "togglefullscreen" },
       ],
     },
+    ...(isBetaFeatureEnabled(MATES_BETA_FEATURE, desktopFlavor)
+      ? [
+          {
+            label: t("desktop:matesMenu"),
+            submenu: [
+              {
+                label: t("desktop:openMates"),
+                ...acceleratorProps(resolveMatesMenuAccelerator(process.platform) ?? null),
+                click: () => dispatchMenuAction("mates-open"),
+              },
+              { type: "separator" as const },
+              {
+                label: t("desktop:newMate"),
+                click: () => dispatchMenuAction("mates-new-mate"),
+              },
+              {
+                label: t("desktop:stopAllMates"),
+                click: () => dispatchMenuAction("mates-stop-all"),
+              },
+            ],
+          },
+        ]
+      : []),
     { role: "windowMenu" },
     {
       role: "help",
       submenu: [
         {
-          label: "Keyboard Shortcuts",
+          label: t("desktop:nav_shortcuts"),
           ...(keyboardShortcutsAccelerator ? { accelerator: keyboardShortcutsAccelerator } : {}),
           click: () => dispatchMenuAction("show-shortcuts"),
         },
         { type: "separator" },
         {
-          label: "Check for Updates...",
+          label: t("desktop:checkForUpdates"),
           click: () => handleCheckForUpdatesMenuClick(),
         },
       ],
@@ -1641,6 +2290,53 @@ function resolveNotificationIconPath(): string | null {
   return resolveResourcePath("synara.png") ?? resolveIconPath("png");
 }
 
+let windowMaterialAddon: WindowMaterialAddon | null | undefined;
+function loadWindowMaterialAddon(): WindowMaterialAddon | null {
+  if (windowMaterialAddon !== undefined) return windowMaterialAddon;
+  const addonPath = app.isPackaged
+    ? Path.resolve(process.resourcesPath, "..", "Frameworks", "synara-window-material.node")
+    : Path.resolve(
+        __dirname,
+        "..",
+        ".electron-runtime",
+        "window-material",
+        "synara-window-material.node",
+      );
+  try {
+    const addonModule: { exports: Partial<WindowMaterialAddon> } = { exports: {} };
+    process.dlopen(addonModule, addonPath);
+    const { setBackgroundBlurRadius, readScreenLocked } = addonModule.exports;
+    if (typeof setBackgroundBlurRadius !== "function") {
+      throw new Error("setBackgroundBlurRadius export is missing");
+    }
+    windowMaterialAddon = {
+      setBackgroundBlurRadius,
+      ...(typeof readScreenLocked === "function" ? { readScreenLocked } : {}),
+    };
+  } catch (error) {
+    console.warn(
+      `[desktop] Window blur addon unavailable, keeping vibrancy: ${formatErrorMessage(error)}`,
+    );
+    windowMaterialAddon = null;
+  }
+  return windowMaterialAddon;
+}
+
+const applyWindowMaterial = createWindowMaterialApplier(loadWindowMaterialAddon);
+
+// `transparent` cannot change after a BrowserWindow is created; on Hyprland ask the compositor once, and keep opaque if unreadable.
+const desktopWindowTranslucency = resolveDesktopWindowTranslucency({
+  platform: process.platform,
+  env: process.env,
+  readHyprlandBlurEnabled: () => {
+    const result = spawnProcessSync("hyprctl", ["-j", "getoption", "decoration:blur:enabled"], {
+      encoding: "utf8",
+      timeout: 500,
+    });
+    return result.status === 0 ? parseHyprlandBlurEnabled(result.stdout) : null;
+  },
+});
+
 function resolveAppSnapHelperPath(): string {
   if (app.isPackaged) {
     return Path.resolve(process.resourcesPath, "..", "Helpers", "synara-appsnap-helper");
@@ -1648,11 +2344,21 @@ function resolveAppSnapHelperPath(): string {
   return Path.resolve(__dirname, "..", ".electron-runtime", "appsnap", "synara-appsnap-helper");
 }
 
-function ensureMainWindowForAppSnap(): BrowserWindow | null {
+function resolveAppSnapAppBundlePath(): string {
+  let directory = Path.dirname(app.getPath("exe"));
+  while (directory !== Path.dirname(directory)) {
+    if (directory.endsWith(".app")) return directory;
+    directory = Path.dirname(directory);
+  }
+  return app.getPath("exe");
+}
+
+/** Brings the main window to the front, opening it first when it was closed. */
+function ensureFocusedMainWindow(): BrowserWindow | null {
   if (mainWindow?.isDestroyed()) {
     mainWindow = null;
   }
-  if (!mainWindow && backendPort > 0 && !isQuitting) {
+  if (!mainWindow && desktopWindowIpcReady && backendPort > 0 && !isQuitting) {
     mainWindow = createWindow();
   }
   if (!mainWindow || mainWindow.isDestroyed()) return null;
@@ -1685,18 +2391,37 @@ function initializeDesktopAppSnap(): void {
     helperPath: resolveAppSnapHelperPath(),
     captureDirectory: Path.join(app.getPath("userData"), "appsnap", "tmp"),
     excludedBundleId: APP_USER_MODEL_ID,
+    appDisplayName: APP_DISPLAY_NAME,
+    appBundlePath: resolveAppSnapAppBundlePath(),
     shortcutRegistry: globalShortcut,
+    openSettingsPane: (pane) => {
+      const paneUrl = APP_SNAP_SETTINGS_PANE_URLS[pane];
+      if (paneUrl) void shell.openExternal(paneUrl).catch(() => undefined);
+    },
+    closeSettingsApp: () => {
+      try {
+        const child = ChildProcess.execFile("/usr/bin/osascript", [
+          "-e",
+          'tell application "System Settings" to quit',
+          "-e",
+          'tell application "System Preferences" to quit',
+        ]);
+        child.on("error", () => undefined);
+      } catch {}
+    },
     onState: (state) => {
       sendAppSnapEvent(mainWindow, (webContents) => sendAppSnapState(webContents, state));
     },
+    onPermissionGuideState: (state) => {
+      sendAppSnapEvent(mainWindow, (webContents) =>
+        sendAppSnapPermissionGuideState(webContents, state),
+      );
+    },
     onCaptured: (capture) => {
-      const window = ensureMainWindowForAppSnap();
+      const window = ensureFocusedMainWindow();
       if (sendAppSnapEvent(window, (webContents) => sendAppSnapCaptured(webContents, capture))) {
         return;
       }
-      // The renderer is still loading: replay the event once the main frame is
-      // ready. The renderer dedupes by capture id, and the capture also stays
-      // in the pending queue as a fallback for the next mount.
       if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) {
         window.webContents.once("did-finish-load", () => {
           sendAppSnapEvent(window, (webContents) => sendAppSnapCaptured(webContents, capture));
@@ -1704,10 +2429,13 @@ function initializeDesktopAppSnap(): void {
       }
     },
     onError: (error, focusApp) => {
-      const window = focusApp ? ensureMainWindowForAppSnap() : mainWindow;
+      const window = focusApp ? ensureFocusedMainWindow() : mainWindow;
       if (!sendAppSnapEvent(window, (webContents) => sendAppSnapError(webContents, error))) {
         showDesktopNotification({
-          title: error.code === "pending-capture-overflow" ? "AppSnap discarded" : "AppSnap failed",
+          title:
+            error.code === "pending-capture-overflow"
+              ? t("desktop:appSnapDiscarded")
+              : t("desktop:appSnapFailed"),
           body: error.message,
         });
       }
@@ -1715,12 +2443,10 @@ function initializeDesktopAppSnap(): void {
   });
 }
 
-// Keep the app badge aligned with desktop notifications that arrive off-focus.
 function syncUnreadNotificationBadge(): void {
-  app.setBadgeCount(unreadBackgroundNotificationCount);
+  app.setBadgeCount(resolveAppBadgeCount(unreadBackgroundNotificationCount, attentionBadgeCount));
 }
 
-// Count minimized, hidden, or unfocused windows as background notification targets.
 function isMainWindowForeground(window: BrowserWindow | null): boolean {
   if (!window || window.isDestroyed()) {
     return false;
@@ -1741,9 +2467,8 @@ function clearUnreadNotificationBadge(): void {
   syncUnreadNotificationBadge();
 }
 
-// Reuse the existing desktop window when the app is launched again so users
-// don't end up with multiple packaged instances racing the same local state.
 function focusMainWindow(options: { stealAppFocus?: boolean } = {}): void {
+  if (isQuitting || isMacUpdateShuttingDown()) return;
   if (!mainWindow || mainWindow.isDestroyed()) {
     mainWindow = null;
     return;
@@ -1751,17 +2476,30 @@ function focusMainWindow(options: { stealAppFocus?: boolean } = {}): void {
   if (mainWindow.isMinimized()) {
     mainWindow.restore();
   }
+  cancelPendingMainWindowHide?.();
   if (!mainWindow.isVisible()) {
     mainWindow.show();
   }
   if (process.platform === "darwin" && options.stealAppFocus === true) {
     // BrowserWindow.focus() alone does not activate an app while another macOS
-    // application owns focus. Only AppSnap is an explicit global user gesture;
-    // notification clicks and ordinary activation keep their existing focus policy.
+    // application owns focus. Only AppSnap, the notch island and the mini chat are
+    // explicit global user gestures; notification clicks and ordinary activation keep
+    // their existing focus policy.
     app.show();
     app.focus({ steal: true });
   }
   mainWindow.focus();
+}
+
+/** Brings the window forward and opens a chat (notification and notch island clicks). */
+function openThreadFromDesktop(threadId: string, options: { stealAppFocus?: boolean } = {}): void {
+  focusMainWindow(options);
+  if (!mainWindow) {
+    return;
+  }
+  if (threadId.length > 0) {
+    mainWindow.webContents.send(IPC.menuAction, `notification-open-thread:${threadId}`);
+  }
 }
 
 // Show a native OS notification and refocus the app window when the alert is clicked.
@@ -1771,6 +2509,8 @@ function showDesktopNotification(input: {
   silent?: boolean;
   suppressWhenForeground?: boolean;
   threadId?: string;
+  iconDataUrl?: string;
+  iconImage?: Electron.NativeImage;
 }): boolean {
   const title = typeof input.title === "string" ? input.title.trim() : "";
   const body = typeof input.body === "string" ? input.body.trim() : "";
@@ -1782,43 +2522,43 @@ function showDesktopNotification(input: {
     return false;
   }
 
-  const iconPath = resolveNotificationIconPath();
+  // macOS always draws the app icon; a sender's picture becomes the image attachment there and replaces the icon on Windows/Linux.
+  const senderIcon =
+    input.iconImage ??
+    (input.iconDataUrl ? nativeImage.createFromDataURL(input.iconDataUrl) : null);
+  const icon = senderIcon && !senderIcon.isEmpty() ? senderIcon : resolveNotificationIconPath();
   const notification = new Notification({
     title,
     body,
     silent: input.silent === true,
-    ...(iconPath ? { icon: iconPath } : {}),
+    ...(icon ? { icon } : {}),
   });
   if (!isMainWindowForeground(mainWindow)) {
     incrementUnreadNotificationBadge();
   }
 
   notification.on("click", () => {
+    if (isQuitting || isMacUpdateShuttingDown()) return;
     clearUnreadNotificationBadge();
-    focusMainWindow();
-    if (!mainWindow) {
-      return;
-    }
-    if (threadId.length > 0) {
-      mainWindow.webContents.send(IPC.menuAction, `notification-open-thread:${threadId}`);
-    }
+    openThreadFromDesktop(threadId);
   });
 
+  desktopNotificationRetainer.retain(notification);
   notification.show();
   return true;
 }
 
-/**
- * Resolve the Electron userData directory path.
- *
- * Electron derives the default userData path from `productName` in
- * package.json. We override it to a clean lowercase Synara name.
- */
 function resolveUserDataPath(): string {
   const appDataBase = resolveDesktopAppDataBase();
   return resolveDesktopUserDataPath({
     appDataBase,
     userDataDirectoryName: desktopIdentity.userDataDirectoryName,
+    testOverridePath: canOverrideDesktopSmokeUserData({
+      packagedFlavor: packagedDesktopFlavor,
+      sourceBuildMarker: requestedSourceBuildMarker,
+    })
+      ? process.env[SYNARA_DESKTOP_SMOKE_USER_DATA_ENV]
+      : undefined,
   });
 }
 
@@ -1841,46 +2581,433 @@ function repairBrowserProfileBeforeElectronReady(userDataPath: string): void {
 
 function configureAppIdentity(): void {
   app.setName(APP_DISPLAY_NAME);
-  const commitHash = resolveAboutCommitHash();
+  if (process.platform === "win32") {
+    app.setAppUserModelId(APP_USER_MODEL_ID);
+  }
+}
+
+function configureAboutPanel(): void {
+  const commitHash =
+    normalizeCommitHash(process.env.SYNARA_COMMIT_HASH) ?? normalizeCommitHash(synaraCommitHash);
   app.setAboutPanelOptions({
     applicationName: APP_DISPLAY_NAME,
     applicationVersion: app.getVersion(),
     version: commitHash ?? "unknown",
     copyright: `© ${new Date().getFullYear()} Emanuele Di Pietro`,
   });
+}
 
-  if (process.platform === "win32") {
-    app.setAppUserModelId(APP_USER_MODEL_ID);
+function usesLegacyMacDockIcon(): boolean {
+  if (process.platform !== "darwin") return false;
+  const darwinMajor = Number.parseInt(OS.release().split(".")[0] ?? "", 10);
+  return Number.isFinite(darwinMajor) && darwinMajor < 25;
+}
+
+function readDesktopAppIcon(): SelectableDesktopAppIcon {
+  const fallbackIcon =
+    desktopFlavor === "production" && process.platform === "darwin" ? "dark" : "default";
+  return readDesktopAppIconPreference(DESKTOP_APP_ICON_PATH, {
+    fallbackIcon,
+    onResetError: (error) => {
+      safeConsoleError("[desktop] Failed to reset unrecognized app icon preference", error);
+    },
+  });
+}
+
+function persistDesktopAppIcon(icon: SelectableDesktopAppIcon): void {
+  writeDesktopAppIconPreference(DESKTOP_APP_ICON_PATH, icon);
+}
+
+function windowsShortcutSearchDirectories(): string[] {
+  const appData = process.env.APPDATA?.trim() ?? "";
+  const programData =
+    process.env.ProgramData?.trim() ?? Path.join(Path.parse(OS.homedir()).root, "ProgramData");
+  return [
+    Path.join(OS.homedir(), "Desktop"),
+    Path.join(OS.homedir(), "OneDrive", "Desktop"),
+    Path.join(programData, "Microsoft", "Windows", "Start Menu", "Programs"),
+    Path.join(OS.homedir(), "..", "Public", "Desktop"),
+    ...(appData.length > 0
+      ? [
+          Path.join(appData, "Microsoft", "Windows", "Start Menu", "Programs"),
+          Path.join(
+            appData,
+            "Microsoft",
+            "Internet Explorer",
+            "Quick Launch",
+            "User Pinned",
+            "TaskBar",
+          ),
+        ]
+      : []),
+  ];
+}
+
+function syncWindowsTaskbarShortcuts(shellIconPath: string): string[] {
+  // Point shortcuts at the materialized ICO; reverting to process.execPath leaves Explorer serving the old icon from its AUMID cache.
+  const shortcutIconPath = shellIconPath;
+  const shortcutPaths = collectWindowsShortcutPaths({
+    directories: windowsShortcutSearchDirectories(),
+    readdir: (directory) => FS.readdirSync(directory),
+    isDirectory: (path) => {
+      try {
+        return FS.statSync(path).isDirectory();
+      } catch {
+        return false;
+      }
+    },
+  });
+  const { matched } = syncWindowsShortcutIcons({
+    iconPath: shortcutIconPath,
+    iconIndex: 0,
+    appId: APP_USER_MODEL_ID,
+    executablePath: process.execPath,
+    shortcutPaths,
+    readShortcut: (shortcutPath) => {
+      try {
+        return shell.readShortcutLink(shortcutPath);
+      } catch {
+        return null;
+      }
+    },
+    updateShortcut: (shortcutPath, iconPath, iconIndex) => {
+      try {
+        const current = shell.readShortcutLink(shortcutPath);
+        return shell.writeShortcutLink(shortcutPath, "update", {
+          ...current,
+          icon: iconPath,
+          iconIndex,
+          appUserModelId: APP_USER_MODEL_ID,
+        });
+      } catch {
+        return false;
+      }
+    },
+  });
+  return matched;
+}
+
+function materializeWindowsShellIcon(icon: SelectableDesktopAppIcon, sourcePath: string): string {
+  const bytes = toWindowsTaskbarIcoBytes(sourcePath);
+  const contentKey = windowsShellIconContentKey(icon, bytes);
+  const cacheKey = nextWindowsShellIconCacheKey(contentKey);
+  const fallbackDirectory = Path.join(STATE_DIR, "taskbar-icons");
+  const directories = [
+    ...new Set([
+      resolveWindowsShellIconCacheDirectory({
+        executablePath: process.execPath,
+        fallbackDirectory,
+      }),
+      fallbackDirectory,
+    ]),
+  ];
+  let lastError: unknown;
+  for (const directory of directories) {
+    try {
+      FS.mkdirSync(directory, { recursive: true });
+      const destinationPath = windowsShellIconCachePath(directory, cacheKey);
+      if (FS.existsSync(destinationPath)) return destinationPath;
+      try {
+        FS.writeFileSync(destinationPath, bytes);
+      } catch (error) {
+        if (!FS.existsSync(destinationPath)) throw error;
+      }
+      return destinationPath;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("Failed to materialize Windows shell icon");
+}
+
+const windowsTaskbarIcoBytesCache = new Map<string, Buffer>();
+
+function toWindowsTaskbarIcoBytes(sourcePath: string): Buffer {
+  const cached = windowsTaskbarIcoBytesCache.get(sourcePath);
+  if (cached) return cached;
+  const sourceBytes = FS.readFileSync(sourcePath);
+  try {
+    if (extractIcoPngImages(sourceBytes).length === 0) {
+      windowsTaskbarIcoBytesCache.set(sourcePath, sourceBytes);
+      return sourceBytes;
+    }
+    const converted = toWindowsShellIco(sourceBytes, (png, size) => {
+      const image = nativeImage.createFromBuffer(png);
+      if (image.isEmpty()) return null;
+      const resized = image.resize({ width: size, height: size });
+      const bgra = resized.toBitmap();
+      if (bgra.length !== size * size * 4) return null;
+      return { width: size, height: size, bgra };
+    });
+    windowsTaskbarIcoBytesCache.set(sourcePath, converted);
+    return converted;
+  } catch {
+    return sourceBytes;
   }
 }
 
-// The packaged bundle icon is a solid, pre-rounded ICNS so Tahoe does not reinterpret
-// the mark as Icon Composer glass. Older macOS gets the same literal rounded artwork as
-// a runtime dock override because it does not apply the modern system mask itself.
-function applyLegacyMacDockIcon(): void {
+let windowsShellStampTimer: ReturnType<typeof setImmediate> | null = null;
+let windowsShellStampResolve: (() => void) | null = null;
+let desktopAppIconApplyTail: Promise<void> = Promise.resolve();
+
+async function syncMacAppBundleIcon(image: Electron.NativeImage | null): Promise<void> {
+  if (!app.isPackaged) return;
+  const bundlePath = resolveMacAppBundlePath(process.execPath, process.platform);
+  if (!bundlePath) return;
+  await persistMacAppIcon({
+    bundlePath,
+    cacheDirectory: Path.join(STATE_DIR, "mac-app-icons"),
+    png: image?.toPNG() ?? null,
+  });
+}
+
+function cancelDeferredWindowsShellStamp(): void {
+  if (windowsShellStampTimer === null) return;
+  clearImmediate(windowsShellStampTimer);
+  windowsShellStampTimer = null;
+  const resolve = windowsShellStampResolve;
+  windowsShellStampResolve = null;
+  resolve?.();
+}
+
+function stampWindowsShellAppUserModel(
+  input: Parameters<typeof applyWindowsShellAppUserModel>[0],
+  options?: {
+    flush?: boolean;
+  },
+): void {
+  try {
+    applyWindowsShellAppUserModel(input, Path.join(STATE_DIR, "taskbar-icons"), options);
+  } catch (error) {
+    console.warn(
+      `[desktop] Failed to stamp Windows AppUserModel icon properties: ${formatErrorMessage(error)}`,
+    );
+  }
+}
+
+function queueWindowsShellAppUserModelStamp(
+  input: Parameters<typeof applyWindowsShellAppUserModel>[0],
+  options?: {
+    flush?: boolean;
+    immediate?: boolean;
+  },
+): Promise<void> {
+  cancelDeferredWindowsShellStamp();
+  if (options?.immediate === true) {
+    stampWindowsShellAppUserModel(input, options);
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    windowsShellStampResolve = resolve;
+    windowsShellStampTimer = setImmediate(() => {
+      windowsShellStampTimer = null;
+      windowsShellStampResolve = null;
+      stampWindowsShellAppUserModel(input, options);
+      resolve();
+    });
+  });
+}
+
+// Wayland windows carry no icon; docks match app_id to the desktop entry's `Icon=` name, so install the artwork under that name.
+function syncLinuxIconThemeArtwork(image: Electron.NativeImage): void {
+  if (!app.isPackaged) return;
+  const homeDir = app.getPath("home");
+  const iconName = resolveLinuxDesktopIconName({
+    env: process.env,
+    homeDir,
+    flavor: desktopFlavor,
+  });
+  if (iconName === null) return;
+  try {
+    persistLinuxAppIcon({
+      dataHome: linuxDataHome(process.env, homeDir),
+      iconName,
+      renderPng: (size) => image.resize({ width: size, height: size, quality: "best" }).toPNG(),
+    });
+  } catch (error) {
+    console.warn(
+      `[desktop] Failed to update the Linux icon theme artwork: ${formatErrorMessage(error)}`,
+    );
+  }
+}
+
+function syncLinuxAppImageIntegration(): void {
+  if (process.platform !== "linux" || !app.isPackaged) return;
+  try {
+    const result = syncLinuxAppImageDesktopEntry({
+      env: process.env,
+      homeDir: app.getPath("home"),
+      execPath: process.execPath,
+      flavor: desktopFlavor,
+    });
+    if (result.status === "written" || result.status === "removed") {
+      console.info(`[desktop] AppImage desktop entry ${result.status}: ${result.path}`);
+    }
+  } catch (error) {
+    console.warn(
+      `[desktop] Failed to sync the AppImage desktop entry: ${formatErrorMessage(error)}`,
+    );
+  }
+}
+
+async function applyDesktopAppIcon(
+  icon: SelectableDesktopAppIcon,
+  window: BrowserWindow | null = mainWindow,
+  options?: { reregisterTaskbarButton?: boolean; flushShellIconCache?: boolean },
+): Promise<void> {
+  return enqueueDesktopAppIconJob(() => applyDesktopAppIconUnlocked(icon, window, options));
+}
+
+function applyPersistedDesktopAppIcon(
+  window: BrowserWindow | null = mainWindow,
+  options?: { reregisterTaskbarButton?: boolean; flushShellIconCache?: boolean },
+): Promise<void> {
+  return enqueueDesktopAppIconJob(() =>
+    applyDesktopAppIconUnlocked(readDesktopAppIcon(), window, options),
+  );
+}
+
+function enqueueDesktopAppIconJob(job: () => Promise<void>): Promise<void> {
+  const run = desktopAppIconApplyTail.then(job, job);
+  desktopAppIconApplyTail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+async function applyDesktopAppIconUnlocked(
+  icon: SelectableDesktopAppIcon,
+  window: BrowserWindow | null = mainWindow,
+  options?: { reregisterTaskbarButton?: boolean; flushShellIconCache?: boolean },
+): Promise<void> {
+  if (
+    process.platform !== "darwin" &&
+    process.platform !== "linux" &&
+    process.platform !== "win32"
+  ) {
+    return;
+  }
+  if (
+    usesMacBundleAppIcon({
+      icon,
+      platform: process.platform,
+      usesLegacyDockIcon: usesLegacyMacDockIcon(),
+    })
+  ) {
+    // Remove the persistent override before asking AppKit to reload the bundle icon, or it can read the old artwork again.
+    await syncMacAppBundleIcon(null);
+    app.dock?.setIcon(null as unknown as Electron.NativeImage);
+    return;
+  }
+
+  const resourceName = desktopAppIconResourceName({
+    icon,
+    platform: process.platform,
+    isDarkAppearance: process.platform === "darwin" && nativeTheme.shouldUseDarkColors,
+  });
+  const iconPath = resolveResourcePath(resourceName);
+  if (!iconPath) return;
+
+  const image = nativeImage.createFromPath(iconPath);
+  if (image.isEmpty()) return;
+
+  if (process.platform === "darwin") {
+    app.dock?.setIcon(image);
+    await syncMacAppBundleIcon(image);
+    return;
+  }
+  if (process.platform === "win32") {
+    let shellIconPath = iconPath;
+    try {
+      shellIconPath = materializeWindowsShellIcon(icon, iconPath);
+    } catch (error) {
+      console.warn(
+        `[desktop] Failed to materialize Windows taskbar icon: ${formatErrorMessage(error)}`,
+      );
+    }
+    let matchedShortcuts: string[] = [];
+    try {
+      matchedShortcuts = syncWindowsTaskbarShortcuts(shellIconPath);
+    } catch (error) {
+      console.warn(`[desktop] Failed to sync Windows shortcut icons: ${formatErrorMessage(error)}`);
+    }
+    let hwnd: bigint | null = null;
+    try {
+      const handle = window?.getNativeWindowHandle();
+      if (handle) hwnd = nativeWindowHandleToHwnd(handle);
+    } catch {
+      hwnd = null;
+    }
+    // Never block window creation on Explorer COM: a synchronous icon message deadlocked Electron's spawnSync. Stamp next turn.
+    try {
+      applyWindowsTaskbarIcon({
+        window,
+        iconPath: shellIconPath,
+        identity: {
+          appId: APP_USER_MODEL_ID,
+          relaunchCommand: `"${process.execPath}"`,
+          relaunchDisplayName: APP_DISPLAY_NAME,
+        },
+        reregisterTaskbarButton: false,
+      });
+    } catch (error) {
+      console.warn(`[desktop] Failed to apply Windows taskbar icon: ${formatErrorMessage(error)}`);
+      try {
+        window?.setIcon(shellIconPath);
+      } catch (iconError) {
+        console.warn(
+          `[desktop] Failed to set Windows window icon: ${formatErrorMessage(iconError)}`,
+        );
+      }
+    }
+    await queueWindowsShellAppUserModelStamp(
+      {
+        appId: APP_USER_MODEL_ID,
+        iconPath: shellIconPath,
+        relaunchCommand: `"${process.execPath}"`,
+        displayName: APP_DISPLAY_NAME,
+        shortcutPaths: matchedShortcuts,
+        hwnd,
+      },
+      {
+        flush: options?.flushShellIconCache === true,
+        immediate: options?.flushShellIconCache === true,
+      },
+    );
+    return;
+  }
+  window?.setIcon(image);
+  syncLinuxIconThemeArtwork(image);
+}
+
+function applyInitialMacDockIcon(): void {
   if (process.platform !== "darwin" || !app.dock) {
     return;
   }
-  const darwinMajor = Number.parseInt(OS.release().split(".")[0] ?? "", 10);
-  if (!Number.isFinite(darwinMajor) || darwinMajor >= 25) {
+  void applyPersistedDesktopAppIcon().catch((error) => {
+    safeConsoleError("[desktop] Failed to persist the macOS app icon", error);
+  });
+}
+
+function registerMacAppearanceIconSync(): void {
+  if (process.platform !== "darwin") {
     return;
   }
-  const iconPath = resolveResourcePath("dock-icon.png");
-  if (!iconPath) {
-    return;
-  }
-  const image = nativeImage.createFromPath(iconPath);
-  if (image.isEmpty()) {
-    return;
-  }
-  app.dock.setIcon(image);
+  // macOS does not swap a runtime dock image on appearance change, so re-apply the persisted preference; the bundle icon adapts itself.
+  nativeTheme.on("updated", () => {
+    void applyPersistedDesktopAppIcon().catch((error) => {
+      safeConsoleError("[desktop] Failed to persist the macOS app icon", error);
+    });
+  });
 }
 
 function readLaunchVersionRecordContents(): string | null {
   try {
     return FS.readFileSync(resolveLaunchVersionRecordPath(app.getPath("userData")), "utf8");
   } catch {
-    // No prior record (fresh profile) or an unreadable file.
     return null;
   }
 }
@@ -1888,9 +3015,7 @@ function readLaunchVersionRecordContents(): string | null {
 function persistLastLaunchVersion(version: string): void {
   const recordPath = resolveLaunchVersionRecordPath(app.getPath("userData"));
   try {
-    // The userData directory is not guaranteed to exist this early on a clean
-    // first launch, so ensure it before writing or the record silently fails to
-    // persist and the refresh re-runs on every launch.
+    // userData may not exist on a clean first launch; create it or the record silently fails and the refresh re-runs every launch.
     FS.mkdirSync(Path.dirname(recordPath), { recursive: true });
     FS.writeFileSync(recordPath, serializeLaunchVersionRecord(version));
   } catch (error) {
@@ -1898,13 +3023,7 @@ function persistLastLaunchVersion(version: string): void {
   }
 }
 
-// macOS keeps an aggressive Launch Services / IconServices cache keyed by bundle
-// path + identifier. electron-updater swaps the bundle in place, so after an
-// update the refreshed icon.icns is already on disk while the dock and Finder
-// keep painting the previous icon — most visibly on Tahoe, where we no longer
-// apply a runtime dock icon (see applyLegacyMacDockIcon). When the version
-// changes across launches, force Launch Services to re-read the bundle so the
-// new icon shows on every surface. Best-effort: never blocks startup.
+// macOS caches icons by bundle path and identifier; an in-place update swap keeps the old icon until Launch Services re-reads it.
 function refreshMacIconCacheOnVersionChange(): void {
   if (process.platform !== "darwin" || !app.isPackaged) {
     return;
@@ -1916,9 +3035,6 @@ function refreshMacIconCacheOnVersionChange(): void {
     return;
   }
 
-  // Record the new version before refreshing so a failed re-registration is not
-  // retried on every launch; the icon then heals on the next version bump
-  // instead of spawning lsregister each time.
   persistLastLaunchVersion(currentVersion);
 
   const bundlePath = resolveMacAppBundlePath(process.execPath, process.platform);
@@ -1926,16 +3042,11 @@ function refreshMacIconCacheOnVersionChange(): void {
     return;
   }
 
-  // Bump the bundle mtime so Launch Services notices the swap, then re-register
-  // it. The codesign signature covers Contents, not the bundle directory mtime,
-  // so this is signature-safe; the bundle may be read-only for this user, in
-  // which case the re-registration below still nudges the cache.
+  // Bump the bundle mtime so Launch Services notices the swap; the signature covers Contents, not the directory mtime, so this is safe.
   try {
     const now = new Date();
     FS.utimesSync(bundlePath, now, now);
-  } catch {
-    // Read-only bundle: fall through to lsregister.
-  }
+  } catch {}
 
   const child = ChildProcess.spawn(LSREGISTER_PATH, ["-f", bundlePath], { stdio: "ignore" });
   child.unref();
@@ -1949,10 +3060,8 @@ function refreshMacIconCacheOnVersionChange(): void {
   });
 }
 
-// How often the bundle-swap watcher stats app.asar. A stat is cheap; the cost of
-// missing a swap is every subsequent asar read returning bytes from the wrong
-// file (invisible icons, corrupted lazy-loaded route chunks), so poll briskly.
-const BUNDLE_SWAP_POLL_INTERVAL_MS = 15_000;
+const FOCUSED_BUNDLE_SWAP_POLL_INTERVAL_MS = 15_000;
+const BACKGROUND_BUNDLE_SWAP_POLL_INTERVAL_MS = 60_000;
 
 let bundleSwapPollTimer: NodeJS.Timeout | null = null;
 let bundleSwapPromptOpen = false;
@@ -1987,11 +3096,10 @@ function restartAfterStartupBundleSwap(error: BundleChangedDuringStartupError): 
   void dialog
     .showMessageBox({
       type: "warning",
-      title: "Synara needs to restart",
-      message: "Synara changed while it was opening.",
-      detail:
-        "The current process cannot safely read the replaced application bundle. Restart Synara to finish opening with one consistent version.",
-      buttons: ["Restart Synara"],
+      title: t("desktop:synaraNeedsToRestart"),
+      message: t("desktop:synaraChangedWhileItWasOpening"),
+      detail: t("desktop:theCurrentProcessCannotSafelyReadTheReplacedApplication"),
+      buttons: [t("desktop:restartSynara")],
       defaultId: 0,
     })
     .catch(() => undefined)
@@ -2001,12 +3109,7 @@ function restartAfterStartupBundleSwap(error: BundleChangedDuringStartupError): 
     });
 }
 
-// Electron caches the asar header per process, so once app.asar changes on disk
-// (updater retry racing a relaunch, a reinstall, a build copied over the bundle)
-// every archive read in this process — the synara:// protocol, the backend's static
-// files, lazily-loaded renderer chunks — resolves to stale offsets and silently
-// returns the wrong bytes. Detect the swap and offer a restart; continuing is
-// never safe.
+// Electron caches the asar header per process, so once app.asar changes every read returns wrong bytes; detect the swap and offer a restart.
 function startBundleSwapWatcher(): void {
   if (!app.isPackaged || bundleSwapPollTimer) {
     return;
@@ -2023,9 +3126,7 @@ function startBundleSwapWatcher(): void {
     return;
   }
 
-  bundleSwapPollTimer = setInterval(() => {
-    // The updater owns the quit/relaunch during its own install handoff, and a
-    // quitting app is about to re-read the new archive anyway.
+  const checkBundleSwap = () => {
     if (isQuitting || isUpdaterInstallPreparing || bundleSwapPromptOpen) {
       return;
     }
@@ -2036,18 +3137,15 @@ function startBundleSwapWatcher(): void {
     writeDesktopLogHeader(
       `bundle swap detected path=${bundlePath} size=${baseline.size}->${current?.size ?? "unknown"}`,
     );
-    // Re-arm on the new identity so declining the restart still catches the
-    // next replacement instead of re-prompting for the same one.
     baseline = current;
     bundleSwapPromptOpen = true;
     void dialog
       .showMessageBox({
         type: "warning",
-        title: "Synara was replaced on disk",
-        message: "The installed Synara app changed while it was running.",
-        detail:
-          "The interface keeps running from a safeguarded copy, but parts of the app loaded later can still read the replaced file. Restart now to pick up the new version safely.",
-        buttons: ["Restart Now", "Later"],
+        title: t("desktop:synaraWasReplacedOnDisk"),
+        message: t("desktop:theInstalledSynaraAppChangedWhileItWasRunning"),
+        detail: t("desktop:theInterfaceKeepsRunningFromASafeguardedCopyBut"),
+        buttons: [t("desktop:restartNow"), t("desktop:later")],
         defaultId: 0,
         cancelId: 1,
       })
@@ -2061,8 +3159,28 @@ function startBundleSwapWatcher(): void {
       .catch(() => {
         bundleSwapPromptOpen = false;
       });
-  }, BUNDLE_SWAP_POLL_INTERVAL_MS);
-  bundleSwapPollTimer.unref();
+  };
+
+  // Slow the stat only while unfocused: a focused window never gets another focus event to catch a replacement.
+  const scheduleBundleSwapCheck = (focused = BrowserWindow.getFocusedWindow() !== null) => {
+    if (bundleSwapPollTimer) clearTimeout(bundleSwapPollTimer);
+    bundleSwapPollTimer = setTimeout(
+      () => {
+        try {
+          checkBundleSwap();
+        } finally {
+          scheduleBundleSwapCheck();
+        }
+      },
+      focused ? FOCUSED_BUNDLE_SWAP_POLL_INTERVAL_MS : BACKGROUND_BUNDLE_SWAP_POLL_INTERVAL_MS,
+    );
+    bundleSwapPollTimer.unref();
+  };
+  scheduleBundleSwapCheck();
+  app.on("browser-window-focus", () => {
+    checkBundleSwap();
+    scheduleBundleSwapCheck(true);
+  });
 }
 
 function clearUpdatePollTimer(): void {
@@ -2076,9 +3194,6 @@ function clearUpdatePollTimer(): void {
   }
 }
 
-// Starts the periodic background update check. Used by configureAutoUpdater and
-// by the install watchdog recovery so polling resumes after a silent install
-// failure instead of staying off until the next app restart.
 function scheduleUpdatePoll(): void {
   if (updatePollTimer || automaticUpdateActivitySuppressed) {
     return;
@@ -2091,7 +3206,10 @@ function scheduleUpdatePoll(): void {
 
 function isExplicitUpdateCheckReason(reason: string): boolean {
   return (
-    reason === "menu" || reason === "renderer" || reason === UPDATE_CHECK_REASON_MIGRATION_RECOVERY
+    reason === "menu" ||
+    reason === "renderer" ||
+    reason === "remote" ||
+    reason === UPDATE_CHECK_REASON_MIGRATION_RECOVERY
   );
 }
 
@@ -2103,16 +3221,41 @@ function emitUpdateState(): void {
 }
 
 function setUpdateState(patch: Partial<DesktopUpdateState>): void {
+  const previous = updateState;
   updateState = { ...updateState, ...patch };
+  const blockedReason = getUpdaterInstallBlockedReason();
+  if (
+    blockedReason !== null &&
+    (updateState.status === "downloaded" || updateState.status === "error")
+  ) {
+    updateState = {
+      ...updateState,
+      message: blockedReason,
+      errorContext: "install",
+      canRetry: false,
+    };
+  }
   emitUpdateState();
+  betaDiagnostics?.trackUpdateStateChange(previous, updateState);
 }
 
 function shouldEnableAutoUpdates(): boolean {
   return resolveAutoUpdateDisabledReason() === null;
 }
 
-function isKnownUpdateVersionNewer(version: string | null | undefined): boolean {
-  return typeof version === "string" && isUpdateVersionNewer(app.getVersion(), version);
+function isAcceptableUpdateVersion(version: string | null | undefined): boolean {
+  return (
+    typeof version === "string" &&
+    isUpdateVersionAllowedForFlavor(version, desktopFlavor) &&
+    isUpdateVersionNewer(app.getVersion(), version)
+  );
+}
+
+function describeRejectedUpdateVersion(version: string): string {
+  if (!isUpdateVersionAllowedForFlavor(version, desktopFlavor)) {
+    return `version ${version} is not on the "${desktopFlavor}" flavor's update lane`;
+  }
+  return `version ${version} is not newer than current ${app.getVersion()}`;
 }
 
 function getUpdaterCachePathArgs(): {
@@ -2213,7 +3356,9 @@ function processInstallMarkerOnStartup(): void {
   }
 
   automaticUpdateActivitySuppressed = true;
-  const message = `Synara restarted, but update ${marker.toVersion} was not installed. Try again.`;
+  const message = t("desktop:synaraRestartedButUpdateWasNotInstalledTryAgain", {
+    value0: marker.toVersion,
+  });
   setUpdateState(
     reduceDesktopUpdateStateOnInstallRestartFailure(
       updateState,
@@ -2228,8 +3373,6 @@ function processInstallMarkerOnStartup(): void {
   void logMacUpdateDiagnostics("startup install verification failure");
 }
 
-// electron-updater can leave a same-version ZIP in `pending` after a restart or
-// a failed install attempt. Clearing it prevents stale "ready" states.
 async function clearPendingUpdateCache(reason: string): Promise<void> {
   const pendingDir = getPendingUpdateCacheDir();
   if (!pendingDir || updateDownloadInFlight) {
@@ -2245,8 +3388,6 @@ async function clearPendingUpdateCache(reason: string): Promise<void> {
   }
 }
 
-// Terminal updater events can arrive before downloadUpdate() settles; defer cache deletion
-// until the updater has released its in-flight download bookkeeping.
 function clearPendingUpdateCacheWhenSafe(reason: string): void {
   pendingUpdateCacheClearQueue.request(reason, updateDownloadInFlight, (safeReason) => {
     void clearPendingUpdateCache(safeReason);
@@ -2260,7 +3401,6 @@ function clearUpdateBackgroundBlurTimer(): void {
   }
 }
 
-// Fail closed if electron-updater never emits a terminal check outcome.
 function clearUpdateCheckTimeoutTimer(): void {
   if (updateCheckTimeoutTimer) {
     clearTimeout(updateCheckTimeoutTimer);
@@ -2276,8 +3416,7 @@ function armUpdateCheckTimeout(reason: string): void {
       return;
     }
     updateCheckInFlight = false;
-    // electron-updater may never settle its own promise, so this is also where
-    // anyone awaiting the check has to be released.
+    // electron-updater may never settle its own promise, so this is where anyone awaiting the check is released.
     settleActiveUpdateCheck?.();
     setUpdateState(
       reduceDesktopUpdateStateOnCheckFailure(
@@ -2330,7 +3469,6 @@ function consumeStalledDownloadCancellationSuppression(): void {
   }
 }
 
-// Bounds a silent updater download while allowing slow downloads that keep making progress.
 function armUpdateDownloadStallTimer(reason: string): void {
   clearUpdateDownloadStallTimer();
   updateDownloadStallTimer = setTimeout(() => {
@@ -2398,17 +3536,7 @@ function handleDesktopAppForegrounded(): void {
   void checkForUpdates("foreground");
 }
 
-/**
- * Publishes the running check so a caller that needs its *outcome* — migration
- * recovery — can join it. `checkForUpdates` is a deliberate no-op while another
- * check holds the lock, and without this the caller would read the intermediate
- * "checking" state as a failed download.
- *
- * The returned finish is idempotent and only clears state it still owns, so the
- * check-timeout path can settle a stuck check without stranding a later one.
- */
 function beginActiveUpdateCheck(): () => void {
-  // Assigned by the executor, which runs before the constructor returns.
   let settle!: () => void;
   const check = new Promise<void>((resolve) => {
     settle = resolve;
@@ -2426,7 +3554,16 @@ function beginActiveUpdateCheck(): () => void {
 }
 
 async function checkForUpdates(reason: string): Promise<void> {
-  if (isQuitting || isUpdaterInstallPreparing || !updaterConfigured || updateCheckInFlight) return;
+  await ensureAutoUpdaterConfigured();
+  if (
+    isQuitting ||
+    isUpdaterInstallPreparing ||
+    !updaterConfigured ||
+    !loadedElectronUpdater ||
+    updateCheckInFlight ||
+    updateDownloadInFlight
+  )
+    return;
   if (automaticUpdateActivitySuppressed) {
     if (!isExplicitUpdateCheckReason(reason)) {
       console.info(
@@ -2440,11 +3577,7 @@ async function checkForUpdates(reason: string): Promise<void> {
     );
     scheduleUpdatePoll();
   }
-  if (
-    updateState.status === "checking" ||
-    updateState.status === "downloading" ||
-    updateState.status === "downloaded"
-  ) {
+  if (!canCheckForDesktopUpdates(updateState)) {
     console.info(
       `[desktop-updater] Skipping update check (${reason}) while status=${updateState.status}.`,
     );
@@ -2457,7 +3590,7 @@ async function checkForUpdates(reason: string): Promise<void> {
   console.info(`[desktop-updater] Checking for updates (${reason})...`);
 
   try {
-    await autoUpdater.checkForUpdates();
+    await loadedElectronUpdater.autoUpdater.checkForUpdates();
   } catch (error: unknown) {
     clearUpdateCheckTimeoutTimer();
     const message = error instanceof Error ? error.message : String(error);
@@ -2475,6 +3608,7 @@ async function downloadAvailableUpdate(): Promise<{
   accepted: boolean;
   completed: boolean;
 }> {
+  await ensureAutoUpdaterConfigured();
   if (
     updaterConfigured &&
     updateState.status === "error" &&
@@ -2485,25 +3619,34 @@ async function downloadAvailableUpdate(): Promise<{
     await checkForUpdates("renderer");
     return { accepted: true, completed: false };
   }
-  if (!updaterConfigured || updateDownloadInFlight || updateState.status !== "available") {
+  if (
+    isQuitting ||
+    isUpdaterInstallPreparing ||
+    !updaterConfigured ||
+    !loadedElectronUpdater ||
+    updateDownloadInFlight ||
+    updateState.status !== "available"
+  ) {
     return { accepted: false, completed: false };
   }
-  if (!isKnownUpdateVersionNewer(updateState.availableVersion)) {
-    await clearPendingUpdateCache("available version is not newer than current app");
+  if (!isAcceptableUpdateVersion(updateState.availableVersion)) {
+    const rejected =
+      typeof updateState.availableVersion === "string"
+        ? describeRejectedUpdateVersion(updateState.availableVersion)
+        : "no acceptable update version recorded";
+    await clearPendingUpdateCache(`staged update rejected: ${rejected}`);
     setUpdateState(reduceDesktopUpdateStateOnNoUpdate(updateState, new Date().toISOString()));
-    console.info(
-      `[desktop-updater] Ignoring stale available update ${updateState.availableVersion ?? "unknown"} for current ${app.getVersion()}.`,
-    );
+    console.info(`[desktop-updater] Ignoring stale available update: ${rejected}.`);
     return { accepted: false, completed: false };
   }
   updateDownloadInFlight = true;
   downloadedUpdateArtifact = null;
   downloadedUpdateIdentityTask = null;
   setUpdateState(reduceDesktopUpdateStateOnDownloadStart(updateState));
-  // Keep existing cancellation suppressions across immediate retries; the old
-  // updater cancellation can arrive after a new download has already started.
+  // Keep cancellation suppressions across immediate retries; the old updater cancellation can arrive after a new download starts.
+  const updaterModule = loadedElectronUpdater;
   lastUpdateDownloadProgressSample = null;
-  const cancellationToken = new CancellationToken();
+  const cancellationToken = new updaterModule.CancellationToken();
   updateDownloadCancellationToken = cancellationToken;
   const downloadStalled = new Promise<never>((_, reject) => {
     rejectUpdateDownloadStall = reject;
@@ -2511,13 +3654,9 @@ async function downloadAvailableUpdate(): Promise<{
   armUpdateDownloadStallTimer("download start");
   console.info("[desktop-updater] Downloading update...");
 
-  // Track electron-updater's own download promise separately from the stall race.
-  // When the stall timer wins the race it cancels this promise, but the updater
-  // keeps its internal download promise set until that cancellation unwinds. We
-  // observe its settlement here (so a late rejection can't surface as an unhandled
-  // rejection) and wait on it before releasing the in-flight flag below.
+  // When the stall timer wins it cancels, but the updater keeps its promise until that unwinds; observe it to avoid unhandled rejection.
   let updaterDownloadSettled = false;
-  const updaterDownloadPromise = autoUpdater.downloadUpdate(cancellationToken);
+  const updaterDownloadPromise = updaterModule.autoUpdater.downloadUpdate(cancellationToken);
   const updaterDownloadSettledPromise = updaterDownloadPromise.then(
     () => {
       updaterDownloadSettled = true;
@@ -2533,6 +3672,9 @@ async function downloadAvailableUpdate(): Promise<{
     if (identityTask) {
       await identityTask;
     }
+    if (downloadedUpdateArtifact === null) {
+      throw new Error("The update download did not produce a verified update. Try again.");
+    }
     return {
       accepted: true,
       completed: downloadedUpdateArtifact !== null,
@@ -2544,9 +3686,7 @@ async function downloadAvailableUpdate(): Promise<{
     return { accepted: true, completed: false };
   } finally {
     clearUpdateDownloadStallTimer();
-    // Hold the in-flight flag until the updater download actually settles, so an
-    // immediate retry can't grab the still-cancelling promise (which would reject
-    // as "cancelled"). Bounded so a stuck updater promise can't wedge updates.
+    // Hold the in-flight flag until the updater settles so a retry cannot grab the still-cancelling promise (bounded).
     if (!updaterDownloadSettled) {
       await Promise.race([
         updaterDownloadSettledPromise,
@@ -2568,8 +3708,6 @@ async function downloadAvailableUpdate(): Promise<{
   }
 }
 
-// Starts the automatic prepare step after a successful update check; install
-// stays user-controlled so active agent work is not interrupted by a restart.
 function prepareAvailableUpdateInBackground(reason: string): void {
   if (updateDownloadInFlight || updateState.status !== "available") {
     return;
@@ -2590,50 +3728,26 @@ function prepareAvailableUpdateInBackground(reason: string): void {
         activeUpdatePreparation = null;
       }
     });
-  // Published so a caller that needs the download finished — migration
-  // recovery — can await this one instead of racing a second download
-  // against it.
   activeUpdatePreparation = preparation;
 }
 
-/**
- * Whether the recovery prompt can offer an in-place update.
- *
- * Deliberately permissive about the current status: the check has usually not
- * run yet at this point in startup, so "we do not know of an update" is not a
- * reason to hide the option. Only a completed check that found nothing newer
- * is, because then updating provably cannot repair anything.
- */
 function canInstallUpdateFromRecovery(): boolean {
   return updaterConfigured && updateState.status !== "up-to-date";
 }
 
-/**
- * Drives check → download → install for an install whose database is wedged.
- *
- * This is the only recovery option that needs nothing from the user afterwards,
- * so it runs the whole updater sequence rather than stopping at "an update is
- * available". Resolves to a message to show in the next prompt when the update
- * could not be installed, or to null once the install handoff has started.
- */
 async function installLatestUpdateForMigrationRecovery(): Promise<string | null> {
   if (!updaterConfigured) {
     return resolveAutoUpdateDisabledReason() ?? "Automatic updates are not available.";
   }
 
   if (updateState.status !== "downloaded") {
-    // The automatic startup check is armed before this prompt appears, so one
-    // may already be running. Joining it is what gets a real answer: starting a
-    // second check here would return without doing anything and leave the
-    // status at "checking", which reads as a download failure below.
+    // Starting a second check while one runs does nothing and leaves status "checking", which reads as a download failure; join the running one.
     const inFlightCheck = activeUpdateCheck;
     if (inFlightCheck === null) {
       await checkForUpdates(UPDATE_CHECK_REASON_MIGRATION_RECOVERY);
     } else {
       await inFlightCheck;
     }
-    // A successful check starts the download itself; await that one rather
-    // than starting a competing transfer.
     const preparation = activeUpdatePreparation;
     if (preparation !== null) {
       await preparation;
@@ -2643,17 +3757,16 @@ async function installLatestUpdateForMigrationRecovery(): Promise<string | null>
   }
 
   if (updateState.status === "up-to-date") {
-    return `Synara ${app.getVersion()} is already the newest release, so updating cannot repair this database.`;
+    return t("desktop:synaraIsAlreadyTheNewestReleaseSoUpdatingCannot", {
+      version: app.getVersion(),
+    });
   }
   if (updateState.status !== "downloaded") {
     return updateState.message ?? "The update could not be downloaded.";
   }
 
   await installDownloadedUpdate();
-  // quitAndInstall never resolves — the process exits under it. A handoff that
-  // silently fails is cleared by the install watchdog instead, and waiting for
-  // that verdict is what keeps a failed install from leaving a live app with
-  // no window and no way back to this prompt.
+  // quitAndInstall never resolves; wait for the install watchdog verdict so a failed handoff does not leave a live app with no window.
   await waitForMigrationRecoveryInstallHandoff();
   if (isUpdaterQuitAndInstallInFlight) {
     return null;
@@ -2661,12 +3774,6 @@ async function installLatestUpdateForMigrationRecovery(): Promise<string | null>
   return updateState.message ?? "The downloaded update could not be installed.";
 }
 
-/**
- * Waits out the install watchdog window, which is the earliest a failed handoff
- * can be known: nothing else clears `isUpdaterQuitAndInstallInFlight`, so there
- * is nothing to poll for. A successful handoff exits the process well before
- * this resolves.
- */
 async function waitForMigrationRecoveryInstallHandoff(): Promise<void> {
   if (!isUpdaterQuitAndInstallInFlight) return;
   await new Promise<void>((resolve) => {
@@ -2674,19 +3781,37 @@ async function waitForMigrationRecoveryInstallHandoff(): Promise<void> {
   });
 }
 
+async function stopBackendForUpdateInstall(
+  attempt: UpdateInstallPreparationAttempt,
+): Promise<void> {
+  isQuitting = true;
+  clearUpdatePollTimer();
+  if (isMacUpdateShuttingDown() && mainWindow?.isVisible()) {
+    updaterWindowToRestore = mainWindow;
+    hideDesktopWindowForImmediateQuit();
+  }
+  await cuaDriverHost?.suspend();
+  await stopBackendAndWaitForExit();
+  updateInstallPreparation.requireActive(attempt);
+}
+
+type UpdateInstallSource = "desktop" | "backend";
+
 async function runDownloadedUpdateInstall(
   preparationAttempt: UpdateInstallPreparationAttempt,
+  source: UpdateInstallSource,
 ): Promise<{
   accepted: boolean;
   completed: boolean;
 }> {
   const versionToInstall = updateState.downloadedVersion ?? updateState.availableVersion;
-  if (!versionToInstall || !isKnownUpdateVersionNewer(versionToInstall)) {
-    await clearPendingUpdateCache("downloaded version is not newer than current app");
+  if (!versionToInstall || !isAcceptableUpdateVersion(versionToInstall)) {
+    const rejected = versionToInstall
+      ? describeRejectedUpdateVersion(versionToInstall)
+      : "no update version recorded";
+    await clearPendingUpdateCache(`downloaded update rejected: ${rejected}`);
     setUpdateState(reduceDesktopUpdateStateOnNoUpdate(updateState, new Date().toISOString()));
-    console.info(
-      `[desktop-updater] Ignoring stale downloaded update ${versionToInstall ?? "unknown"} for current ${app.getVersion()}.`,
-    );
+    console.info(`[desktop-updater] Ignoring stale downloaded update: ${rejected}.`);
     return { accepted: false, completed: false };
   }
 
@@ -2697,7 +3822,7 @@ async function runDownloadedUpdateInstall(
   if (!artifact || !(await verifyUpdateArtifactIdentity(artifact))) {
     downloadedUpdateArtifact = null;
     await clearPendingUpdateCache("downloaded artifact identity is missing or changed");
-    const message = "The downloaded update could not be reverified. Download it again.";
+    const message = t("desktop:theDownloadedUpdateCouldNotBeReverifiedDownloadIt");
     setUpdateState(reduceDesktopUpdateStateOnDownloadFailure(updateState, message));
     console.error(`[desktop-updater] Refusing install handoff: ${message}`);
     return { accepted: false, completed: false };
@@ -2725,11 +3850,11 @@ async function runDownloadedUpdateInstall(
   };
   let markerWritten = false;
   let artifactInvalidated = false;
+  const prepareBeforeShutdown = macUpdateInstallHandoff !== null && source === "desktop";
   try {
-    isQuitting = true;
-    clearUpdatePollTimer();
-    await stopBackendAndWaitForExit();
-    updateInstallPreparation.requireActive(preparationAttempt);
+    if (!prepareBeforeShutdown) {
+      await stopBackendForUpdateInstall(preparationAttempt);
+    }
     await logMacUpdateDiagnostics("before install handoff");
     updateInstallPreparation.requireActive(preparationAttempt);
     if (!(await verifyUpdateArtifactIdentity(artifact))) {
@@ -2747,8 +3872,22 @@ async function runDownloadedUpdateInstall(
       throw new Error("Durable update install marker changed before install handoff.");
     }
     activeUpdateInstallHandoff = handoffExpectation;
+    if (macUpdateInstallHandoff !== null) {
+      // Squirrel can apply a staged update on exit, so validate and record the exact artifact before handing it to the native updater.
+      await macUpdateInstallHandoff.prepare(AUTO_UPDATE_INSTALL_WATCHDOG_MS);
+      updateInstallPreparation.requireActive(preparationAttempt);
+      if (prepareBeforeShutdown) {
+        await stopBackendForUpdateInstall(preparationAttempt);
+      }
+    }
     isUpdaterQuitAndInstallInFlight = true;
-    autoUpdater.quitAndInstall();
+    if (macUpdateInstallHandoff !== null) {
+      macUpdateInstallHandoff.quitAndInstall();
+    } else if (loadedElectronUpdater) {
+      loadedElectronUpdater.autoUpdater.quitAndInstall();
+    } else {
+      throw new Error("Desktop updater runtime is not loaded.");
+    }
     updateInstallPreparation.requireActive(preparationAttempt);
     armInstallWatchdog();
     return { accepted: true, completed: false };
@@ -2758,8 +3897,6 @@ async function runDownloadedUpdateInstall(
     const consecutiveFailures = markerWritten
       ? recordInstallMarkerFailure(new Date().toISOString(), handoffExpectation)
       : updateState.installFailureCount;
-    startBackend();
-    scheduleUpdatePoll();
     setUpdateState({
       ...(artifactInvalidated
         ? reduceDesktopUpdateStateOnDownloadFailure(updateState, message)
@@ -2767,15 +3904,29 @@ async function runDownloadedUpdateInstall(
       installFailureCount: consecutiveFailures,
     });
     console.error(`[desktop-updater] Failed to install update: ${message}`);
+    recoverDesktopAfterUpdaterInstallFailure();
     return { accepted: true, completed: false };
   }
 }
 
-async function installDownloadedUpdate(): Promise<{
+async function installDownloadedUpdate(source: UpdateInstallSource = "desktop"): Promise<{
   accepted: boolean;
   completed: boolean;
 }> {
-  if (isQuitting || !updaterConfigured || updateState.status !== "downloaded") {
+  await ensureAutoUpdaterConfigured();
+  const blockedReason = getUpdaterInstallBlockedReason();
+  if (blockedReason !== null) {
+    setUpdateState({ message: blockedReason, errorContext: "install", canRetry: false });
+    return { accepted: false, completed: false };
+  }
+  // A recheck can replace electron-updater's selected payload before its transfer starts.
+  if (
+    isQuitting ||
+    !updaterConfigured ||
+    updateCheckInFlight ||
+    updateDownloadInFlight ||
+    updateState.status !== "downloaded"
+  ) {
     return { accepted: false, completed: false };
   }
   const preparationAttempt = updateInstallPreparation.begin();
@@ -2783,34 +3934,51 @@ async function installDownloadedUpdate(): Promise<{
     return { accepted: false, completed: false };
   }
   isUpdaterInstallPreparing = true;
-
   try {
-    return await runDownloadedUpdateInstall(preparationAttempt);
+    setUpdateState(reduceDesktopUpdateStateOnInstallStart(updateState));
+    return await runDownloadedUpdateInstall(preparationAttempt, source);
   } finally {
     if (!isUpdaterQuitAndInstallInFlight && isUpdaterInstallPreparing) {
       clearUpdaterInstallInFlightAfterError();
+      replayDeferredDesktopQuitAfterUpdaterSettles();
     }
     updateInstallPreparation.release(preparationAttempt);
   }
 }
 
 async function recordDownloadedUpdateIdentity(info: UpdateDownloadedEvent): Promise<void> {
+  const cancellationToken = updateDownloadCancellationToken;
+  const ownsDownload = () =>
+    !isQuitting &&
+    !isUpdaterInstallPreparing &&
+    updateDownloadInFlight &&
+    cancellationToken !== null &&
+    !cancellationToken.cancelled &&
+    updateDownloadCancellationToken === cancellationToken &&
+    updateState.status === "downloading" &&
+    updateState.availableVersion === info.version;
+  if (!ownsDownload()) return;
   clearUpdateDownloadStallTimer();
-  if (!isUpdateVersionNewer(app.getVersion(), info.version)) {
+  if (!isAcceptableUpdateVersion(info.version)) {
     downloadedUpdateArtifact = null;
-    clearPendingUpdateCacheWhenSafe("downloaded version is not newer than current app");
+    clearPendingUpdateCacheWhenSafe(
+      `downloaded update rejected: ${describeRejectedUpdateVersion(info.version)}`,
+    );
     setUpdateState(reduceDesktopUpdateStateOnNoUpdate(updateState, new Date().toISOString()));
     console.info(
-      `[desktop-updater] Ignoring downloaded non-newer update ${info.version}; current version is ${app.getVersion()}.`,
+      `[desktop-updater] Ignoring downloaded update: ${describeRejectedUpdateVersion(info.version)}.`,
     );
     return;
   }
 
   try {
     const identity = await fingerprintUpdateArtifact(info.downloadedFile);
-    if (!isUpdateVersionNewer(app.getVersion(), info.version)) {
+    if (!ownsDownload()) return;
+    if (!isAcceptableUpdateVersion(info.version)) {
       downloadedUpdateArtifact = null;
-      clearPendingUpdateCacheWhenSafe("downloaded version became stale during fingerprinting");
+      clearPendingUpdateCacheWhenSafe(
+        `downloaded update rejected after fingerprinting: ${describeRejectedUpdateVersion(info.version)}`,
+      );
       setUpdateState(reduceDesktopUpdateStateOnNoUpdate(updateState, new Date().toISOString()));
       return;
     }
@@ -2820,15 +3988,18 @@ async function recordDownloadedUpdateIdentity(info: UpdateDownloadedEvent): Prom
       `[desktop-updater] Update downloaded and fingerprinted: ${info.version} (${identity.size} bytes, sha512=${identity.sha512.slice(0, 16)}…).`,
     );
   } catch (error) {
+    if (!ownsDownload()) return;
     downloadedUpdateArtifact = null;
     clearPendingUpdateCacheWhenSafe("downloaded artifact fingerprint failed");
-    const message = `The downloaded update could not be verified: ${formatErrorMessage(error)}`;
+    const message = t("desktop:theDownloadedUpdateCouldNotBeVerified", {
+      value0: formatErrorMessage(error),
+    });
     setUpdateState(reduceDesktopUpdateStateOnDownloadFailure(updateState, message));
     console.error(`[desktop-updater] ${message}`);
   }
 }
 
-function configureAutoUpdater(): void {
+async function configureAutoUpdater(): Promise<void> {
   const appUpdateYml = readAppUpdateYml();
   configuredUpdaterCacheDirName = resolveElectronUpdaterCacheDirName(appUpdateYml, app.getName());
   const githubUpdateSource = resolveGitHubUpdateSource(appUpdateYml);
@@ -2836,7 +4007,11 @@ function configureAutoUpdater(): void {
     githubUpdateSource === null ? null : buildGitHubReleasesPageUrl(githubUpdateSource);
   const enabled = shouldEnableAutoUpdates();
   setUpdateState({
-    ...createInitialDesktopUpdateState(app.getVersion(), desktopRuntimeInfo),
+    ...createInitialDesktopUpdateState(
+      app.getVersion(),
+      desktopRuntimeInfo,
+      desktopFlavor === "development" ? "production" : desktopFlavor,
+    ),
     enabled,
     status: enabled ? "idle" : "disabled",
     releaseUrl,
@@ -2846,7 +4021,10 @@ function configureAutoUpdater(): void {
     configuredUpdaterCacheDirName = null;
     return;
   }
-  updaterConfigured = true;
+  const { autoUpdater, BaseUpdater } = await loadElectronUpdater();
+  if (isQuitting) {
+    return;
+  }
   hardenElectronUpdater(
     { BaseUpdater },
     autoUpdater,
@@ -2855,25 +4033,15 @@ function configureAutoUpdater(): void {
   );
 
   autoUpdater.autoDownload = false;
+  updaterConfigured = true;
   autoUpdater.autoInstallOnAppQuit = false;
-  // The dedicated channel keeps the permanent compatibility release on the
-  // default feed while Synara versions advance independently.
-  autoUpdater.channel = SYNARA_DESKTOP_UPDATE_CHANNEL;
+  autoUpdater.channel = desktopUpdateChannel(desktopFlavor);
   autoUpdater.allowPrerelease = DESKTOP_UPDATE_ALLOW_PRERELEASE;
   autoUpdater.allowDowngrade = false;
-  // Match electron-updater's native GitHub provider path; the packaged
-  // app-update.yml owns the production feed, and generic feeds stay mock-only.
-  // macOS release builds repack and validate the Squirrel update zip, then omit
-  // the stale zip blockmap so ShipIt always installs the exact signed payload.
+  // macOS release builds repack and validate the Squirrel zip and omit its stale blockmap so ShipIt installs the exact signed payload.
   autoUpdater.disableDifferentialDownload =
     process.platform === "darwin" || isArm64HostRunningIntelBuild(desktopRuntimeInfo);
-  // electron-updater has no working idle timeout on macOS (its socket timeout is
-  // wired to a `socket` event Electron's net.request never emits) and never
-  // resumes from a byte offset, so a stalled CDN transfer hangs for minutes
-  // until TCP recovers on its own. installResumableUpdateDownloader replaces the
-  // download transfer with a stall-aware, resumable one and installs a real idle
-  // timeout, so an intermittent stall becomes a brief reconnect-and-resume
-  // instead of a multi-minute freeze. Independent of the zip-validation fix.
+  // electron-updater has no working macOS idle timeout (net.request never emits `socket`) and cannot resume; use a resumable downloader.
   if (!installResumableUpdateDownloader(autoUpdater as unknown as ResumableDownloaderTarget)) {
     console.warn(
       "[desktop-updater] Could not install resumable update downloader; falling back to default transfer.",
@@ -2891,15 +4059,29 @@ function configureAutoUpdater(): void {
     console.info("[desktop-updater] Looking for updates...");
   });
   autoUpdater.on("update-available", (info) => {
+    if (isQuitting || isUpdaterInstallPreparing || updateDownloadInFlight) return;
     clearUpdateCheckTimeoutTimer();
-    downloadedUpdateArtifact = null;
-    if (!isUpdateVersionNewer(app.getVersion(), info.version)) {
-      void clearPendingUpdateCache("available version is not newer than current app");
-      setUpdateState(reduceDesktopUpdateStateOnNoUpdate(updateState, new Date().toISOString()));
+    const accepted = shouldAcceptAvailableUpdate({
+      currentVersion: app.getVersion(),
+      version: info.version,
+      flavor: desktopFlavor,
+      info,
+      platform: process.platform,
+      arch: process.arch,
+    });
+    if (!accepted) {
+      const versionAccepted = isAcceptableUpdateVersion(info.version);
+      const reason = versionAccepted
+        ? `artifact for ${info.version} does not match ${process.platform}/${process.arch}`
+        : describeRejectedUpdateVersion(info.version);
+      const nextState = reduceDesktopUpdateStateOnNoUpdate(updateState, new Date().toISOString());
+      if (nextState.downloadedVersion === null) {
+        downloadedUpdateArtifact = null;
+        void clearPendingUpdateCache(`available update rejected: ${reason}`);
+      }
+      setUpdateState(nextState);
       lastLoggedDownloadMilestone = -1;
-      console.info(
-        `[desktop-updater] Ignoring non-newer update ${info.version}; current version is ${app.getVersion()}.`,
-      );
+      console.info(`[desktop-updater] Ignoring available update: ${reason}.`);
       return;
     }
     setUpdateState(
@@ -2909,15 +4091,24 @@ function configureAutoUpdater(): void {
         new Date().toISOString(),
       ),
     );
+    if (updateState.downloadedVersion !== null) {
+      console.info("[desktop-updater] Keeping newer or already downloaded pending update.");
+      return;
+    }
+    downloadedUpdateArtifact = null;
     lastLoggedDownloadMilestone = -1;
     console.info(`[desktop-updater] Update available: ${info.version}`);
     prepareAvailableUpdateInBackground(`available ${info.version}`);
   });
   autoUpdater.on("update-not-available", () => {
+    if (isQuitting || isUpdaterInstallPreparing || updateDownloadInFlight) return;
     clearUpdateCheckTimeoutTimer();
-    downloadedUpdateArtifact = null;
-    void clearPendingUpdateCache("no newer update available");
-    setUpdateState(reduceDesktopUpdateStateOnNoUpdate(updateState, new Date().toISOString()));
+    const nextState = reduceDesktopUpdateStateOnNoUpdate(updateState, new Date().toISOString());
+    if (nextState.downloadedVersion === null) {
+      downloadedUpdateArtifact = null;
+      void clearPendingUpdateCache("no newer update available");
+    }
+    setUpdateState(nextState);
     lastLoggedDownloadMilestone = -1;
     console.info("[desktop-updater] No updates available.");
   });
@@ -2939,6 +4130,7 @@ function configureAutoUpdater(): void {
     const failedHandoff = activeUpdateInstallHandoff;
     const installPreparationPending = clearUpdaterInstallInFlightAfterError({
       preservePendingPreparation: true,
+      error,
     });
     if (errorContext === "download") {
       downloadedUpdateArtifact = null;
@@ -2947,10 +4139,6 @@ function configureAutoUpdater(): void {
       errorContext === "install"
         ? recordInstallMarkerFailure(new Date().toISOString(), failedHandoff)
         : updateState.installFailureCount;
-    if (errorContext === "install" && !installPreparationPending) {
-      startBackend();
-      scheduleUpdatePoll();
-    }
     if (!updateCheckInFlight && !updateDownloadInFlight) {
       setUpdateState({
         status: "error",
@@ -2963,8 +4151,17 @@ function configureAutoUpdater(): void {
       });
     }
     console.error(`[desktop-updater] Updater error: ${message}`);
+    if (errorContext === "install" && !installPreparationPending) {
+      recoverDesktopAfterUpdaterInstallFailure();
+    }
   });
   autoUpdater.on("download-progress", (progress) => {
+    if (
+      !updateDownloadInFlight ||
+      updateDownloadCancellationToken?.cancelled ||
+      updateState.status !== "downloading"
+    )
+      return;
     const percent = Math.floor(progress.percent);
     updateDownloadStallTimerOnProgress(progress);
     if (
@@ -2980,6 +4177,7 @@ function configureAutoUpdater(): void {
     }
   });
   autoUpdater.on("update-downloaded", (info) => {
+    if (!updateDownloadInFlight || updateState.availableVersion !== info.version) return;
     const task = recordDownloadedUpdateIdentity(info);
     downloadedUpdateIdentityTask = task;
     const clearTask = () => {
@@ -3005,7 +4203,11 @@ function configureAutoUpdater(): void {
 
   scheduleUpdatePoll();
 }
-// Builds process-local Node args so provider/tool children do not inherit Synara's heap guard.
+
+function backendCompileCacheDir(): string {
+  return resolveBackendCompileCacheDir(STATE_DIR, app.getVersion());
+}
+
 function backendNodeArgs(): string[] {
   const configuredMaxOldSpaceMb =
     BACKEND_MAX_OLD_SPACE_ENV_KEYS.map((key) => process.env[key]).find(
@@ -3018,28 +4220,253 @@ function backendNodeArgs(): string[] {
   });
 }
 
+let cuaDriverHost: CuaDriverHost | undefined;
+let disposeComputerDesktopLifecycle: (() => void) | undefined;
+let cuaHostEndpoint: string | undefined;
+let escapeKillSwitchMonitor: EscapeKillSwitchMonitor | undefined;
+let audioLevelMonitor: AudioLevelMonitor | undefined;
+const audioLevelSubscribers = new Map<
+  number,
+  { readonly contents: Electron.WebContents; readonly release: () => void }
+>();
+let linuxEscapeKillSwitchMonitor: LinuxEscapeKillSwitchMonitor | undefined;
+let computerFrameTap: ComputerFrameTap | undefined;
+const computerPreviewSubscribers = new Map<number, () => void>();
+
+function syncComputerFrameTapDemand(): void {
+  computerFrameTap?.setSubscribed(computerPreviewSubscribers.size > 0);
+}
+
+function stopComputerInputFromEscape(): void {
+  if (!cuaDriverHost?.emergencyStopInput()) return;
+  notifyBackendComputerEmergencyStop({
+    backendHttpUrl,
+    shutdownToken: DESKTOP_BACKEND_SHUTDOWN_TOKEN,
+    onError: (message) => safeConsoleError(`[desktop] ${message}`),
+  });
+}
+
+function registerCuaHostLifecycle(host: CuaDriverHost): () => void {
+  // Without the addon (or an older build lacking the export) there is no native lock reading; keep Electron's idle state alone.
+  const readScreenLocked =
+    process.platform === "darwin" ? loadWindowMaterialAddon()?.readScreenLocked : undefined;
+  return registerComputerDesktopLifecycle(
+    powerMonitor,
+    host,
+    (error) => safeConsoleError("[desktop] computer input pause failed", error),
+    readScreenLocked,
+  );
+}
+
+async function attachCuaHost(
+  host: CuaDriverHost,
+  options?: { readonly deferLifecycle?: boolean },
+): Promise<void> {
+  // powerMonitor is unusable before the app is ready, so an early start leaves the lifecycle to bootstrap once Electron is ready.
+  const disposeLifecycle = options?.deferLifecycle ? undefined : registerCuaHostLifecycle(host);
+  try {
+    cuaHostEndpoint = await host.listen();
+  } catch (error) {
+    disposeLifecycle?.();
+    throw error;
+  }
+  cuaDriverHost = host;
+  disposeComputerDesktopLifecycle = disposeLifecycle;
+}
+
+function attachDeferredCuaHostLifecycle(): void {
+  if (!cuaDriverHost || disposeComputerDesktopLifecycle) return;
+  disposeComputerDesktopLifecycle = registerCuaHostLifecycle(cuaDriverHost);
+}
+
+async function startCuaHost(options?: { readonly deferLifecycle?: boolean }): Promise<void> {
+  if ((process.platform !== "darwin" && process.platform !== "linux") || cuaDriverHost) return;
+  if (process.platform === "linux") {
+    linuxEscapeKillSwitchMonitor ??= new LinuxEscapeKillSwitchMonitor({
+      shortcutRegistry: globalShortcut,
+      sessionType: linuxEscapeSession(
+        app.commandLine.getSwitchValue("ozone-platform") ||
+          app.commandLine.getSwitchValue("ozone-platform-hint") ||
+          process.env.ELECTRON_OZONE_PLATFORM_HINT,
+      ),
+      onEscape: stopComputerInputFromEscape,
+      onStateChange: (state) => cuaDriverHost?.inputMonitorStateChanged(state),
+      onError: (message) => safeConsoleError(`[desktop] Escape monitor: ${message}`),
+    });
+    await attachCuaHost(
+      createLinuxCuaDriverHost({
+        isPackaged: app.isPackaged,
+        resourcesPath: process.resourcesPath,
+        appRoot: resolveAppRoot(),
+        bundleId: desktopIdentity.bundleId,
+        capability: DESKTOP_BROWSER_HOST_CAPABILITY,
+        inputMonitor: linuxEscapeKillSwitchMonitor,
+        ownPids: () => new Set([process.pid, ...app.getAppMetrics().map((metric) => metric.pid)]),
+      }),
+    );
+    return;
+  }
+  const frameTap = new ComputerFrameTap({
+    helperPath: resolveAppSnapHelperPath(),
+    send: (channel, frame) => {
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+        mainWindow.webContents.send(channel, {
+          ...frame,
+          jpeg: sliceTightUint8Array(frame.jpeg),
+        });
+      }
+    },
+    onError: (error) => safeConsoleError("[desktop] computer frame tap failed", error),
+  });
+  computerFrameTap = frameTap;
+  syncComputerFrameTapDemand();
+  const host = new CuaDriverHost({
+    onInputMonitorArmedChange: (armed) => escapeKillSwitchMonitor?.setArmed(armed),
+    inputMonitorState: () =>
+      escapeKillSwitchMonitor?.state ?? { ready: false, error: "input_monitor_starting" },
+    activateInputMonitor: async () => {
+      await escapeKillSwitchMonitor?.activate();
+    },
+    binaryPath: app.isPackaged
+      ? Path.join(process.resourcesPath, "cua-driver", "cua-driver")
+      : Path.join(resolveAppRoot(), "apps/desktop/resources/cua-driver/cua-driver"),
+    bundleId: desktopIdentity.bundleId,
+    capability: DESKTOP_BROWSER_HOST_CAPABILITY,
+    // Computer use must never bind the app hosting it: the integrated browser's webviews live in this app's own renderer pids.
+    ownPids: () => new Set([process.pid, ...app.getAppMetrics().map((m) => m.pid)]),
+    cursorStyle: () => readAgentCursorPreference(AGENT_CURSOR_PREFERENCE_PATH),
+    checkPermissions: async (options) => {
+      initializeDesktopAppSnap();
+      const state = await appSnapManager!.refreshState(COMPUTER_PERMISSION_KINDS, {
+        force: options?.force === true,
+      });
+      if (
+        state.status === "error" &&
+        (state.accessibilityPermission === "unknown" ||
+          state.inputMonitoringPermission === "unknown" ||
+          state.screenRecordingPermission === "unknown")
+      ) {
+        throw new Error(state.message ?? "The native helper could not verify macOS permissions.");
+      }
+      if (
+        host.isInputMonitorRequested &&
+        state.inputMonitoringPermission === "granted" &&
+        escapeKillSwitchMonitor?.state.error === "input-monitoring-required"
+      ) {
+        await escapeKillSwitchMonitor.activate(true);
+      }
+      return {
+        accessibility: state.accessibilityPermission === "granted",
+        inputMonitoring: state.inputMonitoringPermission === "granted",
+        screenRecording: state.screenRecordingPermission === "granted",
+      };
+    },
+    setup: async () => {
+      initializeDesktopAppSnap();
+      await appSnapManager!.startPermissionSetup(COMPUTER_PERMISSION_KINDS, {
+        throwOnFailure: true,
+      });
+    },
+    releaseHeldInput: async () => {
+      initializeDesktopAppSnap();
+      await appSnapManager!.releaseHeldInput();
+    },
+    frameTap,
+    shield: new ComputerShield({
+      helperPath: resolveAppSnapHelperPath(),
+      onError: (error) => safeConsoleError("[desktop] computer shield failed", error),
+    }),
+    normalizeOverview: (result) => {
+      const image = result.content?.find((part) => part.type === "image" && part.data);
+      if (!image?.data) return result;
+      const native = nativeImage.createFromBuffer(Buffer.from(image.data, "base64"));
+      const size = native.getSize();
+      if (Math.max(size.width, size.height) <= MODEL_SCREEN_IMAGE_MAX_DIMENSION) return result;
+      const ratio = MODEL_SCREEN_IMAGE_MAX_DIMENSION / Math.max(size.width, size.height);
+      const scaled = native.resize({
+        width: Math.round(size.width * ratio),
+        height: Math.round(size.height * ratio),
+        quality: "best",
+      });
+      image.data = scaled.toPNG().toString("base64");
+      return result;
+    },
+  });
+  await attachCuaHost(host, options);
+  if (!escapeKillSwitchMonitor) {
+    escapeKillSwitchMonitor = new EscapeKillSwitchMonitor({
+      helperPath: resolveAppSnapHelperPath(),
+      onPhysicalInput: (event) => {
+        cuaDriverHost?.physicalInput(event);
+      },
+      onStateChange: (state) => cuaDriverHost?.inputMonitorStateChanged(state),
+      onEscape: stopComputerInputFromEscape,
+      onError: (message) => safeConsoleError(`[desktop] Escape monitor: ${message}`),
+    });
+  }
+}
+
+declare const __SYNARA_STABLE_ACCOUNT_URL__: string;
+declare const __SYNARA_STABLE_ACCOUNT_ISSUER__: string;
+
 function backendEnv(): NodeJS.ProcessEnv {
   const servedStaticRoot = resolveServedStaticRoot();
+  const migrationSourceDigest = embeddedDesktopMigrationRuntimeSourceDigest();
+  const migrationDivergenceConsent = migrationConsentHandoff.take();
+  const stableAccountUrl =
+    app.isPackaged && !isSourceDesktopBuild && desktopFlavor === "production"
+      ? __SYNARA_STABLE_ACCOUNT_URL__
+      : "";
+  const userAccountUrl = process.env.SYNARA_ACCOUNT_URL?.trim();
+  const accountUrl = userAccountUrl || stableAccountUrl || desktopIdentity.defaultAccountUrl;
+  const accountIssuer = userAccountUrl
+    ? process.env.SYNARA_ACCOUNT_ISSUER?.trim()
+    : stableAccountUrl
+      ? __SYNARA_STABLE_ACCOUNT_ISSUER__
+      : undefined;
   const env: NodeJS.ProcessEnv = {
     ...resolveBrowserHostPipeBackendEnv(
       process.env,
       browserHostPipeServer ? SYNARA_BROWSER_HOST_PIPE_PATH : null,
       browserHostPipeServer ? DESKTOP_BROWSER_HOST_CAPABILITY_FD : null,
     ),
-    // Point the backend's HTTP static route at the same swap-immune snapshot the
-    // synara:// protocol serves, so both surfaces survive app.asar being replaced.
     ...(servedStaticRoot?.snapshotted ? { SYNARA_STATIC_DIR: servedStaticRoot.dir } : {}),
+    ...(app.isPackaged
+      ? { [DEVICE_HELPER_SOURCE_DIR_ENV]: Path.join(process.resourcesPath, "device-helper") }
+      : {}),
+    ...(migrationSourceDigest
+      ? { [MIGRATION_RUNTIME_SOURCE_DIGEST_ENV]: migrationSourceDigest }
+      : {}),
+    ...(migrationDivergenceConsent
+      ? { [MIGRATION_DIVERGENCE_CONSENT_ENV]: migrationDivergenceConsent }
+      : {}),
+    ...(cuaHostEndpoint ? { [CUA_HOST_SOCKET_ENV]: cuaHostEndpoint } : {}),
+    [SYNARA_DESKTOP_BUNDLE_ID_ENV]: desktopIdentity.bundleId,
     SYNARA_MODE: "desktop",
     SYNARA_NO_BROWSER: "1",
     SYNARA_PORT: String(backendPort),
     SYNARA_HOME: BASE_DIR,
     SYNARA_AUTH_TOKEN: backendAuthToken,
     SYNARA_DESKTOP_SHUTDOWN_TOKEN: DESKTOP_BACKEND_SHUTDOWN_TOKEN,
+    ...(accountUrl ? { SYNARA_ACCOUNT_URL: accountUrl } : {}),
+    // Always set: an inherited issuer must never alias an address it was not given for.
+    SYNARA_ACCOUNT_ISSUER: (accountUrl && accountIssuer) || "",
+    ...(stableAccountUrl && process.env.SYNARA_REMOTE_CONNECTIONS === undefined
+      ? { SYNARA_REMOTE_CONNECTIONS: "1" }
+      : {}),
+    ...(app.isPackaged
+      ? {
+          SYNARA_CLOUDFLARED_PATH: Path.join(
+            process.resourcesPath,
+            "cloudflared",
+            process.platform === "win32" ? "cloudflared.exe" : "cloudflared",
+          ),
+        }
+      : process.env.SYNARA_CLOUDFLARED_PATH
+        ? { SYNARA_CLOUDFLARED_PATH: process.env.SYNARA_CLOUDFLARED_PATH }
+        : {}),
   };
-  // The backend runs the same login-shell probe at startup and does not begin listening
-  // until it returns, so an unmarked child serializes a second ~1s hydration behind ours.
-  // Written explicitly in both directions: an inherited marker must never suppress a
-  // probe when our own hydration failed and the child's PATH is the raw launch one.
+  // The backend's ~1s login-shell probe delays its listening; set the marker both ways so an inherited one never skips a needed probe.
   return applyShellEnvironmentHydrationMarker(env, shellEnvironmentSync.pathHydrated);
 }
 
@@ -3054,9 +4481,6 @@ function scheduleBackendRestart(reason: string): void {
     case "ignore":
       return;
     case "recover-migration":
-      // The marker is written mid-session by the migration that just killed the
-      // backend, so bootstrap's one-shot check never saw it. Recovery owns the
-      // process from here; respawning would only repeat the failed migration.
       writeDesktopLogHeader(
         `migration recovery marker detected after backend failure reason=${sanitizeLogValue(reason)}`,
       );
@@ -3086,14 +4510,10 @@ function scheduleBackendRestart(reason: string): void {
   }
 }
 
-// Runs the same recovery flow bootstrap uses, but for a marker that appeared while
-// the app was already running. Shown once per app run — the policy owns that latch.
 async function runMidSessionMigrationRecovery(reason: string): Promise<void> {
   const outcome = await handleDesktopMigrationRecovery();
   if (outcome !== "continue") return;
 
-  // The marker vanished between the crash check and the recovery run (another
-  // process cleared it), so fall back to the normal supervised restart.
   await restartBackendAfterCrash(reason);
 }
 
@@ -3102,8 +4522,8 @@ function backendFailureDialogDetail(reason: string): string {
   const cause = summary.length > 0 ? summary : reason;
   return [
     cause,
-    "Synara paused automatic restarts so a failing backend can't keep respawning in the background.",
-    `Log file:\n${Path.join(LOG_DIR, BACKEND_LOG_FILE_NAME)}`,
+    t("desktop:synaraPausedAutomaticRestartsSoAFailingBackendCan"),
+    t("desktop:logFile", { value0: Path.join(LOG_DIR, BACKEND_LOG_FILE_NAME) }),
   ].join("\n\n");
 }
 
@@ -3119,10 +4539,6 @@ async function openDesktopLogDirectory(): Promise<void> {
   }
 }
 
-/**
- * Replaces the eternal loading skeleton with a blocking, actionable window once
- * supervision stops respawning the backend.
- */
 function presentBackendStartupGiveUp(reason: string): void {
   if (isQuitting || backendLifecycleDialogInFlight) return;
 
@@ -3131,10 +4547,12 @@ function presentBackendStartupGiveUp(reason: string): void {
     for (;;) {
       const result = await dialog.showMessageBox({
         type: "error",
-        title: "Synara's backend didn't start",
-        message: `Synara's backend failed to start ${BACKEND_MAX_CONSECUTIVE_START_FAILURES} times in a row.`,
+        title: t("desktop:synaraSBackendDidnTStart"),
+        message: t("desktop:synaraSBackendFailedToStartTimesInA", {
+          value0: BACKEND_MAX_CONSECUTIVE_START_FAILURES,
+        }),
         detail,
-        buttons: ["Try again", "Open logs", "Quit"],
+        buttons: [t("desktop:profile_tryAgain"), t("desktop:openLogs"), t("desktop:quit3")],
         defaultId: 0,
         cancelId: 2,
         noLink: true,
@@ -3146,7 +4564,6 @@ function presentBackendStartupGiveUp(reason: string): void {
       }
 
       if (result.response === 0) {
-        // A user-driven retry is a fresh lifecycle start, not another crash cycle.
         backendLifecycleDialogInFlight = null;
         await restartBackendAfterCrash("manual retry after backend startup failure", "lifecycle");
         return;
@@ -3163,18 +4580,303 @@ function presentBackendStartupGiveUp(reason: string): void {
   backendLifecycleDialogInFlight = task;
 }
 
+function schemaTooNewRestoreDetail(
+  block: MigrationSchemaTooNewStartupBlock,
+  restoreCandidate: ReturnType<typeof resolveDesktopMigrationRestoreCandidate>,
+): string {
+  if (restoreCandidate) {
+    return t("desktop:synaraVerifiedTheExactPreMigrationBackupAtIts", {
+      value0: restoreCandidate.backupPath,
+      value1: restoreCandidate.backupMigrationId,
+    });
+  }
+
+  if (block.recovery.kind === "restore-available") {
+    return t("desktop:theRecordedBackupDoesNotMatchThisDesktopDatabase");
+  }
+
+  switch (block.recovery.reason) {
+    case "missing-provenance":
+      return t("desktop:noCompletedMigrationBackupRecordExistsForThisDatabase");
+    case "invalid-provenance":
+      return t("desktop:theCompletedMigrationBackupRecordDoesNotDescribeThis");
+    case "invalid-backup":
+      return t("desktop:theExactRecordedBackupIsMissingUnreadableOrFailed");
+    case "incompatible-backup":
+      return t("desktop:theExactRecordedBackupHasASchemaOrMigration");
+  }
+}
+
+async function handleDesktopSchemaTooNewRecovery(
+  block: MigrationSchemaTooNewStartupBlock,
+  diagnosticId: string | null = null,
+): Promise<void> {
+  const paths = desktopMigrationRecoveryPaths();
+  const restoreCandidate = resolveDesktopMigrationRestoreCandidate(paths, block);
+  desktopStartupBlockedForDatabaseRestore = true;
+
+  await recoverDesktopMigrationIfRequired({
+    requiresRecovery: () => true,
+    markerRemains: () =>
+      restoreCandidate === null ||
+      !hasVerifiedDesktopMigrationRestore(paths, restoreCandidate.backupPath),
+    choose: async ({ previousFailure }) => {
+      await ensureAutoUpdaterConfigured();
+      const restoreFailed = previousFailure?.attempt === "restore";
+      if (previousFailure !== null)
+        productAnalytics.trackReliability({ code: "migration.recovery_failed" });
+      const canInstallUpdate = canInstallUpdateFromRecovery();
+      const releaseUrl = updateState.releaseUrl;
+      const choices: Array<{
+        readonly label: string;
+        readonly decision: DesktopMigrationRecoveryDecision;
+      }> = [];
+
+      if (restoreCandidate) {
+        choices.push({
+          label: restoreFailed
+            ? t("desktop:tryRestoreAgain")
+            : t("desktop:restoreBackupAndRestart"),
+          decision: "restore",
+        });
+      }
+      if (canInstallUpdate) {
+        choices.push({ label: t("desktop:updateSynaraAndRestart"), decision: "install-update" });
+      }
+      if (releaseUrl !== null) {
+        choices.push({ label: t("desktop:downloadLatestRelease"), decision: "open-release-page" });
+      }
+      choices.push(
+        { label: t("desktop:openLogs"), decision: "open-logs" },
+        { label: t("desktop:quit3"), decision: "quit" },
+      );
+
+      const result = await showDiagnosticStartupDialog(
+        {
+          type: previousFailure === null ? "warning" : "error",
+          title:
+            previousFailure === null
+              ? t("desktop:thisDatabaseIsNewerThanSynara")
+              : restoreFailed
+                ? t("desktop:databaseRestoreFailed")
+                : t("desktop:synaraCouldNotUpdateItself"),
+          message:
+            previousFailure === null
+              ? t("desktop:databaseMigrationIsNewerThanThisBuildSupports", {
+                  value0: block.databaseMigrationId,
+                  value1: block.latestSupportedMigrationId,
+                })
+              : restoreFailed
+                ? t("desktop:theVerifiedDatabaseBackupCouldNotBeRestored")
+                : t("desktop:theNewestSynaraReleaseCouldNotBeInstalled"),
+          detail: t("desktop:theBackendAndProviderProcessesWillRemainStoppedUntil", {
+            value0: previousFailure === null ? "" : `${previousFailure.message}\n\n`,
+            value1: schemaTooNewRestoreDetail(block, restoreCandidate),
+          }),
+          buttons: choices.map((choice) => choice.label),
+          defaultId: 0,
+          cancelId: choices.length - 1,
+          noLink: true,
+        },
+        diagnosticId,
+        betaDiagnostics,
+      );
+      return choices[result.response]?.decision ?? "quit";
+    },
+    installUpdate: installLatestUpdateForMigrationRecovery,
+    openReleasePage: () => {
+      const releaseUrl = updateState.releaseUrl;
+      if (releaseUrl !== null) void shell.openExternal(releaseUrl);
+    },
+    openLogs: openDesktopLogDirectory,
+    restore: async () => {
+      if (!restoreCandidate) {
+        throw new Error("No exact compatible migration backup is available.");
+      }
+      await restoreDesktopMigrationBackup({
+        executablePath: process.execPath,
+        nodeArgs: backendNodeArgs(),
+        paths,
+        cwd: resolveBackendCwd(),
+        env: process.env,
+        expectedBackupPath: restoreCandidate.backupPath,
+        expectedProvenancePath: restoreCandidate.provenancePath,
+        verifyRestore: () => hasVerifiedDesktopMigrationRestore(paths, restoreCandidate.backupPath),
+        restoreVerificationFailure:
+          "Migration restore completed without exact completed-provenance verification.",
+      });
+    },
+    requestRestart: () => app.relaunch(),
+    requestQuit: (reason) => requestGracefulAppQuit(reason),
+    formatError: formatErrorMessage,
+    log: writeDesktopLogHeader,
+  });
+}
+
 function handleBackendStartupBlock(block: BackendStartupBlock): void {
   if (isQuitting || backendLifecycleDialogInFlight) return;
+  if (block.kind.startsWith("migration-"))
+    productAnalytics.trackReliability({ code: "migration.startup_blocked" });
 
+  const diagnosticId =
+    betaDiagnostics?.trackIssue("main", {
+      code: `startup.${block.kind}`,
+      ...(block.kind === "database-locked"
+        ? { reason: block.ownerPid === null ? "unknown-owner" : "live-owner" }
+        : {}),
+    }) ?? null;
+  const showBlockDialog = (options: MessageBoxOptions) =>
+    showDiagnosticStartupDialog(options, diagnosticId, betaDiagnostics);
   const task = (async () => {
-    if (block.kind === "migration-recovery-required") {
-      const result = await dialog.showMessageBox({
+    await app.whenReady();
+    startDesktopShellSetup();
+    if (block.kind === "migration-schema-too-new") {
+      await handleDesktopSchemaTooNewRecovery(block.block, diagnosticId);
+      return;
+    }
+
+    if (block.kind === "migration-startup-block-invalid") {
+      desktopStartupBlockedForDatabaseRestore = true;
+      await recoverDesktopMigrationIfRequired({
+        requiresRecovery: () => true,
+        markerRemains: () => true,
+        choose: async ({ previousFailure }) => {
+          await ensureAutoUpdaterConfigured();
+          const releaseUrl = updateState.releaseUrl;
+          const choices = invalidMigrationStartupRecoveryChoices({
+            canInstallUpdate: canInstallUpdateFromRecovery(),
+            canOpenReleasePage: releaseUrl !== null,
+          });
+          const result = await showBlockDialog({
+            type: "error",
+            title:
+              previousFailure === null
+                ? t("desktop:synaraCouldNotVerifyMigrationRecovery")
+                : t("desktop:synaraCouldNotUpdateItself"),
+            message:
+              previousFailure === null
+                ? t("desktop:theBackendStoppedForDatabaseSafetyButItsRecovery")
+                : t("desktop:theNewestSynaraReleaseCouldNotBeInstalled"),
+            detail: t("desktop:synaraWillKeepTheBackendAndProviderProcessesStopped", {
+              value0: previousFailure === null ? "" : `${previousFailure.message}\n\n`,
+            }),
+            buttons: choices.map((choice) =>
+              t(
+                {
+                  restore: "desktop:restoreBackupAndRestart",
+                  "install-update": "desktop:updateSynaraAndRestart",
+                  "open-release-page": "desktop:downloadLatestRelease",
+                  "open-logs": "desktop:openLogs",
+                  quit: "desktop:quit3",
+                }[choice.decision],
+              ),
+            ),
+            defaultId: 0,
+            cancelId: choices.length - 1,
+            noLink: true,
+          });
+          return choices[result.response]?.decision ?? "quit";
+        },
+        installUpdate: installLatestUpdateForMigrationRecovery,
+        openReleasePage: () => {
+          const releaseUrl = updateState.releaseUrl;
+          if (releaseUrl !== null) void shell.openExternal(releaseUrl);
+        },
+        openLogs: openDesktopLogDirectory,
+        restore: async () => {
+          throw new Error("Invalid migration recovery details cannot authorize a restore.");
+        },
+        requestRestart: () => undefined,
+        requestQuit: (reason) => requestGracefulAppQuit(reason),
+        formatError: formatErrorMessage,
+        log: writeDesktopLogHeader,
+      });
+      return;
+    }
+
+    if (block.kind === "migration-divergence-consent-required") {
+      const challenge = block.challenge;
+      const result = await showBlockDialog({
         type: "warning",
-        title: "Synara needs to recover its database",
-        message: "A database migration did not finish safely.",
-        detail:
-          "Restart Synara to open the verified backup recovery flow. Provider and chat processes will remain stopped until recovery completes.",
-        buttons: ["Restart and recover", "Quit"],
+        title: t("desktop:synaraFoundADifferentDatabaseMigrationHistory"),
+        message: t("desktop:migrationDoesNotMatchThisBuild", {
+          value0: challenge.firstDivergedId,
+        }),
+        detail: t("desktop:theDatabaseRecordsWhileThisBuildExpectsContinuingWill", {
+          value0: challenge.recordedName,
+          value1: challenge.expectedName,
+          value2: challenge.backupDirectory,
+          value3: challenge.firstDivergedId,
+          value4: challenge.targetVersion,
+        }),
+        buttons: [t("desktop:backUpAndContinue"), t("desktop:quit3")],
+        defaultId: 0,
+        cancelId: 1,
+        noLink: true,
+      });
+      if (result.response === 0) {
+        migrationConsentHandoff.approve(challenge.consentToken);
+        backendLifecycleDialogInFlight = null;
+        await restartBackendAfterCrash("approved migration lineage repair", "lifecycle");
+      } else {
+        requestGracefulAppQuit("migration lineage repair declined");
+      }
+      return;
+    }
+
+    if (block.kind === "migration-runtime-identity-mismatch") {
+      await showBlockDialog({
+        type: "error",
+        title: t("desktop:synaraSServerBuildDoesNotMatch"),
+        message: t("desktop:theDesktopAndServerMigrationCodeCameFromDifferent"),
+        detail: app.isPackaged
+          ? t("desktop:updateOrReinstallSynaraBeforeStartingItAgainThe")
+          : t("desktop:rebuildWithBunRunBuildDesktopBeforeStartingSynara2"),
+        buttons: [t("desktop:quit3")],
+        defaultId: 0,
+        noLink: true,
+      });
+      requestGracefulAppQuit("migration bundle identity mismatch");
+      return;
+    }
+
+    if (block.kind === "migration-backup-space") {
+      for (;;) {
+        const result = await showBlockDialog({
+          type: "warning",
+          title: t("desktop:notEnoughDiskSpaceToUpdateSynara"),
+          message: t("desktop:synaraNeedsToBackUpItsDatabaseBeforeUpgradingIt"),
+          detail: t("desktop:aboutIsNeededInButOnlyIsFreeFreeUpDiskSpaceThenTryAgain", {
+            value0: formatBytes(block.block.requiredBytes),
+            value1: block.block.backupDirectory,
+            value2: formatBytes(block.block.availableBytes),
+          }),
+          buttons: [t("desktop:profile_tryAgain"), t("desktop:openLogs"), t("desktop:quit3")],
+          defaultId: 0,
+          cancelId: 2,
+          noLink: true,
+        });
+        if (result.response === 1) {
+          await openDesktopLogDirectory();
+          continue;
+        }
+        if (result.response === 0) {
+          backendLifecycleDialogInFlight = null;
+          await restartBackendAfterCrash("migration backup space retry", "lifecycle");
+        } else {
+          requestGracefulAppQuit("migration backup space");
+        }
+        return;
+      }
+    }
+
+    if (block.kind === "migration-recovery-required") {
+      const result = await showBlockDialog({
+        type: "warning",
+        title: t("desktop:synaraNeedsToRecoverItsDatabase"),
+        message: t("desktop:aDatabaseMigrationDidNotFinishSafely"),
+        detail: t("desktop:restartSynaraToOpenTheVerifiedBackupRecoveryFlow"),
+        buttons: [t("desktop:restartAndRecover"), t("desktop:quit3")],
         defaultId: 0,
         cancelId: 1,
         noLink: true,
@@ -3190,25 +4892,41 @@ function handleBackendStartupBlock(block: BackendStartupBlock): void {
 
     const processDetail =
       block.ownerPid === null
-        ? "Another Synara server is already using this database."
-        : `Another Synara server (process ${block.ownerPid}) is already using this database.`;
-    const result = await dialog.showMessageBox({
-      type: "warning",
-      title: "Synara is already running elsewhere",
-      message: "Your local Synara data is in use by another process.",
-      detail: `${processDetail}\n\nStop the other Synara app or development server, then try again. Your data has not been changed.`,
-      buttons: ["Try again", "Quit"],
-      defaultId: 0,
-      cancelId: 1,
-      noLink: true,
-    });
-    if (result.response === 0) {
-      // Let a fast failed retry present the block again instead of racing this
-      // dialog task's finalizer and leaving the window inert.
-      backendLifecycleDialogInFlight = null;
-      await restartBackendAfterCrash("database lifecycle lock retry", "lifecycle");
-    } else {
-      requestGracefulAppQuit("database lifecycle lock");
+        ? t("desktop:synaraCouldNotVerifyTheDatabaseLockTheLock")
+        : t("desktop:anotherSynaraServerProcessIsAlreadyUsingThisDatabase", {
+            value0: block.ownerPid,
+          });
+    for (;;) {
+      const result = await showBlockDialog({
+        type: "warning",
+        title:
+          block.ownerPid === null
+            ? t("desktop:synaraCouldNotVerifyDatabaseOwnership")
+            : t("desktop:synaraIsAlreadyRunningElsewhere"),
+        message:
+          block.ownerPid === null
+            ? t("desktop:synaraCouldNotSafelyOpenYourLocalData")
+            : t("desktop:yourLocalSynaraDataIsInUseByAnother"),
+        detail: t("desktop:closeAnyOtherSynaraAppOrDevelopmentServerUsing", {
+          value0: processDetail,
+          value1: Path.join(LOG_DIR, BACKEND_LOG_FILE_NAME),
+        }),
+        buttons: [t("desktop:profile_tryAgain"), t("desktop:openLogs"), t("desktop:quit3")],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true,
+      });
+      if (result.response === 1) {
+        await openDesktopLogDirectory();
+        continue;
+      }
+      if (result.response === 0) {
+        backendLifecycleDialogInFlight = null;
+        await restartBackendAfterCrash("database lifecycle lock retry", "lifecycle");
+      } else {
+        requestGracefulAppQuit("database lifecycle lock");
+      }
+      return;
     }
   })().finally(() => {
     if (backendLifecycleDialogInFlight === task) {
@@ -3227,14 +4945,13 @@ async function restartBackendAfterCrash(
   }
 
   if (trigger === "lifecycle") {
-    // Reset before reserving the port so a user-driven retry gets a full restart
-    // budget even when the retry itself fails before the process is spawned.
     backendSupervision.reset();
   }
 
   cancelBackendReadinessWait();
+  backendInitialWindowOpenInFlight = null;
   try {
-    await reserveBackendEndpoint("backend restart");
+    if (backendPort === 0) await reserveBackendEndpoint("backend restart");
   } catch (error) {
     scheduleBackendRestart(
       `failed to reserve restart port after ${reason}: ${formatErrorMessage(error)}`,
@@ -3246,19 +4963,21 @@ async function restartBackendAfterCrash(
   ensureInitialBackendWindowOpen(backendHttpUrl);
 }
 
-/**
- * "lifecycle" covers every deliberate start — bootstrap, a failed update install
- * handing the backend back, or a user-driven retry — and clears the crash backoff
- * and circuit breaker. Only the supervised crash path keeps the failure count.
- */
 type BackendStartTrigger = "lifecycle" | "crash-restart";
+
+let installedEventEmitted = false;
+function maybeTrackInstalled(): void {
+  if (!betaDiagnostics || installedEventEmitted || !betaDiagnostics.hasInstallPending()) {
+    return;
+  }
+  installedEventEmitted = true;
+  trackBetaDiagnostics("beta.installed", { kind: "beta", outcome: "fresh" });
+  betaDiagnostics.clearInstallPending();
+}
 
 function startBackend(trigger: BackendStartTrigger = "lifecycle"): void {
   if (isQuitting || backendProcess) return;
-  // Recovery owns the database until it clears the marker. Callers that restart
-  // the backend after an unrelated failure — a given-up update install, say —
-  // must not hand it a database the user is being asked how to repair.
-  if (desktopStartupBlockedForMigrationRecovery) {
+  if (desktopStartupBlockedForDatabaseRestore) {
     writeDesktopLogHeader("backend start suppressed while migration recovery is pending");
     return;
   }
@@ -3275,17 +4994,21 @@ function startBackend(trigger: BackendStartTrigger = "lifecycle"): void {
 
   const child = ChildProcess.spawn(process.execPath, [...backendNodeArgs(), backendEntry], {
     cwd: resolveBackendCwd(),
-    // In Electron main, process.execPath points to the Electron binary.
-    // Run the child in Node mode so this backend process does not become a GUI app instance.
+    // In Electron main, process.execPath is the Electron binary; run the child in Node mode so it is not a GUI app instance.
     env: {
       ...backendEnv(),
+      ...backendCompileCacheEnv(process.env, backendCompileCacheDir()),
+      // A file read stuck behind a macOS privacy prompt holds a libuv worker; more workers keep DNS and crypto moving.
+      UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE || "16",
       ELECTRON_RUN_AS_NODE: "1",
       SYNARA_SERVER_ENTRY: backendEntry,
+      SYNARA_DESKTOP_PARENT_STDIN: "1",
+      [DESKTOP_UPDATE_IPC_ENV]: supportsDesktopUpdateControl(app.isPackaged, process.platform)
+        ? "1"
+        : "0",
     },
-    // Keep output piped in every environment so startup blockers and readiness
-    // are observable even when packaged log setup is unavailable. The fourth
-    // pipe carries the browser-host capability and must never be inherited.
-    stdio: ["ignore", "pipe", "pipe", "pipe"],
+    // The fourth pipe carries the browser-host capability and must never be inherited; stdin stays open so EOF lets the backend clean up.
+    stdio: ["pipe", "pipe", "pipe", "pipe", "ipc"],
   });
   const capabilityPipe = child.stdio[DESKTOP_BROWSER_HOST_CAPABILITY_FD];
   if (capabilityPipe && "end" in capabilityPipe) {
@@ -3305,6 +5028,33 @@ function startBackend(trigger: BackendStartTrigger = "lifecycle"): void {
   const outputTailDetector = new BackendOutputTailDetector();
   backendListeningDetector = listeningDetector;
   backendProcess = child;
+  child.on("message", (message: unknown) => {
+    if (
+      backendProcess === child &&
+      message !== null &&
+      typeof message === "object" &&
+      (message as { readonly type?: unknown }).type === "synara:server:startup-ready"
+    ) {
+      listeningDetector.markReady();
+    }
+  });
+  let backendReachedReadiness = false;
+  attachBackendReliability(child, {
+    report: (issue) => productAnalytics.trackReliability(issue),
+  });
+  attachDesktopUpdateControl(child, {
+    isPackaged: app.isPackaged,
+    platform: process.platform,
+    isCurrentChild: () => backendProcess === child && !isQuitting,
+    supported: () => updaterConfigured,
+    getState: () => updateState,
+    getInstallBlockedReason: getUpdaterInstallBlockedReason,
+    check: () => checkForUpdates("remote"),
+    download: downloadAvailableUpdate,
+    install: () => installDownloadedUpdate("backend"),
+  });
+  cuaDriverHost?.resume();
+  const backendBaseUrl = backendHttpUrl;
   let backendSessionClosed = false;
   const closeBackendSession = (details: string) => {
     if (backendSessionClosed) return;
@@ -3329,19 +5079,46 @@ function startBackend(trigger: BackendStartTrigger = "lifecycle"): void {
     detectors: [listeningDetector, startupBlockDetector, outputTailDetector],
   });
 
-  // A successful spawn only proves that Electron created the process. Reset the
-  // crash backoff and the circuit breaker after the backend actually listens;
-  // otherwise a startup error becomes a permanent 500 ms restart loop.
-  void listeningDetector.promise.then(
-    () => {
-      if (backendListeningDetector === listeningDetector) {
-        backendSupervision.recordReadiness();
+  const startupHealthMonitor = monitorBackendStartupHealth({
+    waitUntilReady: async (signal) => {
+      await Promise.race([
+        listeningDetector.promise.catch(() => undefined),
+        new Promise<void>((resolve) => {
+          const onAbort = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(() => {
+            signal.removeEventListener("abort", onAbort);
+            resolve();
+          }, 300);
+          signal.addEventListener("abort", onAbort, { once: true });
+        }),
+      ]);
+      if (signal.aborted) {
+        throw new BackendReadinessAbortedError();
       }
+      await waitForHttpReady(backendBaseUrl, {
+        path: "/health",
+        intervalMs: 25,
+        timeoutMs: null,
+        fetchImpl: loopbackHttpFetch,
+        signal,
+        isReady: isBackendStartupReadyResponse,
+      });
     },
-    () => undefined,
-  );
+    isCurrent: () => backendProcess === child,
+    onReady: () => {
+      backendReachedReadiness = true;
+      backendSupervision.recordReadiness();
+      startupBlockDetector.freeze();
+      maybeTrackInstalled();
+    },
+  });
 
   child.on("error", (error) => {
+    if (!isQuitting) productAnalytics.trackReliability({ code: "backend.spawn_failed" });
+    startupHealthMonitor.abort();
     if (backendListeningDetector === listeningDetector) {
       listeningDetector.fail(error);
       backendListeningDetector = null;
@@ -3355,6 +5132,9 @@ function startBackend(trigger: BackendStartTrigger = "lifecycle"): void {
   });
 
   child.on("exit", (code, signal) => {
+    startupHealthMonitor.abort();
+    // Output can drain after a failed stop has restored the app's running state.
+    const expectedExit = isQuitting;
     if (backendListeningDetector === listeningDetector) {
       listeningDetector.fail(
         new Error(
@@ -3378,6 +5158,17 @@ function startBackend(trigger: BackendStartTrigger = "lifecycle"): void {
       }
       const reason = `code=${code ?? "null"} signal=${signal ?? "null"}`;
       lastBackendFailureDetail = outputTailDetector.read();
+      if (!expectedExit) {
+        productAnalytics.track({ event: "app.crash", outcome: "failed" });
+        productAnalytics.trackReliability({
+          code: backendReachedReadiness ? "backend.exit_after_ready" : "backend.exit_before_ready",
+        });
+        trackBetaDiagnostics("app.child-process-crash", {
+          kind: "crash",
+          processType: "backend",
+          reason,
+        });
+      }
       scheduleBackendRestart(reason);
     });
   });
@@ -3396,35 +5187,20 @@ function takeBackendProcessForShutdown(): ChildProcess.ChildProcess | null {
   return child;
 }
 
-function stopBackend(): void {
-  const child = takeBackendProcessForShutdown();
-  if (!child) return;
-
-  if (child.exitCode === null && child.signalCode === null) {
-    child.kill("SIGTERM");
-    setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGKILL");
-      }
-    }, BACKEND_FORCE_KILL_DELAY_MS).unref();
-  }
-}
-
-async function stopBackendAndWaitForExit(timeoutMs = BACKEND_SHUTDOWN_TIMEOUT_MS): Promise<void> {
+async function stopBackendAndWaitForExit(): Promise<void> {
   const child = takeBackendProcessForShutdown();
   if (!child) return;
   const backendChild = child;
   if (backendChild.exitCode !== null || backendChild.signalCode !== null) return;
 
   if (process.platform === "win32") {
-    const forceKillDelayMs = Math.min(BACKEND_FORCE_KILL_DELAY_MS, Math.max(0, timeoutMs - 500));
     try {
       const result = await stopWindowsBackendAndWait({
         child: backendChild,
         backendHttpUrl,
         shutdownToken: DESKTOP_BACKEND_SHUTDOWN_TOKEN,
-        forceKillDelayMs,
-        timeoutMs,
+        forceKillDelayMs: BACKEND_FORCE_KILL_DELAY_MS,
+        timeoutMs: BACKEND_SHUTDOWN_TIMEOUT_MS,
       });
       requireWindowsBackendExit(result);
     } catch (error) {
@@ -3434,12 +5210,14 @@ async function stopBackendAndWaitForExit(timeoutMs = BACKEND_SHUTDOWN_TIMEOUT_MS
     return;
   }
 
-  const forceKillDelayMs = Math.min(BACKEND_FORCE_KILL_DELAY_MS, Math.max(0, timeoutMs - 500));
   try {
     await stopPosixBackendAndWait({
       child: backendChild,
-      forceKillDelayMs,
-      timeoutMs,
+      backendHttpUrl,
+      shutdownToken: DESKTOP_BACKEND_SHUTDOWN_TOKEN,
+      terminateDelayMs: POSIX_BACKEND_TERMINATE_DELAY_MS,
+      forceKillDelayMs: POSIX_BACKEND_FORCE_KILL_DELAY_MS,
+      timeoutMs: POSIX_BACKEND_SHUTDOWN_TIMEOUT_MS,
     });
   } catch (error) {
     backendProcess = retainLiveBackendAfterShutdownFailure(backendProcess, backendChild);
@@ -3448,44 +5226,126 @@ async function stopBackendAndWaitForExit(timeoutMs = BACKEND_SHUTDOWN_TIMEOUT_MS
 }
 
 async function disposeBrowserHostPipeServerForShutdown(reason: string): Promise<void> {
+  disposeComputerDesktopLifecycle?.();
+  disposeComputerDesktopLifecycle = undefined;
+  escapeKillSwitchMonitor?.dispose();
+  escapeKillSwitchMonitor = undefined;
+  notchIslandController?.dispose();
+  notchIslandController = undefined;
+  audioLevelMonitor?.dispose();
+  audioLevelMonitor = undefined;
+  audioLevelSubscribers.clear();
+  linuxEscapeKillSwitchMonitor?.dispose();
+  linuxEscapeKillSwitchMonitor = undefined;
+  const driver = cuaDriverHost;
+  cuaDriverHost = undefined;
+  computerFrameTap = undefined;
+  cuaHostEndpoint = undefined;
   const pipeServer = browserHostPipeServer;
   browserHostPipeServer = null;
-  if (!pipeServer) return;
-
-  try {
-    await pipeServer.dispose();
-  } catch (error: unknown) {
+  const pipeClosed = pipeServer?.dispose().catch((error: unknown) => {
     const message = formatErrorMessage(error);
     writeDesktopLogHeader(`${reason} browser host pipe dispose failed message=${message}`);
     console.warn(`[desktop] Failed to dispose browser host pipe during ${reason}: ${message}`);
+  });
+  try {
+    await driver?.dispose();
+  } finally {
+    await pipeClosed;
   }
 }
 
-// Keeps Electron alive long enough for backend finalizers to reap provider child processes.
+// macOS fades the last frame for about 270 ms after hide() returns.
+function hideDesktopWindow(window: BrowserWindow): void {
+  if (process.platform === "darwin") {
+    window.setOpacity(0);
+    // A reopen during the fade can cancel the hide without emitting "show".
+    const restore = () => {
+      window.removeListener("show", restore);
+      if (cancelPendingMainWindowHide === restore) cancelPendingMainWindowHide = null;
+      if (!window.isDestroyed()) window.setOpacity(1);
+    };
+    cancelPendingMainWindowHide = restore;
+    window.once("show", restore);
+  }
+  window.hide();
+}
+
+function hideDesktopWindowForImmediateQuit(): void {
+  const window = mainWindow;
+  if (!window || window.isDestroyed()) {
+    return;
+  }
+  try {
+    if (process.platform === "win32") {
+      window.setSkipTaskbar(true);
+    }
+    if (window.isFullScreen()) {
+      try {
+        window.setFullScreen(false);
+      } catch (error: unknown) {
+        writeDesktopLogHeader(
+          `leave fullscreen for quit failed message=${formatErrorMessage(error)}`,
+        );
+      }
+    }
+    cancelPendingMainWindowHide?.();
+    hideDesktopWindow(window);
+  } catch (error: unknown) {
+    writeDesktopLogHeader(`hide window for quit failed message=${formatErrorMessage(error)}`);
+  }
+}
+
 async function shutdownDesktopRuntime(reason: string): Promise<void> {
   if (desktopShutdownPromise) {
     return desktopShutdownPromise;
   }
 
   isQuitting = true;
+  hideDesktopWindowForImmediateQuit();
   writeDesktopLogHeader(`${reason} shutdown start`);
-  const shutdown = runAfterDesktopShutdown(
-    stopBackendAndWaitForExit(),
-    async () => {
+  const shutdown = shutdownDesktopServices({
+    suspendNativeInput: () => cuaDriverHost?.suspend(),
+    stopBackend: stopBackendAndWaitForExit,
+    auxiliaryTimeoutMs: DESKTOP_AUXILIARY_SHUTDOWN_TIMEOUT_MS,
+    disposeDesktop: async () => {
       clearUpdateBackgroundBlurTimer();
       clearUpdateCheckTimeoutTimer();
       clearUpdatePollTimer();
       cancelBackendReadinessWait();
       appSnapManager?.dispose();
       appSnapManager = null;
-      await disposeBrowserHostPipeServerForShutdown(reason);
-      browserManager.dispose();
+      try {
+        await shutdownBrowserServices({
+          revokeHost: () => disposeBrowserHostPipeServerForShutdown(reason),
+          closePages: () => browserManager.dispose(),
+          stopCapture: () => browserVaultCapture.dispose(),
+          clearKeys: () => browserVault.dispose(),
+        });
+      } finally {
+        await getBetterwrightNetworkGuard(
+          session.fromPartition(BROWSER_SESSION_PARTITION),
+        ).dispose();
+      }
+      if (browserSessionRestore) {
+        await runBrowserSessionOperation(
+          browserSessionRestore,
+          "shutdown",
+          BROWSER_SESSION_CHECKPOINT_TIMEOUT_MS,
+        );
+      }
       restoreStdIoCapture?.();
+      if (betaDiagnostics) {
+        trackBetaDiagnostics("app.exit", { kind: "lifecycle" });
+        await betaDiagnostics.dispose().catch(() => undefined);
+      }
+      productAnalytics.dispose();
       desktopShutdownComplete = true;
       writeDesktopLogHeader(`${reason} shutdown complete`);
+      backendLogSink?.close();
+      desktopLogSink?.close();
     },
-    { runAfterShutdownFailure: true },
-  );
+  });
   desktopShutdownPromise = shutdown;
 
   try {
@@ -3498,9 +5358,99 @@ async function shutdownDesktopRuntime(reason: string): Promise<void> {
   }
 }
 
+function isMainRendererAvailable(): boolean {
+  return Boolean(
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    !mainWindow.webContents.isDestroyed() &&
+    !mainWindow.webContents.isCrashed(),
+  );
+}
+
+function isMainRendererIpc(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
+  return (
+    event.sender === mainWindow?.webContents &&
+    event.senderFrame !== null &&
+    event.senderFrame === event.sender.mainFrame
+  );
+}
+
+function hideMainWindow(window: BrowserWindow): void {
+  cancelPendingMainWindowHide?.();
+  if (!window.isFullScreen()) {
+    hideDesktopWindow(window);
+    return;
+  }
+  let hidden = false;
+  const hide = (): void => {
+    if (hidden) return;
+    hidden = true;
+    clearTimeout(fallbackTimer);
+    window.removeListener("leave-full-screen", hide);
+    cancelPendingMainWindowHide = null;
+    if (!window.isDestroyed()) hideDesktopWindow(window);
+  };
+  const fallbackTimer = setTimeout(hide, 1000).unref();
+  window.once("leave-full-screen", hide);
+  cancelPendingMainWindowHide = () => {
+    clearTimeout(fallbackTimer);
+    window.removeListener("leave-full-screen", hide);
+    cancelPendingMainWindowHide = null;
+  };
+  window.setFullScreen(false);
+}
+
+async function confirmRunningChatsThenQuit(reason: string): Promise<void> {
+  if (
+    !shouldPromptForRunningChatsBeforeQuit(reason) ||
+    runningChatsQuitGuard.hasAllowedQuit() ||
+    isQuitting ||
+    desktopShutdownPromise !== null ||
+    desktopShutdownComplete
+  ) {
+    requestGracefulAppQuit(reason);
+    return;
+  }
+
+  const window = mainWindow;
+  if (!isMainRendererAvailable()) {
+    writeDesktopLogHeader(`${reason} quitting without the quit question (no renderer)`);
+    requestGracefulAppQuit(reason);
+    return;
+  }
+  const allowed = await runningChatsQuitGuard.askRenderer({
+    send: (request) => {
+      if (!isMainRendererAvailable() || !window) {
+        throw new Error("Renderer unavailable.");
+      }
+      window.webContents.send(IPC.quitConfirmationRequest, request);
+    },
+    isRendererAvailable: isMainRendererAvailable,
+    onReady: () => focusMainWindow({ stealAppFocus: true }),
+    withdraw: (requestId) => {
+      if (isMainRendererAvailable() && mainWindow) {
+        mainWindow.webContents.send(IPC.quitConfirmationWithdrawn, { requestId });
+      }
+    },
+  });
+  if (!allowed) {
+    writeDesktopLogHeader(`${reason} stayed because the quit question was not confirmed`);
+    return;
+  }
+  requestGracefulAppQuit(reason);
+}
+
+function repeatPendingQuitQuestion(): void {
+  runningChatsQuitGuard.repeatQuit((requestId) => {
+    if (isMainRendererAvailable() && mainWindow) {
+      mainWindow.webContents.send(IPC.quitConfirmationRepeat, { requestId });
+    }
+  });
+}
+
 function requestGracefulAppQuit(reason: string): void {
   if (isUpdaterInstallPreparing) {
-    writeDesktopLogHeader(`${reason} waiting for updater quit-and-install`);
+    deferDesktopQuitUntilUpdaterSettles(reason);
     return;
   }
 
@@ -3514,8 +5464,20 @@ function requestGracefulAppQuit(reason: string): void {
   );
 }
 
-function registerIpcHandlers(): void {
+function registerIpcHandlers(waitForBrowserSessionReady?: () => Promise<void>): void {
   const storageSnapshotPath = resolveSynaraStorageSnapshotPath(app.getPath("userData"));
+
+  attachProductAnalyticsIpc(productAnalytics, () => mainWindow?.webContents ?? null);
+
+  ipcMain.removeAllListeners(IPC.betaDiagnostics.enabled);
+  ipcMain.on(IPC.betaDiagnostics.enabled, (event: IpcMainEvent) => {
+    event.returnValue = Boolean(betaDiagnostics?.isCollecting() && isMainRendererIpc(event));
+  });
+
+  ipcMain.removeAllListeners(IPC.browser.webMcpCompatibilityPolicy);
+  ipcMain.on(IPC.browser.webMcpCompatibilityPolicy, (event: IpcMainEvent) => {
+    event.returnValue = browserManager.isWebMcpCompatibilityAllowed(event.sender.id);
+  });
 
   ipcMain.removeAllListeners(IPC.storageMigration.read);
   ipcMain.on(IPC.storageMigration.read, (event: IpcMainEvent) => {
@@ -3529,15 +5491,23 @@ function registerIpcHandlers(): void {
 
   ipcMain.removeAllListeners(IPC.wsUrl);
   ipcMain.on(IPC.wsUrl, (event: IpcMainEvent) => {
-    // The backend port is reserved at runtime, so preload asks main for the
-    // live URL instead of trusting build-time or inherited renderer env.
     event.returnValue =
       normalizeDesktopWsUrl(backendWsUrl) ?? resolveDesktopWsUrlFromEnv(process.env);
+  });
+
+  ipcMain.removeHandler(IPC.backendReady);
+  ipcMain.handle(IPC.backendReady, async () => {
+    await backendInitialWindowOpenInFlight;
   });
 
   ipcMain.removeAllListeners(IPC.zoomFactor);
   ipcMain.on(IPC.zoomFactor, (event: IpcMainEvent) => {
     event.returnValue = event.sender.getZoomFactor();
+  });
+
+  ipcMain.removeAllListeners(IPC.windowTranslucency);
+  ipcMain.on(IPC.windowTranslucency, (event: IpcMainEvent) => {
+    event.returnValue = desktopWindowTranslucency;
   });
 
   ipcMain.removeHandler(IPC.pickFolder);
@@ -3587,6 +5557,49 @@ function registerIpcHandlers(): void {
     return showDesktopConfirmDialog(message, owner);
   });
 
+  ipcMain.removeAllListeners(IPC.quitConfirmationResponse);
+  ipcMain.on(IPC.quitConfirmationResponse, (event, payload: unknown) => {
+    if (!isMainRendererIpc(event)) return;
+    runningChatsQuitGuard.receiveResponse(payload);
+  });
+
+  ipcMain.removeHandler(IPC.quitConfirmationBegin);
+  ipcMain.handle(IPC.quitConfirmationBegin, (event, payload: unknown) => {
+    if (!isMainRendererIpc(event)) return false;
+    const reference = parseQuitConfirmationReference(payload);
+    if (!reference) return false;
+    return runningChatsQuitGuard.beginCommit(reference.requestId);
+  });
+
+  ipcMain.removeHandler(IPC.setMenuShortcuts);
+  ipcMain.handle(IPC.setMenuShortcuts, (_event, rawShortcuts: unknown) => {
+    const accelerators = resolveReportedMenuAccelerators(rawShortcuts, process.platform);
+    if (!accelerators || sameDesktopMenuAccelerators(accelerators, desktopMenuAccelerators)) return;
+    desktopMenuAccelerators = accelerators;
+    if (desktopShellSetupStarted) configureApplicationMenu();
+  });
+
+  ipcMain.removeAllListeners(IPC.setAttentionBadgeCount);
+  ipcMain.on(IPC.setAttentionBadgeCount, (event: IpcMainEvent, rawCount: unknown) => {
+    if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) {
+      return;
+    }
+    if (!isBetaFeatureEnabled(MATES_BETA_FEATURE, desktopFlavor)) return;
+    const count = parseAttentionBadgeCount(rawCount);
+    if (count === attentionBadgeCount) return;
+    attentionBadgeCount = count;
+    syncUnreadNotificationBadge();
+  });
+
+  // Only the main window reports shortcuts.
+  ipcMain.removeHandler(IPC.quickChat.setShortcuts);
+  ipcMain.handle(IPC.quickChat.setShortcuts, (event, rawShortcuts: unknown) => {
+    const controller = getQuickChatController();
+    if (event.sender !== mainWindow?.webContents) return controller.state;
+    return controller.setShortcuts(rawShortcuts);
+  });
+  app.once("will-quit", () => quickChatController?.dispose());
+
   ipcMain.removeHandler(IPC.setTheme);
   ipcMain.handle(IPC.setTheme, async (_event, rawTheme: unknown) => {
     const theme = getSafeTheme(rawTheme);
@@ -3597,22 +5610,35 @@ function registerIpcHandlers(): void {
     nativeTheme.themeSource = theme;
   });
 
+  ipcMain.removeHandler(IPC.setWindowMaterial);
+  ipcMain.handle(IPC.setWindowMaterial, (event, rawInput: unknown) => {
+    const input = parseDesktopWindowMaterial(rawInput);
+    const window = BrowserWindow.fromWebContents(event.sender);
+    if (process.platform !== "darwin" || !input || !window) return false;
+    return applyWindowMaterial(window, input);
+  });
+
+  ipcMain.removeHandler(IPC.getAppIcon);
+  ipcMain.handle(IPC.getAppIcon, () => readDesktopAppIcon());
+
+  ipcMain.removeHandler(IPC.setAppIcon);
+  const enqueueDesktopAppIconApply = createExclusiveApplyQueue(
+    async (icon: SelectableDesktopAppIcon) => {
+      const shouldPersist = shouldUpdateDesktopAppIcon(readDesktopAppIcon(), icon);
+      if (shouldPersist) persistDesktopAppIcon(icon);
+      if (!shouldPersist && process.platform !== "win32" && process.platform !== "darwin") return;
+      await applyDesktopAppIcon(icon, mainWindow, { flushShellIconCache: true });
+    },
+  );
+  ipcMain.handle(IPC.setAppIcon, async (_event, rawIcon: unknown) => {
+    if (!isSelectableDesktopAppIcon(rawIcon)) return;
+    await enqueueDesktopAppIconApply(rawIcon);
+  });
+
   ipcMain.removeHandler(IPC.contextMenu);
   ipcMain.handle(
     IPC.contextMenu,
-    async (_event, items: ContextMenuItem[], position?: { x: number; y: number }) => {
-      const normalizedItems = items
-        .filter((item) => typeof item.id === "string" && typeof item.label === "string")
-        .map((item) => ({
-          id: item.id,
-          label: item.label,
-          separatorBefore: item.separatorBefore === true,
-          destructive: item.destructive === true,
-        }));
-      if (normalizedItems.length === 0) {
-        return null;
-      }
-
+    async (event, items: unknown, position?: { x: number; y: number }) => {
       const popupPosition =
         position &&
         Number.isFinite(position.x) &&
@@ -3629,29 +5655,26 @@ function registerIpcHandlers(): void {
       if (!window) return null;
 
       return new Promise<string | null>((resolve) => {
-        const template: MenuItemConstructorOptions[] = [];
-        let hasInsertedDestructiveSeparator = false;
-        for (const item of normalizedItems) {
-          const shouldInsertSeparator =
-            item.separatorBefore ||
-            (item.destructive && !hasInsertedDestructiveSeparator && template.length > 0);
-          if (shouldInsertSeparator && template.length > 0) {
-            template.push({ type: "separator" });
-          }
-          if (item.destructive) {
-            hasInsertedDestructiveSeparator = true;
-          }
-          const itemOption: MenuItemConstructorOptions = {
-            label: item.label,
-            click: () => resolve(item.id),
-          };
-          if (item.destructive) {
-            const destructiveIcon = getDestructiveMenuIcon();
-            if (destructiveIcon) {
-              itemOption.icon = destructiveIcon;
-            }
-          }
-          template.push(itemOption);
+        const template = buildContextMenuTemplate(items, {
+          platform: process.platform,
+          decorateLabel: (label) =>
+            process.platform === "darwin"
+              ? `${label}${MAC_CONTEXT_MENU_LABEL_TRAILING_PADDING}`
+              : label,
+          resolveIcon: (item) =>
+            resolveContextMenuIcon(
+              event.sender,
+              item as {
+                readonly iconCacheKey?: unknown;
+                readonly iconPngBytes?: unknown;
+                readonly iconDataUrl?: unknown;
+              },
+            ) ?? (item.destructive === true ? getDestructiveMenuIcon() : undefined),
+          onSelect: resolve,
+        });
+        if (template.length === 0) {
+          resolve(null);
+          return;
         }
 
         const menu = Menu.buildFromTemplate(template);
@@ -3663,6 +5686,17 @@ function registerIpcHandlers(): void {
       });
     },
   );
+
+  registerSafariAccessIpc(ipcMain, {
+    platform: process.platform,
+    systemVersion: process.getSystemVersion(),
+    execPath: process.execPath,
+    appName: app.getName(),
+    isTrustedRenderer: (id) => browserManager.isTrustedRenderer(id),
+    openExternal: (url) => shell.openExternal(url),
+    showItemInFolder: (path) => shell.showItemInFolder(path),
+    homeDir: OS.homedir(),
+  });
 
   ipcMain.removeHandler(IPC.openExternal);
   ipcMain.handle(IPC.openExternal, async (_event, rawUrl: unknown) => {
@@ -3680,20 +5714,29 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.removeHandler(IPC.clipboardWriteImage);
-  ipcMain.handle(IPC.clipboardWriteImage, async (_event, rawDataUrl: unknown) => {
-    if (typeof rawDataUrl !== "string") {
-      return false;
-    }
-    if (rawDataUrl.length > MAX_CLIPBOARD_IMAGE_DATA_URL_LENGTH) {
+  ipcMain.handle(IPC.clipboardWriteImage, async (_event, rawPayload: unknown) => {
+    let image: Electron.NativeImage;
+    if (rawPayload instanceof Uint8Array) {
+      if (
+        rawPayload.byteLength === 0 ||
+        rawPayload.byteLength > MAX_CLIPBOARD_IMAGE_DATA_URL_LENGTH
+      ) {
+        return false;
+      }
+      image = nativeImage.createFromBuffer(Buffer.from(rawPayload));
+    } else if (typeof rawPayload === "string") {
+      if (rawPayload.length > MAX_CLIPBOARD_IMAGE_DATA_URL_LENGTH) {
+        return false;
+      }
+      const dataUrl = rawPayload.trim();
+      if (!dataUrl.startsWith("data:image/png;base64,")) {
+        return false;
+      }
+      image = nativeImage.createFromDataURL(dataUrl);
+    } else {
       return false;
     }
 
-    const dataUrl = rawDataUrl.trim();
-    if (!dataUrl.startsWith("data:image/png;base64,")) {
-      return false;
-    }
-
-    const image = nativeImage.createFromDataURL(dataUrl);
     if (image.isEmpty()) {
       return false;
     }
@@ -3716,20 +5759,13 @@ function registerIpcHandlers(): void {
       throw new Error(`Folder not found: ${resolvedPath}`);
     }
 
-    if (stats.isDirectory()) {
-      const errorMessage = await shell.openPath(resolvedPath);
-      if (errorMessage.trim().length > 0) {
-        throw new Error(errorMessage);
-      }
-      return;
-    }
-
-    shell.showItemInFolder(resolvedPath);
+    await showInFileManager(resolvedPath, stats.isDirectory(), process.platform, shell);
   });
 
   ipcMain.removeHandler(IPC.windowMinimize);
   ipcMain.handle(IPC.windowMinimize, async (event) => {
     const window = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
+    if (await hyprlandWindowControls?.minimize()) return;
     window?.minimize();
   });
 
@@ -3739,12 +5775,15 @@ function registerIpcHandlers(): void {
     if (!window) {
       return { isMaximized: false, isFullscreen: false };
     }
-    if (window.isMaximized()) {
-      window.unmaximize();
-    } else {
-      window.maximize();
+    const handledByHyprland = await hyprlandWindowControls?.toggleMaximize();
+    if (!handledByHyprland) {
+      if (window.isMaximized()) {
+        window.unmaximize();
+      } else {
+        window.maximize();
+      }
     }
-    const state = getDesktopWindowState(window);
+    const state = await readWindowControlState(window);
     window.webContents.send(IPC.windowState, state);
     return state;
   });
@@ -3758,11 +5797,290 @@ function registerIpcHandlers(): void {
   ipcMain.removeHandler(IPC.windowGetState);
   ipcMain.handle(IPC.windowGetState, async (event) => {
     const window = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
-    return window ? getDesktopWindowState(window) : { isMaximized: false, isFullscreen: false };
+    return window ? readWindowControlState(window) : { isMaximized: false, isFullscreen: false };
+  });
+
+  ipcMain.removeHandler(IPC.customTitleBarGetState);
+  ipcMain.handle(IPC.customTitleBarGetState, async () => getDesktopCustomTitleBarState());
+
+  ipcMain.removeHandler(IPC.customTitleBarSetPreference);
+  ipcMain.handle(IPC.customTitleBarSetPreference, async (_event, rawEnabled: unknown) => {
+    if (typeof rawEnabled !== "boolean") {
+      return getDesktopCustomTitleBarState();
+    }
+    const state = await getDesktopCustomTitleBarState();
+    if (!state.supported) {
+      return state;
+    }
+    writeCustomTitleBarPreference(DESKTOP_CUSTOM_TITLE_BAR_PATH, {
+      enabled: rawEnabled,
+      roundedCorners: state.roundedCornersPreference,
+    });
+    return getDesktopCustomTitleBarState();
+  });
+
+  ipcMain.removeHandler(IPC.customTitleBarSetRoundedCorners);
+  ipcMain.handle(IPC.customTitleBarSetRoundedCorners, async (_event, rawEnabled: unknown) => {
+    const state = await getDesktopCustomTitleBarState();
+    if (typeof rawEnabled !== "boolean" || !state.supported) {
+      return state;
+    }
+    writeCustomTitleBarPreference(DESKTOP_CUSTOM_TITLE_BAR_PATH, {
+      enabled: state.preference,
+      roundedCorners: rawEnabled,
+    });
+    return getDesktopCustomTitleBarState();
+  });
+
+  ipcMain.removeHandler(IPC.keepAwake.getState);
+  ipcMain.handle(IPC.keepAwake.getState, async () => getKeepAwakeController().getState());
+
+  ipcMain.removeHandler(IPC.keepAwake.setEnabled);
+  ipcMain.handle(IPC.keepAwake.setEnabled, async (_event, rawEnabled: unknown) =>
+    typeof rawEnabled === "boolean"
+      ? getKeepAwakeController().setEnabled(rawEnabled)
+      : getKeepAwakeController().getState(),
+  );
+
+  // The controller is the gate: it answers `supported: false` off macOS and on Stable.
+  ipcMain.removeHandler(IPC.notchIsland.getState);
+  ipcMain.handle(IPC.notchIsland.getState, async () => getNotchIslandController().getState());
+
+  // Only the main window's top frame may say what the island shows; when that page
+  // goes away the island empties instead of showing stale chats.
+  ipcMain.removeAllListeners(IPC.notchIsland.publishSnapshot);
+  ipcMain.on(IPC.notchIsland.publishSnapshot, (event: IpcMainEvent, rawSnapshot: unknown) => {
+    if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) {
+      return;
+    }
+    const snapshot = sanitizeNotchIslandSnapshot(rawSnapshot);
+    if (!snapshot) return;
+    if (!notchIslandSnapshotSenders.has(event.sender)) {
+      const sender = event.sender;
+      notchIslandSnapshotSenders.add(sender);
+      const clear = () => {
+        sender.off("destroyed", clear);
+        sender.off("did-navigate", clear);
+        notchIslandSnapshotSenders.delete(sender);
+        notchIslandController?.setSnapshot(EMPTY_NOTCH_ISLAND_SNAPSHOT);
+        // A reloaded page reads the account again before the island returns.
+        notchIslandController?.setEntitled(false);
+      };
+      sender.once("destroyed", clear);
+      sender.once("did-navigate", clear);
+    }
+    getNotchIslandController().setSnapshot(snapshot);
+  });
+
+  // The transcript of the chat the island has open, from the same page as the snapshot.
+  ipcMain.removeAllListeners(IPC.notchIsland.publishChat);
+  ipcMain.on(IPC.notchIsland.publishChat, (event: IpcMainEvent, rawChat: unknown) => {
+    if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) {
+      return;
+    }
+    const chat = sanitizeNotchIslandChat(rawChat);
+    if (chat) getNotchIslandController().setChat(chat);
+  });
+
+  // The page draws the mini chat, so it knows when a new chat got its first message:
+  // the window then grows from the composer to the full chat, where it is.
+  ipcMain.removeAllListeners(IPC.miniChat.setCompact);
+  ipcMain.on(IPC.miniChat.setCompact, (event: IpcMainEvent, rawCompact: unknown) => {
+    if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) {
+      return;
+    }
+    const child = liveMiniChatWindow();
+    if (!child || typeof rawCompact !== "boolean" || rawCompact === miniChatCompact) return;
+    miniChatCompact = rawCompact;
+    const at = rawCompact ? pendingQuickChatBounds : null;
+    pendingQuickChatBounds = null;
+    setMiniChatCompact({
+      child,
+      compact: rawCompact,
+      workArea: screen.getDisplayMatching(at ?? child.getBounds()).workArea,
+      animate: !systemPreferences.getAnimationSettings().prefersReducedMotion,
+      at,
+    });
+  });
+
+  // A compact mini chat is as tall as its composer, which the page measures.
+  ipcMain.removeAllListeners(IPC.miniChat.setCompactHeight);
+  ipcMain.on(IPC.miniChat.setCompactHeight, (event: IpcMainEvent, rawHeight: unknown) => {
+    if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) {
+      return;
+    }
+    const child = liveMiniChatWindow();
+    if (!child || !miniChatCompact) return;
+    if (typeof rawHeight !== "number" || !Number.isFinite(rawHeight) || rawHeight <= 0) return;
+    setMiniChatCompactHeight({
+      child,
+      height: rawHeight,
+      workArea: screen.getDisplayMatching(child.getBounds()).workArea,
+    });
+  });
+
+  // The mini chat's "Dock in notch": the island opens that chat itself.
+  ipcMain.removeAllListeners(IPC.miniChat.dockChat);
+  ipcMain.on(IPC.miniChat.dockChat, (event: IpcMainEvent, rawThreadId: unknown) => {
+    if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) {
+      return;
+    }
+    if (typeof rawThreadId !== "string" || rawThreadId.length === 0 || rawThreadId.length > 256) {
+      return;
+    }
+    getNotchIslandController().openChat(rawThreadId);
+  });
+
+  // The mini chat's "Open in app": the same path as a click on the island's row.
+  ipcMain.removeAllListeners(IPC.miniChat.openThreadInApp);
+  ipcMain.on(IPC.miniChat.openThreadInApp, (event: IpcMainEvent, rawThreadId: unknown) => {
+    if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) {
+      return;
+    }
+    if (typeof rawThreadId !== "string" || rawThreadId.length === 0 || rawThreadId.length > 256) {
+      return;
+    }
+    openThreadFromDesktop(rawThreadId, { stealAppFocus: true });
+  });
+
+  ipcMain.removeHandler(IPC.notchIsland.setEnabled);
+  ipcMain.handle(IPC.notchIsland.setEnabled, async (_event, rawEnabled: unknown) =>
+    typeof rawEnabled === "boolean"
+      ? getNotchIslandController().setEnabled(rawEnabled)
+      : getNotchIslandController().getState(),
+  );
+
+  // Synara Alto access, as the main window's app reads it from the account. Only that
+  // page may grant it, the same page that publishes what the island shows.
+  ipcMain.removeHandler(IPC.notchIsland.setEntitled);
+  ipcMain.handle(IPC.notchIsland.setEntitled, async (event, rawEntitled: unknown) => {
+    if (
+      typeof rawEntitled !== "boolean" ||
+      event.sender !== mainWindow?.webContents ||
+      event.senderFrame !== event.sender.mainFrame
+    ) {
+      return getNotchIslandController().getState();
+    }
+    return getNotchIslandController().setEntitled(rawEntitled);
+  });
+
+  ipcMain.removeHandler(IPC.keepAwake.setRemoteAccessAllowed);
+  ipcMain.handle(IPC.keepAwake.setRemoteAccessAllowed, async (_event, rawAllowed: unknown) =>
+    typeof rawAllowed === "boolean"
+      ? getKeepAwakeController().setRemoteAccessAllowed(rawAllowed)
+      : getKeepAwakeController().getState(),
+  );
+
+  ipcMain.removeHandler(IPC.customTitleBarRelaunch);
+  ipcMain.handle(IPC.customTitleBarRelaunch, async () => {
+    app.relaunch();
+    requestGracefulAppQuit("custom-title-bar-relaunch");
+  });
+
+  ipcMain.removeHandler(IPC.computerSetCursorStyle);
+  ipcMain.handle(IPC.computerSetCursorStyle, async (_event, rawStyle: unknown) => {
+    const style = normalizeAgentCursorStylePreference(rawStyle);
+    writeAgentCursorPreference(AGENT_CURSOR_PREFERENCE_PATH, style);
+    if (cuaDriverHost) {
+      await cuaDriverHost.setCursorStyle(style).catch((error: unknown) => {
+        safeConsoleError("[desktop] live cursor style push failed", error);
+      });
+    }
+  });
+
+  ipcMain.removeAllListeners(IPC.computerPreviewSubscribe);
+  ipcMain.on(IPC.computerPreviewSubscribe, (event: IpcMainEvent) => {
+    const sender = event.sender;
+    if (
+      computerPreviewSubscribers.has(sender.id) ||
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      mainWindow.webContents.id !== sender.id
+    ) {
+      return;
+    }
+    const release = () => {
+      sender.off("destroyed", release);
+      sender.off("did-navigate", release);
+      if (computerPreviewSubscribers.get(sender.id) !== release) return;
+      computerPreviewSubscribers.delete(sender.id);
+      syncComputerFrameTapDemand();
+    };
+    sender.once("destroyed", release);
+    sender.once("did-navigate", release);
+    computerPreviewSubscribers.set(sender.id, release);
+    syncComputerFrameTapDemand();
+  });
+  ipcMain.removeAllListeners(IPC.computerPreviewUnsubscribe);
+  ipcMain.on(IPC.computerPreviewUnsubscribe, (event: IpcMainEvent) => {
+    computerPreviewSubscribers.get(event.sender.id)?.();
+  });
+
+  ipcMain.removeHandler(IPC.audioLevel.setSource);
+  ipcMain.handle(
+    IPC.audioLevel.setSource,
+    async (event, rawSource: unknown, rawMicrophoneId: unknown) => {
+      if (
+        process.platform !== "darwin" ||
+        !isBetaFeatureEnabled(AUDIO_TRAIL_BETA_FEATURE, desktopFlavor)
+      ) {
+        return "unsupported";
+      }
+      const sender = event.sender;
+      const source =
+        rawSource === "system" || rawSource === "microphone" || rawSource === "both"
+          ? rawSource
+          : null;
+      const microphoneId =
+        typeof rawMicrophoneId === "string" &&
+        rawMicrophoneId.length > 0 &&
+        rawMicrophoneId.length <= MAX_MICROPHONE_ID_LENGTH
+          ? rawMicrophoneId
+          : null;
+      audioLevelMonitor ??= new AudioLevelMonitor({
+        helperPath: resolveAppSnapHelperPath(),
+        onLevel: (level) => {
+          for (const { contents } of audioLevelSubscribers.values()) {
+            if (!contents.isDestroyed()) contents.send(IPC.audioLevel.level, level);
+          }
+        },
+        onError: (message) => safeConsoleError(`[desktop] Audio level: ${message}`),
+      });
+      if (source && !audioLevelSubscribers.has(sender.id)) {
+        const release = () => {
+          sender.off("destroyed", release);
+          sender.off("did-navigate", release);
+          audioLevelSubscribers.delete(sender.id);
+          audioLevelMonitor?.setSubscription(sender.id, null);
+        };
+        sender.once("destroyed", release);
+        sender.once("did-navigate", release);
+        audioLevelSubscribers.set(sender.id, { contents: sender, release });
+      } else if (!source) {
+        audioLevelSubscribers.get(sender.id)?.release();
+      }
+      return audioLevelMonitor.setSubscription(sender.id, source, microphoneId);
+    },
+  );
+
+  ipcMain.removeHandler(IPC.audioLevel.listMicrophones);
+  ipcMain.handle(IPC.audioLevel.listMicrophones, async () => {
+    if (
+      process.platform !== "darwin" ||
+      !isBetaFeatureEnabled(AUDIO_TRAIL_BETA_FEATURE, desktopFlavor)
+    ) {
+      return [];
+    }
+    return listAudioInputDevices(resolveAppSnapHelperPath());
   });
 
   ipcMain.removeHandler(IPC.updateGetState);
-  ipcMain.handle(IPC.updateGetState, async () => updateState);
+  ipcMain.handle(IPC.updateGetState, async () => {
+    await ensureAutoUpdaterConfigured().catch((error: unknown) => {
+      console.warn(`[desktop-updater] Updater setup failed: ${formatErrorMessage(error)}`);
+    });
+    return updateState;
+  });
 
   ipcMain.removeHandler(IPC.updateCheck);
   ipcMain.handle(IPC.updateCheck, async () => {
@@ -3803,80 +6121,397 @@ function registerIpcHandlers(): void {
   ipcMain.removeHandler(IPC.notificationsShow);
   ipcMain.handle(
     IPC.notificationsShow,
-    async (
-      _event,
-      input:
-        | {
-            title?: unknown;
-            body?: unknown;
-            silent?: unknown;
-            suppressWhenForeground?: unknown;
-            threadId?: unknown;
-          }
-        | null
-        | undefined,
-    ) =>
-      showDesktopNotification({
+    async (event, input: DesktopNotificationWireInput | null | undefined) => {
+      const iconImage = getNotificationIconCacheForSender(event.sender).resolve(input);
+      const iconDataUrl = iconImage ? null : readNotificationIconDataUrl(input?.icon);
+      return showDesktopNotification({
         title: typeof input?.title === "string" ? input.title : "",
         body: typeof input?.body === "string" ? input.body : "",
         silent: input?.silent === true,
         suppressWhenForeground: input?.suppressWhenForeground === true,
         ...(typeof input?.threadId === "string" ? { threadId: input.threadId } : {}),
-      }),
+        ...(iconImage ? { iconImage } : iconDataUrl ? { iconDataUrl } : {}),
+      });
+    },
   );
   if (appSnapManager) {
-    registerAppSnapIpcHandlers(ipcMain, appSnapManager);
+    registerAppSnapIpcHandlers(ipcMain, appSnapManager, {
+      openPermissionSettingsPane: (pane) => {
+        const paneUrl = APP_SNAP_SETTINGS_PANE_URLS[pane];
+        if (!paneUrl) return Promise.resolve(false);
+        return shell
+          .openExternal(paneUrl)
+          .then(() => true)
+          .catch(() => false);
+      },
+      restartApp: () => {
+        app.relaunch();
+        requestGracefulAppQuit("appsnap-permission-relaunch");
+      },
+    });
   }
   registerDesktopVoiceTranscriptionHandler();
   startBrowserPerformanceLogging();
-  registerBrowserIpcHandlers(ipcMain, browserManager);
+  registerBrowserIpcHandlers(ipcMain, browserManager, {
+    ...(waitForBrowserSessionReady ? { waitForBrowserSessionReady } : {}),
+  });
+  registerBrowserVaultIpc(
+    ipcMain,
+    browserManager,
+    browserVault,
+    () => {
+      mainWindow?.webContents.send(IPC.browser.vault.changed);
+    },
+    new BrowserCookieImport(
+      Path.join(BASE_DIR, "browser-engine"),
+      browserManager,
+      async () => {
+        await browserHostPipeServer?.waitForIdle();
+      },
+      async (domains) => {
+        if (!browserSessionRestore) throw new Error("Browser session restoration is unavailable.");
+        try {
+          await browserSessionRestore.rememberImport(domains);
+        } catch (error) {
+          const allowed = [
+            "Secure browser session storage is unavailable.",
+            "Browser session metadata could not be read.",
+            "Browser session metadata is unsupported.",
+            "Secure browser session persistence failed.",
+          ];
+          console.warn(
+            "[Synara browser]",
+            error instanceof Error && allowed.includes(error.message)
+              ? error.message
+              : "Browser session checkpoint failed.",
+          );
+          throw new Error("Browser session checkpoint failed.");
+        }
+      },
+    ),
+  );
 }
 
 function getIconOption(): { icon: string } | Record<string, never> {
-  if (process.platform === "darwin") return {}; // macOS uses .icns from app bundle
-  const ext = process.platform === "win32" ? "ico" : "png";
-  const iconPath = resolveIconPath(ext);
-  return iconPath ? { icon: iconPath } : {};
+  if (process.platform === "darwin") return {};
+  if (process.platform !== "linux" && process.platform !== "win32") return {};
+  const icon = readDesktopAppIcon();
+  const resourceName = desktopAppIconResourceName({
+    icon,
+    platform: process.platform,
+    isDarkAppearance: false,
+  });
+  const iconPath = resolveResourcePath(resourceName);
+  if (!iconPath) return {};
+  if (process.platform !== "win32") return { icon: iconPath };
+  try {
+    return { icon: materializeWindowsShellIcon(icon, iconPath) };
+  } catch (error) {
+    console.warn(
+      `[desktop] Failed to materialize Windows window icon: ${formatErrorMessage(error)}`,
+    );
+    return { icon: iconPath };
+  }
 }
 
-// macOS backs the translucent shell with window vibrancy, so the window is created
-// transparent (`#00000000`) over the vibrancy material. Windows/Linux have no vibrancy:
-// a transparent window there leaves backdrop-filter surfaces bleeding through and, on
-// fractional DPI, rendering blurry. So off macOS we create an opaque window and skip the
-// macOS-only options. The background tracks the OS light/dark appearance purely to avoid
-// a bright flash before the renderer paints — the window is shown only after first paint
-// (`show: false`), so this color is not expected to match a custom in-app theme exactly.
+// Windows and other Linux sessions have no window blur; transparency there bleeds backdrop-filter and blurs on fractional DPI.
 function getWindowMaterialOptions(): BrowserWindowConstructorOptions {
+  if (desktopWindowTranslucency === "compositor") {
+    return { transparent: true, backgroundColor: "#00000000" };
+  }
   if (process.platform !== "darwin") {
     return { backgroundColor: nativeTheme.shouldUseDarkColors ? "#181818" : "#ffffff" };
   }
   return {
-    vibrancy: "under-window",
-    // "followWindow" lets macOS drop vibrancy blending to inactive when the
-    // window is backgrounded, so WindowServer stops continuously recompositing
-    // it. "active" forced full-cost blending even when the app was unfocused.
+    vibrancy: MAC_WINDOW_VIBRANCY,
+    // "followWindow" lets macOS drop vibrancy to inactive when backgrounded so WindowServer stops recompositing; "active" never did.
     visualEffectState: "followWindow",
     backgroundColor: "#00000000",
   };
 }
 
-// macOS keeps native traffic lights inset into the renderer's top chrome. Windows
-// uses a fully frameless shell and renderer-owned minimize/maximize/close controls,
-// so the toolbar can occupy the top edge instead of sitting below a native title bar.
 function getTitleBarOptions(): BrowserWindowConstructorOptions {
-  if (process.platform === "win32") {
-    return { frame: false };
+  if (process.platform === "darwin") {
+    return {
+      titleBarStyle: "hiddenInset",
+      trafficLightPosition: getMacTrafficLightPosition(),
+    };
   }
-  if (process.platform !== "darwin") {
-    return {};
+  const { enabled: preference, roundedCorners } = readCustomTitleBarSettings(
+    DESKTOP_CUSTOM_TITLE_BAR_PATH,
+  );
+  const frameOptions = resolveDesktopTitleBarFrameOptions({
+    platform: process.platform,
+    preference,
+    roundedCorners,
+  });
+  customTitleBarActive = "frame" in frameOptions && frameOptions.frame === false;
+  roundedCornersActive = roundedCorners;
+  if (customTitleBarActive) void readWindowButtonLayoutOnce();
+  return frameOptions;
+}
+
+function readWindowButtonLayoutOnce(): Promise<DesktopWindowButtonLayout | null> {
+  windowButtonLayoutRead ??= readLinuxWindowButtonLayout({
+    platform: process.platform,
+    env: process.env,
+  });
+  return windowButtonLayoutRead;
+}
+
+let keepAwakeController: KeepAwakeController | undefined;
+
+/** Created on first use after `app` is ready, which `powerMonitor` requires. */
+function getKeepAwakeController(): KeepAwakeController {
+  keepAwakeController ??= createKeepAwakeController({
+    monitor: powerMonitor,
+    blocker: powerSaveBlocker,
+    load: () => readKeepAwakePreference(KEEP_AWAKE_PREFERENCE_PATH),
+    save: (preference) => writeKeepAwakePreference(KEEP_AWAKE_PREFERENCE_PATH, preference),
+    onError: (error) => safeConsoleError("[desktop] keep-awake preference write failed", error),
+  });
+  return keepAwakeController;
+}
+
+let notchIslandController: NotchIslandController | undefined;
+const notchIslandSnapshotSenders = new WeakSet<Electron.WebContents>();
+
+/** The notch island's mini chat window, while one is open. */
+let miniChatWindow: BrowserWindow | null = null;
+
+/** Created on first use after `app` is ready; only macOS ever starts the helper. */
+function getNotchIslandController(): NotchIslandController {
+  notchIslandController ??= createNotchIslandController({
+    supported:
+      process.platform === "darwin" &&
+      isBetaFeatureEnabled(NOTCH_ISLAND_BETA_FEATURE, desktopFlavor),
+    host: new NotchIslandHost({
+      helperPath: resolveAppSnapHelperPath(),
+      labels: () => ({
+        empty: t("desktop:notchIsland_empty"),
+        openApp: t("desktop:notchIsland_openApp", { app: APP_DISPLAY_NAME }),
+        needYou: t("desktop:notchIsland_needYou"),
+        working: t("desktop:notchIsland_working"),
+        approval: t("desktop:notchIsland_approval"),
+        input: t("desktop:notchIsland_input"),
+        plan: t("desktop:notchIsland_plan"),
+        stateWorking: t("desktop:notchIsland_stateWorking"),
+        completed: t("desktop:notchIsland_completed"),
+        stateFailed: t("desktop:notchIsland_stateFailed"),
+        review: t("desktop:notchIsland_review"),
+        needsYouTitle: t("desktop:notchIsland_needsYouTitle"),
+        readyForReview: t("desktop:notchIsland_readyForReview"),
+        chats: t("desktop:notchIsland_chats"),
+        reply: t("desktop:notchIsland_reply"),
+        steer: t("desktop:notchIsland_steer"),
+        allow: t("desktop:notchIsland_allow"),
+        deny: t("desktop:notchIsland_deny"),
+        popOut: t("desktop:notchIsland_popOut"),
+        loadingChat: t("desktop:notchIsland_loadingChat"),
+        send: t("desktop:notchIsland_send"),
+        stop: t("desktop:notchIsland_stop"),
+      }),
+      // Replies and answers typed in the island are carried out by the app's own page.
+      onChatCommand: (command) => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        mainWindow.webContents.send(IPC.notchIsland.chatCommand, command);
+        // "Pop out": the island lets go of the chat and the mini chat window takes it.
+        if (command.type === "popout") openThreadInMiniChat(command.threadId);
+      },
+      // A click on the island is an explicit gesture in another process, so
+      // Synara has to take focus itself, as it does for AppSnap.
+      onOpenThread: (threadId) => openThreadFromDesktop(threadId, { stealAppFocus: true }),
+      onOpenApp: () => focusMainWindow({ stealAppFocus: true }),
+      onError: (message) => safeConsoleError(`[desktop] Notch island: ${message}`),
+    }),
+    load: () => readNotchIslandPreference(NOTCH_ISLAND_PREFERENCE_PATH),
+    save: (preference) => writeNotchIslandPreference(NOTCH_ISLAND_PREFERENCE_PATH, preference),
+    onError: (error) => safeConsoleError("[desktop] notch island preference write failed", error),
+  });
+  return notchIslandController;
+}
+
+async function getDesktopCustomTitleBarState() {
+  const saved = readCustomTitleBarSettings(DESKTOP_CUSTOM_TITLE_BAR_PATH);
+  return resolveDesktopCustomTitleBarState({
+    platform: process.platform,
+    preference: saved.enabled,
+    active: customTitleBarActive,
+    roundedCornersPreference: saved.roundedCorners,
+    roundedCornersActive,
+    windowButtonLayout: customTitleBarActive ? await readWindowButtonLayoutOnce() : null,
+  });
+}
+
+/**
+ * What every window showing the app's own page needs: the editing context menu, links
+ * opening in the default browser, subframe navigation kept inside the app, and the
+ * app's name as the title.
+ */
+function attachAppPageHandlers(
+  window: BrowserWindow,
+  /** A window the page itself may open, as its options; everything else is refused. */
+  allowWindow?: (details: {
+    readonly url: string;
+    readonly frameName: string;
+  }) => BrowserWindowConstructorOptions | null,
+): void {
+  window.webContents.on("context-menu", (event, params) => {
+    event.preventDefault();
+
+    const menuTemplate: MenuItemConstructorOptions[] = [];
+
+    if (params.misspelledWord) {
+      for (const suggestion of params.dictionarySuggestions.slice(0, 5)) {
+        menuTemplate.push({
+          label: suggestion,
+          click: () => window.webContents.replaceMisspelling(suggestion),
+        });
+      }
+      if (params.dictionarySuggestions.length === 0) {
+        menuTemplate.push({ label: t("desktop:noSuggestions"), enabled: false });
+      }
+      menuTemplate.push({ type: "separator" });
+    }
+
+    if (params.mediaType === "image") {
+      menuTemplate.push({
+        label: t("desktop:copyImage"),
+        click: () => window.webContents.copyImageAt(params.x, params.y),
+      });
+      menuTemplate.push({ type: "separator" });
+    }
+
+    menuTemplate.push(
+      { role: "cut", enabled: params.editFlags.canCut },
+      { role: "copy", enabled: params.editFlags.canCopy },
+      { role: "paste", enabled: params.editFlags.canPaste },
+      { role: "selectAll", enabled: params.editFlags.canSelectAll },
+    );
+
+    Menu.buildFromTemplate(menuTemplate).popup({ window });
+  });
+
+  window.webContents.setWindowOpenHandler(({ url, frameName }) => {
+    const allowed = allowWindow?.({ url, frameName });
+    if (allowed) return { action: "allow", overrideBrowserWindowOptions: allowed };
+    const externalUrl = getSafeExternalUrl(url);
+    if (externalUrl) {
+      void shell.openExternal(externalUrl);
+    }
+    return { action: "deny" };
+  });
+  attachAppSubframeNavigationGuard(window.webContents);
+
+  window.on("page-title-updated", (event) => {
+    event.preventDefault();
+    window.setTitle(APP_DISPLAY_NAME);
+  });
+}
+
+let quickChatController: QuickChatController | null = null;
+
+function getQuickChatController(): QuickChatController {
+  quickChatController ??= new QuickChatController({
+    available: isQuickChatAvailable({ platform: process.platform, flavor: desktopFlavor }),
+    platform: process.platform,
+    shortcutRegistry: globalShortcut,
+    onToggle: toggleQuickChat,
+    onError: (message) => safeConsoleError(`[desktop] quick chat ${message}`),
+  });
+  return quickChatController;
+}
+
+/**
+ * Windows that show the app itself. The mini chat has no page of its own to receive menu
+ * commands: while it is focused, commands go to the app window behind it.
+ */
+function isAppWindow(window: BrowserWindow): boolean {
+  return window !== miniChatWindow;
+}
+
+function appWindows(): BrowserWindow[] {
+  return BrowserWindow.getAllWindows().filter(isAppWindow);
+}
+
+/**
+ * The mini chat needs no plan: it is there wherever the quick chat or the notch island
+ * is, which is every macOS desktop. The island itself stays pre-release and requires
+ * Synara Alto.
+ */
+function isMiniChatAvailable(): boolean {
+  return (
+    process.platform === "darwin" &&
+    (getQuickChatController().state.available || getNotchIslandController().getState().supported)
+  );
+}
+
+/** Where the next mini chat opens compact; read once when the page opens the window. */
+let pendingQuickChatBounds: Electron.Rectangle | null = null;
+/** Whether the open mini chat is compact: a new chat with no message yet. */
+let miniChatCompact = false;
+
+function liveMiniChatWindow(): BrowserWindow | null {
+  return miniChatWindow && !miniChatWindow.isDestroyed() ? miniChatWindow : null;
+}
+
+/** The main window's page, when it is there to draw the mini chat. */
+function miniChatPage(): Electron.WebContents | null {
+  const window = mainWindow;
+  if (
+    !isMiniChatAvailable() ||
+    !window ||
+    window.isDestroyed() ||
+    window.webContents.isDestroyed() ||
+    window.webContents.isLoadingMainFrame()
+  ) {
+    return null;
   }
-  return {
-    titleBarStyle: "hiddenInset",
-    // Derived from the shared chat-surface header geometry (@synara/shared/desktopChrome)
-    // so the native lights and the renderer's leading toggle/arrow controls always share
-    // the same vertical center. Tune the height/radius there, never the raw px here.
-    trafficLightPosition: getMacTrafficLightPosition(),
-  };
+  return window.webContents;
+}
+
+/**
+ * Asks the main window's page to draw this chat in the mini chat window. False when
+ * there is no loaded page to draw it, so the caller can open the chat another way.
+ */
+function openThreadInMiniChat(threadId: string): boolean {
+  const page = miniChatPage();
+  if (!page) return false;
+  pendingQuickChatBounds = null;
+  page.send(IPC.miniChat.open, { kind: "thread", threadId });
+  // An open mini chat only swaps its chat; it comes forward where it already is.
+  liveMiniChatWindow()?.show();
+  return true;
+}
+
+/**
+ * The quick chat shortcut: a new chat in the mini chat window, on the display the pointer
+ * is on, drawn by the app's own new-chat composer. Pressed again on that window while the
+ * chat is still unsent, it puts the window away. Without a page to draw it, the app
+ * comes forward instead.
+ */
+function toggleQuickChat(): void {
+  const open = liveMiniChatWindow();
+  if (open && miniChatCompact && open.isFocused()) {
+    open.close();
+    return;
+  }
+  const page = miniChatPage();
+  if (!page) {
+    ensureFocusedMainWindow();
+    return;
+  }
+  pendingQuickChatBounds = quickChatWindowBounds(
+    screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea,
+    MINI_CHAT_COMPACT_SIZE,
+  );
+  page.send(IPC.miniChat.open, { kind: "new" });
+  if (open) {
+    // Already compact: it stays where the user left it.
+    if (miniChatCompact) pendingQuickChatBounds = null;
+    open.show();
+    open.focus();
+  }
 }
 
 function createWindow(): BrowserWindow {
@@ -3896,6 +6531,28 @@ function createWindow(): BrowserWindow {
         minimumHeight: 620,
       })
     : { width: 1100, height: 780 };
+  writeDesktopLogHeader(`window translucency=${desktopWindowTranslucency ?? "opaque"}`);
+  // Never put the backend URL here: it carries the auth token and process arguments are readable by other local processes.
+  const rendererIdleMemoryReclamationEnabled =
+    process.env.SYNARA_RENDERER_IDLE_MEMORY_RECLAMATION !== "off";
+  const preloadBootConfig = Buffer.from(
+    JSON.stringify({
+      windowTranslucency: desktopWindowTranslucency ?? null,
+      betaDiagnosticsEnabled: betaDiagnostics !== null,
+      hasStorageMigrationSnapshot: FS.existsSync(
+        resolveSynaraStorageSnapshotPath(app.getPath("userData")),
+      ),
+      rendererIdleMemoryReclamationEnabled,
+    }),
+    "utf8",
+  ).toString("base64url");
+  // Scope V8 idle GC and precise heap metrics to the trusted main window via additionalArguments so guest webviews never inherit them.
+  const mainWindowAdditionalArguments = [
+    `--synara-boot-config=${preloadBootConfig}`,
+    ...(rendererIdleMemoryReclamationEnabled
+      ? ["--js-flags=--expose-gc", "--enable-precise-memory-info"]
+      : []),
+  ];
   const window = new BrowserWindow({
     ...restoredBounds,
     minWidth: 840,
@@ -3908,11 +6565,11 @@ function createWindow(): BrowserWindow {
     ...getWindowMaterialOptions(),
     webPreferences: {
       preload: Path.join(__dirname, "preload.js"),
+      additionalArguments: mainWindowAdditionalArguments,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
       webviewTag: true,
-      // Let Chromium throttle renderer timers/rAF when the window is hidden.
       backgroundThrottling: true,
     },
   });
@@ -3920,6 +6577,9 @@ function createWindow(): BrowserWindow {
   attachDesktopZoomFactorSync(window);
   attachRendererCrashRecovery(window);
   attachDesktopPhysicalZoomShortcuts(window);
+  if (betaDiagnostics) {
+    attachBetaRendererDiagnostics(window.webContents, betaDiagnostics);
+  }
 
   window.webContents.on("will-attach-webview", (event, webPreferences, params) => {
     const partition = params.partition;
@@ -3936,66 +6596,55 @@ function createWindow(): BrowserWindow {
     }
   });
 
-  window.webContents.on("context-menu", (event, params) => {
-    event.preventDefault();
-
-    const menuTemplate: MenuItemConstructorOptions[] = [];
-
-    if (params.misspelledWord) {
-      for (const suggestion of params.dictionarySuggestions.slice(0, 5)) {
-        menuTemplate.push({
-          label: suggestion,
-          click: () => window.webContents.replaceMisspelling(suggestion),
-        });
-      }
-      if (params.dictionarySuggestions.length === 0) {
-        menuTemplate.push({ label: "No suggestions", enabled: false });
-      }
-      menuTemplate.push({ type: "separator" });
-    }
-
-    if (params.mediaType === "image") {
-      menuTemplate.push({
-        label: "Copy Image",
-        click: () => window.webContents.copyImageAt(params.x, params.y),
-      });
-      menuTemplate.push({ type: "separator" });
-    }
-
-    menuTemplate.push(
-      { role: "cut", enabled: params.editFlags.canCut },
-      { role: "copy", enabled: params.editFlags.canCopy },
-      { role: "paste", enabled: params.editFlags.canPaste },
-      { role: "selectAll", enabled: params.editFlags.canSelectAll },
-    );
-
-    Menu.buildFromTemplate(menuTemplate).popup({ window });
+  attachAppPageHandlers(window, ({ url, frameName }) => {
+    // The mini chat: a blank native window the page draws a chat into.
+    return resolveMiniChatWindowOptions({
+      url,
+      frameName,
+      platform: process.platform,
+      available: isMiniChatAvailable(),
+      alreadyOpen: miniChatWindow !== null,
+      openAt: pendingQuickChatBounds,
+    });
   });
-
-  window.webContents.setWindowOpenHandler(({ url }) => {
-    const externalUrl = getSafeExternalUrl(url);
-    if (externalUrl) {
-      void shell.openExternal(externalUrl);
+  window.webContents.on("did-create-window", (child, details) => {
+    // Only the mini chat passes the handler above; anything else is closed unseen.
+    if (details.frameName !== DESKTOP_MINI_CHAT_WINDOW_NAME || miniChatWindow !== null) {
+      child.destroy();
+      return;
     }
-    return { action: "deny" };
-  });
-
-  window.on("page-title-updated", (event) => {
-    event.preventDefault();
-    window.setTitle(APP_DISPLAY_NAME);
+    miniChatWindow = child;
+    miniChatCompact = pendingQuickChatBounds !== null;
+    pendingQuickChatBounds = null;
+    attachMiniChatWindow({
+      opener: window,
+      child,
+      compact: miniChatCompact,
+      onClosed: () => {
+        if (miniChatWindow !== child) return;
+        miniChatWindow = null;
+        miniChatCompact = false;
+      },
+    });
+    // The quick chat is for typing straight away.
+    if (miniChatCompact) child.focus();
   });
   window.webContents.on("did-finish-load", () => {
     window.setTitle(APP_DISPLAY_NAME);
     emitUpdateState();
   });
   window.once("ready-to-show", () => {
-    // Preserve the original first-launch behavior, then respect the state saved
-    // by subsequent closes. Normal bounds are restored before maximizing so the
-    // native restore control returns to the user's last windowed size.
+    if (isMacUpdateShuttingDown()) {
+      updaterWindowToRestore = window;
+      return;
+    }
     if (!savedWindowState || savedWindowState.isMaximized) {
       window.maximize();
     }
     window.show();
+    if (process.platform === "win32") {
+      void applyPersistedDesktopAppIcon(window);
+    }
     emitDesktopWindowState(window);
   });
 
@@ -4003,6 +6652,17 @@ function createWindow(): BrowserWindow {
   window.on("unmaximize", () => emitDesktopWindowState(window));
   window.on("enter-full-screen", () => emitDesktopWindowState(window));
   window.on("leave-full-screen", () => emitDesktopWindowState(window));
+  if (hyprlandWindowControls) {
+    // Hyprland sends no maximize events, but every maximize toggle resizes the window.
+    let resizeTimer: ReturnType<typeof setTimeout> | undefined;
+    window.on("resize", () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(
+        () => emitDesktopWindowState(window),
+        HYPRLAND_STATE_REFRESH_DELAY_MS,
+      );
+    });
+  }
   window.on("close", (event) => {
     try {
       writeDesktopWindowState(DESKTOP_WINDOW_STATE_PATH, {
@@ -4015,6 +6675,21 @@ function createWindow(): BrowserWindow {
     }
 
     if (
+      shouldHideMainWindowOnClose({
+        platform: process.platform,
+        quitting: isQuitting,
+        shutdownComplete: desktopShutdownComplete,
+        updaterHandoffActive: isUpdaterQuitAndInstallInFlight,
+        updaterInstallPreparing: isUpdaterInstallPreparing,
+      })
+    ) {
+      event.preventDefault();
+      runningChatsQuitGuard.cancelPending();
+      hideMainWindow(window);
+      return;
+    }
+
+    if (
       shouldDeferDesktopWindowClose({
         platform: process.platform,
         shutdownComplete: desktopShutdownComplete,
@@ -4022,7 +6697,12 @@ function createWindow(): BrowserWindow {
       })
     ) {
       event.preventDefault();
-      requestGracefulAppQuit("window-close");
+      if (runningChatsQuitGuard.hasPendingAsk()) {
+        repeatPendingQuitQuestion();
+        return;
+      }
+      void confirmRunningChatsThenQuit("window-close");
+      return;
     }
   });
 
@@ -4033,7 +6713,16 @@ function createWindow(): BrowserWindow {
     void window.loadURL(desktopIdentity.entryUrl);
   }
 
+  if (process.platform === "linux" || process.platform === "win32") {
+    try {
+      void applyPersistedDesktopAppIcon(window, { reregisterTaskbarButton: false });
+    } catch (error) {
+      console.warn(`[desktop] Failed to apply startup app icon: ${formatErrorMessage(error)}`);
+    }
+  }
+
   window.on("closed", () => {
+    runningChatsQuitGuard.cancelPending();
     if (mainWindow === window) {
       mainWindow = null;
     }
@@ -4043,13 +6732,6 @@ function createWindow(): BrowserWindow {
   return window;
 }
 
-/**
- * Renderer crashes used to be entirely invisible to the main process: no listener, no
- * log line, no telemetry, and no way back — a renderer OOM kill just left the user
- * staring at a blank window. Recovery is deliberately narrow: only reasons the renderer
- * can actually come back from reload, and only a few times, because a deterministic
- * crash reloading forever is worse than one blank window.
- */
 function attachRendererCrashRecovery(window: BrowserWindow): void {
   let reloadTimer: ReturnType<typeof setTimeout> | null = null;
   const clearReloadTimer = (): void => {
@@ -4062,10 +6744,23 @@ function attachRendererCrashRecovery(window: BrowserWindow): void {
     const description = `reason=${details.reason} exitCode=${details.exitCode}`;
     writeDesktopLogHeader(`renderer process gone ${description}`);
     safeConsoleError(`[desktop] renderer process gone (${description})`);
+    // A renderer that dies hosting the quit ask can never answer it; declining would abandon the quit and show a recovery prompt on a dead UI.
+    const quitAskPending = runningChatsQuitGuard.hasPendingAsk();
+    runningChatsQuitGuard.allowPending();
+    if (!isQuitting && ["crashed", "oom", "abnormal-exit"].includes(details.reason)) {
+      productAnalytics.track({ event: "app.crash", outcome: "failed" });
+      productAnalytics.trackReliability({ code: "app.renderer_crashed" });
+    }
+    if (!isQuitting && details.reason !== "clean-exit")
+      trackBetaDiagnostics("app.renderer-crash", {
+        kind: "crash",
+        processType: "renderer",
+        reason: details.reason,
+      });
 
     const response = rendererCrashPolicy.respondToCrash({
       reason: details.reason,
-      quitting: isQuitting,
+      quitting: isQuitting || quitAskPending,
       nowMs: Date.now(),
     });
 
@@ -4092,9 +6787,6 @@ function attachRendererCrashRecovery(window: BrowserWindow): void {
     }
   });
 
-  // A hung renderer is not a crash — Chromium keeps the process alive — so it never
-  // reaches the listener above. Logging both edges makes a freeze that the user
-  // reports as "the app died" distinguishable from an actual crash in the same log.
   window.webContents.on("unresponsive", () => {
     writeDesktopLogHeader("renderer unresponsive");
   });
@@ -4102,13 +6794,13 @@ function attachRendererCrashRecovery(window: BrowserWindow): void {
     writeDesktopLogHeader("renderer responsive");
   });
 
+  window.webContents.on("did-start-loading", () => {
+    runningChatsQuitGuard.cancelPending();
+  });
+
   window.on("closed", clearReloadTimer);
 }
 
-/**
- * Replaces the blank window with a blocking, actionable one once automatic recovery
- * stops (or was never allowed for this crash reason).
- */
 function presentRendererCrashRecovery(
   window: BrowserWindow,
   reason: string,
@@ -4118,24 +6810,24 @@ function presentRendererCrashRecovery(
 
   const message =
     response.cause === "reload-budget-exhausted"
-      ? `Synara's window crashed ${response.crashes} times in a row.`
-      : "Synara's window stopped unexpectedly.";
+      ? t("desktop:synaraSWindowCrashedTimesInARow", { value0: response.crashes })
+      : t("desktop:synaraSWindowStoppedUnexpectedly");
   const detail = [
-    `The window's renderer process exited (${reason}).`,
+    t("desktop:theWindowSRendererProcessExited", { reason }),
     response.cause === "reload-budget-exhausted"
-      ? "Synara paused automatic reloads so a repeating crash can't keep reloading in the background."
-      : "This exit reason repeats on reload, so Synara did not retry automatically.",
-    `Log file:\n${Path.join(LOG_DIR, DESKTOP_LOG_FILE_NAME)}`,
+      ? t("desktop:synaraPausedAutomaticReloadsSoARepeatingCrashCan")
+      : t("desktop:thisExitReasonRepeatsOnReloadSoSynaraDid"),
+    t("desktop:logFile", { value0: Path.join(LOG_DIR, DESKTOP_LOG_FILE_NAME) }),
   ].join("\n\n");
 
   const task = (async () => {
     for (;;) {
       const result = await dialog.showMessageBox({
         type: "error",
-        title: "Synara's window stopped",
+        title: t("desktop:synaraSWindowStopped"),
         message,
         detail,
-        buttons: ["Reload", "Open logs", "Quit"],
+        buttons: [t("desktop:panel_reload"), t("desktop:openLogs"), t("desktop:quit3")],
         defaultId: 0,
         cancelId: 2,
         noLink: true,
@@ -4147,7 +6839,6 @@ function presentRendererCrashRecovery(
       }
 
       if (result.response === 0) {
-        // A user-driven reload is a fresh start, not a continuation of the streak.
         rendererCrashPolicy.reset();
         if (!window.isDestroyed()) {
           window.webContents.reload();
@@ -4177,8 +6868,7 @@ function configureMediaPermissions(): void {
       trustedRequester: trustedMainRenderer,
     },
     {
-      // Browser pages are untrusted web origins. They must never inherit the
-      // microphone grant used by Synara's own voice-composer renderer.
+      // Browser pages are untrusted web origins and must never inherit the microphone grant of Synara's voice-composer renderer.
       targetSession: session.fromPartition(BROWSER_SESSION_PARTITION),
       trustedRequester: () => null,
     },
@@ -4188,6 +6878,7 @@ function configureMediaPermissions(): void {
     if (!targetSession) continue;
 
     targetSession.setPermissionCheckHandler((webContents, permission, origin, details) => {
+      if (isClipboardWritePermission(webContents, permission, details, origin)) return true;
       if (
         permission !== "media" ||
         !isTrustedMediaPermissionRequest(webContents, trustedRequester(), details, origin)
@@ -4201,6 +6892,10 @@ function configureMediaPermissions(): void {
     });
 
     targetSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+      if (isClipboardWritePermission(webContents, permission, details)) {
+        callback(true);
+        return;
+      }
       if (
         permission !== "media" ||
         !isTrustedMediaPermissionRequest(webContents, trustedRequester(), details)
@@ -4227,14 +6922,19 @@ function configureMediaPermissions(): void {
   }
 }
 
-// Override Electron's userData path before the `ready` event so that
-// Chromium session data uses a filesystem-friendly directory name.
-// Must be called synchronously at the top level — before `app.whenReady()`.
 if (hasSingleInstanceLock) {
   repairBrowserProfileBeforeElectronReady(userDataPath);
 }
 
 configureAppIdentity();
+configureDesktopElectronNetwork(app.commandLine, app.isReady());
+
+const browserEngineFeatures = new Set([
+  ...app.commandLine.getSwitchValue("enable-features").split(",").filter(Boolean),
+  "WebMCPTesting",
+  "DevToolsWebMCPSupport",
+]);
+app.commandLine.appendSwitch("enable-features", [...browserEngineFeatures].join(","));
 
 if (!hasSingleInstanceLock) {
   app.quit();
@@ -4244,59 +6944,250 @@ if (!hasSingleInstanceLock) {
   });
 }
 
-async function bootstrap(): Promise<void> {
-  writeDesktopLogHeader("bootstrap start");
-  // Ahead of the recovery gate on purpose. A startup that blocks below returns
-  // early, and every path that could ship the fix for whatever blocked it lives
-  // after that return: an install wedged on a bad migration would be unable to
-  // update out of it, which is exactly how 0.6.0 stranded its users. The
-  // updater touches no database state, so configuring it first is safe.
-  configureAutoUpdater();
-
-  const migrationRecoveryOutcome = await handleDesktopMigrationRecovery();
-  if (migrationRecoveryOutcome !== "continue") {
-    return;
-  }
-
-  backendAuthToken = Crypto.randomBytes(24).toString("hex");
-  await reserveBackendEndpoint("bootstrap");
-
-  registerIpcHandlers();
-  writeDesktopLogHeader("bootstrap ipc handlers registered");
+async function runBrowserSessionOperation(
+  restore: BrowserSessionRestore,
+  operation: "initialize" | "shutdown",
+  timeoutMs: number,
+): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
   try {
-    await ensureBrowserHostPipeServer();
-  } catch (error) {
-    console.warn("[Synara browser] Failed to start browser host pipe", error);
+    await Promise.race([
+      restore[operation](),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          restore.dispose();
+          reject(new Error("Browser session operation timed out."));
+        }, timeoutMs);
+      }),
+    ]);
+  } catch {
+    console.warn(
+      operation === "initialize"
+        ? "[Synara browser] Secure session restoration did not complete."
+        : "[Synara browser] Could not save session cookies for the next launch.",
+    );
+  } finally {
+    clearTimeout(timer);
   }
-  startBackend();
-  writeDesktopLogHeader("bootstrap backend start requested");
+}
 
-  if (isDevelopment) {
-    void waitForBackendWindowReady(backendHttpUrl)
-      .then((source) => {
-        writeDesktopLogHeader(`bootstrap backend ready source=${source}`);
-        if (!mainWindow) {
-          mainWindow = createWindow();
-          writeDesktopLogHeader("bootstrap main window created");
-        }
-      })
-      .catch((error) => {
-        if (isBackendReadinessAborted(error)) {
-          return;
-        }
-        writeDesktopLogHeader(
-          `bootstrap backend readiness warning message=${formatErrorMessage(error)}`,
-        );
-        console.warn("[desktop] backend readiness check timed out during dev bootstrap", error);
-        if (!mainWindow) {
-          mainWindow = createWindow();
-          writeDesktopLogHeader("bootstrap main window created after readiness warning");
-        }
-      });
+let deferredStartupWorkStarted = false;
+
+function scheduleDeferredDesktopStartupWork(): void {
+  if (deferredStartupWorkStarted || isQuitting) return;
+  const window = mainWindow;
+  if (!window || window.isDestroyed() || window.isVisible()) {
+    setImmediate(startDeferredDesktopStartupWork);
     return;
   }
+  const fallback = setTimeout(startDeferredDesktopStartupWork, 1500);
+  fallback.unref();
+  window.once("ready-to-show", () => {
+    clearTimeout(fallback);
+    setImmediate(startDeferredDesktopStartupWork);
+  });
+}
 
+function startDeferredDesktopStartupWork(): void {
+  if (deferredStartupWorkStarted || isQuitting) {
+    return;
+  }
+  deferredStartupWorkStarted = true;
+
+  startDesktopShellSetup();
+  getKeepAwakeController();
+  app.once("will-quit", () => {
+    keepAwakeController?.dispose();
+    keepAwakeController = undefined;
+  });
+  void pruneBackendCompileCaches(backendCompileCacheDir());
+  if (process.platform === "darwin" || process.platform === "linux") {
+    void sweepOrphanedCuaDriversInBackground();
+  }
+}
+
+let desktopShellSetupStarted = false;
+
+function startDesktopShellSetup(): void {
+  if (desktopShellSetupStarted || isQuitting) {
+    return;
+  }
+  desktopShellSetupStarted = true;
+
+  configureApplicationMenu();
+  configureAboutPanel();
+  if (process.platform === "win32") {
+    try {
+      ensureWindowsShellAppUserModelHelper(Path.join(STATE_DIR, "taskbar-icons"));
+    } catch (error) {
+      console.warn(
+        `[desktop] Failed to prepare Windows shell icon helper: ${formatErrorMessage(error)}`,
+      );
+    }
+  }
+  syncLinuxAppImageIntegration();
+  applyInitialMacDockIcon();
+  registerMacAppearanceIconSync();
+  refreshMacIconCacheOnVersionChange();
+  startBundleSwapWatcher();
+
+  void ensureDesktopHttpRuntime()
+    .then(() => {
+      if (isQuitting) return;
+      productAnalytics.start();
+      productAnalytics.track({ event: "app.open", outcome: "succeeded" });
+      if (betaDiagnostics) {
+        betaDiagnostics.start();
+        const previousLaunchVersion = parseLastLaunchVersion(readLaunchVersionRecordContents());
+        trackBetaDiagnostics("app.start", {
+          kind: "lifecycle",
+          osVersion: process.getSystemVersion(),
+          locale: app.getLocale(),
+        });
+        if (previousLaunchVersion !== null && previousLaunchVersion !== app.getVersion()) {
+          trackBetaDiagnostics("update.installed", {
+            kind: "update",
+            outcome: "ok",
+            targetVersion: app.getVersion(),
+          });
+        }
+      }
+      return ensureAutoUpdaterConfigured();
+    })
+    .catch((error) => {
+      console.warn(
+        `[desktop] Deferred startup initialization warning: ${formatErrorMessage(error)}`,
+      );
+    });
+}
+
+let earlyBackendPreparedPromise: Promise<void> | null = null;
+let wireEarlyBrowserToolsReady: ((ready: Promise<void>) => void) | null = null;
+
+function canStartBackendBeforeAppReady(): boolean {
+  if (process.platform === "linux" || isDesktopMigrationRecoveryPending()) {
+    return false;
+  }
+  try {
+    return (
+      inspectDesktopMigrationRuntimeIdentity({
+        appRoot: resolveAppRoot(),
+        isPackaged: app.isPackaged,
+        embeddedDigest: embeddedDesktopMigrationRuntimeSourceDigest(),
+      }) === null
+    );
+  } catch {
+    return false;
+  }
+}
+
+function startEarlyBackendIfEligible(): void {
+  if (!canStartBackendBeforeAppReady()) {
+    return;
+  }
+  const deferredBrowserToolsReady = new Promise<void>((resolve) => {
+    wireEarlyBrowserToolsReady = (readyPromise) => {
+      readyPromise.then(resolve, () => undefined);
+    };
+  });
+  backendAuthToken = Crypto.randomBytes(24).toString("hex");
+  desktopStartupBlockedForDatabaseRestore = false;
+  earlyBackendPreparedPromise = Promise.all([
+    reserveBackendEndpoint("early-bootstrap"),
+    ensureBrowserHostPipeServer(deferredBrowserToolsReady).catch((error) => {
+      console.warn("[Synara browser] Failed to start browser host pipe", error);
+    }),
+    startCuaHost({ deferLifecycle: true }),
+  ])
+    .then(() => {
+      writeDesktopLogHeader("early-bootstrap backend start requested");
+      startBackend();
+    })
+    .catch((error) => {
+      if (error instanceof BundleChangedDuringStartupError) {
+        return;
+      }
+      throw error;
+    });
+  earlyBackendPreparedPromise.catch(() => undefined);
+}
+
+async function bootstrap(browserNetworkGuardReady: Promise<void>): Promise<void> {
+  writeDesktopLogHeader("bootstrap start");
+  const earlyBackendStart = earlyBackendPreparedPromise;
+
+  if (earlyBackendStart === null) {
+    if (!(await requireCurrentDesktopMigrationBundle())) {
+      return;
+    }
+
+    const migrationRecoveryOutcome = await handleDesktopMigrationRecovery();
+    if (migrationRecoveryOutcome !== "continue") {
+      return;
+    }
+
+    backendAuthToken = Crypto.randomBytes(24).toString("hex");
+  }
+
+  browserSessionRestore = new BrowserSessionRestore(
+    Path.join(BASE_DIR, "browser-session-restore"),
+    createCookieSessionBackend(BROWSER_SESSION_PARTITION),
+    browserOsKeyStore,
+  );
+  app.once("will-quit", () => browserSessionRestore?.dispose());
+  const browserSessionRestored = runBrowserSessionOperation(
+    browserSessionRestore,
+    "initialize",
+    BROWSER_SESSION_RESTORE_TIMEOUT_MS,
+  );
+  const browserToolsReady = browserNetworkGuardReady.then(
+    () => browserSessionRestored,
+    () => new Promise<void>(() => undefined),
+  );
+  if (wireEarlyBrowserToolsReady) {
+    const wire = wireEarlyBrowserToolsReady;
+    wireEarlyBrowserToolsReady = null;
+    wire(browserToolsReady);
+  }
+
+  if (earlyBackendStart !== null) {
+    await earlyBackendStart;
+    attachDeferredCuaHostLifecycle();
+  } else {
+    await Promise.all([
+      reserveBackendEndpoint("bootstrap"),
+      ensureBrowserHostPipeServer(browserToolsReady).catch((error) => {
+        console.warn("[Synara browser] Failed to start browser host pipe", error);
+      }),
+      startCuaHost(),
+    ]);
+  }
+
+  if (isQuitting || desktopStartupBlockedForDatabaseRestore) return;
+  if (!backendProcess) {
+    startBackend();
+    writeDesktopLogHeader("bootstrap backend start requested");
+  }
+
+  configureMediaPermissions();
+  initializeDesktopAppSnap();
+  registerIpcHandlers(() => browserToolsReady);
+  // Start the saved notch island at launch (macOS Beta only; inert elsewhere).
+  getNotchIslandController();
+  const disposeRemoteResources = registerRemoteResourceBroker({
+    trustedRenderer: () =>
+      mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null,
+    trustedOrigin: () =>
+      isDevelopment ? process.env.VITE_DEV_SERVER_URL! : desktopIdentity.entryUrl,
+    backendWsUrl: () =>
+      normalizeDesktopWsUrl(backendWsUrl) ?? resolveDesktopWsUrlFromEnv(process.env),
+  });
+  app.once("will-quit", disposeRemoteResources);
+  writeDesktopLogHeader("bootstrap ipc handlers registered");
+
+  desktopWindowIpcReady = true;
   ensureInitialBackendWindowOpen(backendHttpUrl);
+  scheduleDeferredDesktopStartupWork();
 }
 
 app.on("before-quit", (event) => {
@@ -4322,8 +7213,6 @@ app.on("before-quit", (event) => {
         new Date().toISOString(),
         failedHandoff,
       );
-      startBackend();
-      scheduleUpdatePoll();
       setUpdateState({
         ...reduceDesktopUpdateStateOnInstallFailure(
           updateState,
@@ -4334,34 +7223,42 @@ app.on("before-quit", (event) => {
       console.error(
         `[desktop-updater] Refused mismatched install handoff during quit: ${formatErrorMessage(error)}`,
       );
+      recoverDesktopAfterUpdaterInstallFailure();
       return;
+    }
+    if (deferredDesktopQuitIntent.observeUpdaterQuitAttempt()) {
+      writeDesktopLogHeader("deferred quit preserved through updater quit-and-install attempt");
     }
     writeDesktopLogHeader("before-quit allowing updater quit-and-install");
     return;
   }
 
   if (isUpdaterInstallPreparing) {
-    // Keep user/system quits from preempting the pending updater install with a plain app.quit().
-    writeDesktopLogHeader("before-quit waiting for updater quit-and-install");
+    deferDesktopQuitUntilUpdaterSettles("before-quit");
     event.preventDefault();
     return;
   }
 
+  if (runningChatsQuitGuard.hasPendingAsk()) {
+    event.preventDefault();
+    repeatPendingQuitQuestion();
+    return;
+  }
+
   event.preventDefault();
-  requestGracefulAppQuit("before-quit");
+  void confirmRunningChatsThenQuit("before-quit");
 });
 
 if (hasSingleInstanceLock) {
+  startEarlyBackendIfEligible();
   app
     .whenReady()
-    .then(() => {
-      writeDesktopLogHeader("app ready");
-      configureAppIdentity();
-      applyLegacyMacDockIcon();
-      refreshMacIconCacheOnVersionChange();
-      configureMediaPermissions();
-      initializeDesktopAppSnap();
-      configureApplicationMenu();
+    .then(async () => {
+      const browserNetworkGuardReady = getBetterwrightNetworkGuard(
+        session.fromPartition(BROWSER_SESSION_PARTITION),
+      ).initialize();
+      browserNetworkGuardReady.catch(() => undefined);
+
       try {
         registerDesktopProtocol();
       } catch (error) {
@@ -4371,44 +7268,47 @@ if (hasSingleInstanceLock) {
         }
         throw error;
       }
-      startBundleSwapWatcher();
-      void bootstrap().catch((error) => {
+
+      void bootstrap(browserNetworkGuardReady).catch((error) => {
         handleFatalStartupError("bootstrap", error);
+      });
+      await browserNetworkGuardReady;
+      writeDesktopLogHeader("app ready");
+      productAnalytics.track({
+        event: "performance.startup",
+        outcome: "succeeded",
+        durationMs: Math.min(
+          86_400_000,
+          Math.round(performance.now() - PRODUCT_ANALYTICS_STARTUP_AT),
+        ),
       });
 
       app.on("browser-window-blur", () => {
         markDesktopAppBackgrounded();
       });
 
+      if (betaDiagnostics) {
+        app.on("child-process-gone", (_event, details) => {
+          if (isQuitting || details.reason === "clean-exit") return;
+          trackBetaDiagnostics("app.child-process-crash", {
+            kind: "crash",
+            processType: details.type,
+            reason: details.reason,
+          });
+        });
+      }
+
       app.on("browser-window-focus", () => {
         handleDesktopAppForegrounded();
       });
 
       app.on("activate", () => {
-        if (desktopStartupBlockedForMigrationRecovery || isQuitting) {
+        if (desktopStartupBlockedForDatabaseRestore || isQuitting) {
           return;
         }
         handleDesktopAppForegrounded();
-        if (BrowserWindow.getAllWindows().length === 0) {
-          if (!isDevelopment) {
-            ensureInitialBackendWindowOpen(backendHttpUrl);
-            return;
-          }
-          void waitForBackendWindowReady(backendHttpUrl)
-            .catch((error) => {
-              if (isBackendReadinessAborted(error)) {
-                return;
-              }
-              console.warn(
-                "[desktop] backend readiness check timed out during dev activate",
-                error,
-              );
-            })
-            .finally(() => {
-              if (!mainWindow) {
-                mainWindow = createWindow();
-              }
-            });
+        if (appWindows().length === 0) {
+          ensureInitialBackendWindowOpen(backendHttpUrl);
           return;
         }
         focusMainWindow();
@@ -4419,10 +7319,6 @@ if (hasSingleInstanceLock) {
     });
 }
 
-// GPU, utility, and pepper process failures never reach the window's renderer listener,
-// so without this they are invisible too. Chromium respawns these itself — the value is
-// the log line that explains a sudden loss of GPU acceleration or a dead audio/network
-// service. Clean exits are routine teardown, so they stay out of the log.
 app.on("child-process-gone", (_event, details) => {
   if (details.reason === "clean-exit") return;
   const attributes = [
@@ -4452,15 +7348,9 @@ if (process.platform !== "win32") {
     requestGracefulAppQuit("EPIPE");
   });
 
-  process.on("SIGINT", () => {
+  installShutdownSignalHandlers(app.whenReady(), (signal) => {
     if (desktopShutdownPromise) return;
-    writeDesktopLogHeader("SIGINT received");
-    requestGracefulAppQuit("SIGINT");
-  });
-
-  process.on("SIGTERM", () => {
-    if (desktopShutdownPromise) return;
-    writeDesktopLogHeader("SIGTERM received");
-    requestGracefulAppQuit("SIGTERM");
+    writeDesktopLogHeader(`${signal} received`);
+    requestGracefulAppQuit(signal);
   });
 }

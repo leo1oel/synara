@@ -1,14 +1,7 @@
-// FILE: EnvironmentEditorSection.tsx
-// Purpose: "Editor" section of the Environment panel — the in-app Editor view as the
-//          default first row, followed by the "Open in <editor>" external-launcher picker
-//          (same skin as Commit and Push / env pickers). The menu lists every installed
-//          editor (same entries as the header OpenInPicker).
-// Layer: Environment panel section
-
 import type { EditorId, ResolvedKeybindingsConfig } from "@synara/contracts";
 
 import { useEditorLaunchers } from "~/hooks/useEditorLaunchers";
-import { LayoutSidebarIcon } from "~/lib/icons";
+import { EditorViewIcon } from "~/lib/icons";
 
 import { ComposerPickerMenuPopup } from "../ComposerPickerMenuPopup";
 import { Menu, MenuRadioGroup, MenuRadioItem, MenuShortcut, MenuTrigger } from "../../ui/menu";
@@ -20,6 +13,7 @@ import {
   EnvironmentLabeledSection,
   EnvironmentRowChevron,
 } from "./EnvironmentRow";
+import { useTranslation } from "~/i18n";
 
 export function EnvironmentEditorSection({
   keybindings,
@@ -30,24 +24,17 @@ export function EnvironmentEditorSection({
   keybindings: ResolvedKeybindingsConfig;
   availableEditors: ReadonlyArray<EditorId>;
   openInTarget: string | null;
-  /** Open the in-app editor workspace view; omitted on surfaces that can't host it. */
   onOpenEditorView?: () => void;
 }) {
-  const {
-    options,
-    preferredEditor,
-    primaryOption,
-    openFavoriteShortcutLabel,
-    setDefaultEditor,
-    openInEditor,
-  } = useEditorLaunchers({
-    keybindings,
-    availableEditors,
-    openInTarget,
-  });
+  const { t } = useTranslation();
 
-  // Render the section whenever there is at least one entry to show — the in-app
-  // editor view, an external editor, or both.
+  const { options, preferredEditor, primaryOption, openFavoriteShortcutLabel, openInEditor } =
+    useEditorLaunchers({
+      keybindings,
+      availableEditors,
+      openInTarget,
+    });
+
   if (options.length === 0 && !onOpenEditorView) {
     return null;
   }
@@ -56,11 +43,11 @@ export function EnvironmentEditorSection({
   const ActiveIcon = activeOption?.Icon;
 
   return (
-    <EnvironmentLabeledSection label="Editor">
+    <EnvironmentLabeledSection label={t("chat:general_editor")}>
       {onOpenEditorView ? (
         <EnvironmentRow
-          icon={<LayoutSidebarIcon aria-hidden className={ENVIRONMENT_ROW_ICON_CLASS_NAME} />}
-          label="Editor view"
+          icon={<EditorViewIcon aria-hidden className={ENVIRONMENT_ROW_ICON_CLASS_NAME} />}
+          label={t("chat:environment_editorView")}
           onClick={onOpenEditorView}
         />
       ) : null}
@@ -76,15 +63,16 @@ export function EnvironmentEditorSection({
                   <ActiveIcon aria-hidden className={ENVIRONMENT_ROW_ICON_CLASS_NAME} />
                 ) : null
               }
-              label={activeOption ? `Open in ${activeOption.label}` : "Open in editor"}
+              label={
+                activeOption
+                  ? t("chat:openIn", { value0: activeOption.label })
+                  : t("chat:environment_openInEditorDefault")
+              }
               trailing={<EnvironmentRowChevron />}
             />
           </MenuTrigger>
           <ComposerPickerMenuPopup align="start" side="bottom" className="w-44 min-w-44">
-            <MenuRadioGroup
-              value={preferredEditor ?? ""}
-              onValueChange={(value) => setDefaultEditor(value as EditorId)}
-            >
+            <MenuRadioGroup value={preferredEditor ?? ""}>
               {options.map(({ label, Icon, value }) => (
                 <MenuRadioItem
                   key={value}

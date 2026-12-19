@@ -1,0 +1,37 @@
+name: Restore verified portable build
+description: Import JavaScript outputs from this exact workflow candidate
+inputs:
+  source-commit:
+    required: true
+    description: Exact checked-out candidate
+  artifact-id:
+    required: false
+    default: ""
+    description: >-
+      The portable-build artifact ID packaging resolved without `needs`, so every
+      leg of one attempt imports the same upload. Jobs that `need` build_portable
+      omit it and download by name.
+runs:
+  using: composite
+  steps:
+    - if: inputs.artifact-id == ''
+      uses: actions/download-artifact@v8
+      with:
+        name: portable-build
+        path: ${{ runner.temp }}/portable-build
+    - if: inputs.artifact-id != ''
+      uses: actions/download-artifact@v8
+      with:
+        artifact-ids: ${{ inputs.artifact-id }}
+        github-token: ${{ github.token }}
+        repository: ${{ github.repository }}
+        run-id: ${{ github.run_id }}
+        path: ${{ runner.temp }}/portable-build
+    - name: Verify and import portable output
+      shell: bash
+      env:
+        SOURCE_COMMIT: ${{ inputs.source-commit }}
+      run: |
+        set -euo pipefail
+        node scripts/import-portable-build.ts "$RUNNER_TEMP/portable-build" "$SOURCE_COMMIT"
+        echo "SYNARA_PORTABLE_BUILD_MANIFEST=$RUNNER_TEMP/portable-build/manifest.json" >> "$GITHUB_ENV"

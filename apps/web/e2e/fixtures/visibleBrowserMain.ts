@@ -1,6 +1,7 @@
 import * as path from "node:path";
 
-import { app, BrowserWindow, ipcMain } from "electron";
+import { app, BrowserWindow, ipcMain, session } from "electron";
+import { isClipboardWritePermission } from "../../../desktop/src/clipboardPermissions";
 import type { BrowserAnnotationEvent, ThreadBrowserState, ThreadId } from "@synara/contracts";
 
 import {
@@ -30,12 +31,17 @@ let mainWindow: BrowserWindow | null = null;
 let latestState: ThreadBrowserState | null = null;
 let shellReady = false;
 let panelRevealEnabled = true;
+let previewEnabled = false;
+let pageZoomFactor = 1;
+let surface: "native" | "renderer" = "native";
 const annotationEvents: BrowserAnnotationEvent[] = [];
 const rendererLifecycleHide = createBrowserPanelHideScheduler();
 function setPanelVisible(visible: boolean): void {
   browserManager.setPanelBounds({
     threadId,
-    surface: "native",
+    surface,
+    preview: previewEnabled,
+    pageZoomFactor,
     bounds: visible ? { x: 0, y: 34, width: 1_000, height: 726 } : null,
   });
   if (!visible) {
@@ -61,6 +67,10 @@ ipcMain.on("synara-e2e:shell-ready", () => {
   pushState();
 });
 
+ipcMain.on(BROWSER_IPC_CHANNELS.webMcpCompatibilityPolicy, (event) => {
+  event.returnValue = browserManager.isWebMcpCompatibilityAllowed(event.sender.id);
+});
+
 ipcMain.handle(
   "synara-e2e:attach-webview",
   (event, input: { readonly tabId: string; readonly webContentsId: number }) =>
@@ -79,9 +89,6 @@ const pipeServer = new BrowserUsePipeServer(browserManager, {
   capability,
   requestOpenPanel: (requestedThreadId) => {
     if (requestedThreadId !== threadId) throw new Error("Unexpected E2E thread scope.");
-    // Exercise React development's setup/cleanup/setup sequence against the
-    // real desktop human-control boundary. The remount must cancel the passive
-    // cleanup before it can masquerade as a user takeover.
     rendererLifecycleHide.schedule(threadId, () => browserManager.hide({ threadId }));
     rendererLifecycleHide.cancel(threadId);
     if (panelRevealEnabled) setPanelVisible(true);
@@ -96,12 +103,31 @@ Object.assign(globalThis, {
     pipePath,
     setPanelRevealEnabled(enabled: boolean) {
       panelRevealEnabled = enabled;
-      setPanelVisible(enabled);
+      if (!enabled || latestState?.activeTabId) setPanelVisible(enabled);
+    },
+    setPreviewEnabled(enabled: boolean) {
+      previewEnabled = enabled;
+      setPanelVisible(true);
+    },
+    setPageZoomFactor(value: number) {
+      pageZoomFactor = value;
+      setPanelVisible(true);
+    },
+    setSurface(value: "native" | "renderer") {
+      surface = value;
+      setPanelVisible(true);
     },
   },
 });
 
 app.whenReady().then(async () => {
+  const browserSession = session.fromPartition(BROWSER_SESSION_PARTITION);
+  browserSession.setPermissionCheckHandler((contents, permission, origin, details) =>
+    isClipboardWritePermission(contents, permission, details, origin),
+  );
+  browserSession.setPermissionRequestHandler((contents, permission, callback, details) =>
+    callback(isClipboardWritePermission(contents, permission, details)),
+  );
   mainWindow = new BrowserWindow({
     width: 1_000,
     height: 760,

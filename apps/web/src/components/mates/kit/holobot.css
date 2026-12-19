@@ -1,0 +1,586 @@
+/* The HoloBot UI kit's tokens and component styles (ported from HoloBot's
+   packages/ui), adapted to Synara: colors, borders, radii, focus and type come from
+   Synara's theme (`--foreground`, `--border`, `--ring`, `--radius-*`, the font size
+   chosen in Settings), used directly; a `--hb-*` token exists only where the kit has
+   its own value (spacing, sizes, washes, bubbles, tones, motion). Buttons, icon
+   buttons, text fields and dialogs are Synara's primitives (controls.tsx, Dialog.tsx);
+   this file keeps their SynMate motion. Everything is scoped to `.hb`: the Mates page,
+   its sidebar panel, dialogs and menus carry it. */
+
+.hb {
+  --hb-card: var(--card);
+  --hb-card-hover: color-mix(in srgb, var(--foreground) 7%, var(--background));
+  --hb-btn-wash: color-mix(in srgb, var(--foreground) 6%, transparent);
+  --hb-btn-wash-hover: color-mix(in srgb, var(--foreground) 10%, transparent);
+  --hb-danger-wash: color-mix(in srgb, var(--destructive) 10%, transparent);
+  --hb-danger-wash-hover: color-mix(in srgb, var(--destructive) 16%, transparent);
+  --hb-user-bubble: color-mix(in srgb, var(--foreground) 16%, transparent);
+  --hb-on-user-bubble: var(--foreground);
+  --hb-mate-bubble: color-mix(in srgb, var(--foreground) 8%, transparent);
+  --hb-hairline: 1px;
+  --hb-border: var(--border);
+  --hb-border-strong: color-mix(in srgb, var(--foreground) 16%, transparent);
+  --hb-soft-text: color-mix(in srgb, var(--foreground) 82%, var(--background));
+
+  /* Tinted text mixes the tone with the foreground so amber stays readable on a light surface (about 5:1). */
+  --hb-tone-active-fill: color-mix(in srgb, var(--project-blue) 16%, transparent);
+  --hb-tone-active-text: color-mix(in srgb, var(--project-blue) 80%, var(--foreground));
+  --hb-tone-attention-text: color-mix(in srgb, var(--warning) 62%, var(--foreground));
+  --hb-tone-good-text: color-mix(in srgb, var(--success) 78%, var(--foreground));
+  --hb-tone-bad-text: color-mix(in srgb, var(--destructive) 85%, var(--foreground));
+
+  --hb-gutter: 16px;
+  --hb-gutter-lg: 24px;
+  --hb-gap: 12px;
+  --hb-gap-sm: 6px;
+  --hb-gap-xs: 2px;
+  --hb-chip-pad: 10px;
+  /* The chat bubble's padding plus its 1px border (chatTypography.ts), for bubble-shaped pieces that are not chat bubbles. */
+  --hb-bubble-pad: calc(0.625rem + 1px);
+  --hb-bubble-pad-x: calc(0.875rem + 1px);
+
+  --hb-control: 32px;
+  --hb-control-sm: 28px;
+  --hb-control-xs: 24px;
+  --hb-bar: 48px;
+  --hb-badge: 18px;
+  --hb-dot: 8px;
+  --hb-dot-sm: 6px;
+  --hb-mark: 22px;
+  --hb-row: 52px;
+
+  --hb-avatar-tile: 62px;
+  --hb-avatar-row: 44px;
+  --hb-avatar-md: 40px;
+  --hb-avatar-pill: 22px;
+  --hb-avatar-card: 18px;
+
+  --hb-radius-md: calc(var(--radius) * 1.2);
+  --hb-pill: 999px;
+
+  --hb-line: calc(var(--app-font-size-chat) * 1.5);
+  --hb-weight-medium: 500;
+  --hb-weight-semibold: 600;
+
+  --hb-sessions: 380px;
+  --hb-thread-min: 440px;
+  --hb-choice: 460px;
+
+  --hb-fade: 28px;
+  --hb-edge-blur: 6px;
+
+  --hb-disabled-opacity: 0.64;
+
+  --hb-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --hb-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --hb-arrive: 260ms;
+  --hb-arrive-quick: 220ms;
+  --hb-in: 150ms;
+  --hb-out: 120ms;
+  --hb-press: 90ms;
+
+  --hb-scrim: color-mix(in srgb, var(--color-black) 20%, transparent);
+  --hb-shadow-dialog:
+    0 24px 64px color-mix(in srgb, var(--color-black) 16%, transparent),
+    0 0 0 0.5px color-mix(in srgb, var(--color-black) 8%, transparent);
+  --hb-shadow-menu:
+    0 12px 32px color-mix(in srgb, var(--color-black) 12%, transparent),
+    0 0 0 0.5px color-mix(in srgb, var(--color-black) 6%, transparent);
+  --hb-shadow-float: 0 4px 16px color-mix(in srgb, var(--color-black) 6%, transparent);
+  --hb-z-raised: 1;
+  --hb-z-strip: 2;
+
+  font-family: var(--font-ui-family);
+}
+
+.dark .hb,
+.dark.hb {
+  --hb-card: color-mix(in srgb, var(--foreground) 6%, var(--background));
+  --hb-card-hover: color-mix(in srgb, var(--foreground) 10%, var(--background));
+  --hb-border-strong: color-mix(in srgb, var(--foreground) 20%, transparent);
+  --hb-soft-text: color-mix(in srgb, var(--foreground) 80%, var(--background));
+  --hb-scrim: color-mix(in srgb, var(--color-black) 45%, transparent);
+  --hb-shadow-dialog: 0 24px 64px color-mix(in srgb, var(--color-black) 55%, transparent);
+  --hb-shadow-menu: 0 12px 32px color-mix(in srgb, var(--color-black) 50%, transparent);
+  --hb-shadow-float: 0 4px 16px color-mix(in srgb, var(--color-black) 35%, transparent);
+}
+
+.hb [data-tone="muted"] {
+  --hb-tone-text: var(--muted-foreground);
+}
+.hb [data-tone="active"] {
+  --hb-tone-text: var(--hb-tone-active-text);
+}
+.hb [data-tone="attention"] {
+  --hb-tone-text: var(--hb-tone-attention-text);
+  --hb-tone-dot: var(--warning);
+}
+.hb [data-tone="good"] {
+  --hb-tone-text: var(--hb-tone-good-text);
+}
+.hb [data-tone="bad"] {
+  --hb-tone-text: var(--hb-tone-bad-text);
+}
+
+/* A face also renders outside `.hb` (Settings, Mates), where the kit's tokens are unset, so each size keeps its fallback. */
+.hb-mascot {
+  flex-shrink: 0;
+  display: block;
+}
+.hb-mascot--tile {
+  width: var(--hb-avatar-tile, 62px);
+  height: var(--hb-avatar-tile, 62px);
+}
+.hb-mascot--row {
+  width: var(--hb-avatar-row, 44px);
+  height: var(--hb-avatar-row, 44px);
+}
+.hb-mascot--pill {
+  width: var(--hb-avatar-pill, 22px);
+  height: var(--hb-avatar-pill, 22px);
+}
+.hb-mascot--card {
+  width: var(--hb-avatar-card, 18px);
+  height: var(--hb-avatar-card, 18px);
+}
+.hb-mate {
+  position: relative;
+  --hb-mate-eye: var(--hb-paper);
+}
+.hb-mate__body,
+.hb-mate__bob {
+  position: absolute;
+  inset: 0;
+  transform-origin: 50% 88%;
+}
+.hb-mate__img,
+.hb-mate__face {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+}
+.hb-mate__eye {
+  fill: var(--hb-mate-eye);
+}
+.hb-mate__eyes,
+.hb-mate__eye {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+.hb-mate--mates .hb-mate__img--paper {
+  display: none;
+}
+:root {
+  --hb-paper: #f6f3ee;
+  --hb-ink: #17151d;
+  --mates-accent: #2b2a30;
+}
+.dark {
+  --mates-accent: var(--hb-paper);
+}
+.dark .hb-mate--mates {
+  --hb-mate-eye: var(--hb-ink);
+}
+.dark .hb-mate--mates .hb-mate__img--ink {
+  display: none;
+}
+.dark .hb-mate--mates .hb-mate__img--paper {
+  display: block;
+}
+
+.hb-mate[data-mood="done"] .hb-mate__eyes {
+  scale: 1.03 0.55;
+}
+.hb-mate[data-mood="paused"] .hb-mate__eyes {
+  scale: 1 0.22;
+}
+.hb-mate[data-mood="working"] .hb-mate__eye,
+.hb-mate__smile {
+  fill: none;
+  stroke: var(--hb-mate-eye);
+  stroke-linecap: round;
+}
+.hb-mate[data-mood="happy"] .hb-mate__eye {
+  opacity: 0;
+}
+.hb-mate[data-mood="paused"] .hb-mate__body {
+  rotate: 7deg;
+  filter: saturate(0.55) brightness(0.72);
+}
+.hb-mate--alive .hb-mate__body,
+.hb-mate--alive .hb-mate__bob,
+.hb-mate--alive .hb-mate__eyes,
+.hb-mate--alive .hb-mate__eye {
+  animation-delay: var(--hb-mate-phase, 0s);
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+}
+.hb-mate--alive[data-mood="idle"] .hb-mate__eye {
+  animation-name: hb-mate-blink, hb-mate-turn;
+  animation-duration: 4.2s, 6s;
+  animation-timing-function: linear, ease-in-out;
+}
+.hb-mate--alive[data-mood="working"] .hb-mate__eye {
+  animation-name: hb-mate-work;
+  animation-duration: 7.2s;
+}
+.hb-mate--alive[data-mood="waiting"] .hb-mate__body {
+  animation-name: hb-mate-lean;
+  animation-duration: 1.8s;
+  animation-delay: 0s;
+}
+.hb-mate--alive[data-mood="waiting"] .hb-mate__eye {
+  animation-name: hb-mate-widen;
+  animation-duration: 1.8s;
+  animation-delay: 0s;
+}
+.hb-mate--alive[data-mood="done"] .hb-mate__bob,
+.hb-mate--alive[data-mood="happy"] .hb-mate__bob {
+  animation-name: hb-mate-bounce;
+  animation-duration: 2.4s;
+}
+.hb-mate--alive[data-mood="paused"] .hb-mate__bob {
+  animation-name: hb-mate-snooze;
+  animation-duration: 4.6s;
+}
+@keyframes hb-mate-blink {
+  0%,
+  94%,
+  100% {
+    transform: scaleY(1);
+  }
+  96.5% {
+    transform: scaleY(0.1);
+  }
+}
+@keyframes hb-mate-turn {
+  0%,
+  40%,
+  78%,
+  100% {
+    d: var(--hb-mate-eye-ahead);
+  }
+  48%,
+  70% {
+    d: var(--hb-mate-eye-aside);
+  }
+}
+@keyframes hb-mate-bounce {
+  0%,
+  100% {
+    transform: translateY(0) scale(1.03, 0.97);
+  }
+  50% {
+    transform: translateY(-5%) scale(0.98, 1.02);
+  }
+}
+@keyframes hb-mate-work {
+  0%,
+  6%,
+  94%,
+  100% {
+    d: var(--hb-mate-eye-ahead);
+    stroke-width: var(--hb-mate-eye-stroke);
+  }
+  16%,
+  32% {
+    d: var(--hb-mate-eye-look-1);
+    stroke-width: 10px;
+  }
+  42%,
+  55% {
+    d: var(--hb-mate-eye-look-2);
+    stroke-width: 9px;
+  }
+  67%,
+  81% {
+    d: var(--hb-mate-eye-look-3);
+    stroke-width: 11px;
+  }
+}
+@keyframes hb-mate-lean {
+  0%,
+  100% {
+    transform: translateY(0) scale(1);
+  }
+  50% {
+    transform: translateY(-4%) scale(1.06);
+  }
+}
+@keyframes hb-mate-widen {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.18);
+  }
+}
+@keyframes hb-mate-snooze {
+  0%,
+  100% {
+    transform: scale(1.02, 0.96);
+  }
+  50% {
+    transform: scale(1, 0.99);
+  }
+}
+/* WebKit has no CSS `d`: Mascot.tsx plays the glance and looks through SMIL there, so CSS keeps only the blink. */
+@supports not (d: path("M 0 0")) {
+  .hb-mate--alive[data-mood="idle"] .hb-mate__eye {
+    animation-name: hb-mate-blink;
+    animation-duration: 4.2s;
+    animation-timing-function: linear;
+  }
+  .hb-mate--alive[data-mood="working"] .hb-mate__eye {
+    animation-name: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hb-mate--alive[data-mood] .hb-mate__body,
+  .hb-mate--alive[data-mood] .hb-mate__bob,
+  .hb-mate--alive[data-mood] .hb-mate__eyes,
+  .hb-mate--alive[data-mood] .hb-mate__eye {
+    animation: none;
+  }
+}
+
+.hb-dot {
+  display: inline-block;
+  flex-shrink: 0;
+  width: var(--hb-dot);
+  height: var(--hb-dot);
+  border-radius: var(--hb-pill);
+  background: var(--hb-tone-dot, var(--hb-tone-text));
+}
+.hb-dot--sm {
+  width: var(--hb-dot-sm);
+  height: var(--hb-dot-sm);
+}
+
+.hb-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--hb-gap-sm);
+  min-width: 0;
+}
+.hb-field > div:first-child {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.hb-pane {
+  position: relative;
+  z-index: var(--hb-z-raised);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  box-sizing: border-box;
+}
+.hb-pane--fill {
+  flex: 1;
+}
+.hb-pane--sessions {
+  flex: 0 0 var(--hb-sessions);
+  width: var(--hb-sessions);
+}
+.hb-pane--edge-left {
+  border-left: var(--hb-hairline) solid var(--hb-border);
+}
+
+.hb-strip {
+  position: relative;
+  z-index: var(--hb-z-strip);
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--hb-gap-sm);
+  height: var(--hb-bar);
+  padding: 0 var(--hb-gutter);
+  box-sizing: border-box;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.hb-strip__leading,
+.hb-strip__trailing {
+  display: flex;
+  align-items: center;
+  gap: var(--hb-gap-sm);
+  min-width: 0;
+  height: 100%;
+}
+.hb-strip__trailing {
+  justify-content: flex-end;
+}
+.hb-strip__center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  height: 100%;
+}
+
+.hb-menu__panel {
+  min-width: 220px;
+  max-width: 320px;
+  max-height: min(360px, var(--available-height));
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  box-sizing: border-box;
+  border-radius: var(--hb-radius-md);
+  border: var(--hb-hairline) solid var(--hb-border-strong);
+  background: var(--popover);
+  box-shadow: var(--hb-shadow-menu);
+  color: var(--foreground);
+  outline: none;
+}
+.hb-menu__section {
+  padding: var(--hb-gap-sm) var(--hb-chip-pad) var(--hb-gap-xs);
+  font-size: var(--app-font-size-ui-xs);
+  font-weight: var(--hb-weight-medium);
+  color: var(--muted-foreground);
+}
+.hb-menu__item {
+  display: flex;
+  align-items: center;
+  gap: var(--hb-gap);
+  min-height: var(--hb-control-sm);
+  padding: 0 var(--hb-chip-pad);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--foreground);
+  font: inherit;
+  font-size: var(--app-font-size-ui);
+  text-align: left;
+  cursor: pointer;
+}
+.hb-menu__item[data-highlighted] {
+  outline: none;
+  background: var(--hb-card-hover);
+}
+.hb-menu__item[data-disabled] {
+  cursor: default;
+  opacity: var(--hb-disabled-opacity);
+}
+.hb-menu__item[data-variant="destructive"] {
+  color: var(--hb-tone-bad-text);
+}
+.hb-menu__label {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 5px 0;
+}
+.hb-menu__detail {
+  font-size: var(--app-font-size-ui-xs);
+  color: var(--muted-foreground);
+}
+.hb-menu__icon {
+  display: flex;
+  color: var(--hb-soft-text);
+}
+.hb-menu__rule {
+  height: var(--hb-hairline);
+  margin: 4px 6px;
+  background: var(--hb-border-strong);
+}
+
+.hb .mate-info__more:focus-visible,
+.hb .mate-info__row:focus-visible,
+.hb .mate-row:focus-visible,
+.hb .mate-sheet__color:focus-visible,
+.hb .mate-sheet__swatch:focus-visible,
+.hb .bubble__more:focus-visible,
+.hb .bubble__quote:focus-visible,
+.hb .earlier__toggle:focus-visible,
+.hb .from-line:focus-visible,
+.hb .message-image:focus-visible,
+.hb button.mention:focus-visible,
+.hb .new-mate__add:focus-visible,
+.hb .new-mate__computer:focus-visible,
+.hb .sidebar__more-unreads:focus-visible,
+.hb .proof-card__meta a:focus-visible,
+.hb .task-bar__pr:focus-visible,
+.hb .task-card__head:focus-visible,
+.hb .thread-pill:focus-visible,
+.hb button.choice__row:focus-visible,
+.hb button.reaction--yours:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.hb .mate-info__row:focus-visible,
+.hb button.choice__row:focus-visible {
+  outline-offset: -2px;
+}
+.hb button.mention:focus-visible,
+.hb button.reaction--yours:focus-visible {
+  outline-offset: 1px;
+}
+.hb .mate-row:focus-visible,
+.hb .bubble__more:focus-visible,
+.hb .proof-card__meta a:focus-visible,
+.hb .task-bar__pr:focus-visible,
+.hb .task-card__head:focus-visible,
+.hb button.mention:focus-visible {
+  border-radius: var(--radius-md);
+}
+
+.hb-btn,
+.hb-icon-btn,
+.hb .tile,
+.hb .thread-pill,
+.hb button.choice__row,
+.hb .task-bar__pr,
+.hb .bubble__more,
+.hb .new-mate__computer,
+.hb .new-mate__add {
+  transition-property: background-color, color, opacity, box-shadow, transform;
+  transition-duration: var(--hb-out);
+  transition-timing-function: var(--hb-ease);
+}
+.hb-btn:hover,
+.hb-icon-btn:hover,
+.hb .tile:hover,
+.hb .thread-pill:hover,
+.hb button.choice__row:hover,
+.hb .task-bar__pr:hover,
+.hb .bubble__more:hover,
+.hb .new-mate__computer:hover,
+.hb .new-mate__add:hover {
+  transition-duration: var(--hb-in);
+}
+.hb-btn:focus-visible,
+.hb-icon-btn:focus-visible {
+  transition: none;
+}
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .hb-btn:hover:not(:disabled),
+  .hb-icon-btn:hover:not(:disabled) {
+    transform: translateY(-1px);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .hb-btn:active:not(:disabled),
+  .hb-icon-btn:active:not(:disabled),
+  .hb .thread-pill:active,
+  .hb button.choice__row:active:not(:disabled) {
+    transform: translateY(1px) scale(0.985);
+    transition-duration: var(--hb-press);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hb-btn:active:not(:disabled),
+  .hb-icon-btn:active:not(:disabled) {
+    opacity: 0.78;
+  }
+}

@@ -1,8 +1,3 @@
-/**
- * ACP adapter support - maps protocol errors and approval decisions into DP runtime shapes.
- *
- * @module AcpAdapterSupport
- */
 import {
   type ProviderApprovalDecision,
   type ProviderInteractionMode,
@@ -15,9 +10,23 @@ import { Schema } from "effect";
 import * as AcpErrors from "./AcpErrors.ts";
 
 import { ProviderAdapterRequestError, type ProviderAdapterError } from "../Errors.ts";
+import {
+  isSynaraGatewayToolCall,
+  shouldAllowSynaraComputerProviderTool,
+} from "../../agentGateway/computerToolPermission.ts";
+
+// ACP ToolKind has no subagent variant (Cursor sends "other" + _toolName "task"); this kind reaches subagent presentation.
+export const ACP_SUBAGENT_TOOL_KIND = "agent";
+
+// ACP has no image-generation kind; keep this inferred presentation separate from permissions.
+export const ACP_IMAGE_GENERATION_TOOL_KIND = "image_generation";
 
 export function canonicalItemTypeFromAcpToolKind(kind: string | undefined): ToolLifecycleItemType {
   switch (kind) {
+    case ACP_SUBAGENT_TOOL_KIND:
+      return "collab_agent_tool_call";
+    case ACP_IMAGE_GENERATION_TOOL_KIND:
+      return "image_generation";
     case "execute":
       return "command_execution";
     case "edit":
@@ -34,19 +43,23 @@ export function canonicalItemTypeFromAcpToolKind(kind: string | undefined): Tool
 
 function acpRequestErrorDetail(error: AcpErrors.AcpRequestError): string {
   const message = error.message.trim();
+  const data =
+    typeof error.data === "object" && error.data !== null
+      ? (error.data as Record<string, unknown>)
+      : undefined;
+  const rawDataDetail = data?.detail ?? data?.details;
   const dataDetail =
     typeof error.data === "string"
       ? error.data.trim()
-      : typeof error.data === "object" && error.data !== null
-        ? (() => {
-            const data = error.data as Record<string, unknown>;
-            const detail = data.detail ?? data.details;
-            return typeof detail === "string" ? detail.trim() : "";
-          })()
+      : typeof rawDataDetail === "string"
+        ? rawDataDetail.trim()
         : "";
 
   if (dataDetail && /^(?:internal error(?:: agent error)?|agent error)$/iu.test(message)) {
     return dataDetail;
+  }
+  if (dataDetail && typeof data?.code === "string" && data.code.startsWith("FS_")) {
+    return message ? `${message} ${dataDetail}` : dataDetail;
   }
   return message || dataDetail || "ACP request failed.";
 }
@@ -68,21 +81,9 @@ export function mapAcpToAdapterError(
   return new ProviderAdapterRequestError({
     provider,
     method,
-    detail: error.message,
+    detail: error.message.trim() || "ACP request failed without an error message.",
     cause: error,
   });
-}
-
-export function acpPermissionOutcome(decision: ProviderApprovalDecision): string {
-  switch (decision) {
-    case "acceptForSession":
-      return "allow-always";
-    case "accept":
-      return "allow-once";
-    case "decline":
-    default:
-      return "reject-once";
-  }
 }
 
 type AcpPermissionOptionLike = {
@@ -121,14 +122,10 @@ export function selectAcpPermissionOptionId(
 export function selectAcpFullAccessPermissionOptionId(
   options: ReadonlyArray<AcpPermissionOptionLike>,
 ): string | undefined {
-  // Prefer a request-scoped grant, but Full Access must remain operational for
-  // ACP agents that expose only the protocol's persistent allow option. Every
-  // supported adapter re-applies its native interaction mode before a turn, and
-  // Plan-mode reverse requests are still rejected by resolveAcpPermissionPolicy.
+  // Full Access must work for agents exposing only the persistent allow option; Plan-mode requests are still rejected.
   return selectAcpPermissionOptionId("accept", options);
 }
 
-/** Full access never blocks on a human prompt, even if an agent offers no allow option. */
 export function resolveAcpFullAccessPermissionOutcome(
   options: ReadonlyArray<AcpPermissionOptionLike>,
 ): AcpPermissionPolicyOutcome {
@@ -136,18 +133,20 @@ export function resolveAcpFullAccessPermissionOutcome(
   return optionId === undefined ? { outcome: "cancelled" } : { outcome: "selected", optionId };
 }
 
-/**
- * Applies Synara's turn-scoped permission precedence to ACP reverse requests.
- *
- * `interactionMode: undefined` means that no turn owns the request. Those
- * requests are cancelled so replay or late provider activity cannot inherit a
- * previous Plan turn or a future Full Access turn. Active adapters normalize
- * an omitted turn mode to `default` before dispatching the prompt.
- */
 export function resolveAcpPermissionPolicy(input: {
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode | undefined;
   readonly options: ReadonlyArray<AcpPermissionOptionLike>;
+  readonly computerControlEnabled?: boolean;
+  readonly activeTurn?: boolean;
+  readonly autoApproveSynaraTools?: boolean;
+  readonly gatewaySessionActive?: boolean;
+  readonly toolCall?: {
+    readonly kind?: unknown;
+    readonly title?: unknown;
+    readonly rawInput?: unknown;
+    readonly metadata?: unknown;
+  };
 }): AcpPermissionPolicyOutcome | undefined {
   if (input.interactionMode === "plan") {
     const optionId = selectAcpPermissionOptionId("decline", input.options);
@@ -156,6 +155,36 @@ export function resolveAcpPermissionPolicy(input: {
 
   if (input.interactionMode === undefined) {
     return { outcome: "cancelled" };
+  }
+
+  if (
+    shouldAllowSynaraComputerProviderTool({
+      computerControlEnabled: input.computerControlEnabled === true,
+      activeTurn: input.activeTurn === true,
+      interactionMode: input.interactionMode,
+      runtimeMode: input.runtimeMode,
+      permission: {
+        title: input.toolCall?.title,
+        rawInput: input.toolCall?.rawInput,
+      },
+    })
+  ) {
+    const optionId = input.options.find((option) => option.kind === "allow_once")?.optionId.trim();
+    if (optionId) return { outcome: "selected", optionId };
+  }
+
+  // Coordinators pre-approve gateway tools or they deadlock on their own permission prompt; execute-kind requests never claim a gateway tool.
+  if (
+    input.autoApproveSynaraTools === true &&
+    input.gatewaySessionActive === true &&
+    input.toolCall?.kind !== "execute" &&
+    isSynaraGatewayToolCall({
+      rawInput: input.toolCall?.rawInput,
+      metadata: input.toolCall?.metadata,
+    })
+  ) {
+    const optionId = input.options.find((option) => option.kind === "allow_once")?.optionId.trim();
+    if (optionId) return { outcome: "selected", optionId };
   }
 
   return input.runtimeMode === "full-access"
@@ -169,7 +198,6 @@ type AcpToolCallLike = {
   readonly title?: string | null;
 };
 
-// Converts provider-specific failed tool payloads into a stable turn failure message.
 export function readAcpFailedToolDetail(toolCall: AcpToolCallLike): string | undefined {
   if (toolCall.status !== "failed") {
     return undefined;

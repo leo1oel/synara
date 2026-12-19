@@ -1,0 +1,76 @@
+import type { ModelSelection, ThreadId } from "@synara/contracts";
+import { useEffect, useLayoutEffect, useMemo } from "react";
+
+import { hasActiveComposerSend, subscribeComposerSends } from "~/lib/composerSendOwnership";
+import { newCommandId } from "~/lib/utils";
+import { readNativeApi } from "~/nativeApi";
+import { useComposerDraftStore } from "../../composerDraftStore";
+import { onComposerModelSelectionCommitted } from "../../composerModelSelectionCommits";
+import { toastManager } from "../ui/toast";
+import {
+  createThreadModelSelectionSync,
+  type ThreadModelSelectionSync,
+} from "./threadModelSelectionSync";
+
+const threadModelSelectionSync = createThreadModelSelectionSync({
+  persist: async (threadId, modelSelection) => {
+    const api = readNativeApi();
+    if (!api) return;
+    await api.orchestration.dispatchCommand({
+      type: "thread.meta.update",
+      commandId: newCommandId(),
+      threadId,
+      modelSelection,
+    });
+  },
+  showSelection: (threadId, modelSelection) =>
+    useComposerDraftStore.getState().syncDraftWithThreadModelSelection(threadId, modelSelection),
+  reportFailure: (error) =>
+    toastManager.add({
+      type: "error",
+      title: "Could not change the model",
+      description: error instanceof Error ? error.message : "An unexpected error occurred.",
+    }),
+  isSending: hasActiveComposerSend,
+  subscribeSends: subscribeComposerSends,
+});
+
+export function useLiveThreadModelSelection(input: {
+  threadId: ThreadId;
+  serverModelSelection: ModelSelection | null | undefined;
+  composerModelSelection: ModelSelection;
+  sync?: ThreadModelSelectionSync;
+}) {
+  const { threadId, serverModelSelection, composerModelSelection } = input;
+  const sync = input.sync ?? threadModelSelectionSync;
+  const queuedTurns = useComposerDraftStore(
+    (state) => state.draftsByThreadId[threadId]?.queuedTurns,
+  );
+  const queuedModelSelections = useMemo(
+    () => (queuedTurns ?? []).map((turn) => turn.modelSelection),
+    [queuedTurns],
+  );
+
+  useLayoutEffect(() => {
+    sync.updateView({
+      threadId,
+      serverModelSelection,
+      composerModelSelection,
+      queuedModelSelections,
+    });
+  }, [composerModelSelection, queuedModelSelections, serverModelSelection, sync, threadId]);
+
+  useEffect(() => {
+    const stopListening = onComposerModelSelectionCommitted((committedThreadId) => {
+      if (committedThreadId === threadId) sync.committed(threadId);
+    });
+    return () => {
+      stopListening();
+      sync.flush(threadId);
+    };
+  }, [sync, threadId]);
+
+  useEffect(() => {
+    sync.serverChanged(threadId);
+  }, [serverModelSelection, sync, threadId]);
+}

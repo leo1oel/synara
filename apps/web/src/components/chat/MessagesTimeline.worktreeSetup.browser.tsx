@@ -1,7 +1,3 @@
-// FILE: MessagesTimeline.worktreeSetup.browser.tsx
-// Purpose: Browser regression for the transient worktree-setup step card lifecycle.
-// Layer: Vitest browser tests
-
 import "../../index.css";
 
 import { MessageId } from "@synara/contracts";
@@ -11,7 +7,11 @@ import { render } from "vitest-browser-react";
 
 import { MessagesTimeline } from "./MessagesTimeline";
 import type { deriveTimelineEntries } from "../../session-logic";
-import type { WorktreeSetupSnapshot, WorktreeSetupStepStatus } from "../../types";
+import type {
+  WorktreeSetupResolutionAction,
+  WorktreeSetupSnapshot,
+  WorktreeSetupStepStatus,
+} from "../../types";
 
 type TimelineEntries = ReturnType<typeof deriveTimelineEntries>;
 
@@ -33,19 +33,8 @@ function userEntry(id: string, text: string): TimelineEntries[number] {
 function setupSnapshot(statuses: [WorktreeSetupStepStatus, WorktreeSetupStepStatus]) {
   return {
     steps: [
-      { id: "create-worktree", label: "Creating branch and worktree", status: statuses[0] },
+      { id: "create-branch", label: "Creating branch", status: statuses[0] },
       { id: "prepare-thread", label: "Linking thread workspace", status: statuses[1] },
-    ],
-  } satisfies WorktreeSetupSnapshot;
-}
-
-function setupActionSnapshot() {
-  return {
-    steps: [
-      { id: "create-worktree", label: "Creating branch and worktree", status: "done" },
-      { id: "prepare-thread", label: "Linking thread workspace", status: "done" },
-      { id: "run-setup-action", label: "Running setup action: Setup", status: "active" },
-      { id: "start-session", label: "Starting session", status: "pending" },
     ],
   } satisfies WorktreeSetupSnapshot;
 }
@@ -94,16 +83,16 @@ function WorktreeSetupTimeline() {
   );
 }
 
-function SetupActionTimeline() {
+function FailedSetupWithoutMessagesTimeline() {
   return (
     <div style={{ height: 420 }}>
       <MessagesTimeline
-        hasMessages
-        isWorking
+        hasMessages={false}
+        isWorking={false}
         activeTurnInProgress={false}
         activeTurnStartedAt={null}
-        worktreeSetup={setupActionSnapshot()}
-        timelineEntries={[userEntry("user-message", "Start in a worktree.")]}
+        worktreeSetup={setupSnapshot(["error", "pending"])}
+        timelineEntries={[]}
         turnDiffSummaryByAssistantMessageId={new Map()}
         nowIso="2026-03-17T19:12:30.000Z"
         expandedWorkGroups={{}}
@@ -122,16 +111,37 @@ function SetupActionTimeline() {
   );
 }
 
-function FailedSetupWithoutMessagesTimeline() {
+function startingSessionSnapshot() {
+  return {
+    steps: [
+      { id: "create-branch", label: "Creating branch", status: "done" },
+      { id: "create-worktree", label: "Creating worktree", status: "done" },
+      { id: "prepare-thread", label: "Linking thread workspace", status: "done" },
+      { id: "start-session", label: "Starting session", status: "active" },
+    ],
+  } satisfies WorktreeSetupSnapshot;
+}
+
+function ResolvableSetupTimeline({
+  snapshot,
+  pendingAction,
+  onResolve,
+}: {
+  snapshot: WorktreeSetupSnapshot;
+  pendingAction?: WorktreeSetupResolutionAction | null;
+  onResolve: (action: WorktreeSetupResolutionAction) => void;
+}) {
   return (
     <div style={{ height: 420 }}>
       <MessagesTimeline
-        hasMessages={false}
-        isWorking={false}
+        hasMessages
+        isWorking
         activeTurnInProgress={false}
         activeTurnStartedAt={null}
-        worktreeSetup={setupSnapshot(["error", "pending"])}
-        timelineEntries={[]}
+        worktreeSetup={snapshot}
+        worktreeSetupPendingAction={pendingAction ?? null}
+        onResolveWorktreeSetup={onResolve}
+        timelineEntries={[userEntry("user-message", "Start in a worktree.")]}
         turnDiffSummaryByAssistantMessageId={new Map()}
         nowIso="2026-03-17T19:12:30.000Z"
         expandedWorkGroups={{}}
@@ -165,8 +175,9 @@ describe("MessagesTimeline worktree setup card", () => {
     try {
       await expect.poll(() => setupRow() !== null).toBe(true);
       expect(setupRow()?.textContent).toContain("Preparing worktree...");
-      expect(setupRow()?.textContent).toContain("Creating branch and worktree");
-      // The generic working shimmer stays suppressed while the card is open.
+      expect(setupRow()?.textContent).toContain("Creating branch");
+      expect(setupRow()?.querySelector(".shimmer")?.classList).not.toContain("shimmer-once");
+      expect(setupRow()?.querySelector(".shimmer")?.getAnimations()[0]?.startTime).toBe(0);
       expect(workingRow()).toBeNull();
 
       document.querySelector<HTMLButtonElement>('[data-testid="advance-step"]')?.click();
@@ -174,12 +185,14 @@ describe("MessagesTimeline worktree setup card", () => {
       expect(workingRow()).toBeNull();
 
       document.querySelector<HTMLButtonElement>('[data-testid="clear-setup"]')?.click();
-      // The card stays mounted through the disclosure close animation while the
-      // working shimmer takes over immediately.
       expect(setupRow()).not.toBeNull();
       await expect.poll(() => workingRow() !== null).toBe(true);
       await expect.poll(() => setupRow() === null, { timeout: 2000 }).toBe(true);
       expect(workingRow()).not.toBeNull();
+      expect(workingRow()?.querySelector(".shimmer-group")?.classList).not.toContain(
+        "shimmer-once",
+      );
+      expect(workingRow()?.querySelector(".shimmer-group")?.getAnimations()[0]?.startTime).toBe(0);
     } finally {
       await screen.unmount();
     }
@@ -189,7 +202,7 @@ describe("MessagesTimeline worktree setup card", () => {
     const screen = await render(<FailedSetupWithoutMessagesTimeline />);
 
     try {
-      await expect.poll(() => setupRow()?.textContent).toContain("Creating branch and worktree");
+      await expect.poll(() => setupRow()?.textContent).toContain("Creating branch");
       expect(setupRow()?.textContent).toContain("failed");
       expect(document.body.textContent).not.toContain("Send a message to start the conversation.");
     } finally {
@@ -197,13 +210,78 @@ describe("MessagesTimeline worktree setup card", () => {
     }
   });
 
-  it("renders the project setup action as its own active worktree step", async () => {
-    const screen = await render(<SetupActionTimeline />);
+  it("offers Cancel and Work locally while preparation can still be resolved", async () => {
+    const resolved: WorktreeSetupResolutionAction[] = [];
+    const screen = await render(
+      <ResolvableSetupTimeline
+        snapshot={setupSnapshot(["active", "pending"])}
+        onResolve={(action) => resolved.push(action)}
+      />,
+    );
 
     try {
-      await expect.poll(() => setupRow()?.textContent).toContain("Running setup action: Setup");
-      expect(setupRow()?.textContent).toContain("Starting session");
-      expect(workingRow()).toBeNull();
+      await expect.poll(() => setupRow() !== null).toBe(true);
+      const buttons = Array.from(setupRow()?.querySelectorAll("button") ?? []);
+      const workLocally = buttons.find((button) => button.textContent === "Work locally");
+      const cancel = buttons.find((button) => button.textContent === "Cancel");
+      expect(workLocally).toBeDefined();
+      expect(cancel).toBeDefined();
+
+      workLocally?.click();
+      cancel?.click();
+      expect(resolved).toEqual(["work-locally", "cancel"]);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("disables the actions and relabels the chosen one while it applies", async () => {
+    const screen = await render(
+      <ResolvableSetupTimeline
+        snapshot={setupSnapshot(["active", "pending"])}
+        pendingAction="cancel"
+        onResolve={() => {}}
+      />,
+    );
+
+    try {
+      await expect.poll(() => setupRow()?.textContent).toContain("Cancelling...");
+      const buttons = Array.from(setupRow()?.querySelectorAll("button") ?? []);
+      expect(buttons.length).toBe(2);
+      for (const button of buttons) {
+        expect(button.disabled).toBe(true);
+      }
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("hides the actions once the session is starting", async () => {
+    const screen = await render(
+      <ResolvableSetupTimeline snapshot={startingSessionSnapshot()} onResolve={() => {}} />,
+    );
+
+    try {
+      await expect.poll(() => setupRow() !== null).toBe(true);
+      expect(setupRow()?.textContent).not.toContain("Work locally");
+      expect(setupRow()?.textContent).not.toContain("Cancel");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("hides the actions after the setup has failed", async () => {
+    const screen = await render(
+      <ResolvableSetupTimeline
+        snapshot={setupSnapshot(["error", "pending"])}
+        onResolve={() => {}}
+      />,
+    );
+
+    try {
+      await expect.poll(() => setupRow()?.textContent).toContain("failed");
+      expect(setupRow()?.textContent).not.toContain("Work locally");
+      expect(setupRow()?.textContent).not.toContain("Cancel");
     } finally {
       await screen.unmount();
     }

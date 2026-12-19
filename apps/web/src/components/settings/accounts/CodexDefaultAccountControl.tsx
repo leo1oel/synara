@@ -1,0 +1,45 @@
+import { PROVIDER_DISPLAY_NAMES } from "@synara/contracts";
+
+import { getCodexAccountOptions, type AppSettings } from "~/appSettings";
+import { useTranslation } from "~/i18n";
+
+import { SelectItem } from "../../ui/select";
+import { SettingsSelectControl } from "../SettingControls";
+
+export function CodexDefaultAccountControl(props: {
+  settings: AppSettings;
+  updateSettings: (patch: Partial<AppSettings>) => void;
+}) {
+  const { t } = useTranslation();
+
+  const accountOptions = getCodexAccountOptions(props.settings).map((account) =>
+    account.isDefault ? { ...account, label: PROVIDER_DISPLAY_NAMES.codex } : account,
+  );
+  const selectedAccountLabel =
+    accountOptions.find((account) => account.id === props.settings.selectedCodexAccountId)?.label ??
+    PROVIDER_DISPLAY_NAMES.codex;
+
+  return (
+    <div className="space-y-1">
+      <span className="block text-ui-sm font-medium text-foreground">
+        {t("settings:codexAccountForNewThreads")}
+      </span>
+      <SettingsSelectControl
+        value={props.settings.selectedCodexAccountId}
+        onValueChange={(selectedCodexAccountId) => props.updateSettings({ selectedCodexAccountId })}
+        ariaLabel={t("settings:codexAccountForNewThreads")}
+        triggerClassName="w-full"
+        valueContent={<span className="truncate">{selectedAccountLabel}</span>}
+      >
+        {accountOptions.map((account) => (
+          <SelectItem hideIndicator key={account.id} value={account.id}>
+            <span className="truncate">{account.label}</span>
+          </SelectItem>
+        ))}
+      </SettingsSelectControl>
+      <span className="block text-ui-sm text-muted-foreground">
+        {t("settings:usedUntilYouPickAnotherAccountInTheModel")}
+      </span>
+    </div>
+  );
+}

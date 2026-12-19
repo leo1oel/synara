@@ -1,0 +1,65 @@
+import type { Mate, MateDelegationState, HubWorkState } from "@synara/contracts";
+
+import { MateMascot, PebbleMascot, type MascotMood, type MascotSize } from "./kit/Mascot";
+
+export function mateMood(status: Mate["status"] | undefined): MascotMood {
+  switch (status) {
+    case "working":
+    case "waiting":
+    case "paused":
+      return status;
+    default:
+      return "idle";
+  }
+}
+
+export function taskMood(state: HubWorkState): MascotMood {
+  switch (state) {
+    case "starting":
+    case "working":
+      return "working";
+    case "waiting":
+      return "waiting";
+    case "completed":
+      return "done";
+    default:
+      return "idle";
+  }
+}
+
+export function delegationMood(state: MateDelegationState): MascotMood {
+  switch (state) {
+    case "awaiting-start":
+    case "waiting":
+      return "waiting";
+    case "sent":
+    case "working":
+      return "working";
+    default:
+      return "idle";
+  }
+}
+
+export function MateFace({
+  mate,
+  size,
+  mood,
+  still,
+}: {
+  readonly mate: Pick<Mate, "id" | "kind" | "mascot"> | null | undefined;
+  readonly size: MascotSize;
+  readonly mood?: MascotMood | undefined;
+  readonly still?: boolean | undefined;
+}) {
+  if (!mate) return <PebbleMascot size={size} />;
+  return (
+    <MateMascot
+      shape={mate.kind === "main" ? "synara" : mate.mascot.shape}
+      color={mate.mascot.color}
+      size={size}
+      mood={mood}
+      seed={mate.id}
+      still={still}
+    />
+  );
+}

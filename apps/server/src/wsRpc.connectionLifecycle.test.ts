@@ -1,23 +1,35 @@
+import { makeGitActionRunner } from "./git/gitActionRunner";
 import http from "node:http";
+import { once } from "node:events";
 
 import {
+  EventId,
+  COMPUTER_WS_METHODS,
+  ThreadId,
+  WsRpcError,
+  ORCHESTRATION_STREAM_OVERFLOW_CODE,
   WS_BOOTSTRAP_METHOD,
+  WS_METHODS,
+  WsGitRunStackedActionRpc,
+  WsServerDesktopUpdateStatusRpc,
   WS_BOOTSTRAP_PATH,
   WS_COMPATIBILITY_QUERY,
+  WS_FEATURE_UNCOMPRESSED_QUERY,
   WS_NEGOTIATE_HTTP_PATH,
   WS_NEGOTIATE_QUERY,
   WS_PROTOCOL_EPOCH,
   WS_PROTOCOL_MAX_REVISION,
   WS_PROTOCOL_MIN_REVISION,
   type AuthSessionId,
+  type ComputerEvent,
   type WsBootstrapNegotiateResult,
 } from "@synara/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { Duration, Effect, Exit, Layer, Schema, Scope } from "effect";
-import { HttpRouter, HttpServerRequest } from "effect/unstable/http";
+import { Deferred, Duration, Effect, Exit, Layer, Schema, Scope, Stream } from "effect";
+import { Headers, HttpRouter, HttpServerRequest } from "effect/unstable/http";
 import { Rpc, RpcGroup, RpcSerialization, RpcServer } from "effect/unstable/rpc";
 import { afterEach, describe, expect, it } from "vitest";
-import WebSocket, { type RawData } from "ws";
+import WebSocket, { WebSocketServer, type RawData } from "ws";
 
 import { ServerAuth, AuthError, type ServerAuthShape } from "./auth/Services/ServerAuth";
 import { ServerSecretStoreLive } from "./auth/Layers/ServerSecretStore";
@@ -38,8 +50,36 @@ import {
   WS_CONNECTION_SESSION_HEADER,
   WsConnectionSessions,
   type WsConnectionSessionsShape,
+  CurrentWsSessionRole,
+  withoutWsConnectionSessionHeaders,
 } from "./wsConnectionSessions";
+import {
+  authorizeRemoteDesktopUpdateSession,
+  makeDesktopUpdateRpcHandlers,
+} from "./desktopUpdateRpc";
+import {
+  bindRemoteAttachmentSession,
+  CurrentManagedAttachmentPrincipal,
+} from "./managedAttachmentPrincipal";
+import { REMOTE_NATIVE_UNAVAILABLE } from "@synara/shared/remoteCapabilities";
+import {
+  WsRequestAdmissionMiddleware,
+  wsRequestAdmissionMiddlewareLayer,
+} from "./wsRequestAdmission";
 import { makeCurrentWsFeatureCompatibilitySearchParams } from "./wsCompatibility";
+import { bufferLiveUiStream } from "./wsStreamBackpressure";
+import { makeCursorSafeSnapshotLiveStream } from "./wsSnapshotLiveStream";
+import { ComputerEventInterests } from "./computer/computerEventInterests";
+import { hostConnectionRouteLayer } from "./hostConnections/httpRoute";
+import {
+  RemoteSessionRegistry,
+  RemoteSessionRegistryService,
+} from "./remoteSessions/sessionRegistry";
+import {
+  HostConnectionRegistry,
+  HostConnectionRegistryService,
+  REMOTE_ATTACHMENT_QUERY,
+} from "./hostConnections/registry";
 
 const PingRpc = Rpc.make("test.ping", {
   payload: Schema.Struct({ label: Schema.String }),
@@ -49,14 +89,47 @@ const SlowRpc = Rpc.make("test.slow", {
   payload: Schema.Struct({}),
   success: Schema.String,
 });
-const PingRpcGroup = RpcGroup.make(PingRpc, SlowRpc);
+const BudgetStreamRpc = Rpc.make("test.budget-stream", {
+  payload: Schema.Struct({ mode: Schema.Literals(["replay", "stalled", "healthy"]) }),
+  success: Schema.Number,
+  error: WsRpcError,
+  stream: true,
+});
+const ConnectionIdentityRpc = Rpc.make("test.connection-identity", {
+  payload: Schema.Struct({}),
+  success: Schema.Struct({
+    role: Schema.Literals(["owner", "client"]),
+    ownerKind: Schema.Literals(["session", "local-loopback"]),
+    ownerId: Schema.String,
+    metadata: Schema.NullOr(Schema.String),
+  }),
+});
+const NativeStateRpc = Rpc.make(COMPUTER_WS_METHODS.getState, {
+  payload: Schema.Struct({}),
+  success: Schema.String,
+});
+const PingRpcGroup = RpcGroup.make(
+  PingRpc,
+  SlowRpc,
+  WsGitRunStackedActionRpc,
+  BudgetStreamRpc,
+  WsServerDesktopUpdateStatusRpc,
+  ConnectionIdentityRpc,
+  NativeStateRpc,
+).middleware(WsRequestAdmissionMiddleware);
 
 interface RunningTestServer {
   readonly origin: string;
   readonly sessions: SessionCredentialServiceShape;
+  readonly remoteSessions: RemoteSessionRegistry;
   readonly logout: (sessionId: AuthSessionId) => Promise<boolean>;
   readonly transportFinalizers: { count: number };
   readonly observedRpc: { decoderCalls: number; handlerCalls: number };
+  readonly observedNativeRpc: { calls: number };
+  readonly observedGitAction: { started: number; finalized: number };
+  readonly releaseGitAction: () => Promise<void>;
+  readonly observedBudgetStream: { finalized: number };
+  readonly releaseBudgetStream: () => Promise<void>;
   readonly observedSlowRpc: { started: number; completed: number; finalized: number };
   readonly connectionSessions: WsConnectionSessionsShape;
   readonly observedConnectionSessionKeys: string[];
@@ -72,10 +145,13 @@ afterEach(() => {
 
 function connect(
   url: string,
-  options?: { readonly perMessageDeflate?: boolean },
+  options?: { readonly perMessageDeflate?: boolean; readonly headers?: Record<string, string> },
 ): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
-    const socket = new WebSocket(url, { perMessageDeflate: options?.perMessageDeflate ?? false });
+    const socket = new WebSocket(url, {
+      ...options,
+      perMessageDeflate: options?.perMessageDeflate ?? false,
+    });
     openSockets.add(socket);
     socket.once("open", () => resolve(socket));
     socket.once("error", reject);
@@ -106,7 +182,11 @@ function waitForCloseInfo(
   });
 }
 
-function waitForRpcExit(socket: WebSocket, requestId: string, timeoutMs = 2_000): Promise<void> {
+function waitForRpcExit(
+  socket: WebSocket,
+  requestId: string,
+  timeoutMs = 2_000,
+): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
       socket.off("message", onMessage);
@@ -117,7 +197,7 @@ function waitForRpcExit(socket: WebSocket, requestId: string, timeoutMs = 2_000)
       if (frame._tag !== "Exit" || String(frame.requestId) !== requestId) return;
       clearTimeout(timeout);
       socket.off("message", onMessage);
-      resolve();
+      resolve(frame);
     };
     socket.on("message", onMessage);
   });
@@ -182,7 +262,9 @@ function ping(socket: WebSocket, timeoutMs = 2_000): Promise<void> {
   });
 }
 
-async function startTestServer(): Promise<RunningTestServer> {
+async function startTestServer(
+  remoteRegistry?: HostConnectionRegistry,
+): Promise<RunningTestServer> {
   const baseConfigLayer = ServerConfig.layerTest(process.cwd(), {
     prefix: "synara-ws-lifecycle-test-",
   }).pipe(Layer.provide(NodeServices.layer));
@@ -212,6 +294,7 @@ async function startTestServer(): Promise<RunningTestServer> {
               subject: session.subject,
               method: session.method,
               role: session.role,
+              accessOrigin: session.accessOrigin ?? null,
               ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
             })),
             Effect.mapError(
@@ -233,47 +316,170 @@ async function startTestServer(): Promise<RunningTestServer> {
 
   const transportFinalizers = { count: 0 };
   const observedRpc = { decoderCalls: 0, handlerCalls: 0 };
+  const observedNativeRpc = { calls: 0 };
   const observedSlowRpc = { started: 0, completed: 0, finalized: 0 };
-  const serializationLayer = Layer.succeed(RpcSerialization.RpcSerialization, {
-    contentType: RpcSerialization.json.contentType,
-    includesFraming: RpcSerialization.json.includesFraming,
-    makeUnsafe: () => {
-      const parser = RpcSerialization.json.makeUnsafe();
-      return {
-        decode: (data: Uint8Array | string) => {
-          observedRpc.decoderCalls += 1;
-          return parser.decode(data);
-        },
-        encode: parser.encode,
-      };
-    },
-  });
+  const serializationLayer = Layer.succeed(
+    RpcSerialization.RpcSerialization,
+    withoutWsConnectionSessionHeaders({
+      contentType: RpcSerialization.json.contentType,
+      includesFraming: RpcSerialization.json.includesFraming,
+      makeUnsafe: () => {
+        const parser = RpcSerialization.json.makeUnsafe();
+        return {
+          decode: (data: Uint8Array | string) => {
+            observedRpc.decoderCalls += 1;
+            return parser.decode(data);
+          },
+          encode: parser.encode,
+        };
+      },
+    }),
+  );
+  const observedGitAction = { started: 0, finalized: 0 };
+  const gitRelease = await Effect.runPromise(Deferred.make<void>());
+  const observedBudgetStream = { finalized: 0 };
+  const budgetRelease = await Effect.runPromise(Deferred.make<void>());
   const handlerLayer = PingRpcGroup.toLayer(
-    Effect.succeed({
-      "test.ping": (_input: { readonly label: string }) =>
-        Effect.sync(() => {
-          observedRpc.handlerCalls += 1;
-          return "ok";
-        }),
-      "test.slow": () =>
+    Effect.gen(function* () {
+      const runGitAction = yield* makeGitActionRunner((input, publish) =>
         Effect.gen(function* () {
-          observedSlowRpc.started += 1;
-          yield* Effect.sleep(Duration.seconds(30));
-          observedSlowRpc.completed += 1;
-          return "ok";
+          observedGitAction.started++;
+          yield* Deferred.await(gitRelease);
+          yield* publish({
+            ...input,
+            kind: "action_finished",
+            result: {
+              action: "push",
+              branch: { status: "skipped_not_requested" },
+              commit: { status: "skipped_not_requested" },
+              push: { status: "pushed" },
+              pr: { status: "skipped_not_requested" },
+            },
+          });
         }).pipe(
           Effect.ensuring(
             Effect.sync(() => {
-              observedSlowRpc.finalized += 1;
+              observedGitAction.finalized++;
             }),
           ),
         ),
+      );
+      return {
+        [WS_METHODS.serverDesktopUpdateStatus]: () =>
+          makeDesktopUpdateRpcHandlers(Effect.succeed(false)).status,
+        "test.connection-identity": (_, context) =>
+          Effect.gen(function* () {
+            const principal = yield* CurrentManagedAttachmentPrincipal;
+            return {
+              role: yield* CurrentWsSessionRole,
+              ...principal,
+              metadata: Headers.get(context.headers, "x-synara-test-metadata") ?? null,
+            };
+          }),
+        [COMPUTER_WS_METHODS.getState]: () =>
+          Effect.sync(() => {
+            observedNativeRpc.calls += 1;
+            return "native-dispatch";
+          }),
+        [WS_METHODS.gitRunStackedAction]: runGitAction,
+        "test.budget-stream": ({
+          mode,
+        }: {
+          readonly mode: "replay" | "stalled" | "healthy";
+        }): Stream.Stream<number, WsRpcError> => {
+          if (mode === "healthy") return Stream.make(42);
+          if (mode === "stalled")
+            return bufferLiveUiStream(
+              Stream.concat(
+                Stream.make(1),
+                Stream.fromEffect(Deferred.await(budgetRelease)).pipe(
+                  Stream.flatMap(() => Stream.make(2, 3)),
+                  Stream.concat(Stream.never),
+                ),
+              ).pipe(
+                Stream.ensuring(
+                  Effect.sync(() => {
+                    observedBudgetStream.finalized++;
+                  }),
+                ),
+              ),
+              { capacity: 2, overflowStrategy: "fail" },
+            );
+          return makeCursorSafeSnapshotLiveStream({
+            subscribeLive: Effect.succeed(Stream.never),
+            snapshot: Effect.succeed(0),
+            snapshotSequence: (snapshot) => snapshot,
+            getHighWaterSequence: Effect.succeed(1100),
+            replay: () =>
+              Stream.range(1, 1100).pipe(
+                Stream.map((sequence) => ({
+                  sequence,
+                  eventId: EventId.makeUnsafe(`replay-${sequence}`),
+                  aggregateKind: "thread" as const,
+                  aggregateId: ThreadId.makeUnsafe("rpc-replay"),
+                  occurredAt: "2026-10-06T00:00:00.000Z",
+                  commandId: null,
+                  causationEventId: null,
+                  correlationId: null,
+                  metadata: {},
+                  type: "thread.activity-appended" as const,
+                  payload: {
+                    threadId: ThreadId.makeUnsafe("rpc-replay"),
+                    activity: {
+                      id: EventId.makeUnsafe(`activity-${sequence}`),
+                      tone: "info" as const,
+                      kind: "tool.progress",
+                      summary: "progress",
+                      payload: null,
+                      turnId: null,
+                      createdAt: "2026-10-06T00:00:00.000Z",
+                    },
+                  },
+                })),
+              ),
+          }).pipe(
+            Stream.take(1101),
+            Stream.map((item) =>
+              item.kind === "snapshot" || item.kind === "preview"
+                ? item.snapshot
+                : item.kind === "event"
+                  ? item.event.sequence
+                  : item.events.length,
+            ),
+          );
+        },
+        "test.ping": (_input: { readonly label: string }) =>
+          Effect.sync(() => {
+            observedRpc.handlerCalls += 1;
+            return "ok";
+          }),
+        "test.slow": () =>
+          Effect.gen(function* () {
+            observedSlowRpc.started += 1;
+            yield* Effect.sleep(Duration.seconds(30));
+            observedSlowRpc.completed += 1;
+            return "ok";
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                observedSlowRpc.finalized += 1;
+              }),
+            ),
+          ),
+      };
     }),
   );
   const connectionSessions = await Effect.runPromise(makeWsConnectionSessions);
   const observedConnectionSessionKeys: string[] = [];
-  const rpcHttpEffectSource = RpcServer.toHttpEffectWebsocket(PingRpcGroup).pipe(
-    Effect.provide(handlerLayer.pipe(Layer.provideMerge(serializationLayer))),
+  const rpcHttpEffectSource = Effect.gen(function* () {
+    const handlers = yield* Layer.buildWithScope(
+      Layer.merge(handlerLayer, wsRequestAdmissionMiddlewareLayer).pipe(
+        Layer.provideMerge(serializationLayer),
+      ),
+      yield* Effect.scope,
+    );
+    return yield* RpcServer.toHttpEffectWebsocket(PingRpcGroup).pipe(Effect.provide(handlers));
+  }).pipe(
     Effect.map((httpEffect) =>
       Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest;
@@ -289,17 +495,28 @@ async function startTestServer(): Promise<RunningTestServer> {
       ),
     ),
   );
-  // The negotiation layer owns WS_BOOTSTRAP_PATH, which the compression tests
-  // also need: which underlying ws server (compressed vs uncompressed) handles
-  // an upgrade is decided by path in nodeHttpServer.
-  const routeLayer = Layer.merge(
+  const localRoutes = Layer.merge(
     makeWebsocketNegotiationRouteLayer(),
     makeWebsocketRpcRouteLayer(rpcHttpEffectSource),
+  );
+  const routeLayer = (
+    remoteRegistry ? Layer.merge(localRoutes, hostConnectionRouteLayer) : localRoutes
   ).pipe(Layer.provide(Layer.succeed(WsConnectionSessions, connectionSessions)));
   const scope = await Effect.runPromise(Scope.make("sequential"));
+  const remoteSessions = new RemoteSessionRegistry();
   const context = await Effect.runPromise(
     Layer.buildWithScope(
-      Layer.mergeAll(configLayer, sessionsLayer, serverAuthLayer, NodeServices.layer),
+      Layer.mergeAll(
+        configLayer,
+        sessionsLayer,
+        serverAuthLayer,
+        NodeServices.layer,
+        Layer.succeed(RemoteSessionRegistryService, remoteSessions),
+        Layer.succeed(
+          HostConnectionRegistryService,
+          remoteRegistry ?? new HostConnectionRegistry(),
+        ),
+      ),
       scope,
     ),
   );
@@ -328,10 +545,18 @@ async function startTestServer(): Promise<RunningTestServer> {
   return {
     origin: `ws://127.0.0.1:${address.port}`,
     sessions: started.sessions,
+    remoteSessions,
     logout: (sessionId) => Effect.runPromise(started.serverAuth.logoutSession(sessionId)),
     transportFinalizers,
     observedRpc,
+    observedNativeRpc,
     observedSlowRpc,
+    observedGitAction,
+    observedBudgetStream,
+    releaseBudgetStream: () =>
+      Effect.runPromise(Deferred.succeed(budgetRelease, undefined).pipe(Effect.asVoid)),
+    releaseGitAction: () =>
+      Effect.runPromise(Deferred.succeed(gitRelease, undefined).pipe(Effect.asVoid)),
     connectionSessions,
     observedConnectionSessionKeys,
     close: () => Effect.runPromise(Scope.close(scope, Exit.void)),
@@ -341,7 +566,7 @@ async function startTestServer(): Promise<RunningTestServer> {
 async function connectSession(
   server: RunningTestServer,
   ttl?: Duration.Duration,
-  options?: { readonly perMessageDeflate?: boolean },
+  options?: { readonly perMessageDeflate?: boolean; readonly declineCompression?: boolean },
 ): Promise<{
   readonly sessionId: AuthSessionId;
   readonly token: string;
@@ -349,16 +574,26 @@ async function connectSession(
 }> {
   const issued = await Effect.runPromise(server.sessions.issue(ttl ? { ttl } : undefined));
   const websocket = await Effect.runPromise(server.sessions.issueWebSocketToken(issued.sessionId));
-  const socket = await connect(featureSocketUrl(server, websocket.token), options);
+  const url = new URL(featureSocketUrl(server, websocket.token));
+  if (options?.declineCompression) {
+    url.searchParams.set(WS_FEATURE_UNCOMPRESSED_QUERY.name, WS_FEATURE_UNCOMPRESSED_QUERY.value);
+  }
+  const socket = await connect(
+    url.toString(),
+    options?.perMessageDeflate === undefined
+      ? undefined
+      : { perMessageDeflate: options.perMessageDeflate },
+  );
   return { sessionId: issued.sessionId, token: websocket.token, socket };
 }
 
 async function connectExistingSession(
   server: RunningTestServer,
   sessionId: AuthSessionId,
+  options?: Parameters<typeof connect>[1],
 ): Promise<{ readonly token: string; readonly socket: WebSocket }> {
   const websocket = await Effect.runPromise(server.sessions.issueWebSocketToken(sessionId));
-  const socket = await connect(featureSocketUrl(server, websocket.token));
+  const socket = await connect(featureSocketUrl(server, websocket.token), options);
   return { token: websocket.token, socket };
 }
 
@@ -497,8 +732,6 @@ describe("websocket RPC payload admission", () => {
   it("gates HTTP negotiation on trusted origins and reflects CORS for none else", async () => {
     const server = await startTestServer();
     try {
-      // An untrusted origin must be refused before any negotiation data is
-      // produced, and must never see an Access-Control-Allow-Origin header.
       const untrusted = await fetch(negotiateHttpUrl(server), {
         headers: { origin: "http://evil.example" },
       });
@@ -507,14 +740,12 @@ describe("websocket RPC payload admission", () => {
       expect(untrusted.headers.get("cache-control")).toBe("no-store");
       expect(untrusted.headers.get("vary")).toBe("Origin");
 
-      // A lookalike of the desktop scheme is not the desktop scheme.
       const lookalike = await fetch(negotiateHttpUrl(server), {
         headers: { origin: "synara://app.evil.com" },
       });
       expect(lookalike.status).toBe(403);
       expect(lookalike.headers.get("access-control-allow-origin")).toBeNull();
 
-      // The desktop origin is reflected, and only that origin.
       const desktop = await fetch(negotiateHttpUrl(server), {
         headers: { origin: "synara://app" },
       });
@@ -522,8 +753,6 @@ describe("websocket RPC payload admission", () => {
       expect(desktop.headers.get("access-control-allow-origin")).toBe("synara://app");
       expect(desktop.headers.get("vary")).toBe("Origin");
 
-      // No Origin at all (CLI clients) passes without reflection, matching
-      // the WS upgrade's own behavior.
       const noOrigin = await fetch(negotiateHttpUrl(server));
       expect(noOrigin.status).toBe(200);
       expect(noOrigin.headers.get("access-control-allow-origin")).toBeNull();
@@ -532,11 +761,143 @@ describe("websocket RPC payload admission", () => {
     }
   });
 
+  it("lets desktop renderers read remote negotiation while retaining origin and owner admission", async () => {
+    const remote = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await once(remote, "listening");
+    const largeResponse = `${"a".repeat(9 * 1024 * 1024)}🦊`;
+    const receivedCommands: string[] = [];
+    remote.on("connection", (socket) => {
+      socket.on("message", (data) => {
+        receivedCommands.push(data.toString());
+        socket.send(largeResponse);
+      });
+    });
+    const address = remote.address();
+    if (!address || typeof address === "string") throw new Error("Expected remote address");
+    const registry = new HostConnectionRegistry();
+    let dials = 0;
+    registry.setConnector("mini", "Mini", async () => {
+      dials++;
+      const socket = new WebSocket(`ws://127.0.0.1:${address.port}`);
+      await once(socket, "open");
+      return {
+        socket,
+        compatibility: {
+          protocolEpoch: WS_PROTOCOL_EPOCH,
+          negotiatedRevision: WS_PROTOCOL_MAX_REVISION,
+          serverBuild: "remote-build",
+          serverInstanceId: "remote-instance",
+          capabilities: [],
+        },
+        environmentId: "remote-environment",
+        credential: "server-only",
+        credentialExpiresAtSeconds: Date.now() / 1000 + 3600,
+        transport: "lan",
+        race: { outcome: "unreachable", attempts: [] },
+      };
+    });
+    const server = await startTestServer(registry);
+    const url = new URL(negotiateHttpUrl(server, { token: "force-session-auth" }));
+    url.pathname = `/ws/remote/mini${WS_NEGOTIATE_HTTP_PATH}`;
+    const desktopHeaders = { origin: "synara://app" };
+    try {
+      for (const origin of ["http://evil.example", "synara://app.evil.com"]) {
+        const refused = await fetch(url, { headers: { origin } });
+        expect(refused.status).toBe(403);
+        expect(refused.headers.get("access-control-allow-origin")).toBeNull();
+      }
+      expect(dials).toBe(0);
+
+      const desktop = await fetch(url, { headers: desktopHeaders });
+      expect(desktop.status).toBe(200);
+      expect(desktop.headers.get("access-control-allow-origin")).toBe("synara://app");
+      expect(desktop.headers.get("vary")).toBe("Origin");
+      expect(desktop.headers.get("cache-control")).toBe("no-store");
+      const prepared = (await desktop.json()) as WsBootstrapNegotiateResult;
+      expect(prepared).toMatchObject({
+        serverInstanceId: "remote-instance",
+        remoteAttachmentId: expect.any(String),
+      });
+      expect(dials).toBe(1);
+
+      const rendererUrl = new URL(`${server.origin}/ws/remote/mini/ws`);
+      rendererUrl.searchParams.set("token", "force-session-auth");
+      rendererUrl.searchParams.set(REMOTE_ATTACHMENT_QUERY, prepared.remoteAttachmentId!);
+      rendererUrl.searchParams.set(
+        WS_COMPATIBILITY_QUERY.serverInstanceId,
+        prepared.serverInstanceId,
+      );
+      await expect(
+        connect(rendererUrl.toString(), { headers: { origin: "http://evil.example" } }),
+      ).rejects.toMatchObject({ statusCode: 403 });
+      rendererUrl.searchParams.delete("token");
+      await expect(
+        connect(rendererUrl.toString(), { headers: desktopHeaders }),
+      ).rejects.toMatchObject({ statusCode: 401 });
+      const pairedClient = await Effect.runPromise(server.sessions.issue({ role: "client" }));
+      const pairedTicket = await Effect.runPromise(
+        server.sessions.issueWebSocketToken(pairedClient.sessionId),
+      );
+      rendererUrl.searchParams.set("wsToken", pairedTicket.token);
+      await expect(
+        connect(rendererUrl.toString(), { headers: desktopHeaders }),
+      ).rejects.toMatchObject({ statusCode: 403 });
+      rendererUrl.searchParams.delete("wsToken");
+      rendererUrl.searchParams.set("token", "force-session-auth");
+      const renderer = await connect(rendererUrl.toString(), { headers: desktopHeaders });
+      const received = once(renderer, "message");
+      renderer.send("snapshot");
+      expect((await received)[0].toString()).toBe(largeResponse);
+      expect(renderer.readyState).toBe(WebSocket.OPEN);
+      const oversizedClosed = waitForCloseInfo(renderer);
+      renderer.send(Buffer.alloc(MAX_WEBSOCKET_MESSAGE_BYTES + 1), { binary: false });
+      await expect(oversizedClosed).resolves.toMatchObject({ code: 1009 });
+      expect(receivedCommands).toEqual(["snapshot"]);
+
+      const noOrigin = await fetch(url);
+      expect(noOrigin.status).toBe(200);
+      expect(noOrigin.headers.get("access-control-allow-origin")).toBeNull();
+      expect(dials).toBe(2);
+
+      url.searchParams.set(WS_NEGOTIATE_QUERY.minRevision, "invalid");
+      const incompatible = await fetch(url, { headers: desktopHeaders });
+      expect(incompatible.status).toBe(426);
+      expect(incompatible.headers.get("access-control-allow-origin")).toBe("synara://app");
+      url.searchParams.set(WS_NEGOTIATE_QUERY.minRevision, String(WS_PROTOCOL_MIN_REVISION));
+
+      const client = await Effect.runPromise(server.sessions.issue({ role: "client" }));
+      const ticket = await Effect.runPromise(server.sessions.issueWebSocketToken(client.sessionId));
+      url.searchParams.set("wsToken", ticket.token);
+      const forbidden = await fetch(url, { headers: desktopHeaders });
+      expect(forbidden.status).toBe(403);
+      expect(dials).toBe(2);
+
+      url.searchParams.delete("wsToken");
+      url.searchParams.delete("token");
+      const unauthorized = await fetch(url, { headers: desktopHeaders });
+      expect(unauthorized.status).toBe(401);
+      expect(dials).toBe(2);
+
+      registry.setConnector("offline", "Offline", async () => {
+        throw new Error("Remote is offline");
+      });
+      url.pathname = `/ws/remote/offline${WS_NEGOTIATE_HTTP_PATH}`;
+      url.searchParams.set("token", "force-session-auth");
+      const unavailable = await fetch(url, { headers: desktopHeaders });
+      expect(unavailable.status).toBe(503);
+      expect(unavailable.headers.get("access-control-allow-origin")).toBe("synara://app");
+      expect(await unavailable.text()).toBe("Remote host unavailable");
+    } finally {
+      registry.closeAll();
+      for (const socket of remote.clients) socket.terminate();
+      remote.close();
+      await server.close();
+    }
+  });
+
   it("rejects numeric negotiation params the RPC schema would reject", async () => {
     const server = await startTestServer();
     try {
-      // Number() accepts hex and exponential notation; Schema.Int does not.
-      // The two transports must decode identically.
       for (const raw of ["0x1", "1e0", " 1 ", "+1", "1.0"]) {
         const response = await fetch(
           negotiateHttpUrl(server, { [WS_NEGOTIATE_QUERY.minRevision]: raw }),
@@ -693,9 +1054,6 @@ describe("websocket permessage-deflate negotiation", () => {
   it("never negotiates compression on the pre-auth bootstrap socket", async () => {
     const server = await startTestServer();
     try {
-      // Offer compression on the bootstrap path: the server must decline the
-      // extension (compression is a post-authentication privilege; pre-auth
-      // connections must not be able to multiply per-connection zlib memory).
       const bootstrapSocket = await connect(`${server.origin}/ws/bootstrap`, {
         perMessageDeflate: true,
       });
@@ -709,21 +1067,132 @@ describe("websocket permessage-deflate negotiation", () => {
   it("declines compression on every spelling the router still routes to bootstrap", async () => {
     const server = await startTestServer();
     try {
-      // The router matches case-insensitively and normalizes duplicate
-      // slashes, percent-encoding, and `;params`; the upgrade dispatcher must
-      // use the same semantics or an alias would reach bootstrap compressed.
       for (const alias of [
         "/WS/BOOTSTRAP",
         "/ws//bootstrap",
         "/ws/%62ootstrap",
         "/ws/bootstrap;sid=1",
-        // Absolute-form targets cannot be expressed through a ws:// client
-        // URL; nodeHttpServer.upgradePath.test.ts covers them directly.
       ]) {
         const socket = await connect(`${server.origin}${alias}`, { perMessageDeflate: true });
         expect(socket.extensions, alias).not.toContain("permessage-deflate");
         socket.terminate();
       }
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("negotiates compression when the client offers it and serves RPC over the compressed socket", async () => {
+    const server = await startTestServer();
+    try {
+      const connected = await connectSession(server, undefined, { perMessageDeflate: true });
+      expect(connected.socket.extensions).toContain("permessage-deflate");
+
+      const exit = waitForRpcExit(connected.socket, "201");
+      connected.socket.send(makeRpcFrame(256, "201"));
+      await exit;
+      expect(server.observedRpc).toEqual({ decoderCalls: 1, handlerCalls: 1 });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("serves a client that declines compression uncompressed even when it offers it", async () => {
+    const server = await startTestServer();
+    try {
+      const connected = await connectSession(server, undefined, {
+        perMessageDeflate: true,
+        declineCompression: true,
+      });
+      expect(connected.socket.extensions).not.toContain("permessage-deflate");
+
+      const exit = waitForRpcExit(connected.socket, "205");
+      connected.socket.send(makeRpcFrame(256, "205"), { binary: false, compress: false });
+      await exit;
+      expect(server.observedRpc).toEqual({ decoderCalls: 1, handlerCalls: 1 });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("keeps authentication and the payload ceiling on the uncompressed feature socket", async () => {
+    const server = await startTestServer();
+    try {
+      const unauthenticated = new URL(featureSocketUrl(server, "invalid-token"));
+      unauthenticated.searchParams.delete("wsToken");
+      unauthenticated.searchParams.set(
+        WS_FEATURE_UNCOMPRESSED_QUERY.name,
+        WS_FEATURE_UNCOMPRESSED_QUERY.value,
+      );
+      await expect(connect(unauthenticated.toString())).rejects.toMatchObject({
+        statusCode: 401,
+      });
+
+      const connected = await connectSession(server, undefined, { declineCompression: true });
+      const close = waitForCloseInfo(connected.socket);
+      connected.socket.send(makeRpcFrame(MAX_WEBSOCKET_MESSAGE_BYTES + 1, "206"), {
+        binary: false,
+        compress: false,
+      });
+      await expect(close).resolves.toMatchObject({ code: 1009 });
+      expect(server.observedRpc).toEqual({ decoderCalls: 0, handlerCalls: 0 });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("ignores the flag on the bootstrap route and anything but its exact value", async () => {
+    const server = await startTestServer();
+    try {
+      const bootstrap = await connect(
+        `${server.origin}${WS_BOOTSTRAP_PATH}?${WS_FEATURE_UNCOMPRESSED_QUERY.name}=0`,
+        { perMessageDeflate: true },
+      );
+      expect(bootstrap.extensions).not.toContain("permessage-deflate");
+      bootstrap.terminate();
+
+      const issued = await Effect.runPromise(server.sessions.issue());
+      const websocket = await Effect.runPromise(
+        server.sessions.issueWebSocketToken(issued.sessionId),
+      );
+      const url = new URL(featureSocketUrl(server, websocket.token));
+      url.searchParams.set(WS_FEATURE_UNCOMPRESSED_QUERY.name, "true");
+      const socket = await connect(url.toString(), { perMessageDeflate: true });
+      expect(socket.extensions).toContain("permessage-deflate");
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("still serves clients that do not offer compression", async () => {
+    const server = await startTestServer();
+    try {
+      const connected = await connectSession(server, undefined, { perMessageDeflate: false });
+      expect(connected.socket.extensions).not.toContain("permessage-deflate");
+
+      const exit = waitForRpcExit(connected.socket, "202");
+      connected.socket.send(makeRpcFrame(256, "202"), { binary: false, compress: false });
+      await exit;
+      expect(server.observedRpc).toEqual({ decoderCalls: 1, handlerCalls: 1 });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("enforces the payload ceiling on the decompressed size of a compressed message", async () => {
+    const server = await startTestServer();
+    try {
+      const connected = await connectSession(server, undefined, { perMessageDeflate: true });
+      expect(connected.socket.extensions).toContain("permessage-deflate");
+      const close = waitForCloseInfo(connected.socket);
+
+      connected.socket.send(makeRpcFrame(MAX_WEBSOCKET_MESSAGE_BYTES + 1, "203"), {
+        binary: false,
+        compress: true,
+      });
+
+      await expect(close).resolves.toMatchObject({ code: 1009 });
+      expect(server.observedRpc).toEqual({ decoderCalls: 0, handlerCalls: 0 });
     } finally {
       await server.close();
     }
@@ -753,66 +1222,252 @@ describe("websocket permessage-deflate negotiation", () => {
       await server.close();
     }
   });
-
-  it("negotiates compression when the client offers it and serves RPC over the compressed socket", async () => {
-    const server = await startTestServer();
-    try {
-      const connected = await connectSession(server, undefined, { perMessageDeflate: true });
-      expect(connected.socket.extensions).toContain("permessage-deflate");
-
-      const exit = waitForRpcExit(connected.socket, "201");
-      connected.socket.send(makeRpcFrame(256, "201"));
-      await exit;
-      expect(server.observedRpc).toEqual({ decoderCalls: 1, handlerCalls: 1 });
-    } finally {
-      await server.close();
-    }
-  });
-
-  it("still serves clients that do not offer compression", async () => {
-    const server = await startTestServer();
-    try {
-      const connected = await connectSession(server, undefined, { perMessageDeflate: false });
-      expect(connected.socket.extensions).not.toContain("permessage-deflate");
-
-      const exit = waitForRpcExit(connected.socket, "202");
-      connected.socket.send(makeRpcFrame(256, "202"), { binary: false, compress: false });
-      await exit;
-      expect(server.observedRpc).toEqual({ decoderCalls: 1, handlerCalls: 1 });
-    } finally {
-      await server.close();
-    }
-  });
-
-  it("enforces the payload ceiling on the decompressed size of a compressed message", async () => {
-    const server = await startTestServer();
-    try {
-      const connected = await connectSession(server, undefined, { perMessageDeflate: true });
-      expect(connected.socket.extensions).toContain("permessage-deflate");
-      const close = waitForCloseInfo(connected.socket);
-
-      // Highly compressible oversized frame: tiny on the wire, over the limit inflated.
-      connected.socket.send(makeRpcFrame(MAX_WEBSOCKET_MESSAGE_BYTES + 1, "203"), {
-        binary: false,
-        compress: true,
-      });
-
-      await expect(close).resolves.toMatchObject({ code: 1009 });
-      expect(server.observedRpc).toEqual({ decoderCalls: 0, handlerCalls: 0 });
-    } finally {
-      await server.close();
-    }
-  });
 });
 
 describe("websocketRpcRouteLayer connection lifecycle", () => {
+  it("serves marked remote legacy sessions while billing enforcement is off", async () => {
+    const server = await startTestServer();
+    try {
+      const issued = await Effect.runPromise(
+        server.sessions.issue({ role: "owner", accessOrigin: "remote" }),
+      );
+      const { socket } = await connectExistingSession(server, issued.sessionId);
+      const exit = waitForRpcExit(socket, "801");
+      socket.send(makeRpcFrame(256, "801"));
+      expect(await exit).toMatchObject({ exit: { _tag: "Success", value: "ok" } });
+
+      server.remoteSessions.closeAll("Remote authorization unavailable");
+      const afterPause = waitForRpcExit(socket, "802");
+      socket.send(makeRpcFrame(256, "802"));
+      expect(await afterPause).toMatchObject({ exit: { _tag: "Success", value: "ok" } });
+      expect(server.remoteSessions.list()).toEqual([]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("rejects remote and unknown sessions without a fresh enforced lease while positively local sessions work", async () => {
+    const server = await startTestServer();
+    server.remoteSessions.setRemoteBillingEnforced(true);
+    let requestId = 810;
+    try {
+      for (const lease of ["missing", "expired"] as const) {
+        const release =
+          lease === "expired"
+            ? server.remoteSessions.registerAdmissionGuard({ available: () => false })
+            : undefined;
+        try {
+          for (const role of ["owner", "client"] as const) {
+            for (const accessOrigin of ["remote", null] as const) {
+              const remote = await Effect.runPromise(server.sessions.issue({ role, accessOrigin }));
+              await expect(connectExistingSession(server, remote.sessionId)).rejects.toMatchObject({
+                statusCode: 503,
+              });
+            }
+          }
+          for (const accessOrigin of ["local"] as const) {
+            const local = await Effect.runPromise(
+              server.sessions.issue({ role: "owner", accessOrigin }),
+            );
+            const { socket } = await connectExistingSession(server, local.sessionId);
+            const id = String(requestId++);
+            const exit = waitForRpcExit(socket, id);
+            socket.send(makeRpcFrame(256, id));
+            expect(await exit).toMatchObject({ exit: { _tag: "Success", value: "ok" } });
+            const closed = waitForClose(socket);
+            socket.close();
+            await closed;
+          }
+        } finally {
+          release?.();
+        }
+      }
+      expect(server.observedRpc.handlerCalls).toBe(2);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it.each(["remote", null] as const)(
+    "closes a live %s socket on lease loss and reuses its durable credential after recovery",
+    async (accessOrigin) => {
+      const server = await startTestServer();
+      server.remoteSessions.setRemoteBillingEnforced(true);
+      let available = true;
+      const release = server.remoteSessions.registerAdmissionGuard({ available: () => available });
+      try {
+        const remote = await Effect.runPromise(
+          server.sessions.issue({ role: "owner", accessOrigin }),
+        );
+        const connected = await connectExistingSession(server, remote.sessionId);
+        const exit = waitForRpcExit(connected.socket, "821");
+        connected.socket.send(makeRpcFrame(256, "821"));
+        expect(await exit).toMatchObject({ exit: { _tag: "Success", value: "ok" } });
+        const survivors: WebSocket[] = [];
+        for (const accessOrigin of ["local"] as const) {
+          const issued = await Effect.runPromise(
+            server.sessions.issue({ role: "owner", accessOrigin }),
+          );
+          survivors.push((await connectExistingSession(server, issued.sessionId)).socket);
+        }
+
+        const closed = waitForClose(connected.socket);
+        available = false;
+        server.remoteSessions.closeAll("Remote authorization unavailable");
+        await closed;
+        expect(connected.socket.readyState).toBe(WebSocket.CLOSED);
+        expect((await Effect.runPromise(server.sessions.verify(remote.token))).accessOrigin).toBe(
+          accessOrigin,
+        );
+        await expect(connectExistingSession(server, remote.sessionId)).rejects.toMatchObject({
+          statusCode: 503,
+        });
+        for (const socket of survivors) await expect(ping(socket)).resolves.toBeUndefined();
+
+        available = true;
+        const recovered = await connectExistingSession(server, remote.sessionId);
+        const recoveredExit = waitForRpcExit(recovered.socket, "822");
+        recovered.socket.send(makeRpcFrame(256, "822"));
+        expect(await recoveredExit).toMatchObject({ exit: { _tag: "Success", value: "ok" } });
+        expect(server.remoteSessions.list()).toEqual([]);
+        expect(server.remoteSessions.size).toBe(0);
+      } finally {
+        release();
+        await server.close();
+      }
+    },
+  );
+
+  it("admits updater status only for an authenticated owner or approved remote RPC lease", async () => {
+    const server = await startTestServer();
+    const release: Array<() => void> = [];
+    let nextId = 700;
+    const updaterStatus = (socket: WebSocket, headers: Array<[string, string]> = []) => {
+      const frame = new Promise<Record<string, unknown>>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error("Updater RPC did not respond")), 2_000);
+        socket.once("message", (data: RawData) => {
+          clearTimeout(timeout);
+          resolve(JSON.parse(data.toString()) as Record<string, unknown>);
+        });
+      });
+      socket.send(
+        JSON.stringify({
+          _tag: "Request",
+          id: String(nextId++),
+          tag: WS_METHODS.serverDesktopUpdateStatus,
+          payload: {},
+          headers,
+        }),
+      );
+      return frame;
+    };
+    try {
+      for (const kind of ["owner", "client", "resource", "approved-remote"] as const) {
+        const issued = await Effect.runPromise(
+          server.sessions.issue({ role: kind === "owner" ? "owner" : "client" }),
+        );
+        if (kind === "approved-remote")
+          release.push(authorizeRemoteDesktopUpdateSession(issued.sessionId));
+        if (kind === "resource")
+          release.push(
+            bindRemoteAttachmentSession(issued.sessionId, {
+              environmentId: "environment",
+              rootFingerprint: "root",
+              userId: "user",
+              deviceJkt: "device",
+              trustGeneration: 1,
+            }),
+          );
+        const { socket } = await connectExistingSession(server, issued.sessionId, {
+          headers: { [WS_CONNECTION_SESSION_HEADER]: "owner:forged" },
+        });
+        const response = await updaterStatus(socket);
+        expect(response._tag).toBe("Exit");
+        expect(response.exit).toMatchObject({
+          _tag: kind === "owner" || kind === "approved-remote" ? "Success" : "Failure",
+        });
+        if (kind === "owner") {
+          const forged = await updaterStatus(socket, [
+            [WS_CONNECTION_SESSION_HEADER, "owner:forged"],
+          ]);
+          expect(forged.exit).toMatchObject({ _tag: "Success" });
+        }
+        socket.close();
+        await waitForClose(socket);
+      }
+    } finally {
+      release.forEach((dispose) => dispose());
+      await server.close();
+    }
+  });
+
+  it("keeps remote identity and native-method restrictions bound to the upgraded socket", async () => {
+    const server = await startTestServer();
+    const remote = await Effect.runPromise(server.sessions.issue({ role: "client" }));
+    const release = bindRemoteAttachmentSession(remote.sessionId, {
+      environmentId: "rpc-identity-environment",
+      rootFingerprint: "rpc-identity-root",
+      userId: "rpc-identity-owner",
+      deviceJkt: "rpc-identity-device",
+      trustGeneration: 1,
+    });
+    let nextId = 800;
+    const request = (socket: WebSocket, tag: string, headers: Array<[string, string]> = []) => {
+      const id = String(nextId++);
+      const exit = waitForRpcExit(socket, id);
+      socket.send(JSON.stringify({ _tag: "Request", id, tag, payload: {}, headers }));
+      return exit;
+    };
+    try {
+      const owner = await Effect.runPromise(server.sessions.issue({ role: "owner" }));
+      const { socket: ownerSocket } = await connectExistingSession(server, owner.sessionId);
+      const ownerKey = server.observedConnectionSessionKeys.at(-1)!;
+      const { socket } = await connectExistingSession(server, remote.sessionId);
+      const remoteKey = server.observedConnectionSessionKeys.at(-1)!;
+      const principal = server.connectionSessions.lookup(remoteKey)!.attachmentPrincipal;
+
+      expect((await request(ownerSocket, COMPUTER_WS_METHODS.getState)).exit).toMatchObject({
+        _tag: "Success",
+        value: "native-dispatch",
+      });
+      expect((await request(socket, "test.connection-identity")).exit).toMatchObject({
+        _tag: "Success",
+        value: { role: "client", ...principal, metadata: null },
+      });
+      for (const headers of [
+        [],
+        [[WS_CONNECTION_SESSION_HEADER, "unknown-session"]],
+        [[WS_CONNECTION_SESSION_HEADER.toUpperCase(), ownerKey]],
+        [
+          [WS_CONNECTION_SESSION_HEADER, ownerKey],
+          [WS_CONNECTION_SESSION_HEADER, "unknown-session"],
+        ],
+      ] satisfies Array<Array<[string, string]>>) {
+        const denied = await request(socket, COMPUTER_WS_METHODS.getState, headers);
+        expect(denied.exit).toMatchObject({ _tag: "Failure" });
+        expect(JSON.stringify(denied.exit)).toContain(REMOTE_NATIVE_UNAVAILABLE);
+        expect(
+          (
+            await request(socket, "test.connection-identity", [
+              ...headers,
+              ["x-synara-test-metadata", "retained"],
+            ])
+          ).exit,
+        ).toMatchObject({
+          _tag: "Success",
+          value: { role: "client", ...principal, metadata: "retained" },
+        });
+      }
+      expect(server.observedNativeRpc.calls).toBe(1);
+    } finally {
+      release();
+      await server.close();
+    }
+  });
+
   it("exposes the authenticated session to RPC handlers for the connection lifetime", async () => {
     const server = await startTestServer();
     try {
-      // Regression: RPC handlers run on fibers forked from the layer-build
-      // scope, so the upgrade's authenticated role/principal must travel via
-      // the connection-session registry, not fiber context (the owner-only
-      // external MCP methods failed for everyone when this broke).
       const issued = await Effect.runPromise(server.sessions.issue({ role: "owner" }));
       const websocket = await Effect.runPromise(
         server.sessions.issueWebSocketToken(issued.sessionId),
@@ -824,15 +1479,141 @@ describe("websocketRpcRouteLayer connection lifecycle", () => {
       expect(server.connectionSessions.lookup(sessionKey)).toEqual({
         role: "owner",
         attachmentPrincipal: { ownerKind: "session", ownerId: issued.sessionId },
+        desktopUpdateAuthority: `owner:${issued.sessionId}`,
       });
+
+      const interests = new ComputerEventInterests(server.connectionSessions.onClose);
+      const event = {
+        type: "computer.thread-state",
+        state: { threadId: "state-only-view" },
+      } as ComputerEvent;
+      interests.watch(sessionKey, "state-only-view");
+      expect(interests.accepts(sessionKey, event)).toBe(true);
 
       socket.close();
       await waitForClose(socket);
       await waitForObserved(() => server.connectionSessions.lookup(sessionKey) === undefined);
+      expect(interests.accepts(sessionKey, event)).toBe(false);
     } finally {
       await server.close();
     }
   }, 4_000);
+
+  it("ACKs finite replay over real RPC and isolates a no-ACK live overflow", async () => {
+    const server = await startTestServer();
+    const pendingAcks = new Set<ReturnType<typeof setTimeout>>();
+    try {
+      const { socket } = await connectSession(server);
+      const replay: number[] = [];
+      const healthy: number[] = [];
+      const exits = new Map<string, unknown>();
+      let stalledBatch = false;
+      socket.on("message", (data: RawData) => {
+        const frame = JSON.parse(data.toString());
+        const id = String(frame.requestId);
+        if (frame._tag === "Exit") exits.set(id, frame.exit);
+        if (frame._tag !== "Chunk") return;
+        if (id === "510") {
+          stalledBatch = true;
+          return;
+        }
+        if (id === "511") replay.push(...frame.values);
+        if (id === "512") healthy.push(...frame.values);
+        const timer = setTimeout(() => {
+          pendingAcks.delete(timer);
+          socket.send(JSON.stringify({ _tag: "Ack", requestId: frame.requestId }));
+        }, 1);
+        pendingAcks.add(timer);
+      });
+      const request = (id: string, mode: string) =>
+        socket.send(
+          JSON.stringify({
+            _tag: "Request",
+            id,
+            tag: "test.budget-stream",
+            payload: { mode },
+            headers: [],
+          }),
+        );
+      request("510", "stalled");
+      request("511", "replay");
+      await waitForObserved(() => stalledBatch);
+      await server.releaseBudgetStream();
+      await waitForObserved(() => server.observedBudgetStream.finalized === 1);
+      socket.send(JSON.stringify({ _tag: "Ack", requestId: "510" }));
+      await waitForObserved(() => exits.has("510") && exits.has("511"));
+      expect(JSON.stringify(exits.get("510"))).toContain(ORCHESTRATION_STREAM_OVERFLOW_CODE);
+      expect(replay).toEqual(Array.from({ length: 1101 }, (_, sequence) => sequence));
+      request("512", "healthy");
+      await waitForObserved(() => exits.has("512"));
+      expect(healthy).toEqual([42]);
+      expect(socket.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      for (const timer of pendingAcks) clearTimeout(timer);
+      await server.close();
+    }
+  }, 5_000);
+
+  it("reattaches to one Git action after the actual WebSocket closes", async () => {
+    const server = await startTestServer();
+    try {
+      const first = await connectSession(server);
+      const input = {
+        actionId: "socket-reconnect",
+        cwd: "/repo",
+        action: "push",
+        recoverable: true,
+      };
+      first.socket.send(
+        JSON.stringify({
+          _tag: "Request",
+          id: "300",
+          tag: WS_METHODS.gitRunStackedAction,
+          payload: input,
+          headers: [],
+        }),
+      );
+      await waitForObserved(() => server.observedGitAction.started === 1);
+      const closed = waitForClose(first.socket);
+      first.socket.terminate();
+      await closed;
+      await waitForObserved(() => server.transportFinalizers.count >= 1);
+      expect(server.observedGitAction.finalized).toBe(0);
+
+      await server.releaseGitAction();
+      await waitForObserved(() => server.observedGitAction.finalized === 1);
+      const second = await connectExistingSession(server, first.sessionId);
+      const events: unknown[] = [];
+      second.socket.on("message", (data: RawData) => {
+        const frame = JSON.parse(data.toString());
+        if (frame._tag === "Chunk") {
+          events.push(...frame.values);
+          second.socket.send(JSON.stringify({ _tag: "Ack", requestId: frame.requestId }));
+        }
+      });
+      const exit = waitForRpcExit(second.socket, "301");
+      second.socket.send(
+        JSON.stringify({
+          _tag: "Request",
+          id: "301",
+          tag: WS_METHODS.gitRunStackedAction,
+          payload: { ...input, resume: true },
+          headers: [],
+        }),
+      );
+      await exit;
+      expect(events).toEqual([
+        expect.objectContaining({
+          actionId: input.actionId,
+          kind: "action_finished",
+          result: expect.objectContaining({ push: { status: "pushed" } }),
+        }),
+      ]);
+      expect(server.observedGitAction).toEqual({ started: 1, finalized: 1 });
+    } finally {
+      await server.close();
+    }
+  });
 
   it("closes with an established socket and finalizes its RPC work", async () => {
     const server = await startTestServer();

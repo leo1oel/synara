@@ -1,9 +1,37 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { DEFAULT_MODEL_BY_PROVIDER } from "@synara/contracts";
-import { Effect, FileSystem, Layer } from "effect";
+import { dirname } from "node:path";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  DEFAULT_DROID_GIT_TEXT_GENERATION_MODEL,
+  DEFAULT_GIT_TEXT_GENERATION_MODEL,
+  DEFAULT_MODEL_BY_PROVIDER,
+  type ServerSettings,
+  ServerSettingsPatch,
+} from "@synara/contracts";
+import {
+  deriveProviderInstances,
+  providerStartOptionsFromInstance,
+} from "@synara/shared/providerInstances";
+import { Effect, FileSystem, Layer, Schema, Stream } from "effect";
+import { isBetaFeatureEnabled } from "@synara/shared/betaFeatures";
 import { describe, expect, it } from "vitest";
 import { ServerConfig } from "./config";
-import { ServerSettingsLive, ServerSettingsService } from "./serverSettings";
+import { providerDisabledSettingsMessage } from "./provider/enabledProviderAdapter";
+import { ProviderCredentials, ProviderCredentialsLive } from "./providerCredentials";
+import {
+  gateBetaOnlyProviders,
+  resolveProofreadModelSelection,
+  resolveTextGenerationProvider,
+  redactServerSettingsForClient,
+  ServerSettingsLive,
+  ServerSettingsService,
+  withoutNewThreadDefaultsOnlyChanges,
+} from "./serverSettings";
+import {
+  ServerSettings as ServerSettingsSchema,
+  ServerSettingsPatch as ServerSettingsPatchSchema,
+  ServerUpdateSettingsInput,
+} from "@synara/contracts";
 
 const serverConfigLayer = ServerConfig.layerTest(process.cwd(), {
   prefix: "synara-settings-test-",
@@ -16,6 +44,365 @@ const runWithSettings = <A, E>(
 ) => Effect.runPromise(effect.pipe(Effect.provide(testLayer)) as Effect.Effect<A, E, never>);
 
 describe("ServerSettingsService", () => {
+  it("defaults usage-limit recovery off and persists policy invalidation across restart", async () => {
+    expect(Schema.decodeSync(ServerSettingsSchema)({})).toMatchObject({
+      autoResumeAfterUsageLimits: false,
+      usageLimitRecoveryEpoch: 0,
+    });
+    const result = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        const config = yield* ServerConfig;
+        yield* service.start;
+        yield* service.updateSettings({ autoResumeAfterUsageLimits: true });
+        yield* service.updateSettings({ autoResumeAfterUsageLimits: false });
+        yield* service.updateSettings({ autoResumeAfterUsageLimits: false });
+        yield* service.updateSettings({ autoResumeAfterUsageLimits: true });
+        const spoofed = Schema.decodeUnknownSync(ServerSettingsPatchSchema)({
+          usageLimitRecoveryEpoch: 0,
+        });
+        yield* service.updateSettings(spoofed);
+        return yield* Effect.gen(function* () {
+          const restarted = yield* ServerSettingsService;
+          yield* restarted.start;
+          return yield* restarted.getSettings;
+        }).pipe(
+          Effect.provide(
+            ServerSettingsLive.pipe(
+              Layer.provide(Layer.merge(NodeServices.layer, Layer.succeed(ServerConfig, config))),
+            ),
+          ),
+        );
+      }),
+    );
+    expect(result).toMatchObject({ autoResumeAfterUsageLimits: true, usageLimitRecoveryEpoch: 1 });
+  });
+
+  it.each(["startup", "update"] as const)(
+    "preserves a settings envelope from a newer build during %s",
+    async (operation) => {
+      await runWithSettings(
+        Effect.gen(function* () {
+          const service = yield* ServerSettingsService;
+          const { settingsPath } = yield* ServerConfig;
+          const fs = yield* FileSystem.FileSystem;
+          if (operation === "update") yield* service.start;
+          yield* fs.makeDirectory(dirname(settingsPath), { recursive: true });
+          const saved = JSON.stringify({
+            revision: 12,
+            migrationVersion: 10,
+            settings: { futurePreference: "preserved", keepAwakeMode: "off" },
+          });
+          yield* fs.writeFileString(settingsPath, saved);
+          const attempt = operation === "startup" ? service.start : service.updateSettings({});
+          const outcome = yield* Effect.exit(attempt.pipe(Effect.asVoid));
+          expect(yield* fs.readFileString(settingsPath)).toBe(saved);
+          expect(outcome._tag).toBe("Failure");
+        }),
+      );
+    },
+  );
+
+  it("persists the turn inactivity policy across restart", async () => {
+    const value = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        const config = yield* ServerConfig;
+        yield* service.start;
+        yield* service.updateSettings({ turnIdleTimeout: "off" });
+        return yield* Effect.gen(function* () {
+          const fresh = yield* ServerSettingsService;
+          yield* fresh.start;
+          return (yield* fresh.getSettingsView).turnIdleTimeout;
+        }).pipe(
+          Effect.provide(
+            ServerSettingsLive.pipe(
+              Layer.provide(Layer.merge(NodeServices.layer, Layer.succeed(ServerConfig, config))),
+            ),
+          ),
+        );
+      }),
+    );
+    expect(value).toBe("off");
+  });
+
+  it("defaults provider priority on and persists an opt-out across restart", async () => {
+    expect(Schema.decodeSync(ServerSettingsSchema)({}).lowerProviderProcessPriority).toBe(true);
+    const settings = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        const config = yield* ServerConfig;
+        yield* service.start;
+        yield* service.updateSettings({ lowerProviderProcessPriority: false });
+        return yield* Effect.gen(function* () {
+          const restarted = yield* ServerSettingsService;
+          yield* restarted.start;
+          return yield* restarted.getSettingsView;
+        }).pipe(
+          Effect.provide(
+            ServerSettingsLive.pipe(
+              Layer.provide(Layer.merge(NodeServices.layer, Layer.succeed(ServerConfig, config))),
+            ),
+          ),
+        );
+      }),
+    );
+    expect(settings.lowerProviderProcessPriority).toBe(false);
+  });
+  it("persists writing style and custom instructions across a service restart", async () => {
+    const result = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        const config = yield* ServerConfig;
+        yield* service.start;
+        yield* service.updateSettings({
+          sourceControlWritingStyle: "custom",
+          sourceControlCustomInstructions: "Use short bullets.\nKeep titles concise.",
+        });
+        return yield* Effect.gen(function* () {
+          const restarted = yield* ServerSettingsService;
+          yield* restarted.start;
+          return yield* restarted.getSettings;
+        }).pipe(
+          Effect.provide(
+            ServerSettingsLive.pipe(
+              Layer.provide(Layer.merge(NodeServices.layer, Layer.succeed(ServerConfig, config))),
+            ),
+          ),
+        );
+      }),
+    );
+    expect(result).toMatchObject({
+      sourceControlWritingStyle: "custom",
+      sourceControlCustomInstructions: "Use short bullets.\nKeep titles concise.",
+    });
+  });
+
+  it("persists keepAwakeMode and reloads it", async () => {
+    const result = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        const { settingsPath } = yield* ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        yield* service.start;
+        const updated = yield* service.updateSettings({ keepAwakeMode: "agent" });
+        const raw = yield* fs.readFileString(settingsPath);
+        return { updated, parsed: JSON.parse(raw) as unknown };
+      }),
+    );
+
+    expect(result.updated.keepAwakeMode).toBe("agent");
+    expect(result.parsed).toMatchObject({ settings: { keepAwakeMode: "agent" } });
+  });
+
+  it("persists an independent compile repair model across restart", async () => {
+    const result = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        const config = yield* ServerConfig;
+        yield* service.start;
+        const before = yield* service.getSettings;
+        yield* service.updateSettings({
+          compileRepairModelSelection: { provider: "claudeAgent", model: "claude-sonnet-4-6" },
+        });
+        const restarted = yield* Effect.gen(function* () {
+          const next = yield* ServerSettingsService;
+          yield* next.start;
+          return yield* next.getSettings;
+        }).pipe(
+          Effect.provide(
+            ServerSettingsLive.pipe(
+              Layer.provide(Layer.merge(NodeServices.layer, Layer.succeed(ServerConfig, config))),
+            ),
+          ),
+        );
+        return { before, restarted };
+      }),
+    );
+    expect(result.restarted.compileRepairModelSelection).toEqual({
+      provider: "claudeAgent",
+      instanceId: "claudeAgent",
+      model: "claude-sonnet-4-6",
+    });
+    expect(result.restarted.textGenerationModelSelection).toEqual(
+      result.before.textGenerationModelSelection,
+    );
+  });
+
+  it("keeps each task's own effort and speed across restart", async () => {
+    const result = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        const config = yield* ServerConfig;
+        yield* service.start;
+        yield* service.updateSettings({
+          compileRepairModelSelection: {
+            provider: "codex",
+            model: "gpt-5.4",
+            options: { reasoningEffort: "high", fastMode: true },
+          },
+          textGenerationModelSelection: {
+            provider: "codex",
+            model: "gpt-5.4",
+            options: { reasoningEffort: "low", fastMode: true },
+          },
+        });
+        const restarted = yield* Effect.gen(function* () {
+          const next = yield* ServerSettingsService;
+          yield* next.start;
+          return yield* next.getSettings;
+        }).pipe(
+          Effect.provide(
+            ServerSettingsLive.pipe(
+              Layer.provide(Layer.merge(NodeServices.layer, Layer.succeed(ServerConfig, config))),
+            ),
+          ),
+        );
+        return { restarted };
+      }),
+    );
+    // Independently saved: a multi-file repair at high effort, a commit message
+    // at low effort with Fast, and neither following the other.
+    expect(result.restarted.compileRepairModelSelection.options).toEqual({
+      reasoningEffort: "high",
+      fastMode: true,
+    });
+    expect(result.restarted.textGenerationModelSelection.options).toEqual({
+      reasoningEffort: "low",
+      fastMode: true,
+    });
+  });
+
+  it("keeps a Codex task's catalog-only effort and speed across restart", async () => {
+    // GPT-6.2 Sol comes from Codex's own model/list (Extra High, Fast and
+    // Ultrafast); the static table does not know it, and the settings file
+    // loads before that catalog is fetched.
+    const result = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        const config = yield* ServerConfig;
+        yield* service.start;
+        yield* service.updateSettings({
+          compileRepairModelSelection: {
+            provider: "codex",
+            model: "gpt-6.2-sol",
+            options: { reasoningEffort: "xhigh", serviceTier: "ultrafast" },
+          },
+          textGenerationModelSelection: {
+            provider: "codex",
+            model: "gpt-6.2-astra",
+            options: { reasoningEffort: "xhigh", fastMode: true },
+          },
+          proofreadModelSelection: {
+            provider: "codex",
+            model: "gpt-6.2-sol",
+            options: { reasoningEffort: "max", serviceTier: "ultrafast" },
+          },
+        });
+        const restarted = yield* Effect.gen(function* () {
+          const next = yield* ServerSettingsService;
+          yield* next.start;
+          return yield* next.getSettings;
+        }).pipe(
+          Effect.provide(
+            ServerSettingsLive.pipe(
+              Layer.provide(Layer.merge(NodeServices.layer, Layer.succeed(ServerConfig, config))),
+            ),
+          ),
+        );
+        return { restarted };
+      }),
+    );
+    expect(result.restarted.compileRepairModelSelection).toEqual({
+      provider: "codex",
+      instanceId: "codex",
+      model: "gpt-6.2-sol",
+      options: { reasoningEffort: "xhigh", serviceTier: "ultrafast" },
+    });
+    expect(result.restarted.textGenerationModelSelection.options).toEqual({
+      reasoningEffort: "xhigh",
+      fastMode: true,
+    });
+    expect(result.restarted.proofreadModelSelection?.options).toEqual({
+      reasoningEffort: "max",
+      serviceTier: "ultrafast",
+    });
+  });
+
+  it("drops an effort or a speed the chosen model cannot take", async () => {
+    const result = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        yield* service.start;
+        // Claude Fable runs fast in a chat but not through the tool-free text
+        // path, and Claude Haiku offers neither effort levels nor Fast.
+        yield* service.updateSettings({
+          textGenerationModelSelection: {
+            provider: "claudeAgent",
+            model: "claude-fable-5-2",
+            options: { effort: "max", fastMode: true },
+          },
+          compileRepairModelSelection: {
+            provider: "claudeAgent",
+            model: "claude-haiku-4-5",
+            options: { effort: "high", fastMode: true },
+          },
+        });
+        return yield* service.getSettings;
+      }),
+    );
+    expect(result.textGenerationModelSelection.options).toEqual({ effort: "max" });
+    expect(result.compileRepairModelSelection.options).toBeUndefined();
+  });
+
+  it("persists a proofreading override across restart and clears it back to inheriting", async () => {
+    const result = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        const config = yield* ServerConfig;
+        yield* service.start;
+        const before = yield* service.getSettings;
+        yield* service.updateSettings({
+          proofreadModelSelection: { provider: "claudeAgent", model: "claude-sonnet-4-6" },
+        });
+        const restart = Effect.gen(function* () {
+          const next = yield* ServerSettingsService;
+          yield* next.start;
+          return yield* next.getSettings;
+        }).pipe(
+          Effect.provide(
+            ServerSettingsLive.pipe(
+              Layer.provide(Layer.merge(NodeServices.layer, Layer.succeed(ServerConfig, config))),
+            ),
+          ),
+        );
+        const restarted = yield* restart;
+        yield* service.updateSettings({ proofreadModelSelection: null });
+        const cleared = yield* restart;
+        return { before, restarted, cleared };
+      }),
+    );
+    expect(result.before.proofreadModelSelection).toBeNull();
+    expect(resolveProofreadModelSelection(result.before)).toEqual({
+      selection: result.before.textGenerationModelSelection,
+      source: "git-writing",
+    });
+    const override = {
+      provider: "claudeAgent",
+      instanceId: "claudeAgent",
+      model: "claude-sonnet-4-6",
+    };
+    expect(result.restarted.proofreadModelSelection).toEqual(override);
+    expect(resolveProofreadModelSelection(result.restarted)).toEqual({
+      selection: override,
+      source: "proofreading",
+    });
+    expect(result.restarted.textGenerationModelSelection).toEqual(
+      result.before.textGenerationModelSelection,
+    );
+    expect(result.cleared.proofreadModelSelection).toBeNull();
+  });
+
   it("loads defaults when settings file does not exist", async () => {
     const settings = await runWithSettings(
       Effect.gen(function* () {
@@ -31,45 +418,214 @@ describe("ServerSettingsService", () => {
     expect(settings.enableProviderUpdateChecks).toBe(true);
   });
 
-  it("persists updates and reloads them", async () => {
+  it("turns a disabled legacy provider into a disabled instance while retaining its custom configuration", async () => {
+    const result = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        const config = yield* ServerConfig;
+        const { settingsPath } = config;
+        const fs = yield* FileSystem.FileSystem;
+        yield* fs.makeDirectory(dirname(settingsPath), { recursive: true });
+        yield* fs.writeFileString(
+          settingsPath,
+          JSON.stringify({
+            revision: 4,
+            migrationVersion: 2,
+            settings: {
+              enableProviderUpdateChecks: false,
+              providers: {
+                codex: {
+                  enabled: false,
+                  binaryPath: "/usr/local/bin/codex",
+                  customModels: ["gpt-custom"],
+                },
+              },
+            },
+          }),
+        );
+        yield* service.start;
+        const updated = yield* service.getSettings;
+        const legacyPatch = Schema.decodeUnknownSync(ServerSettingsPatch)({
+          providers: { codex: { enabled: false, customModels: ["gpt-custom"] } },
+        });
+        yield* service.updateSettings(legacyPatch);
+        const raw = yield* fs.readFileString(settingsPath);
+        const restarted = yield* Effect.gen(function* () {
+          const next = yield* ServerSettingsService;
+          yield* next.start;
+          return yield* next.getSettings;
+        }).pipe(
+          Effect.provide(
+            ServerSettingsLive.pipe(
+              Layer.provide(Layer.merge(NodeServices.layer, Layer.succeed(ServerConfig, config))),
+            ),
+          ),
+        );
+        return { updated, restarted, legacyPatch, parsed: JSON.parse(raw) as unknown };
+      }),
+    );
+
+    expect(result.updated.enableProviderUpdateChecks).toBe(false);
+    // The legacy field stays normalized to true; the off switch lives on the instance.
+    expect(result.updated.providers.codex.enabled).toBe(true);
+    expect(result.updated.providerInstances.codex).toEqual({ driver: "codex", enabled: false });
+    expect(result.restarted.providerInstances.codex).toEqual({ driver: "codex", enabled: false });
+    expect(result.parsed).toHaveProperty("settings.providerInstances.codex.enabled", false);
+    expect(result.updated.providers.codex.binaryPath).toBe("/usr/local/bin/codex");
+    expect(result.updated.providers.codex.customModels).toEqual(["gpt-custom"]);
+    expect(result.legacyPatch.providers?.codex).not.toHaveProperty("enabled");
+    expect(result.restarted.providers.codex).toEqual(result.updated.providers.codex);
+    expect(result.parsed).toHaveProperty("migrationVersion", 3);
+    expect(result.parsed).toHaveProperty("settings.providers.codex.enabled", true);
+  });
+
+  it.each([
+    [1, "gpt-5.4-mini", DEFAULT_GIT_TEXT_GENERATION_MODEL],
+    [2, "gpt-5.6-luna", DEFAULT_GIT_TEXT_GENERATION_MODEL],
+    [2, "gpt-5.5", "gpt-5.5"],
+    // Lattice already persisted version 3 before 0.9.1; keep those selections.
+    [3, "gpt-5.6-luna", "gpt-5.6-luna"],
+    [3, "gpt-5.4-mini", "gpt-5.4-mini"],
+  ])("updates saved Git writing selection %s/%s", async (migrationVersion, model, expected) => {
     const result = await runWithSettings(
       Effect.gen(function* () {
         const service = yield* ServerSettingsService;
         const { settingsPath } = yield* ServerConfig;
         const fs = yield* FileSystem.FileSystem;
-        yield* service.start;
-
-        const updated = yield* service.updateSettings({
-          enableAssistantStreaming: true,
-          enableProviderUpdateChecks: false,
-          providers: {
-            codex: {
-              binaryPath: "/usr/local/bin/codex",
-              customModels: ["gpt-custom"],
+        yield* fs.makeDirectory(dirname(settingsPath), { recursive: true });
+        yield* fs.writeFileString(
+          settingsPath,
+          JSON.stringify({
+            revision: 7,
+            migrationVersion,
+            settings: {
+              textGenerationModelSelection: {
+                provider: "codex",
+                model,
+              },
             },
-          },
-        });
-        const raw = yield* fs.readFileString(settingsPath);
-        return { updated, parsed: JSON.parse(raw) as unknown };
+          }),
+        );
+
+        yield* service.start;
+        const settings = yield* service.getSettings;
+        const persisted = JSON.parse(yield* fs.readFileString(settingsPath)) as {
+          migrationVersion: number;
+          settings: { textGenerationModelSelection: { model: string } };
+        };
+        return { settings, persisted };
       }),
     );
 
-    expect(result.updated.enableAssistantStreaming).toBe(true);
-    expect(result.updated.enableProviderUpdateChecks).toBe(false);
-    expect(result.updated.providers.codex.binaryPath).toBe("/usr/local/bin/codex");
-    expect(result.parsed).toMatchObject({
-      revision: 1,
-      migrationVersion: 1,
-      settings: {
-        enableAssistantStreaming: true,
-        enableProviderUpdateChecks: false,
-        providers: {
-          codex: {
-            binaryPath: "/usr/local/bin/codex",
-            customModels: ["gpt-custom"],
-          },
-        },
+    expect(result.settings.textGenerationModelSelection.model).toBe(expected);
+    expect(result.persisted.migrationVersion).toBe(3);
+    expect(result.persisted.settings.textGenerationModelSelection.model).toBe(expected);
+  });
+
+  it("migrates a removed Kilo text-generation selection to OpenCode", async () => {
+    const result = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        const { settingsPath } = yield* ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        yield* fs.makeDirectory(dirname(settingsPath), { recursive: true });
+        yield* fs.writeFileString(
+          settingsPath,
+          JSON.stringify({
+            revision: 3,
+            migrationVersion: 2,
+            settings: {
+              enableProviderUpdateChecks: false,
+              textGenerationModelSelection: {
+                provider: "kilo",
+                model: "kilo/kilo-auto/free",
+              },
+              providers: {
+                kilo: {
+                  enabled: true,
+                  binaryPath: "/opt/kilo",
+                  serverUrl: "http://127.0.0.1:4096",
+                  customModels: ["provider/shared-model"],
+                },
+                opencode: {
+                  enabled: true,
+                  binaryPath: "/opt/opencode",
+                  customModels: ["provider/opencode-model"],
+                },
+              },
+            },
+          }),
+        );
+
+        yield* service.start;
+        const settings = yield* service.getSettings;
+        const settingsFileExists = yield* fs.exists(settingsPath);
+        return { settings, settingsFileExists };
+      }),
+    );
+
+    expect(result.settingsFileExists).toBe(true);
+    expect(result.settings.enableProviderUpdateChecks).toBe(false);
+    expect(result.settings.textGenerationModelSelection).toMatchObject({
+      provider: "opencode",
+      model: "kilo/kilo-auto/free",
+    });
+    expect(result.settings.providers.opencode).toMatchObject({
+      binaryPath: "/opt/opencode",
+      customModels: ["provider/opencode-model", "provider/shared-model"],
+    });
+    expect(result.settings.providers.opencode.serverUrl).toBe("");
+  });
+
+  it("stores a task's effort and speed as the request carries them, across a restart", async () => {
+    // What Settings → Models sends when the writer picks Git writing's High
+    // effort and Fast speed: the patch travels as JSON, exactly as the RPC
+    // client encodes it. `Schema.Unknown` used to encode `options` as null
+    // here, so the choice never reached the settings file.
+    const wire = Schema.encodeSync(Schema.toCodecJson(ServerUpdateSettingsInput))({
+      textGenerationModelSelection: {
+        provider: "codex",
+        instanceId: "codex",
+        model: DEFAULT_GIT_TEXT_GENERATION_MODEL,
+        options: { reasoningEffort: "high", fastMode: true },
       },
+    });
+    expect(JSON.parse(JSON.stringify(wire))).toMatchObject({
+      textGenerationModelSelection: { options: { reasoningEffort: "high", fastMode: true } },
+    });
+    const request = Schema.decodeUnknownSync(Schema.toCodecJson(ServerUpdateSettingsInput))(wire);
+
+    const result = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        const config = yield* ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        yield* service.start;
+        yield* service.updateSettings(request);
+        const persisted = yield* fs.readFileString(config.settingsPath);
+        const restarted = yield* Effect.gen(function* () {
+          const next = yield* ServerSettingsService;
+          yield* next.start;
+          return yield* next.getSettingsView;
+        }).pipe(
+          Effect.provide(
+            ServerSettingsLive.pipe(
+              Layer.provide(Layer.merge(NodeServices.layer, Layer.succeed(ServerConfig, config))),
+            ),
+          ),
+        );
+        return { persisted, restarted };
+      }),
+    );
+
+    expect(JSON.parse(result.persisted).settings.textGenerationModelSelection.options).toEqual({
+      reasoningEffort: "high",
+      fastMode: true,
+    });
+    expect(result.restarted.textGenerationModelSelection).toMatchObject({
+      provider: "codex",
+      model: DEFAULT_GIT_TEXT_GENERATION_MODEL,
+      options: { reasoningEffort: "high", fastMode: true },
     });
   });
 
@@ -82,7 +638,6 @@ describe("ServerSettingsService", () => {
         yield* service.start;
         const view = yield* service.updateSettingsView({
           providers: {
-            kilo: { serverPassword: "kilo-secret" },
             opencode: { serverPassword: "opencode-secret" },
           },
         });
@@ -92,20 +647,85 @@ describe("ServerSettingsService", () => {
       }),
     );
 
-    expect(result.internal.providers.kilo.serverPasswordConfigured).toBe(true);
     expect(result.internal.providers.opencode.serverPasswordConfigured).toBe(true);
-    expect(result.view.providers.kilo).toMatchObject({ serverPasswordConfigured: true });
     expect(result.view.providers.opencode).toMatchObject({ serverPasswordConfigured: true });
-    expect(JSON.stringify(result.internal)).not.toContain("kilo-secret");
     expect(JSON.stringify(result.internal)).not.toContain("opencode-secret");
-    expect(JSON.stringify(result.view)).not.toContain("kilo-secret");
     expect(JSON.stringify(result.view)).not.toContain("opencode-secret");
     expect(JSON.stringify(result.view)).not.toContain('"serverPassword"');
-    expect(result.persisted).not.toContain("kilo-secret");
     expect(result.persisted).not.toContain("opencode-secret");
   });
 
-  it("resolves text generation selection away from disabled providers", async () => {
+  it.each([
+    {
+      name: "resolves text generation selection away from disabled providers",
+      overrides: {
+        textGenerationModelSelection: {
+          provider: "antigravity" as const,
+          model: DEFAULT_MODEL_BY_PROVIDER.antigravity,
+        },
+        providerInstances: { antigravity: { driver: "antigravity", enabled: false } },
+      },
+      expectedProvider: "codex" as const,
+    },
+    {
+      name: "falls back only to providers with dedicated Git text generation",
+      overrides: {
+        textGenerationModelSelection: {
+          provider: "codex" as const,
+          model: DEFAULT_MODEL_BY_PROVIDER.codex,
+        },
+        // Lattice has no driver-level enablement (7eabd821e); accounts are disabled
+        // per provider instance, here the default instance of each driver.
+        providerInstances: {
+          codex: { driver: "codex", enabled: false },
+          cursor: { driver: "cursor", enabled: false },
+        },
+      },
+      expectedProvider: "claudeAgent" as const,
+    },
+    {
+      name: "normalizes enabled but unsupported Git text generation selections",
+      overrides: {
+        textGenerationModelSelection: {
+          provider: "grok" as const,
+          model: DEFAULT_MODEL_BY_PROVIDER.grok,
+        },
+      },
+      expectedProvider: "codex" as const,
+    },
+    {
+      name: "falls back to droid when all ordered providers are disabled",
+      overrides: {
+        textGenerationModelSelection: {
+          provider: "opencode" as const,
+          model: DEFAULT_MODEL_BY_PROVIDER.opencode,
+        },
+        providerInstances: {
+          codex: { driver: "codex", enabled: false },
+          claudeAgent: { driver: "claudeAgent", enabled: false },
+          cursor: { driver: "cursor", enabled: false },
+          opencode: { driver: "opencode", enabled: false },
+        },
+      },
+      expectedProvider: "droid" as const,
+    },
+  ])("$name", async ({ overrides, expectedProvider }) => {
+    const settings = await Effect.runPromise(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        return yield* service.getSettings;
+      }).pipe(Effect.provide(ServerSettingsService.layerTest(overrides))),
+    );
+
+    expect(settings.textGenerationModelSelection.provider).toBe(expectedProvider);
+    expect(settings.textGenerationModelSelection.model).toBe(
+      expectedProvider === "droid"
+        ? DEFAULT_DROID_GIT_TEXT_GENERATION_MODEL
+        : DEFAULT_MODEL_BY_PROVIDER[expectedProvider],
+    );
+  });
+
+  it("keeps enabled text generation provider instances even when the legacy provider is disabled", async () => {
     const settings = await Effect.runPromise(
       Effect.gen(function* () {
         const service = yield* ServerSettingsService;
@@ -114,18 +734,707 @@ describe("ServerSettingsService", () => {
         Effect.provide(
           ServerSettingsService.layerTest({
             textGenerationModelSelection: {
-              provider: "antigravity",
-              model: DEFAULT_MODEL_BY_PROVIDER.antigravity,
+              provider: "claudeAgent",
+              instanceId: "claude_work",
+              model: DEFAULT_MODEL_BY_PROVIDER.claudeAgent,
             },
             providers: {
-              antigravity: { enabled: false },
+              claudeAgent: { enabled: false },
+            },
+            providerInstances: {
+              claude_work: {
+                driver: "claudeAgent",
+                enabled: true,
+                config: { homePath: "/tmp/claude-work" },
+              },
             },
           }),
         ),
       ),
     );
 
-    expect(settings.textGenerationModelSelection.provider).toBe("codex");
-    expect(settings.textGenerationModelSelection.model).toBe(DEFAULT_MODEL_BY_PROVIDER.codex);
+    expect(settings.textGenerationModelSelection).toMatchObject({
+      provider: "claudeAgent",
+      instanceId: "claude_work",
+      model: DEFAULT_MODEL_BY_PROVIDER.claudeAgent,
+    });
+  });
+
+  it("resolves text generation patches through the selected provider instance", async () => {
+    const settings = await Effect.runPromise(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        return yield* service.updateSettings({
+          providerInstances: {
+            work: {
+              driver: "claudeAgent",
+              enabled: true,
+              config: { homePath: "/tmp/claude-work" },
+            },
+          },
+          textGenerationModelSelection: {
+            provider: "codex",
+            instanceId: "work",
+            model: "custom-model",
+          },
+        });
+      }).pipe(Effect.provide(ServerSettingsService.layerTest())),
+    );
+
+    expect(settings.textGenerationModelSelection).toMatchObject({
+      provider: "claudeAgent",
+      instanceId: "work",
+      model: "custom-model",
+    });
+  });
+
+  it("maps legacy provider-only text generation patches to the provider default instance", async () => {
+    const settings = await Effect.runPromise(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        yield* service.updateSettings({
+          providerInstances: {
+            codex_work: {
+              driver: "codex",
+              enabled: true,
+              config: { homePath: "/tmp/codex-work" },
+            },
+          },
+          textGenerationModelSelection: {
+            instanceId: "codex_work",
+            model: "custom-work-model",
+          },
+        });
+        return yield* service.updateSettings({
+          textGenerationModelSelection: {
+            provider: "codex",
+            model: "gpt-5.4",
+          },
+        });
+      }).pipe(Effect.provide(ServerSettingsService.layerTest())),
+    );
+
+    expect(settings.textGenerationModelSelection).toMatchObject({
+      instanceId: "codex",
+      model: "gpt-5.4",
+    });
+  });
+
+  it("falls back from disabled text generation instances to a supported enabled instance", async () => {
+    const settings = await Effect.runPromise(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        return yield* service.getSettings;
+      }).pipe(
+        Effect.provide(
+          ServerSettingsService.layerTest({
+            textGenerationModelSelection: {
+              provider: "claudeAgent",
+              instanceId: "claude_work",
+              model: DEFAULT_MODEL_BY_PROVIDER.claudeAgent,
+            },
+            providerInstances: {
+              codex: { driver: "codex", enabled: false },
+              claudeAgent: { driver: "claudeAgent", enabled: false },
+              cursor: { driver: "cursor", enabled: false },
+              claude_work: {
+                driver: "claudeAgent",
+                enabled: false,
+                config: { homePath: "/tmp/claude-work" },
+              },
+              gemini_work: {
+                driver: "gemini",
+                enabled: true,
+                config: { binaryPath: "gemini" },
+              },
+              cursor_work: {
+                driver: "cursor",
+                enabled: true,
+                config: { binaryPath: "cursor-agent" },
+              },
+            },
+          }),
+        ),
+      ),
+    );
+
+    expect(settings.textGenerationModelSelection).toMatchObject({
+      provider: "cursor",
+      instanceId: "cursor_work",
+      model: DEFAULT_MODEL_BY_PROVIDER.cursor,
+    });
+  });
+
+  it("imports missing legacy provider instances without replacing current settings or credentials", async () => {
+    const result = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        const { settingsPath } = yield* ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        yield* service.start;
+        const current = yield* service.updateSettingsView({
+          providerInstances: {
+            claudeAgent: {
+              driver: "claudeAgent",
+              displayName: "Default account",
+              enabled: true,
+              config: { binaryPath: "/configured/claude" },
+              environment: [
+                { name: "ANTHROPIC_API_KEY", value: "fixture-current", sensitive: true },
+              ],
+            },
+            claude_server_only: { driver: "claudeAgent", enabled: true },
+          },
+        });
+        const legacy = Schema.decodeUnknownSync(ServerUpdateSettingsInput)({
+          legacyProviderInstances: {
+            claudeAgent: {
+              driver: "claudeAgent",
+              enabled: false,
+              config: { binaryPath: "/legacy/claude" },
+              environment: [{ name: "ANTHROPIC_API_KEY", value: "fixture-stale", sensitive: true }],
+            },
+            claude_legacy_only: {
+              driver: "claudeAgent",
+              displayName: "Legacy profile",
+              enabled: true,
+              environment: [
+                { name: "ANTHROPIC_API_KEY", value: "fixture-imported", sensitive: false },
+              ],
+            },
+          },
+        });
+        const first = yield* service.updateSettingsView(legacy);
+        expect(first.providerInstances).toMatchObject({
+          claudeAgent: current.providerInstances.claudeAgent,
+          claude_server_only: current.providerInstances.claude_server_only,
+        });
+        expect(first.providerInstances.claude_legacy_only).toMatchObject({
+          displayName: "Legacy profile",
+          enabled: true,
+          environment: [
+            { name: "ANTHROPIC_API_KEY", value: "", sensitive: true, valueRedacted: true },
+          ],
+        });
+        const replayed = yield* service.updateSettingsView(legacy);
+        expect(replayed.providerInstances).toEqual(first.providerInstances);
+        const settings = yield* service.getSettings;
+        const raw = yield* fs.readFileString(settingsPath);
+        return { settings, raw };
+      }),
+    );
+
+    expect(result.settings.providerInstances.claudeAgent?.environment?.[0]?.value).toBe(
+      "fixture-current",
+    );
+    expect(result.settings.providerInstances.claude_legacy_only?.environment?.[0]?.value).toBe(
+      "fixture-imported",
+    );
+    expect(result.raw).not.toContain("fixture-");
+    expect(JSON.parse(result.raw).settings).not.toHaveProperty("legacyProviderInstances");
+  });
+
+  it.each([true, false])(
+    "preserves an existing OpenCode endpoint and vault password during legacy import (%s)",
+    async (configured) => {
+      await runWithSettings(
+        Effect.gen(function* () {
+          const service = yield* ServerSettingsService;
+          yield* service.start;
+          if (configured) {
+            yield* service.updateSettingsView({
+              providers: {
+                opencode: {
+                  serverUrl: "https://current.example",
+                  serverPassword: "current-fixture",
+                },
+              },
+            });
+          }
+          const migrated = yield* service.updateSettingsView({
+            legacyProviders: {
+              opencode: { serverUrl: "https://legacy.example", serverPassword: "legacy-fixture" },
+              claudeAgent: { binaryPath: "/legacy/claude" },
+            },
+          });
+          expect(migrated.legacyProviderImportAcknowledged).toBe(true);
+          expect(migrated.providers.opencode.serverUrl).toBe(
+            configured ? "https://current.example" : "https://legacy.example",
+          );
+          expect(migrated.providers.claudeAgent.binaryPath).toBe("/legacy/claude");
+          const password = yield* Effect.gen(function* () {
+            const credentials = yield* ProviderCredentials;
+            return yield* credentials.getServerPassword("opencode");
+          }).pipe(Effect.provide(ProviderCredentialsLive.pipe(Layer.provide(NodeServices.layer))));
+          expect(password).toBe(configured ? "current-fixture" : "legacy-fixture");
+        }),
+      );
+    },
+  );
+
+  it("does not recreate a deleted provider instance when legacy import is retried after restart", async () => {
+    await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        const config = yield* ServerConfig;
+        yield* service.start;
+        const legacy = Schema.decodeUnknownSync(ServerUpdateSettingsInput)({
+          legacyProviderInstances: { claude_legacy: { driver: "claudeAgent" } },
+        });
+        const first = yield* service.updateSettingsView(legacy);
+        expect(first.providerInstances).toHaveProperty("claude_legacy");
+        yield* service.updateSettingsView({ providerInstances: {} });
+        const replayed = yield* Effect.gen(function* () {
+          const restarted = yield* ServerSettingsService;
+          yield* restarted.start;
+          return yield* restarted.updateSettingsView(legacy);
+        }).pipe(
+          Effect.provide(
+            ServerSettingsLive.pipe(
+              Layer.provide(Layer.merge(NodeServices.layer, Layer.succeed(ServerConfig, config))),
+            ),
+          ),
+        );
+        expect(replayed.providerInstances).not.toHaveProperty("claude_legacy");
+        expect(replayed.legacyProviderImportAcknowledged).toBe(true);
+      }),
+    );
+  });
+
+  it("replaces the providerInstances map on settings updates", async () => {
+    const settings = await Effect.runPromise(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        yield* service.updateSettings({
+          providerInstances: {
+            claude_work: {
+              driver: "claudeAgent",
+              enabled: true,
+              config: { homePath: "/tmp/claude-work" },
+            },
+            codex_work: {
+              driver: "codex",
+              enabled: true,
+              config: { homePath: "/tmp/codex-work" },
+            },
+          },
+        });
+        return yield* service.updateSettings({
+          providerInstances: {
+            claude_work: {
+              driver: "claudeAgent",
+              enabled: true,
+              config: { homePath: "/tmp/claude-work-2" },
+            },
+          },
+        });
+      }).pipe(Effect.provide(ServerSettingsService.layerTest())),
+    );
+
+    expect(settings.providerInstances.claude_work?.config).toMatchObject({
+      homePath: "/tmp/claude-work-2",
+    });
+    expect(settings.providerInstances.codex_work).toBeUndefined();
+  });
+
+  it("redacts sensitive provider-instance environment and config values for clients", () => {
+    const settings = redactServerSettingsForClient({
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        grok_work: {
+          driver: "grok",
+          enabled: true,
+          environment: [{ name: "XAI_API_KEY", value: "secret-token", sensitive: true }],
+          config: { binaryPath: "/opt/grok" },
+        },
+        opencode_work: {
+          driver: "opencode",
+          enabled: true,
+          config: {
+            serverUrl: "http://127.0.0.1:4096",
+            serverPassword: "opencode-secret",
+          },
+        },
+      },
+    });
+
+    expect(settings.providerInstances.grok_work?.environment).toEqual([
+      { name: "XAI_API_KEY", value: "", sensitive: true, valueRedacted: true },
+    ]);
+    expect(settings.providerInstances.opencode_work?.config).toEqual({
+      serverUrl: "http://127.0.0.1:4096",
+      serverPassword: "",
+      serverPasswordRedacted: true,
+    });
+  });
+
+  it("preserves redacted provider-instance environment values on writeback", async () => {
+    const settings = await Effect.runPromise(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        yield* service.updateSettings({
+          providerInstances: {
+            grok_work: {
+              driver: "grok",
+              enabled: true,
+              environment: [{ name: "XAI_API_KEY", value: "secret-token", sensitive: true }],
+              config: { binaryPath: "/opt/grok" },
+            },
+          },
+        });
+        return yield* service.updateSettings({
+          providerInstances: {
+            grok_work: {
+              driver: "grok",
+              displayName: "Grok Work",
+              enabled: true,
+              environment: [
+                { name: "XAI_API_KEY", value: "", sensitive: true, valueRedacted: true },
+              ],
+              config: { binaryPath: "/opt/grok" },
+            },
+          },
+        });
+      }).pipe(Effect.provide(ServerSettingsService.layerTest())),
+    );
+
+    expect(settings.providerInstances.grok_work?.environment).toEqual([
+      { name: "XAI_API_KEY", value: "secret-token", sensitive: true },
+    ]);
+    const grokWork = deriveProviderInstances(settings).find(
+      (instance) => instance.instanceId === "grok_work",
+    );
+    expect(grokWork).toBeDefined();
+    expect(grokWork ? providerStartOptionsFromInstance(grokWork) : undefined).toMatchObject({
+      grok: { environment: { XAI_API_KEY: "secret-token" } },
+    });
+    expect(
+      redactServerSettingsForClient(settings).providerInstances.grok_work?.environment,
+    ).toEqual([{ name: "XAI_API_KEY", value: "", sensitive: true, valueRedacted: true }]);
+  });
+
+  it("persists sensitive provider-instance environment values outside settings.json", async () => {
+    const result = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        const { settingsPath } = yield* ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        yield* service.start;
+        const updated = yield* service.updateSettings({
+          providerInstances: {
+            grok_work: {
+              driver: "grok",
+              enabled: true,
+              environment: [{ name: "XAI_API_KEY", value: "secret-token", sensitive: true }],
+            },
+          },
+        });
+        const raw = yield* fs.readFileString(settingsPath);
+        return { updated, persisted: JSON.parse(raw) as unknown, raw };
+      }),
+    );
+
+    expect(result.raw).not.toContain("secret-token");
+    expect(result.updated.providerInstances.grok_work?.environment).toEqual([
+      { name: "XAI_API_KEY", value: "secret-token", sensitive: true },
+    ]);
+    expect(result.persisted).toMatchObject({
+      settings: {
+        providerInstances: {
+          grok_work: {
+            environment: [{ name: "XAI_API_KEY", value: "", sensitive: true, valueRedacted: true }],
+          },
+        },
+      },
+    });
+  });
+
+  it("forces known provider credential environment variables into secret storage", async () => {
+    const result = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        const { settingsPath } = yield* ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        yield* service.start;
+        const updated = yield* service.updateSettings({
+          providerInstances: {
+            grok_work: {
+              driver: "grok",
+              enabled: true,
+              environment: [{ name: "XAI_API_KEY", value: "secret-token", sensitive: false }],
+            },
+          },
+        });
+        const raw = yield* fs.readFileString(settingsPath);
+        return { updated, raw };
+      }),
+    );
+
+    expect(result.raw).not.toContain("secret-token");
+    expect(result.updated.providerInstances.grok_work?.environment).toEqual([
+      { name: "XAI_API_KEY", value: "secret-token", sensitive: true },
+    ]);
+  });
+
+  it("preserves redacted provider-instance config secrets on writeback", async () => {
+    const settings = await Effect.runPromise(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        yield* service.updateSettings({
+          providerInstances: {
+            opencode_work: {
+              driver: "opencode",
+              enabled: true,
+              config: {
+                serverUrl: "http://127.0.0.1:4096",
+                serverPassword: "opencode-secret",
+              },
+            },
+          },
+        });
+        return yield* service.updateSettings({
+          providerInstances: {
+            opencode_work: {
+              driver: "opencode",
+              displayName: "OpenCode Work",
+              enabled: true,
+              config: {
+                serverUrl: "http://127.0.0.1:4096",
+                serverPassword: "",
+                serverPasswordRedacted: true,
+              },
+            },
+          },
+        });
+      }).pipe(Effect.provide(ServerSettingsService.layerTest())),
+    );
+
+    expect(settings.providerInstances.opencode_work?.config).toEqual({
+      serverUrl: "http://127.0.0.1:4096",
+      serverPassword: "opencode-secret",
+    });
+    expect(redactServerSettingsForClient(settings).providerInstances.opencode_work?.config).toEqual(
+      {
+        serverUrl: "http://127.0.0.1:4096",
+        serverPassword: "",
+        serverPasswordRedacted: true,
+      },
+    );
+  });
+
+  it("persists sensitive provider-instance config values in the secret store", async () => {
+    const result = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        const { settingsPath } = yield* ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        yield* service.start;
+
+        const updated = yield* service.updateSettings({
+          providerInstances: {
+            opencode_work: {
+              driver: "opencode",
+              enabled: true,
+              config: {
+                serverUrl: "http://127.0.0.1:4096",
+                serverPassword: "opencode-secret",
+              },
+            },
+          },
+        });
+        const raw = yield* fs.readFileString(settingsPath);
+        return { updated, parsed: JSON.parse(raw) as any, raw };
+      }),
+    );
+
+    expect(result.raw).not.toContain("opencode-secret");
+    expect(result.updated.providerInstances.opencode_work?.config).toEqual({
+      serverUrl: "http://127.0.0.1:4096",
+      serverPassword: "opencode-secret",
+    });
+    expect(result.parsed.settings.providerInstances.opencode_work.config).toEqual({
+      serverUrl: "http://127.0.0.1:4096",
+      serverPassword: "",
+      serverPasswordRedacted: true,
+    });
+  });
+
+  it("migrates plaintext provider-instance secrets from disk into redacted settings", async () => {
+    const result = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        const { settingsPath } = yield* ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        yield* fs.makeDirectory(settingsPath.slice(0, settingsPath.lastIndexOf("/")), {
+          recursive: true,
+        });
+        yield* fs.writeFileString(
+          settingsPath,
+          JSON.stringify({
+            ...DEFAULT_SERVER_SETTINGS,
+            providerInstances: {
+              grok_work: {
+                driver: "grok",
+                enabled: true,
+                environment: [{ name: "XAI_API_KEY", value: "secret-token", sensitive: true }],
+              },
+              opencode_work: {
+                driver: "opencode",
+                enabled: true,
+                config: {
+                  serverUrl: "http://127.0.0.1:4096",
+                  serverPassword: "opencode-secret",
+                },
+              },
+            },
+          }),
+        );
+
+        yield* service.start;
+        const settings = yield* service.getSettings;
+        const raw = yield* fs.readFileString(settingsPath);
+        return { settings, parsed: JSON.parse(raw) as any, raw };
+      }),
+    );
+
+    expect(result.settings.providerInstances.grok_work?.environment).toEqual([
+      { name: "XAI_API_KEY", value: "secret-token", sensitive: true },
+    ]);
+    expect(result.settings.providerInstances.opencode_work?.config).toEqual({
+      serverUrl: "http://127.0.0.1:4096",
+      serverPassword: "opencode-secret",
+    });
+    expect(result.raw).not.toContain("secret-token");
+    expect(result.raw).not.toContain("opencode-secret");
+    expect(result.parsed.settings.providerInstances.grok_work.environment).toEqual([
+      { name: "XAI_API_KEY", value: "", sensitive: true, valueRedacted: true },
+    ]);
+    expect(result.parsed.settings.providerInstances.opencode_work.config).toEqual({
+      serverUrl: "http://127.0.0.1:4096",
+      serverPassword: "",
+      serverPasswordRedacted: true,
+    });
+  });
+});
+
+const ompGatedOff = (feature: string) => feature !== "omp";
+const stableFeatureEnabled = (feature: string) => isBetaFeatureEnabled(feature, "production");
+
+describe("withoutNewThreadDefaultsOnlyChanges", () => {
+  it("drops changes that only touched the shared new-chat defaults", async () => {
+    const picked: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      newThreadDefaults: { ...DEFAULT_SERVER_SETTINGS.newThreadDefaults, runtimeMode: "auto" },
+    };
+    const keepAwake: ServerSettings = { ...picked, keepAwakeMode: "always" };
+    const passed = await Effect.runPromise(
+      withoutNewThreadDefaultsOnlyChanges(
+        Stream.fromIterable([picked, keepAwake]),
+        DEFAULT_SERVER_SETTINGS,
+      ).pipe(Stream.runCollect),
+    );
+    expect(Array.from(passed)).toEqual([keepAwake]);
+  });
+
+  it("persists the shared new-chat defaults through an update", async () => {
+    const settings = await runWithSettings(
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsService;
+        yield* service.start;
+        yield* service.updateSettings({
+          newThreadDefaults: {
+            modelSelectionByProvider: {
+              codex: { provider: "codex", model: "gpt-5.5", options: { fastMode: true } },
+            },
+            activeProvider: "codex",
+          },
+        });
+        return yield* service.updateSettings({
+          newThreadDefaults: {
+            modelSelectionByProvider: { codex: { provider: "codex", model: "gpt-5.5" } },
+            runtimeMode: "approval-required",
+          },
+        });
+      }),
+    );
+
+    expect(settings.newThreadDefaults).toEqual({
+      modelSelectionByProvider: {
+        codex: { provider: "codex", instanceId: "codex", model: "gpt-5.5" },
+      },
+      activeProvider: "codex",
+      runtimeMode: "approval-required",
+    });
+  });
+});
+
+describe("gateBetaOnlyProviders", () => {
+  const withOmpEnabled: ServerSettings = {
+    ...DEFAULT_SERVER_SETTINGS,
+    providers: {
+      ...DEFAULT_SERVER_SETTINGS.providers,
+      omp: { ...DEFAULT_SERVER_SETTINGS.providers.omp, enabled: true },
+    },
+  };
+
+  it("reads a gated-off provider as disabled without touching the others", () => {
+    const gated = gateBetaOnlyProviders(withOmpEnabled, ompGatedOff);
+    expect(gated.providers.omp.enabled).toBe(false);
+    expect(gated.providers.codex.enabled).toBe(true);
+    expect(withOmpEnabled.providers.omp.enabled).toBe(true);
+  });
+
+  it("preserves enabled Oh My Pi accounts in Stable", () => {
+    const settings: ServerSettings = {
+      ...withOmpEnabled,
+      providerInstances: {
+        omp_work: { driver: "omp", enabled: true, config: {} },
+      },
+    };
+    const gated = gateBetaOnlyProviders(settings, stableFeatureEnabled);
+    expect(gated).toBe(settings);
+    expect(gated.providers.omp.enabled).toBe(true);
+    expect(gated.providerInstances.omp_work?.enabled).toBe(true);
+    expect(providerDisabledSettingsMessage("omp", stableFeatureEnabled)).toBe(
+      "Oh My Pi is disabled in Settings > Providers.",
+    );
+  });
+
+  it("gates custom instances of a Beta-only driver", () => {
+    const settings: ServerSettings = {
+      ...withOmpEnabled,
+      providerInstances: {
+        omp_work: { driver: "omp", enabled: true, config: {} },
+        codex_work: { driver: "codex", enabled: true, config: {} },
+      },
+    };
+    const gated = gateBetaOnlyProviders(settings, ompGatedOff);
+    expect(gated.providerInstances.omp_work?.enabled).toBe(false);
+    expect(gated.providerInstances.codex_work?.enabled).toBe(true);
+    expect(settings.providerInstances.omp_work?.enabled).toBe(true);
+  });
+
+  it("leaves an already-disabled provider unchanged", () => {
+    const settings: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providers: {
+        ...DEFAULT_SERVER_SETTINGS.providers,
+        omp: { ...DEFAULT_SERVER_SETTINGS.providers.omp, enabled: false },
+      },
+    };
+    expect(gateBetaOnlyProviders(settings, ompGatedOff)).toBe(settings);
+  });
+
+  it("falls back to a non-gated provider for text generation", () => {
+    const settings: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      textGenerationModelSelection: { provider: "omp", model: "omp-auto" },
+      providers: {
+        ...DEFAULT_SERVER_SETTINGS.providers,
+        omp: { ...DEFAULT_SERVER_SETTINGS.providers.omp, enabled: true },
+      },
+    };
+    const projected = resolveTextGenerationProvider(gateBetaOnlyProviders(settings, ompGatedOff));
+    expect(projected.textGenerationModelSelection.provider).not.toBe("omp");
   });
 });

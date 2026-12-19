@@ -1,7 +1,3 @@
-// FILE: chatSelectionActions.ts
-// Purpose: Helpers for reading assistant text selections from the transcript without re-render churn.
-// Layer: Chat transcript interaction helpers
-
 export interface TranscriptAssistantSelection {
   assistantMessageId: string;
   text: string;
@@ -13,8 +9,8 @@ export interface TranscriptSelectionActionLayout {
   placement: "top" | "bottom";
 }
 
-const TRANSCRIPT_SELECTION_ACTION_WIDTH_PX = 292;
-const TRANSCRIPT_SELECTION_ACTION_HEIGHT_PX = 32;
+const TRANSCRIPT_SELECTION_ACTION_WIDTH_PX = 220;
+export const TRANSCRIPT_SELECTION_ACTION_HEIGHT_PX = 26;
 const TRANSCRIPT_SELECTION_ACTION_GAP_PX = 8;
 const NON_BREAKING_SPACE_PATTERN = /\u00a0/g;
 const WHITESPACE_PATTERN = /\s/;
@@ -145,7 +141,6 @@ function getSelectionRect(selection: Selection): DOMRect | null {
   return boundingRect.width > 0 || boundingRect.height > 0 ? boundingRect : null;
 }
 
-// Rect of the active window selection, for positioning floating selection actions.
 export function getActiveSelectionRect(): DOMRect | null {
   const selection = window.getSelection();
   if (!selection) {
@@ -154,8 +149,6 @@ export function getActiveSelectionRect(): DOMRect | null {
   return getSelectionRect(selection);
 }
 
-// `closest()` that escapes open shadow roots (e.g. the @pierre/diffs custom
-// element) by hopping from a shadow root to its host element.
 export function closestThroughShadow(start: Node | null, selector: string): HTMLElement | null {
   let node: Node | null = start;
   while (node) {
@@ -218,8 +211,11 @@ export function readTranscriptAssistantSelection(input: {
 export function resolveTranscriptSelectionActionLayout(input: {
   selectionRect: DOMRect | null;
   pointer: { x: number; y: number };
+  size?: { width: number; height: number };
   viewport?: { width: number; height: number } | null;
 }): TranscriptSelectionActionLayout {
+  const actionWidth = input.size?.width ?? TRANSCRIPT_SELECTION_ACTION_WIDTH_PX;
+  const actionHeight = input.size?.height ?? TRANSCRIPT_SELECTION_ACTION_HEIGHT_PX;
   const viewportWidth =
     input.viewport?.width ??
     (typeof window === "undefined" ? input.pointer.x + 8 : window.innerWidth);
@@ -236,29 +232,26 @@ export function resolveTranscriptSelectionActionLayout(input: {
   const availableAbove = selectionTop;
   const availableBelow = viewportHeight - selectionBottom;
   const placement =
-    availableAbove >= TRANSCRIPT_SELECTION_ACTION_HEIGHT_PX + TRANSCRIPT_SELECTION_ACTION_GAP_PX ||
+    availableAbove >= actionHeight + TRANSCRIPT_SELECTION_ACTION_GAP_PX ||
     availableAbove >= availableBelow
       ? "top"
       : "bottom";
   const unclampedTop =
     placement === "top"
-      ? selectionTop - TRANSCRIPT_SELECTION_ACTION_HEIGHT_PX - TRANSCRIPT_SELECTION_ACTION_GAP_PX
+      ? selectionTop - actionHeight - TRANSCRIPT_SELECTION_ACTION_GAP_PX
       : selectionBottom + TRANSCRIPT_SELECTION_ACTION_GAP_PX;
 
   return {
     left: Math.max(
       8,
       Math.min(
-        Math.round(anchorCenterX - TRANSCRIPT_SELECTION_ACTION_WIDTH_PX / 2),
-        Math.max(viewportWidth - TRANSCRIPT_SELECTION_ACTION_WIDTH_PX - 8, 8),
+        Math.round(anchorCenterX - actionWidth / 2),
+        Math.max(viewportWidth - actionWidth - 8, 8),
       ),
     ),
     top: Math.max(
       8,
-      Math.min(
-        Math.round(unclampedTop),
-        Math.max(viewportHeight - TRANSCRIPT_SELECTION_ACTION_HEIGHT_PX - 8, 8),
-      ),
+      Math.min(Math.round(unclampedTop), Math.max(viewportHeight - actionHeight - 8, 8)),
     ),
     placement,
   };

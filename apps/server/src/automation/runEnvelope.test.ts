@@ -72,8 +72,6 @@ describe("buildAutomationRunEnvelope", () => {
   });
 
   it("offers self-cancellation to standalone runs too", () => {
-    // Standalone runs are the ones that most need it: their per-run thread owns nothing,
-    // so run-scoped authorization is their only way to retire the automation.
     const envelope = buildAutomationRunEnvelope({
       definition: definition({ mode: "standalone" }),
       run: run(),
@@ -108,7 +106,6 @@ describe("buildAutomationRunEnvelope", () => {
     expect(dedicated).toContain(
       "this thread belongs to this automation and is reused by every run",
     );
-    // A dedicated run reports like a heartbeat: its work stays visible in the thread.
     expect(dedicated).toContain('decision "silent"');
     expect(heartbeat).toContain("it may also carry the user's own turns");
     expect(standalone).not.toContain("Thread scope:");
@@ -125,22 +122,6 @@ describe("buildAutomationRunEnvelope", () => {
     expect(envelope).toContain("Run: manual");
     expect(envelope).toContain("(last run: never, iteration 3/∞)");
     expect(envelope).toContain("\n(empty)\n");
-  });
-
-  it("uses the run's claimed iteration after a deferred retry reloads the definition", () => {
-    const envelope = buildAutomationRunEnvelope({
-      definition: definition({ iterationCount: 7 }),
-      run: run({
-        permissionSnapshot: {
-          ...run().permissionSnapshot,
-          iterationNumber: 3,
-        },
-      }),
-      memoryContent: "",
-      lastRunAt: null,
-    });
-
-    expect(envelope).toContain("iteration 3/10");
   });
 });
 

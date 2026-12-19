@@ -1,9 +1,12 @@
 import {
   formatModelDisplayName,
   humanizeModelSlug,
+  normalizeModelDisplayName,
   normalizeModelSlug,
+  resolveNewestKnownClaudeFamilyModel,
 } from "@synara/shared/model";
 import {
+  MODEL_OPTIONS_BY_PROVIDER,
   PROVIDER_DISPLAY_NAMES,
   type AntigravityModelOptions,
   type AntigravityModelSelection,
@@ -15,14 +18,18 @@ import {
   type CursorModelSelection,
   type DroidModelOptions,
   type DroidModelSelection,
+  type DevinModelOptions,
+  type DevinModelSelection,
   type GrokModelOptions,
   type GrokModelSelection,
-  type KiloModelSelection,
   type ModelSelection,
+  type OmpModelOptions,
+  type OmpModelSelection,
   type OpenCodeModelOptions,
   type OpenCodeModelSelection,
   type PiModelOptions,
   type PiModelSelection,
+  type ProviderInstanceId,
   type ProviderKind,
   type ProviderModelOptions,
 } from "@synara/contracts";
@@ -30,12 +37,31 @@ import { normalizeCursorModelVariantBaseId } from "./cursorModelVariants";
 
 export type ProviderOptions = ProviderModelOptions[ProviderKind];
 
+export interface ModelSelectionBuildMetadata {
+  readonly instanceId?: ProviderInstanceId | null | undefined;
+}
+
 export interface ProviderModelOption {
   slug: string;
   name: string;
+  aliases?: ReadonlyArray<string>;
   description?: string;
   upstreamProviderId?: string;
   upstreamProviderName?: string;
+}
+
+export function getOmpModelSelectionIssue(
+  model: string,
+  options: ReadonlyArray<{ slug: string; isCustom?: boolean }>,
+): string | null {
+  const selector = model.trim();
+  if (
+    !selector.startsWith("role:") ||
+    options.some((option) => option.slug === selector && option.isCustom !== true)
+  ) {
+    return null;
+  }
+  return "This saved OMP role is no longer supported. Choose an OMP model before sending.";
 }
 
 export interface ProviderModelOptionGroup {
@@ -44,10 +70,10 @@ export interface ProviderModelOptionGroup {
   options: ProviderModelOption[];
 }
 
-/**
- * Returns the provider provenance shown when a model is detached from its
- * normal upstream-provider group (for example, inside Favourites).
- */
+function normalizeCatalogModelName(name: string): string {
+  return normalizeModelDisplayName(name);
+}
+
 export function providerModelOptionProvenanceLabel(input: {
   provider: ProviderKind;
   option: ProviderModelOption;
@@ -80,7 +106,7 @@ export function formatProviderModelOptionName(input: {
     return trimmedSlug;
   }
 
-  if (input.provider === "kilo" || input.provider === "opencode" || input.provider === "pi") {
+  if (input.provider === "opencode" || input.provider === "pi" || input.provider === "omp") {
     const modelIdentifier = trimmedSlug.includes("/")
       ? trimmedSlug.slice(trimmedSlug.lastIndexOf("/") + 1)
       : trimmedSlug;
@@ -104,26 +130,62 @@ function normalizeDynamicModelSlug(provider: ProviderKind, slug: string): string
   return normalizeModelSlug(slug, provider) ?? slug;
 }
 
-/**
- * Folds runtime-discovered models into the static option list for a provider:
- * discovered models lead (with display names recovered from the static list when
- * possible), static built-ins fill gaps unless discovery fully owns the catalog
- * (antigravity/kilo/opencode/cursor), and user-defined custom models always survive.
- */
+// The CLI's Claude catalog interleaves families and shifts each release; rank by our curated catalog to keep strongest-first.
+const CLAUDE_CATALOG_RANK_BY_SLUG: ReadonlyMap<string, number> = new Map(
+  MODEL_OPTIONS_BY_PROVIDER.claudeAgent.map((model, index) => [model.slug as string, index]),
+);
+
+// Claude Code lists models by alias with the concrete id in resolvedModel; list under that id since the alias table can name an older release.
+export function normalizeClaudeModelOptionSlug(model: {
+  slug: string;
+  resolvedModel?: string | undefined;
+}): string {
+  const resolvedSlug = model.resolvedModel
+    ? normalizeDynamicModelSlug("claudeAgent", model.resolvedModel)
+    : null;
+  return resolvedSlug &&
+    (CLAUDE_CATALOG_RANK_BY_SLUG.has(resolvedSlug) ||
+      resolveNewestKnownClaudeFamilyModel(resolvedSlug))
+    ? resolvedSlug
+    : normalizeDynamicModelSlug("claudeAgent", model.slug);
+}
+
+function claudeModelRank(slug: string): number {
+  const catalogRank = CLAUDE_CATALOG_RANK_BY_SLUG.get(slug);
+  if (catalogRank !== undefined) {
+    return catalogRank;
+  }
+  const newestKnown = resolveNewestKnownClaudeFamilyModel(slug);
+  const familyRank = newestKnown ? CLAUDE_CATALOG_RANK_BY_SLUG.get(newestKnown) : undefined;
+  return familyRank === undefined ? -1 : familyRank - 0.5;
+}
+
+function orderClaudeModelOptions<T extends ProviderModelOption>(
+  options: ReadonlyArray<T>,
+): ReadonlyArray<T> {
+  return options.toSorted(
+    (left, right) => claudeModelRank(left.slug) - claudeModelRank(right.slug),
+  );
+}
+
 export function mergeDynamicModelOptions(input: {
   provider: ProviderKind;
   staticOptions: ReadonlyArray<ProviderModelOption & { isCustom?: boolean }>;
   dynamicModels: ReadonlyArray<{
     slug: string;
+    resolvedModel?: string | undefined;
     name?: string | null | undefined;
     description?: string | null | undefined;
     upstreamProviderId?: string | null | undefined;
     upstreamProviderName?: string | null | undefined;
   }>;
 }): ReadonlyArray<ProviderModelOption & { isCustom?: boolean }> {
-  const staticNameBySlug = new Map(input.staticOptions.map((model) => [model.slug, model.name]));
+  const staticNameBySlug = new Map(
+    input.staticOptions.filter((model) => !model.isCustom).map((model) => [model.slug, model.name]),
+  );
   const dynamicNormalizedSlugs = new Set<string>();
   const normalizedDynamicOptions: ProviderModelOption[] = [];
+  const claudeAliasesBySlug = new Map<string, string[]>();
 
   for (const dynamicModel of input.dynamicModels) {
     const rawName = dynamicModel.name?.trim() ?? "";
@@ -136,12 +198,27 @@ export function mergeDynamicModelOptions(input: {
       continue;
     }
 
-    const normalizedSlug = normalizeDynamicModelSlug(input.provider, dynamicModel.slug);
-    const rawSlug = dynamicModel.slug.trim().toLowerCase();
+    const normalizedSlug =
+      input.provider === "claudeAgent"
+        ? normalizeClaudeModelOptionSlug(dynamicModel)
+        : normalizeDynamicModelSlug(input.provider, dynamicModel.slug);
+    const modelIdentifier = normalizedSlug.slice(normalizedSlug.lastIndexOf("/") + 1);
     const displayNameFallback = formatProviderModelOptionName({
       provider: input.provider,
       slug: normalizedSlug,
     });
+    const discoveredSlug = dynamicModel.slug.trim();
+    // A context-qualified alias (`opus[1m]`) is left out: resolving it to the bare
+    // id would drop the window the selection asked for.
+    if (
+      input.provider === "claudeAgent" &&
+      discoveredSlug !== normalizedSlug &&
+      !/\[[^\]]+\]$/u.test(discoveredSlug)
+    ) {
+      const aliases = claudeAliasesBySlug.get(normalizedSlug) ?? [];
+      if (!aliases.includes(discoveredSlug)) aliases.push(discoveredSlug);
+      claudeAliasesBySlug.set(normalizedSlug, aliases);
+    }
     if (dynamicNormalizedSlugs.has(normalizedSlug)) {
       continue;
     }
@@ -150,10 +227,14 @@ export function mergeDynamicModelOptions(input: {
       slug: normalizedSlug,
       name:
         staticNameBySlug.get(normalizedSlug) ??
+        (input.provider === "claudeAgent" && resolveNewestKnownClaudeFamilyModel(normalizedSlug)
+          ? displayNameFallback
+          : undefined) ??
         (rawName.length > 0 &&
-        rawName.toLowerCase() !== rawSlug &&
-        rawName.toLowerCase() !== normalizedSlug.toLowerCase()
-          ? rawName
+        rawName !== dynamicModel.slug.trim() &&
+        rawName !== normalizedSlug &&
+        rawName !== modelIdentifier
+          ? normalizeCatalogModelName(rawName)
           : displayNameFallback),
       ...(dynamicModel.description?.trim() ? { description: dynamicModel.description.trim() } : {}),
       ...(dynamicModel.upstreamProviderId?.trim()
@@ -165,39 +246,68 @@ export function mergeDynamicModelOptions(input: {
     });
   }
 
+  const scopedProvider =
+    input.provider === "omp" || input.provider === "pi" || input.provider === "opencode";
+  const dynamicIdPartCounts = scopedProvider
+    ? normalizedDynamicOptions.reduce((counts, option) => {
+        const idPart = option.slug.slice(option.slug.lastIndexOf("/") + 1);
+        counts.set(idPart, (counts.get(idPart) ?? 0) + 1);
+        return counts;
+      }, new Map<string, number>())
+    : undefined;
+
   // Droid validates model values against its live ACP select options, so an
   // arbitrary custom slug is guaranteed to fail at session configuration.
   const customOnlyModels =
     input.provider === "droid"
       ? []
-      : input.staticOptions.filter(
-          (model) =>
-            "isCustom" in model &&
-            model.isCustom &&
-            !dynamicNormalizedSlugs.has(normalizeDynamicModelSlug(input.provider, model.slug)),
-        );
+      : input.staticOptions.filter((model) => {
+          if (!("isCustom" in model) || !model.isCustom) {
+            return false;
+          }
+          const normalizedCustomSlug = normalizeDynamicModelSlug(input.provider, model.slug);
+          if (dynamicNormalizedSlugs.has(normalizedCustomSlug)) {
+            return false;
+          }
+          if (
+            dynamicIdPartCounts !== undefined &&
+            !normalizedCustomSlug.includes("/") &&
+            dynamicIdPartCounts.get(normalizedCustomSlug) === 1
+          ) {
+            return false;
+          }
+          return true;
+        });
   const staticBuiltInModels = input.staticOptions.filter(
     (model) => !("isCustom" in model) || model.isCustom !== true,
   );
-  const missingStaticBuiltIns =
-    (input.provider === "antigravity" ||
-      input.provider === "kilo" ||
-      input.provider === "opencode" ||
-      input.provider === "cursor" ||
-      input.provider === "droid") &&
-    normalizedDynamicOptions.length > 0
-      ? []
-      : staticBuiltInModels.filter((model) => !dynamicNormalizedSlugs.has(model.slug));
+  const hasAuthoritativeCatalog =
+    input.provider === "codex" ||
+    (normalizedDynamicOptions.length > 0 &&
+      (input.provider === "antigravity" ||
+        input.provider === "opencode" ||
+        input.provider === "cursor" ||
+        input.provider === "droid" ||
+        input.provider === "grok" ||
+        input.provider === "devin"));
+  const missingStaticBuiltIns = hasAuthoritativeCatalog
+    ? []
+    : staticBuiltInModels.filter((model) => !dynamicNormalizedSlugs.has(model.slug));
 
-  const orderedDynamicOptions =
-    input.provider === "claudeAgent"
-      ? normalizedDynamicOptions.toReversed()
-      : normalizedDynamicOptions;
+  if (input.provider === "claudeAgent") {
+    const withAliases = normalizedDynamicOptions.map((option) => {
+      const aliases = claudeAliasesBySlug.get(option.slug);
+      return aliases ? { ...option, aliases } : option;
+    });
+    return [
+      ...orderClaudeModelOptions([...withAliases, ...missingStaticBuiltIns]),
+      ...customOnlyModels,
+    ];
+  }
 
-  return [...orderedDynamicOptions, ...missingStaticBuiltIns, ...customOnlyModels];
+  return [...normalizedDynamicOptions, ...missingStaticBuiltIns, ...customOnlyModels];
 }
 
-/** Returns a compact label for provider descriptions that begin with an `Nx` cost multiplier. */
 export function providerModelCostMultiplierLabel(description?: string): string | null {
   const multiplier = description?.trim().match(/^(\d+(?:\.\d+)?)x(?:\s|$)/i)?.[1];
   return multiplier ? `${multiplier}×` : null;
@@ -266,7 +376,6 @@ export function groupProviderModelOptionsWithFavorites(input: {
   ];
 }
 
-/** Long grouped model lists collapse provider sections to keep submenus scannable. */
 export const COLLAPSIBLE_MODEL_GROUP_THRESHOLD = 3;
 
 export function shouldUseCollapsibleModelGroups(groupCount: number, isSearching: boolean): boolean {
@@ -294,7 +403,16 @@ export function buildNextProviderOptions(
   patch: Record<string, unknown>,
 ): ProviderOptions {
   if (provider === "codex") {
-    return { ...(modelOptions as CodexModelOptions | undefined), ...patch } as CodexModelOptions;
+    const next = { ...(modelOptions as CodexModelOptions | undefined), ...patch };
+    if ("fastMode" in patch) {
+      const { serviceTier: _serviceTier, ...standardOrFast } = next;
+      return standardOrFast;
+    }
+    if (next.serviceTier === "ultrafast") {
+      const { fastMode: _fastMode, ...ultrafast } = next;
+      return ultrafast;
+    }
+    return next;
   }
   if (provider === "claudeAgent") {
     return { ...(modelOptions as ClaudeModelOptions | undefined), ...patch } as ClaudeModelOptions;
@@ -320,11 +438,23 @@ export function buildNextProviderOptions(
       ...patch,
     } as DroidModelOptions;
   }
+  if (provider === "devin") {
+    return {
+      ...(modelOptions as DevinModelOptions | undefined),
+      ...patch,
+    } as DevinModelOptions;
+  }
   if (provider === "opencode") {
     return {
       ...(modelOptions as OpenCodeModelOptions | undefined),
       ...patch,
     } as OpenCodeModelOptions;
+  }
+  if (provider === "omp") {
+    return {
+      ...(modelOptions as OmpModelOptions | undefined),
+      ...patch,
+    } as OmpModelOptions;
   }
   return {
     ...(modelOptions as PiModelOptions | undefined),
@@ -344,131 +474,148 @@ export function buildModelSelection(
   provider: "codex",
   model: string,
   options?: CodexModelOptions | null | undefined,
+  metadata?: ModelSelectionBuildMetadata,
 ): CodexModelSelection;
 export function buildModelSelection(
   provider: "claudeAgent",
   model: string,
   options?: ClaudeModelOptions | null | undefined,
-  supportsAutoMode?: boolean | undefined,
+  supportsAutoModeOrMetadata?: boolean | ModelSelectionBuildMetadata | undefined,
+  metadata?: ModelSelectionBuildMetadata,
 ): ClaudeModelSelection;
 export function buildModelSelection(
   provider: "cursor",
   model: string,
   options?: CursorModelOptions | null | undefined,
+  metadata?: ModelSelectionBuildMetadata,
 ): CursorModelSelection;
 export function buildModelSelection(
   provider: "antigravity",
   model: string,
   options?: AntigravityModelOptions | null | undefined,
+  metadata?: ModelSelectionBuildMetadata,
 ): AntigravityModelSelection;
 export function buildModelSelection(
   provider: "grok",
   model: string,
   options?: GrokModelOptions | null | undefined,
+  metadata?: ModelSelectionBuildMetadata,
 ): GrokModelSelection;
 export function buildModelSelection(
   provider: "droid",
   model: string,
   options?: DroidModelOptions | null | undefined,
+  metadata?: ModelSelectionBuildMetadata,
 ): DroidModelSelection;
 export function buildModelSelection(
   provider: "opencode",
   model: string,
   options?: OpenCodeModelOptions | null | undefined,
+  metadata?: ModelSelectionBuildMetadata,
 ): OpenCodeModelSelection;
-export function buildModelSelection(
-  provider: "kilo",
-  model: string,
-  options?: OpenCodeModelOptions | null | undefined,
-): KiloModelSelection;
 export function buildModelSelection(
   provider: "pi",
   model: string,
   options?: PiModelOptions | null | undefined,
+  metadata?: ModelSelectionBuildMetadata,
 ): PiModelSelection;
+export function buildModelSelection(
+  provider: "devin",
+  model: string,
+  options?: DevinModelOptions | null | undefined,
+  metadata?: ModelSelectionBuildMetadata,
+): DevinModelSelection;
+export function buildModelSelection(
+  provider: "omp",
+  model: string,
+  options?: OmpModelOptions | null | undefined,
+  metadata?: ModelSelectionBuildMetadata,
+): OmpModelSelection;
 export function buildModelSelection(
   provider: ProviderKind,
   model: string,
   options?: ProviderOptions | null | undefined,
-  supportsAutoMode?: boolean | undefined,
+  supportsAutoModeOrMetadata?: boolean | ModelSelectionBuildMetadata | undefined,
+  metadata?: ModelSelectionBuildMetadata,
 ): ModelSelection;
 export function buildModelSelection(
   provider: ProviderKind,
   model: string,
   options?: ProviderOptions | null | undefined,
-  supportsAutoMode?: boolean | undefined,
+  supportsAutoModeOrMetadata?: boolean | ModelSelectionBuildMetadata | undefined,
+  explicitMetadata?: ModelSelectionBuildMetadata,
 ): ModelSelection {
+  const supportsAutoMode =
+    typeof supportsAutoModeOrMetadata === "boolean" ? supportsAutoModeOrMetadata : undefined;
+  const metadata =
+    typeof supportsAutoModeOrMetadata === "object" ? supportsAutoModeOrMetadata : explicitMetadata;
   switch (provider) {
     case "antigravity":
-      return options
-        ? {
-            provider,
-            model,
-            options: options as AntigravityModelOptions,
-          }
-        : { provider, model };
+      return attachModelSelectionMetadata(
+        options
+          ? { provider, model, options: options as AntigravityModelOptions }
+          : { provider, model },
+        metadata,
+      );
     case "codex":
-      return options
-        ? {
-            provider,
-            model,
-            options: options as CodexModelOptions,
-          }
-        : { provider, model };
+      return attachModelSelectionMetadata(
+        options ? { provider, model, options: options as CodexModelOptions } : { provider, model },
+        metadata,
+      );
     case "claudeAgent":
-      return {
-        provider,
-        model,
-        ...(options ? { options: options as ClaudeModelOptions } : {}),
-        ...(typeof supportsAutoMode === "boolean" ? { supportsAutoMode } : {}),
-      };
+      return attachModelSelectionMetadata(
+        {
+          provider,
+          model,
+          ...(options ? { options: options as ClaudeModelOptions } : {}),
+          ...(typeof supportsAutoMode === "boolean" ? { supportsAutoMode } : {}),
+        },
+        metadata,
+      );
     case "cursor":
-      return options
-        ? {
-            provider,
-            model,
-            options: options as CursorModelOptions,
-          }
-        : { provider, model };
+      return attachModelSelectionMetadata(
+        options ? { provider, model, options: options as CursorModelOptions } : { provider, model },
+        metadata,
+      );
+    case "devin":
+      return attachModelSelectionMetadata(
+        options ? { provider, model, options: options as DevinModelOptions } : { provider, model },
+        metadata,
+      );
     case "grok":
-      return options
-        ? {
-            provider,
-            model,
-            options: options as GrokModelOptions,
-          }
-        : { provider, model };
+      return attachModelSelectionMetadata(
+        options ? { provider, model, options: options as GrokModelOptions } : { provider, model },
+        metadata,
+      );
     case "droid":
-      return options
-        ? {
-            provider,
-            model,
-            options: options as DroidModelOptions,
-          }
-        : { provider, model };
-    case "kilo":
-      return options
-        ? {
-            provider,
-            model,
-            options: options as OpenCodeModelOptions,
-          }
-        : { provider, model };
+      return attachModelSelectionMetadata(
+        options ? { provider, model, options: options as DroidModelOptions } : { provider, model },
+        metadata,
+      );
     case "opencode":
-      return options
-        ? {
-            provider,
-            model,
-            options: options as OpenCodeModelOptions,
-          }
-        : { provider, model };
+      return attachModelSelectionMetadata(
+        options
+          ? { provider, model, options: options as OpenCodeModelOptions }
+          : { provider, model },
+        metadata,
+      );
     case "pi":
-      return options
-        ? {
-            provider,
-            model,
-            options: options as PiModelOptions,
-          }
-        : { provider, model };
+      return attachModelSelectionMetadata(
+        options ? { provider, model, options: options as PiModelOptions } : { provider, model },
+        metadata,
+      );
+    case "omp":
+      return attachModelSelectionMetadata(
+        options ? { provider, model, options: options as OmpModelOptions } : { provider, model },
+        metadata,
+      );
   }
+}
+
+function attachModelSelectionMetadata<T extends ModelSelection>(
+  selection: T,
+  metadata: ModelSelectionBuildMetadata | null | undefined,
+): T {
+  const instanceId = metadata?.instanceId?.trim();
+  return instanceId ? ({ ...selection, instanceId } as T) : selection;
 }

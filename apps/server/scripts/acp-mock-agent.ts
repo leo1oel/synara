@@ -1,8 +1,4 @@
 #!/usr/bin/env bun
-// FILE: acp-mock-agent.ts
-// Purpose: Provides a deterministic ACP subprocess for runtime integration tests.
-// Layer: Test fixture executable
-// Exports: none; communicates over JSON-RPC stdio.
 
 import { appendFileSync } from "node:fs";
 import { Readable, Writable } from "node:stream";
@@ -21,22 +17,59 @@ const emitUpstreamAssistantMessageIds =
 const emitReasoningThenToolCall = process.env.SYNARA_ACP_EMIT_REASONING_THEN_TOOL_CALL === "1";
 const emitGenericToolPlaceholders = process.env.SYNARA_ACP_EMIT_GENERIC_TOOL_PLACEHOLDERS === "1";
 const emitAskQuestion = process.env.SYNARA_ACP_EMIT_ASK_QUESTION === "1";
+const emitDevinTaskReplay = process.env.SYNARA_ACP_DEVIN_TASK_REPLAY === "1";
+const failSessionNewOnce = process.env.SYNARA_ACP_FAIL_SESSION_NEW_ONCE === "1";
 const failSetConfigOption = process.env.SYNARA_ACP_FAIL_SET_CONFIG_OPTION === "1";
 const exitOnSetConfigOption = process.env.SYNARA_ACP_EXIT_ON_SET_CONFIG_OPTION === "1";
-const promptResponseText = process.env.SYNARA_ACP_PROMPT_RESPONSE_TEXT;
+const rejectConfigDuringLoadReplay =
+  process.env.SYNARA_ACP_REJECT_CONFIG_DURING_LOAD_REPLAY === "1";
+const promptResponseText =
+  process.env.SYNARA_ACP_PROMPT_RESPONSE_TEXT ?? process.env.ACP_MOCK_PROMPT_RESPONSE_TEXT;
 const supportsSessionResume = process.env.SYNARA_ACP_SUPPORT_SESSION_RESUME === "1";
+const legacyModesOnly = process.env.SYNARA_ACP_LEGACY_MODES_ONLY === "1";
 const supportsSessionLoad = process.env.SYNARA_ACP_SUPPORT_SESSION_LOAD !== "0";
 const supportsSessionFork = process.env.SYNARA_ACP_SUPPORT_SESSION_FORK === "1";
 const emitAvailableCommands = process.env.SYNARA_ACP_EMIT_AVAILABLE_COMMANDS === "1";
+const advertiseAuthMethods = process.env.SYNARA_ACP_ADVERTISE_AUTH_METHODS === "1";
+const requireAuthForSession = process.env.SYNARA_ACP_REQUIRE_AUTH_FOR_SESSION === "1";
+const emitOrphanUpdate = process.env.SYNARA_ACP_EMIT_ORPHAN_UPDATE === "1";
+const orphanUpdateDelayMs = Number(process.env.SYNARA_ACP_ORPHAN_UPDATE_DELAY_MS || "0");
+const finalSessionDelayMs = Number(process.env.SYNARA_ACP_FINAL_SESSION_DELAY_MS || "0");
+const loadReplayDelaysMs = (process.env.SYNARA_ACP_LOAD_REPLAY_DELAYS_MS ?? "")
+  .split(",")
+  .map((value) => value.trim())
+  .filter((value) => value.length > 0)
+  .map(Number)
+  .filter((value) => Number.isFinite(value) && value >= 0);
+const rejectPromptDuringLoadReplay =
+  process.env.SYNARA_ACP_REJECT_PROMPT_DURING_LOAD_REPLAY === "1";
+const rejectForkDuringLoadReplay = process.env.SYNARA_ACP_REJECT_FORK_DURING_LOAD_REPLAY === "1";
+const loadReplayDoneMarker = process.env.SYNARA_ACP_LOAD_REPLAY_DONE_MARKER?.trim();
+const loadReplayModeId = process.env.SYNARA_ACP_LOAD_REPLAY_MODE_ID?.trim();
+const loadReplayAvailableCommands = process.env.SYNARA_ACP_LOAD_REPLAY_AVAILABLE_COMMANDS === "1";
 const modeConfigId = process.env.SYNARA_ACP_MODE_CONFIG_ID || "mode";
-const sessionId = "mock-session-1";
+// Mode and model as config options for every client, as `agy acp` reports them.
+const configOptionPicker = process.env.SYNARA_ACP_CONFIG_OPTION_PICKER === "1";
+const offerPlanMode = process.env.SYNARA_ACP_PLAN_MODE === "1";
+// Refuse session/new until authenticated, with the error a signed-out `agy acp` returns.
+const rejectUnauthenticatedSession = process.env.SYNARA_ACP_REJECT_UNAUTHENTICATED_SESSION === "1";
+// Report no modes at all: no legacy mode state and no mode config option.
+const noModes = process.env.SYNARA_ACP_NO_MODES === "1";
+// Accept a switch to Plan mode without leaving the current mode.
+const ignorePlanMode = process.env.SYNARA_ACP_IGNORE_PLAN_MODE === "1";
+const mainSessionId = "mock-session-1";
+const probeSessionId = "mock-session-probe";
+let sessionId = mainSessionId;
 
+let authenticated = false;
 let currentModeId = "ask";
 let currentModelId = "default";
 let parameterizedModelPicker = false;
 let currentReasoning = "medium";
 let currentContext = "272k";
 let currentFast = false;
+let sessionNewAttempts = 0;
+let pendingLoadReplayUpdates = 0;
 const cancelledSessions = new Set<string>();
 
 function logExit(reason: string): void {
@@ -61,6 +94,11 @@ process.once("exit", (code) => {
 });
 
 function configOptions(): Array<AcpSchema.SessionConfigOption> {
+  const options = allConfigOptions();
+  return noModes ? options.filter((option) => option.category !== "mode") : options;
+}
+
+function allConfigOptions(): Array<AcpSchema.SessionConfigOption> {
   if (parameterizedModelPicker) {
     const baseOptions: Array<AcpSchema.SessionConfigOption> = [
       {
@@ -207,6 +245,9 @@ const availableModes: Array<AcpSchema.SessionMode> = [
     name: "Code",
     description: "Write and modify code with full tool access",
   },
+  ...(offerPlanMode
+    ? [{ id: "plan", name: "Plan", description: "Plan and answer without making changes" }]
+    : []),
 ];
 
 function modeState(): AcpSchema.SessionModeState {
@@ -231,6 +272,62 @@ function makeClient(context: OfficialAcp.AgentContext) {
     extRequest: (method: string, params: unknown) =>
       Effect.promise(() => context.request(method, params)),
   };
+}
+
+function scheduleLoadReplayUpdates(
+  client: ReturnType<typeof makeClient>,
+  requestedSessionId: string,
+): void {
+  pendingLoadReplayUpdates += loadReplayDelaysMs.length;
+  loadReplayDelaysMs.forEach((delayMs, index) => {
+    setTimeout(() => {
+      const modeUpdate =
+        index === loadReplayDelaysMs.length - 1 && loadReplayModeId
+          ? client.sessionUpdate({
+              sessionId: requestedSessionId,
+              update: {
+                sessionUpdate: "current_mode_update",
+                currentModeId: loadReplayModeId,
+              },
+            })
+          : Effect.void;
+      const commandsUpdate =
+        index === loadReplayDelaysMs.length - 1 && loadReplayAvailableCommands
+          ? client.sessionUpdate({
+              sessionId: requestedSessionId,
+              update: {
+                sessionUpdate: "available_commands_update",
+                availableCommands: [
+                  { name: "compact", description: "Compact the current context" },
+                ],
+              },
+            })
+          : Effect.void;
+      void runEffect(
+        client
+          .sessionUpdate({
+            sessionId: requestedSessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: `late replay ${index + 1}` },
+            },
+          })
+          .pipe(Effect.andThen(modeUpdate), Effect.andThen(commandsUpdate)),
+      ).finally(() => {
+        pendingLoadReplayUpdates -= 1;
+        if (pendingLoadReplayUpdates > 0 || !loadReplayDoneMarker) return;
+        void runEffect(
+          client.sessionUpdate({
+            sessionId: requestedSessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: loadReplayDoneMarker },
+            },
+          }),
+        );
+      });
+    }, delayMs);
+  });
 }
 
 function requestInput(): ReadableStream<Uint8Array> {
@@ -268,9 +365,10 @@ app.onRequest(OfficialAcp.methods.agent.initialize, ({ params: request }) =>
   runEffect(
     Effect.sync(() => {
       parameterizedModelPicker =
-        request.clientCapabilities?._meta !== null &&
-        request.clientCapabilities?._meta !== undefined &&
-        "parameterizedModelPicker" in request.clientCapabilities._meta;
+        configOptionPicker ||
+        (request.clientCapabilities?._meta !== null &&
+          request.clientCapabilities?._meta !== undefined &&
+          "parameterizedModelPicker" in request.clientCapabilities._meta);
       return {
         protocolVersion: 1,
         agentCapabilities: {
@@ -280,30 +378,83 @@ app.onRequest(OfficialAcp.methods.agent.initialize, ({ params: request }) =>
             ...(supportsSessionFork ? { fork: {} } : {}),
           },
         },
+        authMethods: advertiseAuthMethods
+          ? [{ id: "test-key", name: "Test Key" }]
+          : [
+              { id: "device-pairing", name: "Device Pairing" },
+              { id: "factory-api-key", name: "Factory API Key" },
+            ],
       };
     }),
   ),
 );
 
-app.onRequest(OfficialAcp.methods.agent.authenticate, () => ({}));
+app.onRequest(OfficialAcp.methods.agent.authenticate, () =>
+  runEffect(
+    Effect.sync(() => {
+      authenticated = true;
+      return {};
+    }),
+  ),
+);
 
 app.onRequest(OfficialAcp.methods.agent.session.new, ({ client: context }) => {
+  sessionNewAttempts += 1;
+  if (rejectUnauthenticatedSession && !authenticated) {
+    throw new OfficialAcp.RequestError(-32000, "Authentication required");
+  }
+  if (failSessionNewOnce && sessionNewAttempts === 1) {
+    throw new OfficialAcp.RequestError(-32603, "Path not found.", {
+      code: "FS_NOT_FOUND",
+      detail: "No such file or directory (os error 2)",
+    });
+  }
   const client = makeClient(context);
   return runEffect(
     Effect.gen(function* () {
+      const isAuthenticated = !requireAuthForSession || authenticated;
+      sessionId = isAuthenticated ? mainSessionId : probeSessionId;
       if (emitAvailableCommands) {
         yield* client.sessionUpdate({
           sessionId,
           update: {
             sessionUpdate: "available_commands_update",
-            availableCommands: [{ name: "compact", description: "Compact the current context" }],
+            availableCommands: isAuthenticated
+              ? [{ name: "compact", description: "Compact the current context" }]
+              : [{ name: "orphan-command", description: "Should not leak to final session" }],
           },
         });
       }
+      if (emitOrphanUpdate && !isAuthenticated) {
+        const orphan = {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "orphan" },
+          },
+        } as const;
+        if (orphanUpdateDelayMs > 0) {
+          setTimeout(() => {
+            runEffect(client.sessionUpdate(orphan)).catch(() => {});
+          }, orphanUpdateDelayMs);
+        } else {
+          yield* client.sessionUpdate(orphan);
+        }
+      }
+      const configOptionsForSession = isAuthenticated
+        ? configOptions()
+        : configOptions().map((option) =>
+            option.id === "model" && option.type === "select"
+              ? Object.assign({}, option, { options: [] as typeof option.options })
+              : option,
+          );
+      if (isAuthenticated && finalSessionDelayMs > 0) {
+        yield* Effect.sleep(finalSessionDelayMs);
+      }
       return {
         sessionId,
-        modes: modeState(),
-        configOptions: configOptions(),
+        ...(noModes ? {} : { modes: modeState() }),
+        configOptions: configOptionsForSession,
       };
     }),
   );
@@ -311,16 +462,83 @@ app.onRequest(OfficialAcp.methods.agent.session.new, ({ client: context }) => {
 
 app.onRequest(OfficialAcp.methods.agent.session.load, ({ client: context, params: request }) => {
   const client = makeClient(context);
+  const requestedSessionId = String(request.sessionId ?? sessionId);
   return runEffect(
     client
       .sessionUpdate({
-        sessionId: String(request.sessionId ?? sessionId),
+        sessionId: requestedSessionId,
         update: {
           sessionUpdate: "user_message_chunk",
           content: { type: "text", text: "replay" },
         },
       })
       .pipe(
+        Effect.tap(() =>
+          emitDevinTaskReplay
+            ? Effect.gen(function* () {
+                yield* client.sessionUpdate({
+                  sessionId: requestedSessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "historical Devin text" },
+                  },
+                });
+                for (const [agentId, success] of [
+                  ["live-child", undefined],
+                  ["stopped-child", false],
+                  ["completed-child", true],
+                ] as const) {
+                  yield* client.sessionUpdate({
+                    sessionId: requestedSessionId,
+                    update: {
+                      sessionUpdate: "tool_call",
+                      toolCallId: `${agentId}-launch`,
+                      title: agentId,
+                      kind: "other",
+                      status: success === undefined ? "in_progress" : "completed",
+                      _meta: {
+                        "cognition.ai/subagent_started": {
+                          agentId,
+                          task: agentId,
+                          isBackground: true,
+                        },
+                        ...(success === undefined
+                          ? {}
+                          : { "cognition.ai/subagent_completed": { agentId, success } }),
+                      },
+                    },
+                  });
+                  yield* client.sessionUpdate({
+                    sessionId: requestedSessionId,
+                    update: {
+                      sessionUpdate: "tool_call",
+                      toolCallId: `${agentId}-write`,
+                      title: "Child write",
+                      kind: "execute",
+                      status: "in_progress",
+                      _meta: { "cognition.ai/subagent_context": { parentAgentId: agentId } },
+                    },
+                  });
+                }
+                yield* client.sessionUpdate({
+                  sessionId: requestedSessionId,
+                  update: {
+                    sessionUpdate: "tool_call",
+                    toolCallId: "live-shell-tool",
+                    title: "Live shell",
+                    kind: "execute",
+                    status: "in_progress",
+                    _meta: {
+                      "cognition.ai/background": true,
+                      "cognition.ai/backgroundShellId": "live-shell",
+                      "cognition.ai/backgroundCommand": "sleep 60",
+                    },
+                  },
+                });
+              })
+            : Effect.void,
+        ),
+        Effect.tap(() => Effect.sync(() => scheduleLoadReplayUpdates(client, requestedSessionId))),
         Effect.as({
           modes: modeState(),
           configOptions: configOptions(),
@@ -331,16 +549,37 @@ app.onRequest(OfficialAcp.methods.agent.session.load, ({ client: context, params
 
 app.onRequest(OfficialAcp.methods.agent.session.resume, () => ({
   modes: modeState(),
-  configOptions: configOptions(),
+  ...(legacyModesOnly ? {} : { configOptions: configOptions() }),
 }));
 
-app.onRequest(OfficialAcp.methods.agent.session.fork, () => ({
-  sessionId: "mock-session-fork-1",
-  modes: modeState(),
-  configOptions: configOptions(),
-}));
+app.onRequest(OfficialAcp.methods.agent.session.fork, () => {
+  if (rejectForkDuringLoadReplay && pendingLoadReplayUpdates > 0) {
+    throw new OfficialAcp.RequestError(-32603, "Fork arrived before load replay settled.");
+  }
+  return {
+    sessionId: "mock-session-fork-1",
+    modes: modeState(),
+    configOptions: configOptions(),
+  };
+});
+
+app.onRequest(OfficialAcp.methods.agent.session.setMode, ({ params }) => {
+  if (!legacyModesOnly) throw OfficialAcp.RequestError.methodNotFound("session/set_mode");
+  if (params.sessionId !== sessionId || !availableModes.some((mode) => mode.id === params.modeId)) {
+    throw OfficialAcp.RequestError.invalidParams(params, "Unknown legacy session or mode");
+  }
+  currentModeId = params.modeId;
+  return {};
+});
 
 app.onRequest(OfficialAcp.methods.agent.session.setConfigOption, ({ params: request }) => {
+  if (legacyModesOnly) throw OfficialAcp.RequestError.methodNotFound("session/set_config_option");
+  if (rejectConfigDuringLoadReplay && pendingLoadReplayUpdates > 0) {
+    throw OfficialAcp.RequestError.invalidParams(
+      { method: "session/set_config_option", params: request },
+      "Session configuration arrived before session/load replay settled",
+    );
+  }
   if (failSetConfigOption) {
     throw OfficialAcp.RequestError.invalidParams(
       {
@@ -357,7 +596,11 @@ app.onRequest(OfficialAcp.methods.agent.session.setConfigOption, ({ params: requ
           process.exit(7);
         });
       }
-      if (request.configId === modeConfigId && typeof request.value === "string") {
+      if (
+        request.configId === modeConfigId &&
+        typeof request.value === "string" &&
+        !(ignorePlanMode && request.value === "plan")
+      ) {
         currentModeId = request.value;
       }
       if (request.configId === "model" && typeof request.value === "string") {
@@ -384,10 +627,44 @@ app.onNotification(OfficialAcp.methods.agent.session.cancel, ({ params: { sessio
 });
 
 app.onRequest(OfficialAcp.methods.agent.session.prompt, ({ client: context, params: request }) => {
+  if (rejectPromptDuringLoadReplay && pendingLoadReplayUpdates > 0) {
+    throw OfficialAcp.RequestError.invalidParams(
+      { method: "session/prompt", params: request },
+      "Prompt arrived before session/load replay settled",
+    );
+  }
   const client = makeClient(context);
   return runEffect(
     Effect.gen(function* () {
       const requestedSessionId = String(request.sessionId ?? sessionId);
+
+      if (emitDevinTaskReplay) {
+        const promptText = request.prompt
+          .filter((part) => part.type === "text")
+          .map((part) => part.text)
+          .join("\n");
+        const agentId = promptText.match(/\b(?:live|stopped|completed)-child\b/u)?.[0] ?? "root";
+        const permission = yield* client.requestPermission({
+          sessionId: requestedSessionId,
+          toolCall: {
+            toolCallId: `${agentId}-write`,
+            kind: "execute",
+            _meta: { unrelatedTransport: true },
+          },
+          options: [
+            { optionId: "allow-once", kind: "allow_once", name: "Allow once" },
+            { optionId: "reject-once", kind: "reject_once", name: "Reject" },
+          ],
+        });
+        yield* client.sessionUpdate({
+          sessionId: requestedSessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: JSON.stringify(permission.outcome) },
+          },
+        });
+        return { stopReason: "end_turn" as const };
+      }
 
       if (emitInterleavedAssistantToolCalls) {
         const toolCallId = "tool-call-1";

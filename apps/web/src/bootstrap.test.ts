@@ -6,6 +6,9 @@ import { describe, expect, it } from "vitest";
 const WEB_ROOT = Path.resolve(import.meta.dirname, "..");
 const INDEX_SOURCE = FS.readFileSync(Path.join(WEB_ROOT, "index.html"), "utf8");
 const BOOTSTRAP_SOURCE = FS.readFileSync(Path.join(import.meta.dirname, "bootstrap.ts"), "utf8");
+const BOOT_WARMUP_SOURCES = ["bootWarmupCss.ts", "bootWarmupCore.ts", "bootWarmupRouter.ts"].map(
+  (file) => FS.readFileSync(Path.join(import.meta.dirname, file), "utf8"),
+);
 const MAIN_SOURCE = FS.readFileSync(Path.join(import.meta.dirname, "main.tsx"), "utf8");
 
 describe("renderer bootstrap ordering", () => {
@@ -24,5 +27,20 @@ describe("renderer bootstrap ordering", () => {
     expect(appImportIndex).toBeGreaterThan(pairingBootstrapIndex);
 
     expect(MAIN_SOURCE).not.toContain('import "./storageOriginMigration";');
+    for (const source of BOOT_WARMUP_SOURCES) {
+      expect(source).not.toMatch(
+        /["']\.\/(?:store|composerDraftStore|appSettings|router|main|lib\/hosts)/u,
+      );
+    }
+  });
+
+  it("restores the Lattice embed's storage before loading modules that hydrate app stores", () => {
+    const handshakeIndex = BOOTSTRAP_SOURCE.indexOf("initializeEmbedMode();");
+    const restoreIndex = BOOTSTRAP_SOURCE.indexOf("restoreLatticeEmbedStorage()");
+    const appImportIndex = BOOTSTRAP_SOURCE.indexOf('import("./main")');
+    expect(handshakeIndex).toBeGreaterThanOrEqual(0);
+    expect(restoreIndex).toBeGreaterThan(handshakeIndex);
+    expect(appImportIndex).toBeGreaterThan(restoreIndex);
+    expect(MAIN_SOURCE).not.toContain("restoreLatticeEmbedStorage");
   });
 });

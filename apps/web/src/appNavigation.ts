@@ -1,3 +1,7 @@
+import { readWorkspaceFrame } from "./lib/hosts/workspaceFrame";
+import { executionNamespace } from "./lib/hosts/executionContext";
+import { executionSessionStorage } from "./lib/hosts/executionStorage";
+import { isSynaraEmbedMode } from "./embedMode";
 // FILE: appNavigation.ts
 // Purpose: Owns the TanStack history instance and browser-style app navigation controls.
 // Layer: Web app routing utility
@@ -24,7 +28,46 @@ function createAppHistory(): RouterHistory {
     return createMemoryHistory({ initialEntries: ["/"] });
   }
   // Electron loads the app from a file-backed shell, so hash history avoids path resolution issues.
-  return isElectron ? createHashHistory() : createBrowserHistory();
+  const history = readWorkspaceFrame()
+    ? createMemoryHistory({ initialEntries: ["/"] })
+    : isElectron
+      ? createHashHistory()
+      : createBrowserHistory();
+  const scope = executionNamespace();
+  if (!scope) return history;
+  const push = history.push.bind(history);
+  const replace = history.replace.bind(history);
+  history.push = (href, state, options) =>
+    push(href, { ...state, synaraExecution: scope }, options);
+  history.replace = (href, state, options) =>
+    replace(href, { ...state, synaraExecution: scope }, options);
+  const previousScope = history.location.state.synaraExecution;
+  // Lattice embeds several frames of this app in one tab (the Agent panel, the Git
+  // drawer's views, Settings pages), and they share one sessionStorage. One frame's
+  // last route must not replace the route another frame was opened on: in an embed
+  // each frame's own URL (its route and Lattice handshake) is the one to keep.
+  const embedded = isSynaraEmbedMode();
+  const remembered = embedded ? null : executionSessionStorage.getItem("last-route:v1");
+  // A fresh Canvas deep link names the work the user requested. Do not replace it
+  // with the previously visited work; existing cross-host history still resets.
+  const explicitCanvasEntry = !previousScope && /^\/canvas(?:\/|$)/.test(history.location.pathname);
+  if (
+    !explicitCanvasEntry &&
+    previousScope !== scope &&
+    remembered?.startsWith("/") &&
+    !remembered.startsWith("//")
+  )
+    history.replace(remembered);
+  else history.replace(previousScope && previousScope !== scope ? "/" : history.location.href);
+  history.flush();
+  history.subscribe(() => {
+    if (history.location.state.synaraExecution !== scope) {
+      history.replace("/");
+      return;
+    }
+    if (!embedded) executionSessionStorage.setItem("last-route:v1", history.location.href);
+  });
+  return history;
 }
 
 export const appHistory: RouterHistory = createAppHistory();
@@ -46,8 +89,7 @@ function resolveKnownAppHistoryMaxIndex(history: RouterHistory, currentIndex: nu
   return currentIndex;
 }
 
-// Records the highest app-owned history index seen so browser-global history.length
-// cannot make Forward look available before this app creates a forward entry.
+// Browser-global history.length cannot tell if Forward is available, so track the highest app-owned history index.
 export function syncAppNavigationState(
   history: RouterHistory = appHistory,
   action?: HistorySubscriberAction,
@@ -78,10 +120,6 @@ export interface AppNavigationState {
   canGoForward: boolean;
 }
 
-// Flushes TanStack's queued URL writes before asking native history to move.
-// This keeps rapid back/forward clicks aligned with the latest in-memory route.
-// Callers gate this on `canGoBack` so Back stays disabled (like Forward) when
-// there is no previous entry, rather than silently no-oping.
 export function goBackInAppHistory(history: RouterHistory = appHistory): void {
   history.flush();
   history.back();
@@ -92,7 +130,6 @@ export function goForwardInAppHistory(history: RouterHistory = appHistory): void
   history.forward();
 }
 
-// Derives forward availability from app-owned history indexes, not browser-global history length.
 export function resolveAppNavigationState(history: RouterHistory = appHistory): AppNavigationState {
   const currentIndex = readCurrentHistoryIndex(history);
   if (currentIndex === null) {
@@ -121,4 +158,10 @@ export function useAppNavigationState(): AppNavigationState {
   }, []);
 
   return navigationState;
+}
+
+declare module "@tanstack/react-router" {
+  interface HistoryState {
+    synaraExecution?: string;
+  }
 }

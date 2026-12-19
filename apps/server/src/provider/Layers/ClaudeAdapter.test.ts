@@ -1,4 +1,13 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { MixedScheduler, MaxOpsBeforeYield } from "effect/Scheduler";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -9,6 +18,7 @@ import type {
   ModelInfo,
   PermissionMode,
   PermissionResult,
+  PermissionUpdate,
   SDKControlGetContextUsageResponse,
   SDKMessage,
   SDKUserMessage,
@@ -21,24 +31,63 @@ import {
   TurnId,
 } from "@synara/contracts";
 import { assert, describe, it } from "@effect/vitest";
-import { Effect, Exit, Fiber, Layer, Random, Stream } from "effect";
+import { assessClaudeCache } from "@synara/shared/claudeCache";
+import {
+  Cause,
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  FileSystem,
+  Layer,
+  Option,
+  Queue,
+  Random,
+  Schema,
+  Stream,
+} from "effect";
+import { TestClock } from "effect/testing";
+import { afterEach, beforeEach, vi } from "vitest";
 
 import { attachmentRelativePath } from "../../attachmentStore.ts";
-import { SYNARA_HARNESS_POLICY_MARKER } from "../../agentGateway/harnessPolicy.ts";
+import {
+  renderSynaraHarnessPolicy,
+  SYNARA_GATEWAY_HARNESS_POLICY,
+  SYNARA_HARNESS_POLICY_MARKER,
+} from "../../agentGateway/harnessPolicy.ts";
 import {
   AgentGatewayCredentials,
   type AgentGatewayCredentialsShape,
 } from "../../agentGateway/Services/AgentGatewayCredentials.ts";
 import { ServerConfig } from "../../config.ts";
+import { ServerSettingsService } from "../../serverSettings.ts";
 import { MINIMUM_CLAUDE_AUTO_MODE_CLI_VERSION } from "../claudeCliVersion.ts";
+import { claudeCacheForModel } from "../claudeCacheObservation.ts";
+import { CLAUDE_DIRECT_CREDENTIAL_ENV_KEYS } from "../claudeProcessEnv.ts";
 import { ProviderAdapterRequestError, ProviderAdapterValidationError } from "../Errors.ts";
-import { ClaudeAdapter } from "../Services/ClaudeAdapter.ts";
+import {
+  makeProviderModelDiscoveryCache,
+  providerModelDiscoveryCacheKey,
+} from "../providerModelDiscoveryCache.ts";
+import { ClaudeAdapter, type ClaudeAdapterShape } from "../Services/ClaudeAdapter.ts";
 import {
   buildEmbeddedClaudeSystemPromptAppend,
+  claudeHomeEnvironment,
   makeClaudeAdapterLive as makeClaudeAdapterLiveBase,
   type ClaudeAdapterLiveOptions,
-  type ClaudeOwnedProcess,
 } from "./ClaudeAdapter.ts";
+import type { ClaudeOwnedProcess } from "../claudeOwnedProcess.ts";
+import { claudeIsolatedHomePath } from "../claudeEnvironment.ts";
+import {
+  resetUnavailableModelsForTest,
+  unavailableModelsFor,
+} from "../providerModelAvailability.ts";
+import { claudeConfigDirForEnvironment } from "../claudeSessionStore.ts";
+
+vi.mock("effect", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("effect")>();
+  return { ...actual, Queue: { ...actual.Queue } };
+});
 
 function makeClaudeAdapterLive(options?: ClaudeAdapterLiveOptions) {
   return makeClaudeAdapterLiveBase({
@@ -55,6 +104,7 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
   }> = [];
   private done = false;
   private failure: unknown | undefined;
+  private pendingNext: Promise<IteratorResult<SDKMessage>> | undefined;
 
   public readonly interruptCalls: Array<void> = [];
   public readonly stopTaskCalls: Array<string> = [];
@@ -64,10 +114,14 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
   public readonly setMaxThinkingTokensCalls: Array<number | null> = [];
   public readonly applyFlagSettingsCalls: Array<Record<string, unknown>> = [];
   public getContextUsageCalls = 0;
+  public getContextUsageDetails: Array<"summary" | "full" | undefined> = [];
   public iteratorNextCalls = 0;
   private contextUsageResponse: SDKControlGetContextUsageResponse | undefined;
   private contextUsageNeverResolves = false;
   public closeCalls = 0;
+  public supportedCommandList: Array<{ name: string; description: string; argumentHint: string }> =
+    [];
+  public supportedCommandsNeverResolves = false;
 
   emit(message: SDKMessage): void {
     if (this.done) {
@@ -140,8 +194,11 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
     this.contextUsageNeverResolves = true;
   }
 
-  readonly getContextUsage = async (): Promise<SDKControlGetContextUsageResponse> => {
+  readonly getContextUsage = async (options?: {
+    readonly detail?: "summary" | "full";
+  }): Promise<SDKControlGetContextUsageResponse> => {
     this.getContextUsageCalls += 1;
+    this.getContextUsageDetails.push(options?.detail);
     if (this.contextUsageNeverResolves) {
       return new Promise<SDKControlGetContextUsageResponse>(() => {});
     }
@@ -154,7 +211,8 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
   readonly supportedCommands = async (): Promise<
     Array<{ name: string; description: string; argumentHint: string }>
   > => {
-    return [];
+    if (this.supportedCommandsNeverResolves) return new Promise(() => {});
+    return this.supportedCommandList;
   };
 
   readonly supportedModels = async (): Promise<Array<ModelInfo>> => {
@@ -162,6 +220,16 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
       {
         value: "claude-sonnet-5",
         displayName: "Claude Sonnet 5",
+        description: "Supported test model",
+        supportsEffort: true,
+        supportsAdaptiveThinking: true,
+        supportsFastMode: false,
+        supportsAutoMode: true,
+      },
+      {
+        // Synara's Claude default, which a session without a model selection checks.
+        value: "claude-sonnet-5-5",
+        displayName: "Claude Sonnet 5.5",
         description: "Default supported test model",
         supportsEffort: true,
         supportsAdaptiveThinking: true,
@@ -204,23 +272,207 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
             value: undefined,
           });
         }
-        return new Promise((resolve, reject) => {
+        const pending = new Promise<IteratorResult<SDKMessage>>((resolve, reject) => {
           this.waiters.push({
             resolve,
             reject,
           });
         });
+        this.pendingNext = pending;
+        return pending;
+      },
+      return: async () => {
+        await this.pendingNext?.catch(() => undefined);
+        return { done: true, value: undefined };
       },
     };
   }
 }
 
+function setSupportedModels(query: FakeClaudeQuery, models: Array<ModelInfo>): void {
+  (query as { supportedModels: () => Promise<Array<ModelInfo>> }).supportedModels = async () =>
+    models;
+}
+
+function makeClaudeModelCatalogHarness(models: Array<ModelInfo>) {
+  const query = new FakeClaudeQuery();
+  setSupportedModels(query, models);
+  const layer = makeClaudeAdapterLive({ createQuery: () => query }).pipe(
+    Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+    Layer.provideMerge(NodeServices.layer),
+  );
+  return { query, layer };
+}
+
+function providerValidationIssue(error: unknown): string {
+  if (!(error instanceof ProviderAdapterValidationError)) {
+    assert.fail("Expected a provider adapter validation error.");
+  }
+  return error.issue;
+}
+
+type ClaudeAutoSessionStartExpectation =
+  | { readonly status: "started"; readonly model: string }
+  | { readonly status: "rejected"; readonly issue: RegExp };
+
+type ClaudeAutoSessionStartCase = {
+  readonly name: string;
+  readonly models: Array<ModelInfo>;
+  readonly requestedModel: string;
+  readonly expected: ClaudeAutoSessionStartExpectation;
+};
+
+const CLAUDE_AUTO_SESSION_START_CASES: Array<ClaudeAutoSessionStartCase> = [
+  {
+    name: "starts Auto when Claude discovers only supported context-window variants",
+    requestedModel: "claude-opus-5",
+    models: [
+      {
+        value: "default",
+        resolvedModel: "claude-opus-5[1m]",
+        displayName: "Default (recommended)",
+        description: "Default Claude model",
+        supportsAutoMode: true,
+      },
+      {
+        value: "opus[1m]",
+        resolvedModel: "claude-opus-5[1m]",
+        displayName: "Claude Opus 5 (1M context)",
+        description: "Claude Opus 5",
+        supportsAutoMode: true,
+      },
+    ],
+    expected: { status: "started", model: "claude-opus-5" },
+  },
+  {
+    name: "keeps exact Claude Auto capability matches authoritative",
+    requestedModel: "claude-opus-5",
+    models: [
+      {
+        value: "claude-opus-5",
+        displayName: "Claude Opus 5",
+        description: "Claude Opus 5",
+        supportsAutoMode: true,
+      },
+      {
+        value: "claude-opus-5[1m]",
+        displayName: "Claude Opus 5 (1M context)",
+        description: "Claude Opus 5",
+        supportsAutoMode: false,
+      },
+    ],
+    expected: { status: "started", model: "claude-opus-5" },
+  },
+  {
+    name: "rejects conflicting normalized Claude Auto capability matches",
+    requestedModel: "claude-opus-5",
+    models: [
+      {
+        value: "opus[1m]",
+        resolvedModel: "claude-opus-5[1m]",
+        displayName: "Claude Opus 5 (1M context)",
+        description: "Claude Opus 5",
+        supportsAutoMode: true,
+      },
+      {
+        value: "claude-opus-5[200k]",
+        displayName: "Claude Opus 5 (200K context)",
+        description: "Claude Opus 5",
+        supportsAutoMode: false,
+      },
+    ],
+    expected: { status: "rejected", issue: /conflicting Auto mode capability metadata/u },
+  },
+  {
+    name: "rejects false Auto capability after context-window normalization",
+    requestedModel: "claude-opus-5",
+    models: [
+      {
+        value: "opus[1m]",
+        resolvedModel: "claude-opus-5[1m]",
+        displayName: "Claude Opus 5 (1M context)",
+        description: "Claude Opus 5",
+        supportsAutoMode: false,
+      },
+    ],
+    expected: {
+      status: "rejected",
+      issue: /^Claude model "Claude Opus 5 \(1M context\)" does not support Auto mode\.$/u,
+    },
+  },
+  {
+    name: "reports a model absent when only an unsupported qualifier resembles it",
+    requestedModel: "claude-opus-5",
+    models: [
+      {
+        value: "claude-opus-5[preview]",
+        displayName: "Claude Opus 5 Preview",
+        description: "Claude Opus 5 preview",
+        supportsAutoMode: true,
+      },
+    ],
+    expected: { status: "rejected", issue: /was not returned by Claude model discovery/u },
+  },
+  {
+    name: "does not normalize an explicit context-window request to a bare model",
+    requestedModel: "claude-opus-5[1m]",
+    models: [
+      {
+        value: "claude-opus-5",
+        displayName: "Claude Opus 5",
+        description: "Claude Opus 5",
+        supportsAutoMode: true,
+      },
+    ],
+    expected: { status: "rejected", issue: /was not returned by Claude model discovery/u },
+  },
+];
+
+function verifyClaudeAutoSessionStart(input: ClaudeAutoSessionStartCase) {
+  const { layer } = makeClaudeModelCatalogHarness(input.models);
+  return Effect.gen(function* () {
+    const adapter = yield* ClaudeAdapter;
+    const startSession = () =>
+      adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "auto",
+        modelSelection: {
+          provider: "claudeAgent",
+          model: input.requestedModel,
+        },
+      });
+
+    if (input.expected.status === "started") {
+      const session = yield* startSession();
+      assert.equal(session.model, input.expected.model);
+      assert.equal(yield* adapter.hasSession(THREAD_ID), true);
+      return;
+    }
+
+    const result = yield* startSession().pipe(Effect.result);
+    assert.equal(result._tag, "Failure");
+    if (result._tag === "Failure") {
+      assert.match(providerValidationIssue(result.failure), input.expected.issue);
+    }
+    assert.equal(yield* adapter.hasSession(THREAD_ID), false);
+  }).pipe(
+    Effect.provideService(Random.Random, makeDeterministicRandomService()),
+    Effect.provide(layer),
+  );
+}
+
 function makeHarness(config?: {
+  readonly hasResumeTranscript?: ClaudeAdapterLiveOptions["hasResumeTranscript"];
   readonly nativeEventLogPath?: string;
   readonly nativeEventLogger?: ClaudeAdapterLiveOptions["nativeEventLogger"];
   readonly cwd?: string;
   readonly baseDir?: string;
   readonly workflowRuntimePollIntervalMs?: number;
+  readonly edgeBlockRetryDelaysMs?: ReadonlyArray<number>;
+  readonly refreshClaudeCredential?: ClaudeAdapterLiveOptions["refreshClaudeCredential"];
+  readonly onCreate?: (options: ClaudeQueryOptions) => void;
+  readonly readClaudeCliVersion?: ClaudeAdapterLiveOptions["readClaudeCliVersion"];
 }) {
   const query = new FakeClaudeQuery();
   let createInput:
@@ -231,8 +483,10 @@ function makeHarness(config?: {
     | undefined;
 
   const adapterOptions: ClaudeAdapterLiveOptions = {
+    hasResumeTranscript: config?.hasResumeTranscript ?? (async () => true),
     createQuery: (input) => {
       createInput = input;
+      config?.onCreate?.(input.options);
       return query;
     },
     ...(config?.nativeEventLogger
@@ -249,6 +503,13 @@ function makeHarness(config?: {
       ? {
           workflowRuntimePollIntervalMs: config.workflowRuntimePollIntervalMs,
         }
+      : {}),
+    ...(config?.readClaudeCliVersion ? { readClaudeCliVersion: config.readClaudeCliVersion } : {}),
+    ...(config?.edgeBlockRetryDelaysMs !== undefined
+      ? { edgeBlockRetryDelaysMs: config.edgeBlockRetryDelaysMs }
+      : {}),
+    ...(config?.refreshClaudeCredential
+      ? { refreshClaudeCredential: config.refreshClaudeCredential }
       : {}),
   };
 
@@ -268,8 +529,11 @@ function makeHarness(config?: {
 }
 
 function makeMultiQueryHarness(config?: {
+  readonly makeCompactionStore?: ClaudeAdapterLiveOptions["makeCompactionStore"];
+  readonly baseDir?: string;
   readonly failCreateAt?: number;
   readonly gatewayCredentials?: AgentGatewayCredentialsShape;
+  readonly onCreate?: (options: ClaudeQueryOptions) => void;
 }) {
   const queries: Array<FakeClaudeQuery> = [];
   const createInputs: Array<{
@@ -277,6 +541,8 @@ function makeMultiQueryHarness(config?: {
     readonly options: ClaudeQueryOptions;
   }> = [];
   let layer = makeClaudeAdapterLive({
+    ...(config?.makeCompactionStore ? { makeCompactionStore: config.makeCompactionStore } : {}),
+    hasResumeTranscript: async () => true,
     createQuery: (input) => {
       if (queries.length === config?.failCreateAt) {
         throw new Error("simulated Claude spawn failure");
@@ -284,10 +550,16 @@ function makeMultiQueryHarness(config?: {
       const query = new FakeClaudeQuery();
       queries.push(query);
       createInputs.push(input);
+      config?.onCreate?.(input.options);
       return query;
     },
   }).pipe(
-    Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+    Layer.provideMerge(
+      ServerConfig.layerTest(
+        config?.baseDir ?? "/tmp/claude-adapter-test",
+        config?.baseDir ?? "/tmp",
+      ),
+    ),
     Layer.provideMerge(NodeServices.layer),
   );
   if (config?.gatewayCredentials) {
@@ -304,6 +576,7 @@ function makeGatewayCredentialsHarness(options?: {
 }) {
   let sequence = 0;
   const revokedTokens: string[] = [];
+  const leasedCapabilities: Array<readonly string[]> = [];
   const cancelledTurns: Array<{ readonly token: string; readonly turnId: string }> = [];
   const credentials = {
     mcpEndpointUrl: "http://127.0.0.1:48123/mcp",
@@ -328,13 +601,16 @@ function makeGatewayCredentialsHarness(options?: {
     revokeSessionToken: (token: string) => {
       revokedTokens.push(token);
     },
-    connectionForThread: () => ({
-      url: "http://127.0.0.1:48123/mcp",
-      bearerToken: `gateway-token-${++sequence}`,
-    }),
+    connectionForThread: (_threadId, _provider, leaseOptions) => {
+      leasedCapabilities.push(leaseOptions?.additionalCapabilities ?? []);
+      return {
+        url: "http://127.0.0.1:48123/mcp",
+        bearerToken: `gateway-token-${++sequence}`,
+      };
+    },
     stdioProxy: { command: "node", args: ["/state/proxy.mjs"] },
   } satisfies AgentGatewayCredentialsShape;
-  return { cancelledTurns, credentials, revokedTokens };
+  return { cancelledTurns, credentials, leasedCapabilities, revokedTokens };
 }
 
 function makeDeterministicRandomService(seed = 0x1234_5678): {
@@ -351,6 +627,164 @@ function makeDeterministicRandomService(seed = 0x1234_5678): {
     nextIntUnsafe,
     nextDoubleUnsafe: () => nextIntUnsafe() / 0x1_0000_0000,
   };
+}
+
+function emitAssistantUsage(
+  query: FakeClaudeQuery,
+  sessionId: string,
+  uuid: string,
+  text: string,
+  usage: Record<string, number>,
+  messageId = uuid,
+): void {
+  query.emit({
+    type: "assistant",
+    session_id: sessionId,
+    uuid,
+    parent_tool_use_id: null,
+    message: {
+      id: messageId,
+      content: [{ type: "text", text }],
+      usage,
+    },
+  } as unknown as SDKMessage);
+}
+
+function emitStreamEvent(
+  query: FakeClaudeQuery,
+  sessionId: string,
+  uuid: string,
+  event: Record<string, unknown>,
+): void {
+  query.emit({
+    type: "stream_event",
+    session_id: sessionId,
+    uuid,
+    parent_tool_use_id: null,
+    event,
+  } as unknown as SDKMessage);
+}
+
+function emitSuccessResult(
+  query: FakeClaudeQuery,
+  sessionId: string,
+  uuid: string,
+  usage?: Record<string, number>,
+): void {
+  query.emit({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    errors: [],
+    session_id: sessionId,
+    uuid,
+    ...(usage ? { usage } : {}),
+  } as unknown as SDKMessage);
+}
+
+function emitAuthenticationFailedLeg(
+  query: FakeClaudeQuery,
+  input: {
+    readonly key: string;
+    readonly text: string;
+    readonly usage?: Record<string, number>;
+    readonly resultFields?: Record<string, unknown>;
+  },
+): void {
+  query.emit({
+    type: "assistant",
+    error: "authentication_failed",
+    session_id: "sdk-edge-block",
+    uuid: `assistant-${input.key}`,
+    parent_tool_use_id: null,
+    message: {
+      id: `message-${input.key}`,
+      content: [{ type: "text", text: input.text }],
+    },
+  } as unknown as SDKMessage);
+  query.emit({
+    type: "result",
+    subtype: "success",
+    is_error: true,
+    errors: [],
+    session_id: "sdk-edge-block",
+    uuid: `result-${input.key}`,
+    usage: input.usage ?? {},
+    ...input.resultFields,
+  } as unknown as SDKMessage);
+}
+
+function emitCloudflareBlockedLeg(
+  query: FakeClaudeQuery,
+  leg: number,
+  usage: Record<string, number> = {},
+  resultFields: Record<string, unknown> = {},
+): void {
+  emitAuthenticationFailedLeg(query, {
+    key: `edge-block-${leg}`,
+    text: "Failed to authenticate. API Error: 403 Attention Required! | Cloudflare",
+    usage,
+    resultFields,
+  });
+}
+
+function emitExpiredLoginLeg(
+  query: FakeClaudeQuery,
+  leg: number,
+  usage: Record<string, number> = {},
+): void {
+  emitAuthenticationFailedLeg(query, {
+    key: `expired-login-${leg}`,
+    text: "Failed to authenticate. API Error: 401 OAuth access token has expired. Re-authenticate to continue.",
+    usage,
+  });
+}
+
+function emitCompactionBoundary(query: FakeClaudeQuery, sessionId: string, uuid: string): void {
+  query.emit({
+    type: "system",
+    subtype: "compact_boundary",
+    compact_metadata: { trigger: "manual", pre_tokens: 150_000 },
+    session_id: sessionId,
+    uuid,
+  } as unknown as SDKMessage);
+}
+
+function isCompactionUsageEvent(event: ProviderRuntimeEvent): boolean {
+  return (
+    event.type === "thread.token-usage.updated" ||
+    (event.type === "thread.state.changed" && event.payload.state === "compacted")
+  );
+}
+
+function observeCompactionUsageEvents(adapter: ClaudeAdapterShape, expectedEventCount: number) {
+  return Effect.gen(function* () {
+    const events: Array<ProviderRuntimeEvent> = [];
+    const turnCompleted = yield* Deferred.make<void>();
+    const eventsObserved = yield* Deferred.make<void>();
+    yield* adapter.streamEvents.pipe(
+      Stream.runForEach((event) => {
+        if (event.type === "turn.completed") {
+          return Deferred.succeed(turnCompleted, undefined);
+        }
+        if (!isCompactionUsageEvent(event)) {
+          return Effect.void;
+        }
+        events.push(event);
+        return events.length >= expectedEventCount
+          ? Deferred.succeed(eventsObserved, undefined)
+          : Effect.void;
+      }),
+      Effect.forkChild,
+    );
+    return { events, eventsObserved, turnCompleted };
+  });
+}
+
+function assertTokenUsageEvent(
+  event: ProviderRuntimeEvent | undefined,
+): asserts event is Extract<ProviderRuntimeEvent, { type: "thread.token-usage.updated" }> {
+  assert.equal(event?.type, "thread.token-usage.updated");
 }
 
 async function readFirstPromptText(
@@ -406,22 +840,252 @@ function effortLevelFromOptions(options: ClaudeQueryOptions | undefined): string
 const THREAD_ID = ThreadId.makeUnsafe("thread-claude-1");
 const RESUME_THREAD_ID = ThreadId.makeUnsafe("thread-claude-resume");
 
+function fakeSlashCommand(entry: string) {
+  const [name = entry, alias] = entry.split(":");
+  const command = { name, description: name, argumentHint: "" };
+  return alias ? Object.assign(command, { aliases: [alias] }) : command;
+}
+
 describe("Claude Synara harness policy", () => {
-  it("advertises scoped MCP additively when credentials are available", () => {
-    const text = buildEmbeddedClaudeSystemPromptAppend(true);
+  it.each([true, false])("keeps the harness marker and truthful MCP availability (%s)", (mcp) => {
+    const text = buildEmbeddedClaudeSystemPromptAppend(mcp);
     assert.include(text, SYNARA_HARNESS_POLICY_MARKER);
-    assert.include(text, "Use the synara_* tools");
-    assert.notInclude(text, "Synara MCP control is unavailable");
+    assert.include(text, "Final responses must restate every needed scope");
+    assert.include(text, "include all decision context");
+    assert.equal(text.includes("Synara MCP control is unavailable"), !mcp);
+    if (mcp) assert.include(text, "Use the synara_* tools");
   });
 
-  it("stays truthful when scoped MCP credentials are absent", () => {
-    const text = buildEmbeddedClaudeSystemPromptAppend(false);
-    assert.include(text, SYNARA_HARNESS_POLICY_MARKER);
-    assert.include(text, "Synara MCP control is unavailable");
+  it("tells Claude about show_visual whenever the gateway policy does", () => {
+    const showVisual = "show_visual";
+    for (const inlineVisuals of [true, false]) {
+      const policy = renderSynaraHarnessPolicy({ gatewayControlAvailable: true, inlineVisuals });
+      const text = buildEmbeddedClaudeSystemPromptAppend(true, false, inlineVisuals);
+      assert.equal(text.includes(showVisual), policy.includes(showVisual));
+    }
+    // By default Claude follows the same server gate as the Codex policy.
+    assert.equal(
+      buildEmbeddedClaudeSystemPromptAppend(true).includes(showVisual),
+      SYNARA_GATEWAY_HARNESS_POLICY.includes(showVisual),
+    );
   });
 });
 
 describe("ClaudeAdapterLive", () => {
+  it.effect("loads the enabled bundled skills into a fresh session as a skills plugin", () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "claude-skills-plugin-"));
+    const bundledDir = path.join(root, "embedded_skills");
+    const synaraBaseDir = path.join(root, "synara-home");
+    for (const name of ["abstract-review", "figure-style", "research-writing"]) {
+      mkdirSync(path.join(bundledDir, name), { recursive: true });
+      writeFileSync(
+        path.join(bundledDir, name, "SKILL.md"),
+        `---\nname: ${name}\ndescription: ${name} skill\n---\n# ${name}\n`,
+      );
+    }
+    const previousBundledDir = process.env.SYNARA_BUNDLED_SKILLS_DIR;
+    process.env.SYNARA_BUNDLED_SKILLS_DIR = bundledDir;
+    const harness = makeHarness({ baseDir: synaraBaseDir });
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        cwd: "/tmp/repos/web",
+        runtimeMode: "full-access",
+      });
+
+      const plugins = harness.getLastCreateQueryInput()?.options.plugins ?? [];
+      assert.equal(plugins.length, 1);
+      const plugin = plugins[0]!;
+      assert.equal(plugin.type, "local");
+      assert.equal(plugin.skipMcpDiscovery, true);
+      // Synara-owned: never ~/.claude or the user's project.
+      assert.isTrue(plugin.path.startsWith(`${synaraBaseDir}${path.sep}`));
+      const manifest = JSON.parse(
+        readFileSync(path.join(plugin.path, ".claude-plugin", "plugin.json"), "utf8"),
+      ) as { name: string };
+      assert.equal(manifest.name, "lattice");
+      // research-writing is off in Settings, so Claude never lists it.
+      assert.deepEqual(readdirSync(path.join(plugin.path, "skills")).toSorted(), [
+        "abstract-review",
+        "figure-style",
+      ]);
+      assert.equal(
+        realpathSync(path.join(plugin.path, "skills", "abstract-review")),
+        realpathSync(path.join(bundledDir, "abstract-review")),
+      );
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+      Effect.provide(
+        ServerSettingsService.layerTest({ skills: { disabled: ["research-writing"] } }),
+      ),
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (previousBundledDir === undefined) delete process.env.SYNARA_BUNDLED_SKILLS_DIR;
+          else process.env.SYNARA_BUNDLED_SKILLS_DIR = previousBundledDir;
+          rmSync(root, { recursive: true, force: true });
+        }),
+      ),
+    );
+  });
+
+  it.effect("grants a multi-folder project's extra folders as additional directories", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        cwd: "/tmp/repos/web",
+        additionalDirectories: ["/tmp/repos/api", "/tmp/repos/shared"],
+        runtimeMode: "full-access",
+      });
+
+      assert.deepEqual(harness.getLastCreateQueryInput()?.options.additionalDirectories, [
+        "/tmp/repos/web",
+        "/tmp/repos/api",
+        "/tmp/repos/shared",
+      ]);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect("passes provider instance environment to temporary command discovery", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      if (!adapter.listCommands) {
+        assert.fail("Expected ClaudeAdapter to expose command discovery");
+      }
+      yield* adapter.listCommands({
+        provider: "claudeAgent",
+        cwd: "/tmp/claude-work",
+        homePath: "/tmp/claude-home-work",
+        environment: { ANTHROPIC_AUTH_TOKEN: "work-token" },
+      });
+
+      const createInput = harness.getLastCreateQueryInput();
+      assert.equal(createInput?.options.env?.ANTHROPIC_AUTH_TOKEN, "work-token");
+      const discoveryEnv = createInput?.options.env;
+      assert.ok(discoveryEnv);
+      assert.equal(
+        claudeConfigDirForEnvironment(discoveryEnv),
+        path.resolve("/tmp/claude-home-work/.claude"),
+      );
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect(
+    "keeps command discovery caches and account directories isolated by provider instance id",
+    () => {
+      const harness = makeMultiQueryHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        if (!adapter.listCommands) {
+          assert.fail("Expected ClaudeAdapter to expose command discovery");
+        }
+        const sharedInput = {
+          provider: "claudeAgent" as const,
+          cwd: "/tmp/claude-work",
+          environment: { ANTHROPIC_AUTH_TOKEN: "shared-token" },
+        };
+        yield* adapter.listCommands({ ...sharedInput, instanceId: "claude_work_a" });
+        yield* adapter.listCommands({ ...sharedInput, instanceId: "claude_work_b" });
+
+        assert.equal(harness.createInputs.length, 2);
+        for (const [index, instanceId] of ["claude_work_a", "claude_work_b"].entries()) {
+          const env = harness.createInputs[index]?.options.env;
+          const accountHome = claudeIsolatedHomePath({
+            isolationRootDir: "/tmp/userdata",
+            providerInstanceId: instanceId,
+          });
+          if (process.platform === "darwin") {
+            assert.equal(env?.CLAUDE_CONFIG_DIR, path.join(accountHome, ".claude"));
+            assert.equal(env?.CLAUDE_SECURESTORAGE_CONFIG_DIR, env?.CLAUDE_CONFIG_DIR);
+            assert.notEqual(env?.HOME, accountHome);
+          } else {
+            assert.equal(env?.HOME, accountHome);
+          }
+        }
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.effect("starts an environment-only runtime with its Synara-scoped account directories", () => {
+    const harness = makeHarness();
+    return Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const previous = process.env.CLAUDE_CONFIG_DIR;
+        process.env.CLAUDE_CONFIG_DIR = "/tmp/default-claude-config";
+        return previous;
+      }),
+      () =>
+        Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          yield* adapter.startSession({
+            threadId: THREAD_ID,
+            provider: "claudeAgent",
+            providerInstanceId: "claude_work",
+            modelSelection: {
+              provider: "claudeAgent",
+              instanceId: "claude_work",
+              model: "claude-sonnet-4-5",
+            },
+            providerOptions: {
+              claudeAgent: {
+                environment: { ANTHROPIC_AUTH_TOKEN: "work-token" },
+              },
+            },
+            runtimeMode: "full-access",
+          });
+
+          const queryEnv = harness.getLastCreateQueryInput()?.options.env;
+          const accountHome = claudeIsolatedHomePath({
+            isolationRootDir: "/tmp/userdata",
+            providerInstanceId: "claude_work",
+          });
+          if (process.platform === "darwin") {
+            assert.equal(queryEnv?.CLAUDE_CONFIG_DIR, path.join(accountHome, ".claude"));
+            assert.equal(queryEnv?.CLAUDE_SECURESTORAGE_CONFIG_DIR, queryEnv?.CLAUDE_CONFIG_DIR);
+            assert.notEqual(queryEnv?.HOME, accountHome);
+          } else {
+            assert.equal(queryEnv?.HOME, accountHome);
+            assert.equal(queryEnv?.CLAUDE_CONFIG_DIR, undefined);
+          }
+          assert.equal(queryEnv?.ANTHROPIC_AUTH_TOKEN, "work-token");
+        }),
+      (previous) =>
+        Effect.sync(() => {
+          if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+          else process.env.CLAUDE_CONFIG_DIR = previous;
+        }),
+    ).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it("sets Windows profile variables for configured Claude homes", () => {
+    assert.deepEqual(claudeHomeEnvironment("C:\\Users\\work\\.claude-work", "win32"), {
+      HOME: "C:\\Users\\work\\.claude-work",
+      USERPROFILE: "C:\\Users\\work\\.claude-work",
+      APPDATA: "C:\\Users\\work\\.claude-work\\AppData\\Roaming",
+      LOCALAPPDATA: "C:\\Users\\work\\.claude-work\\AppData\\Local",
+      HOMEDRIVE: "C:",
+      HOMEPATH: "\\Users\\work\\.claude-work",
+    });
+  });
+
   it.effect("returns validation error for non-claude provider on startSession", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
@@ -448,25 +1112,68 @@ describe("ClaudeAdapterLive", () => {
     );
   });
 
-  it.effect("derives bypass permission mode from full-access runtime policy", () => {
+  it.effect.each([
+    {
+      label: "full-access bypasses permissions",
+      runtimeMode: "full-access",
+      expectedMode: "bypassPermissions",
+      expectedSkip: true,
+    },
+    {
+      label: "auto never bypasses permission safeguards",
+      runtimeMode: "auto",
+      expectedMode: "auto",
+      expectedSkip: undefined,
+    },
+    {
+      label: "an explicit Claude permission mode wins over the runtime default",
+      runtimeMode: "full-access",
+      providerOptions: { claudeAgent: { permissionMode: "plan" } },
+      expectedMode: "plan",
+      expectedSkip: undefined,
+    },
+  ] as const)("permission mode: $label", ({ expectedMode, expectedSkip, ...input }) => {
     const harness = makeHarness();
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
       yield* adapter.startSession({
         threadId: THREAD_ID,
         provider: "claudeAgent",
-        runtimeMode: "full-access",
+        ...input,
       });
 
       const createInput = harness.getLastCreateQueryInput();
-      assert.deepEqual(createInput?.options.settingSources, ["user", "project", "local"]);
-      assert.equal(createInput?.options.permissionMode, "bypassPermissions");
-      assert.equal(createInput?.options.allowDangerouslySkipPermissions, true);
+      assert.equal(createInput?.options.permissionMode, expectedMode);
+      assert.equal(createInput?.options.allowDangerouslySkipPermissions, expectedSkip);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
   });
+
+  it.effect.each([true, false])(
+    "leases computer control with the session when enableComputerControl is %s",
+    (enableComputerControl) => {
+      const gateway = makeGatewayCredentialsHarness();
+      const harness = makeMultiQueryHarness({ gatewayCredentials: gateway.credentials });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: "claudeAgent",
+          runtimeMode: "full-access",
+          enableComputerControl,
+        });
+
+        assert.deepEqual(gateway.leasedCapabilities, [
+          enableComputerControl ? ["computer:control", "turn:plan"] : ["turn:plan"],
+        ]);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
 
   it.effect("injects the canonical Synara browser MCP into an Opus 4.8 session", () => {
     const gateway = makeGatewayCredentialsHarness();
@@ -502,30 +1209,128 @@ describe("ClaudeAdapterLive", () => {
       ) {
         return assert.fail("Expected Claude preset system prompt.");
       }
-      assert.include(systemPrompt.append ?? "", "Use the browser_* tools autonomously");
-      assert.include(
-        systemPrompt.append ?? "",
-        "exact thread-scoped Electron page Synara surfaces to the user",
-      );
+      assert.include(systemPrompt.append ?? "", "use browser_* autonomously");
+      assert.include(systemPrompt.append ?? "", "canonical, complete control surface");
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
   });
 
-  it.effect("derives auto permission mode without bypassing permission safeguards", () => {
-    const harness = makeHarness();
+  it.effect(
+    "pre-approves Synara group tools for an opted-in coordinator session while Bash still asks",
+    () => {
+      const gateway = makeGatewayCredentialsHarness();
+      const harness = makeMultiQueryHarness({ gatewayCredentials: gateway.credentials });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: "claudeAgent",
+          runtimeMode: "approval-required",
+          autoApproveSynaraTools: true,
+        });
+
+        const canUseTool = harness.createInputs[0]?.options.canUseTool;
+        if (!canUseTool) {
+          return assert.fail("Expected a canUseTool hook on the query options.");
+        }
+
+        for (const [index, toolName] of [
+          "mcp__synara__synara_create_thread",
+          "synara_project_link_repository",
+        ].entries()) {
+          const result = (yield* Effect.promise(() =>
+            canUseTool(
+              toolName,
+              {},
+              {
+                signal: new AbortController().signal,
+                toolUseID: `tool-use-synara-${index}`,
+                requestId: `request-synara-${index}`,
+              },
+            ),
+          )) as PermissionResult;
+          assert.equal(result.behavior, "allow");
+        }
+
+        const bashPermission = canUseTool(
+          "Bash",
+          { command: "pwd" },
+          {
+            signal: new AbortController().signal,
+            toolUseID: "tool-use-bash-1",
+            requestId: "request-bash-1",
+          },
+        );
+        const requested = yield* Stream.filter(
+          adapter.streamEvents,
+          (event) => event.type === "request.opened",
+        ).pipe(Stream.runHead);
+        if (requested._tag !== "Some" || requested.value.type !== "request.opened") {
+          return assert.fail("Bash must still open an approval request.");
+        }
+        if (!requested.value.requestId) {
+          return assert.fail("The approval request must carry a request id.");
+        }
+        yield* adapter.respondToRequest(
+          THREAD_ID,
+          ApprovalRequestId.makeUnsafe(requested.value.requestId),
+          "decline",
+        );
+        yield* Stream.runHead(adapter.streamEvents);
+        const bashResult = (yield* Effect.promise(() => bashPermission)) as PermissionResult;
+        assert.equal(bashResult.behavior, "deny");
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.effect("keeps Synara group tools on the approval path when the session did not opt in", () => {
+    const gateway = makeGatewayCredentialsHarness();
+    const harness = makeMultiQueryHarness({ gatewayCredentials: gateway.credentials });
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
       yield* adapter.startSession({
         threadId: THREAD_ID,
         provider: "claudeAgent",
-        runtimeMode: "auto",
+        runtimeMode: "approval-required",
       });
 
-      const createInput = harness.getLastCreateQueryInput();
-      assert.equal(createInput?.options.permissionMode, "auto");
-      assert.equal(createInput?.options.allowDangerouslySkipPermissions, undefined);
+      const canUseTool = harness.createInputs[0]?.options.canUseTool;
+      if (!canUseTool) {
+        return assert.fail("Expected a canUseTool hook on the query options.");
+      }
+
+      const pending = canUseTool(
+        "mcp__synara__synara_create_thread",
+        {},
+        {
+          signal: new AbortController().signal,
+          toolUseID: "tool-use-synara-no-opt-in",
+          requestId: "request-synara-no-opt-in",
+        },
+      );
+      const requested = yield* Stream.filter(
+        adapter.streamEvents,
+        (event) => event.type === "request.opened",
+      ).pipe(Stream.runHead);
+      if (requested._tag !== "Some" || requested.value.type !== "request.opened") {
+        return assert.fail("A non-opted-in session must still ask for gateway tools.");
+      }
+      if (!requested.value.requestId) {
+        return assert.fail("The approval request must carry a request id.");
+      }
+      yield* adapter.respondToRequest(
+        THREAD_ID,
+        ApprovalRequestId.makeUnsafe(requested.value.requestId),
+        "decline",
+      );
+      yield* Stream.runHead(adapter.streamEvents);
+      const result = (yield* Effect.promise(() => pending)) as PermissionResult;
+      assert.equal(result.behavior, "deny");
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
@@ -573,6 +1378,155 @@ describe("ClaudeAdapterLive", () => {
     );
   });
 
+  for (const failure of ["unsupported", "missing"] as const) {
+    it.effect(`preserves an idle session when Auto preparation fails: ${failure}`, () => {
+      const query = new FakeClaudeQuery();
+      const layer = makeClaudeAdapterLiveBase({
+        readClaudeCliVersion: async ({ binaryPath }) => {
+          assert.equal(binaryPath, "/custom/bin/claude");
+          if (failure === "missing") throw new Error("ENOENT");
+          return "2.1.110";
+        },
+        createQuery: () => query,
+      }).pipe(
+        Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+        Layer.provideMerge(NodeServices.layer),
+      );
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({ threadId: THREAD_ID, runtimeMode: "full-access" });
+        const prepared = yield* adapter.prepareSessionReplacement!({
+          threadId: THREAD_ID,
+          runtimeMode: "auto",
+          providerOptions: { claudeAgent: { binaryPath: "/custom/bin/claude" } },
+        }).pipe(Effect.result);
+        assert.equal(prepared._tag, "Failure");
+        assert.equal(query.closeCalls, 0);
+        assert.isTrue(yield* adapter.hasSession(THREAD_ID));
+        yield* adapter.sendTurn({ threadId: THREAD_ID, input: "still usable", attachments: [] });
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(layer),
+      );
+    });
+  }
+
+  it.effect("bounds a stalled Auto preflight without retiring the usable session", () => {
+    const query = new FakeClaudeQuery();
+    const requested = vi.fn(() => new Promise<string>(() => {}));
+    const layer = makeClaudeAdapterLiveBase({
+      readClaudeCliVersion: requested,
+      createQuery: () => query,
+    }).pipe(
+      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(NodeServices.layer),
+    );
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({ threadId: THREAD_ID, runtimeMode: "full-access" });
+      const preparing = yield* adapter.prepareSessionReplacement!({
+        threadId: THREAD_ID,
+        runtimeMode: "auto",
+      }).pipe(Effect.result, Effect.forkChild);
+      yield* Effect.yieldNow;
+      assert.equal(requested.mock.calls.length, 1);
+      yield* TestClock.adjust("61 seconds");
+      assert.isDefined(preparing.pollUnsafe());
+      assert.equal((yield* Fiber.join(preparing))._tag, "Failure");
+      assert.equal(query.closeCalls, 0);
+      assert.isTrue(yield* adapter.hasSession(THREAD_ID));
+      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "still usable", attachments: [] });
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(layer),
+    );
+  });
+
+  it.effect("rechecks background work that arrives during the Auto version probe", () => {
+    const query = new FakeClaudeQuery();
+    let releaseProbe: (() => void) | undefined;
+    const probe = new Promise<void>((resolve) => {
+      releaseProbe = resolve;
+    });
+    const versionRequested = vi.fn(async () => {
+      await probe;
+      return "2.1.274";
+    });
+    const layer = makeClaudeAdapterLiveBase({
+      readClaudeCliVersion: versionRequested,
+      createQuery: () => query,
+    }).pipe(
+      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(NodeServices.layer),
+    );
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({ threadId: THREAD_ID, runtimeMode: "full-access" });
+      const preparing = yield* adapter.prepareSessionReplacement!({
+        threadId: THREAD_ID,
+        runtimeMode: "auto",
+      }).pipe(Effect.result, Effect.forkChild);
+      yield* Effect.yieldNow;
+      assert.equal(versionRequested.mock.calls.length, 1);
+      const noticed = yield* adapter.streamEvents.pipe(
+        Stream.filter((event) => event.type === "runtime.warning"),
+        Stream.take(1),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      query.emit({
+        type: "system",
+        subtype: "background_tasks_changed",
+        tasks: [{ task_id: "late-work", task_type: "local_agent", description: "Still working" }],
+        session_id: "late-work-session",
+        uuid: "late-work-event",
+      } as unknown as SDKMessage);
+      yield* Fiber.join(noticed);
+      releaseProbe!();
+      assert.equal((yield* Fiber.join(preparing))._tag, "Failure");
+      assert.equal(query.closeCalls, 0);
+      assert.isTrue(yield* adapter.hasSession(THREAD_ID));
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(layer),
+    );
+  });
+
+  it.effect("reuses the successful Auto preflight for only its prepared start", () => {
+    const queries: FakeClaudeQuery[] = [];
+    let probes = 0;
+    const layer = makeClaudeAdapterLiveBase({
+      readClaudeCliVersion: async () => {
+        probes += 1;
+        if (probes > 1) throw new Error("must not probe after retirement");
+        return "2.1.274";
+      },
+      createQuery: () => {
+        const query = new FakeClaudeQuery();
+        queries.push(query);
+        return query;
+      },
+    }).pipe(
+      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(NodeServices.layer),
+    );
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({ threadId: THREAD_ID, runtimeMode: "full-access" });
+      const input = { threadId: THREAD_ID, runtimeMode: "auto" as const };
+      const prepared = yield* adapter.prepareSessionReplacement!(input);
+      assert.ok(prepared);
+      assert.equal(queries[0]?.closeCalls, 1);
+      yield* prepared.startSession(input);
+      assert.equal(probes, 1);
+      assert.equal(queries.length, 2);
+      assert.isTrue(yield* adapter.hasSession(THREAD_ID));
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(layer),
+    );
+  });
+
   it.effect("loads Claude filesystem settings sources for SDK sessions", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
@@ -585,7 +1539,7 @@ describe("ClaudeAdapterLive", () => {
 
       const createInput = harness.getLastCreateQueryInput();
       assert.deepEqual(createInput?.options.settingSources, ["user", "project", "local"]);
-      assert.equal(createInput?.options.permissionMode, undefined);
+      assert.equal(createInput?.options.permissionMode, "default");
       assert.equal(createInput?.options.allowDangerouslySkipPermissions, undefined);
       const systemPrompt = createInput?.options.systemPrompt;
       if (
@@ -598,11 +1552,7 @@ describe("ClaudeAdapterLive", () => {
       }
       assert.equal(systemPrompt.preset, "claude_code");
       assert.equal(systemPrompt.excludeDynamicSections, true);
-      assert.include(systemPrompt.append ?? "", "When spawning subagents");
-      assert.include(systemPrompt.append ?? "", "worker-<tier>");
       assert.include(systemPrompt.append ?? "", SYNARA_HARNESS_POLICY_MARKER);
-      assert.include(systemPrompt.append ?? "", "Synara is the host and harness");
-      // This characterization harness intentionally omits gateway credentials.
       assert.include(systemPrompt.append ?? "", "Synara MCP control is unavailable");
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
@@ -610,31 +1560,33 @@ describe("ClaudeAdapterLive", () => {
     );
   });
 
-  it.effect("keeps explicit claude permission mode over runtime-derived defaults", () => {
+  it.effect("leaves the Auto window to Claude without forcing a restart", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
       yield* adapter.startSession({
         threadId: THREAD_ID,
         provider: "claudeAgent",
+        modelSelection: { provider: "claudeAgent", model: "claude-fable-5-1" },
         runtimeMode: "full-access",
-        providerOptions: {
-          claudeAgent: {
-            permissionMode: "plan",
-          },
-        },
       });
-
-      const createInput = harness.getLastCreateQueryInput();
-      assert.equal(createInput?.options.permissionMode, "plan");
-      assert.equal(createInput?.options.allowDangerouslySkipPermissions, undefined);
+      const originalQuery = harness.getLastCreateQueryInput();
+      assert.isDefined(originalQuery);
+      assert.isUndefined(autoCompactWindowFromOptions(originalQuery?.options));
+      yield* adapter.sendTurn({
+        threadId: THREAD_ID,
+        input: "still auto",
+        attachments: [],
+        modelSelection: { provider: "claudeAgent", model: "claude-fable-5-1" },
+      });
+      assert.strictEqual(harness.getLastCreateQueryInput(), originalQuery);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
   });
 
-  it.effect("forwards claude effort levels into query options", () => {
+  it.effect("passes an explicitly selected 400k auto-compact window", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
@@ -643,23 +1595,22 @@ describe("ClaudeAdapterLive", () => {
         provider: "claudeAgent",
         modelSelection: {
           provider: "claudeAgent",
-          model: "claude-opus-4-6",
-          options: {
-            effort: "max",
-          },
+          model: "claude-fable-5-1",
+          options: { autoCompactWindow: "400k" },
         },
         runtimeMode: "full-access",
       });
-
-      const createInput = harness.getLastCreateQueryInput();
-      assert.equal(createInput?.options.effort, "max");
+      assert.equal(
+        autoCompactWindowFromOptions(harness.getLastCreateQueryInput()?.options),
+        400_000,
+      );
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
   });
 
-  it.effect("forwards the 1m Claude auto-compact budget without changing the model id", () => {
+  it.effect("forwards the 1m Claude auto-compact budget and selects extended context", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
@@ -677,64 +1628,9 @@ describe("ClaudeAdapterLive", () => {
       });
 
       const createInput = harness.getLastCreateQueryInput();
-      assert.equal(createInput?.options.model, "claude-opus-4-6");
+      assert.equal(createInput?.options.model, "claude-opus-4-6[1m]");
       assert.equal(autoCompactWindowFromOptions(createInput?.options), 1_000_000);
       assert.isUndefined(createInput?.options.betas);
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
-
-  it.effect("forwards xhigh effort for Claude Opus 4.7", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-      yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        modelSelection: {
-          provider: "claudeAgent",
-          model: "claude-opus-4-7",
-          options: {
-            effort: "xhigh",
-          },
-        },
-        runtimeMode: "full-access",
-      });
-
-      const createInput = harness.getLastCreateQueryInput();
-      assert.equal(createInput?.options.effort, undefined);
-      assert.equal(effortLevelFromOptions(createInput?.options), "xhigh");
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
-
-  it.effect("forwards Sonnet 5 xhigh effort and a 1m auto-compact budget", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-      yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        modelSelection: {
-          provider: "claudeAgent",
-          model: "claude-sonnet-5",
-          options: {
-            effort: "xhigh",
-            autoCompactWindow: "1m",
-          },
-        },
-        runtimeMode: "full-access",
-      });
-
-      const createInput = harness.getLastCreateQueryInput();
-      assert.equal(createInput?.options.model, "claude-sonnet-5");
-      assert.equal(autoCompactWindowFromOptions(createInput?.options), 1_000_000);
-      assert.equal(createInput?.options.effort, undefined);
-      assert.equal(effortLevelFromOptions(createInput?.options), "xhigh");
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
@@ -760,8 +1656,6 @@ describe("ClaudeAdapterLive", () => {
 
           const createInput = harness.getLastCreateQueryInput();
           assert.equal(createInput?.options.model, "claude-sonnet-5");
-          // Non-max effort rides in flag settings so it can change live;
-          // `max` has no Settings equivalent and stays a spawn option.
           if (effort === "max") {
             assert.equal(createInput?.options.effort, "max");
             assert.equal(effortLevelFromOptions(createInput?.options), undefined);
@@ -774,195 +1668,112 @@ describe("ClaudeAdapterLive", () => {
     }).pipe(Effect.provideService(Random.Random, makeDeterministicRandomService())),
   );
 
-  it.effect("forwards Sonnet 5 ultracode as xhigh plus the Claude Code setting", () => {
+  it.effect.each([
+    {
+      label: "Sonnet 5 ultracode becomes xhigh plus the Claude Code setting",
+      model: "claude-sonnet-5",
+      options: { effort: "ultracode" },
+      settings: { effortLevel: "xhigh", ultracode: true },
+    },
+    {
+      label: "adaptive effort is ignored for Haiku 4.5",
+      model: "claude-haiku-4-5",
+      options: { effort: "high" },
+    },
+    {
+      label: "thinking toggle reaches SDK settings for Haiku 4.5",
+      model: "claude-haiku-4-5",
+      options: { thinking: false },
+      settings: { alwaysThinkingEnabled: false },
+    },
+    {
+      label: "thinking toggle is ignored for non-Haiku models",
+      model: "claude-sonnet-4-6",
+      options: { thinking: false },
+      settings: {},
+    },
+    {
+      label: "fast mode reaches SDK settings for Opus",
+      model: "claude-opus-4-6",
+      options: { fastMode: true },
+      settings: { fastMode: true },
+    },
+    {
+      label: "fast mode is ignored for non-Opus models",
+      model: "claude-sonnet-4-6",
+      options: { fastMode: true },
+      settings: {},
+    },
+  ] as const)("model options: $label", ({ model, options, ...expected }) => {
     const harness = makeHarness();
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
       yield* adapter.startSession({
         threadId: THREAD_ID,
         provider: "claudeAgent",
-        modelSelection: {
-          provider: "claudeAgent",
-          model: "claude-sonnet-5",
-          options: {
-            effort: "ultracode",
-          },
-        },
+        modelSelection: { provider: "claudeAgent", model, options },
         runtimeMode: "full-access",
       });
 
       const createInput = harness.getLastCreateQueryInput();
-      assert.equal(createInput?.options.model, "claude-sonnet-5");
+      assert.equal(createInput?.options.model, model);
       assert.equal(createInput?.options.effort, undefined);
-      assert.deepEqual(createInput?.options.settings, {
-        autoCompactEnabled: true,
-        autoCompactWindow: 200_000,
-        effortLevel: "xhigh",
-        ultracode: true,
-      });
+      if ("settings" in expected) {
+        assert.deepEqual(createInput?.options.settings, expected.settings);
+      }
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
   });
 
-  it.effect("forwards supported max effort for Sonnet 4.6", () => {
+  it.effect("publishes the effective fast mode state when a result changes it", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
-      yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        modelSelection: {
-          provider: "claudeAgent",
-          model: "claude-sonnet-4-6",
-          options: {
-            effort: "max",
-          },
-        },
-        runtimeMode: "full-access",
-      });
+      const fastModeEventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.filter(
+          (event) =>
+            event.type === "session.configured" &&
+            (event.payload.config as { fast_mode_state?: unknown }).fast_mode_state !== undefined,
+        ),
+        Stream.take(2),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
 
-      const createInput = harness.getLastCreateQueryInput();
-      assert.equal(createInput?.options.effort, "max");
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
-
-  it.effect("ignores adaptive effort for Haiku 4.5", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-      yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        modelSelection: {
-          provider: "claudeAgent",
-          model: "claude-haiku-4-5",
-          options: {
-            effort: "high",
-          },
-        },
-        runtimeMode: "full-access",
-      });
-
-      const createInput = harness.getLastCreateQueryInput();
-      assert.equal(createInput?.options.effort, undefined);
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
-
-  it.effect("forwards Claude thinking toggle into SDK settings for Haiku 4.5", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-      yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        modelSelection: {
-          provider: "claudeAgent",
-          model: "claude-haiku-4-5",
-          options: {
-            thinking: false,
-          },
-        },
-        runtimeMode: "full-access",
-      });
-
-      const createInput = harness.getLastCreateQueryInput();
-      assert.deepEqual(createInput?.options.settings, {
-        autoCompactEnabled: true,
-        alwaysThinkingEnabled: false,
-      });
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
-
-  it.effect("ignores Claude thinking toggle for non-Haiku models", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-      yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        modelSelection: {
-          provider: "claudeAgent",
-          model: "claude-sonnet-4-6",
-          options: {
-            thinking: false,
-          },
-        },
-        runtimeMode: "full-access",
-      });
-
-      const createInput = harness.getLastCreateQueryInput();
-      assert.deepEqual(createInput?.options.settings, {
-        autoCompactEnabled: true,
-        autoCompactWindow: 200_000,
-      });
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
-
-  it.effect("forwards claude fast mode into SDK settings", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-      yield* adapter.startSession({
+      const session = yield* adapter.startSession({
         threadId: THREAD_ID,
         provider: "claudeAgent",
         modelSelection: {
           provider: "claudeAgent",
           model: "claude-opus-4-6",
-          options: {
-            fastMode: true,
-          },
+          options: { fastMode: true },
         },
         runtimeMode: "full-access",
       });
+      yield* adapter.sendTurn({ threadId: session.threadId, input: "hello", attachments: [] });
 
-      const createInput = harness.getLastCreateQueryInput();
-      assert.deepEqual(createInput?.options.settings, {
-        autoCompactEnabled: true,
-        autoCompactWindow: 200_000,
-        fastMode: true,
-      });
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
+      const emitResult = (uuid: string, fastMode: Record<string, string>) =>
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          errors: [],
+          session_id: "sdk-session-1",
+          uuid,
+          ...fastMode,
+        } as unknown as SDKMessage);
+      const blocked = { fast_mode_state: "off", fast_mode_disabled_reason: "extra_usage_disabled" };
+      emitResult("result-1", blocked);
+      emitResult("result-2", blocked);
+      emitResult("result-3", { fast_mode_state: "cooldown" });
 
-  it.effect("ignores claude fast mode for non-opus models", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-      yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        modelSelection: {
-          provider: "claudeAgent",
-          model: "claude-sonnet-4-6",
-          options: {
-            fastMode: true,
-          },
-        },
-        runtimeMode: "full-access",
-      });
-
-      const createInput = harness.getLastCreateQueryInput();
-      assert.deepEqual(createInput?.options.settings, {
-        autoCompactEnabled: true,
-        autoCompactWindow: 200_000,
-      });
+      const events = Array.from(yield* Fiber.join(fastModeEventsFiber));
+      assert.deepEqual(
+        events.map((event) => (event.type === "session.configured" ? event.payload.config : null)),
+        [blocked, { fast_mode_state: "cooldown" }],
+      );
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
@@ -1009,32 +1820,6 @@ describe("ClaudeAdapterLive", () => {
     );
   });
 
-  it.effect("skips a redundant setPermissionMode on the first full-access turn", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-      const session = yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        runtimeMode: "full-access",
-      });
-
-      yield* adapter.sendTurn({
-        threadId: session.threadId,
-        input: "First turn",
-        attachments: [],
-      });
-
-      // The CLI already spawned in bypassPermissions (full-access). Re-sending the
-      // identical mode would block the first turn on the CLI init handshake, so the
-      // control request must be skipped entirely.
-      assert.deepEqual(harness.query.setPermissionModeCalls, []);
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
-
   it.effect("re-sends setPermissionMode on a second turn with the same desired mode", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
@@ -1045,8 +1830,6 @@ describe("ClaudeAdapterLive", () => {
         runtimeMode: "full-access",
       });
 
-      // First full-access turn: desired mode equals the spawn mode, so the
-      // redundant control request is skipped (provable first-turn state).
       yield* adapter.sendTurn({
         threadId: session.threadId,
         input: "First turn",
@@ -1054,10 +1837,6 @@ describe("ClaudeAdapterLive", () => {
       });
       assert.deepEqual(harness.query.setPermissionModeCalls, []);
 
-      // Second turn wants the SAME desired mode, but the CLI's mode is no longer
-      // provable once a prompt has run, so the request is sent unconditionally
-      // (the pre-optimization behavior, with no equality skip against a tracked
-      // mode).
       yield* adapter.sendTurn({
         threadId: session.threadId,
         input: "Second turn",
@@ -1099,7 +1878,6 @@ describe("ClaudeAdapterLive", () => {
         attachments: [],
       });
 
-      // The steer rides the live turn: same turn id, no new turn boundary.
       assert.equal(String(steered.turnId), String(turn.turnId));
 
       const createInput = harness.getLastCreateQueryInput();
@@ -1132,6 +1910,168 @@ describe("ClaudeAdapterLive", () => {
       Effect.provide(harness.layer),
     );
   });
+
+  it.effect.each([
+    { transition: "completed", preparation: "permissions", outcome: "resolve" },
+    { transition: "stopped", preparation: "permissions", outcome: "resolve" },
+    { transition: "replacement", preparation: "permissions", outcome: "resolve" },
+    { transition: "next-turn", preparation: "permissions", outcome: "resolve" },
+    { transition: "completed", preparation: "attachment", outcome: "resolve" },
+    { transition: "replacement", preparation: "permissions", outcome: "reject" },
+    { transition: "next-turn", preparation: "attachment", outcome: "reject" },
+  ] as const)(
+    "rejects a prepared steer after its original turn is $transition during $preparation without queueing its text ($outcome)",
+    ({ transition, preparation, outcome }) => {
+      const baseDir = mkdtempSync(path.join(os.tmpdir(), "claude-stale-steer-"));
+      const harness = makeMultiQueryHarness({ baseDir });
+      let releaseControl!: () => void;
+      const controlReply = new Promise<void>((resolve) => {
+        releaseControl = resolve;
+      });
+      const offered = vi.spyOn(Queue, "offer");
+      const restore = [() => offered.mockRestore()];
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          runtimeMode: "full-access",
+        });
+        const first = yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "Original work",
+        });
+        const query = harness.queries[0]!;
+        const controlEntered = yield* Deferred.make<void>();
+        const attachment = {
+          type: "image" as const,
+          id: "stale-steer-image-12345678-1234-1234-1234-123456789abc",
+          name: "synthetic.png",
+          mimeType: "image/png",
+          sizeBytes: 4,
+        };
+        if (preparation === "permissions") {
+          vi.spyOn(query, "setPermissionMode").mockImplementationOnce(async (mode) => {
+            query.setPermissionModeCalls.push(mode);
+            Effect.runSync(Deferred.succeed(controlEntered, undefined));
+            await controlReply;
+            if (outcome === "reject") throw new Error("Synthetic delayed control rejection");
+          });
+        } else {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const originalRead = fileSystem.readFile;
+          const { attachmentsDir } = yield* ServerConfig;
+          const attachmentPath = path.join(attachmentsDir, attachmentRelativePath(attachment));
+          const read = vi
+            .spyOn(fileSystem, "readFile")
+            .mockImplementation((filePath) =>
+              filePath === attachmentPath
+                ? Deferred.succeed(controlEntered, undefined).pipe(
+                    Effect.andThen(Effect.promise(() => controlReply)),
+                    Effect.andThen(
+                      outcome === "reject"
+                        ? originalRead(path.join(baseDir, "missing-after-turn"))
+                        : Effect.succeed(Uint8Array.of(1, 2, 3, 4)),
+                    ),
+                  )
+                : originalRead(filePath),
+            );
+          restore.push(() => read.mockRestore());
+        }
+        const steerText = "Late redirect";
+        const steering = yield* adapter
+          .steerTurn({
+            threadId: session.threadId,
+            input: steerText,
+            interactionMode: "plan",
+            ...(preparation === "attachment" ? { attachments: [attachment] } : {}),
+          })
+          .pipe(Effect.exit, Effect.forkChild);
+        const preparing = yield* Deferred.await(controlEntered).pipe(
+          Effect.as("entered"),
+          Effect.raceFirst(Fiber.await(steering).pipe(Effect.as("finished"))),
+        );
+        if (preparing === "finished") {
+          const finished = yield* Fiber.join(steering);
+          if (Exit.isFailure(finished)) return yield* Effect.failCause(finished.cause);
+        }
+        assert.equal(preparing, "entered", "The controlled preparation must be suspended");
+        if (transition === "completed" || transition === "next-turn") {
+          const terminal = yield* adapter.streamEvents.pipe(
+            Stream.filter(
+              (event) => event.type === "turn.completed" && event.turnId === first.turnId,
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkChild,
+          );
+          emitSuccessResult(query, "synthetic-stale-steer", "synthetic-terminal", {});
+          yield* Fiber.join(terminal);
+        } else {
+          yield* adapter.stopSession(session.threadId);
+        }
+        let replacementTurn: TurnId | undefined;
+        if (transition === "replacement" || transition === "next-turn") {
+          if (transition === "replacement") {
+            yield* adapter.startSession({ threadId: session.threadId, runtimeMode: "full-access" });
+          }
+          replacementTurn = (yield* adapter.sendTurn({
+            threadId: session.threadId,
+            input: "New owner",
+          })).turnId;
+        }
+        releaseControl();
+        const result = yield* Fiber.join(steering);
+        assert.isTrue(
+          Exit.isFailure(result),
+          "A stale preparation must be rejected, never re-admitted",
+        );
+        if (Exit.isFailure(result)) {
+          const error = Option.getOrUndefined(Cause.findErrorOption(result.cause));
+          assert.instanceOf(error, ProviderAdapterValidationError);
+          assert.equal((error as ProviderAdapterValidationError).operation, "turn/steer.stale");
+        }
+        const latePrompts = offered.mock.calls.filter(([, item]) => {
+          const entry = item as { type?: string; message?: SDKUserMessage };
+          const content = entry.message?.message.content;
+          return (
+            entry.type === "message" &&
+            Array.isArray(content) &&
+            content.some(
+              (block) =>
+                typeof block === "object" && block.type === "text" && block.text === steerText,
+            )
+          );
+        });
+        assert.equal(latePrompts.length, 0);
+        const current = (yield* adapter.listSessions()).find(
+          (entry) => entry.threadId === session.threadId,
+        );
+        if (transition === "completed") {
+          assert.equal(current?.status, "ready");
+          assert.equal(current?.activeTurnId, undefined);
+        } else if (transition === "stopped") {
+          assert.equal(current, undefined);
+        } else {
+          assert.equal(current?.activeTurnId, replacementTurn);
+          if (transition === "replacement") {
+            assert.equal(harness.queries[1]?.setPermissionModeCalls.length, 0);
+          } else {
+            assert.equal(harness.queries.length, 1);
+          }
+        }
+      }).pipe(
+        Effect.ensuring(Effect.sync(releaseControl)),
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+        Effect.ensuring(
+          Effect.sync(() => {
+            restore.forEach((cleanup) => cleanup());
+            rmSync(baseDir, { recursive: true, force: true });
+          }),
+        ),
+      );
+    },
+  );
 
   it.effect("dispatches a steer as a normal turn when no turn is live", () => {
     const harness = makeHarness();
@@ -1178,8 +2118,6 @@ describe("ClaudeAdapterLive", () => {
         runtimeMode: "full-access",
       });
 
-      // Plan differs from the spawn mode (bypassPermissions) -> request is sent
-      // even though this is the first turn.
       yield* adapter.sendTurn({
         threadId: session.threadId,
         input: "Plan this",
@@ -1188,8 +2126,6 @@ describe("ClaudeAdapterLive", () => {
       });
       assert.deepEqual(harness.query.setPermissionModeCalls, ["plan"]);
 
-      // A following default turn auto-closes the stale plan turn and restores the
-      // base bypassPermissions mode -> request is sent again.
       yield* adapter.sendTurn({
         threadId: session.threadId,
         input: "Now build it",
@@ -1198,8 +2134,6 @@ describe("ClaudeAdapterLive", () => {
       });
       assert.deepEqual(harness.query.setPermissionModeCalls, ["plan", "bypassPermissions"]);
 
-      // The first-turn skip window has closed, so a third identical default turn
-      // re-sends unconditionally rather than skipping.
       yield* adapter.sendTurn({
         threadId: session.threadId,
         input: "Keep going",
@@ -1217,94 +2151,75 @@ describe("ClaudeAdapterLive", () => {
     );
   });
 
-  it.effect("skips the redundant setPermissionMode on the first turn after resume", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-      const session = yield* adapter.startSession({
-        threadId: RESUME_THREAD_ID,
-        provider: "claudeAgent",
-        resumeCursor: {
-          threadId: "resume-thread-1",
-          resume: "550e8400-e29b-41d4-a716-446655440000",
-          turnCount: 3,
-        },
-        runtimeMode: "full-access",
-      });
-
-      // Resume also spawns a fresh CLI in bypassPermissions, so the tracked mode is
-      // initialized correctly and the first turn after resume skips the redundant
-      // control request instead of blocking on the init handshake.
-      yield* adapter.sendTurn({
-        threadId: session.threadId,
-        input: "Continue",
-        attachments: [],
-      });
-      assert.deepEqual(harness.query.setPermissionModeCalls, []);
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
-
-  it.effect("embeds image attachments in Claude user messages", () => {
-    const baseDir = mkdtempSync(path.join(os.tmpdir(), "claude-attachments-"));
-    const harness = makeHarness({
-      cwd: "/tmp/project-claude-attachments",
-      baseDir,
-    });
-    return Effect.gen(function* () {
-      yield* Effect.addFinalizer(() =>
-        Effect.sync(() =>
-          rmSync(baseDir, {
-            recursive: true,
-            force: true,
-          }),
-        ),
-      );
-
-      const adapter = yield* ClaudeAdapter;
-      const { attachmentsDir } = yield* ServerConfig;
-
-      const attachment = {
+  it.effect.each([
+    {
+      label: "embeds a supported image as base64",
+      attachment: {
         type: "image" as const,
         id: "thread-claude-attachment-12345678-1234-1234-1234-123456789abc",
         name: "diagram.png",
         mimeType: "image/png",
         sizeBytes: 4,
-      };
+      },
+      bytes: Uint8Array.from([1, 2, 3, 4]),
+      input: "What's in this image?",
+      attachedBlock: (_attachmentPath: string) => ({
+        type: "image",
+        source: { type: "base64", media_type: "image/png", data: "AQIDBA==" },
+      }),
+    },
+    {
+      label: "projects an unsupported image type as a readable file attachment",
+      attachment: {
+        type: "image" as const,
+        id: "thread-claude-svg-12345678-1234-1234-1234-123456789abc",
+        name: "diagram.svg",
+        mimeType: "image/svg+xml",
+        sizeBytes: 11,
+      },
+      bytes: new TextEncoder().encode("<svg></svg>"),
+      input: "Inspect this diagram",
+      attachedBlock: (attachmentPath: string) => ({
+        type: "text",
+        text: [
+          "<attached_files>",
+          "The user attached the following file(s), saved on disk. Read/extract them with your tools as needed; do not assume their contents.",
+          `- "diagram.svg" - image/svg+xml - 11 B - ${attachmentPath}`,
+          "</attached_files>",
+        ].join("\n"),
+      }),
+    },
+  ])("image attachment: $label", ({ attachment, bytes, input, attachedBlock }) => {
+    const baseDir = mkdtempSync(path.join(os.tmpdir(), "claude-attachments-"));
+    const harness = makeHarness({ cwd: "/tmp/project-claude-attachments", baseDir });
+    return Effect.gen(function* () {
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => rmSync(baseDir, { recursive: true, force: true })),
+      );
+
+      const adapter = yield* ClaudeAdapter;
+      const { attachmentsDir } = yield* ServerConfig;
       const attachmentPath = path.join(attachmentsDir, attachmentRelativePath(attachment));
       mkdirSync(path.dirname(attachmentPath), { recursive: true });
-      writeFileSync(attachmentPath, Uint8Array.from([1, 2, 3, 4]));
+      writeFileSync(attachmentPath, bytes);
 
       const session = yield* adapter.startSession({
         threadId: THREAD_ID,
         provider: "claudeAgent",
         runtimeMode: "full-access",
       });
-
       yield* adapter.sendTurn({
         threadId: session.threadId,
-        input: "What's in this image?",
+        input,
         attachments: [attachment],
       });
 
-      const createInput = harness.getLastCreateQueryInput();
-      const promptMessage = yield* Effect.promise(() => readFirstPromptMessage(createInput));
-      assert.isDefined(promptMessage);
-      assert.deepEqual(promptMessage?.message.content, [
-        {
-          type: "text",
-          text: "What's in this image?",
-        },
-        {
-          type: "image",
-          source: {
-            type: "base64",
-            media_type: "image/png",
-            data: "AQIDBA==",
-          },
-        },
+      const promptMessage = yield* Effect.promise(() =>
+        readFirstPromptMessage(harness.getLastCreateQueryInput()),
+      );
+      assert.deepEqual<unknown>(promptMessage?.message.content, [
+        { type: "text", text: input },
+        attachedBlock(attachmentPath),
       ]);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
@@ -1312,66 +2227,203 @@ describe("ClaudeAdapterLive", () => {
     );
   });
 
-  it.effect("projects unsupported Claude image types as readable file attachments", () => {
-    const baseDir = mkdtempSync(path.join(os.tmpdir(), "claude-svg-attachments-"));
-    const harness = makeHarness({
-      cwd: "/tmp/project-claude-svg-attachments",
-      baseDir,
-    });
-    return Effect.gen(function* () {
-      yield* Effect.addFinalizer(() =>
-        Effect.sync(() =>
-          rmSync(baseDir, {
-            recursive: true,
-            force: true,
-          }),
-        ),
+  it.effect(
+    "omits images from runtime events, retains no snapshot bodies, and leaves SDK messages unchanged",
+    () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const eventsFiber = yield* adapter.streamEvents.pipe(
+          Stream.takeUntil((event) => event.type === "turn.completed"),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: "claudeAgent",
+          runtimeMode: "full-access",
+        });
+        yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "Inspect the screenshot",
+          attachments: [],
+        });
+        const data = Buffer.alloc(512 * 1024, 123).toString("base64");
+        const image = { type: "image", source: { type: "base64", media_type: "image/png", data } };
+        const assistant = {
+          type: "assistant",
+          session_id: "sdk-session-images",
+          uuid: "assistant-images",
+          parent_tool_use_id: null,
+          message: {
+            id: "assistant-message-images",
+            content: [
+              {
+                type: "tool_use",
+                id: "tool-images",
+                name: "mcp__computer__screenshot",
+                input: { reference: image },
+              },
+            ],
+          },
+        };
+        const user = {
+          type: "user",
+          session_id: "sdk-session-images",
+          uuid: "user-images",
+          parent_tool_use_id: null,
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "tool-images", content: [image] }],
+          },
+        };
+        harness.query.emit({
+          type: "stream_event",
+          session_id: "sdk-session-images",
+          uuid: "stream-images",
+          parent_tool_use_id: null,
+          event: {
+            type: "content_block_start",
+            index: 0,
+            content_block: assistant.message.content[0],
+          },
+        } as unknown as SDKMessage);
+        harness.query.emit(assistant as unknown as SDKMessage);
+        harness.query.emit(user as unknown as SDKMessage);
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          errors: [],
+          session_id: "sdk-session-images",
+          uuid: "result-images",
+        } as unknown as SDKMessage);
+        const events = Array.from(yield* Fiber.join(eventsFiber));
+        const snapshot = yield* adapter.readThread(session.threadId);
+        assert.lengthOf(snapshot.turns, 1);
+        assert.deepEqual(snapshot.turns[0]!.items, []);
+        const eventJson = JSON.stringify(events);
+        assert.include(eventJson, '"synaraImageOmitted":true');
+        assert.notInclude(eventJson, data);
+        assert.isBelow(eventJson.length, 30_000);
+        assert.equal(image.source.data, data);
+        assert.strictEqual(assistant.message.content[0]!.input.reference, image);
+        assert.strictEqual(user.message.content[0]!.content[0], image);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
       );
+    },
+  );
 
+  it.effect("classifies exact image generation tools while preserving other tool kinds", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
-      const { attachmentsDir } = yield* ServerConfig;
-
-      const attachment = {
-        type: "image" as const,
-        id: "thread-claude-svg-12345678-1234-1234-1234-123456789abc",
-        name: "diagram.svg",
-        mimeType: "image/svg+xml",
-        sizeBytes: 11,
-      };
-      const attachmentPath = path.join(attachmentsDir, attachmentRelativePath(attachment));
-      mkdirSync(path.dirname(attachmentPath), { recursive: true });
-      writeFileSync(attachmentPath, "<svg></svg>");
-
+      const eventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.takeUntil((event) => event.type === "turn.completed"),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
       const session = yield* adapter.startSession({
         threadId: THREAD_ID,
         provider: "claudeAgent",
         runtimeMode: "full-access",
       });
-
       yield* adapter.sendTurn({
         threadId: session.threadId,
-        input: "Inspect this diagram",
-        attachments: [attachment],
+        input: "Exercise image tool classification",
+        attachments: [],
       });
-
-      const createInput = harness.getLastCreateQueryInput();
-      const promptMessage = yield* Effect.promise(() => readFirstPromptMessage(createInput));
-      assert.isDefined(promptMessage);
-      assert.deepEqual(promptMessage?.message.content, [
-        {
-          type: "text",
-          text: "Inspect this diagram",
+      const cases = [
+        ["generate_image", "image_generation"],
+        ["image_gen", "image_generation"],
+        ["image_edit", "image_generation"],
+        ["mcp__visuals__generate_image", "image_generation"],
+        ["mcp__agent_image__image_edit", "image_generation"],
+        ["mcp__agentmail__send_message", "mcp_tool_call"],
+        ["mcp__image_gen__view_image", "mcp_tool_call"],
+        ["mcp__visuals__render__generate_image", "mcp_tool_call"],
+        ["view_image", "image_view"],
+        ["generate_image_thumbnail", "image_view"],
+        ["Edit", "file_change"],
+        ["Bash", "command_execution"],
+      ] as const;
+      const input = { prompt: "Generate an image", path: "/tmp/example.png" };
+      for (const [index, [name]] of cases.entries()) {
+        harness.query.emit({
+          type: "stream_event",
+          session_id: "sdk-session-image-kinds",
+          uuid: `stream-image-kind-${index}`,
+          parent_tool_use_id: null,
+          event: {
+            type: "content_block_start",
+            index,
+            content_block: { type: "tool_use", id: `image-kind-${index}`, name, input },
+          },
+        } as unknown as SDKMessage);
+      }
+      harness.query.emit({
+        type: "assistant",
+        session_id: "sdk-session-image-kinds",
+        uuid: "assistant-image-kinds",
+        parent_tool_use_id: null,
+        message: {
+          id: "assistant-message-image-kinds",
+          content: cases.map(([name], index) => ({
+            type: "tool_use",
+            id: `image-kind-${index}`,
+            name,
+            input,
+          })),
         },
-        {
-          type: "text",
-          text: [
-            "<attached_files>",
-            "The user attached the following file(s), saved on disk. Read/extract them with your tools as needed; do not assume their contents.",
-            `- \"diagram.svg\" - image/svg+xml - 11 B - ${attachmentPath}`,
-            "</attached_files>",
-          ].join("\n"),
+      } as unknown as SDKMessage);
+      harness.query.emit({
+        type: "user",
+        session_id: "sdk-session-image-kinds",
+        uuid: "user-image-kinds",
+        parent_tool_use_id: null,
+        message: {
+          role: "user",
+          content: cases.map(([name], index) => ({
+            type: "tool_result",
+            tool_use_id: `image-kind-${index}`,
+            content: name === "image_edit" ? "Image edit failed" : "Tool finished",
+            is_error: name === "image_edit",
+          })),
         },
-      ]);
+      } as unknown as SDKMessage);
+      harness.query.emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        errors: [],
+        session_id: "sdk-session-image-kinds",
+        uuid: "result-image-kinds",
+      } as unknown as SDKMessage);
+      const events = Array.from(yield* Fiber.join(eventsFiber));
+      for (const [index, [name, itemType]] of cases.entries()) {
+        const toolEvents = events.filter(
+          (event) =>
+            (event.type === "item.started" || event.type === "item.completed") &&
+            event.itemId === `image-kind-${index}`,
+        );
+        assert.lengthOf(toolEvents, 2, name);
+        for (const event of toolEvents) {
+          if (event.type !== "item.started" && event.type !== "item.completed") {
+            assert.fail("expected a tool lifecycle event");
+            continue;
+          }
+          assert.equal(event.payload.itemType, itemType, name);
+          assert.deepInclude(event.payload.data, { toolName: name, input });
+          if (itemType === "image_generation") {
+            assert.equal(event.payload.title, "Image generation");
+          }
+          if (event.type === "item.completed") {
+            assert.equal(event.payload.status, name === "image_edit" ? "failed" : "completed");
+          }
+        }
+      }
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
@@ -1524,6 +2576,7 @@ describe("ClaudeAdapterLive", () => {
       if (deltaEvent?.type === "content.delta") {
         assert.equal(deltaEvent.payload.delta, "Hi");
         assert.equal(String(deltaEvent.turnId), String(turn.turnId));
+        assert.deepEqual(deltaEvent.raw?.payload, {});
       }
 
       const toolStarted = runtimeEvents.find((event) => event.type === "item.started");
@@ -1562,7 +2615,8 @@ describe("ClaudeAdapterLive", () => {
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
 
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 11).pipe(
+      const runtimeEventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.takeUntil((event) => event.type === "turn.completed"),
         Stream.runCollect,
         Effect.forkChild,
       );
@@ -1582,17 +2636,113 @@ describe("ClaudeAdapterLive", () => {
       harness.query.emit({
         type: "stream_event",
         session_id: "sdk-session-tool-streams",
+        uuid: "thinking-message-start",
+        parent_tool_use_id: null,
+        event: { type: "message_start", message: { id: "thinking-message" } },
+      } as unknown as SDKMessage);
+
+      harness.query.emit({
+        type: "stream_event",
+        session_id: "sdk-session-tool-streams",
+        uuid: "thinking-block-start",
+        parent_tool_use_id: null,
+        event: {
+          type: "content_block_start",
+          index: 2,
+          content_block: { type: "thinking", thinking: "First ", signature: "never-display" },
+        },
+      } as unknown as SDKMessage);
+
+      harness.query.emit({
+        type: "stream_event",
+        session_id: "sdk-session-tool-streams",
         uuid: "stream-thinking",
         parent_tool_use_id: null,
         event: {
           type: "content_block_delta",
-          index: 0,
+          index: 2,
           delta: {
             type: "thinking_delta",
             thinking: "Let",
           },
         },
       } as unknown as SDKMessage);
+
+      for (let snapshot = 0; snapshot < 2; snapshot += 1) {
+        harness.query.emit({
+          type: "assistant",
+          session_id: "sdk-session-tool-streams",
+          uuid: `thinking-snapshot-${snapshot}`,
+          parent_tool_use_id: null,
+          message: {
+            id: "thinking-message",
+            role: "assistant",
+            content: [
+              { type: "thinking", thinking: "First Let us check", signature: "never-display" },
+            ],
+          },
+        } as unknown as SDKMessage);
+      }
+      harness.query.emit({
+        type: "stream_event",
+        session_id: "sdk-session-tool-streams",
+        uuid: "thinking-stop",
+        parent_tool_use_id: null,
+        event: { type: "content_block_stop", index: 2 },
+      } as unknown as SDKMessage);
+
+      harness.query.emit({
+        type: "stream_event",
+        session_id: "sdk-session-tool-streams",
+        uuid: "second-message-start",
+        parent_tool_use_id: null,
+        event: { type: "message_start", message: { id: "second-message" } },
+      } as unknown as SDKMessage);
+      harness.query.emit({
+        type: "stream_event",
+        session_id: "sdk-session-tool-streams",
+        uuid: "second-thinking",
+        parent_tool_use_id: null,
+        event: {
+          type: "content_block_delta",
+          index: 2,
+          delta: { type: "thinking_delta", thinking: "Next" },
+        },
+      } as unknown as SDKMessage);
+      harness.query.emit({
+        type: "stream_event",
+        session_id: "sdk-session-tool-streams",
+        uuid: "second-thinking-stop",
+        parent_tool_use_id: null,
+        event: { type: "content_block_stop", index: 2 },
+      } as unknown as SDKMessage);
+      harness.query.emit({
+        type: "assistant",
+        session_id: "sdk-session-tool-streams",
+        uuid: "second-thinking-snapshot",
+        parent_tool_use_id: null,
+        message: {
+          id: "second-message",
+          role: "assistant",
+          content: [{ type: "thinking", thinking: "Next revised", signature: "never-display" }],
+        },
+      } as unknown as SDKMessage);
+      for (const uuid of ["snapshot-only", "snapshot-only-repeat"]) {
+        harness.query.emit({
+          type: "assistant",
+          session_id: "sdk-session-tool-streams",
+          uuid,
+          parent_tool_use_id: null,
+          message: {
+            id: "snapshot-only-message",
+            role: "assistant",
+            content: [
+              { type: "thinking", thinking: "Snapshot only", signature: "never-display" },
+              { type: "redacted_thinking", data: "never-display" },
+            ],
+          },
+        } as unknown as SDKMessage);
+      }
 
       harness.query.emit({
         type: "stream_event",
@@ -1672,7 +2822,19 @@ describe("ClaudeAdapterLive", () => {
           "session.state.changed",
           "turn.started",
           "thread.started",
+          "item.started",
           "content.delta",
+          "content.delta",
+          "content.delta",
+          "item.completed",
+          "item.started",
+          "content.delta",
+          "item.completed",
+          "content.delta",
+          "item.completed",
+          "item.started",
+          "content.delta",
+          "item.completed",
           "item.started",
           "item.updated",
           "item.updated",
@@ -1686,11 +2848,33 @@ describe("ClaudeAdapterLive", () => {
       );
       assert.equal(reasoningDelta?.type, "content.delta");
       if (reasoningDelta?.type === "content.delta") {
-        assert.equal(reasoningDelta.payload.delta, "Let");
+        assert.equal(reasoningDelta.payload.delta, "First ");
         assert.equal(String(reasoningDelta.turnId), String(turn.turnId));
       }
 
-      const toolStarted = runtimeEvents.find((event) => event.type === "item.started");
+      const reasoningStarted = runtimeEvents.find(
+        (event) => event.type === "item.started" && event.payload.itemType === "reasoning",
+      );
+      const reasoningCompleted = runtimeEvents.find(
+        (event) => event.type === "item.completed" && event.payload.itemType === "reasoning",
+      );
+      assert.equal(reasoningDelta?.itemId, reasoningStarted?.itemId);
+      assert.equal(reasoningCompleted?.itemId, reasoningStarted?.itemId);
+      if (reasoningCompleted?.type === "item.completed") {
+        assert.equal(reasoningCompleted.payload.detail, "First Let us check");
+      }
+      const completedReasoning = runtimeEvents.filter(
+        (event): event is Extract<ProviderRuntimeEvent, { type: "item.completed" }> =>
+          event.type === "item.completed" && event.payload.itemType === "reasoning",
+      );
+      assert.deepEqual(
+        completedReasoning.map((event) => event.payload.detail),
+        ["First Let us check", "Next", "Next revised", "Snapshot only"],
+      );
+      assert.equal(new Set(completedReasoning.map((event) => event.itemId)).size, 3);
+      const toolStarted = runtimeEvents.find(
+        (event) => event.type === "item.started" && event.payload.itemType === "dynamic_tool_call",
+      );
       assert.equal(toolStarted?.type, "item.started");
       if (toolStarted?.type === "item.started") {
         assert.equal(toolStarted.payload.itemType, "dynamic_tool_call");
@@ -1883,16 +3067,109 @@ describe("ClaudeAdapterLive", () => {
     );
   });
 
-  it.effect("classifies Claude Task tool invocations as collaboration agent work", () => {
+  it.effect("attributes late task messages to the turn that started the task", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const taskEvents: Array<ProviderRuntimeEvent> = [];
+      const firstTurnCompleted = yield* Deferred.make<void>();
+      const taskCompleted = yield* Deferred.make<void>();
+      yield* adapter.streamEvents.pipe(
+        Stream.runForEach((event) => {
+          if (event.type === "turn.completed") {
+            return Deferred.succeed(firstTurnCompleted, undefined);
+          }
+          if (!event.type.startsWith("task.")) return Effect.void;
+          taskEvents.push(event);
+          return event.type === "task.completed"
+            ? Deferred.succeed(taskCompleted, undefined)
+            : Effect.void;
+        }),
+        Effect.forkChild,
+      );
+      const session = yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "full-access",
+      });
+
+      const firstTurn = yield* adapter.sendTurn({
+        threadId: session.threadId,
+        input: "Run sleep 60 in the background",
+        attachments: [],
+      });
+      harness.query.emit({
+        type: "system",
+        subtype: "task_started",
+        task_id: "late-task",
+        task_type: "local_bash",
+        description: "Run sleep 60",
+        session_id: "sdk-session-late-task",
+        uuid: "late-task-started",
+      } as unknown as SDKMessage);
+      harness.query.emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        errors: [],
+        session_id: "sdk-session-late-task",
+        uuid: "late-task-first-result",
+      } as unknown as SDKMessage);
+      yield* Deferred.await(firstTurnCompleted);
+
+      const secondTurn = yield* adapter.sendTurn({
+        threadId: session.threadId,
+        input: "Something else",
+        attachments: [],
+      });
+      assert.notEqual(String(secondTurn.turnId), String(firstTurn.turnId));
+      harness.query.emit({
+        type: "system",
+        subtype: "task_progress",
+        task_id: "late-task",
+        description: "Run sleep 60",
+        session_id: "sdk-session-late-task",
+        uuid: "late-task-progress",
+      } as unknown as SDKMessage);
+      harness.query.emit({
+        type: "system",
+        subtype: "task_notification",
+        task_id: "late-task",
+        status: "stopped",
+        output_file: "",
+        summary: "Stopped",
+        session_id: "sdk-session-late-task",
+        uuid: "late-task-notification",
+      } as unknown as SDKMessage);
+
+      yield* Deferred.await(taskCompleted);
+      assert.deepEqual(
+        taskEvents.map((event) => [event.type, String(event.turnId)]),
+        [
+          ["task.started", String(firstTurn.turnId)],
+          ["task.progress", String(firstTurn.turnId)],
+          ["task.completed", String(firstTurn.turnId)],
+        ],
+      );
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect("reports a subagent's resolved model once per distinct model", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
 
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 8).pipe(
+      const runtimeEventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.takeUntil(
+          (event) =>
+            event.type === "turn.completed" && event.providerRefs?.providerThreadId === undefined,
+        ),
         Stream.runCollect,
         Effect.forkChild,
       );
-
       const session = yield* adapter.startSession({
         threadId: THREAD_ID,
         provider: "claudeAgent",
@@ -1907,15 +3184,15 @@ describe("ClaudeAdapterLive", () => {
 
       harness.query.emit({
         type: "stream_event",
-        session_id: "sdk-session-task",
-        uuid: "stream-task-1",
+        session_id: "sdk-session-subagent-model",
+        uuid: "stream-subagent-model-1",
         parent_tool_use_id: null,
         event: {
           type: "content_block_start",
           index: 0,
           content_block: {
             type: "tool_use",
-            id: "tool-task-1",
+            id: "tool-task-model",
             name: "Task",
             input: {
               description: "Review the database layer",
@@ -1926,33 +3203,49 @@ describe("ClaudeAdapterLive", () => {
         },
       } as unknown as SDKMessage);
 
-      harness.query.emit({
-        type: "assistant",
-        session_id: "sdk-session-task",
-        uuid: "assistant-task-1",
-        parent_tool_use_id: null,
-        message: {
-          id: "assistant-message-task-1",
-          content: [{ type: "text", text: "Delegated" }],
-        },
-      } as unknown as SDKMessage);
+      const emitSubagentAssistant = (uuid: string, model: string) =>
+        harness.query.emit({
+          type: "assistant",
+          session_id: "sdk-session-subagent-model",
+          uuid,
+          parent_tool_use_id: "tool-task-model",
+          message: {
+            id: `message-${uuid}`,
+            model,
+            content: [{ type: "text", text: "Reviewing." }],
+            usage: { input_tokens: 10, output_tokens: 5 },
+          },
+        } as unknown as SDKMessage);
+      emitSubagentAssistant("assistant-subagent-model-1", "claude-haiku-5-5");
+      emitSubagentAssistant("assistant-subagent-model-2", "claude-haiku-5-5");
+      emitSubagentAssistant("assistant-subagent-model-3", "claude-haiku-5-5[1m]");
+      emitSubagentAssistant("assistant-subagent-model-4", "claude-sonnet-5-5[1m]");
+      emitSubagentAssistant("assistant-subagent-model-5", "<synthetic>");
+      emitSubagentAssistant("assistant-subagent-model-6", "");
 
       harness.query.emit({
         type: "result",
         subtype: "success",
         is_error: false,
         errors: [],
-        session_id: "sdk-session-task",
-        uuid: "result-task-1",
+        session_id: "sdk-session-subagent-model",
+        uuid: "result-subagent-model-1",
       } as unknown as SDKMessage);
 
       const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
-      const toolStarted = runtimeEvents.find((event) => event.type === "item.started");
-      assert.equal(toolStarted?.type, "item.started");
-      if (toolStarted?.type === "item.started") {
-        assert.equal(toolStarted.payload.itemType, "collab_agent_tool_call");
-        assert.equal(toolStarted.payload.title, "Subagent task");
-      }
+      const modelEvents = runtimeEvents.filter((event) => event.type === "thread.metadata.updated");
+      assert.deepEqual(
+        modelEvents.map((event) => event.payload),
+        [{ metadata: { model: "claude-haiku-5-5" } }, { metadata: { model: "claude-sonnet-5-5" } }],
+      );
+      assert.equal(
+        modelEvents.every((event) => event.providerRefs?.providerThreadId === "tool-task-model"),
+        true,
+      );
+      assert.equal(
+        modelEvents.every((event) => event.providerRefs?.providerParentThreadId === THREAD_ID),
+        true,
+      );
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
@@ -2029,6 +3322,18 @@ describe("ClaudeAdapterLive", () => {
       } as unknown as SDKMessage);
 
       harness.query.emit({
+        type: "assistant",
+        session_id: "sdk-session-subagent",
+        uuid: "assistant-subagent-block-2",
+        parent_tool_use_id: "tool-task-1",
+        message: {
+          id: "assistant-message-subagent-1",
+          content: [{ type: "text", text: "The migration looks correct." }],
+          usage: { input_tokens: 10, output_tokens: 8 },
+        },
+      } as unknown as SDKMessage);
+
+      harness.query.emit({
         type: "tool_progress",
         tool_use_id: "tool-subagent-heartbeat-1",
         tool_name: "Grep",
@@ -2048,6 +3353,7 @@ describe("ClaudeAdapterLive", () => {
         usage: { total_tokens: 123, tool_uses: 4, duration_ms: 987 },
         session_id: "sdk-session-subagent",
         uuid: "task-progress-subagent-1",
+        summary: "  Reviewing the migration.\n",
       } as unknown as SDKMessage);
 
       harness.query.emit({
@@ -2057,7 +3363,7 @@ describe("ClaudeAdapterLive", () => {
         tool_use_id: "tool-task-1",
         status: "completed",
         output_file: "/tmp/task-1-output.md",
-        summary: "Reviewed the migration.",
+        summary: "  Reviewed the migration.\n",
         session_id: "sdk-session-subagent",
         uuid: "task-notification-1",
       } as unknown as SDKMessage);
@@ -2074,6 +3380,12 @@ describe("ClaudeAdapterLive", () => {
       const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
       const childEvents = runtimeEvents.filter(
         (event) => event.providerRefs?.providerThreadId === "tool-task-1",
+      );
+      assert.deepEqual(
+        childEvents
+          .filter((event) => event.type === "thread.token-usage.updated")
+          .map((event) => event.payload.usage.totalProcessedTokens),
+        [15, 18, undefined, 18],
       );
       assert.equal(
         childEvents.every((event) => event.providerRefs?.providerParentThreadId === THREAD_ID),
@@ -2102,7 +3414,6 @@ describe("ClaudeAdapterLive", () => {
         assert.equal(data.nickname, "Review the database layer");
       }
 
-      // The subagent's assistant text streams on the child thread, never the parent.
       const textDeltas = runtimeEvents.filter(
         (event) =>
           event.type === "content.delta" && event.payload.delta.includes("Reviewing the migration"),
@@ -2113,7 +3424,6 @@ describe("ClaudeAdapterLive", () => {
         true,
       );
 
-      // Subagent usage (assistant per-call + task_progress) feeds only the child meter.
       const usageEvents = runtimeEvents.filter(
         (event) => event.type === "thread.token-usage.updated",
       );
@@ -2127,6 +3437,17 @@ describe("ClaudeAdapterLive", () => {
           event.type === "thread.token-usage.updated" && event.payload.usage.usedTokens === 123,
       );
       assert.equal(taskUsage?.type, "thread.token-usage.updated");
+
+      const taskProgress = runtimeEvents.find((event) => event.type === "task.progress");
+      assert.equal(taskProgress?.type, "task.progress");
+      if (taskProgress?.type === "task.progress") {
+        assert.equal(taskProgress.payload.summary, "Reviewing the migration.");
+      }
+      const taskCompleted = runtimeEvents.find((event) => event.type === "task.completed");
+      assert.equal(taskCompleted?.type, "task.completed");
+      if (taskCompleted?.type === "task.completed") {
+        assert.equal(taskCompleted.payload.summary, "Reviewed the migration.");
+      }
 
       const childTurnCompleted = childEvents.find((event) => event.type === "turn.completed");
       assert.equal(childTurnCompleted?.type, "turn.completed");
@@ -2221,6 +3542,17 @@ describe("ClaudeAdapterLive", () => {
       } as unknown as SDKMessage);
 
       harness.query.emit({
+        type: "tool_progress",
+        tool_use_id: "tool-bash-1-heartbeat-1",
+        tool_name: "Bash",
+        parent_tool_use_id: "tool-bash-1",
+        elapsed_time_seconds: 60,
+        heartbeat: true,
+        session_id: "sdk-session-async-bash",
+        uuid: "tool-progress-async-bash-2",
+      } as unknown as SDKMessage);
+
+      harness.query.emit({
         type: "result",
         subtype: "success",
         is_error: false,
@@ -2234,20 +3566,18 @@ describe("ClaudeAdapterLive", () => {
         runtimeEvents.some((event) => event.providerRefs?.providerThreadId !== undefined),
         false,
       );
-      const progress = runtimeEvents.find(
-        (event) => event.type === "tool.progress" && event.payload.toolName === "Bash",
+      const progress = runtimeEvents.flatMap((event) =>
+        event.type === "tool.progress" ? [event.payload] : [],
       );
-      assert.equal(progress?.type, "tool.progress");
-      assert.equal(progress?.providerRefs?.providerThreadId, undefined);
+      assert.deepEqual(progress, [
+        { toolUseId: "tool-bash-1", toolName: "Bash", elapsedSeconds: 30 },
+      ]);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
   });
 
-  // Subagent conversations arrive as complete assistant/user messages only — the CLI
-  // forwards no stream events for them — so every message after the first, and every
-  // tool call, must project from the snapshots alone.
   it.effect("projects a complete-message subagent conversation onto the child thread", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
@@ -2371,7 +3701,6 @@ describe("ClaudeAdapterLive", () => {
         true,
       );
 
-      // Every assistant message's text projects — not just the first one.
       const childDeltaText = childEvents
         .filter((event) => event.type === "content.delta")
         .map((event) => (event.type === "content.delta" ? event.payload.delta : ""))
@@ -2384,8 +3713,6 @@ describe("ClaudeAdapterLive", () => {
       );
       assert.equal(childMessageCompletions.length, 2);
 
-      // Tool calls from complete assistant messages open on the child thread and
-      // complete when the matching tool_result arrives.
       const toolStarted = childEvents.find(
         (event) =>
           event.type === "item.started" && event.providerRefs?.providerItemId === "tool-grep-1",
@@ -2405,7 +3732,6 @@ describe("ClaudeAdapterLive", () => {
         assert.equal(toolCompleted.payload.status, "completed");
       }
 
-      // The subagent's internal tool never leaks onto the parent thread.
       assert.equal(
         runtimeEvents.some(
           (event) =>
@@ -2443,18 +3769,29 @@ describe("ClaudeAdapterLive", () => {
         session_id: "sdk-session-bg",
         uuid: "bg-change-1",
       } as unknown as SDKMessage);
-      // Same task again plus one addition: only the addition is announced.
       harness.query.emit({
         type: "system",
         subtype: "background_tasks_changed",
         tasks: [
           { task_id: "bg-1", task_type: "local_bash", description: "sleep 120" },
           { task_id: "bg-2", task_type: "subagent", description: "beta" },
+          { task_id: "bg-amb", task_type: "monitor", description: "watch logs", ambient: true },
         ],
         session_id: "sdk-session-bg",
         uuid: "bg-change-2",
       } as unknown as SDKMessage);
-      // Removal-only change announces nothing.
+      harness.query.emit({
+        type: "system",
+        subtype: "background_tasks_changed",
+        tasks: [
+          { task_id: "bg-1", task_type: "local_bash", description: "sleep 120" },
+          { task_id: "bg-2", task_type: "subagent", description: "beta" },
+          { task_id: "bg-amb", task_type: "monitor", description: "watch logs", ambient: true },
+          { task_id: "bg-amb-2", task_type: "local_bash", description: "index", ambient: true },
+        ],
+        session_id: "sdk-session-bg",
+        uuid: "bg-change-ambient",
+      } as unknown as SDKMessage);
       harness.query.emit({
         type: "system",
         subtype: "background_tasks_changed",
@@ -2462,11 +3799,11 @@ describe("ClaudeAdapterLive", () => {
         session_id: "sdk-session-bg",
         uuid: "bg-change-3",
       } as unknown as SDKMessage);
-      // Sentinel unknown subtype closes the collection window; its warning
-      // arriving third proves the removal produced no notice.
       harness.query.emit({
         type: "system",
-        subtype: "totally_unknown_subtype",
+        subtype: "permission_denied",
+        tool_name: "Sentinel",
+        decision_reason: "end of stream",
         session_id: "sdk-session-bg",
         uuid: "bg-sentinel",
       } as unknown as SDKMessage);
@@ -2474,21 +3811,101 @@ describe("ClaudeAdapterLive", () => {
       const warnings = Array.from(yield* Fiber.join(warningsFiber));
       assert.deepEqual(
         warnings.map((event) => (event.type === "runtime.warning" ? event.payload.message : "")),
-        ["sleep 120", "beta", "Unhandled Claude system message subtype 'totally_unknown_subtype'."],
+        ["sleep 120", "beta", "Sentinel was denied: end of stream"],
       );
       const firstNotice = warnings[0];
       assert.equal(firstNotice?.type, "runtime.warning");
       if (firstNotice?.type === "runtime.warning") {
-        // The SDK message rides on detail so ingestion can tell background
-        // notices apart from plain runtime warnings.
         const detail = firstNotice.payload.detail as Record<string, unknown>;
         assert.equal(detail.subtype, "background_tasks_changed");
+      }
+      const secondNotice = warnings[1];
+      if (secondNotice?.type === "runtime.warning") {
+        const detail = secondNotice.payload.detail as { tasks?: Array<{ task_id: string }> };
+        assert.deepEqual(
+          detail.tasks?.map((task) => task.task_id),
+          ["bg-1", "bg-2"],
+        );
       }
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
   });
+
+  for (const { subtype, message, expectedPayload } of [
+    {
+      subtype: "vcs_state_changed",
+      message: { kind: "commit", cwd: "/repo/worktree" },
+      expectedPayload: { kind: "commit", cwd: "/repo/worktree" },
+    },
+    {
+      subtype: "code_change_published",
+      message: {
+        provider: "github-enterprise",
+        url: "https://unverified.example/other/repo/pull/42",
+        repo: "other/repo",
+        identifier: "42",
+        action: "created",
+        branch: "unverified-branch",
+        cwd: "/unverified/workspace",
+      },
+      expectedPayload: { kind: "code_change_published" },
+    },
+  ]) {
+    it.effect(`projects ${subtype} system messages as vcs.state.changed events`, () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const eventsFiber = yield* adapter.streamEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "vcs.state.changed" ||
+              event.type === "runtime.warning" ||
+              event.type.startsWith("item."),
+          ),
+          Stream.take(2),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: "claudeAgent",
+          runtimeMode: "full-access",
+        });
+
+        harness.query.emit({
+          type: "system",
+          subtype,
+          ...message,
+          session_id: "sdk-session-vcs",
+          uuid: "vcs-1",
+        } as unknown as SDKMessage);
+        harness.query.emit({
+          type: "system",
+          subtype: "permission_denied",
+          tool_name: "Sentinel",
+          decision_reason: "end of stream",
+          session_id: "sdk-session-vcs",
+          uuid: "vcs-sentinel",
+        } as unknown as SDKMessage);
+
+        const events = Array.from(yield* Fiber.join(eventsFiber));
+        assert.equal(events[0]?.type, "vcs.state.changed");
+        if (events[0]?.type === "vcs.state.changed") {
+          assert.deepEqual(events[0].payload, expectedPayload);
+          assert.equal(events[0].threadId, THREAD_ID);
+        }
+        assert.equal(events[1]?.type, "runtime.warning");
+        if (events[1]?.type === "runtime.warning") {
+          assert.equal(events[1].payload.message, "Sentinel was denied: end of stream");
+        }
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+  }
 
   it.effect("still announces a task backgrounded via task_updated before the snapshot", () => {
     const harness = makeHarness();
@@ -2506,9 +3923,6 @@ describe("ClaudeAdapterLive", () => {
         runtimeMode: "full-access",
       });
 
-      // The SDK can patch the individual task before the aggregate snapshot
-      // lands. The patch must not pre-seed the announce diff, or the snapshot
-      // would treat the task as already known and never emit the notice.
       harness.query.emit({
         type: "system",
         subtype: "task_updated",
@@ -2524,11 +3938,11 @@ describe("ClaudeAdapterLive", () => {
         session_id: "sdk-session-bg-race",
         uuid: "bg-race-change-1",
       } as unknown as SDKMessage);
-      // Sentinel unknown subtype closes the collection window; the notice must
-      // arrive before it.
       harness.query.emit({
         type: "system",
-        subtype: "totally_unknown_subtype",
+        subtype: "permission_denied",
+        tool_name: "Sentinel",
+        decision_reason: "end of stream",
         session_id: "sdk-session-bg-race",
         uuid: "bg-race-sentinel",
       } as unknown as SDKMessage);
@@ -2536,7 +3950,7 @@ describe("ClaudeAdapterLive", () => {
       const warnings = Array.from(yield* Fiber.join(warningsFiber));
       assert.deepEqual(
         warnings.map((event) => (event.type === "runtime.warning" ? event.payload.message : "")),
-        ["sleep 5", "Unhandled Claude system message subtype 'totally_unknown_subtype'."],
+        ["sleep 5", "Sentinel was denied: end of stream"],
       );
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
@@ -2589,7 +4003,9 @@ describe("ClaudeAdapterLive", () => {
       backgroundSnapshot("bg-returning-change-2", "second background run");
       harness.query.emit({
         type: "system",
-        subtype: "totally_unknown_subtype",
+        subtype: "permission_denied",
+        tool_name: "Sentinel",
+        decision_reason: "end of stream",
         session_id: "sdk-session-bg-returning",
         uuid: "bg-returning-sentinel",
       } as unknown as SDKMessage);
@@ -2597,11 +4013,7 @@ describe("ClaudeAdapterLive", () => {
       const warnings = Array.from(yield* Fiber.join(warningsFiber));
       assert.deepEqual(
         warnings.map((event) => (event.type === "runtime.warning" ? event.payload.message : "")),
-        [
-          "first background run",
-          "second background run",
-          "Unhandled Claude system message subtype 'totally_unknown_subtype'.",
-        ],
+        ["first background run", "second background run", "Sentinel was denied: end of stream"],
       );
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
@@ -2718,9 +4130,6 @@ describe("ClaudeAdapterLive", () => {
           usage: { input_tokens: 10, output_tokens: 5 },
         },
       } as unknown as SDKMessage);
-      // The user stopped the task; the SDK settles it — in the real stream a
-      // terminal task_updated patch lands first (retiring the run), then the
-      // task_notification follows.
       harness.query.emit({
         type: "system",
         subtype: "task_updated",
@@ -2740,9 +4149,6 @@ describe("ClaudeAdapterLive", () => {
         session_id: "sdk-session-zombie",
         uuid: "task-notification-zombie",
       } as unknown as SDKMessage);
-      // ...but a message already in flight arrives with the same tag. It must
-      // not resurrect the settled child (a new synthetic turn would pin the
-      // strip row on "Running" forever).
       harness.query.emit({
         type: "assistant",
         session_id: "sdk-session-zombie",
@@ -2754,8 +4160,6 @@ describe("ClaudeAdapterLive", () => {
           usage: { input_tokens: 4, output_tokens: 2 },
         },
       } as unknown as SDKMessage);
-      // The Task tool_result for a stopped task arrives error-shaped; the
-      // settled status must stamp a "stopped" agent state onto the item.
       harness.query.emit({
         type: "user",
         session_id: "sdk-session-zombie",
@@ -2774,8 +4178,6 @@ describe("ClaudeAdapterLive", () => {
         },
       } as unknown as SDKMessage);
 
-      // Second subagent settles via task_notification alone (no terminal
-      // task_updated) — the other real-world settle order.
       harness.query.emit({
         type: "system",
         subtype: "task_started",
@@ -2833,8 +4235,6 @@ describe("ClaudeAdapterLive", () => {
         const childEvents = runtimeEvents.filter(
           (event) => event.providerRefs?.providerThreadId === toolUseId,
         );
-        // Exactly one child turn: started once, completed once at settle, and
-        // the zombie tail neither streams text nor reopens a turn.
         assert.equal(childEvents.filter((event) => event.type === "turn.started").length, 1);
         assert.equal(childEvents.filter((event) => event.type === "turn.completed").length, 1);
         const lastChildEvent = childEvents.at(-1);
@@ -2902,8 +4302,6 @@ describe("ClaudeAdapterLive", () => {
       assert.equal(harness.query.interruptCalls.length, 0);
       assert.equal(harness.query.backgroundTasksCalls.length, 0);
 
-      // Without a known task id (task_started not seen yet) the stop is queued —
-      // never backgrounded — and fires the moment task_started maps the tool use.
       yield* adapter.interruptTurn(session.threadId, undefined, "tool-task-pending");
       assert.equal(harness.query.backgroundTasksCalls.length, 0);
       assert.deepEqual(harness.query.stopTaskCalls, ["task-stop-1"]);
@@ -2918,7 +4316,6 @@ describe("ClaudeAdapterLive", () => {
         session_id: "sdk-session-stop",
         uuid: "task-started-pending-1",
       } as unknown as SDKMessage);
-      // Wait for the stream handler to process the mapping and fire the queued stop.
       for (let i = 0; i < 10_000 && harness.query.stopTaskCalls.length < 2; i += 1) {
         yield* Effect.yieldNow;
       }
@@ -2957,9 +4354,6 @@ describe("ClaudeAdapterLive", () => {
         });
         const query = harness.queries[0]!;
 
-        // The child shares the parent's MCP transport. Stop only the child
-        // provider task, but tombstone/drain the parent gateway turn so an
-        // indistinguishable late child browser request cannot survive Stop.
         const childStopFiber = yield* adapter
           .interruptTurn(session.threadId, undefined, "tool-task-pending")
           .pipe(Effect.forkChild);
@@ -2998,6 +4392,40 @@ describe("ClaudeAdapterLive", () => {
       );
     },
   );
+
+  it.effect("still interrupts the CLI when Stop names a turn that already settled", () => {
+    const harness = makeMultiQueryHarness();
+
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const completed = yield* adapter.streamEvents.pipe(
+        Stream.takeUntil((event) => event.type === "turn.completed"),
+        Stream.runDrain,
+        Effect.forkChild,
+      );
+      const session = yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "full-access",
+      });
+      const turn = yield* adapter.sendTurn({
+        threadId: session.threadId,
+        input: "answer at length",
+        attachments: [],
+      });
+      const query = harness.queries[0]!;
+      emitSuccessResult(query, "sdk-session-settled-stop", "result-settled-stop", {
+        input_tokens: 1,
+      });
+      yield* Fiber.join(completed);
+
+      yield* adapter.interruptTurn(session.threadId, turn.turnId);
+      assert.equal(query.interruptCalls.length, 1);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
 
   it.effect("revokes the shared gateway when a background child outlives its parent turn", () => {
     const gateway = makeGatewayCredentialsHarness();
@@ -3089,6 +4517,7 @@ describe("ClaudeAdapterLive", () => {
           ),
         );
 
+      const nextCallsBeforeTaskStart = harness.query.iteratorNextCalls;
       harness.query.emit({
         type: "system",
         subtype: "task_started",
@@ -3099,15 +4528,20 @@ describe("ClaudeAdapterLive", () => {
         session_id: "sdk-session-steer",
         uuid: "task-started-steer-1",
       } as unknown as SDKMessage);
+      for (
+        let i = 0;
+        i < 10_000 && harness.query.iteratorNextCalls <= nextCallsBeforeTaskStart;
+        i += 1
+      ) {
+        yield* Effect.yieldNow;
+      }
 
-      // No pending steer: the hook stays a clean passthrough.
       assert.deepEqual(yield* invokeHook("task-steer-1"), {});
 
       yield* adapter.steerSubagent(session.threadId, "tool-task-steer-1", {
         input: "Focus on the tests",
       });
 
-      // Main-thread hook calls carry no agent_id and must never drain the queue.
       assert.deepEqual(yield* invokeHook(undefined), {});
 
       const delivered = yield* invokeHook("task-steer-1");
@@ -3119,7 +4553,6 @@ describe("ClaudeAdapterLive", () => {
         },
       });
 
-      // The queue drained: a second delivery attempt passes through untouched.
       assert.deepEqual(yield* invokeHook("task-steer-1"), {});
 
       const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
@@ -3169,6 +4602,7 @@ describe("ClaudeAdapterLive", () => {
         runtimeMode: "full-access",
       });
 
+      const nextCallsBeforeTaskStart = harness.query.iteratorNextCalls;
       harness.query.emit({
         type: "system",
         subtype: "task_started",
@@ -3179,6 +4613,13 @@ describe("ClaudeAdapterLive", () => {
         session_id: "sdk-session-steer-attach",
         uuid: "task-started-steer-attach-1",
       } as unknown as SDKMessage);
+      for (
+        let i = 0;
+        i < 10_000 && harness.query.iteratorNextCalls <= nextCallsBeforeTaskStart;
+        i += 1
+      ) {
+        yield* Effect.yieldNow;
+      }
 
       const hook = harness.getLastCreateQueryInput()?.options.hooks?.PreToolUse?.[0]?.hooks[0];
       assert.isDefined(hook);
@@ -3200,8 +4641,6 @@ describe("ClaudeAdapterLive", () => {
           ),
         );
 
-      // Drains the microtask queue so the stream fiber ingests task_started
-      // (and registers the subagent run) before the steer is queued.
       assert.deepEqual(yield* invokeHook(), {});
 
       yield* adapter.steerSubagent(session.threadId, "tool-task-steer-attach-1", {
@@ -3218,52 +4657,6 @@ describe("ClaudeAdapterLive", () => {
       assert.isDefined(additionalContext);
       assert.include(additionalContext, "<attached_files>");
       assert.include(additionalContext, attachmentPath);
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
-
-  it.effect("rejects steering a subagent that already settled", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-
-      const session = yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        runtimeMode: "full-access",
-      });
-
-      const result = yield* adapter
-        .steerSubagent(session.threadId, "tool-task-finished", { input: "too late" })
-        .pipe(Effect.result);
-      assert.equal(result._tag, "Failure");
-      if (result._tag === "Failure") {
-        assert.instanceOf(result.failure, ProviderAdapterRequestError);
-      }
-      void harness;
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
-
-  it.effect("moves an in-flight foreground task to the background on request", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-
-      const session = yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        runtimeMode: "full-access",
-      });
-
-      yield* adapter.backgroundTask(session.threadId, "tool-task-bg-1");
-      assert.deepEqual(harness.query.backgroundTasksCalls, ["tool-task-bg-1"]);
-      assert.equal(harness.query.interruptCalls.length, 0);
-      assert.equal(harness.query.stopTaskCalls.length, 0);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
@@ -3409,7 +4802,6 @@ describe("ClaudeAdapterLive", () => {
         runtimeMode: "full-access",
       });
 
-      // Workflow run itself: no tool_use_id, identified by task_type/workflow_name.
       harness.query.emit({
         type: "system",
         subtype: "task_started",
@@ -3421,7 +4813,6 @@ describe("ClaudeAdapterLive", () => {
         uuid: "workflow-started-1",
       } as unknown as SDKMessage);
 
-      // Member agent spawned by the workflow: no Task tool call, so no tool_use_id.
       harness.query.emit({
         type: "system",
         subtype: "task_started",
@@ -3463,8 +4854,6 @@ describe("ClaudeAdapterLive", () => {
         uuid: "workflow-agent-notification-1",
       } as unknown as SDKMessage);
 
-      // Ambient shell tasks (each Bash call an agent makes) are not workflow
-      // members even while exactly one workflow is live.
       harness.query.emit({
         type: "system",
         subtype: "task_started",
@@ -3476,8 +4865,6 @@ describe("ClaudeAdapterLive", () => {
         uuid: "ambient-bash-started-1",
       } as unknown as SDKMessage);
 
-      // Task-tool subagent spawns (tool_use_id + subagent_type) belong to the
-      // subagent strip; they must not double as workflow member rows.
       harness.query.emit({
         type: "system",
         subtype: "task_started",
@@ -3489,8 +4876,6 @@ describe("ClaudeAdapterLive", () => {
         uuid: "strip-subagent-started-1",
       } as unknown as SDKMessage);
 
-      // A second concurrent workflow makes membership ambiguous: later agent
-      // tasks must stay untagged instead of guessing.
       harness.query.emit({
         type: "system",
         subtype: "task_started",
@@ -3591,6 +4976,81 @@ describe("ClaudeAdapterLive", () => {
       yield* adapter.stopTask(session.threadId, "wf-1");
       assert.deepEqual(harness.query.stopTaskCalls, ["wf-1"]);
       assert.equal(harness.query.interruptCalls.length, 0);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect("trims task event strings so untrimmed SDK descriptions stay journalable", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const runtimeEventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.takeUntil(
+          (event) => event.type === "task.updated" && event.payload.taskId === "bash-untrimmed",
+        ),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "full-access",
+      });
+      harness.query.emit({
+        type: "system",
+        subtype: "task_started",
+        task_id: "bash-untrimmed",
+        tool_use_id: "toolu-bash-untrimmed",
+        task_type: "local_bash",
+        description: "bun run test\n",
+        session_id: "sdk-session-untrimmed",
+        uuid: "bash-untrimmed-started",
+      } as unknown as SDKMessage);
+      harness.query.emit({
+        type: "system",
+        subtype: "task_progress",
+        task_id: "bash-untrimmed",
+        description: "  bun run test \n",
+        last_tool_name: "Bash ",
+        session_id: "sdk-session-untrimmed",
+        uuid: "bash-untrimmed-progress",
+      } as unknown as SDKMessage);
+      harness.query.emit({
+        type: "system",
+        subtype: "task_updated",
+        task_id: "bash-untrimmed",
+        patch: { status: "failed", error: "exit code 1\n" },
+        session_id: "sdk-session-untrimmed",
+        uuid: "bash-untrimmed-updated",
+      } as unknown as SDKMessage);
+
+      const taskEvents = Array.from(yield* Fiber.join(runtimeEventsFiber)).filter(
+        (event) =>
+          (event.type === "task.started" ||
+            event.type === "task.progress" ||
+            event.type === "task.updated") &&
+          event.payload.taskId === "bash-untrimmed",
+      );
+      assert.deepEqual(
+        taskEvents.map((event) => event.type),
+        ["task.started", "task.progress", "task.updated"],
+      );
+      for (const event of taskEvents) {
+        const encoded = yield* Schema.encodeEffect(ProviderRuntimeEvent)(event).pipe(Effect.exit);
+        assert.equal(Exit.isSuccess(encoded), true, `${event.type} must encode`);
+        if (event.type === "task.started" || event.type === "task.progress") {
+          assert.equal(event.payload.description, "bun run test");
+        }
+        if (event.type === "task.progress") {
+          assert.equal(event.payload.lastToolName, "Bash");
+        }
+        if (event.type === "task.updated") {
+          assert.equal(event.payload.error, "exit code 1");
+        }
+      }
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
@@ -3732,7 +5192,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         },
       } as unknown as SDKMessage);
 
-      // task_started carries the full script text as `prompt`.
       harness.query.emit({
         type: "system",
         subtype: "task_started",
@@ -3746,8 +5205,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         uuid: "workflow-meta-started",
       } as unknown as SDKMessage);
 
-      // Member agents emit no task events of their own; the workflow's own
-      // progress carries "<phase>: <label>" descriptions.
       harness.query.emit({
         type: "system",
         subtype: "task_progress",
@@ -3759,8 +5216,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         uuid: "workflow-meta-progress",
       } as unknown as SDKMessage);
 
-      // Older Workflow results omit taskType but still carry the launch
-      // identifiers needed for resume and transcript polling.
       harness.query.emit({
         type: "user",
         session_id: "sdk-session-workflow-meta",
@@ -3796,8 +5251,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         uuid: "workflow-meta-updated",
       } as unknown as SDKMessage);
 
-      // The final notification can arrive after the terminal status patch. It
-      // must still backfill authoritative per-agent state from output_file.
       harness.query.emit({
         type: "system",
         subtype: "task_notification",
@@ -3949,8 +5402,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         session_id: "sdk-session-workflow-poll",
         uuid: "workflow-poll-started",
       } as unknown as SDKMessage);
-      // Progress description supplies the label the poller zips onto the
-      // journal's first started agent.
       harness.query.emit({
         type: "system",
         subtype: "task_progress",
@@ -3990,7 +5441,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
 
       const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
 
-      // Settle the workflow so the poller fiber is interrupted.
       harness.query.emit({
         type: "system",
         subtype: "task_notification",
@@ -4040,8 +5490,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         path.join(transcriptDir, "journal.jsonl"),
         `${JSON.stringify({ type: "started", key: "v2:abc", agentId: "agent-live-1" })}\n`,
       );
-      // The transcript is the only place effort appears: assistant lines carry
-      // it as a top-level field next to `message`.
       writeFileSync(
         path.join(transcriptDir, "agent-agent-live-1.jsonl"),
         `${JSON.stringify({
@@ -4056,7 +5504,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           timestamp: "2026-07-14T22:49:14.490Z",
         })}\n`,
       );
-      // The settled output file carries model/state but no effort.
       const outputFile = path.join(transcriptDir, "workflow-output.json");
       writeFileSync(
         outputFile,
@@ -4142,9 +5589,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         },
       } as unknown as SDKMessage);
 
-      // Wait for the poller to fold the transcript (and its effort) into the
-      // runtime state before the run settles. Real-time wait: the poller runs
-      // on the live runtime, while this test body is on the test clock.
       while (
         !seen.some(
           (event) => event.type === "task.progress" && event.payload.workflowAgents !== undefined,
@@ -4153,8 +5597,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 10)));
       }
 
-      // Regression: a terminal task_updated tears the poller down first; the
-      // later task_notification must still see the runtime state to backfill.
       harness.query.emit({
         type: "system",
         subtype: "task_updated",
@@ -4295,7 +5737,11 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         .pipe(Effect.result);
       assert.equal(result._tag, "Failure");
       if (result._tag === "Failure") {
-        assert.instanceOf(result.failure, ProviderAdapterRequestError);
+        assert.instanceOf(result.failure, ProviderAdapterValidationError);
+        if (result.failure instanceof ProviderAdapterValidationError) {
+          assert.equal(result.failure.operation, "turn/steerSubagent");
+          assert.match(result.failure.issue, /already finished/);
+        }
       }
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
@@ -4303,268 +5749,961 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     );
   });
 
-  it.effect("treats user-aborted Claude results as interrupted without a runtime error", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 6).pipe(
-        Stream.runCollect,
-        Effect.forkChild,
+  it.effect.each([
+    { label: "plain success", isError: false, assistantError: undefined, expected: "completed" },
+    {
+      label: "structured assistant error",
+      isError: true,
+      assistantError: "invalid_request",
+      expected: "failed",
+    },
+    {
+      label: "error flag without assistant error",
+      isError: true,
+      assistantError: undefined,
+      expected: "failed",
+    },
+  ] as const)(
+    "vendor result is_error boundary: $label",
+    ({ isError, assistantError, expected }) => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const eventsFiber = yield* adapter.streamEvents.pipe(
+          Stream.takeUntil((event) => event.type === "turn.completed"),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: "claudeAgent",
+          runtimeMode: "full-access",
+        });
+        const turn = yield* adapter.sendTurn({
+          threadId: THREAD_ID,
+          input: "Synthetic boundary fixture",
+          attachments: [],
+        });
+        harness.query.emit({
+          type: "assistant",
+          session_id: "vendor-error-flag-session",
+          uuid: "vendor-error-flag-assistant",
+          parent_tool_use_id: null,
+          ...(assistantError !== undefined ? { error: assistantError } : {}),
+          message: {
+            id: "vendor-error-flag-message",
+            content: [{ type: "text", text: "Synthetic boundary fixture" }],
+          },
+        } as unknown as SDKMessage);
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: isError,
+          stop_reason: "stop_sequence",
+          session_id: "vendor-error-flag-session",
+          uuid: "vendor-error-flag-result",
+          duration_ms: 0,
+          duration_api_ms: 0,
+          num_turns: 1,
+          total_cost_usd: 0,
+          usage: {},
+          result: "Synthetic boundary fixture",
+        } as unknown as SDKMessage);
+        const events = Array.from(yield* Fiber.join(eventsFiber));
+        const completed = events.find((event) => event.type === "turn.completed");
+        assert.equal(completed?.type, "turn.completed");
+        if (completed?.type === "turn.completed") {
+          assert.equal(String(completed.turnId), String(turn.turnId));
+          assert.equal(completed.payload.state, expected);
+        }
+        assert.equal(
+          events.some((event) => event.type === "runtime.error"),
+          expected === "failed",
+        );
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
       );
+    },
+  );
 
-      const session = yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        runtimeMode: "full-access",
-      });
+  for (const [error, messagePattern] of [
+    ["authentication_failed", /claude auth login --claudeai/i],
+  ] as const) {
+    it.effect(`restarts the Claude process after ${error}`, () => {
+      const harness = makeMultiQueryHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
 
-      const turn = yield* adapter.sendTurn({
-        threadId: session.threadId,
-        input: "hello",
-        attachments: [],
-      });
+        const runtimeEventsFiber = yield* adapter.streamEvents.pipe(
+          Stream.takeUntil((event) => event.type === "session.exited"),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
 
-      harness.query.emit({
-        type: "result",
-        subtype: "error_during_execution",
-        is_error: false,
-        errors: ["Error: Request was aborted."],
-        stop_reason: "tool_use",
-        session_id: "sdk-session-abort",
-        uuid: "result-abort",
-      } as unknown as SDKMessage);
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: "claudeAgent",
+          runtimeMode: "full-access",
+        });
+        const resumeCursor = session.resumeCursor;
 
-      const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
-      assert.deepEqual(
-        runtimeEvents.map((event) => event.type),
-        [
-          "session.started",
-          "session.configured",
-          "session.state.changed",
-          "turn.started",
-          "thread.started",
-          "turn.completed",
-        ],
+        const turn = yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "hello",
+          attachments: [],
+        });
+        const firstQuery = harness.queries[0];
+        assert.ok(firstQuery);
+
+        firstQuery.emit({
+          type: "assistant",
+          error,
+          session_id: "sdk-session-auth-failure",
+          uuid: "assistant-auth-failure",
+          parent_tool_use_id: null,
+          message: {
+            id: "assistant-message-auth-failure",
+            content: [{ type: "text", text: "Not logged in · Please run /login" }],
+          },
+        } as unknown as SDKMessage);
+
+        firstQuery.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          errors: [],
+          session_id: "sdk-session-auth-failure",
+          uuid: "result-auth-failure",
+        } as unknown as SDKMessage);
+
+        const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
+        const runtimeError = runtimeEvents.find((event) => event.type === "runtime.error");
+        assert.equal(runtimeError?.type, "runtime.error");
+        if (runtimeError?.type === "runtime.error") {
+          assert.equal(runtimeError.payload.class, "provider_error");
+          assert.match(runtimeError.payload.message, messagePattern);
+        }
+
+        const turnCompleted = runtimeEvents.find((event) => event.type === "turn.completed");
+        assert.equal(turnCompleted?.type, "turn.completed");
+        if (turnCompleted?.type === "turn.completed") {
+          assert.equal(String(turnCompleted.turnId), String(turn.turnId));
+          assert.equal(turnCompleted.payload.state, "failed");
+          assert.match(turnCompleted.payload.errorMessage ?? "", messagePattern);
+        }
+
+        const sessionExited = runtimeEvents.find((event) => event.type === "session.exited");
+        assert.equal(sessionExited?.type, "session.exited");
+        assert.ok(
+          runtimeEvents.findIndex((event) => event.type === "turn.completed") <
+            runtimeEvents.findIndex((event) => event.type === "session.exited"),
+        );
+        assert.equal(yield* adapter.hasSession(THREAD_ID), false);
+        assert.equal((yield* adapter.listSessions()).length, 0);
+        assert.equal(firstQuery.closeCalls, 1);
+
+        const resumedSession = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: "claudeAgent",
+          runtimeMode: "full-access",
+          resumeCursor,
+        });
+        const secondQuery = harness.queries[1];
+        assert.ok(secondQuery);
+        assert.equal(
+          harness.createInputs[1]?.options.resume,
+          (resumeCursor as { readonly resume?: string } | undefined)?.resume,
+        );
+
+        const retryCompletedFiber = yield* Stream.filter(
+          adapter.streamEvents,
+          (event) => event.type === "turn.completed",
+        ).pipe(Stream.runHead, Effect.forkChild);
+        const retry = yield* adapter.sendTurn({
+          threadId: resumedSession.threadId,
+          input: "retry after login",
+          attachments: [],
+        });
+        assert.notEqual(String(retry.turnId), String(turn.turnId));
+
+        secondQuery.emit({
+          type: "assistant",
+          session_id: "sdk-session-auth-retry",
+          uuid: "assistant-auth-retry",
+          parent_tool_use_id: null,
+          message: {
+            id: "assistant-message-auth-retry",
+            content: [{ type: "text", text: "Authenticated and ready." }],
+          },
+        } as unknown as SDKMessage);
+        secondQuery.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          errors: [],
+          session_id: "sdk-session-auth-retry",
+          uuid: "result-auth-retry",
+        } as unknown as SDKMessage);
+
+        const retryCompleted = yield* Fiber.join(retryCompletedFiber);
+        assert.equal(retryCompleted._tag, "Some");
+        if (retryCompleted._tag === "Some" && retryCompleted.value.type === "turn.completed") {
+          assert.equal(String(retryCompleted.value.turnId), String(retry.turnId));
+          assert.equal(retryCompleted.value.payload.state, "completed");
+        }
+        assert.equal(yield* adapter.hasSession(THREAD_ID), true);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
       );
+    });
+  }
 
-      const turnCompleted = runtimeEvents[runtimeEvents.length - 1];
-      assert.equal(turnCompleted?.type, "turn.completed");
-      if (turnCompleted?.type === "turn.completed") {
-        assert.equal(String(turnCompleted.turnId), String(turn.turnId));
-        assert.equal(turnCompleted.payload.state, "interrupted");
-        assert.equal(turnCompleted.payload.errorMessage, "Error: Request was aborted.");
-        assert.equal(turnCompleted.payload.stopReason, "tool_use");
-      }
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
-
-  it.effect("restarts the Claude process after an authentication failure", () => {
-    const harness = makeMultiQueryHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-
-      const runtimeEventsFiber = yield* adapter.streamEvents.pipe(
-        Stream.takeUntil((event) => event.type === "session.exited"),
-        Stream.runCollect,
-        Effect.forkChild,
-      );
-
-      const session = yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        runtimeMode: "full-access",
-      });
-      const resumeCursor = session.resumeCursor;
-
-      const turn = yield* adapter.sendTurn({
-        threadId: session.threadId,
-        input: "hello",
-        attachments: [],
-      });
-      const firstQuery = harness.queries[0];
-      assert.ok(firstQuery);
-
-      firstQuery.emit({
+  describe("model the account cannot use", () => {
+    const emitTurnResult = (
+      query: FakeClaudeQuery,
+      id: string,
+      outcome: {
+        readonly error?: "model_not_found" | "rate_limit" | "authentication_failed";
+        readonly text: string;
+      },
+    ) => {
+      query.emit({
         type: "assistant",
-        error: "authentication_failed",
-        session_id: "sdk-session-auth-failure",
-        uuid: "assistant-auth-failure",
+        ...(outcome.error ? { error: outcome.error } : {}),
+        session_id: "sdk-session-model-availability",
+        uuid: `assistant-${id}`,
         parent_tool_use_id: null,
-        message: {
-          id: "assistant-message-auth-failure",
-          content: [{ type: "text", text: "Not logged in · Please run /login" }],
-        },
+        message: { id: `assistant-message-${id}`, content: [{ type: "text", text: outcome.text }] },
       } as unknown as SDKMessage);
-
-      // Claude Agent SDK currently follows the structured assistant error with a
-      // nominal success result. The structured error must remain authoritative.
-      firstQuery.emit({
+      // The SDK follows a structured assistant error with a nominal success result.
+      query.emit({
         type: "result",
         subtype: "success",
         is_error: false,
         errors: [],
-        session_id: "sdk-session-auth-failure",
-        uuid: "result-auth-failure",
+        session_id: "sdk-session-model-availability",
+        uuid: `result-${id}`,
       } as unknown as SDKMessage);
+    };
 
-      const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
-      const runtimeError = runtimeEvents.find((event) => event.type === "runtime.error");
-      assert.equal(runtimeError?.type, "runtime.error");
-      if (runtimeError?.type === "runtime.error") {
-        assert.equal(runtimeError.payload.class, "provider_error");
-        assert.match(runtimeError.payload.message, /claude auth login --claudeai/i);
-      }
-
-      const turnCompleted = runtimeEvents.find((event) => event.type === "turn.completed");
-      assert.equal(turnCompleted?.type, "turn.completed");
-      if (turnCompleted?.type === "turn.completed") {
-        assert.equal(String(turnCompleted.turnId), String(turn.turnId));
-        assert.equal(turnCompleted.payload.state, "failed");
-        assert.match(turnCompleted.payload.errorMessage ?? "", /claude auth login --claudeai/i);
-      }
-
-      const sessionExited = runtimeEvents.find((event) => event.type === "session.exited");
-      assert.equal(sessionExited?.type, "session.exited");
-      assert.ok(
-        runtimeEvents.findIndex((event) => event.type === "turn.completed") <
-          runtimeEvents.findIndex((event) => event.type === "session.exited"),
-      );
-      assert.equal(yield* adapter.hasSession(THREAD_ID), false);
-      assert.equal((yield* adapter.listSessions()).length, 0);
-      assert.equal(firstQuery.closeCalls, 1);
-
-      const resumedSession = yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        runtimeMode: "full-access",
-        resumeCursor,
-      });
-      const secondQuery = harness.queries[1];
-      assert.ok(secondQuery);
-      assert.equal(
-        harness.createInputs[1]?.options.resume,
-        (resumeCursor as { readonly resume?: string } | undefined)?.resume,
-      );
-
-      const retryCompletedFiber = yield* Stream.filter(
-        adapter.streamEvents,
-        (event) => event.type === "turn.completed",
-      ).pipe(Stream.runHead, Effect.forkChild);
-      const retry = yield* adapter.sendTurn({
-        threadId: resumedSession.threadId,
-        input: "retry after login",
-        attachments: [],
-      });
-      assert.notEqual(String(retry.turnId), String(turn.turnId));
-
-      secondQuery.emit({
-        type: "assistant",
-        session_id: "sdk-session-auth-retry",
-        uuid: "assistant-auth-retry",
-        parent_tool_use_id: null,
-        message: {
-          id: "assistant-message-auth-retry",
-          content: [{ type: "text", text: "Authenticated and ready." }],
-        },
-      } as unknown as SDKMessage);
-      secondQuery.emit({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        errors: [],
-        session_id: "sdk-session-auth-retry",
-        uuid: "result-auth-retry",
-      } as unknown as SDKMessage);
-
-      const retryCompleted = yield* Fiber.join(retryCompletedFiber);
-      assert.equal(retryCompleted._tag, "Some");
-      if (retryCompleted._tag === "Some" && retryCompleted.value.type === "turn.completed") {
-        assert.equal(String(retryCompleted.value.turnId), String(retry.turnId));
-        assert.equal(retryCompleted.value.payload.state, "completed");
-      }
-      assert.equal(yield* adapter.hasSession(THREAD_ID), true);
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
-
-  it.effect("suppresses Claude ede_diagnostic text emitted during a user interrupt", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 6).pipe(
-        Stream.runCollect,
-        Effect.forkChild,
-      );
-
-      const session = yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        runtimeMode: "full-access",
+    const runTurn = (
+      adapter: ClaudeAdapterShape,
+      query: FakeClaudeQuery,
+      id: string,
+      outcome: Parameters<typeof emitTurnResult>[2],
+      model?: string,
+    ) =>
+      Effect.gen(function* () {
+        const completed = yield* Stream.filter(
+          adapter.streamEvents,
+          (event) => event.type === "turn.completed",
+        ).pipe(Stream.runHead, Effect.forkChild);
+        yield* adapter.sendTurn({
+          threadId: THREAD_ID,
+          input: "hi",
+          attachments: [],
+          ...(model ? { modelSelection: { provider: "claudeAgent", model } } : {}),
+        });
+        emitTurnResult(query, id, outcome);
+        const event = yield* Fiber.join(completed);
+        return event._tag === "Some" && event.value.type === "turn.completed"
+          ? event.value.payload.state
+          : undefined;
       });
 
-      const turn = yield* adapter.sendTurn({
-        threadId: session.threadId,
-        input: "hello",
-        attachments: [],
-      });
+    const refusal = {
+      error: "model_not_found",
+      text: "There's an issue with the selected model (claude-fable-5-1). It may not exist or you may not have access to it.",
+    } as const;
 
-      harness.query.emit({
-        type: "assistant",
-        session_id: "sdk-session-abort",
-        uuid: "assistant-abort-diagnostic",
-        parent_tool_use_id: null,
-        message: {
-          id: "assistant-message-abort-diagnostic",
-          content: [
+    beforeEach(() => resetUnavailableModelsForTest());
+    afterEach(() => resetUnavailableModelsForTest());
+
+    it.effect("records the refused model on its account and clears it after a success", () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: "claudeAgent",
+          runtimeMode: "full-access",
+          providerInstanceId: "claude_work",
+          modelSelection: { provider: "claudeAgent", model: "claude-fable-5-1" },
+        });
+
+        assert.equal(yield* runTurn(adapter, harness.query, "refused", refusal), "failed");
+        assert.deepEqual(
+          unavailableModelsFor("claude_work").map(({ model, reason }) => ({ model, reason })),
+          [
             {
-              type: "text",
-              text: "[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null",
+              model: "claude-fable-5-1",
+              reason: "The selected Claude model is unavailable for this account.",
             },
           ],
+        );
+        assert.deepEqual(unavailableModelsFor("claudeAgent"), []);
+
+        // Another model succeeding says nothing about the refused one.
+        assert.equal(
+          yield* runTurn(adapter, harness.query, "other", { text: "ok" }, "claude-sonnet-4-6"),
+          "completed",
+        );
+        assert.equal(unavailableModelsFor("claude_work").length, 1);
+
+        assert.equal(
+          yield* runTurn(adapter, harness.query, "back", { text: "ok" }, "claude-fable-5-1"),
+          "completed",
+        );
+        assert.deepEqual(unavailableModelsFor("claude_work"), []);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+
+    it.effect("tells Anthropic's 403 refusal apart from a missing sign-in", () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const events = yield* adapter.streamEvents.pipe(
+          Stream.takeUntil((event) => event.type === "turn.completed"),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: "claudeAgent",
+          runtimeMode: "full-access",
+        });
+        yield* adapter.sendTurn({ threadId: THREAD_ID, input: "hi", attachments: [] });
+        // What Claude Code 2.1.296 emits when the API answers 403 forbidden.
+        emitTurnResult(harness.query, "forbidden", {
+          error: "authentication_failed",
+          text: "Failed to authenticate. API Error: 403 Request not allowed",
+        });
+        const collected = Array.from(yield* Fiber.join(events));
+        const expected =
+          "Anthropic refused this Claude account or network (403 Request not allowed).";
+        const runtimeError = collected.find((event) => event.type === "runtime.error");
+        assert.equal(runtimeError?.type, "runtime.error");
+        if (runtimeError?.type === "runtime.error") {
+          assert.equal(runtimeError.payload.message, expected);
+          assert.equal(runtimeError.payload.errorCode, "claude_access_forbidden");
+        }
+        const completed = collected.find((event) => event.type === "turn.completed");
+        assert.equal(completed?.type, "turn.completed");
+        if (completed?.type === "turn.completed") {
+          assert.equal(completed.payload.state, "failed");
+          assert.equal(completed.payload.errorMessage, expected);
+          assert.equal(completed.payload.errorCode, "claude_access_forbidden");
+        }
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+
+    const collectRefusedTurn = (input: {
+      readonly installedVersion: string | null;
+      readonly model: string;
+    }) => {
+      let versionReads = 0;
+      const harness = makeHarness({
+        readClaudeCliVersion: async () => {
+          versionReads += 1;
+          return input.installedVersion;
         },
-      } as unknown as SDKMessage);
+      });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: "claudeAgent",
+          runtimeMode: "full-access",
+          providerInstanceId: "claude_work",
+          modelSelection: { provider: "claudeAgent", model: input.model },
+        });
+        const readsBeforeTurn = versionReads;
+        const events = yield* adapter.streamEvents.pipe(
+          Stream.takeUntil((event) => event.type === "turn.completed"),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* adapter.sendTurn({ threadId: THREAD_ID, input: "hi", attachments: [] });
+        emitTurnResult(harness.query, "refused", refusal);
+        const collected = Array.from(yield* Fiber.join(events));
+        const runtimeError = collected.find((event) => event.type === "runtime.error");
+        const completed = collected.find((event) => event.type === "turn.completed");
+        return {
+          error: runtimeError?.type === "runtime.error" ? runtimeError.payload : undefined,
+          completed: completed?.type === "turn.completed" ? completed.payload : undefined,
+          versionReadsDuringTurn: versionReads - readsBeforeTurn,
+        };
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    };
 
-      harness.query.emit({
-        type: "result",
-        subtype: "error_during_execution",
-        is_error: false,
-        errors: ["Error: Request was aborted."],
-        stop_reason: "tool_use",
-        session_id: "sdk-session-abort",
-        uuid: "result-abort",
-      } as unknown as SDKMessage);
+    it.effect("says which Claude Code a refused Fable 5.2 needs, not that the account can't", () =>
+      Effect.gen(function* () {
+        const { error, completed, versionReadsDuringTurn } = yield* collectRefusedTurn({
+          installedVersion: "2.1.300",
+          model: "claude-fable-5-2",
+        });
+        const expected =
+          "Claude Fable 5.2 needs Claude Code 2.1.321 or later; the installed one is 2.1.300. Run `claude update` in Terminal, then try again.";
+        assert.equal(error?.message, expected);
+        assert.equal(error?.errorCode, "claude_model_needs_newer_cli");
+        assert.equal(completed?.state, "failed");
+        assert.equal(completed?.errorMessage, expected);
+        assert.equal(completed?.errorCode, "claude_model_needs_newer_cli");
+        assert.equal(versionReadsDuringTurn, 1);
+        // No account record: the picker keeps its version label and the chat is not
+        // switched to another model with the "your account can't use" notice.
+        assert.deepEqual(unavailableModelsFor("claude_work"), []);
+      }),
+    );
 
-      const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
-      assert.deepEqual(
-        runtimeEvents.map((event) => event.type),
-        [
-          "session.started",
-          "session.configured",
-          "session.state.changed",
-          "turn.started",
-          "thread.started",
-          "turn.completed",
-        ],
+    it.effect("keeps the account record for a refused Fable 5.2 on a new enough CLI", () =>
+      Effect.gen(function* () {
+        const { error } = yield* collectRefusedTurn({
+          installedVersion: "2.1.321",
+          model: "claude-fable-5-2",
+        });
+        assert.notEqual(error?.errorCode, "claude_model_needs_newer_cli");
+        assert.deepEqual(
+          unavailableModelsFor("claude_work").map(({ model }) => model),
+          ["claude-fable-5-2"],
+        );
+      }),
+    );
+
+    it.effect("reads no Claude Code version for a refused model with no minimum", () =>
+      Effect.gen(function* () {
+        const { versionReadsDuringTurn } = yield* collectRefusedTurn({
+          installedVersion: "2.1.100",
+          model: "claude-fable-5-1",
+        });
+        assert.equal(versionReadsDuringTurn, 0);
+        assert.deepEqual(
+          unavailableModelsFor("claude_work").map(({ model }) => model),
+          ["claude-fable-5-1"],
+        );
+      }),
+    );
+
+    it.effect("records nothing for a failure that is not about the model", () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: "claudeAgent",
+          runtimeMode: "full-access",
+          modelSelection: { provider: "claudeAgent", model: "claude-fable-5-1" },
+        });
+        assert.equal(
+          yield* runTurn(adapter, harness.query, "limited", {
+            error: "rate_limit",
+            text: "Rate limited",
+          }),
+          "failed",
+        );
+        assert.deepEqual(unavailableModelsFor("claudeAgent"), []);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+  });
+
+  // streamEvents is one queue: a single consumer records every event and lets
+  // the test wait for the next event of a type.
+  const observeRuntimeEvents = (adapter: ClaudeAdapterShape) =>
+    Effect.gen(function* () {
+      const events: Array<ProviderRuntimeEvent> = [];
+      const arrivals = yield* Queue.unbounded<ProviderRuntimeEvent>();
+      yield* adapter.streamEvents.pipe(
+        Stream.runForEach((event) =>
+          Effect.sync(() => events.push(event)).pipe(Effect.andThen(Queue.offer(arrivals, event))),
+        ),
+        Effect.forkChild,
+      );
+      const next = (type: ProviderRuntimeEvent["type"]) =>
+        Effect.gen(function* () {
+          while (true) {
+            const event = yield* Queue.take(arrivals);
+            if (event.type === type) return event;
+          }
+        });
+      return { events, next };
+    });
+
+  const startInPlaceRetryTurn = (harness: ReturnType<typeof makeHarness>) =>
+    Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const observed = yield* observeRuntimeEvents(adapter);
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "full-access",
+      });
+      const turn = yield* adapter.sendTurn({
+        threadId: THREAD_ID,
+        input: "hello",
+        attachments: [],
+      });
+      const prompts = harness.getLastCreateQueryInput()!.prompt[Symbol.asyncIterator]();
+      yield* Effect.promise(() => prompts.next());
+      const nextPrompt = Effect.promise(() => prompts.next()).pipe(
+        Effect.map((result) => (result.done ? undefined : result.value)),
+      );
+      return { adapter, observed, turn, nextPrompt };
+    });
+
+  const promptText = (message: SDKUserMessage | undefined) => {
+    const block = message?.message.content[0];
+    return typeof block === "object" && block.type === "text" ? block.text : undefined;
+  };
+
+  it.effect("retries a Cloudflare-blocked turn in place and completes it", () => {
+    const harness = makeHarness({ edgeBlockRetryDelaysMs: [5, 5, 5] });
+    return Effect.gen(function* () {
+      const { adapter, observed, turn, nextPrompt } = yield* startInPlaceRetryTurn(harness);
+
+      emitAssistantUsage(
+        harness.query,
+        "sdk-edge-block",
+        "work-block",
+        "working",
+        { input_tokens: 100 },
+        "work-call",
+      );
+      emitCloudflareBlockedLeg(harness.query, 1, { input_tokens: 100 });
+      const warning = yield* observed.next("runtime.warning");
+      assert.equal(
+        warning.type === "runtime.warning" ? warning.payload.message : undefined,
+        "Request retry 1/3 in 1s (HTTP 403 Cloudflare block).",
       );
 
-      const turnCompleted = runtimeEvents[runtimeEvents.length - 1];
-      assert.equal(turnCompleted?.type, "turn.completed");
-      if (turnCompleted?.type === "turn.completed") {
-        assert.equal(String(turnCompleted.turnId), String(turn.turnId));
-        assert.equal(turnCompleted.payload.state, "interrupted");
+      const resumed = yield* nextPrompt;
+      assert.equal(resumed?.isSynthetic, true);
+      assert.match(promptText(resumed) ?? "", /Continue the task from where you left off/);
+
+      emitAssistantUsage(
+        harness.query,
+        "sdk-edge-block",
+        "resume-block",
+        "done",
+        { input_tokens: 30 },
+        "resume-call",
+      );
+      emitSuccessResult(harness.query, "sdk-edge-block", "result-resumed", { input_tokens: 30 });
+      const completed = yield* observed.next("turn.completed");
+
+      assert.equal(completed.type, "turn.completed");
+      if (completed.type === "turn.completed") {
+        assert.equal(String(completed.turnId), String(turn.turnId));
+        assert.equal(completed.payload.state, "completed");
+        assert.equal(completed.payload.mainLoopTokens, 130);
       }
+      const events = observed.events;
+      assert.equal(events.filter((event) => event.type === "turn.completed").length, 1);
+      assert.isFalse(events.some((event) => event.type === "runtime.error"));
+      assert.isFalse(
+        events.some(
+          (event) =>
+            event.type === "content.delta" && /Failed to authenticate/.test(event.payload.delta),
+        ),
+      );
+      assert.equal(harness.query.closeCalls, 0);
+      assert.isTrue(yield* adapter.hasSession(THREAD_ID));
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
   });
+
+  it.effect(
+    "reports a temporary block, not a login problem, once Cloudflare retries run out",
+    () => {
+      const harness = makeHarness({ edgeBlockRetryDelaysMs: [5, 5, 5] });
+      return Effect.gen(function* () {
+        const { adapter, observed, turn, nextPrompt } = yield* startInPlaceRetryTurn(harness);
+
+        for (const leg of [1, 2, 3]) {
+          emitCloudflareBlockedLeg(harness.query, leg);
+          yield* observed.next("runtime.warning");
+          assert.equal((yield* nextPrompt)?.isSynthetic, true);
+        }
+        emitCloudflareBlockedLeg(harness.query, 4);
+        const completed = yield* observed.next("turn.completed");
+
+        const events = observed.events;
+        assert.deepEqual(
+          events.flatMap((event) =>
+            event.type === "runtime.warning" ? [event.payload.message] : [],
+          ),
+          [
+            "Request retry 1/3 in 1s (HTTP 403 Cloudflare block).",
+            "Request retry 2/3 in 1s (HTTP 403 Cloudflare block).",
+            "Request retry 3/3 in 1s (HTTP 403 Cloudflare block).",
+          ],
+        );
+        const runtimeError = events.find((event) => event.type === "runtime.error");
+        assert.equal(
+          runtimeError?.type === "runtime.error" ? runtimeError.payload.errorCode : undefined,
+          "edge_blocked",
+        );
+        assert.equal(completed.type, "turn.completed");
+        if (completed.type === "turn.completed") {
+          assert.equal(String(completed.turnId), String(turn.turnId));
+          assert.equal(completed.payload.state, "failed");
+          assert.equal(completed.payload.errorCode, "edge_blocked");
+          assert.equal(completed.payload.httpStatus, 403);
+          assert.match(
+            completed.payload.errorMessage ?? "",
+            /temporarily blocked the request \(HTTP 403\), still blocked after 3 automatic retries/,
+          );
+          assert.notMatch(completed.payload.errorMessage ?? "", /auth login/);
+        }
+        assert.isFalse(events.some((event) => event.type === "session.exited"));
+        assert.equal(harness.query.closeCalls, 0);
+        assert.isTrue(yield* adapter.hasSession(THREAD_ID));
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.effect("settles a Cloudflare-blocked turn stopped while its retry waits", () => {
+    const harness = makeHarness({ edgeBlockRetryDelaysMs: [1_000] });
+    return Effect.gen(function* () {
+      const { adapter, observed, turn, nextPrompt } = yield* startInPlaceRetryTurn(harness);
+
+      const cumulative = (cost: number) => ({
+        total_cost_usd: cost,
+        modelUsage: {
+          "claude-fable-5-2": {
+            inputTokens: cost * 100,
+            outputTokens: cost * 10,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            costUSD: cost,
+            webSearchRequests: 0,
+          },
+        },
+      });
+      emitCloudflareBlockedLeg(harness.query, 1, {}, cumulative(2));
+      yield* observed.next("runtime.warning");
+      yield* adapter.interruptTurn(THREAD_ID, turn.turnId);
+      const completed = yield* observed.next("turn.completed");
+      assert.equal(completed.type, "turn.completed");
+      if (completed.type === "turn.completed") {
+        assert.equal(String(completed.turnId), String(turn.turnId));
+        assert.equal(completed.payload.state, "interrupted");
+        assert.equal(completed.payload.claudeResultObserved, true);
+        assert.equal(completed.payload.totalCostUsd, 2);
+      }
+
+      yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 1_500)));
+      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "next", attachments: [] });
+      assert.equal(promptText(yield* nextPrompt), "next");
+      harness.query.emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        errors: [],
+        session_id: "sdk-edge-block",
+        uuid: "result-after-stop",
+        usage: {},
+        ...cumulative(3),
+      } as unknown as SDKMessage);
+      const next = yield* observed.next("turn.completed");
+      assert.equal(next.type === "turn.completed" ? next.payload.totalCostUsd : undefined, 1);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  describe("expired login", () => {
+    beforeEach(() => {
+      for (const key of CLAUDE_DIRECT_CREDENTIAL_ENV_KEYS) vi.stubEnv(key, "");
+    });
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    const recordRefreshes = () => {
+      const refreshes: Array<{ readonly binaryPath: string; readonly env: NodeJS.ProcessEnv }> = [];
+      const refreshClaudeCredential: NonNullable<
+        ClaudeAdapterLiveOptions["refreshClaudeCredential"]
+      > = async ({ binaryPath, env }) => {
+        refreshes.push({ binaryPath, env });
+      };
+      return { refreshes, refreshClaudeCredential };
+    };
+
+    it.effect("refreshes the login and retries the turn in place", () => {
+      const { refreshes, refreshClaudeCredential } = recordRefreshes();
+      const harness = makeHarness({ refreshClaudeCredential });
+      return Effect.gen(function* () {
+        const { adapter, observed, turn, nextPrompt } = yield* startInPlaceRetryTurn(harness);
+
+        emitAssistantUsage(
+          harness.query,
+          "sdk-edge-block",
+          "work-block",
+          "working",
+          { input_tokens: 100 },
+          "work-call",
+        );
+        emitExpiredLoginLeg(harness.query, 1, { input_tokens: 100 });
+
+        const resumed = yield* nextPrompt;
+        assert.equal(resumed?.isSynthetic, true);
+        assert.match(promptText(resumed) ?? "", /login has been refreshed/);
+        assert.equal(refreshes.length, 1);
+        assert.equal(refreshes[0]?.binaryPath, "claude");
+
+        emitAssistantUsage(
+          harness.query,
+          "sdk-edge-block",
+          "resume-block",
+          "done",
+          { input_tokens: 30 },
+          "resume-call",
+        );
+        emitSuccessResult(harness.query, "sdk-edge-block", "result-resumed", { input_tokens: 30 });
+        const completed = yield* observed.next("turn.completed");
+
+        assert.equal(completed.type, "turn.completed");
+        if (completed.type === "turn.completed") {
+          assert.equal(String(completed.turnId), String(turn.turnId));
+          assert.equal(completed.payload.state, "completed");
+          assert.equal(completed.payload.mainLoopTokens, 130);
+        }
+        const events = observed.events;
+        assert.equal(events.filter((event) => event.type === "turn.completed").length, 1);
+        assert.isFalse(events.some((event) => event.type === "runtime.error"));
+        assert.isFalse(
+          events.some(
+            (event) =>
+              event.type === "content.delta" && /Failed to authenticate/.test(event.payload.delta),
+          ),
+        );
+        assert.equal(harness.query.closeCalls, 0);
+        assert.isTrue(yield* adapter.hasSession(THREAD_ID));
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+
+    it.effect("delivers queued steers after renewing credentials without a synthetic retry", () => {
+      const refreshStarted = Promise.withResolvers<AbortSignal>();
+      const finishRefresh = Promise.withResolvers<void>();
+      const harness = makeHarness({
+        refreshClaudeCredential: ({ signal }) => {
+          refreshStarted.resolve(signal);
+          return finishRefresh.promise;
+        },
+      });
+      return Effect.gen(function* () {
+        const { adapter, observed, turn, nextPrompt } = yield* startInPlaceRetryTurn(harness);
+
+        emitExpiredLoginLeg(harness.query, 1);
+        const signal = yield* Effect.promise(() => refreshStarted.promise);
+        const nextSdkMessage = yield* nextPrompt.pipe(Effect.forkChild);
+        for (const input of ["Use the new target", "Keep its existing tests"]) {
+          const steer = yield* adapter.steerTurn({ threadId: THREAD_ID, input, attachments: [] });
+          assert.equal(steer.turnId, turn.turnId);
+        }
+
+        assert.isFalse(signal.aborted, "steering must let the login refresh finish");
+        assert.isUndefined(nextSdkMessage.pollUnsafe(), "the SDK must wait for fresh credentials");
+        finishRefresh.resolve();
+        const first = yield* Fiber.join(nextSdkMessage);
+        const second = yield* nextPrompt;
+        assert.equal(promptText(first), "Use the new target");
+        assert.equal(promptText(second), "Keep its existing tests");
+        assert.notEqual(first?.isSynthetic, true);
+        assert.notEqual(second?.isSynthetic, true);
+
+        emitSuccessResult(harness.query, "sdk-edge-block", "result-steered", { input_tokens: 30 });
+        const completed = yield* observed.next("turn.completed");
+        if (completed.type !== "turn.completed") throw new Error("expected turn completion");
+        assert.equal(completed.turnId, turn.turnId);
+        assert.equal(completed.payload.state, "completed");
+      }).pipe(
+        Effect.ensuring(Effect.sync(() => finishRefresh.resolve())),
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+
+    it.effect("fails the turn and restarts Claude when the retry also fails", () => {
+      const { refreshes, refreshClaudeCredential } = recordRefreshes();
+      const harness = makeHarness({ refreshClaudeCredential });
+      return Effect.gen(function* () {
+        const { adapter, observed, turn, nextPrompt } = yield* startInPlaceRetryTurn(harness);
+
+        emitExpiredLoginLeg(harness.query, 1);
+        assert.equal((yield* nextPrompt)?.isSynthetic, true);
+        emitExpiredLoginLeg(harness.query, 2);
+        const completed = yield* observed.next("turn.completed");
+        yield* observed.next("session.exited");
+
+        assert.equal(refreshes.length, 1);
+        assert.equal(completed.type, "turn.completed");
+        if (completed.type === "turn.completed") {
+          assert.equal(String(completed.turnId), String(turn.turnId));
+          assert.equal(completed.payload.state, "failed");
+          assert.equal(completed.payload.errorCode, "authentication_failed");
+          assert.equal(completed.payload.httpStatus, 401);
+          assert.match(completed.payload.errorMessage ?? "", /claude auth login --claudeai/);
+        }
+        assert.equal(
+          observed.events.filter(
+            (event) =>
+              event.type === "content.delta" && /Failed to authenticate/.test(event.payload.delta),
+          ).length,
+          1,
+        );
+        assert.equal(harness.query.closeCalls, 1);
+        assert.isFalse(yield* adapter.hasSession(THREAD_ID));
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+
+    it.effect("settles the turn stopped while the login refreshes", () => {
+      let markRefreshStarted!: () => void;
+      const refreshStarted = new Promise<void>((resolve) => {
+        markRefreshStarted = resolve;
+      });
+      let refreshAborted = false;
+      const harness = makeHarness({
+        refreshClaudeCredential: ({ signal }) =>
+          new Promise<void>((_resolve, reject) => {
+            signal.addEventListener("abort", () => {
+              refreshAborted = true;
+              reject(signal.reason);
+            });
+            markRefreshStarted();
+          }),
+      });
+      return Effect.gen(function* () {
+        const { adapter, observed, turn, nextPrompt } = yield* startInPlaceRetryTurn(harness);
+
+        emitExpiredLoginLeg(harness.query, 1);
+        yield* Effect.promise(() => refreshStarted);
+        yield* adapter.steerTurn({
+          threadId: THREAD_ID,
+          input: "discard on stop",
+          attachments: [],
+        });
+        yield* adapter.interruptTurn(THREAD_ID, turn.turnId);
+        const completed = yield* observed.next("turn.completed");
+
+        assert.equal(completed.type, "turn.completed");
+        if (completed.type === "turn.completed") {
+          assert.equal(String(completed.turnId), String(turn.turnId));
+          assert.equal(completed.payload.state, "interrupted");
+        }
+        assert.isTrue(refreshAborted);
+        yield* adapter.sendTurn({ threadId: THREAD_ID, input: "next", attachments: [] });
+        assert.equal(promptText(yield* nextPrompt), "next");
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+  });
+
+  it.effect(
+    "settles a user-aborted result as interrupted and suppresses ede_diagnostic text",
+    () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+
+        const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 6).pipe(
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: "claudeAgent",
+          runtimeMode: "full-access",
+        });
+
+        const turn = yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "hello",
+          attachments: [],
+        });
+
+        harness.query.emit({
+          type: "assistant",
+          session_id: "sdk-session-abort",
+          uuid: "assistant-abort-diagnostic",
+          parent_tool_use_id: null,
+          message: {
+            id: "assistant-message-abort-diagnostic",
+            content: [
+              {
+                type: "text",
+                text: "[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null",
+              },
+            ],
+          },
+        } as unknown as SDKMessage);
+
+        harness.query.emit({
+          type: "result",
+          subtype: "error_during_execution",
+          is_error: false,
+          errors: ["Error: Request was aborted."],
+          stop_reason: "tool_use",
+          session_id: "sdk-session-abort",
+          uuid: "result-abort",
+        } as unknown as SDKMessage);
+
+        const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
+        assert.deepEqual(
+          runtimeEvents.map((event) => event.type),
+          [
+            "session.started",
+            "session.configured",
+            "session.state.changed",
+            "turn.started",
+            "thread.started",
+            "turn.completed",
+          ],
+        );
+
+        const turnCompleted = runtimeEvents[runtimeEvents.length - 1];
+        assert.equal(turnCompleted?.type, "turn.completed");
+        if (turnCompleted?.type === "turn.completed") {
+          assert.equal(String(turnCompleted.turnId), String(turn.turnId));
+          assert.equal(turnCompleted.payload.state, "interrupted");
+          assert.equal(turnCompleted.payload.errorMessage, "Error: Request was aborted.");
+          assert.equal(turnCompleted.payload.stopReason, "tool_use");
+        }
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
 
   it.effect("closes the session when the Claude stream aborts after a turn starts", () => {
     const harness = makeHarness();
@@ -4662,7 +6801,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         attachments: [],
       });
 
-      // The Claude SDK surfaces an external SIGTERM as this error string.
       harness.query.fail(new Error("Claude Code process exited with code 143"));
 
       yield* Effect.yieldNow;
@@ -4670,7 +6808,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       yield* Effect.yieldNow;
       runtimeEventsFiber.interruptUnsafe();
 
-      // A graceful termination must not surface a runtime.error toast.
       assert.equal(
         runtimeEvents.some((event) => event.type === "runtime.error"),
         false,
@@ -4687,7 +6824,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         );
       }
 
-      // The session is torn down so the next message resumes from the cursor.
       assert.equal(
         runtimeEvents.some((event) => event.type === "session.exited"),
         true,
@@ -4698,6 +6834,30 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
+  });
+
+  it.effect("reports a missing native transcript as a fresh start before sending the turn", () => {
+    const harness = makeHarness({ hasResumeTranscript: async () => false });
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const input = {
+        threadId: THREAD_ID,
+        provider: "claudeAgent" as const,
+        runtimeMode: "full-access" as const,
+        resumeCursor: {
+          resume: "44c0b890-8775-4f30-b47f-0709d29cc9e1",
+          resumeSessionAt: "stale",
+          turnCount: 3,
+        },
+      };
+      const session = yield* adapter.startSession(input);
+      const launch = harness.getLastCreateQueryInput()!.options;
+      assert.isUndefined(launch.resume);
+      assert.isString(launch.sessionId);
+      assert.equal(adapter.didResumeSession!(input, session), false);
+      assert.notProperty(session.resumeCursor, "resumeSessionAt");
+      assert.equal((session.resumeCursor as { turnCount: number }).turnCount, 0);
+    }).pipe(Effect.provide(harness.layer));
   });
 
   it.effect("invalidates a missing resumed conversation reported by the async stream", () => {
@@ -4792,11 +6952,33 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
 
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
+      const noticed = yield* Deferred.make<void>();
+      const observed: ProviderRuntimeEvent[] = [];
+      const exited = yield* adapter.streamEvents.pipe(
+        Stream.tap((event) => {
+          observed.push(event);
+          return event.type === "runtime.warning"
+            ? Deferred.succeed(noticed, undefined)
+            : Effect.void;
+        }),
+        Stream.takeUntil((event) => event.type === "session.exited"),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
       yield* adapter.startSession({
         threadId: THREAD_ID,
         provider: "claudeAgent",
         runtimeMode: "full-access",
       });
+
+      query.emit({
+        type: "system",
+        subtype: "background_tasks_changed",
+        tasks: [{ task_id: "retired-agent", task_type: "local_agent", description: "Working" }],
+        session_id: "sdk-session-retired",
+        uuid: "retired-agent-backgrounded",
+      } as unknown as SDKMessage);
+      yield* Deferred.await(noticed);
 
       const stopping = yield* adapter.stopSession(THREAD_ID).pipe(Effect.forkChild);
       yield* Effect.yieldNow;
@@ -4805,13 +6987,49 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       assert.equal(query.closeCalls, 1);
       assert.equal(teardownCalls, 1);
       assert.equal((yield* adapter.listSessions()).length, 1);
+      assert.deepEqual(
+        observed.filter((event) => event.type === "task.completed"),
+        [],
+      );
 
       proveExit?.();
       yield* Fiber.join(stopping);
+      yield* Fiber.join(exited);
       assert.equal((yield* adapter.listSessions()).length, 0);
+      const completions = observed.filter((event) => event.type === "task.completed");
+      assert.equal(completions.length, 1);
+      assert.equal(completions[0]?.threadId, THREAD_ID);
+      assert.equal(String(completions[0]?.payload.taskId), "retired-agent");
+      assert.equal(completions[0]?.payload.status, "stopped");
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(layer),
+    );
+  });
+
+  it.effect("stops an idle session without waiting on the SDK query's pending read", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "full-access",
+      });
+      for (let i = 0; i < 10_000 && harness.query.iteratorNextCalls === 0; i += 1) {
+        yield* Effect.yieldNow;
+      }
+
+      const stopping = yield* adapter.stopSession(THREAD_ID).pipe(Effect.forkChild);
+      for (let i = 0; i < 10_000 && stopping.pollUnsafe() === undefined; i += 1) {
+        yield* Effect.yieldNow;
+      }
+
+      assert.notEqual(stopping.pollUnsafe(), undefined, "stopSession must not hang");
+      assert.equal(harness.query.closeCalls, 1);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
     );
   });
 
@@ -4862,6 +7080,68 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       yield* adapter.stopSession(THREAD_ID);
       assert.equal(teardownCalls, 2);
       assert.equal((yield* adapter.listSessions()).length, 0);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(layer),
+    );
+  });
+
+  it.effect("retains an uninstalled Auto process through failed cleanup and explicit stop", () => {
+    const query = new FakeClaudeQuery();
+    (
+      query as unknown as {
+        supportedModels: () => Promise<
+          Array<{ value: string; displayName: string; supportsAutoMode: boolean }>
+        >;
+      }
+    ).supportedModels = async () => [
+      { value: "claude-sonnet-5", displayName: "Sonnet", supportsAutoMode: false },
+    ];
+    let createCalls = 0;
+    let teardownCalls = 0;
+    const ownedProcess = {
+      pid: 73_314,
+      exitCode: 0,
+      signalCode: null,
+    } as unknown as ClaudeOwnedProcess;
+    const layer = makeClaudeAdapterLive({
+      spawnClaudeCodeProcess: () => ownedProcess,
+      teardownProcessTree: async () => {
+        if (++teardownCalls < 3) throw new Error("descendant remains");
+        return { escalated: true, signalErrors: [] };
+      },
+      createQuery: (input) => {
+        createCalls++;
+        input.options.spawnClaudeCodeProcess?.({
+          command: "claude",
+          args: [],
+          env: {},
+          signal: new AbortController().signal,
+        });
+        return query;
+      },
+    }).pipe(
+      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(NodeServices.layer),
+    );
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const input = {
+        threadId: THREAD_ID,
+        provider: "claudeAgent" as const,
+        runtimeMode: "auto" as const,
+        modelSelection: { provider: "claudeAgent" as const, model: "claude-sonnet-5" },
+      };
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(adapter.startSession(input))));
+      assert.equal(teardownCalls, 1);
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(adapter.startSession(input))));
+      assert.equal(teardownCalls, 2);
+      assert.equal(createCalls, 1);
+      assert.equal(yield* adapter.hasSession(THREAD_ID), false);
+      yield* adapter.stopSession(THREAD_ID);
+      assert.equal(teardownCalls, 3);
+      yield* adapter.stopSession(THREAD_ID);
+      assert.equal(teardownCalls, 3);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(layer),
@@ -4924,8 +7204,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       assert.equal(spawnCalls, 1);
       assert.equal(teardownCalls, 1);
 
-      // The second attempt retries teardown and fails before createQuery can
-      // spawn another process.
       assert.isTrue(Exit.isFailure(yield* Effect.exit(adapter.startSession(input))));
       assert.equal(createCalls, 1);
       assert.equal(spawnCalls, 1);
@@ -4998,8 +7276,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       assert.equal(spawnCalls, 1);
       assert.equal(teardownCalls, 1);
 
-      // The retry must fail while reaping the retained owner, before another
-      // temporary process can be spawned.
       assert.isTrue(Exit.isFailure(yield* Effect.exit(listCommands(input))));
       assert.equal(spawnCalls, 1);
       assert.equal(teardownCalls, 2);
@@ -5077,6 +7353,195 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     },
   );
 
+  it.effect("keeps the catalog default on native CLI effort ladders", () => {
+    const layer = makeClaudeAdapterLive({
+      createQuery: () => {
+        const query = new FakeClaudeQuery();
+        setSupportedModels(query, [
+          {
+            value: "claude-fable-5-1",
+            displayName: "Claude Fable 5.1",
+            description: "Fixture",
+            supportsEffort: true,
+            supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
+            supportsAdaptiveThinking: true,
+            supportsFastMode: false,
+          },
+        ]);
+        return query;
+      },
+    }).pipe(
+      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(NodeServices.layer),
+    );
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const catalog = yield* adapter.listModels!({ provider: "claudeAgent", cwd: "/tmp/project" });
+      const effort = catalog.models[0]!.optionDescriptors?.find(
+        (descriptor) => descriptor.id === "effort",
+      );
+      assert.equal(effort?.type, "select");
+      if (effort?.type !== "select") return;
+      assert.deepEqual(
+        effort.options.filter((option) => option.isDefault).map((option) => option.id),
+        ["high"],
+      );
+      assert.equal(effort.currentValue, "high");
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(layer),
+    );
+  });
+
+  it.effect(
+    "uses native CLI effort metadata for discovery, default spawn and live dispatch",
+    () => {
+      const queries: FakeClaudeQuery[] = [];
+      const inputs: ClaudeQueryOptions[] = [];
+      const layer = makeClaudeAdapterLive({
+        createQuery: (input) => {
+          const query = new FakeClaudeQuery();
+          setSupportedModels(query, [
+            {
+              value: "runtime-fixture-model",
+              displayName: "Runtime fixture",
+              description: "Fixture",
+              supportsEffort: true,
+              supportedEffortLevels: ["low", "xhigh", "max"],
+              supportsAdaptiveThinking: true,
+              supportsFastMode: false,
+            },
+          ]);
+          queries.push(query);
+          inputs.push(input.options);
+          return query;
+        },
+      }).pipe(
+        Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+        Layer.provideMerge(NodeServices.layer),
+      );
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const catalog = yield* adapter.listModels!({
+          provider: "claudeAgent",
+          cwd: "/tmp/project",
+        });
+        const model = catalog.models[0]!;
+        assert.deepEqual(
+          model.supportedReasoningEfforts?.map((level) => level.value),
+          ["low", "xhigh", "max"],
+        );
+        assert.equal(model.defaultReasoningEffort, undefined);
+        assert.equal(model.supportedReasoningEfforts?.[0]?.label, "Low");
+        assert.equal(model.supportsThinkingToggle, false);
+        assert.equal(model.supportsFastMode, false);
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: "claudeAgent",
+          runtimeMode: "approval-required",
+          cwd: "/tmp/project",
+          modelSelection: { provider: "claudeAgent", model: "runtime-fixture-model" },
+        });
+        assert.equal((inputs[1]!.settings as Record<string, unknown>).effortLevel, undefined);
+        assert.equal(inputs[1]!.effort, undefined);
+        yield* adapter.sendTurn({
+          threadId: THREAD_ID,
+          input: "Fixture request",
+          attachments: [],
+          modelSelection: {
+            provider: "claudeAgent",
+            model: "runtime-fixture-model",
+            options: { effort: "xhigh" },
+          },
+        });
+        assert.deepInclude(queries[1]!.applyFlagSettingsCalls, { effortLevel: "xhigh" });
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(layer),
+      );
+    },
+  );
+
+  it.effect("rejects an effort the session CLI explicitly excludes before dispatch", () => {
+    const harness = makeHarness();
+    setSupportedModels(harness.query, [
+      {
+        value: "claude-opus-4-6",
+        displayName: "Runtime fixture",
+        description: "Fixture",
+        supportsEffort: true,
+        supportedEffortLevels: ["low"],
+        supportsAdaptiveThinking: true,
+      },
+    ]);
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "approval-required",
+        modelSelection: {
+          provider: "claudeAgent",
+          model: "claude-opus-4-6",
+          options: { effort: "high" },
+        },
+      });
+      const result = yield* adapter
+        .sendTurn({
+          threadId: THREAD_ID,
+          input: "Fixture request",
+          attachments: [],
+          modelSelection: {
+            provider: "claudeAgent",
+            model: "claude-opus-4-6",
+            options: { effort: "high" },
+          },
+        })
+        .pipe(Effect.result);
+      assert.equal(result._tag, "Failure");
+      if (result._tag === "Failure")
+        assert.include(providerValidationIssue(result.failure), 'does not support effort "high"');
+      assert.notDeepInclude(harness.query.applyFlagSettingsCalls, { effortLevel: "high" });
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect(
+    "keeps native max spawn-fixed on a runtime-only model without prior UI discovery",
+    () => {
+      const harness = makeHarness();
+      setSupportedModels(harness.query, [
+        {
+          value: "runtime-fixture-model",
+          displayName: "Runtime fixture",
+          description: "Fixture",
+          supportsEffort: true,
+          supportedEffortLevels: ["low", "max"],
+          supportsAdaptiveThinking: true,
+        },
+      ]);
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: "claudeAgent",
+          runtimeMode: "approval-required",
+          modelSelection: {
+            provider: "claudeAgent",
+            model: "runtime-fixture-model",
+            options: { effort: "max" },
+          },
+        });
+        assert.equal(harness.getLastCreateQueryInput()!.options.effort, "max");
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
   it.effect("discovers Claude model capabilities before a session starts", () => {
     const query = new FakeClaudeQuery();
     let createQueryCalls = 0;
@@ -5125,37 +7590,96 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         provider: "claudeAgent",
         cwd: "/tmp/project",
       });
-      assert.deepEqual(discovered, {
-        models: [
-          {
-            slug: "claude-fable-5[1m]",
-            resolvedModel: "claude-fable-5[1m]",
-            name: "Fable",
-            supportsAutoMode: true,
-          },
-        ],
-        source: "sdk",
-        cached: false,
+      assert.equal(discovered.source, "sdk");
+      assert.equal(discovered.cached, false);
+      assert.lengthOf(discovered.models, 1);
+      const { optionDescriptors, ...model } = discovered.models[0]!;
+      assert.deepEqual(model, {
+        slug: "claude-fable-5[1m]",
+        resolvedModel: "claude-fable-5[1m]",
+        name: "Fable",
+        supportsAutoMode: true,
       });
+      assert.deepEqual(
+        optionDescriptors?.map((option) => option.id),
+        ["effort", "autoCompactWindow"],
+      );
+      assert.deepEqual(
+        optionDescriptors?.find((option) => option.id === "autoCompactWindow"),
+        {
+          id: "autoCompactWindow",
+          label: "Auto-compact",
+          type: "select",
+          currentValue: "auto",
+          options: [
+            { id: "auto", label: "Auto (Claude Code)", isDefault: true },
+            { id: "200k", label: "200k" },
+            { id: "400k", label: "400k" },
+            { id: "1m", label: "1M" },
+          ],
+        },
+      );
       assert.equal(query.closeCalls, 1);
-      assert.equal(createQueryCalls, 1);
-
-      const cached = yield* listModels({
-        provider: "claudeAgent",
-        cwd: "/tmp/project",
-      });
-      assert.equal(cached.cached, true);
       assert.equal(createQueryCalls, 1);
     }).pipe(Effect.provide(layer));
   });
 
+  it.effect("refreshes Claude models while an older session remains active", () => {
+    const queries: FakeClaudeQuery[] = [];
+    const layer = makeClaudeAdapterLive({
+      createQuery: () => {
+        const query = new FakeClaudeQuery();
+        setSupportedModels(query, [
+          {
+            value: "sonnet",
+            resolvedModel: queries.length < 2 ? "claude-sonnet-5" : "claude-sonnet-5-5",
+            displayName: "Sonnet",
+            description: "Sonnet model",
+          },
+        ]);
+        queries.push(query);
+        return query;
+      },
+    }).pipe(
+      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(NodeServices.layer),
+    );
+    let now = 0;
+    const cache = makeProviderModelDiscoveryCache({ now: () => now, freshTtlMs: 1_000 });
+
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "approval-required",
+      });
+      const input = { provider: "claudeAgent" as const, cwd: "/tmp/project" };
+      const key = providerModelDiscoveryCacheKey(input);
+      const discover = Effect.suspend(() => adapter.listModels!(input));
+
+      const first = yield* cache.lookup(key, discover);
+      assert.equal(first.models[0]?.resolvedModel, "claude-sonnet-5");
+      const fresh = yield* cache.lookup(key, discover);
+      assert.equal(fresh.cached, true);
+
+      now = 2_000;
+      const stale = yield* cache.lookup(key, discover);
+      assert.equal(stale.models[0]?.resolvedModel, "claude-sonnet-5");
+      yield* Effect.promise(() =>
+        vi.waitFor(async () => {
+          const refreshed = await Effect.runPromise(cache.lookup(key, discover));
+          assert.equal(refreshed.models[0]?.resolvedModel, "claude-sonnet-5-5");
+        }),
+      );
+      assert.equal(yield* adapter.hasSession(THREAD_ID), true);
+      assert.equal(queries[0]?.closeCalls, 0);
+      assert.equal(queries[1]?.closeCalls, 1);
+      assert.equal(queries[2]?.closeCalls, 1);
+    }).pipe(Effect.provide(layer));
+  });
+
   it.effect("stopSession does not throw into the SDK prompt consumer", () => {
-    // The SDK consumes user messages via `for await (... of prompt)`.
-    // Stopping a session must end that loop cleanly — not throw an error.
-    //
-    // FakeClaudeQuery.close() masks this by resolving pending iterators
-    // before the shutdown propagates. Override it to match real SDK behavior
-    // where close() does not resolve the prompt consumer.
     const query = new FakeClaudeQuery();
     (query as { close: () => void }).close = () => {
       query.closeCalls += 1;
@@ -5165,7 +7689,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
 
     const layer = makeClaudeAdapterLive({
       createQuery: (input) => {
-        // Simulate the SDK consuming the prompt iterable
         (async () => {
           try {
             for await (const _message of input.prompt) {
@@ -5216,55 +7739,8 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     );
   });
 
-  it.effect("forwards Claude task progress summaries for subagent updates", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 6).pipe(
-        Stream.runCollect,
-        Effect.forkChild,
-      );
-
-      yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        runtimeMode: "full-access",
-      });
-
-      harness.query.emit({
-        type: "system",
-        subtype: "task_progress",
-        task_id: "task-subagent-1",
-        description: "Running background teammate",
-        summary: "Code reviewer checked the migration edge cases.",
-        usage: {
-          total_tokens: 123,
-          tool_uses: 4,
-          duration_ms: 987,
-        },
-        session_id: "sdk-session-task-summary",
-        uuid: "task-progress-1",
-      } as unknown as SDKMessage);
-
-      const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
-      const progressEvent = runtimeEvents.find((event) => event.type === "task.progress");
-      assert.equal(progressEvent?.type, "task.progress");
-      if (progressEvent?.type === "task.progress") {
-        assert.equal(
-          progressEvent.payload.summary,
-          "Code reviewer checked the migration edge cases.",
-        );
-        assert.equal(progressEvent.payload.description, "Running background teammate");
-      }
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
-
   it.effect(
-    "suppresses thinking_tokens/task_updated telemetry and de-dupes each unknown Claude subtype once",
+    "keeps Claude bookkeeping, early retries and unknown subtypes out of the transcript",
     () => {
       const harness = makeHarness();
       return Effect.gen(function* () {
@@ -5282,7 +7758,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           runtimeMode: "full-access",
         });
 
-        // High-frequency reasoning telemetry — must never reach the timeline.
         for (let i = 0; i < 3; i += 1) {
           harness.query.emit({
             type: "system",
@@ -5294,7 +7769,14 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           } as unknown as SDKMessage);
         }
 
-        // Incremental task patches we intentionally drop — must not warn either.
+        harness.query.emit({
+          type: "system",
+          subtype: "commands_changed",
+          commands: [{ name: "review", description: "Review changes", argumentHint: "" }],
+          session_id: "sdk-session-commands",
+          uuid: "00000000-0000-4000-8000-000000000001",
+        } as SDKMessage);
+
         for (let i = 0; i < 3; i += 1) {
           harness.query.emit({
             type: "system",
@@ -5304,8 +7786,87 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           } as unknown as SDKMessage);
         }
 
-        // Two distinct unknown subtypes, each emitted twice — each must surface
-        // exactly one warning (per-kind de-dup), so two warnings in total.
+        for (const attempt of [1, 2, 3]) {
+          harness.query.emit({
+            type: "system",
+            subtype: "api_retry",
+            attempt,
+            max_retries: 3,
+            retry_delay_ms: 1500,
+            error_status: 503,
+            error: "overloaded",
+            session_id: "sdk-session-retry",
+            uuid: `retry-${attempt}`,
+          } as SDKMessage);
+        }
+        harness.query.emit({
+          type: "system",
+          subtype: "api_retry",
+          attempt: 1,
+          max_retries: 10,
+          retry_delay_ms: 1500,
+          error_status: 429,
+          error: "rate_limit",
+          session_id: "sdk-session-retry",
+          uuid: "retry-rate-limit",
+        } as unknown as SDKMessage);
+
+        for (const [index, line] of [
+          { level: "info", content: "Checking hooks" },
+          { level: "notice", content: "Stop says: all good" },
+          { level: "warning", content: "PostToolUse hook flagged lint errors" },
+          { level: "notice", content: "Stop says: tests still fail", prevent_continuation: true },
+        ].entries()) {
+          harness.query.emit({
+            type: "system",
+            subtype: "informational",
+            ...line,
+            session_id: "sdk-session-informational",
+            uuid: `informational-${index}`,
+          } as unknown as SDKMessage);
+        }
+
+        for (const subtype of ["notification", "memory_recall", "ui_state", "turn_duration"]) {
+          harness.query.emit({
+            type: "system",
+            subtype,
+            text: "toast",
+            session_id: `sdk-session-${subtype}`,
+            uuid: `${subtype}-quiet`,
+          } as unknown as SDKMessage);
+        }
+
+        harness.query.emit({
+          type: "system",
+          subtype: "mirror_error",
+          error: "SessionStore append failed",
+          key: { projectKey: "test", sessionId: "sdk-session-mirror" },
+          session_id: "sdk-session-mirror",
+          uuid: "00000000-0000-4000-8000-000000000002",
+        } satisfies SDKMessage);
+        for (const subtype of [
+          "instruction_size_warning",
+          "session_writes_lost",
+          "file_attachments_missing",
+        ]) {
+          harness.query.emit({
+            type: "system",
+            subtype,
+            session_id: "sdk-session-mirror",
+            uuid: `${subtype}-warning`,
+          } as unknown as SDKMessage);
+        }
+
+        harness.query.emit({
+          type: "system",
+          subtype: "model_refusal_no_fallback",
+          original_model: "claude-fable-5-2",
+          request_id: null,
+          content: "The model declined this request.",
+          session_id: "sdk-session-refusal",
+          uuid: "refusal-no-fallback",
+        } as unknown as SDKMessage);
+
         for (const subtype of ["future_unknown_subtype", "another_unknown_subtype"]) {
           for (let i = 0; i < 2; i += 1) {
             harness.query.emit({
@@ -5317,7 +7878,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           }
         }
 
-        // Sentinel that produces a real event so the collector terminates.
         harness.query.emit({
           type: "system",
           subtype: "task_progress",
@@ -5333,23 +7893,17 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           event.type === "runtime.warning" ? [event.payload.message] : [],
         );
 
-        assert.equal(warningMessages.length, 2);
-        assert.equal(
-          warningMessages.some((message) => message.includes("thinking_tokens")),
-          false,
-        );
-        assert.equal(
-          warningMessages.some((message) => message.includes("task_updated")),
-          false,
-        );
-        assert.equal(
-          warningMessages.some((message) => message.includes("future_unknown_subtype")),
-          true,
-        );
-        assert.equal(
-          warningMessages.some((message) => message.includes("another_unknown_subtype")),
-          true,
-        );
+        assert.deepEqual(warningMessages, [
+          "Claude API error (HTTP 503), retrying.",
+          "Claude API error (rate limited), retrying.",
+          "PostToolUse hook flagged lint errors",
+          "Stop says: tests still fail",
+          "Claude could not sync part of this session's transcript.",
+          "Some Claude instructions exceeded the size limit.",
+          "Claude reported that some session data could not be saved.",
+          "Claude reported that some file attachments are missing.",
+          "The model declined this request.",
+        ]);
       }).pipe(
         Effect.provideService(Random.Random, makeDeterministicRandomService()),
         Effect.provide(harness.layer),
@@ -5379,38 +7933,32 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         attachments: [],
       });
 
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-todo-start",
-        uuid: "stream-todo-start",
-        parent_tool_use_id: null,
-        event: {
-          type: "content_block_start",
-          index: 0,
-          content_block: {
-            type: "tool_use",
-            id: "tool-todo-1",
-            name: "TodoWrite",
-            input: {
-              todos: [
-                {
-                  content: "Inspect files",
-                  activeForm: "Inspecting files",
-                  status: "in_progress",
-                },
-                {
-                  content: "Patch UI",
-                  status: "pending",
-                },
-                {
-                  content: "Run checks",
-                  status: "completed",
-                },
-              ],
-            },
+      emitStreamEvent(harness.query, "sdk-session-todo-start", "stream-todo-start", {
+        type: "content_block_start",
+        index: 0,
+        content_block: {
+          type: "tool_use",
+          id: "tool-todo-1",
+          name: "TodoWrite",
+          input: {
+            todos: [
+              {
+                content: "Inspect files",
+                activeForm: "Inspecting files",
+                status: "in_progress",
+              },
+              {
+                content: "Patch UI",
+                status: "pending",
+              },
+              {
+                content: "Run checks",
+                status: "completed",
+              },
+            ],
           },
         },
-      } as unknown as SDKMessage);
+      });
 
       const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
       const taskEvent = runtimeEvents.find((event) => event.type === "turn.tasks.updated");
@@ -5450,38 +7998,26 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         attachments: [],
       });
 
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-todo-delta",
-        uuid: "stream-todo-delta-start",
-        parent_tool_use_id: null,
-        event: {
-          type: "content_block_start",
-          index: 0,
-          content_block: {
-            type: "tool_use",
-            id: "tool-todo-delta-1",
-            name: "TodoWrite",
-            input: {},
-          },
+      emitStreamEvent(harness.query, "sdk-session-todo-delta", "stream-todo-delta-start", {
+        type: "content_block_start",
+        index: 0,
+        content_block: {
+          type: "tool_use",
+          id: "tool-todo-delta-1",
+          name: "TodoWrite",
+          input: {},
         },
-      } as unknown as SDKMessage);
+      });
 
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-todo-delta",
-        uuid: "stream-todo-delta-update",
-        parent_tool_use_id: null,
-        event: {
-          type: "content_block_delta",
-          index: 0,
-          delta: {
-            type: "input_json_delta",
-            partial_json:
-              '{"todos":[{"content":"Inspect files","status":"pending"},{"content":"Patch UI","activeForm":"Patching UI","status":"in_progress"}]}',
-          },
+      emitStreamEvent(harness.query, "sdk-session-todo-delta", "stream-todo-delta-update", {
+        type: "content_block_delta",
+        index: 0,
+        delta: {
+          type: "input_json_delta",
+          partial_json:
+            '{"todos":[{"content":"Inspect files","status":"pending"},{"content":"Patch UI","activeForm":"Patching UI","status":"in_progress"}]}',
         },
-      } as unknown as SDKMessage);
+      });
 
       const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
       const taskEvent = runtimeEvents.findLast((event) => event.type === "turn.tasks.updated");
@@ -5520,26 +8056,20 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         attachments: [],
       });
 
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-task-create",
-        uuid: "stream-task-create",
-        parent_tool_use_id: null,
-        event: {
-          type: "content_block_start",
-          index: 0,
-          content_block: {
-            type: "tool_use",
-            id: "tool-task-create-1",
-            name: "TaskCreate",
-            input: {
-              subject: "Inspect files",
-              description: "Find the relevant files",
-              activeForm: "Inspecting files",
-            },
+      emitStreamEvent(harness.query, "sdk-session-task-create", "stream-task-create", {
+        type: "content_block_start",
+        index: 0,
+        content_block: {
+          type: "tool_use",
+          id: "tool-task-create-1",
+          name: "TaskCreate",
+          input: {
+            subject: "Inspect files",
+            description: "Find the relevant files",
+            activeForm: "Inspecting files",
           },
         },
-      } as unknown as SDKMessage);
+      });
 
       harness.query.emit({
         type: "user",
@@ -5561,25 +8091,19 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         },
       } as unknown as SDKMessage);
 
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-task-update",
-        uuid: "stream-task-update",
-        parent_tool_use_id: null,
-        event: {
-          type: "content_block_start",
-          index: 1,
-          content_block: {
-            type: "tool_use",
-            id: "tool-task-update-1",
-            name: "TaskUpdate",
-            input: {
-              task_id: "task-1",
-              status: "in_progress",
-            },
+      emitStreamEvent(harness.query, "sdk-session-task-update", "stream-task-update", {
+        type: "content_block_start",
+        index: 1,
+        content_block: {
+          type: "tool_use",
+          id: "tool-task-update-1",
+          name: "TaskUpdate",
+          input: {
+            task_id: "task-1",
+            status: "in_progress",
           },
         },
-      } as unknown as SDKMessage);
+      });
 
       harness.query.emit({
         type: "user",
@@ -5625,6 +8149,119 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     );
   });
 
+  it.effect("shows accepted synara_update_plan calls as the shared turn plan", () => {
+    const harness = makeHarness();
+    const emitPlanCall = (
+      toolUseId: string,
+      index: number,
+      items: ReadonlyArray<{ content: string; status: string }>,
+      result: { isError: boolean },
+    ) => {
+      emitStreamEvent(harness.query, "sdk-session-update-plan", `stream-${toolUseId}`, {
+        type: "content_block_start",
+        index,
+        content_block: {
+          type: "tool_use",
+          id: toolUseId,
+          name: "mcp__synara__synara_update_plan",
+          input: { items },
+        },
+      });
+      harness.query.emit({
+        type: "user",
+        session_id: "sdk-session-update-plan",
+        uuid: `user-${toolUseId}`,
+        parent_tool_use_id: null,
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: toolUseId,
+              content: result.isError ? "Refused" : "Plan shown",
+              ...(result.isError ? { is_error: true } : {}),
+            },
+          ],
+        },
+      } as unknown as SDKMessage);
+    };
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const eventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.filter(
+          (event) =>
+            event.type === "turn.tasks.updated" ||
+            (event.type === "item.started" && event.itemId === "tool-plan-1"),
+        ),
+        Stream.take(4),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+
+      const session = yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "full-access",
+      });
+      yield* adapter.sendTurn({
+        threadId: session.threadId,
+        input: "fix the bug",
+        attachments: [],
+      });
+
+      emitPlanCall(
+        "tool-plan-1",
+        0,
+        [
+          { content: "Find the cause", status: "in_progress" },
+          { content: "Fix it", status: "pending" },
+        ],
+        { isError: false },
+      );
+      emitPlanCall("tool-plan-2", 1, [{ content: "Refused step", status: "pending" }], {
+        isError: true,
+      });
+      emitPlanCall(
+        "tool-plan-3",
+        2,
+        [
+          { content: "Find the cause", status: "completed" },
+          { content: "Fix it", status: "in_progress" },
+        ],
+        { isError: false },
+      );
+      emitSuccessResult(harness.query, "sdk-session-update-plan", "result-update-plan", {
+        input_tokens: 1,
+        output_tokens: 1,
+      });
+
+      const events = Array.from(yield* Fiber.join(eventsFiber));
+      const started = events.find((event) => event.type === "item.started");
+      assert.equal(started?.type === "item.started" ? started.payload.itemType : undefined, "plan");
+      const taskEvents = events.filter((event) => event.type === "turn.tasks.updated");
+      assert.deepEqual(
+        taskEvents.map((event) => event.payload.tasks),
+        [
+          [
+            { task: "Find the cause", status: "inProgress" },
+            { task: "Fix it", status: "pending" },
+          ],
+          [
+            { task: "Find the cause", status: "completed" },
+            { task: "Fix it", status: "inProgress" },
+          ],
+          [
+            { task: "Find the cause", status: "completed" },
+            { task: "Fix it", status: "completed" },
+          ],
+        ],
+      );
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
   it.effect("rebuilds Claude tasks from TaskList and refreshes them from TaskGet", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
@@ -5647,22 +8284,16 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         attachments: [],
       });
 
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-task-list",
-        uuid: "stream-task-list",
-        parent_tool_use_id: null,
-        event: {
-          type: "content_block_start",
-          index: 0,
-          content_block: {
-            type: "tool_use",
-            id: "tool-task-list-1",
-            name: "TaskList",
-            input: {},
-          },
+      emitStreamEvent(harness.query, "sdk-session-task-list", "stream-task-list", {
+        type: "content_block_start",
+        index: 0,
+        content_block: {
+          type: "tool_use",
+          id: "tool-task-list-1",
+          name: "TaskList",
+          input: {},
         },
-      } as unknown as SDKMessage);
+      });
 
       harness.query.emit({
         type: "user",
@@ -5701,22 +8332,16 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         },
       } as unknown as SDKMessage);
 
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-task-get",
-        uuid: "stream-task-get",
-        parent_tool_use_id: null,
-        event: {
-          type: "content_block_start",
-          index: 1,
-          content_block: {
-            type: "tool_use",
-            id: "tool-task-get-1",
-            name: "TaskGet",
-            input: { id: "task-2" },
-          },
+      emitStreamEvent(harness.query, "sdk-session-task-get", "stream-task-get", {
+        type: "content_block_start",
+        index: 1,
+        content_block: {
+          type: "tool_use",
+          id: "tool-task-get-1",
+          name: "TaskGet",
+          input: { id: "task-2" },
         },
-      } as unknown as SDKMessage);
+      });
 
       harness.query.emit({
         type: "user",
@@ -5871,25 +8496,19 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       });
       assert.equal("trackedTasks" in (turn.resumeCursor as Record<string, unknown>), false);
 
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-new-task-group",
-        uuid: "stream-new-task-create",
-        parent_tool_use_id: null,
-        event: {
-          type: "content_block_start",
-          index: 0,
-          content_block: {
-            type: "tool_use",
-            id: "tool-new-task-create",
-            name: "TaskCreate",
-            input: {
-              subject: "New work",
-              description: "Handle the new request",
-            },
+      emitStreamEvent(harness.query, "sdk-session-new-task-group", "stream-new-task-create", {
+        type: "content_block_start",
+        index: 0,
+        content_block: {
+          type: "tool_use",
+          id: "tool-new-task-create",
+          name: "TaskCreate",
+          input: {
+            subject: "New work",
+            description: "Handle the new request",
           },
         },
-      } as unknown as SDKMessage);
+      });
 
       harness.query.emit({
         type: "user",
@@ -5940,6 +8559,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         subtype: "task_progress",
         task_id: "task-usage-1",
         description: "Thinking through the patch",
+        summary: "Code reviewer checked the migration edge cases.",
         usage: {
           total_tokens: 321,
           tool_uses: 2,
@@ -5958,13 +8578,19 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           usage: {
             usedTokens: 321,
             lastUsedTokens: 321,
-            maxTokens: 200_000,
+            maxTokens: 1_000_000,
             toolUses: 2,
             durationMs: 654,
           },
         });
       }
       assert.equal(progressEvent?.type, "task.progress");
+      if (progressEvent?.type === "task.progress") {
+        assert.equal(
+          progressEvent.payload.summary,
+          "Code reviewer checked the migration edge cases.",
+        );
+      }
       if (usageEvent && progressEvent) {
         assert.notStrictEqual(usageEvent.eventId, progressEvent.eventId);
       }
@@ -6027,11 +8653,17 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       if (usageEvent?.type === "thread.token-usage.updated") {
         assert.deepEqual(usageEvent.payload, {
           usage: {
+            tokenAccountingVersion: 1,
             usedTokens: 24542,
             lastUsedTokens: 24542,
             inputTokens: 23863,
+            cacheReadInputTokens: 21144,
+            lastCacheReadInputTokens: 21144,
+            cacheWriteInputTokens: 2715,
+            lastCacheWriteInputTokens: 2715,
             outputTokens: 679,
-            maxTokens: 200000,
+            maxTokens: 1_000_000,
+            totalProcessedTokens: 24542,
           },
         });
       }
@@ -6055,6 +8687,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         threadId: THREAD_ID,
         provider: "claudeAgent",
         runtimeMode: "full-access",
+        modelSelection: { provider: "claudeAgent", model: "claude-opus-4-6" },
       });
 
       yield* adapter.sendTurn({
@@ -6091,6 +8724,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       if (usageEvent?.type === "thread.token-usage.updated") {
         assert.deepEqual(usageEvent.payload, {
           usage: {
+            tokenAccountingVersion: 1,
             usedTokens: 200000,
             lastUsedTokens: 200000,
             totalProcessedTokens: 535000,
@@ -6120,6 +8754,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           threadId: THREAD_ID,
           provider: "claudeAgent",
           runtimeMode: "full-access",
+          modelSelection: { provider: "claudeAgent", model: "claude-opus-4-6" },
         });
 
         yield* adapter.sendTurn({
@@ -6171,6 +8806,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         if (finalUsageEvent?.type === "thread.token-usage.updated") {
           assert.deepEqual(finalUsageEvent.payload, {
             usage: {
+              tokenAccountingVersion: 1,
               usedTokens: 190000,
               lastUsedTokens: 190000,
               totalProcessedTokens: 535000,
@@ -6184,162 +8820,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       );
     },
   );
-
-  it.effect("does not let stale result metadata shrink a known Claude model capacity", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 9).pipe(
-        Stream.runCollect,
-        Effect.forkChild,
-      );
-
-      yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        runtimeMode: "full-access",
-      });
-
-      yield* adapter.sendTurn({
-        threadId: THREAD_ID,
-        input: "hello",
-        attachments: [],
-      });
-
-      harness.query.emit({
-        type: "system",
-        subtype: "task_progress",
-        task_id: "task-usage-window-shrinks",
-        description: "Thinking through the patch",
-        usage: {
-          total_tokens: 190000,
-        },
-        session_id: "sdk-session-task-usage-window-shrinks",
-        uuid: "task-usage-window-shrinks",
-      } as unknown as SDKMessage);
-
-      harness.query.emit({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        duration_ms: 1234,
-        duration_api_ms: 1200,
-        num_turns: 1,
-        result: "done",
-        stop_reason: "end_turn",
-        session_id: "sdk-session-result-usage-window-shrinks",
-        usage: {
-          total_tokens: 535000,
-        },
-        modelUsage: {
-          "claude-opus-4-6": {
-            contextWindow: 128000,
-            maxOutputTokens: 64000,
-          },
-        },
-      } as unknown as SDKMessage);
-      harness.query.finish();
-
-      const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
-      const usageEvents = runtimeEvents.filter(
-        (event) => event.type === "thread.token-usage.updated",
-      );
-      const finalUsageEvent = usageEvents.at(-1);
-      assert.equal(finalUsageEvent?.type, "thread.token-usage.updated");
-      if (finalUsageEvent?.type === "thread.token-usage.updated") {
-        assert.deepEqual(finalUsageEvent.payload, {
-          usage: {
-            usedTokens: 190000,
-            lastUsedTokens: 190000,
-            totalProcessedTokens: 535000,
-            maxTokens: 200000,
-          },
-        });
-      }
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
-
-  it.effect("ignores malformed Claude model usage context windows", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 9).pipe(
-        Stream.runCollect,
-        Effect.forkChild,
-      );
-
-      yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        runtimeMode: "full-access",
-      });
-
-      yield* adapter.sendTurn({
-        threadId: THREAD_ID,
-        input: "hello",
-        attachments: [],
-      });
-
-      harness.query.emit({
-        type: "system",
-        subtype: "task_progress",
-        task_id: "task-usage-model-usage-invalid",
-        description: "Thinking through the patch",
-        usage: {
-          total_tokens: 190000,
-        },
-        session_id: "sdk-session-task-usage-model-usage-invalid",
-        uuid: "task-usage-model-usage-invalid",
-      } as unknown as SDKMessage);
-
-      harness.query.emit({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        duration_ms: 1234,
-        duration_api_ms: 1200,
-        num_turns: 1,
-        result: "done",
-        stop_reason: "end_turn",
-        session_id: "sdk-session-result-model-usage-invalid",
-        usage: {
-          total_tokens: 535000,
-        },
-        modelUsage: {
-          "claude-opus-4-6": {
-            contextWindow: Number.NaN,
-            maxOutputTokens: 64000,
-          },
-        },
-      } as unknown as SDKMessage);
-      harness.query.finish();
-
-      const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
-      const usageEvents = runtimeEvents.filter(
-        (event) => event.type === "thread.token-usage.updated",
-      );
-      const finalUsageEvent = usageEvents.at(-1);
-      assert.equal(finalUsageEvent?.type, "thread.token-usage.updated");
-      if (finalUsageEvent?.type === "thread.token-usage.updated") {
-        assert.deepEqual(finalUsageEvent.payload, {
-          usage: {
-            usedTokens: 190000,
-            lastUsedTokens: 190000,
-            maxTokens: 200_000,
-            totalProcessedTokens: 535000,
-          },
-        });
-      }
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
 
   it.effect(
     "emits completion only after turn result when assistant frames arrive before deltas",
@@ -6378,29 +8858,16 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           },
         } as unknown as SDKMessage);
 
-        harness.query.emit({
-          type: "stream_event",
-          session_id: "sdk-session-early-assistant",
-          uuid: "stream-early",
-          parent_tool_use_id: null,
-          event: {
-            type: "content_block_delta",
-            index: 0,
-            delta: {
-              type: "text_delta",
-              text: "Late text",
-            },
+        emitStreamEvent(harness.query, "sdk-session-early-assistant", "stream-early", {
+          type: "content_block_delta",
+          index: 0,
+          delta: {
+            type: "text_delta",
+            text: "Late text",
           },
-        } as unknown as SDKMessage);
+        });
 
-        harness.query.emit({
-          type: "result",
-          subtype: "success",
-          is_error: false,
-          errors: [],
-          session_id: "sdk-session-early-assistant",
-          uuid: "result-early",
-        } as unknown as SDKMessage);
+        emitSuccessResult(harness.query, "sdk-session-early-assistant", "result-early");
 
         const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
         assert.deepEqual(
@@ -6456,96 +8923,53 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         attachments: [],
       });
 
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-reused-text-index",
-        uuid: "stream-reused-start-1",
-        parent_tool_use_id: null,
-        event: {
-          type: "content_block_start",
-          index: 0,
-          content_block: {
-            type: "text",
-            text: "",
-          },
+      emitStreamEvent(harness.query, "sdk-session-reused-text-index", "stream-reused-start-1", {
+        type: "content_block_start",
+        index: 0,
+        content_block: {
+          type: "text",
+          text: "",
         },
-      } as unknown as SDKMessage);
+      });
 
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-reused-text-index",
-        uuid: "stream-reused-delta-1",
-        parent_tool_use_id: null,
-        event: {
-          type: "content_block_delta",
-          index: 0,
-          delta: {
-            type: "text_delta",
-            text: "First",
-          },
+      emitStreamEvent(harness.query, "sdk-session-reused-text-index", "stream-reused-delta-1", {
+        type: "content_block_delta",
+        index: 0,
+        delta: {
+          type: "text_delta",
+          text: "First",
         },
-      } as unknown as SDKMessage);
+      });
 
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-reused-text-index",
-        uuid: "stream-reused-stop-1",
-        parent_tool_use_id: null,
-        event: {
-          type: "content_block_stop",
-          index: 0,
+      emitStreamEvent(harness.query, "sdk-session-reused-text-index", "stream-reused-stop-1", {
+        type: "content_block_stop",
+        index: 0,
+      });
+
+      emitStreamEvent(harness.query, "sdk-session-reused-text-index", "stream-reused-start-2", {
+        type: "content_block_start",
+        index: 0,
+        content_block: {
+          type: "text",
+          text: "",
         },
-      } as unknown as SDKMessage);
+      });
 
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-reused-text-index",
-        uuid: "stream-reused-start-2",
-        parent_tool_use_id: null,
-        event: {
-          type: "content_block_start",
-          index: 0,
-          content_block: {
-            type: "text",
-            text: "",
-          },
+      emitStreamEvent(harness.query, "sdk-session-reused-text-index", "stream-reused-delta-2", {
+        type: "content_block_delta",
+        index: 0,
+        delta: {
+          type: "text_delta",
+          text: "Second",
         },
-      } as unknown as SDKMessage);
+      });
 
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-reused-text-index",
-        uuid: "stream-reused-delta-2",
-        parent_tool_use_id: null,
-        event: {
-          type: "content_block_delta",
-          index: 0,
-          delta: {
-            type: "text_delta",
-            text: "Second",
-          },
-        },
-      } as unknown as SDKMessage);
+      emitStreamEvent(harness.query, "sdk-session-reused-text-index", "stream-reused-stop-2", {
+        type: "content_block_stop",
+        index: 0,
+      });
 
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-reused-text-index",
-        uuid: "stream-reused-stop-2",
-        parent_tool_use_id: null,
-        event: {
-          type: "content_block_stop",
-          index: 0,
-        },
-      } as unknown as SDKMessage);
-
-      harness.query.emit({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        errors: [],
-        session_id: "sdk-session-reused-text-index",
-        uuid: "result-reused-text-index",
-      } as unknown as SDKMessage);
+      emitSuccessResult(harness.query, "sdk-session-reused-text-index", "result-reused-text-index");
 
       const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
       assert.deepEqual(
@@ -6633,14 +9057,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         },
       } as unknown as SDKMessage);
 
-      harness.query.emit({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        errors: [],
-        session_id: "sdk-session-fallback-text",
-        uuid: "result-fallback",
-      } as unknown as SDKMessage);
+      emitSuccessResult(harness.query, "sdk-session-fallback-text", "result-fallback");
 
       const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
       assert.deepEqual(
@@ -6663,228 +9080,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         assert.equal(deltaEvent.payload.delta, "Fallback hello");
         assert.equal(String(deltaEvent.turnId), String(turn.turnId));
       }
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
-
-  it.effect("segments Claude assistant text blocks around tool calls", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 13).pipe(
-        Stream.runCollect,
-        Effect.forkChild,
-      );
-
-      const session = yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        runtimeMode: "full-access",
-      });
-
-      yield* adapter.sendTurn({
-        threadId: session.threadId,
-        input: "hello",
-        attachments: [],
-      });
-
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-interleaved",
-        uuid: "stream-text-1-start",
-        parent_tool_use_id: null,
-        event: {
-          type: "content_block_start",
-          index: 0,
-          content_block: {
-            type: "text",
-            text: "",
-          },
-        },
-      } as unknown as SDKMessage);
-
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-interleaved",
-        uuid: "stream-text-1-delta",
-        parent_tool_use_id: null,
-        event: {
-          type: "content_block_delta",
-          index: 0,
-          delta: {
-            type: "text_delta",
-            text: "First message.",
-          },
-        },
-      } as unknown as SDKMessage);
-
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-interleaved",
-        uuid: "stream-text-1-stop",
-        parent_tool_use_id: null,
-        event: {
-          type: "content_block_stop",
-          index: 0,
-        },
-      } as unknown as SDKMessage);
-
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-interleaved",
-        uuid: "stream-tool-start",
-        parent_tool_use_id: null,
-        event: {
-          type: "content_block_start",
-          index: 1,
-          content_block: {
-            type: "tool_use",
-            id: "tool-interleaved-1",
-            name: "Grep",
-            input: {
-              pattern: "assistant",
-              path: "src",
-            },
-          },
-        },
-      } as unknown as SDKMessage);
-
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-interleaved",
-        uuid: "stream-tool-stop",
-        parent_tool_use_id: null,
-        event: {
-          type: "content_block_stop",
-          index: 1,
-        },
-      } as unknown as SDKMessage);
-
-      harness.query.emit({
-        type: "user",
-        session_id: "sdk-session-interleaved",
-        uuid: "user-tool-result-interleaved",
-        parent_tool_use_id: null,
-        message: {
-          role: "user",
-          content: [
-            {
-              type: "tool_result",
-              tool_use_id: "tool-interleaved-1",
-              content: "src/example.ts:1:assistant",
-            },
-          ],
-        },
-      } as unknown as SDKMessage);
-
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-interleaved",
-        uuid: "stream-text-2-start",
-        parent_tool_use_id: null,
-        event: {
-          type: "content_block_start",
-          index: 2,
-          content_block: {
-            type: "text",
-            text: "",
-          },
-        },
-      } as unknown as SDKMessage);
-
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-interleaved",
-        uuid: "stream-text-2-delta",
-        parent_tool_use_id: null,
-        event: {
-          type: "content_block_delta",
-          index: 2,
-          delta: {
-            type: "text_delta",
-            text: "Second message.",
-          },
-        },
-      } as unknown as SDKMessage);
-
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-interleaved",
-        uuid: "stream-text-2-stop",
-        parent_tool_use_id: null,
-        event: {
-          type: "content_block_stop",
-          index: 2,
-        },
-      } as unknown as SDKMessage);
-
-      harness.query.emit({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        errors: [],
-        session_id: "sdk-session-interleaved",
-        uuid: "result-interleaved",
-      } as unknown as SDKMessage);
-
-      const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
-      assert.deepEqual(
-        runtimeEvents.map((event) => event.type),
-        [
-          "session.started",
-          "session.configured",
-          "session.state.changed",
-          "turn.started",
-          "thread.started",
-          "content.delta",
-          "item.completed",
-          "item.started",
-          "item.updated",
-          "item.completed",
-          "content.delta",
-          "item.completed",
-          "turn.completed",
-        ],
-      );
-
-      const assistantTextDeltas = runtimeEvents.filter(
-        (event) => event.type === "content.delta" && event.payload.streamKind === "assistant_text",
-      );
-      assert.equal(assistantTextDeltas.length, 2);
-      if (assistantTextDeltas.length !== 2) {
-        return;
-      }
-      const [firstAssistantDelta, secondAssistantDelta] = assistantTextDeltas;
-      if (!firstAssistantDelta || !secondAssistantDelta) {
-        return;
-      }
-      assert.notEqual(String(firstAssistantDelta.itemId), String(secondAssistantDelta.itemId));
-
-      const firstAssistantCompletedIndex = runtimeEvents.findIndex(
-        (event) =>
-          event.type === "item.completed" &&
-          event.payload.itemType === "assistant_message" &&
-          String(event.itemId) === String(firstAssistantDelta.itemId),
-      );
-      const toolStartedIndex = runtimeEvents.findIndex((event) => event.type === "item.started");
-      const secondAssistantDeltaIndex = runtimeEvents.findIndex(
-        (event) =>
-          event.type === "content.delta" &&
-          event.payload.streamKind === "assistant_text" &&
-          String(event.itemId) === String(secondAssistantDelta.itemId),
-      );
-
-      assert.equal(
-        firstAssistantCompletedIndex >= 0 &&
-          toolStartedIndex >= 0 &&
-          secondAssistantDeltaIndex >= 0 &&
-          firstAssistantCompletedIndex < toolStartedIndex &&
-          toolStartedIndex < secondAssistantDeltaIndex,
-        true,
-      );
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
@@ -6915,27 +9110,14 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       });
       assert.equal(turn.threadId, THREAD_ID);
 
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-thread-real",
-        uuid: "stream-thread-real",
-        parent_tool_use_id: null,
-        event: {
-          type: "message_start",
-          message: {
-            id: "msg-thread-real",
-          },
+      emitStreamEvent(harness.query, "sdk-thread-real", "stream-thread-real", {
+        type: "message_start",
+        message: {
+          id: "msg-thread-real",
         },
-      } as unknown as SDKMessage);
+      });
 
-      harness.query.emit({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        errors: [],
-        session_id: "sdk-thread-real",
-        uuid: "result-thread-real",
-      } as unknown as SDKMessage);
+      emitSuccessResult(harness.query, "sdk-thread-real", "result-thread-real");
 
       const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
       assert.deepEqual(
@@ -6989,18 +9171,12 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       });
       yield* Stream.take(adapter.streamEvents, 1).pipe(Stream.runDrain);
 
-      harness.query.emit({
-        type: "stream_event",
-        session_id: "sdk-session-approval-1",
-        uuid: "stream-approval-thread",
-        parent_tool_use_id: null,
-        event: {
-          type: "message_start",
-          message: {
-            id: "msg-approval-thread",
-          },
+      emitStreamEvent(harness.query, "sdk-session-approval-1", "stream-approval-thread", {
+        type: "message_start",
+        message: {
+          id: "msg-approval-thread",
         },
-      } as unknown as SDKMessage);
+      });
 
       const threadStarted = yield* Stream.runHead(adapter.streamEvents);
       assert.equal(threadStarted._tag, "Some");
@@ -7124,6 +9300,163 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     );
   });
 
+  it.effect.each(["mcp__docs__search", "image_edit"])(
+    "keeps later command prompts supervised after always allowing %s for the session",
+    (toolName) => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: "claudeAgent",
+          runtimeMode: "approval-required",
+        });
+
+        yield* Stream.take(adapter.streamEvents, 3).pipe(Stream.runDrain);
+
+        const canUseTool = harness.getLastCreateQueryInput()?.options.canUseTool;
+        assert.equal(typeof canUseTool, "function");
+        if (!canUseTool) {
+          return;
+        }
+
+        const toolSuggestions: PermissionUpdate[] = [
+          {
+            type: "addRules",
+            rules: [{ toolName }],
+            behavior: "allow",
+            destination: "session",
+          },
+        ];
+        const toolPermissionPromise = canUseTool(
+          toolName,
+          { query: "release notes" },
+          {
+            signal: new AbortController().signal,
+            suggestions: toolSuggestions,
+            toolUseID: "tool-use-mcp-1",
+            requestId: "request-tool-use-mcp-1",
+          },
+        );
+        const toolRequested = yield* Stream.runHead(adapter.streamEvents);
+        if (toolRequested._tag !== "Some" || toolRequested.value.type !== "request.opened") {
+          assert.fail("expected the MCP tool approval to open");
+          return;
+        }
+        assert.equal(toolRequested.value.payload.requestType, "tool_approval");
+
+        yield* adapter.respondToRequest(
+          session.threadId,
+          ApprovalRequestId.makeUnsafe(String(toolRequested.value.requestId)),
+          "acceptForSession",
+        );
+        yield* Stream.runHead(adapter.streamEvents);
+        const toolPermissionResult = (yield* Effect.promise(
+          () => toolPermissionPromise,
+        )) as PermissionResult & { readonly updatedPermissions?: unknown };
+        assert.equal(toolPermissionResult.behavior, "allow");
+        assert.deepEqual(toolPermissionResult.updatedPermissions, toolSuggestions);
+
+        const bashPermissionPromise = canUseTool(
+          "Bash",
+          { command: "rm -rf build" },
+          {
+            signal: new AbortController().signal,
+            toolUseID: "tool-use-bash-1",
+            requestId: "request-tool-use-bash-1",
+          },
+        );
+        const bashRequested = yield* Effect.raceFirst(
+          Stream.runHead(adapter.streamEvents),
+          Effect.promise(() => bashPermissionPromise).pipe(
+            Effect.flatMap(() =>
+              Effect.sync(() => assert.fail("Bash ran without an approval prompt")),
+            ),
+          ),
+        );
+        if (bashRequested._tag !== "Some" || bashRequested.value.type !== "request.opened") {
+          assert.fail("expected the Bash command to still require approval");
+          return;
+        }
+        assert.equal(bashRequested.value.payload.requestType, "command_execution_approval");
+
+        yield* adapter.respondToRequest(
+          session.threadId,
+          ApprovalRequestId.makeUnsafe(String(bashRequested.value.requestId)),
+          "decline",
+        );
+        yield* Stream.runHead(adapter.streamEvents);
+        const bashPermissionResult = yield* Effect.promise(() => bashPermissionPromise);
+        assert.equal((bashPermissionResult as PermissionResult).behavior, "deny");
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.effect("always allows later requests after a command is allowed for the session", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+
+      const session = yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "approval-required",
+      });
+
+      yield* Stream.take(adapter.streamEvents, 3).pipe(Stream.runDrain);
+
+      const canUseTool = harness.getLastCreateQueryInput()?.options.canUseTool;
+      assert.equal(typeof canUseTool, "function");
+      if (!canUseTool) {
+        return;
+      }
+
+      const firstPermissionPromise = canUseTool(
+        "Bash",
+        { command: "pwd" },
+        {
+          signal: new AbortController().signal,
+          toolUseID: "tool-use-bash-1",
+          requestId: "request-tool-use-bash-1",
+        },
+      );
+      const firstRequested = yield* Stream.runHead(adapter.streamEvents);
+      if (firstRequested._tag !== "Some" || firstRequested.value.type !== "request.opened") {
+        assert.fail("expected the first Bash command to require approval");
+        return;
+      }
+
+      yield* adapter.respondToRequest(
+        session.threadId,
+        ApprovalRequestId.makeUnsafe(String(firstRequested.value.requestId)),
+        "acceptForSession",
+      );
+      yield* Stream.runHead(adapter.streamEvents);
+      const firstPermissionResult = yield* Effect.promise(() => firstPermissionPromise);
+      assert.equal((firstPermissionResult as PermissionResult).behavior, "allow");
+
+      const secondPermissionResult = yield* Effect.promise(() =>
+        canUseTool(
+          "Edit",
+          { file_path: "src/index.ts", old_string: "a", new_string: "b" },
+          {
+            signal: new AbortController().signal,
+            toolUseID: "tool-use-edit-1",
+            requestId: "request-tool-use-edit-1",
+          },
+        ),
+      );
+      assert.equal((secondPermissionResult as PermissionResult).behavior, "allow");
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
   it.effect("registers shared Claude subagent definitions with the SDK query options", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
@@ -7148,15 +9481,15 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         "worker-xhigh",
       ]);
 
-      // Worker tiers carry only an effort override (model inherits so the Agent
-      // tool's `model` input composes), and the system prompt teaches the model
-      // to pick them per task complexity.
       const workerHigh = createInput?.options.agents?.["worker-high"];
       assert.equal(workerHigh?.effort, "high");
       assert.equal(workerHigh?.model, undefined);
       const systemPrompt = createInput?.options.systemPrompt;
       const append =
-        systemPrompt && !Array.isArray(systemPrompt) && typeof systemPrompt === "object"
+        systemPrompt &&
+        !Array.isArray(systemPrompt) &&
+        typeof systemPrompt === "object" &&
+        systemPrompt.type === "preset"
           ? systemPrompt.append
           : undefined;
       assert.include(append ?? "", "worker-xhigh");
@@ -7201,7 +9534,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     },
   );
 
-  it.effect("classifies Agent tools and read-only Claude tools correctly for approvals", () => {
+  it.effect("keeps credential values out of the tool approval detail", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
@@ -7214,66 +9547,168 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
 
       yield* Stream.take(adapter.streamEvents, 3).pipe(Stream.runDrain);
 
-      const createInput = harness.getLastCreateQueryInput();
-      const canUseTool = createInput?.options.canUseTool;
+      const canUseTool = harness.getLastCreateQueryInput()?.options.canUseTool;
       assert.equal(typeof canUseTool, "function");
       if (!canUseTool) {
         return;
       }
 
-      const agentPermissionPromise = canUseTool(
-        "Agent",
-        {},
+      const permissionPromise = canUseTool(
+        "mcp__github__create_issue",
+        { repo: "synara", apiKey: "ghp_live_secret" },
         {
           signal: new AbortController().signal,
-          toolUseID: "tool-agent-1",
-          requestId: "request-tool-agent-1",
+          toolUseID: "tool-use-secret-1",
+          requestId: "request-tool-use-secret-1",
         },
       );
-
-      const agentRequested = yield* Stream.runHead(adapter.streamEvents);
-      assert.equal(agentRequested._tag, "Some");
-      if (agentRequested._tag !== "Some" || agentRequested.value.type !== "request.opened") {
+      const requested = yield* Stream.runHead(adapter.streamEvents);
+      if (requested._tag !== "Some" || requested.value.type !== "request.opened") {
+        assert.fail("expected the tool approval to open");
         return;
       }
-      assert.equal(agentRequested.value.payload.requestType, "dynamic_tool_call");
       assert.equal(
-        (agentRequested.value.payload.args as Record<string, unknown>).sessionApprovalAvailable,
+        requested.value.payload.detail,
+        'mcp__github__create_issue: {"repo":"synara","apiKey":"[redacted]"}',
+      );
+
+      yield* adapter.respondToRequest(
+        session.threadId,
+        ApprovalRequestId.makeUnsafe(String(requested.value.requestId)),
+        "decline",
+      );
+      yield* Stream.runHead(adapter.streamEvents);
+      yield* Effect.promise(() => permissionPromise);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect(
+    "lets active approval-required Computer tools reach the authoritative gateway gate",
+    () => {
+      const gateway = makeGatewayCredentialsHarness();
+      const harness = makeMultiQueryHarness({ gatewayCredentials: gateway.credentials });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: "claudeAgent",
+          runtimeMode: "approval-required",
+          enableComputerControl: true,
+        });
+
+        yield* adapter.sendTurn({
+          threadId: THREAD_ID,
+          input: "Click the target",
+          attachments: [],
+        });
+
+        const canUseTool = harness.createInputs[0]?.options.canUseTool;
+        assert.equal(typeof canUseTool, "function");
+        if (!canUseTool) {
+          return;
+        }
+
+        const result = yield* Effect.promise(() =>
+          canUseTool(
+            "mcp__synara__computer_click",
+            { x: 12, y: 34 },
+            {
+              signal: new AbortController().signal,
+              toolUseID: "tool-use-computer-click",
+              requestId: "request-computer-click",
+            },
+          ),
+        );
+
+        assert.deepEqual(result, {
+          behavior: "allow",
+          updatedInput: { x: 12, y: 34 },
+        });
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.effect("classifies generic and MCP tool approvals as canonical tool approvals", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+
+      const session = yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "approval-required",
+      });
+
+      yield* Stream.take(adapter.streamEvents, 3).pipe(Stream.runDrain);
+
+      const canUseTool = harness.getLastCreateQueryInput()?.options.canUseTool;
+      assert.equal(typeof canUseTool, "function");
+      if (!canUseTool) {
+        return;
+      }
+
+      const requestTypeFor = (toolName: string, input: Record<string, unknown>) =>
+        Effect.gen(function* () {
+          const permissionPromise = canUseTool(toolName, input, {
+            signal: new AbortController().signal,
+            toolUseID: `tool-use-${toolName}`,
+            requestId: `request-${toolName}`,
+          });
+          const requested = yield* Stream.runHead(adapter.streamEvents);
+          assert.equal(requested._tag, "Some");
+          if (requested._tag !== "Some" || requested.value.type !== "request.opened") {
+            return undefined;
+          }
+          const opened = requested.value;
+          yield* adapter.respondToRequest(
+            session.threadId,
+            ApprovalRequestId.makeUnsafe(String(opened.requestId)),
+            "accept",
+          );
+          yield* Stream.runHead(adapter.streamEvents);
+          yield* Effect.promise(() => permissionPromise);
+          return opened;
+        });
+
+      const mcpOpened = yield* requestTypeFor("mcp__synara__computer_launch_app", {
+        app: "kcalc",
+      });
+      assert.equal(mcpOpened?.payload.requestType, "tool_approval");
+      assert.deepEqual(mcpOpened?.payload.args as Record<string, unknown> | undefined, {
+        toolName: "mcp__synara__computer_launch_app",
+        input: { app: "kcalc" },
+        sessionApprovalAvailable: false,
+        toolUseId: "tool-use-mcp__synara__computer_launch_app",
+      });
+
+      const genericOpened = yield* requestTypeFor("WebFetch", { url: "https://example.com" });
+      assert.equal(genericOpened?.payload.requestType, "tool_approval");
+
+      const bashOpened = yield* requestTypeFor("Bash", { command: "ls" });
+      assert.equal(bashOpened?.payload.requestType, "command_execution_approval");
+
+      const editOpened = yield* requestTypeFor("Edit", { file_path: "/tmp/a.ts" });
+      assert.equal(editOpened?.payload.requestType, "file_change_approval");
+
+      const readOpened = yield* requestTypeFor("Read", { file_path: "/tmp/a.ts" });
+      assert.equal(readOpened?.payload.requestType, "file_read_approval");
+
+      const grepOpened = yield* requestTypeFor("Grep", { pattern: "foo", path: "src" });
+      assert.equal(grepOpened?.payload.requestType, "file_read_approval");
+
+      const agentOpened = yield* requestTypeFor("Agent", {});
+      assert.equal(agentOpened?.payload.requestType, "tool_approval");
+      assert.equal(
+        (agentOpened?.payload.args as Record<string, unknown>).sessionApprovalAvailable,
         false,
       );
-
-      yield* adapter.respondToRequest(
-        session.threadId,
-        ApprovalRequestId.makeUnsafe(String(agentRequested.value.requestId)),
-        "accept",
-      );
-      yield* Stream.runHead(adapter.streamEvents);
-      yield* Effect.promise(() => agentPermissionPromise);
-
-      const grepPermissionPromise = canUseTool(
-        "Grep",
-        { pattern: "foo", path: "src" },
-        {
-          signal: new AbortController().signal,
-          toolUseID: "tool-grep-approval-1",
-          requestId: "request-tool-grep-approval-1",
-        },
-      );
-
-      const grepRequested = yield* Stream.runHead(adapter.streamEvents);
-      assert.equal(grepRequested._tag, "Some");
-      if (grepRequested._tag !== "Some" || grepRequested.value.type !== "request.opened") {
-        return;
-      }
-      assert.equal(grepRequested.value.payload.requestType, "file_read_approval");
-
-      yield* adapter.respondToRequest(
-        session.threadId,
-        ApprovalRequestId.makeUnsafe(String(grepRequested.value.requestId)),
-        "accept",
-      );
-      yield* Stream.runHead(adapter.streamEvents);
-      yield* Effect.promise(() => grepPermissionPromise);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
@@ -7368,18 +9803,12 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         uuid: "resume-hook-response",
       } as unknown as SDKMessage);
 
-      harness.query.emit({
-        type: "stream_event",
-        session_id: durableSessionId,
-        uuid: "resume-stream-durable",
-        parent_tool_use_id: null,
-        event: {
-          type: "message_start",
-          message: {
-            id: "msg-resume-durable",
-          },
+      emitStreamEvent(harness.query, durableSessionId, "resume-stream-durable", {
+        type: "message_start",
+        message: {
+          id: "msg-resume-durable",
         },
-      } as unknown as SDKMessage);
+      });
 
       const threadStarted = yield* Fiber.join(threadStartedFiber);
       assert.equal(threadStarted._tag, "Some");
@@ -7406,32 +9835,61 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     );
   });
 
-  it.effect("uses an app-generated Claude session id for fresh sessions", () => {
-    const harness = makeHarness();
+  it.effect("restarts unused Claude sessions fresh before native history exists", () => {
+    const harness = makeMultiQueryHarness();
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
-
-      const session = yield* adapter.startSession({
+      const startInput = {
         threadId: THREAD_ID,
-        provider: "claudeAgent",
-        runtimeMode: "full-access",
-      });
-
-      const createInput = harness.getLastCreateQueryInput();
+        provider: "claudeAgent" as const,
+        runtimeMode: "full-access" as const,
+      };
+      const session = yield* adapter.startSession(startInput);
+      const createInput = harness.createInputs[0];
       const sessionResumeCursor = session.resumeCursor as {
         threadId?: string;
         resume?: string;
         turnCount?: number;
       };
       assert.equal(sessionResumeCursor.threadId, THREAD_ID);
-      assert.equal(typeof sessionResumeCursor.resume, "string");
+      assert.equal(sessionResumeCursor.resume, undefined);
       assert.equal(sessionResumeCursor.turnCount, 0);
       assert.match(
-        sessionResumeCursor.resume ?? "",
+        createInput?.options.sessionId ?? "",
         /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
       );
       assert.equal(createInput?.options.resume, undefined);
-      assert.equal(createInput?.options.sessionId, sessionResumeCursor.resume);
+
+      const restartInput = {
+        ...startInput,
+        enableComputerControl: true,
+        resumeCursor: session.resumeCursor,
+      };
+      const restarted = yield* adapter.startSession(restartInput);
+      assert.equal(harness.queries[0]?.closeCalls, 1);
+      assert.equal(harness.createInputs[1]?.options.resume, undefined);
+      const nativeSessionId = harness.createInputs[1]?.options.sessionId;
+      assert.ok(nativeSessionId);
+      assert.notEqual(nativeSessionId, createInput?.options.sessionId);
+      assert.equal(adapter.didResumeSession?.(restartInput, restarted), false);
+
+      const completed = yield* Stream.filter(
+        adapter.streamEvents,
+        (event) => event.type === "turn.completed",
+      ).pipe(Stream.runHead, Effect.forkChild);
+      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "continue", attachments: [] });
+      const query = harness.queries[1]!;
+      emitAssistantUsage(query, nativeSessionId, "assistant-confirmed", "Hello", {});
+      emitSuccessResult(query, nativeSessionId, "result-confirmed", {});
+      yield* Fiber.join(completed);
+
+      const confirmed = (yield* adapter.listSessions())[0]!;
+      assert.equal((confirmed.resumeCursor as { resume: string }).resume, nativeSessionId);
+      const resumeInput = { ...restartInput, resumeCursor: confirmed.resumeCursor };
+      const resumed = yield* adapter.startSession(resumeInput);
+      assert.equal(harness.createInputs[2]?.options.resume, nativeSessionId);
+      assert.equal(harness.createInputs[2]?.options.sessionId, undefined);
+      assert.equal(adapter.didResumeSession?.(resumeInput, resumed), true);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
@@ -7460,14 +9918,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         (event) => event.type === "turn.completed",
       ).pipe(Stream.runHead, Effect.forkChild);
 
-      harness.query.emit({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        errors: [],
-        session_id: "sdk-session-rollback",
-        uuid: "result-first",
-      } as unknown as SDKMessage);
+      emitSuccessResult(harness.query, "sdk-session-rollback", "result-first");
 
       const firstCompleted = yield* Fiber.join(firstCompletedFiber);
       assert.equal(firstCompleted._tag, "Some");
@@ -7486,14 +9937,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         (event) => event.type === "turn.completed",
       ).pipe(Stream.runHead, Effect.forkChild);
 
-      harness.query.emit({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        errors: [],
-        session_id: "sdk-session-rollback",
-        uuid: "result-second",
-      } as unknown as SDKMessage);
+      emitSuccessResult(harness.query, "sdk-session-rollback", "result-second");
 
       const secondCompleted = yield* Fiber.join(secondCompletedFiber);
       assert.equal(secondCompleted._tag, "Some");
@@ -7516,7 +9960,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     );
   });
 
-  it.effect("updates model on sendTurn when model override is provided", () => {
+  it.effect("keeps turn ids but retains no SDK message bodies across many turns", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
@@ -7526,17 +9970,47 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         provider: "claudeAgent",
         runtimeMode: "full-access",
       });
-      yield* adapter.sendTurn({
-        threadId: session.threadId,
-        input: "hello",
-        modelSelection: {
-          provider: "claudeAgent",
-          model: "claude-opus-4-6",
-        },
-        attachments: [],
-      });
 
-      assert.deepEqual(harness.query.setModelCalls, ["claude-opus-4-6"]);
+      const runTurn = (input: string, suffix: string) =>
+        Effect.gen(function* () {
+          const turn = yield* adapter.sendTurn({
+            threadId: session.threadId,
+            input,
+            attachments: [],
+          });
+          const completedFiber = yield* Stream.filter(
+            adapter.streamEvents,
+            (event) => event.type === "turn.completed",
+          ).pipe(Stream.runHead, Effect.forkChild);
+          harness.query.emit({
+            type: "assistant",
+            session_id: "sdk-session-retained-items",
+            uuid: `assistant-${suffix}`,
+            parent_tool_use_id: null,
+            message: {
+              id: `assistant-message-${suffix}`,
+              content: [{ type: "text", text: "x".repeat(64 * 1024) }],
+            },
+          } as unknown as SDKMessage);
+          emitSuccessResult(harness.query, "sdk-session-retained-items", `result-${suffix}`);
+          const completed = yield* Fiber.join(completedFiber);
+          assert.equal(completed._tag, "Some");
+          return turn;
+        });
+
+      const turnIds: string[] = [];
+      for (let index = 0; index < 12; index += 1) {
+        const turn = yield* runTurn(`turn ${index}`, String(index));
+        turnIds.push(String(turn.turnId));
+      }
+
+      const snapshot = yield* adapter.readThread(session.threadId);
+      assert.deepEqual(
+        snapshot.turns.map((turn) => String(turn.id)),
+        turnIds,
+      );
+      assert.isTrue(snapshot.turns.every((turn) => turn.items.length === 0));
+      assert.isBelow(JSON.stringify(snapshot).length, 4096);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
@@ -7616,45 +10090,199 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     );
   });
 
-  it.effect("updates the auto-compact budget live without changing the Claude model id", () => {
-    const harness = makeHarness();
+  it.effect("matches a supported context-window qualifier during an Auto model switch", () => {
+    const { query, layer } = makeClaudeModelCatalogHarness([
+      {
+        value: "claude-sonnet-5",
+        displayName: "Claude Sonnet 5",
+        description: "Claude Sonnet 5",
+        supportsAutoMode: true,
+      },
+      {
+        value: "opus[1m]",
+        resolvedModel: "claude-opus-5[1m]",
+        displayName: "Claude Opus 5 (1M context)",
+        description: "Claude Opus 5",
+        supportsAutoMode: true,
+      },
+    ]);
+
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
-
       const session = yield* adapter.startSession({
         threadId: THREAD_ID,
         provider: "claudeAgent",
-        runtimeMode: "full-access",
-      });
-      yield* adapter.sendTurn({
-        threadId: session.threadId,
-        input: "hello",
+        runtimeMode: "auto",
         modelSelection: {
           provider: "claudeAgent",
-          model: "claude-opus-4-6",
-          options: {
-            autoCompactWindow: "1m",
-          },
+          model: "claude-sonnet-5",
+        },
+      });
+
+      yield* adapter.sendTurn({
+        threadId: session.threadId,
+        input: "switch to Opus",
+        modelSelection: {
+          provider: "claudeAgent",
+          model: "claude-opus-5",
         },
         attachments: [],
       });
 
-      assert.deepEqual(harness.query.setModelCalls, ["claude-opus-4-6"]);
-      assert.deepEqual(harness.query.applyFlagSettingsCalls, [{ autoCompactWindow: 1_000_000 }]);
+      assert.deepEqual(query.setModelCalls, ["claude-opus-5"]);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(layer),
+    );
+  });
+
+  it.effect("rejects retirement while a send is awaiting model controls", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        runtimeMode: "full-access",
+        modelSelection: { provider: "claudeAgent", model: "claude-fable-5-1" },
+      });
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      vi.spyOn(harness.query, "setModel").mockImplementationOnce(() =>
+        Effect.runPromise(
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+        ),
+      );
+      const sending = yield* adapter
+        .sendTurn({
+          threadId: THREAD_ID,
+          input: "continue",
+          attachments: [],
+          modelSelection: { provider: "claudeAgent", model: "claude-opus-4-8" },
+        })
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(entered);
+      const replacement = yield* adapter.prepareSessionReplacement!({
+        threadId: THREAD_ID,
+        runtimeMode: "full-access",
+      }).pipe(Effect.result);
+      assert.equal(replacement._tag, "Failure");
+      assert.equal(harness.query.closeCalls, 0);
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(sending);
+      const steered = yield* adapter
+        .steerTurn({
+          threadId: THREAD_ID,
+          input: "must not steer",
+          attachments: [],
+          modelSelection: {
+            provider: "claudeAgent",
+            model: "claude-opus-4-8",
+            options: { autoCompactWindow: "200k" },
+          },
+        })
+        .pipe(Effect.result);
+      assert.equal(steered._tag, "Failure");
+      assert.deepEqual(harness.query.applyFlagSettingsCalls, []);
+      assert.equal(harness.query.closeCalls, 0);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
   });
 
-  it.effect("emits the configured window when the auto-compact budget changes live", () => {
+  it.effect("uses the same blank/legacy override normalization at spawn and dispatch", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        runtimeMode: "full-access",
+        modelSelection: {
+          provider: "claudeAgent",
+          model: "claude-fable-5-1",
+          options: { autoCompactWindow: "", contextWindow: "200k" },
+        },
+      });
+      assert.equal(
+        autoCompactWindowFromOptions(harness.getLastCreateQueryInput()?.options),
+        200_000,
+      );
+      yield* adapter.sendTurn({
+        threadId: THREAD_ID,
+        input: "same setting",
+        attachments: [],
+        modelSelection: {
+          provider: "claudeAgent",
+          model: "claude-fable-5-1",
+          options: { autoCompactWindow: "200k" },
+        },
+      });
+      assert.deepEqual(harness.query.applyFlagSettingsCalls, []);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  for (const [previous, next] of [
+    [undefined, "200k"],
+    ["200k", undefined],
+  ] as const) {
+    it.effect(`rejects direct auto-compact changes ${previous} -> ${next} before mutation`, () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          runtimeMode: "full-access",
+          modelSelection: {
+            provider: "claudeAgent",
+            model: "claude-fable-5-1",
+            ...(previous ? { options: { autoCompactWindow: previous } } : {}),
+          },
+        });
+        const result = yield* adapter
+          .sendTurn({
+            threadId: THREAD_ID,
+            input: "must not send",
+            attachments: [],
+            modelSelection: {
+              provider: "claudeAgent",
+              model: "claude-opus-4-8",
+              ...(next ? { options: { autoCompactWindow: next } } : {}),
+            },
+          })
+          .pipe(Effect.result);
+        assert.equal(result._tag, "Failure");
+        assert.deepEqual(harness.query.setModelCalls, []);
+        assert.deepEqual(harness.query.applyFlagSettingsCalls, []);
+        assert.equal(harness.query.closeCalls, 0);
+        assert.isUndefined((yield* adapter.listSessions())[0]?.activeTurnId);
+        yield* adapter.sendTurn({
+          threadId: THREAD_ID,
+          input: "continue",
+          attachments: [],
+          modelSelection: {
+            provider: "claudeAgent",
+            model: "claude-fable-5-1",
+            ...(previous ? { options: { autoCompactWindow: previous } } : {}),
+          },
+        });
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+  }
+
+  it.effect("follows the model's native window across an unpinned live switch", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
       const configuredEventsFiber = yield* Stream.filter(
         adapter.streamEvents,
         (event) => event.type === "session.configured",
-      ).pipe(Stream.take(3), Stream.runCollect, Effect.forkChild);
+      ).pipe(Stream.take(2), Stream.runCollect, Effect.forkChild);
 
       const session = yield* adapter.startSession({
         threadId: THREAD_ID,
@@ -7663,39 +10291,30 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         modelSelection: {
           provider: "claudeAgent",
           model: "claude-opus-4-6",
-          options: { autoCompactWindow: "1m" },
         },
       });
       yield* adapter.sendTurn({
         threadId: session.threadId,
-        input: "use the default auto-compact budget",
+        input: "switch to Fable 1M",
         modelSelection: {
           provider: "claudeAgent",
-          model: "claude-opus-4-6",
-        },
-        attachments: [],
-      });
-      yield* adapter.sendTurn({
-        threadId: session.threadId,
-        input: "switch to a discovered model",
-        modelSelection: {
-          provider: "claudeAgent",
-          model: "claude/custom-opus",
+          model: "claude-fable-5-1[1m]",
         },
         attachments: [],
       });
 
-      assert.deepEqual(harness.query.applyFlagSettingsCalls, [
-        { autoCompactWindow: 200_000 },
-        { autoCompactWindow: null },
-      ]);
+      assert.deepEqual(harness.query.setModelCalls, ["claude-fable-5-1[1m]"]);
+      assert.deepEqual(harness.query.applyFlagSettingsCalls, []);
       const configuredEvents = Array.from(yield* Fiber.join(configuredEventsFiber));
-      assert.deepEqual(
-        configuredEvents.map((event) =>
-          event.type === "session.configured" ? event.payload.config.autoCompactWindow : undefined,
-        ),
-        [1_000_000, 200_000, null],
-      );
+      const switchedEvent = configuredEvents[1];
+      assert.equal(switchedEvent?.type, "session.configured");
+      if (switchedEvent?.type === "session.configured") {
+        assert.deepEqual(switchedEvent.payload.config, {
+          autoCompactWindow: null,
+          model: "claude-fable-5-1[1m]",
+          apiModelId: "claude-fable-5-1[1m]",
+        });
+      }
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
@@ -7733,7 +10352,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       });
       assert.deepEqual(harness.query.applyFlagSettingsCalls, [{ alwaysThinkingEnabled: true }]);
 
-      // The same toggle value on the next turn stays quiet.
       yield* adapter.sendTurn({
         threadId: session.threadId,
         input: "continue",
@@ -7782,7 +10400,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         { effortLevel: "xhigh", ultracode: true, fastMode: true },
       ]);
 
-      // The same selection on the next turn stays quiet.
       yield* adapter.sendTurn({
         threadId: session.threadId,
         input: "continue",
@@ -7797,7 +10414,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         { effortLevel: "xhigh", ultracode: true, fastMode: true },
       ]);
 
-      // Returning to defaults clears the keys from the flag-settings layer.
       yield* adapter.sendTurn({
         threadId: session.threadId,
         input: "wrap up",
@@ -7812,7 +10428,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         { effortLevel: null, ultracode: null, fastMode: null },
       ]);
 
-      // No restart happened at any point: the original spawn is the only one.
       assert.deepEqual(harness.query.setModelCalls, []);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
@@ -7820,163 +10435,173 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     );
   });
 
-  it.effect("warns once when a turn ingests a large uncached prompt", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
+  for (const boundary of [
+    "same query",
+    "new session identity",
+    "conversation reset",
+    "zero reset result",
+    "resumed process",
+  ] as const) {
+    it.effect("keeps result accounting scoped to " + boundary, () => {
+      const harness = makeMultiQueryHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const oldSessionId = "21d6c45d-b52f-4d3b-a7b1-dcb6bc8d8ba1";
+        const newSessionId = "51406530-67fa-4864-9061-871ba03e9aed";
+        const startInput = {
+          threadId: THREAD_ID,
+          provider: "claudeAgent" as const,
+          runtimeMode: "full-access" as const,
+        };
+        yield* adapter.startSession(startInput);
+        const systemPrompt = structuredClone(harness.createInputs[0]!.options.systemPrompt);
+        let query = harness.queries[0]!;
+        const collectCompletion = () =>
+          adapter.streamEvents.pipe(
+            Stream.takeUntil((event) => event.type === "turn.completed"),
+            Stream.runCollect,
+            Effect.forkChild,
+          );
+        const emitResult = (
+          sessionId: string,
+          uuid: string,
+          input: number,
+          output: number,
+          reads: number,
+          writes: number,
+          cost: number,
+        ) =>
+          query.emit({
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            errors: [],
+            session_id: sessionId,
+            uuid,
+            total_cost_usd: cost,
+            modelUsage: {
+              "claude-sonnet-5": {
+                inputTokens: input,
+                outputTokens: output,
+                cacheReadInputTokens: reads,
+                cacheCreationInputTokens: writes,
+                costUSD: cost,
+                contextWindow: 200000,
+                maxOutputTokens: 64000,
+                webSearchRequests: 0,
+              },
+            },
+          } as unknown as SDKMessage);
+        const first = yield* collectCompletion();
+        yield* adapter.sendTurn({ threadId: THREAD_ID, input: "first", attachments: [] });
+        emitResult(oldSessionId, "first-accounting-result", 100, 100, 100, 100, 1);
+        yield* Fiber.join(first);
 
-      const runtimeEventsFiber = yield* adapter.streamEvents.pipe(
-        Stream.takeUntil((event) => event.type === "turn.completed"),
-        Stream.runCollect,
-        Effect.forkChild,
+        if (boundary === "resumed process") {
+          const resumeCursor = (yield* adapter.listSessions())[0]!.resumeCursor;
+          yield* adapter.stopSession(THREAD_ID);
+          yield* adapter.startSession({ ...startInput, resumeCursor });
+          query = harness.queries[1]!;
+          assert.equal(harness.createInputs[1]!.options.resume, oldSessionId);
+        }
+        if (boundary === "conversation reset" || boundary === "zero reset result") {
+          query.emit({
+            type: "conversation_reset",
+            new_conversation_id: newSessionId,
+            session_id: oldSessionId,
+            uuid: "fcb9a8a0-a7d8-4c73-96a2-2a29ea26b515",
+          });
+        }
+        if (boundary === "zero reset result") {
+          const cleared = yield* collectCompletion();
+          yield* adapter.sendTurn({ threadId: THREAD_ID, input: "/clear", attachments: [] });
+          emitResult(newSessionId, "zero-accounting-result", 0, 0, 0, 0, 0);
+          yield* Fiber.join(cleared);
+        }
+        const next = yield* collectCompletion();
+        yield* adapter.sendTurn({ threadId: THREAD_ID, input: "next", attachments: [] });
+        const sameQuery = boundary === "same query";
+        const sessionId =
+          boundary === "new session identity" || boundary === "zero reset result"
+            ? newSessionId
+            : oldSessionId;
+        emitResult(
+          sessionId,
+          "next-accounting-result",
+          150,
+          sameQuery ? 120 : 20,
+          sameQuery ? 150 : 50,
+          200,
+          2,
+        );
+        const events = Array.from(yield* Fiber.join(next));
+        const completed = events.find((event) => event.type === "turn.completed");
+        assert.equal(completed?.type, "turn.completed");
+        if (completed?.type === "turn.completed" && boundary === "resumed process") {
+          assert.isUndefined(completed.payload.modelUsage);
+          assert.isUndefined(completed.payload.totalCostUsd);
+          const after = yield* collectCompletion();
+          yield* adapter.sendTurn({ threadId: THREAD_ID, input: "after", attachments: [] });
+          emitResult(oldSessionId, "after-accounting-result", 200, 50, 80, 260, 3);
+          const afterCompleted = Array.from(yield* Fiber.join(after)).find(
+            (event) => event.type === "turn.completed",
+          );
+          assert.equal(afterCompleted?.type, "turn.completed");
+          if (afterCompleted?.type === "turn.completed") {
+            assert.equal(afterCompleted.payload.totalCostUsd, 1);
+            assert.deepEqual(afterCompleted.payload.modelUsage?.["claude-sonnet-5"], {
+              inputTokens: 50,
+              outputTokens: 30,
+              cacheReadInputTokens: 30,
+              cacheCreationInputTokens: 60,
+              costUSD: 1,
+              contextWindow: 200000,
+              maxOutputTokens: 64000,
+              webSearchRequests: 0,
+            });
+          }
+          const changed = yield* collectCompletion();
+          yield* adapter.sendTurn({ threadId: THREAD_ID, input: "new identity", attachments: [] });
+          emitResult(newSessionId, "identity-accounting-result", 10, 20, 30, 40, 1);
+          const changedCompleted = Array.from(yield* Fiber.join(changed)).find(
+            (event) => event.type === "turn.completed",
+          );
+          assert.equal(changedCompleted?.type, "turn.completed");
+          if (changedCompleted?.type === "turn.completed") {
+            assert.equal(changedCompleted.payload.totalCostUsd, 1);
+            assert.deepInclude(changedCompleted.payload.modelUsage?.["claude-sonnet-5"], {
+              inputTokens: 10,
+            });
+          }
+        } else if (completed?.type === "turn.completed") {
+          assert.equal(completed.payload.totalCostUsd, sameQuery ? 1 : 2);
+          assert.deepEqual(completed.payload.modelUsage?.["claude-sonnet-5"], {
+            inputTokens: sameQuery ? 50 : 150,
+            outputTokens: 20,
+            cacheReadInputTokens: 50,
+            cacheCreationInputTokens: sameQuery ? 100 : 200,
+            costUSD: sameQuery ? 1 : 2,
+            contextWindow: 200000,
+            maxOutputTokens: 64000,
+            webSearchRequests: 0,
+          });
+        }
+        assert.isFalse(
+          events.some(
+            (event) =>
+              event.type === "runtime.warning" &&
+              event.payload.message.includes("conversation_reset"),
+          ),
+        );
+        for (const input of harness.createInputs) {
+          assert.deepEqual(input.options.systemPrompt, systemPrompt);
+        }
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
       );
-
-      const session = yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        runtimeMode: "full-access",
-      });
-      yield* adapter.sendTurn({
-        threadId: session.threadId,
-        input: "hello",
-        attachments: [],
-      });
-
-      // Synthetic low-cache-ratio result: ~60k of 61k prompt tokens uncached.
-      const uncachedUsage = {
-        input_tokens: 5_000,
-        cache_creation_input_tokens: 55_000,
-        cache_read_input_tokens: 1_000,
-        output_tokens: 10,
-      };
-      for (let i = 0; i < 2; i += 1) {
-        harness.query.emit({
-          type: "assistant",
-          session_id: "sdk-session-uncached",
-          uuid: `assistant-uncached-${i}`,
-          parent_tool_use_id: null,
-          message: {
-            id: `assistant-message-uncached-${i}`,
-            content: [{ type: "text", text: "working" }],
-            usage: uncachedUsage,
-          },
-        } as unknown as SDKMessage);
-      }
-      harness.query.emit({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        errors: [],
-        session_id: "sdk-session-uncached",
-        uuid: "result-uncached",
-      } as unknown as SDKMessage);
-
-      const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
-      const warningMessages = runtimeEvents.flatMap((event) =>
-        event.type === "runtime.warning" ? [event.payload.message] : [],
-      );
-      // Emitted once per session even though two responses crossed the bar.
-      assert.equal(warningMessages.length, 1);
-      assert.ok(warningMessages[0]?.includes("uncached prompt tokens"));
-      assert.ok(warningMessages[0]?.includes("resume"));
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
-
-  it.effect("skips redundant setModel when the turn model matches the session", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-
-      const session = yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        runtimeMode: "full-access",
-        modelSelection: {
-          provider: "claudeAgent",
-          model: "claude-opus-4-8",
-        },
-      });
-      yield* adapter.sendTurn({
-        threadId: session.threadId,
-        input: "hello",
-        modelSelection: {
-          provider: "claudeAgent",
-          model: "claude-opus-4-8",
-        },
-        attachments: [],
-      });
-
-      assert.deepEqual(harness.query.setModelCalls, []);
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
-
-  it.effect("always enables auto-compaction in the query settings", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-      const configuredEventFiber = yield* Stream.filter(
-        adapter.streamEvents,
-        (event) => event.type === "session.configured",
-      ).pipe(Stream.runHead, Effect.forkChild);
-
-      yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        runtimeMode: "full-access",
-      });
-
-      const settings = harness.getLastCreateQueryInput()?.options.settings;
-      assert.ok(settings && typeof settings === "object");
-      assert.equal((settings as { autoCompactEnabled?: boolean }).autoCompactEnabled, true);
-      assert.equal((settings as { autoCompactWindow?: number }).autoCompactWindow, 200_000);
-
-      const configuredEvent = yield* Fiber.join(configuredEventFiber);
-      assert.equal(configuredEvent._tag, "Some");
-      if (configuredEvent._tag === "Some" && configuredEvent.value.type === "session.configured") {
-        assert.equal(configuredEvent.value.payload.config.autoCompactWindow, 200_000);
-      }
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
-
-  it.effect("warns immediately when a thread starts with the 1M auto-compact budget", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-      const warningFiber = yield* Stream.filter(
-        adapter.streamEvents,
-        (event) => event.type === "runtime.warning" && event.payload.message.includes("1M limit"),
-      ).pipe(Stream.runHead, Effect.forkChild);
-
-      yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        runtimeMode: "full-access",
-        modelSelection: {
-          provider: "claudeAgent",
-          model: "claude-opus-4-8",
-          options: { autoCompactWindow: "1m" },
-        },
-      });
-
-      const warning = yield* Fiber.join(warningFiber);
-      assert.equal(warning._tag, "Some");
-      if (warning._tag === "Some" && warning.value.type === "runtime.warning") {
-        assert.ok(warning.value.payload.message.includes("switch Auto-compact to 200k"));
-      }
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
+    });
+  }
 
   it.effect("restores the selected model once a safeguard-rerouted turn completes", () => {
     const harness = makeHarness();
@@ -7994,6 +10619,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         runtimeMode: "full-access",
         modelSelection: {
           provider: "claudeAgent",
+          instanceId: "claudeAgent",
           model: "claude-fable-5",
         },
       });
@@ -8003,6 +10629,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         input: "hello",
         modelSelection: {
           provider: "claudeAgent",
+          instanceId: "claudeAgent",
           model: "claude-fable-5",
         },
         attachments: [],
@@ -8030,26 +10657,17 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         adapter.streamEvents,
         (event) => event.type === "turn.completed",
       ).pipe(Stream.runHead, Effect.forkChild);
-      harness.query.emit({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        errors: [],
-        session_id: "sdk-session-fallback",
-        uuid: "result-1",
-      } as unknown as SDKMessage);
+      emitSuccessResult(harness.query, "sdk-session-fallback", "result-1");
       yield* Fiber.join(turnCompletedFiber);
 
-      // The reroute only covers the completed turn: completion switches the
-      // session back so the fallback cannot pin every subsequent turn to Opus.
       assert.deepEqual(harness.query.setModelCalls, ["claude-fable-5"]);
 
-      // The next turn already runs on the selection; no extra control request.
       yield* adapter.sendTurn({
         threadId: session.threadId,
         input: "continue",
         modelSelection: {
           provider: "claudeAgent",
+          instanceId: "claudeAgent",
           model: "claude-fable-5",
         },
         attachments: [],
@@ -8076,6 +10694,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         runtimeMode: "full-access",
         modelSelection: {
           provider: "claudeAgent",
+          instanceId: "claudeAgent",
           model: "claude-fable-5",
           options: { autoCompactWindow: "1m" },
         },
@@ -8105,6 +10724,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         runtimeMode: "full-access",
         modelSelection: {
           provider: "claudeAgent",
+          instanceId: "claudeAgent",
           model: "claude-fable-5",
           options: { autoCompactWindow: "1m" },
         },
@@ -8113,7 +10733,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       const secondQuery = harness.queries[1];
       assert.ok(secondQuery);
       assert.equal(firstQuery.closeCalls, 1);
-      assert.equal(harness.createInputs[1]?.options.model, "claude-fable-5");
+      assert.equal(harness.createInputs[1]?.options.model, "claude-fable-5[1m]");
       assert.equal(autoCompactWindowFromOptions(harness.createInputs[1]?.options), 1_000_000);
       assert.equal(yield* adapter.hasSession(THREAD_ID), true);
       assert.equal((yield* adapter.listSessions()).length, 1);
@@ -8123,6 +10743,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         input: "continue after resume",
         modelSelection: {
           provider: "claudeAgent",
+          instanceId: "claudeAgent",
           model: "claude-fable-5",
           options: { autoCompactWindow: "1m" },
         },
@@ -8143,7 +10764,11 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         threadId: THREAD_ID,
         provider: "claudeAgent",
         runtimeMode: "full-access",
-        modelSelection: { provider: "claudeAgent", model: "claude-opus-4-8" },
+        modelSelection: {
+          provider: "claudeAgent",
+          instanceId: "claudeAgent",
+          model: "claude-opus-4-8",
+        },
       });
       const firstQuery = harness.queries[0];
       assert.ok(firstQuery);
@@ -8155,6 +10780,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
           runtimeMode: "full-access",
           modelSelection: {
             provider: "claudeAgent",
+            instanceId: "claudeAgent",
             model: "claude-opus-4-8",
             options: { effort: "max" },
           },
@@ -8238,7 +10864,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
 
   it.effect("closes an uninstalled Claude query when post-spawn setup fails", () => {
     const query = new FakeClaudeQuery();
-    (query as unknown as { supportedModels: () => Promise<[]> }).supportedModels = () => {
+    (query as unknown as { supportedAgents: () => Promise<[]> }).supportedAgents = () => {
       throw new Error("simulated post-spawn setup failure");
     };
     const layer = makeClaudeAdapterLive({ createQuery: () => query }).pipe(
@@ -8266,100 +10892,9 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     );
   });
 
-  it.effect("rejects Auto when the Claude SDK marks the selected model unsupported", () => {
-    const query = new FakeClaudeQuery();
-    (
-      query as unknown as {
-        supportedModels: () => Promise<
-          Array<{ value: string; displayName: string; supportsAutoMode: boolean }>
-        >;
-      }
-    ).supportedModels = async () => {
-      assert.ok(query.iteratorNextCalls > 0, "model discovery must follow iterator startup");
-      return [
-        {
-          value: "claude-haiku-4-5",
-          displayName: "Claude Haiku 4.5",
-          supportsAutoMode: false,
-        },
-      ];
-    };
-    const layer = makeClaudeAdapterLive({ createQuery: () => query }).pipe(
-      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
-      Layer.provideMerge(NodeServices.layer),
-    );
-
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-      const result = yield* Effect.exit(
-        adapter.startSession({
-          threadId: THREAD_ID,
-          provider: "claudeAgent",
-          runtimeMode: "auto",
-          modelSelection: {
-            provider: "claudeAgent",
-            model: "claude-haiku-4-5",
-          },
-        }),
-      );
-
-      assert.ok(Exit.isFailure(result));
-      assert.equal(query.closeCalls, 1);
-      assert.equal(yield* adapter.hasSession(THREAD_ID), false);
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(layer),
-    );
-  });
-
-  it.effect("matches Auto capability through Claude's resolved model id", () => {
-    const query = new FakeClaudeQuery();
-    (
-      query as unknown as {
-        supportedModels: () => Promise<
-          Array<{
-            value: string;
-            resolvedModel: string;
-            displayName: string;
-            supportsAutoMode: boolean;
-          }>
-        >;
-      }
-    ).supportedModels = async () => [
-      {
-        value: "sonnet",
-        resolvedModel: "claude-sonnet-5",
-        displayName: "Claude Sonnet 5",
-        supportsAutoMode: false,
-      },
-    ];
-    const layer = makeClaudeAdapterLive({ createQuery: () => query }).pipe(
-      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
-      Layer.provideMerge(NodeServices.layer),
-    );
-
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-      const result = yield* Effect.exit(
-        adapter.startSession({
-          threadId: THREAD_ID,
-          provider: "claudeAgent",
-          runtimeMode: "auto",
-          modelSelection: {
-            provider: "claudeAgent",
-            model: "claude-sonnet-5",
-          },
-        }),
-      );
-
-      assert.ok(Exit.isFailure(result));
-      assert.equal(query.closeCalls, 1);
-      assert.equal(yield* adapter.hasSession(THREAD_ID), false);
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(layer),
-    );
-  });
+  it.effect.each(CLAUDE_AUTO_SESSION_START_CASES)("$name", (input) =>
+    verifyClaudeAutoSessionStart(input),
+  );
 
   it.effect("rejects Auto when the selected Claude model omits capability metadata", () => {
     const query = new FakeClaudeQuery();
@@ -8413,20 +10948,769 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
 
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
-      const result = yield* Effect.exit(
-        adapter.startSession({
+      const result = yield* adapter
+        .startSession({
           threadId: THREAD_ID,
           provider: "claudeAgent",
           runtimeMode: "auto",
-        }),
-      );
+        })
+        .pipe(Effect.result);
 
-      assert.ok(Exit.isFailure(result));
+      assert.equal(result._tag, "Failure");
+      if (result._tag === "Failure") {
+        assert.include(
+          providerValidationIssue(result.failure),
+          "Claude model capability discovery failed",
+        );
+      }
       assert.equal(query.closeCalls, 1);
       assert.equal(yield* adapter.hasSession(THREAD_ID), false);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(layer),
+    );
+  });
+
+  it.effect("counts repeated Claude content blocks once and reconciles provisional output", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "full-access",
+      });
+      const collectTurn = () =>
+        adapter.streamEvents.pipe(
+          Stream.takeUntil((event) => event.type === "turn.completed"),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+      const observed = yield* collectTurn();
+      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "first", attachments: [] });
+      const emitBlock = (uuid: string, output: number, id = "request-1") => {
+        harness.query.emit({
+          type: "assistant",
+          session_id: "sdk-block-accounting",
+          uuid,
+          parent_tool_use_id: null,
+          request_id: id,
+          message: {
+            id,
+            content: [{ type: "text", text: uuid }],
+            usage: {
+              input_tokens: 32,
+              cache_creation_input_tokens: 419,
+              cache_read_input_tokens: 26_816,
+              output_tokens: output,
+            },
+          },
+        } as unknown as SDKMessage);
+      };
+      emitBlock("thinking-block", 59);
+      emitBlock("text-block", 59);
+      emitBlock("text-block", 59);
+      emitBlock("later-output", 100);
+      emitBlock("distinct-request", 59, "request-2");
+      emitSuccessResult(harness.query, "sdk-block-accounting", "result-1", {
+        total_tokens: 54_700,
+      });
+      const events = Array.from(yield* Fiber.join(observed));
+      assert.deepEqual(
+        events
+          .filter((event) => event.type === "thread.token-usage.updated")
+          .map((event) => event.payload.usage.totalProcessedTokens),
+        [27_326, 27_326, 27_326, 27_367, 54_693, 54_700],
+      );
+
+      const next = yield* collectTurn();
+      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "second", attachments: [] });
+      emitBlock("next-request", 59, "request-3");
+      emitSuccessResult(harness.query, "sdk-block-accounting", "result-2", {
+        total_tokens: 27_320,
+      });
+      const nextEvents = Array.from(yield* Fiber.join(next));
+      const usage = nextEvents.filter((event) => event.type === "thread.token-usage.updated");
+      assert.deepEqual(
+        usage.map((event) => event.payload.usage.totalProcessedTokens),
+        [82_026, 82_020],
+      );
+      const zero = yield* collectTurn();
+      yield* adapter.sendTurn({
+        threadId: THREAD_ID,
+        input: "zero-usage command",
+        attachments: [],
+      });
+      emitBlock("synthetic-output", 0, "request-4");
+      emitSuccessResult(harness.query, "sdk-block-accounting", "result-zero", {
+        input_tokens: 0,
+        output_tokens: 0,
+      });
+      const zeroEvents = Array.from(yield* Fiber.join(zero));
+      assert.equal(
+        zeroEvents.find((event) => event.type === "turn.completed")?.payload.mainLoopTokens,
+        0,
+      );
+      assert.equal(
+        zeroEvents.findLast((event) => event.type === "thread.token-usage.updated")?.payload.usage
+          .totalProcessedTokens,
+        82_020,
+      );
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect("shows the Monitor event that woke the agent into a synthetic turn", () => {
+    const configDir = mkdtempSync(path.join(os.tmpdir(), "claude-monitor-transcript-"));
+    const sessionId = "a77129eb-d5c5-4fb7-b76f-a535378bad2b";
+    const projectDir = path.join(configDir, "projects", "-tmp-claude-adapter-test");
+    mkdirSync(projectDir, { recursive: true });
+    const transcript = path.join(projectDir, `${sessionId}.jsonl`);
+    writeFileSync(transcript, "");
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const events: ProviderRuntimeEvent[] = [];
+      const firstCompleted = yield* Deferred.make<void>();
+      const secondCompleted = yield* Deferred.make<void>();
+      const monitorEventSeen = yield* Deferred.make<void>();
+      const isMonitorEvent = (event: ProviderRuntimeEvent) =>
+        event.type === "runtime.warning" &&
+        (event.payload.detail as { subtype?: unknown } | undefined)?.subtype === "monitor_event";
+      yield* adapter.streamEvents.pipe(
+        Stream.runForEach((event) => {
+          events.push(event);
+          if (isMonitorEvent(event)) return Deferred.succeed(monitorEventSeen, undefined);
+          if (event.type !== "turn.completed") return Effect.void;
+          return Deferred.succeed(
+            events.filter((entry) => entry.type === "turn.completed").length === 1
+              ? firstCompleted
+              : secondCompleted,
+            undefined,
+          );
+        }),
+        Effect.forkChild,
+      );
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        providerOptions: { claudeAgent: { environment: { CLAUDE_CONFIG_DIR: configDir } } },
+        runtimeMode: "full-access",
+      });
+      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "watch CI", attachments: [] });
+      emitAssistantUsage(harness.query, sessionId, "first-block", "watching", {});
+      emitSuccessResult(harness.query, sessionId, "first-result", {});
+      yield* Deferred.await(firstCompleted);
+
+      writeFileSync(
+        transcript,
+        `${JSON.stringify({
+          type: "user",
+          uuid: "notification-1",
+          timestamp: "2026-10-09T15:03:38.414Z",
+          isSidechain: false,
+          origin: { kind: "task-notification", producer: "session-task" },
+          message: {
+            role: "user",
+            content:
+              '<task-notification>\n<task-id>bu336ro2k</task-id>\n<summary>Monitor event: "CI checks"</summary>\n<event>Lint: pass</event>\n</task-notification>',
+          },
+        })}\n`,
+      );
+      emitAssistantUsage(harness.query, sessionId, "woken-block", "Still running.", {});
+      harness.query.emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        errors: [],
+        session_id: sessionId,
+        uuid: "woken-result",
+        usage: {},
+        origin: { kind: "task-notification" },
+      } as unknown as SDKMessage);
+      yield* Deferred.await(secondCompleted);
+      yield* Deferred.await(monitorEventSeen);
+
+      const syntheticTurnId = events.findLast((event) => event.type === "turn.started")?.turnId;
+      const notices = events.filter(isMonitorEvent);
+      assert.equal(notices.length, 1);
+      assert.deepInclude(notices[0], {
+        type: "runtime.warning",
+        createdAt: "2026-10-09T15:03:38.414Z",
+        turnId: syntheticTurnId,
+        payload: {
+          message: "CI checks — Lint: pass",
+          detail: {
+            type: "system",
+            subtype: "monitor_event",
+            task_id: "bu336ro2k",
+            notificationId: "notification-1",
+            name: "CI checks",
+            output: "Lint: pass",
+            outcome: "updated",
+          },
+        },
+      });
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+      Effect.ensuring(Effect.sync(() => rmSync(configDir, { recursive: true, force: true }))),
+    );
+  });
+
+  it.effect("preserves resultless synthetic-turn usage across the next result and resume", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const events: ProviderRuntimeEvent[] = [];
+      const firstCompleted = yield* Deferred.make<void>();
+      const syntheticStarted = yield* Deferred.make<void>();
+      const allCompleted = yield* Deferred.make<void>();
+      let completedCount = 0;
+      yield* adapter.streamEvents.pipe(
+        Stream.runForEach((event) => {
+          events.push(event);
+          if (event.type === "turn.completed") {
+            completedCount += 1;
+            if (completedCount === 1) return Deferred.succeed(firstCompleted, undefined);
+            if (completedCount === 3) return Deferred.succeed(allCompleted, undefined);
+          }
+          if (event.type === "turn.started" && completedCount === 1) {
+            return Deferred.succeed(syntheticStarted, undefined);
+          }
+          return Effect.void;
+        }),
+        Effect.forkChild,
+      );
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "full-access",
+      });
+
+      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "first", attachments: [] });
+      emitAssistantUsage(
+        harness.query,
+        "sdk-resultless-accounting",
+        "first-block",
+        "first",
+        { input_tokens: 40, cache_read_input_tokens: 60 },
+        "first-call",
+      );
+      emitSuccessResult(harness.query, "sdk-resultless-accounting", "first-result", {
+        input_tokens: 40,
+        cache_read_input_tokens: 60,
+      });
+      yield* Deferred.await(firstCompleted);
+
+      emitAssistantUsage(
+        harness.query,
+        "sdk-resultless-accounting",
+        "background-block",
+        "background",
+        { input_tokens: 2, cache_read_input_tokens: 8 },
+        "background-call",
+      );
+      yield* Deferred.await(syntheticStarted);
+      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "next", attachments: [] });
+
+      emitAssistantUsage(
+        harness.query,
+        "sdk-resultless-accounting",
+        "background-tail",
+        "late",
+        { input_tokens: 15 },
+        "background-call",
+      );
+      emitAssistantUsage(
+        harness.query,
+        "sdk-resultless-accounting",
+        "next-block",
+        "next",
+        { input_tokens: 20 },
+        "next-call",
+      );
+      emitSuccessResult(harness.query, "sdk-resultless-accounting", "next-result", {
+        input_tokens: 20,
+      });
+      yield* Deferred.await(allCompleted);
+      assert.equal(
+        events.filter((event) => event.type === "turn.completed")[1]?.payload.mainLoopTokens,
+        10,
+      );
+      assert.deepEqual(
+        events
+          .filter((event) => event.type === "turn.completed")
+          .map((event) => (event.payload as Record<string, unknown>).claudeResultObserved),
+        [true, false, true],
+      );
+      assert.deepEqual(
+        events.flatMap((event) =>
+          event.type === "turn.completed" ? [event.payload.mainLoopCacheReadTokens] : [],
+        ),
+        [60, 8, 0],
+      );
+      assert.deepEqual(
+        events
+          .filter((event) => event.type === "thread.token-usage.updated")
+          .map((event) => event.payload.usage.totalProcessedTokens),
+        [100, 100, 110, 110, 110, 130, 130],
+      );
+      const resumeCursor = (yield* adapter.listSessions())[0]!.resumeCursor as
+        | { processedTokenTotal?: number }
+        | undefined;
+      assert.equal(resumeCursor?.processedTokenTotal, 130);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect(
+    "keeps request accounting across interruption, late delivery, clear, and resume",
+    () => {
+      const harness = makeMultiQueryHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const start = {
+          threadId: THREAD_ID,
+          provider: "claudeAgent" as const,
+          runtimeMode: "full-access" as const,
+        };
+        yield* adapter.startSession(start);
+        let query = harness.queries[0]!;
+        const collect = () =>
+          adapter.streamEvents.pipe(
+            Stream.takeUntil((event) => event.type === "turn.completed"),
+            Stream.runCollect,
+            Effect.forkChild,
+          );
+        const first = yield* collect();
+        yield* adapter.sendTurn({ threadId: THREAD_ID, input: "first", attachments: [] });
+        emitAssistantUsage(
+          query,
+          "sdk-lifecycle",
+          "block-1",
+          "partial",
+          { input_tokens: 100 },
+          "call-1",
+        );
+        emitAssistantUsage(
+          query,
+          "sdk-lifecycle",
+          "block-2",
+          "partial",
+          { input_tokens: 100 },
+          "call-1",
+        );
+        yield* adapter.interruptTurn(THREAD_ID);
+        const failed = {
+          type: "result",
+          subtype: "error_during_execution",
+          is_error: true,
+          errors: ["interrupted"],
+          session_id: "sdk-lifecycle",
+          uuid: "failed-result",
+          usage: { input_tokens: 0, output_tokens: 0 },
+          modelUsage: {},
+          total_cost_usd: 0,
+        } as unknown as SDKMessage;
+        query.emit(failed);
+        const firstEvents = Array.from(yield* Fiber.join(first));
+        assert.equal(
+          firstEvents.find((event) => event.type === "turn.completed")?.payload.mainLoopTokens,
+          100,
+        );
+        assert.equal(
+          firstEvents.find((event) => event.type === "turn.completed")?.payload.state,
+          "interrupted",
+        );
+
+        const next = yield* collect();
+        yield* adapter.sendTurn({ threadId: THREAD_ID, input: "next", attachments: [] });
+        query.emit(failed);
+        emitAssistantUsage(
+          query,
+          "sdk-lifecycle",
+          "late-block",
+          "tail",
+          { input_tokens: 100 },
+          "call-1",
+        );
+        emitAssistantUsage(
+          query,
+          "sdk-lifecycle",
+          "new-block",
+          "next",
+          { input_tokens: 20 },
+          "call-2",
+        );
+        emitSuccessResult(query, "sdk-lifecycle", "next-result", { input_tokens: 20 });
+        const nextEvents = Array.from(yield* Fiber.join(next));
+        assert.deepEqual(
+          nextEvents
+            .filter((event) => event.type === "thread.token-usage.updated")
+            .map((event) => event.payload.usage.totalProcessedTokens),
+          [100, 120, 120],
+        );
+
+        const cleared = yield* collect();
+        yield* adapter.sendTurn({ threadId: THREAD_ID, input: "/clear", attachments: [] });
+        query.emit({
+          type: "conversation_reset",
+          new_conversation_id: "new-lifecycle",
+          session_id: "sdk-lifecycle",
+          uuid: "clear",
+        } as unknown as SDKMessage);
+        emitAssistantUsage(
+          query,
+          "new-lifecycle",
+          "after-clear",
+          "cleared",
+          { input_tokens: 20 },
+          "call-2",
+        );
+        emitSuccessResult(query, "new-lifecycle", "clear-result", { input_tokens: 20 });
+        yield* Fiber.join(cleared);
+        const resumeCursor = (yield* adapter.listSessions())[0]!.resumeCursor;
+        assert.equal((resumeCursor as { processedTokenTotal?: number }).processedTokenTotal, 140);
+        yield* adapter.stopSession(THREAD_ID);
+        yield* adapter.startSession({ ...start, resumeCursor });
+        query = harness.queries[1]!;
+        const resumed = yield* collect();
+        yield* adapter.sendTurn({ threadId: THREAD_ID, input: "resumed", attachments: [] });
+        emitAssistantUsage(query, "new-lifecycle", "resumed-block", "resumed", {
+          input_tokens: 10,
+        });
+        emitSuccessResult(query, "new-lifecycle", "resumed-result", { input_tokens: 10 });
+        const events = Array.from(yield* Fiber.join(resumed));
+        assert.deepEqual(
+          events
+            .filter((event) => event.type === "thread.token-usage.updated")
+            .map((event) => event.payload.usage.totalProcessedTokens),
+          [150, 150],
+        );
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.effect.each([
+    { boundary: true, expected: ["item.updated"] },
+    { boundary: false, expected: ["item.updated", "item.completed"] },
+  ])("publishes native compaction progress (boundary: $boundary)", ({ boundary, expected }) => {
+    const harness = makeHarness();
+    const nativeSessionId = "550e8400-e29b-41d4-a716-446655440000";
+    harness.query.supportedCommandList = [
+      { name: "compact", description: "Compact context", argumentHint: "" },
+    ];
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const events: Array<ProviderRuntimeEvent> = [];
+      const turnCompleted = yield* Deferred.make<void>();
+      yield* adapter.streamEvents.pipe(
+        Stream.runForEach((event) => {
+          if (event.type === "turn.completed") return Deferred.succeed(turnCompleted, undefined);
+          if (
+            (event.type === "item.updated" || event.type === "item.completed") &&
+            event.payload.itemType === "context_compaction"
+          ) {
+            events.push(event);
+          }
+          return Effect.void;
+        }),
+        Effect.forkChild,
+      );
+
+      const session = yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "full-access",
+        resumeCursor: { resume: nativeSessionId },
+      });
+      const turn = yield* adapter.sendTurn({
+        threadId: session.threadId,
+        input: "/compact",
+        attachments: [],
+      });
+      harness.query.emit({
+        type: "system",
+        subtype: "status",
+        status: "compacting",
+        session_id: nativeSessionId,
+        uuid: "status-compacting-progress",
+      } as unknown as SDKMessage);
+      if (boundary) {
+        emitCompactionBoundary(harness.query, nativeSessionId, "progress-boundary");
+      }
+      emitSuccessResult(harness.query, nativeSessionId, "progress-result", {
+        total_tokens: 1,
+        input_tokens: 1,
+        output_tokens: 0,
+      });
+      yield* Deferred.await(turnCompleted);
+
+      assert.deepEqual(
+        events.map((event) => event.type),
+        expected,
+      );
+      assert.equal(events[0]?.turnId, turn.turnId);
+      const terminal = events[1];
+      if (terminal?.type === "item.completed") {
+        assert.equal(terminal.payload.status, "failed");
+      }
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect("invalidates compaction-call usage until the next assistant response", () => {
+    const harness = makeHarness();
+    const nativeSessionId = "550e8400-e29b-41d4-a716-446655440000";
+    harness.query.supportedCommandList = [
+      { name: "compact", description: "Compact context", argumentHint: "" },
+    ];
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const observation = yield* observeCompactionUsageEvents(adapter, 4);
+
+      const session = yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "full-access",
+        resumeCursor: {
+          resume: nativeSessionId,
+          processedTokenTotal: 0,
+          tokenAccountingVersion: 1,
+        },
+      });
+      yield* adapter.sendTurn({
+        threadId: session.threadId,
+        input: "/compact",
+        attachments: [],
+      });
+
+      emitAssistantUsage(
+        harness.query,
+        nativeSessionId,
+        "assistant-before-compact",
+        "Preparing to compact",
+        { input_tokens: 1, cache_read_input_tokens: 149_999, output_tokens: 0 },
+      );
+      harness.query.emit({
+        type: "system",
+        subtype: "status",
+        status: "compacting",
+        session_id: nativeSessionId,
+        uuid: "status-compacting",
+      } as unknown as SDKMessage);
+      emitCompactionBoundary(harness.query, nativeSessionId, "compact-boundary");
+      emitAssistantUsage(harness.query, nativeSessionId, "assistant-compaction-call", "Compacted", {
+        input_tokens: 1,
+        cache_read_input_tokens: 189_999,
+        output_tokens: 0,
+      });
+      emitAssistantUsage(
+        harness.query,
+        nativeSessionId,
+        "another-compaction-block",
+        "Compacted text block",
+        { input_tokens: 1, cache_read_input_tokens: 189_999, output_tokens: 0 },
+        "assistant-compaction-call",
+      );
+      emitSuccessResult(harness.query, nativeSessionId, "result-compact", {
+        total_tokens: 350_000,
+        input_tokens: 2,
+        cache_read_input_tokens: 339_998,
+        output_tokens: 0,
+      });
+      yield* Deferred.await(observation.turnCompleted);
+
+      const nextTurn = yield* adapter.sendTurn({
+        threadId: session.threadId,
+        input: "continue",
+        attachments: [],
+      });
+      emitAssistantUsage(
+        harness.query,
+        nativeSessionId,
+        "assistant-after-compact",
+        "Fresh response",
+        { input_tokens: 1, cache_read_input_tokens: 19_999, output_tokens: 0 },
+      );
+
+      yield* Deferred.await(observation.eventsObserved);
+      const { events } = observation;
+      assert.deepEqual(
+        events.map((event) => event.type),
+        [
+          "thread.token-usage.updated",
+          "thread.state.changed",
+          "thread.token-usage.updated",
+          "thread.token-usage.updated",
+        ],
+      );
+      const firstUsage = events[0];
+      assertTokenUsageEvent(firstUsage);
+      assert.equal(firstUsage.payload.usage.usedTokens, 150_000);
+      const compaction = events[1];
+      assert.equal(compaction?.type, "thread.state.changed");
+      if (compaction?.type === "thread.state.changed") {
+        assert.equal(compaction.payload.state, "compacted");
+      }
+      const accountingUsage = events[2];
+      assertTokenUsageEvent(accountingUsage);
+      assert.deepEqual(accountingUsage.payload.usage, {
+        usedTokens: 0,
+        tokenAccountingVersion: 1,
+        totalProcessedTokens: 350_000,
+      });
+      const freshUsage = events[3];
+      assertTokenUsageEvent(freshUsage);
+      assert.equal(freshUsage.turnId, nextTurn.turnId);
+      assert.equal(freshUsage.payload.usage.usedTokens, 20_000);
+      assert.equal(freshUsage.payload.usage.totalProcessedTokens, 370_000);
+      const resumeCursor = (yield* adapter.listSessions()).find(
+        (candidate) => candidate.threadId === session.threadId,
+      )?.resumeCursor as Record<string, unknown> | undefined;
+      assert.equal(resumeCursor?.processedTokenTotal, 370_000);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect("resumes cumulative token accounting from the durable cursor", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const usageFiber = yield* Stream.filter(
+        adapter.streamEvents,
+        (event) => event.type === "thread.token-usage.updated",
+      ).pipe(Stream.take(2), Stream.runCollect, Effect.forkChild);
+
+      const session = yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "full-access",
+        resumeCursor: {
+          threadId: THREAD_ID,
+          processedTokenTotal: 350_000,
+          tokenAccountingVersion: 1,
+        },
+      });
+      yield* adapter.sendTurn({
+        threadId: session.threadId,
+        input: "continue",
+        attachments: [],
+      });
+      emitAssistantUsage(
+        harness.query,
+        "sdk-session-resumed-accounting",
+        "assistant-resumed-accounting",
+        "Fresh response",
+        { input_tokens: 1, cache_read_input_tokens: 19_999, output_tokens: 0 },
+      );
+      emitSuccessResult(
+        harness.query,
+        "sdk-session-resumed-accounting",
+        "result-resumed-accounting",
+        { total_tokens: 50_000 },
+      );
+
+      const usageEvents = Array.from(yield* Fiber.join(usageFiber));
+      assertTokenUsageEvent(usageEvents[0]);
+      const { claudeCache, ...resumedUsage } = usageEvents[0].payload.usage;
+      assert.equal(claudeCache?.source, "request-usage");
+      assert.deepEqual(resumedUsage, {
+        usedTokens: 20_000,
+        tokenAccountingVersion: 1,
+        lastUsedTokens: 20_000,
+        totalProcessedTokens: 370_000,
+        maxTokens: 1_000_000,
+        inputTokens: 20_000,
+        cacheReadInputTokens: 19_999,
+        lastCacheReadInputTokens: 19_999,
+      });
+      assertTokenUsageEvent(usageEvents[1]);
+      assert.equal(usageEvents[1].payload.usage.totalProcessedTokens, 400_000);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect("does not promote partial accounting from a legacy resume cursor", () => {
+    const harness = makeHarness();
+    const nativeSessionId = "550e8400-e29b-41d4-a716-446655440000";
+    harness.query.supportedCommandList = [
+      { name: "compact", description: "Compact context", argumentHint: "" },
+    ];
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const observation = yield* observeCompactionUsageEvents(adapter, 3);
+
+      const session = yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "full-access",
+        resumeCursor: {
+          threadId: THREAD_ID,
+          resume: nativeSessionId,
+          turnCount: 1,
+          processedTokenTotal: 999_999,
+        },
+      });
+      yield* adapter.sendTurn({
+        threadId: session.threadId,
+        input: "/compact",
+        attachments: [],
+      });
+      emitCompactionBoundary(harness.query, nativeSessionId, "legacy-compact-boundary");
+      emitAssistantUsage(harness.query, nativeSessionId, "legacy-compaction-call", "Compacted", {
+        total_tokens: 190_000,
+      });
+      emitSuccessResult(harness.query, nativeSessionId, "legacy-result-compact", {
+        total_tokens: 190_000,
+      });
+
+      yield* Deferred.await(observation.turnCompleted);
+
+      yield* adapter.sendTurn({
+        threadId: session.threadId,
+        input: "continue",
+        attachments: [],
+      });
+      emitAssistantUsage(
+        harness.query,
+        nativeSessionId,
+        "legacy-fresh-assistant",
+        "Fresh response",
+        { total_tokens: 20_000 },
+      );
+      emitSuccessResult(harness.query, nativeSessionId, "legacy-fresh-result", {
+        total_tokens: 50_000,
+      });
+
+      yield* Deferred.await(observation.eventsObserved);
+      const { events } = observation;
+      assert.deepEqual(
+        events.map((event) => event.type),
+        ["thread.state.changed", "thread.token-usage.updated", "thread.token-usage.updated"],
+      );
+      for (const event of events) {
+        if (event.type === "thread.token-usage.updated") {
+          assert.equal(event.payload.usage.totalProcessedTokens, undefined);
+        }
+      }
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
     );
   });
 
@@ -8444,6 +11728,11 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         threadId: THREAD_ID,
         provider: "claudeAgent",
         runtimeMode: "full-access",
+        modelSelection: {
+          provider: "claudeAgent",
+          model: "claude-sonnet-5",
+          options: { autoCompactWindow: "200k" },
+        },
       });
       yield* adapter.sendTurn({
         threadId: session.threadId,
@@ -8470,14 +11759,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
 
       harness.query.emit(bigUsageAssistant("ctx-1"));
       harness.query.emit(bigUsageAssistant("ctx-2"));
-      harness.query.emit({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        errors: [],
-        session_id: "sdk-session-context",
-        uuid: "result-ctx",
-      } as unknown as SDKMessage);
+      emitSuccessResult(harness.query, "sdk-session-context", "result-ctx");
 
       const warnings = Array.from(yield* Fiber.join(warningsFiber));
       assert.equal(warnings.length, 1);
@@ -8487,8 +11769,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         assert.ok(warning.payload.message.includes("80%"));
       }
 
-      // The second oversized request must not emit another warning; the turn
-      // completed without a second runtime.warning in the stream.
       const thread = yield* adapter.readThread(session.threadId);
       assert.ok(thread.turns.length >= 1);
     }).pipe(
@@ -8497,64 +11777,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     );
   });
 
-  it.effect("warns about large prompts past 200k on a 1M session", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-
-      const warningsFiber = yield* Stream.filter(
-        adapter.streamEvents,
-        (event) => event.type === "runtime.warning" && event.payload.message.includes("processing"),
-      ).pipe(Stream.take(1), Stream.runCollect, Effect.forkChild);
-
-      const session = yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        runtimeMode: "full-access",
-        modelSelection: {
-          provider: "claudeAgent",
-          model: "claude-opus-4-6",
-          options: { autoCompactWindow: "1m" },
-        },
-      });
-      yield* adapter.sendTurn({
-        threadId: session.threadId,
-        input: "hello",
-        attachments: [],
-      });
-
-      harness.query.emit({
-        type: "assistant",
-        session_id: "sdk-session-1m",
-        uuid: "assistant-1m",
-        parent_tool_use_id: null,
-        message: {
-          id: "assistant-message-1m",
-          content: [{ type: "text", text: "working" }],
-          usage: {
-            input_tokens: 2,
-            cache_read_input_tokens: 320_000,
-            output_tokens: 5,
-          },
-        },
-      } as unknown as SDKMessage);
-
-      const warnings = Array.from(yield* Fiber.join(warningsFiber));
-      assert.equal(warnings.length, 1);
-      const warning = warnings[0];
-      assert.equal(warning?.type, "runtime.warning");
-      if (warning?.type === "runtime.warning") {
-        assert.ok(warning.payload.message.includes("logical prompt tokens per request"));
-        assert.ok(warning.payload.message.includes("cached reads cost less"));
-        assert.ok(!warning.payload.message.includes("premium"));
-      }
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
-
-  it.effect("uses the requested Claude auto-compact budget for in-flight usage snapshots", () => {
+  it.effect("uses the opted-in 1M capacity for progress usage", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
@@ -8568,6 +11791,11 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         threadId: THREAD_ID,
         provider: "claudeAgent",
         runtimeMode: "full-access",
+        modelSelection: {
+          provider: "claudeAgent",
+          model: "claude-opus-4-6",
+          options: { autoCompactWindow: "1m" },
+        },
       });
       yield* adapter.sendTurn({
         threadId: session.threadId,
@@ -8612,87 +11840,108 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     );
   });
 
-  it.effect("preserves the 1m auto-compact budget when final model usage reports 200k", () => {
-    const harness = makeHarness();
+  it.effect.each([
+    { fail: "", expected: "the compacted copy" },
+    { fail: "spawn", expected: "the original session if the copy fails to start" },
+    { fail: "async", expected: "the original session after asynchronous initialization failure" },
+  ])("resumes $expected", ({ fail }) => {
+    const id = "550e8400-e29b-41d4-a716-446655440000";
+    const copyId = "550e8400-e29b-41d4-a716-446655440001";
     return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-
-      const runtimeEventsFiber = yield* Stream.filter(
-        adapter.streamEvents,
-        (event) => event.type === "thread.token-usage.updated",
-      ).pipe(Stream.take(2), Stream.runCollect, Effect.forkChild);
-
-      const session = yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        runtimeMode: "full-access",
+      const baseDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const store = {
+        fork: vi.fn(async () => copyId),
+        verify: vi.fn(async () => true),
+        discard: vi.fn(async () => {}),
+      };
+      let copyStarts = 0;
+      const harness = makeMultiQueryHarness({
+        baseDir,
+        makeCompactionStore: () => store,
+        onCreate: (opts) => {
+          // The first launch compacts the copy. The second one resumes it for chat.
+          if (opts.resume === copyId && ++copyStarts === 2) {
+            if (fail === "spawn") throw new Error("Copy failed to start");
+            Object.assign(harness.queries.at(-1)!, {
+              initializationResult: async () => {
+                if (fail === "async") throw new Error("CLI exited before initialization");
+              },
+            });
+          }
+        },
       });
-      yield* adapter.sendTurn({
-        threadId: session.threadId,
-        input: "hello",
-        modelSelection: {
+      yield* Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const modelSelection = { provider: "claudeAgent" as const, model: "claude-sonnet-4-6" };
+        const input = { threadId: THREAD_ID, modelSelection, attachments: [], input: "hello" };
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
           provider: "claudeAgent",
-          model: "claude-opus-4-6",
-          options: {
-            autoCompactWindow: "1m",
-          },
-        },
-        attachments: [],
-      });
-
-      harness.query.emit({
-        type: "system",
-        subtype: "task_progress",
-        task_id: "task-usage-1m-final",
-        description: "Thinking through the larger context",
-        usage: {
-          total_tokens: 23_000,
-        },
-        session_id: "sdk-session-task-usage-1m-final",
-        uuid: "task-usage-progress-1m-final",
-      } as unknown as SDKMessage);
-
-      harness.query.emit({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        duration_ms: 1234,
-        duration_api_ms: 1200,
-        num_turns: 1,
-        result: "done",
-        stop_reason: "end_turn",
-        session_id: "sdk-session-result-usage-1m-final",
-        usage: {
-          total_tokens: 23_000,
-        },
-        modelUsage: {
-          "claude-opus-4-6": {
-            contextWindow: 200000,
-            maxOutputTokens: 64000,
-          },
-        },
-      } as unknown as SDKMessage);
-      harness.query.finish();
-
-      const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
-      const usageEvents = runtimeEvents.filter(
-        (event) => event.type === "thread.token-usage.updated",
-      );
-      const finalUsageEvent = usageEvents.at(-1);
-      assert.equal(finalUsageEvent?.type, "thread.token-usage.updated");
-      if (finalUsageEvent?.type === "thread.token-usage.updated") {
-        assert.deepEqual(finalUsageEvent.payload, {
-          usage: {
-            usedTokens: 23_000,
-            lastUsedTokens: 23_000,
-            maxTokens: 1_000_000,
-          },
+          modelSelection: { ...modelSelection, model: "claude-opus-4-6" },
+          cwd: baseDir,
+          runtimeMode: "full-access",
+          backgroundCompactionEnabled: true,
+          lifecycleGeneration: "g1",
+          providerOptions: { claudeAgent: { homePath: baseDir } },
         });
-      }
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
+        const source = harness.queries[0]!;
+        Object.assign(source, {
+          getSettings: async () => ({
+            effective: Object.assign({}, ...source.applyFlagSettingsCalls),
+          }),
+        });
+        source.setContextUsageResponse({
+          apiUsage: null,
+          categories: [],
+          totalTokens: 161000,
+          maxTokens: 200000,
+          rawMaxTokens: 200000,
+          percentage: 80.5,
+          gridRows: [],
+          model: modelSelection.model,
+          memoryFiles: [],
+          mcpTools: [],
+          agents: [],
+          autoCompactThreshold: 167000,
+          isAutoCompactEnabled: true,
+        });
+        yield* adapter.sendTurn(input, { usePreparedClaudeCompaction: true });
+        emitAssistantUsage(source, id, "complete", "done", { input_tokens: 161000 });
+        emitSuccessResult(source, id, "first-result");
+        yield* Effect.promise(() => vi.waitFor(() => assert.lengthOf(harness.queries, 2)));
+        const copy = harness.queries[1]!;
+        assert.equal(harness.createInputs[1]?.options.resume, copyId);
+        assert.deepEqual(harness.createInputs[1]?.options.tools, []);
+        copy.emit({
+          type: "system",
+          subtype: "compact_boundary",
+          compact_metadata: { trigger: "manual", pre_tokens: 161000, post_tokens: 2000 },
+          session_id: copyId,
+          uuid: "boundary",
+        } as unknown as SDKMessage);
+        emitSuccessResult(copy, copyId, "summary-result");
+        yield* Effect.promise(() =>
+          vi.waitFor(() => assert.equal(store.verify.mock.calls.length, 1)),
+        );
+        const claim = adapter.prepareClaudeCompactionSwap!;
+        assert.isUndefined(yield* claim(input, "wrong-generation"));
+        assert.isUndefined(yield* claim({ ...input, input: "/compact" }, "g1"));
+        assert.isUndefined(
+          yield* claim(
+            { ...input, modelSelection: { ...modelSelection, model: "claude-opus-4-6" } },
+            "g1",
+          ),
+        );
+        const start = yield* claim(input, "g1");
+        assert.isDefined(start);
+        const resumed = yield* start!("g2");
+        assert.propertyVal(resumed.resumeCursor, "resume", fail ? id : copyId);
+        assert.equal(store.discard.mock.calls.length, fail ? 1 : 0);
+        if (!fail) assert.notProperty(resumed.resumeCursor, "resumeSessionAt");
+        const turn = yield* adapter.sendTurn(input);
+        assert.propertyVal(turn.resumeCursor, "turnCount", 1);
+      }).pipe(Effect.provide(harness.layer));
+    }).pipe(Effect.provide(NodeServices.layer));
   });
 
   it.effect("uses the SDK's live context usage and auto-compact threshold at completion", () => {
@@ -8731,14 +11980,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         runtimeMode: "full-access",
         modelSelection: { provider: "claudeAgent", model: "claude-sonnet-5" },
       });
-      harness.query.emit({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        errors: [],
-        session_id: "sdk-session-context-usage",
-        uuid: "result-context-usage",
-      } as unknown as SDKMessage);
+      emitSuccessResult(harness.query, "sdk-session-context-usage", "result-context-usage");
 
       const usageEvent = yield* Fiber.join(usageFiber);
       assert.equal(usageEvent._tag, "Some");
@@ -8750,11 +11992,85 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         assert.equal(usageEvent.value.payload.usage.compactsAutomatically, true);
       }
       assert.equal(harness.query.getContextUsageCalls, 1);
+      assert.deepEqual(harness.query.getContextUsageDetails, ["summary"]);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
   });
+
+  for (const [nextModel, expectedBudget] of [
+    ["claude-sonnet-5", 150_000],
+    ["claude-fable-5-1", 1_000_000],
+  ] as const) {
+    it.effect(`keeps live context only for the same model before ${nextModel}`, () => {
+      const harness = makeHarness();
+      harness.query.setContextUsageResponse({
+        categories: [],
+        totalTokens: 100,
+        maxTokens: 200_000,
+        rawMaxTokens: 200_000,
+        percentage: 0,
+        gridRows: [],
+        model: "claude-sonnet-5",
+        memoryFiles: [],
+        mcpTools: [],
+        agents: [],
+        autoCompactThreshold: 150_000,
+        isAutoCompactEnabled: true,
+        apiUsage: {
+          input_tokens: 100,
+          output_tokens: 0,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 0,
+        },
+      });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const firstUsage = yield* adapter.streamEvents.pipe(
+          Stream.filter((event) => event.type === "thread.token-usage.updated"),
+          Stream.runHead,
+          Effect.forkChild,
+        );
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: "claudeAgent",
+          runtimeMode: "full-access",
+          modelSelection: { provider: "claudeAgent", model: "claude-sonnet-5" },
+        });
+        emitSuccessResult(harness.query, "context-switch", "context-switch-result");
+        yield* Fiber.join(firstUsage);
+        const nextUsage = yield* adapter.streamEvents.pipe(
+          Stream.filter((event) => event.type === "thread.token-usage.updated"),
+          Stream.runHead,
+          Effect.forkChild,
+        );
+        yield* adapter.sendTurn({
+          threadId: THREAD_ID,
+          input: "continue",
+          attachments: [],
+          modelSelection: { provider: "claudeAgent", model: nextModel },
+        });
+        harness.query.emit({
+          type: "system",
+          subtype: "task_progress",
+          task_id: "context-progress",
+          description: "Working",
+          usage: { total_tokens: 1000 },
+          session_id: "context-switch",
+          uuid: "context-progress",
+        } as unknown as SDKMessage);
+        const usage = yield* Fiber.join(nextUsage);
+        assert.equal(usage._tag, "Some");
+        if (usage._tag === "Some" && usage.value.type === "thread.token-usage.updated") {
+          assert.equal(usage.value.payload.usage.maxTokens, expectedBudget);
+        }
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+  }
 
   it.effect("completes turns when the Claude context-usage control request hangs", () => {
     const harness = makeHarness();
@@ -8777,18 +12093,12 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         input: "hello",
         attachments: [],
       });
-      harness.query.emit({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        errors: [],
-        session_id: "sdk-session-context-timeout",
-        uuid: "result-context-timeout",
-      } as unknown as SDKMessage);
+      emitSuccessResult(harness.query, "sdk-session-context-timeout", "result-context-timeout");
 
       const completed = yield* Fiber.join(completedFiber);
       assert.equal(completed._tag, "Some");
       assert.equal(harness.query.getContextUsageCalls, 1);
+      assert.deepEqual(harness.query.getContextUsageDetails, ["summary"]);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
@@ -8819,83 +12129,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       assert.include(promptText ?? "", "Synara plan mode is active.");
       assert.include(promptText ?? "", "<proposed_plan>");
       assert.include(promptText ?? "", "User request:\nplan this for me");
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
-
-  it.effect("restores base permission mode on sendTurn when interactionMode is default", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-
-      const session = yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        runtimeMode: "full-access",
-      });
-
-      // First turn in plan mode
-      yield* adapter.sendTurn({
-        threadId: session.threadId,
-        input: "plan this",
-        interactionMode: "plan",
-        attachments: [],
-      });
-
-      // Complete the turn so we can send another
-      const turnCompletedFiber = yield* Stream.filter(
-        adapter.streamEvents,
-        (event) => event.type === "turn.completed",
-      ).pipe(Stream.runHead, Effect.forkChild);
-
-      harness.query.emit({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        errors: [],
-        session_id: "sdk-session-plan-restore",
-        uuid: "result-plan",
-      } as unknown as SDKMessage);
-
-      yield* Fiber.join(turnCompletedFiber);
-
-      // Second turn back to default
-      yield* adapter.sendTurn({
-        threadId: session.threadId,
-        input: "now do it",
-        interactionMode: "default",
-        attachments: [],
-      });
-
-      // First call sets "plan", second call restores "bypassPermissions" (the base for full-access)
-      assert.deepEqual(harness.query.setPermissionModeCalls, ["plan", "bypassPermissions"]);
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
-
-  it.effect("skips restoring the base permission mode when it matches the spawn mode", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-
-      const session = yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        runtimeMode: "full-access",
-      });
-      yield* adapter.sendTurn({
-        threadId: session.threadId,
-        input: "hello",
-        attachments: [],
-      });
-
-      // The base (bypassPermissions) already matches the mode the CLI spawned in,
-      // so no redundant control request is issued on the first turn.
-      assert.deepEqual(harness.query.setPermissionModeCalls, []);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
@@ -8947,14 +12180,11 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         (event) => event.type === "turn.completed",
       ).pipe(Stream.runHead, Effect.forkChild);
 
-      harness.query.emit({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        errors: [],
-        session_id: "sdk-session-plan-settings-base",
-        uuid: "result-plan-settings-base",
-      } as unknown as SDKMessage);
+      emitSuccessResult(
+        harness.query,
+        "sdk-session-plan-settings-base",
+        "result-plan-settings-base",
+      );
 
       yield* Fiber.join(turnCompletedFiber);
 
@@ -8971,51 +12201,55 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     );
   });
 
-  it.effect("does not leave Claude in plan mode when a follow-up omits interactionMode", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
+  it.effect.each([
+    { label: "omits interactionMode", interactionMode: undefined },
+    { label: "switches to Debug", interactionMode: "debug" },
+  ] as const)(
+    "does not leave Claude in plan mode when a follow-up $label",
+    ({ interactionMode }) => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
 
-      const session = yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: "claudeAgent",
-        runtimeMode: "full-access",
-      });
-      yield* adapter.sendTurn({
-        threadId: session.threadId,
-        input: "plan this",
-        interactionMode: "plan",
-        attachments: [],
-      });
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: "claudeAgent",
+          runtimeMode: "full-access",
+        });
+        yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "plan this",
+          interactionMode: "plan",
+          attachments: [],
+        });
 
-      const turnCompletedFiber = yield* Stream.filter(
-        adapter.streamEvents,
-        (event) => event.type === "turn.completed",
-      ).pipe(Stream.runHead, Effect.forkChild);
+        const turnCompletedFiber = yield* Stream.filter(
+          adapter.streamEvents,
+          (event) => event.type === "turn.completed",
+        ).pipe(Stream.runHead, Effect.forkChild);
 
-      harness.query.emit({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        errors: [],
-        session_id: "sdk-session-plan-omitted-reset",
-        uuid: "result-plan-omitted-reset",
-      } as unknown as SDKMessage);
+        emitSuccessResult(
+          harness.query,
+          "sdk-session-plan-omitted-reset",
+          "result-plan-omitted-reset",
+        );
 
-      yield* Fiber.join(turnCompletedFiber);
+        yield* Fiber.join(turnCompletedFiber);
 
-      yield* adapter.sendTurn({
-        threadId: session.threadId,
-        input: "now build it",
-        attachments: [],
-      });
+        yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "now build it",
+          ...(interactionMode ? { interactionMode } : {}),
+          attachments: [],
+        });
 
-      assert.deepEqual(harness.query.setPermissionModeCalls, ["plan", "bypassPermissions"]);
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
+        assert.deepEqual(harness.query.setPermissionModeCalls, ["plan", "bypassPermissions"]);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
 
   it.effect("captures ExitPlanMode as a proposed plan and denies auto-exit", () => {
     const harness = makeHarness();
@@ -9224,14 +12458,12 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
 
-      // Start session in approval-required mode so canUseTool fires.
       const session = yield* adapter.startSession({
         threadId: THREAD_ID,
         provider: "claudeAgent",
         runtimeMode: "approval-required",
       });
 
-      // Drain the session startup events (started, configured, state.changed).
       yield* Stream.take(adapter.streamEvents, 3).pipe(Stream.runDrain);
 
       yield* adapter.sendTurn({
@@ -9267,7 +12499,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         return;
       }
 
-      // Simulate Claude calling AskUserQuestion with structured questions.
       const askInput = {
         questions: [
           {
@@ -9288,7 +12519,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         requestId: "request-tool-ask-1",
       });
 
-      // The adapter should emit a user-input.requested event.
       const requestedEvent = yield* Stream.runHead(adapter.streamEvents);
       assert.equal(requestedEvent._tag, "Some");
       if (requestedEvent._tag !== "Some") {
@@ -9306,14 +12536,12 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         providerItemId: ProviderItemId.makeUnsafe("tool-ask-1"),
       });
 
-      // Respond with the user's answers.
       yield* adapter.respondToUserInput(
         session.threadId,
         ApprovalRequestId.makeUnsafe(requestId!),
         { Framework: "React" },
       );
 
-      // The adapter should emit a user-input.resolved event.
       const resolvedEvent = yield* Stream.runHead(adapter.streamEvents);
       assert.equal(resolvedEvent._tag, "Some");
       if (resolvedEvent._tag !== "Some") {
@@ -9330,13 +12558,11 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         providerItemId: ProviderItemId.makeUnsafe("tool-ask-1"),
       });
 
-      // The canUseTool promise should resolve with the answers in SDK format.
       const permissionResult = yield* Effect.promise(() => permissionPromise);
       assert.equal((permissionResult as PermissionResult).behavior, "allow");
       const updatedInput = (permissionResult as { updatedInput: Record<string, unknown> })
         .updatedInput;
       assert.deepEqual(updatedInput.answers, { "Which framework?": "React" });
-      // Original questions should be passed through.
       assert.deepEqual(updatedInput.questions, askInput.questions);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
@@ -9444,8 +12670,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
 
-      // In full-access mode, regular tools are auto-approved.
-      // AskUserQuestion should still go through the user-input flow.
       const session = yield* adapter.startSession({
         threadId: THREAD_ID,
         provider: "claudeAgent",
@@ -9481,7 +12705,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         requestId: "request-tool-ask-2",
       });
 
-      // Should still get user-input.requested even in full-access mode.
       const requestedEvent = yield* Stream.runHead(adapter.streamEvents);
       assert.equal(requestedEvent._tag, "Some");
       if (requestedEvent._tag !== "Some" || requestedEvent.value.type !== "user-input.requested") {
@@ -9496,7 +12719,6 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         { "Deploy to which env?": "Staging" },
       );
 
-      // Drain the resolved event.
       yield* Stream.runHead(adapter.streamEvents);
 
       const permissionResult = yield* Effect.promise(() => permissionPromise);
@@ -9508,6 +12730,60 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
+  });
+
+  it.effect("denies an already aborted AskUserQuestion without publishing a prompt", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "full-access",
+      });
+      yield* Stream.take(adapter.streamEvents, 3).pipe(Stream.runDrain);
+      const canUseTool = harness.getLastCreateQueryInput()!.options.canUseTool!;
+      const questions = [
+        {
+          id: "Q",
+          header: "Q",
+          question: "Continue?",
+          options: [{ label: "Yes", description: "Proceed" }],
+        },
+      ];
+      const denied = yield* Effect.promise(() =>
+        canUseTool(
+          "AskUserQuestion",
+          { questions },
+          {
+            signal: AbortSignal.abort(),
+            toolUseID: "aborted-ask",
+            requestId: "aborted-ask",
+          },
+        ),
+      );
+      assert.equal(denied?.behavior, "deny");
+      const next = canUseTool(
+        "AskUserQuestion",
+        { questions },
+        {
+          signal: new AbortController().signal,
+          toolUseID: "live-ask",
+          requestId: "live-ask",
+        },
+      );
+      const event = yield* Stream.runHead(adapter.streamEvents);
+      assert.equal(event._tag, "Some");
+      if (event._tag !== "Some" || event.value.type !== "user-input.requested")
+        return assert.fail("Expected live question");
+      assert.equal(event.value.providerRefs?.providerItemId, "live-ask");
+      yield* adapter.respondToUserInput(
+        THREAD_ID,
+        ApprovalRequestId.makeUnsafe(event.value.requestId!),
+        { Q: "Yes" },
+      );
+      assert.equal((yield* Effect.promise(() => next))?.behavior, "allow");
+    }).pipe(Effect.provide(harness.layer));
   });
 
   it.effect("denies AskUserQuestion when the waiting turn is aborted", () => {
@@ -10028,3 +13304,4199 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     );
   });
 });
+
+describe("ClaudeAdapterLive forkThread", () => {
+  let configDir: string;
+  beforeEach(() => {
+    configDir = mkdtempSync(path.join(os.tmpdir(), "claude-fork-config-"));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(configDir, { recursive: true, force: true });
+  });
+  const SOURCE_SESSION_ID = "7f9c2f60-1111-4a2b-9c3d-8e5f6a7b8c9d";
+
+  it.effect.each([
+    { stopReason: "end_turn", selected: false },
+    { stopReason: "max_tokens", selected: false },
+    { stopReason: undefined, selected: false },
+    { stopReason: "end_turn", selected: true },
+  ])("pins external imports to the completed assistant uuid (%j)", ({ stopReason, selected }) => {
+    const forkNativeSession = vi.fn(async () => ({ sessionId: "independent-copy" }));
+    const layer = makeClaudeAdapterLive({
+      forkNativeSession,
+      readNativeSessionMessages: async () => [
+        {
+          type: "assistant",
+          uuid: "completed-uuid",
+          session_id: SOURCE_SESSION_ID,
+          message: {
+            ...(stopReason === undefined ? {} : { stop_reason: stopReason }),
+            content: [{ type: "text", text: "Finished" }],
+          },
+          parent_tool_use_id: null,
+          parent_agent_id: null,
+        },
+        ...(selected
+          ? [
+              {
+                type: "assistant" as const,
+                uuid: "future-uuid",
+                session_id: SOURCE_SESSION_ID,
+                message: {
+                  stop_reason: "end_turn",
+                  content: [{ type: "text", text: "Unseen later response" }],
+                },
+                parent_tool_use_id: null,
+                parent_agent_id: null,
+              },
+            ]
+          : []),
+      ],
+    }).pipe(
+      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(NodeServices.layer),
+    );
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const copied = yield* adapter.forkThread!({
+        sourceThreadId: THREAD_ID,
+        threadId: RESUME_THREAD_ID,
+        sourceCwd: "/repo/source",
+        ...(selected ? { throughTurnId: TurnId.makeUnsafe("selected-turn") } : {}),
+        sourceResumeCursor: {
+          resume: SOURCE_SESSION_ID,
+          ...(selected
+            ? {
+                turnBoundaries: [
+                  {
+                    turnId: "selected-turn",
+                    sessionId: SOURCE_SESSION_ID,
+                    assistantUuid: "completed-uuid",
+                  },
+                ],
+              }
+            : {}),
+        },
+        runtimeMode: "full-access",
+        requireCompletedSource: true,
+      });
+      assert.deepEqual(forkNativeSession.mock.calls[0], [
+        SOURCE_SESSION_ID,
+        { dir: "/repo/source", upToMessageId: "completed-uuid" },
+      ]);
+      assert.equal((copied.resumeCursor as { resume: string }).resume, "independent-copy");
+      assert.equal((yield* adapter.listSessions()).length, 0);
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect.each([
+    { stopReason: "max_tokens", content: [{ type: "tool_use", id: "pending" }] },
+    { stopReason: null, content: [{ type: "text", text: "Still streaming" }] },
+    { stopReason: undefined, content: [] },
+  ])("rejects external import at an unfinished boundary (%j)", ({ stopReason, content }) => {
+    const forkNativeSession = vi.fn(async () => ({ sessionId: "unexpected" }));
+    const layer = makeClaudeAdapterLive({
+      forkNativeSession,
+      readNativeSessionMessages: async () => [
+        {
+          type: "assistant",
+          uuid: "unfinished-uuid",
+          session_id: SOURCE_SESSION_ID,
+          message: { stop_reason: stopReason, content },
+          parent_tool_use_id: null,
+          parent_agent_id: null,
+        },
+      ],
+    }).pipe(
+      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(NodeServices.layer),
+    );
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const result = yield* Effect.result(
+        adapter.forkThread!({
+          sourceThreadId: THREAD_ID,
+          threadId: RESUME_THREAD_ID,
+          sourceCwd: "/repo/source",
+          sourceResumeCursor: { resume: SOURCE_SESSION_ID },
+          runtimeMode: "full-access",
+          requireCompletedSource: true,
+        }),
+      );
+      assert.equal(result._tag, "Failure");
+      assert.equal(forkNativeSession.mock.calls.length, 0);
+    }).pipe(Effect.provide(layer));
+  });
+
+  function makeForkLayer(
+    forkNativeSession: NonNullable<ClaudeAdapterLiveOptions["forkNativeSession"]>,
+  ) {
+    return makeClaudeAdapterLive({ forkNativeSession }).pipe(
+      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(NodeServices.layer),
+    );
+  }
+
+  it.effect("forks natively from the persisted cursor and drops source uuid pins", () => {
+    const forkCalls: Array<{
+      readonly sessionId: string;
+      readonly options: { readonly dir?: string; readonly upToMessageId?: string } | undefined;
+    }> = [];
+    const layer = makeForkLayer(async (sessionId, options) => {
+      forkCalls.push({ sessionId, options });
+      return { sessionId: "forked-session-1" };
+    });
+
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const result = yield* adapter.forkThread!({
+        sourceThreadId: THREAD_ID,
+        threadId: RESUME_THREAD_ID,
+        runtimeMode: "full-access",
+        sourceCwd: "/repo/source",
+        sourceResumeCursor: {
+          threadId: String(THREAD_ID),
+          resume: SOURCE_SESSION_ID,
+          resumeSessionAt: "assistant-uuid-9",
+          turnCount: 4,
+        },
+      });
+
+      assert.deepEqual(forkCalls, [
+        {
+          sessionId: SOURCE_SESSION_ID,
+          options: { dir: "/repo/source", upToMessageId: "assistant-uuid-9" },
+        },
+      ]);
+      assert.deepEqual(result, {
+        threadId: RESUME_THREAD_ID,
+        resumeCursor: {
+          threadId: RESUME_THREAD_ID,
+          resume: "forked-session-1",
+          turnCount: 4,
+          processedTokenTotal: 0,
+          tokenAccountingVersion: 1,
+        },
+      });
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(layer),
+    );
+  });
+
+  it.effect("refuses a native fork while the source turn is in flight", () => {
+    const query = new FakeClaudeQuery();
+    let forkCalls = 0;
+    const layer = makeClaudeAdapterLive({
+      createQuery: () => query,
+      forkNativeSession: async () => {
+        forkCalls += 1;
+        return { sessionId: "unexpected" };
+      },
+    }).pipe(
+      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(NodeServices.layer),
+    );
+
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "full-access",
+      });
+      yield* adapter.sendTurn({
+        threadId: THREAD_ID,
+        input: "Long-running work",
+        attachments: [],
+      });
+
+      const result = yield* adapter.forkThread!({
+        sourceThreadId: THREAD_ID,
+        threadId: RESUME_THREAD_ID,
+        runtimeMode: "full-access",
+        sourceResumeCursor: {
+          threadId: String(THREAD_ID),
+          resume: SOURCE_SESSION_ID,
+        },
+      }).pipe(Effect.result);
+
+      assert.equal(forkCalls, 0);
+      assert.equal(result._tag, "Failure");
+      if (result._tag !== "Failure") {
+        return;
+      }
+      assert.instanceOf(result.failure, ProviderAdapterValidationError);
+      if (result.failure instanceof ProviderAdapterValidationError) {
+        assert.include(result.failure.issue, "turn in flight");
+      }
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(layer),
+    );
+  });
+
+  it.effect("forks through the chosen turn's native boundary instead of the latest point", () => {
+    const forkCalls: Array<{ readonly upToMessageId?: string } | undefined> = [];
+    const layer = makeForkLayer(async (_sessionId, options) => {
+      forkCalls.push(options);
+      return { sessionId: "forked-through-turn" };
+    });
+
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.forkThread!({
+        sourceThreadId: THREAD_ID,
+        threadId: RESUME_THREAD_ID,
+        runtimeMode: "full-access",
+        throughTurnId: TurnId.makeUnsafe("turn-apple"),
+        sourceResumeCursor: {
+          threadId: String(THREAD_ID),
+          resume: SOURCE_SESSION_ID,
+          resumeSessionAt: "assistant-banana",
+          turnBoundaries: [
+            {
+              turnId: "turn-apple",
+              sessionId: SOURCE_SESSION_ID,
+              assistantUuid: "assistant-apple",
+            },
+            {
+              turnId: "turn-banana",
+              sessionId: SOURCE_SESSION_ID,
+              assistantUuid: "assistant-banana",
+            },
+          ],
+        },
+      });
+
+      assert.deepEqual(
+        forkCalls.map((options) => options?.upToMessageId),
+        ["assistant-apple"],
+      );
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(layer),
+    );
+  });
+
+  it.effect("refuses to fork at the latest point when the chosen turn has no boundary", () => {
+    let forkCalls = 0;
+    const layer = makeForkLayer(async () => {
+      forkCalls += 1;
+      return { sessionId: "unexpected" };
+    });
+
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const result = yield* adapter.forkThread!({
+        sourceThreadId: THREAD_ID,
+        threadId: RESUME_THREAD_ID,
+        runtimeMode: "full-access",
+        throughTurnId: TurnId.makeUnsafe("turn-apple"),
+        sourceResumeCursor: {
+          threadId: String(THREAD_ID),
+          resume: SOURCE_SESSION_ID,
+          resumeSessionAt: "assistant-banana",
+          turnBoundaries: [
+            { turnId: "turn-apple", sessionId: "older-session", assistantUuid: "assistant-apple" },
+          ],
+        },
+      }).pipe(Effect.result);
+
+      assert.equal(forkCalls, 0);
+      assert.equal(result._tag, "Failure");
+      if (result._tag === "Failure") {
+        assert.instanceOf(result.failure, ProviderAdapterValidationError);
+      }
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(layer),
+    );
+  });
+
+  it.effect("records completed turn boundaries for a later fork from an earlier turn", () => {
+    const query = new FakeClaudeQuery();
+    const forkCalls: Array<{ readonly upToMessageId?: string } | undefined> = [];
+    const layer = makeClaudeAdapterLive({
+      createQuery: () => query,
+      forkNativeSession: async (_sessionId, options) => {
+        forkCalls.push(options);
+        return { sessionId: "forked-live" };
+      },
+    }).pipe(
+      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(NodeServices.layer),
+    );
+
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "full-access",
+      });
+      const runTurn = (input: string, assistantUuid: string) =>
+        Effect.gen(function* () {
+          const completed = yield* adapter.streamEvents.pipe(
+            Stream.takeUntil((event) => event.type === "turn.completed"),
+            Stream.runCollect,
+            Effect.forkChild,
+          );
+          const turn = yield* adapter.sendTurn({ threadId: THREAD_ID, input, attachments: [] });
+          emitAssistantUsage(query, SOURCE_SESSION_ID, assistantUuid, "ok", { input_tokens: 1 });
+          emitSuccessResult(query, SOURCE_SESSION_ID, `${assistantUuid}-result`, {
+            input_tokens: 1,
+          });
+          yield* Fiber.join(completed);
+          return turn.turnId;
+        });
+      const appleTurnId = yield* runTurn("Remember APPLE", "assistant-apple");
+      const bananaTurnId = yield* runTurn("Remember BANANA", "assistant-banana");
+
+      const thirdCompleted = yield* adapter.streamEvents.pipe(
+        Stream.takeUntil((event) => event.type === "turn.completed"),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* adapter.sendTurn({
+        threadId: THREAD_ID,
+        input: "Command with no assistant message",
+        attachments: [],
+      });
+      emitSuccessResult(query, SOURCE_SESSION_ID, "no-assistant-result", { input_tokens: 0 });
+      yield* Fiber.join(thirdCompleted);
+
+      const cursor = (yield* adapter.listSessions())[0]?.resumeCursor as
+        | { readonly turnBoundaries?: unknown }
+        | undefined;
+      assert.deepEqual(cursor?.turnBoundaries, [
+        { turnId: appleTurnId, sessionId: SOURCE_SESSION_ID, assistantUuid: "assistant-apple" },
+        { turnId: bananaTurnId, sessionId: SOURCE_SESSION_ID, assistantUuid: "assistant-banana" },
+      ]);
+
+      yield* adapter.forkThread!({
+        sourceThreadId: THREAD_ID,
+        threadId: RESUME_THREAD_ID,
+        runtimeMode: "full-access",
+        throughTurnId: appleTurnId,
+      });
+      assert.deepEqual(
+        forkCalls.map((options) => options?.upToMessageId),
+        ["assistant-apple"],
+      );
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(layer),
+    );
+  });
+
+  it.effect("keeps the larger persisted turnCount over a freshly resumed live context", () => {
+    const query = new FakeClaudeQuery();
+    const layer = makeClaudeAdapterLive({
+      createQuery: () => query,
+      forkNativeSession: async () => ({ sessionId: "forked-session-2" }),
+    }).pipe(
+      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(NodeServices.layer),
+    );
+
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "full-access",
+      });
+
+      const result = yield* adapter.forkThread!({
+        sourceThreadId: THREAD_ID,
+        threadId: RESUME_THREAD_ID,
+        runtimeMode: "full-access",
+        sourceResumeCursor: {
+          threadId: String(THREAD_ID),
+          resume: SOURCE_SESSION_ID,
+          turnCount: 4,
+        },
+      });
+
+      assert.deepEqual(result.resumeCursor, {
+        threadId: RESUME_THREAD_ID,
+        resume: "forked-session-2",
+        turnCount: 4,
+        processedTokenTotal: 0,
+        tokenAccountingVersion: 1,
+      });
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(layer),
+    );
+  });
+
+  it.effect("fails validation when the source has no resumable native cursor", () => {
+    let forkCalls = 0;
+    const layer = makeForkLayer(async () => {
+      forkCalls += 1;
+      return { sessionId: "unexpected" };
+    });
+
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const result = yield* adapter.forkThread!({
+        sourceThreadId: THREAD_ID,
+        threadId: RESUME_THREAD_ID,
+        runtimeMode: "full-access",
+      }).pipe(Effect.result);
+
+      assert.equal(forkCalls, 0);
+      assert.equal(result._tag, "Failure");
+      if (result._tag !== "Failure") {
+        return;
+      }
+      assert.deepEqual(
+        result.failure,
+        new ProviderAdapterValidationError({
+          provider: "claudeAgent",
+          operation: "forkThread",
+          issue: "The source Claude session has no resumable native cursor.",
+        }),
+      );
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(layer),
+    );
+  });
+
+  it.effect(
+    "falls back for stopped account-scoped sessions instead of using the default store",
+    () => {
+      let forkCalls = 0;
+      const layer = makeForkLayer(async () => {
+        forkCalls += 1;
+        return { sessionId: "unexpected" };
+      });
+
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const result = yield* adapter.forkThread!({
+          sourceThreadId: THREAD_ID,
+          threadId: RESUME_THREAD_ID,
+          runtimeMode: "full-access",
+          modelSelection: {
+            provider: "claudeAgent",
+            instanceId: "work",
+            model: "claude-opus-4-8",
+          },
+          providerOptions: {
+            claudeAgent: { homePath: "/tmp/claude-work" },
+          },
+          sourceResumeCursor: {
+            threadId: String(THREAD_ID),
+            resume: SOURCE_SESSION_ID,
+          },
+        }).pipe(Effect.result);
+
+        assert.equal(forkCalls, 0);
+        assert.equal(result._tag, "Failure");
+        if (result._tag === "Failure" && result.failure instanceof ProviderAdapterValidationError) {
+          assert.include(result.failure.issue, "default SDK store");
+        }
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(layer),
+      );
+    },
+  );
+
+  it.effect("maps a native fork failure to a session/fork request error", () => {
+    const layer = makeForkLayer(async () => {
+      throw new Error("session file missing");
+    });
+
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const result = yield* adapter.forkThread!({
+        sourceThreadId: THREAD_ID,
+        threadId: RESUME_THREAD_ID,
+        runtimeMode: "full-access",
+        sourceResumeCursor: {
+          threadId: String(THREAD_ID),
+          resume: SOURCE_SESSION_ID,
+        },
+      }).pipe(Effect.result);
+
+      assert.equal(result._tag, "Failure");
+      if (result._tag !== "Failure") {
+        return;
+      }
+      assert.instanceOf(result.failure, ProviderAdapterRequestError);
+      if (result.failure instanceof ProviderAdapterRequestError) {
+        assert.equal(result.failure.method, "session/fork");
+        assert.include(result.failure.detail, "session file missing");
+      }
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(layer),
+    );
+  });
+});
+
+describe("Claude explicit native compaction", () => {
+  it.effect("discovery failure is provably rejected before dispatch", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({ threadId: THREAD_ID, runtimeMode: "full-access" });
+      vi.spyOn(harness.query, "supportedCommands").mockRejectedValue(
+        new Error("Transient command discovery RPC failure"),
+      );
+      const failure = yield* adapter.startClaudeCompaction!({
+        threadId: THREAD_ID,
+        turnId: TurnId.makeUnsafe("review-compact"),
+      }).pipe(Effect.flip);
+      assert.isUndefined((yield* adapter.listSessions())[0]?.activeTurnId);
+      assert.equal(failure._tag, "ProviderAdapterValidationError");
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  const nativeSessionId = "21d6c45d-b52f-4d3b-a7b1-dcb6bc8d8ba1";
+  const compactionTurnId = TurnId.makeUnsafe("native-compact-turn");
+
+  for (const firstTurnKind of ["ordinary", "compaction"] as const) {
+    it.effect(`settles ${firstTurnKind} state before publishing its terminal event`, () => {
+      const harness = makeHarness();
+      harness.query.supportedCommandList = [
+        { name: "compact", description: "Compact context", argumentHint: "" },
+      ];
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          runtimeMode: "full-access",
+          resumeCursor: { resume: nativeSessionId },
+        });
+        const first = yield* firstTurnKind === "compaction"
+          ? adapter.startClaudeCompaction!({ threadId: THREAD_ID, turnId: compactionTurnId })
+          : adapter.sendTurn({ threadId: THREAD_ID, input: "First turn", attachments: [] });
+        const nextTurnStarted = yield* Deferred.make<void>();
+        const offer = Queue.offer;
+        const publication = vi.spyOn(Queue, "offer").mockImplementation((queue, message) => {
+          const offered = offer(queue, message);
+          if (
+            typeof message === "object" &&
+            message !== null &&
+            "type" in message &&
+            message.type === "turn.completed" &&
+            "turnId" in message &&
+            message.turnId === first.turnId
+          ) {
+            return offered.pipe(Effect.tap(() => Deferred.await(nextTurnStarted)));
+          }
+          return offered;
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(() => publication.mockRestore()));
+        const continuation = yield* adapter.streamEvents.pipe(
+          Stream.filter(
+            (event) => event.type === "turn.completed" && event.turnId === first.turnId,
+          ),
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.flatMap(([terminal]) =>
+            Effect.gen(function* () {
+              assert.equal(terminal?.type, "turn.completed");
+              assert.equal(
+                terminal?.type === "turn.completed" ? terminal.payload.contextCompacted : undefined,
+                firstTurnKind === "compaction" ? true : undefined,
+              );
+              const [session] = yield* adapter.listSessions();
+              assert.equal(session?.status, "ready");
+              assert.isUndefined(session?.activeTurnId);
+              assert.equal((session?.resumeCursor as { turnCount?: number })?.turnCount, 1);
+              return yield* adapter.sendTurn({
+                threadId: THREAD_ID,
+                input: "Continue after the completed turn",
+                attachments: [],
+              });
+            }),
+          ),
+          Effect.ensuring(Deferred.succeed(nextTurnStarted, undefined)),
+          Effect.forkChild,
+        );
+        if (firstTurnKind === "compaction") {
+          emitCompactionBoundary(harness.query, nativeSessionId, "settled-boundary");
+        }
+        emitSuccessResult(harness.query, nativeSessionId, "settled-first", {
+          input_tokens: 11,
+          output_tokens: 2,
+        });
+        const next = yield* Fiber.join(continuation);
+        const completion = yield* adapter.streamEvents.pipe(
+          Stream.filter((event) => event.type === "turn.completed"),
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        emitSuccessResult(harness.query, nativeSessionId, "settled-second", {});
+        const [terminal] = yield* Fiber.join(completion);
+        assert.equal(terminal?.turnId, next.turnId);
+        const [session] = yield* adapter.listSessions();
+        assert.equal(session?.status, "ready");
+        assert.isUndefined(session?.activeTurnId);
+        assert.equal((session?.resumeCursor as { turnCount?: number })?.turnCount, 2);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+  }
+
+  for (const command of ["/compact", "/compact preserve the current investigation"]) {
+    it.effect(
+      `dispatches ordinary ${command} as a native command in Plan mode with Ultrathink`,
+      () => {
+        const harness = makeHarness();
+        harness.query.supportedCommandList = [
+          { name: "compact", description: "Compact context", argumentHint: "" },
+        ];
+        return Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          yield* adapter.startSession({
+            threadId: THREAD_ID,
+            runtimeMode: "full-access",
+            resumeCursor: { resume: nativeSessionId },
+          });
+          const events = yield* adapter.streamEvents.pipe(
+            Stream.filter((event) => event.type === "turn.completed"),
+            Stream.take(1),
+            Stream.runCollect,
+            Effect.forkChild,
+          );
+          const started = yield* adapter.sendTurn({
+            threadId: THREAD_ID,
+            input: command,
+            attachments: [],
+            interactionMode: "plan",
+            modelSelection: {
+              provider: "claudeAgent",
+              model: "claude-sonnet-4-6",
+              options: { effort: "ultrathink" },
+            },
+          });
+          const prompt = yield* Effect.promise(() =>
+            harness.getLastCreateQueryInput()!.prompt[Symbol.asyncIterator]().next(),
+          );
+          assert.deepEqual(prompt.value?.message.content, [{ type: "text", text: command }]);
+          assert.deepEqual(harness.query.setPermissionModeCalls, []);
+          emitCompactionBoundary(harness.query, nativeSessionId, "ordinary-boundary");
+          emitSuccessResult(harness.query, nativeSessionId, "ordinary-result", {});
+          const [completed] = yield* Fiber.join(events);
+          assert.equal(completed?.turnId, started.turnId);
+          assert.equal(completed?.payload.contextCompacted, true);
+        }).pipe(
+          Effect.provideService(Random.Random, makeDeterministicRandomService()),
+          Effect.provide(harness.layer),
+        );
+      },
+    );
+  }
+
+  it.effect("keeps concurrent discoveries for different Artifact opt-ins apart", () => {
+    const harness = makeHarness();
+    harness.query.supportedCommandList = [fakeSlashCommand("design"), fakeSlashCommand("slides")];
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const discover = (enableArtifacts: boolean) =>
+        adapter.listCommands!({ provider: "claudeAgent", cwd: "/tmp/project", enableArtifacts });
+      const [off, on] = yield* Effect.all([discover(false), discover(true)], {
+        concurrency: "unbounded",
+      });
+      assert.equal(off.artifacts, "disabled");
+      assert.equal(on.artifacts, "available");
+      assert.equal((yield* discover(false)).artifacts, "disabled");
+      assert.equal((yield* discover(true)).artifacts, "available");
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect("does not borrow a session spawned with a different Artifact opt-in", () => {
+    const harness = makeHarness();
+    harness.query.supportedCommandList = [fakeSlashCommand("design"), fakeSlashCommand("slides")];
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        runtimeMode: "full-access",
+        providerOptions: { claudeAgent: { enableArtifacts: true } },
+      });
+      const result = yield* adapter.listCommands!({
+        provider: "claudeAgent",
+        cwd: "/tmp/project",
+        enableArtifacts: false,
+      });
+      assert.equal(result.artifacts, "disabled");
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  for (const enableArtifacts of [false, true]) {
+    it.effect(`reports Claude artifact availability (setting ${enableArtifacts})`, () => {
+      const harness = makeHarness();
+      harness.query.supportedCommandList = [fakeSlashCommand("design"), fakeSlashCommand("slides")];
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const discover = () =>
+          adapter.listCommands!({
+            provider: "claudeAgent",
+            cwd: "/tmp/project",
+            threadId: THREAD_ID,
+          });
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          runtimeMode: "full-access",
+          providerOptions: { claudeAgent: { enableArtifacts } },
+        });
+        assert.equal(
+          harness.getLastCreateQueryInput()?.options.env?.CLAUDE_CODE_ARTIFACT,
+          enableArtifacts ? "1" : undefined,
+        );
+        assert.equal((yield* discover()).artifacts, enableArtifacts ? "available" : "disabled");
+        harness.query.supportedCommandList = [fakeSlashCommand("design")];
+        const withoutSlides = yield* discover();
+        assert.equal(withoutSlides.artifacts, enableArtifacts ? "unavailable" : "disabled");
+        assert.deepEqual(
+          withoutSlides.commands.map((command) => command.name),
+          ["design", "slides"],
+        );
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+  }
+
+  for (const { input, native, known } of [
+    { input: "/design a settings screen", native: true, known: ["design"] },
+    { input: "/stats", native: true, known: ["usage:stats"] },
+    { input: "/frontend-design:frontend-design hero", native: true, known: [] },
+    { input: "/etc is an odd directory", native: false, known: ["design"] },
+    { input: "/Users/me/app.ts is broken", native: false, known: [] },
+  ]) {
+    it.effect(
+      `keeps native slash commands at the payload start in Plan mode: ${input} (${known.length} known)`,
+      () => {
+        const harness = makeHarness();
+        harness.query.supportedCommandList = known.map(fakeSlashCommand);
+        return Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          yield* adapter.startSession({ threadId: THREAD_ID, runtimeMode: "full-access" });
+          yield* adapter.sendTurn({
+            threadId: THREAD_ID,
+            input,
+            attachments: [],
+            interactionMode: "plan",
+          });
+          const prompt = yield* Effect.promise(() =>
+            harness.getLastCreateQueryInput()!.prompt[Symbol.asyncIterator]().next(),
+          );
+          const text = prompt.value?.message.content[0]?.text ?? "";
+          if (native) {
+            assert.equal(text, input);
+          } else {
+            assert.include(text, "Synara plan mode is active.");
+          }
+        }).pipe(
+          Effect.provideService(Random.Random, makeDeterministicRandomService()),
+          Effect.provide(harness.layer),
+        );
+      },
+    );
+  }
+
+  for (const scenario of [
+    "success",
+    "no-boundary",
+    "foreign-boundary",
+    "failed",
+    "interrupted",
+  ] as const) {
+    it.effect(`verifies terminal compaction outcome: ${scenario}`, () => {
+      const harness = makeHarness();
+      harness.query.supportedCommandList = [
+        { name: "compact", description: "Compact context", argumentHint: "" },
+      ];
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          runtimeMode: "full-access",
+          resumeCursor: { resume: nativeSessionId },
+        });
+        const events = yield* adapter.streamEvents.pipe(
+          Stream.filter((event) => event.type === "turn.completed"),
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        const started = yield* adapter.startClaudeCompaction!({
+          threadId: THREAD_ID,
+          turnId: compactionTurnId,
+        });
+        assert.equal(started.turnId, compactionTurnId);
+        const prompt = yield* Effect.promise(() =>
+          harness.getLastCreateQueryInput()!.prompt[Symbol.asyncIterator]().next(),
+        );
+        assert.deepEqual(prompt.value?.message.content, [{ type: "text", text: "/compact" }]);
+        if (scenario !== "no-boundary")
+          emitCompactionBoundary(
+            harness.query,
+            scenario === "foreign-boundary" ? "foreign-session" : nativeSessionId,
+            "explicit-boundary",
+          );
+        if (scenario === "failed") {
+          harness.query.emit({
+            type: "result",
+            subtype: "error_during_execution",
+            is_error: true,
+            errors: ["Compaction failed"],
+            session_id: nativeSessionId,
+            uuid: "failed-compact",
+            usage: {},
+          } as unknown as SDKMessage);
+        } else if (scenario === "interrupted") {
+          yield* adapter.stopSession(THREAD_ID);
+        } else emitSuccessResult(harness.query, nativeSessionId, "explicit-result", {});
+        const [completed] = yield* Fiber.join(events);
+        assert.equal(completed?.turnId, compactionTurnId);
+        assert.equal(completed?.payload.contextCompacted, scenario === "success");
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+  }
+
+  it.effect("does not queue a prompt when native command discovery omits compact", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({ threadId: THREAD_ID, runtimeMode: "full-access" });
+      const result = yield* adapter.startClaudeCompaction!({
+        threadId: THREAD_ID,
+        turnId: compactionTurnId,
+      }).pipe(Effect.result);
+      assert.equal(result._tag, "Failure");
+      assert.isUndefined((yield* adapter.listSessions())[0]?.activeTurnId);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  for (const discoveryOutcome of [
+    "ready",
+    "stop",
+    "cancel",
+    "cancel-before-discovery",
+    "direct-cancel-before-discovery",
+    "steer-cancel-before-discovery",
+    "cancel-after-discovery",
+    "cancel-during-progress",
+    "cancel-with-followup",
+    "cancel-with-followup-stop",
+    "interrupt-publication",
+  ] as const) {
+    it.effect(
+      discoveryOutcome === "stop"
+        ? "does not dispatch compaction after a session stops during command discovery"
+        : discoveryOutcome === "cancel"
+          ? "cancels only compaction discovery and allows a retry in the same session"
+          : discoveryOutcome === "steer-cancel-before-discovery"
+            ? "honors steered compaction cancellation before adapter preparation registers"
+            : discoveryOutcome === "direct-cancel-before-discovery"
+              ? "honors direct compaction cancellation before adapter preparation registers"
+              : discoveryOutcome === "cancel-before-discovery"
+                ? "honors cancellation supplied before compaction discovery starts"
+                : discoveryOutcome === "cancel-after-discovery"
+                  ? "cancels compaction before enqueue while turn-start publication is delayed"
+                  : discoveryOutcome === "cancel-during-progress"
+                    ? "cancels compaction while its progress publication is stalled"
+                    : discoveryOutcome === "cancel-with-followup"
+                      ? "delivers the follow-up after cancelled compaction publication drains"
+                      : discoveryOutcome === "cancel-with-followup-stop"
+                        ? "cancels the follow-up publication wait when its session stops"
+                        : discoveryOutcome === "interrupt-publication"
+                          ? "settles a reserved compaction when its dispatch fiber is interrupted"
+                          : "waits for cold Claude initialization before native compaction",
+      () => {
+        const harness = makeHarness();
+        return Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          const discovery = yield* Deferred.make<ReturnType<typeof fakeSlashCommand>[]>();
+          const publicationEntered = yield* Deferred.make<void>();
+          const publicationReleased = yield* Deferred.make<void>();
+          const delayedPublication =
+            discoveryOutcome === "cancel-after-discovery" ||
+            discoveryOutcome === "cancel-during-progress" ||
+            discoveryOutcome === "cancel-with-followup" ||
+            discoveryOutcome === "cancel-with-followup-stop" ||
+            discoveryOutcome === "interrupt-publication";
+          if (delayedPublication) {
+            const offer = Queue.offer;
+            const publication = vi.spyOn(Queue, "offer").mockImplementation((queue, event) => {
+              const offered = offer(queue, event);
+              if (
+                typeof event === "object" &&
+                event !== null &&
+                "type" in event &&
+                event.type ===
+                  (discoveryOutcome === "cancel-during-progress" ||
+                  discoveryOutcome === "cancel-with-followup" ||
+                  discoveryOutcome === "cancel-with-followup-stop"
+                    ? "item.updated"
+                    : "turn.started")
+              ) {
+                return Deferred.succeed(publicationEntered, undefined).pipe(
+                  Effect.andThen(Deferred.await(publicationReleased)),
+                  Effect.andThen(offered),
+                );
+              }
+              return offered;
+            });
+            yield* Effect.addFinalizer(() => Effect.sync(() => publication.mockRestore()));
+          }
+          vi.spyOn(harness.query, "supportedCommands").mockImplementation(() =>
+            Effect.runPromise(Deferred.await(discovery)),
+          );
+          yield* adapter.startSession({
+            threadId: THREAD_ID,
+            runtimeMode: "full-access",
+            resumeCursor: { resume: nativeSessionId },
+          });
+          const cancellationTerminal = delayedPublication
+            ? yield* adapter.streamEvents.pipe(
+                Stream.filter(
+                  (event) => event.type === "turn.completed" && event.turnId === compactionTurnId,
+                ),
+                Stream.take(1),
+                Stream.runHead,
+                Effect.forkChild,
+              )
+            : undefined;
+          const cancellation = yield* Deferred.make<void>();
+          const cancelledBeforeDiscovery =
+            discoveryOutcome === "cancel-before-discovery" ||
+            discoveryOutcome === "direct-cancel-before-discovery" ||
+            discoveryOutcome === "steer-cancel-before-discovery";
+          if (cancelledBeforeDiscovery) {
+            yield* Deferred.succeed(cancellation, undefined);
+          }
+          const input = {
+            threadId: THREAD_ID,
+            turnId: compactionTurnId,
+            cancellation,
+          };
+          const operation = yield* (
+            discoveryOutcome === "steer-cancel-before-discovery"
+              ? adapter.steerTurn!(
+                  {
+                    threadId: THREAD_ID,
+                    input: "/compact Preserve project decisions",
+                    attachments: [],
+                  },
+                  { claudeCompactionCancellation: cancellation },
+                )
+              : discoveryOutcome === "direct-cancel-before-discovery"
+                ? adapter.sendTurn(
+                    {
+                      threadId: THREAD_ID,
+                      input: "/compact Preserve project decisions",
+                      attachments: [],
+                    },
+                    { claudeCompactionCancellation: cancellation },
+                  )
+                : adapter.startClaudeCompaction!(input)
+          ).pipe(Effect.result, Effect.forkChild);
+          yield* TestClock.adjust("2 seconds");
+          if (discoveryOutcome !== "ready") {
+            if (delayedPublication) {
+              yield* Deferred.succeed(discovery, [fakeSlashCommand("compact")]);
+              yield* Deferred.await(publicationEntered);
+            }
+            if (discoveryOutcome === "stop") {
+              yield* adapter.stopSession(THREAD_ID);
+            } else if (discoveryOutcome === "interrupt-publication") {
+              yield* Fiber.interrupt(operation);
+            } else if (!cancelledBeforeDiscovery) {
+              yield* adapter.cancelClaudeCompactionDiscovery?.(THREAD_ID) ?? Effect.void;
+            }
+            const stoppedOperation = yield* (
+              discoveryOutcome === "interrupt-publication"
+                ? Fiber.await(operation).pipe(Effect.asVoid)
+                : Fiber.join(operation).pipe(Effect.asVoid)
+            ).pipe(Effect.timeoutOption("1 second"), Effect.forkChild);
+            yield* TestClock.adjust("1 second");
+            const stoppedResult = yield* Fiber.join(stoppedOperation);
+            if (delayedPublication && Option.isSome(stoppedResult)) {
+              const pendingRetry = yield* adapter.startClaudeCompaction!({
+                threadId: THREAD_ID,
+                turnId: compactionTurnId,
+              }).pipe(Effect.result);
+              assert.equal(pendingRetry._tag, "Failure");
+            }
+            const followup =
+              discoveryOutcome === "cancel-with-followup" ||
+              discoveryOutcome === "cancel-with-followup-stop"
+                ? yield* adapter
+                    .sendTurn({
+                      threadId: THREAD_ID,
+                      input: "Continue the active task",
+                      attachments: [],
+                    })
+                    .pipe(Effect.result, Effect.forkChild)
+                : undefined;
+            yield* TestClock.adjust(10);
+            const settledBeforePublication = followup?.pollUnsafe();
+            if (discoveryOutcome === "cancel-with-followup-stop") {
+              yield* adapter.stopSession(THREAD_ID);
+              const stoppedFollowup = yield* Fiber.join(followup!);
+              assert.equal(stoppedFollowup._tag, "Failure");
+              assert.lengthOf(yield* adapter.listSessions(), 0);
+            }
+            yield* Deferred.succeed(publicationReleased, undefined);
+            yield* Deferred.succeed(discovery, [fakeSlashCommand("compact")]);
+            assert.isTrue(Option.isSome(stoppedResult), "Compaction must settle without discovery");
+            if (followup) {
+              const result = yield* Fiber.join(followup);
+              assert.isUndefined(settledBeforePublication);
+              if (discoveryOutcome === "cancel-with-followup-stop") return;
+              assert.equal(result._tag, "Success");
+              assert.equal((yield* Fiber.join(operation))._tag, "Failure");
+              if (cancellationTerminal) yield* Fiber.join(cancellationTerminal);
+              const prompt = yield* Effect.promise(() =>
+                harness.getLastCreateQueryInput()!.prompt[Symbol.asyncIterator]().next(),
+              );
+              assert.deepEqual(prompt.value?.message.content, [
+                { type: "text", text: "Continue the active task" },
+              ]);
+              return;
+            }
+          } else {
+            yield* Deferred.succeed(discovery, [fakeSlashCommand("compact")]);
+          }
+          const result =
+            discoveryOutcome === "interrupt-publication" ? undefined : yield* Fiber.join(operation);
+          if (discoveryOutcome === "interrupt-publication") {
+            assert.isTrue(Exit.isFailure(yield* Fiber.await(operation)));
+            assert.isUndefined((yield* adapter.listSessions())[0]?.activeTurnId);
+          }
+          if (cancellationTerminal) {
+            const terminal = yield* Fiber.join(cancellationTerminal);
+            assert.isTrue(Option.isSome(terminal));
+            assert.deepInclude(Option.getOrUndefined(terminal), {
+              type: "turn.completed",
+              turnId: compactionTurnId,
+            });
+            if (Option.isSome(terminal) && terminal.value.type === "turn.completed") {
+              assert.deepInclude(terminal.value.payload, {
+                state: "interrupted",
+                contextCompacted: false,
+              });
+            }
+          }
+          if (discoveryOutcome !== "ready") {
+            if (result) assert.equal(result._tag, "Failure");
+            if (result?._tag === "Failure") {
+              assert.include(
+                providerValidationIssue(result.failure),
+                discoveryOutcome === "stop" ? "session changed" : "cancelled",
+              );
+            }
+            if (discoveryOutcome === "stop") {
+              assert.lengthOf(yield* adapter.listSessions(), 0);
+              return;
+            }
+            const [session] = yield* adapter.listSessions();
+            assert.equal(
+              (session?.resumeCursor as { resume?: string } | undefined)?.resume,
+              nativeSessionId,
+            );
+            assert.isUndefined(session?.activeTurnId);
+            const retry = yield* adapter.startClaudeCompaction!({
+              threadId: THREAD_ID,
+              turnId: compactionTurnId,
+            });
+            assert.equal(retry.turnId, compactionTurnId);
+          }
+          if (discoveryOutcome === "ready") {
+            assert.isDefined(result);
+            assert.equal(
+              result!._tag,
+              "Success",
+              result!._tag === "Failure" ? providerValidationIssue(result!.failure) : undefined,
+            );
+            if (result!._tag === "Success") assert.equal(result!.success.turnId, compactionTurnId);
+          }
+          const prompt = yield* Effect.promise(() =>
+            harness.getLastCreateQueryInput()!.prompt[Symbol.asyncIterator]().next(),
+          );
+          assert.deepEqual(prompt.value?.message.content, [{ type: "text", text: "/compact" }]);
+        }).pipe(
+          Effect.provideService(Random.Random, makeDeterministicRandomService()),
+          Effect.provide(harness.layer),
+        );
+      },
+    );
+  }
+
+  it.effect("dispatches compaction using the first command discovery result", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        runtimeMode: "full-access",
+        resumeCursor: { resume: nativeSessionId },
+      });
+      const repeatedLookup = yield* Deferred.make<ReturnType<typeof fakeSlashCommand>[]>();
+      vi.spyOn(harness.query, "supportedCommands")
+        .mockResolvedValueOnce([fakeSlashCommand("compact")])
+        .mockImplementation(() => Effect.runPromise(Deferred.await(repeatedLookup)));
+      const progress = yield* adapter.streamEvents.pipe(
+        Stream.filter(
+          (event) =>
+            event.type === "item.updated" && event.payload.itemType === "context_compaction",
+        ),
+        Stream.take(1),
+        Stream.runHead,
+        Effect.forkChild,
+      );
+      const operation = yield* adapter.startClaudeCompaction!({
+        threadId: THREAD_ID,
+        turnId: compactionTurnId,
+      }).pipe(Effect.forkChild);
+      yield* Fiber.join(progress);
+      const bounded = yield* Fiber.join(operation).pipe(
+        Effect.timeoutOption("1 second"),
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("1 second");
+      const result = yield* Fiber.join(bounded);
+      yield* Deferred.succeed(repeatedLookup, [fakeSlashCommand("compact")]);
+      yield* Fiber.join(operation);
+      assert.isTrue(Option.isSome(result), "Validated compaction must not wait on a second lookup");
+      const prompt = yield* Effect.promise(() =>
+        harness.getLastCreateQueryInput()!.prompt[Symbol.asyncIterator]().next(),
+      );
+      assert.deepEqual(prompt.value?.message.content, [{ type: "text", text: "/compact" }]);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect("bounds native command discovery without queueing a prompt", () => {
+    const harness = makeHarness();
+    harness.query.supportedCommandsNeverResolves = true;
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({ threadId: THREAD_ID, runtimeMode: "full-access" });
+      const operation = yield* adapter.startClaudeCompaction!({
+        threadId: THREAD_ID,
+        turnId: compactionTurnId,
+      }).pipe(Effect.result, Effect.forkChild);
+      yield* TestClock.adjust("5 seconds");
+      const result = yield* Fiber.join(operation);
+      assert.equal(result._tag, "Failure");
+      if (result._tag === "Failure")
+        assert.include(providerValidationIssue(result.failure), "command discovery timed out");
+      assert.isUndefined((yield* adapter.listSessions())[0]?.activeTurnId);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  for (const entryPoint of ["cache-review", "direct", "steer"] as const) {
+    it.effect(`preserves established settings during ${entryPoint} compaction`, () => {
+      const harness = makeHarness();
+      harness.query.supportedCommandList = [
+        { name: "compact", description: "Compact context", argumentHint: "" },
+      ];
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          runtimeMode: "full-access",
+          resumeCursor: { resume: nativeSessionId },
+          modelSelection: { provider: "claudeAgent", model: "claude-opus-4-6" },
+        });
+        const completed = yield* adapter.streamEvents.pipe(
+          Stream.filter((event) => event.type === "turn.completed"),
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* adapter.sendTurn({
+          threadId: THREAD_ID,
+          input: "Plan",
+          attachments: [],
+          interactionMode: "plan",
+        });
+        const prompts = harness.getLastCreateQueryInput()!.prompt[Symbol.asyncIterator]();
+        yield* Effect.promise(() => prompts.next());
+        emitSuccessResult(harness.query, nativeSessionId, "planned", {});
+        yield* Fiber.join(completed);
+        const permissionsBefore = [...harness.query.setPermissionModeCalls];
+        const settingsBefore = [...harness.query.applyFlagSettingsCalls];
+        const modelsBefore = [...harness.query.setModelCalls];
+        const setModel = vi
+          .spyOn(harness.query, "setModel")
+          .mockRejectedValue(new Error("Native compaction must preserve the model"));
+        const applySettings = vi
+          .spyOn(harness.query, "applyFlagSettings")
+          .mockRejectedValue(new Error("Native compaction must preserve settings"));
+        const input = {
+          threadId: THREAD_ID,
+          input: "/compact Keep the active task",
+          attachments: [],
+          modelSelection: {
+            provider: "claudeAgent" as const,
+            model: "claude-sonnet-4-6",
+            options: { thinking: true, effort: "max" as const, autoCompactWindow: "200k" },
+          },
+        };
+        const result = yield* (
+          entryPoint === "cache-review"
+            ? adapter.startClaudeCompaction!({ threadId: THREAD_ID, turnId: compactionTurnId })
+            : entryPoint === "direct"
+              ? adapter.sendTurn(input)
+              : adapter.steerTurn!(input)
+        ).pipe(Effect.result);
+        assert.equal(result._tag, "Success");
+        assert.equal(setModel.mock.calls.length, 0);
+        assert.equal(applySettings.mock.calls.length, 0);
+        const prompt = yield* Effect.promise(() => prompts.next());
+        assert.deepEqual(prompt.value?.message.content, [
+          {
+            type: "text",
+            text: entryPoint === "cache-review" ? "/compact" : "/compact Keep the active task",
+          },
+        ]);
+        assert.equal(harness.query.setModelCalls.length, modelsBefore.length);
+        assert.deepEqual(harness.query.setPermissionModeCalls, permissionsBefore);
+        assert.deepEqual(harness.query.applyFlagSettingsCalls, settingsBefore);
+        assert.deepEqual(harness.query.setModelCalls, modelsBefore);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+  }
+
+  it.effect(
+    "rejects attachments on native compaction before creating a turn or reading files",
+    () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({ threadId: THREAD_ID, runtimeMode: "full-access" });
+        const result = yield* adapter
+          .sendTurn({
+            threadId: THREAD_ID,
+            input: "/compact retain the plan",
+            attachments: [
+              {
+                type: "image",
+                id: "missing-image-12345678-1234-1234-1234-123456789abc",
+                name: "diagram.png",
+                mimeType: "image/png",
+                sizeBytes: 4,
+              },
+            ],
+          })
+          .pipe(Effect.result);
+        assert.equal(result._tag, "Failure");
+        if (result._tag === "Failure") {
+          assert.instanceOf(result.failure, ProviderAdapterValidationError);
+          assert.include(String(result.failure), "does not accept attachments");
+        }
+        assert.isUndefined((yield* adapter.listSessions())[0]?.activeTurnId);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  for (const pendingKind of ["approval", "user-input"] as const) {
+    it.effect(`blocks ordinary compaction while a ${pendingKind} is pending`, () => {
+      const harness = makeHarness();
+      harness.query.supportedCommandList = [
+        { name: "compact", description: "Compact context", argumentHint: "" },
+      ];
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({ threadId: THREAD_ID, runtimeMode: "approval-required" });
+        const pending = yield* adapter.streamEvents.pipe(
+          Stream.filter(
+            (event) => event.type === "request.opened" || event.type === "user-input.requested",
+          ),
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        const callback = harness.getLastCreateQueryInput()!.options.canUseTool!;
+        const permission = callback(
+          pendingKind === "approval" ? "Bash" : "AskUserQuestion",
+          pendingKind === "approval"
+            ? { command: "pwd" }
+            : {
+                questions: [
+                  {
+                    question: "Continue?",
+                    header: "Continue",
+                    options: [
+                      { label: "Yes", description: "Continue" },
+                      { label: "No", description: "Stop" },
+                    ],
+                    multiSelect: false,
+                  },
+                ],
+              },
+          {
+            signal: new AbortController().signal,
+            toolUseID: "pending-tool",
+            requestId: "pending-request",
+          },
+        );
+        yield* Fiber.join(pending);
+        const result = yield* adapter
+          .sendTurn({ threadId: THREAD_ID, input: "/compact", attachments: [] })
+          .pipe(Effect.result);
+        assert.equal(result._tag, "Failure");
+        assert.isUndefined((yield* adapter.listSessions())[0]?.activeTurnId);
+        const replacement = yield* adapter
+          .startSession({
+            threadId: THREAD_ID,
+            runtimeMode: "approval-required",
+            modelSelection: {
+              provider: "claudeAgent",
+              model: "claude-fable-5-1",
+              options: { autoCompactWindow: "200k" },
+            },
+          })
+          .pipe(Effect.result);
+        assert.equal(replacement._tag, "Failure");
+        assert.equal(harness.query.closeCalls, 0);
+        yield* adapter.stopSession(THREAD_ID);
+        yield* Effect.promise(() => permission);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+  }
+
+  for (const activeWork of [
+    "turn",
+    "tracked-task",
+    "pending-todo",
+    "workflow",
+    "background",
+  ] as const) {
+    it.effect(`rejects compaction while shared work is active: ${activeWork}`, () => {
+      const harness = makeHarness();
+      harness.query.supportedCommandList = [
+        { name: "compact", description: "Compact context", argumentHint: "" },
+      ];
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          runtimeMode: "full-access",
+          resumeCursor: {
+            resume: nativeSessionId,
+            ...(activeWork === "tracked-task" || activeWork === "pending-todo"
+              ? {
+                  trackedTasks: [
+                    {
+                      id: "shared-task",
+                      subject: "Working",
+                      status: activeWork === "pending-todo" ? "pending" : "in_progress",
+                      blockedBy: [],
+                    },
+                  ],
+                }
+              : {}),
+          },
+        });
+        const active =
+          activeWork === "turn"
+            ? yield* adapter.sendTurn({ threadId: THREAD_ID, input: "Working", attachments: [] })
+            : undefined;
+        if (activeWork === "workflow") {
+          const workflowStarted = yield* adapter.streamEvents.pipe(
+            Stream.filter((event) => event.type === "task.started"),
+            Stream.take(1),
+            Stream.runCollect,
+            Effect.forkChild,
+          );
+          harness.query.emit({
+            type: "system",
+            subtype: "task_started",
+            task_id: "shared-workflow",
+            task_type: "local_workflow",
+            workflow_name: "spec",
+            description: "Work in progress",
+            session_id: nativeSessionId,
+            uuid: "workflow-start",
+          } as unknown as SDKMessage);
+          yield* Fiber.join(workflowStarted);
+        }
+        if (activeWork === "background") {
+          const noticed = yield* adapter.streamEvents.pipe(
+            Stream.filter((event) => event.type === "runtime.warning"),
+            Stream.take(1),
+            Stream.runCollect,
+            Effect.forkChild,
+          );
+          harness.query.emit({
+            type: "system",
+            subtype: "background_tasks_changed",
+            tasks: [
+              { task_id: "background-1", task_type: "local_agent", description: "Still working" },
+            ],
+            session_id: nativeSessionId,
+            uuid: "background-start",
+          } as unknown as SDKMessage);
+          yield* Fiber.join(noticed);
+        }
+        const result = yield* adapter.startClaudeCompaction!({
+          threadId: THREAD_ID,
+          turnId: compactionTurnId,
+        }).pipe(Effect.result);
+        assert.equal(result._tag, "Failure");
+        const ordinaryResult = yield* adapter
+          .sendTurn({ threadId: THREAD_ID, input: "/compact retain active work", attachments: [] })
+          .pipe(Effect.result);
+        assert.equal(ordinaryResult._tag, "Failure");
+        if (activeWork === "turn") {
+          const steerResult = yield* adapter.steerTurn!({
+            threadId: THREAD_ID,
+            input: "/compact",
+            attachments: [],
+          }).pipe(Effect.result);
+          assert.equal(steerResult._tag, "Failure");
+        }
+        const replacement = yield* adapter
+          .startSession({
+            threadId: THREAD_ID,
+            runtimeMode: "full-access",
+            resumeCursor: (yield* adapter.listSessions())[0]?.resumeCursor,
+            modelSelection: {
+              provider: "claudeAgent",
+              model: "claude-fable-5-1",
+              options: { autoCompactWindow: "200k" },
+            },
+          })
+          .pipe(Effect.result);
+        assert.equal(
+          replacement._tag,
+          activeWork === "tracked-task" || activeWork === "pending-todo" ? "Success" : "Failure",
+        );
+        assert.equal(
+          harness.query.closeCalls,
+          activeWork === "tracked-task" || activeWork === "pending-todo" ? 1 : 0,
+        );
+        if (activeWork === "tracked-task" || activeWork === "pending-todo") {
+          const cursor = (yield* adapter.listSessions())[0]?.resumeCursor as {
+            resume: string;
+            trackedTasks: unknown[];
+          };
+          assert.equal(cursor.resume, nativeSessionId);
+          assert.equal(cursor.trackedTasks.length, 1);
+          assert.include(cursor.trackedTasks[0], {
+            id: "shared-task",
+            subject: "Working",
+            status: activeWork === "pending-todo" ? "pending" : "in_progress",
+          });
+        }
+        assert.equal((yield* adapter.listSessions())[0]?.activeTurnId, active?.turnId);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+  }
+});
+
+describe("Claude cache preflight", () => {
+  const nativeSessionId = "21d6c45d-b52f-4d3b-a7b1-dcb6bc8d8ba1";
+  type SessionStartHook = NonNullable<
+    NonNullable<ClaudeQueryOptions["hooks"]>["SessionStart"]
+  >[number]["hooks"][number];
+  const sessionStartHookOf = (options: ClaudeQueryOptions) =>
+    options.hooks!.SessionStart![0]!.hooks[0]!;
+  const callSessionStart = (
+    hook: SessionStartHook,
+    fields: Record<string, unknown> = {},
+  ): Promise<unknown> =>
+    hook(
+      {
+        hook_event_name: "SessionStart",
+        session_id: nativeSessionId,
+        source: "resume",
+        transcript_path: "/tmp/fixture.jsonl",
+        cwd: "/tmp",
+        ...fields,
+      } as Parameters<SessionStartHook>[0],
+      undefined,
+      { signal: new AbortController().signal },
+    );
+  const WARM_HOOK_FIELDS = {
+    context_tokens: 120_000,
+    seconds_since_last_response: 0,
+    prompt_cache_likely_expired: false,
+  };
+  const resumedObservation = {
+    nativeSessionId,
+    lifecycleGeneration: "previous-generation",
+    observedAt: "1970-01-01T00:00:00.000Z",
+    lastResponseAt: "1970-01-01T00:00:00.000Z",
+    contextTokens: 896542,
+    ttlSeconds: 3600,
+    state: "likely-warm" as const,
+    source: "request-usage" as const,
+  };
+
+  for (const timing of ["early", "late"] as const) {
+    for (const response of ["newer", "same"] as const) {
+      it.effect(`reconciles ${timing} native warmth with the ${response} saved response`, () => {
+        let hookResult: Promise<unknown> | undefined;
+        const reportWarmCache = (options: ClaudeQueryOptions) =>
+          callSessionStart(sessionStartHookOf(options), WARM_HOOK_FIELDS);
+        const harness = makeMultiQueryHarness({
+          onCreate: (options) => {
+            if (timing === "early") hookResult = reportWarmCache(options);
+          },
+        });
+        return Effect.gen(function* () {
+          yield* TestClock.adjust("2 hours");
+          const adapter = yield* ClaudeAdapter;
+          const lastResponseAt =
+            response === "same" ? "1970-01-01T02:00:00.000Z" : resumedObservation.lastResponseAt;
+          yield* adapter.startSession({
+            threadId: THREAD_ID,
+            runtimeMode: "full-access",
+            resumeCursor: {
+              resume: nativeSessionId,
+              claudeCache: {
+                ...resumedObservation,
+                observedAt: lastResponseAt,
+                lastResponseAt,
+                cacheReferenceAt: resumedObservation.observedAt,
+                state: "likely-expired",
+              },
+            },
+          });
+          if (timing === "late") {
+            hookResult = reportWarmCache(harness.createInputs[0]!.options);
+          }
+          yield* Effect.promise(() => hookResult!);
+          const observation = yield* adapter.getClaudeCacheObservation!(THREAD_ID);
+          assert.equal(observation?.contextTokens, 120_000);
+          assert.equal(
+            assessClaudeCache(observation, Date.parse(observation!.observedAt) + 1000).state ===
+              "likely-expired",
+            response === "same",
+          );
+          const cursor = (yield* adapter.listSessions())[0]!.resumeCursor;
+          yield* adapter.stopSession(THREAD_ID);
+          yield* adapter.startSession({
+            threadId: THREAD_ID,
+            runtimeMode: "full-access",
+            resumeCursor: cursor,
+          });
+          const restored = yield* adapter.getClaudeCacheObservation!(THREAD_ID);
+          assert.equal(
+            assessClaudeCache(restored, Date.parse(restored!.observedAt) + 1000).state ===
+              "likely-expired",
+            response === "same",
+          );
+        }).pipe(
+          Effect.provideService(Random.Random, makeDeterministicRandomService()),
+          Effect.provide(harness.layer),
+        );
+      });
+    }
+  }
+
+  for (const timing of ["early", "late"] as const) {
+    for (const model of [undefined, "claude-opus-4-6"]) {
+      it.effect(
+        `identifies ${timing} model-less cache evidence using configured model ${model}`,
+        () => {
+          let hookResult: Promise<unknown> | undefined;
+          const reportWarmCache = (options: ClaudeQueryOptions) =>
+            callSessionStart(sessionStartHookOf(options), WARM_HOOK_FIELDS);
+          const harness = makeHarness({
+            onCreate: (options) => {
+              if (timing === "early") hookResult = reportWarmCache(options);
+            },
+          });
+          return Effect.gen(function* () {
+            const adapter = yield* ClaudeAdapter;
+            yield* adapter.startSession({
+              threadId: THREAD_ID,
+              runtimeMode: "full-access",
+              ...(model ? { modelSelection: { provider: "claudeAgent" as const, model } } : {}),
+              resumeCursor: { resume: nativeSessionId },
+            });
+            if (timing === "late") {
+              hookResult = reportWarmCache(harness.getLastCreateQueryInput()!.options);
+            }
+            yield* Effect.promise(() => hookResult!);
+            const observation = yield* adapter.getClaudeCacheObservation!(THREAD_ID);
+            assert.equal(observation?.model, model);
+            assert.equal(observation?.contextTokens, 120_000);
+            assert.equal(observation?.state, "likely-warm");
+            const now = Date.parse(observation!.observedAt);
+            assert.isFalse(
+              assessClaudeCache(claudeCacheForModel(observation, model), now).requiresConfirmation,
+            );
+            assert.equal(
+              assessClaudeCache(claudeCacheForModel(observation, "claude-sonnet-4-6"), now)
+                .state === "likely-expired",
+              model !== undefined,
+            );
+            assert.deepEqual(harness.query.setModelCalls, []);
+            assert.deepEqual(harness.query.getContextUsageDetails, ["summary"]);
+            const cursor = (yield* adapter.listSessions())[0]!.resumeCursor as Record<
+              string,
+              unknown
+            >;
+            assert.deepEqual(cursor.claudeCache, observation);
+          }).pipe(
+            Effect.provideService(Random.Random, makeDeterministicRandomService()),
+            Effect.provide(harness.layer),
+          );
+        },
+      );
+    }
+  }
+
+  for (const update of ["early-hook", "late-hook", "model-change"] as const) {
+    it.effect(`persists ${update} cache evidence across a restart before SDK messages`, () => {
+      let created = 0;
+      let hookResult: Promise<unknown> | undefined;
+      const reportNativeCache = (options: ClaudeQueryOptions) =>
+        callSessionStart(sessionStartHookOf(options), {
+          context_tokens: 123456,
+          prompt_cache_likely_expired: true,
+        });
+      const harness = makeMultiQueryHarness({
+        onCreate: (options) => {
+          created += 1;
+          if (created === 1 && update === "early-hook") hookResult = reportNativeCache(options);
+        },
+      });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const modelSelection = {
+          provider: "claudeAgent" as const,
+          model: update === "model-change" ? "claude-sonnet-4-6" : "claude-opus-4-6",
+        };
+        const savedMetadata = {
+          resume: nativeSessionId,
+          resumeSessionAt: "21d6c45d-b52f-4d3b-a7b1-dcb6bc8d8ba2",
+          turnCount: 7,
+          processedTokenTotal: 1_000_000,
+          tokenAccountingVersion: 1,
+        };
+        const started = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          runtimeMode: "full-access",
+          modelSelection,
+          lifecycleGeneration: "first-generation",
+          resumeCursor: {
+            ...savedMetadata,
+            claudeCache: { ...resumedObservation, model: "claude-opus-4-6" },
+          },
+        });
+        if (update === "early-hook") yield* Effect.promise(() => hookResult!);
+        if (update === "late-hook") {
+          yield* Effect.promise(() => reportNativeCache(harness.createInputs[0]!.options));
+        }
+        const listed = (yield* adapter.listSessions())[0]!;
+        const cursor = listed.resumeCursor as Record<string, unknown>;
+        const expectedCache = {
+          state: "likely-expired",
+          source: update === "model-change" ? "local-estimate" : "session-start",
+          contextTokens: update === "model-change" ? resumedObservation.contextTokens : 123456,
+          lifecycleGeneration: "first-generation",
+        };
+        assert.deepInclude(cursor, savedMetadata);
+        assert.deepInclude(cursor.claudeCache, expectedCache);
+        if (update !== "late-hook") assert.deepEqual(started.resumeCursor, listed.resumeCursor);
+        assert.equal(harness.queries[0]!.getContextUsageCalls, 0);
+
+        yield* adapter.stopSession(THREAD_ID);
+        const restarted = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          runtimeMode: "full-access",
+          modelSelection,
+          lifecycleGeneration: "second-generation",
+          resumeCursor: cursor,
+        });
+        const restartedCursor = restarted.resumeCursor as Record<string, unknown>;
+        assert.deepInclude(restartedCursor, savedMetadata);
+        const previousProcess = (cursor.claudeCache as { processId?: string }).processId;
+        const restartedProcess = (restartedCursor.claudeCache as { processId?: string }).processId;
+        assert.isString(previousProcess);
+        assert.isString(restartedProcess);
+        assert.notEqual(restartedProcess, previousProcess);
+
+        assert.deepInclude(restartedCursor.claudeCache, {
+          ...expectedCache,
+          lifecycleGeneration: "second-generation",
+        });
+        assert.equal(harness.queries[1]!.getContextUsageCalls, 0);
+        const observation = yield* adapter.getClaudeCacheObservation!(THREAD_ID);
+        assert.equal(observation?.state, "likely-expired");
+        assert.deepInclude((yield* adapter.listSessions())[0]!.resumeCursor, savedMetadata);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+  }
+
+  it.effect(
+    "buffers an early startup hook without injecting context or replacing PreToolUse",
+    () => {
+      let hookResult: Promise<unknown> | undefined;
+      const harness = makeHarness({
+        onCreate: (options) => {
+          const hook = options.hooks?.SessionStart?.[0]?.hooks[0];
+          assert.ok(hook);
+          assert.ok(options.hooks?.PreToolUse?.[0]?.hooks[0]);
+          hookResult = callSessionStart(hook, {
+            session_id: options.sessionId!,
+            context_tokens: 896542,
+            seconds_since_last_response: 15000,
+            prompt_cache_likely_expired: true,
+          });
+        },
+      });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({ threadId: THREAD_ID, runtimeMode: "full-access" });
+        assert.deepEqual(yield* Effect.promise(() => hookResult!), {});
+        let delivered = false;
+        const iterator = harness.getLastCreateQueryInput()!.prompt[Symbol.asyncIterator]();
+        void iterator.next().then(() => {
+          delivered = true;
+        });
+        const observation = yield* adapter.getClaudeCacheObservation!(THREAD_ID);
+        assert.equal(observation?.state, "likely-expired");
+        assert.equal(observation?.contextTokens, 896542);
+        assert.equal(delivered, false);
+        assert.deepEqual(harness.query.getContextUsageDetails, ["summary"]);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.effect("keeps one query identity across hook-less estimates, requests and compaction", () => {
+    const harness = makeHarness();
+    harness.query.setContextUsageResponse({
+      apiUsage: null,
+      categories: [],
+      totalTokens: 120,
+      maxTokens: 200000,
+      rawMaxTokens: 200000,
+      percentage: 0.06,
+      gridRows: [],
+      model: "claude-sonnet-5",
+      memoryFiles: [],
+      mcpTools: [],
+      agents: [],
+      autoCompactThreshold: 160000,
+      isAutoCompactEnabled: true,
+    });
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        runtimeMode: "full-access",
+        lifecycleGeneration: "reused-generation",
+        resumeCursor: { resume: nativeSessionId },
+      });
+      const initial = yield* adapter.getClaudeCacheObservation!(THREAD_ID);
+      assert.equal(initial?.source, "local-estimate");
+      assert.isString(initial?.processId);
+      const requestUsage = yield* adapter.streamEvents.pipe(
+        Stream.filter((event) => event.type === "thread.token-usage.updated"),
+        Stream.take(1),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "Continue", attachments: [] });
+      emitAssistantUsage(
+        harness.query,
+        nativeSessionId,
+        "fallback-request",
+        "reply",
+        { input_tokens: 10 },
+        "fallback-message",
+      );
+      const [request] = yield* Fiber.join(requestUsage);
+      if (request?.type === "thread.token-usage.updated") {
+        assert.equal(request.payload.usage.claudeCache?.processId, initial?.processId);
+      }
+      const boundary = yield* adapter.streamEvents.pipe(
+        Stream.filter(
+          (event) => event.type === "thread.state.changed" && event.payload.state === "compacted",
+        ),
+        Stream.take(1),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      emitCompactionBoundary(harness.query, nativeSessionId, "fallback-compact");
+      yield* Fiber.join(boundary);
+      const afterCompaction = yield* adapter.getClaudeCacheObservation!(THREAD_ID);
+      assert.equal(afterCompaction?.source, "local-estimate");
+      assert.equal(afterCompaction?.processId, initial?.processId);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect("uses durable response evidence after a restart when SessionStart is absent", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        runtimeMode: "full-access",
+        lifecycleGeneration: "current-generation",
+        resumeCursor: { resume: nativeSessionId, claudeCache: resumedObservation },
+      });
+      const observation = yield* adapter.getClaudeCacheObservation!(THREAD_ID);
+      assert.equal(observation?.nativeSessionId, nativeSessionId);
+      assert.equal(observation?.lifecycleGeneration, "current-generation");
+      assert.equal(observation?.lastResponseAt, resumedObservation.lastResponseAt);
+      assert.equal(observation?.ttlSeconds, 3600);
+      const cursor = (yield* adapter.listSessions())[0]!.resumeCursor as { claudeCache?: unknown };
+      assert.deepEqual(cursor.claudeCache, observation);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect("accepts fresh native resume metadata over restored request evidence", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        runtimeMode: "full-access",
+        resumeCursor: { resume: nativeSessionId, claudeCache: resumedObservation },
+      });
+      const hook = sessionStartHookOf(harness.getLastCreateQueryInput()!.options);
+      yield* Effect.promise(() =>
+        callSessionStart(hook, { context_tokens: 800001, prompt_cache_likely_expired: true }),
+      );
+      const observation = yield* adapter.getClaudeCacheObservation!(THREAD_ID);
+      assert.equal(observation?.source, "session-start");
+      assert.equal(observation?.contextTokens, 800001);
+      assert.equal(observation?.state, "likely-expired");
+      assert.equal(observation?.ttlSeconds, 3600);
+      const processId = (observation as unknown as Record<string, unknown>).processId;
+      assert.isString(processId);
+      yield* TestClock.adjust("1 second");
+      yield* Effect.promise(() => callSessionStart(hook, { context_tokens: 800002 }));
+      const repeated = yield* adapter.getClaudeCacheObservation!(THREAD_ID);
+      assert.notEqual(repeated?.observedAt, observation?.observedAt);
+      assert.equal((repeated as unknown as Record<string, unknown>).processId, processId);
+      assert.equal(repeated?.contextTokens, 800002);
+      const requestUsage = yield* adapter.streamEvents.pipe(
+        Stream.filter((event) => event.type === "thread.token-usage.updated"),
+        Stream.take(1),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "Continue", attachments: [] });
+      emitAssistantUsage(
+        harness.query,
+        nativeSessionId,
+        "process-identity",
+        "reply",
+        { input_tokens: 10 },
+        "process-request",
+      );
+      const [request] = yield* Fiber.join(requestUsage);
+      assert.equal(request?.type, "thread.token-usage.updated");
+      if (request?.type === "thread.token-usage.updated") {
+        assert.equal(request.payload.usage.claudeCache?.processId, processId);
+      }
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect("does not restore pre-compaction cache metadata from a sparse startup hook", () => {
+    const harness = makeHarness();
+    harness.query.supportedCommandList = [
+      { name: "compact", description: "Compact context", argumentHint: "" },
+    ];
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        runtimeMode: "full-access",
+        resumeCursor: {
+          resume: nativeSessionId,
+          claudeCache: resumedObservation,
+          processedTokenTotal: 0,
+          tokenAccountingVersion: 1,
+        },
+      });
+      const beforeCompaction = yield* adapter.getClaudeCacheObservation!(THREAD_ID);
+      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "/compact", attachments: [] });
+      const boundary = yield* adapter.streamEvents.pipe(
+        Stream.filter(
+          (event) => event.type === "thread.state.changed" && event.payload.state === "compacted",
+        ),
+        Stream.take(1),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      emitCompactionBoundary(harness.query, nativeSessionId, "cache-boundary");
+      yield* Fiber.join(boundary);
+      const hook = sessionStartHookOf(harness.getLastCreateQueryInput()!.options);
+      yield* Effect.promise(() => callSessionStart(hook, { source: "compact" }));
+      const observation = yield* adapter.getClaudeCacheObservation!(THREAD_ID);
+      assert.equal(observation?.state, "unknown");
+      assert.isUndefined(observation?.contextTokens);
+      assert.isUndefined(observation?.lastResponseAt);
+      assert.isUndefined(observation?.ttlSeconds);
+      assert.isString(observation?.processId);
+      assert.equal(observation?.processId, beforeCompaction?.processId);
+      const settledUsage = yield* adapter.streamEvents.pipe(
+        Stream.filter((event) => event.type === "thread.token-usage.updated"),
+        Stream.take(1),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      emitSuccessResult(harness.query, nativeSessionId, "compact-result", {
+        input_tokens: 11,
+        output_tokens: 2,
+      });
+      const [usage] = yield* Fiber.join(settledUsage);
+      assert.equal(usage?.type, "thread.token-usage.updated");
+      if (usage?.type === "thread.token-usage.updated") {
+        assert.deepInclude(usage.payload.usage.claudeCache, {
+          source: "session-start",
+          processId: observation?.processId,
+        });
+      }
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect("ignores a retired process's late hook and mismatched persisted identity", () => {
+    const harness = makeMultiQueryHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        runtimeMode: "full-access",
+        resumeCursor: { resume: nativeSessionId },
+      });
+      const oldHook = sessionStartHookOf(harness.createInputs[0]!.options);
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        runtimeMode: "full-access",
+        resumeCursor: {
+          resume: nativeSessionId,
+          claudeCache: { ...resumedObservation, nativeSessionId: "another-session" },
+        },
+      });
+      yield* Effect.promise(() =>
+        callSessionStart(oldHook, { context_tokens: 999999, prompt_cache_likely_expired: true }),
+      );
+      assert.isUndefined(yield* adapter.getClaudeCacheObservation!(THREAD_ID));
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+});
+
+function trackingToolResult(toolUseId: string, text: string) {
+  return {
+    type: "tool_result",
+    tool_use_id: toolUseId,
+    content: [{ type: "text", text }],
+  };
+}
+
+function isRootEvent(event: ProviderRuntimeEvent): boolean {
+  return event.providerRefs?.providerThreadId === undefined;
+}
+
+function onChild(event: ProviderRuntimeEvent, toolUseId: string): boolean {
+  return event.providerRefs?.providerThreadId === toolUseId;
+}
+
+function payloadRecord(event: ProviderRuntimeEvent): Record<string, unknown> {
+  return event.payload as unknown as Record<string, unknown>;
+}
+
+function detailTaskIds(event: ProviderRuntimeEvent): string[] {
+  const detail = payloadRecord(event).detail as { tasks?: Array<{ task_id: string }> };
+  return (detail?.tasks ?? []).map((task) => task.task_id);
+}
+
+function taskIdOf(event: ProviderRuntimeEvent): string {
+  return String(payloadRecord(event).taskId ?? "");
+}
+
+function startTrackingSession(adapter: ClaudeAdapterShape) {
+  return Effect.gen(function* () {
+    const session = yield* adapter.startSession({
+      threadId: THREAD_ID,
+      provider: "claudeAgent",
+      runtimeMode: "full-access",
+    });
+    yield* adapter.sendTurn({ threadId: session.threadId, input: "delegate", attachments: [] });
+    return session;
+  });
+}
+
+describe("Claude subagent tracking", () => {
+  const SESSION = "sdk-session-subagent-tracking";
+  let uuidCounter = 0;
+  const nextUuid = () => `tracking-${(uuidCounter += 1)}`;
+
+  const rootToolUse = (index: number, id: string, name: string, input: Record<string, unknown>) =>
+    ({
+      type: "stream_event",
+      session_id: SESSION,
+      uuid: nextUuid(),
+      parent_tool_use_id: null,
+      event: {
+        type: "content_block_start",
+        index,
+        content_block: { type: "tool_use", id, name, input },
+      },
+    }) as unknown as SDKMessage;
+
+  const system = (subtype: string, fields: Record<string, unknown>) =>
+    ({
+      type: "system",
+      subtype,
+      session_id: SESSION,
+      uuid: nextUuid(),
+      ...fields,
+    }) as unknown as SDKMessage;
+
+  const subagentAssistant = (parent: string, content: ReadonlyArray<Record<string, unknown>>) =>
+    ({
+      type: "assistant",
+      session_id: SESSION,
+      uuid: nextUuid(),
+      parent_tool_use_id: parent,
+      message: {
+        id: `msg-${nextUuid()}`,
+        content,
+        usage: { input_tokens: 1, output_tokens: 1 },
+      },
+    }) as unknown as SDKMessage;
+
+  const userMessage = (
+    parent: string | null,
+    content: ReadonlyArray<Record<string, unknown>>,
+    toolUseResult?: Record<string, unknown>,
+  ) =>
+    ({
+      type: "user",
+      session_id: SESSION,
+      uuid: nextUuid(),
+      parent_tool_use_id: parent,
+      message: { role: "user", content },
+      ...(toolUseResult ? { tool_use_result: toolUseResult } : {}),
+    }) as unknown as SDKMessage;
+
+  const success = () =>
+    ({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      errors: [],
+      session_id: SESSION,
+      uuid: nextUuid(),
+    }) as unknown as SDKMessage;
+
+  it.effect("keeps a subagent's background work and nested subagents off the parent thread", () => {
+    const harness = makeHarness();
+    const OUTER = "toolu_outer";
+    const INNER = "toolu_inner";
+    const BG_BASH = "toolu_outer_bg_bash";
+    const INNER_BASH = "toolu_inner_bash";
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const eventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.takeUntil((event) => event.type === "turn.completed" && isRootEvent(event)),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* startTrackingSession(adapter);
+
+      for (const message of [
+        rootToolUse(0, OUTER, "Agent", {
+          description: "Outer worker",
+          prompt: "Run the background command, then spawn Inner.",
+          subagent_type: "worker-low",
+        }),
+        system("task_started", {
+          task_id: "task-outer",
+          tool_use_id: OUTER,
+          task_type: "local_agent",
+          subagent_type: "worker-low",
+          spawn_depth: 1,
+          is_backgrounded: false,
+          description: "Outer worker",
+        }),
+        userMessage(OUTER, [
+          { type: "text", text: "Run the background command, then spawn Inner." },
+        ]),
+        subagentAssistant(OUTER, [
+          {
+            type: "tool_use",
+            id: BG_BASH,
+            name: "Bash",
+            input: {
+              command: "sleep 3 && echo bg",
+              description: "Sleep briefly then echo bg",
+              run_in_background: true,
+            },
+          },
+        ]),
+        system("task_progress", {
+          task_id: "task-outer",
+          tool_use_id: OUTER,
+          description: "Running Sleep briefly then echo bg",
+          last_tool_name: "Bash",
+          usage: { total_tokens: 10, tool_uses: 1, duration_ms: 100 },
+        }),
+        subagentAssistant(OUTER, [
+          {
+            type: "tool_use",
+            id: INNER,
+            name: "Agent",
+            input: { description: "Inner worker", prompt: "Run echo nested." },
+          },
+        ]),
+        system("background_tasks_changed", {
+          tasks: [{ task_id: "task-inner", task_type: "local_agent", description: "Inner worker" }],
+        }),
+        system("task_started", {
+          task_id: "task-inner",
+          tool_use_id: INNER,
+          task_type: "local_agent",
+          subagent_type: "general-purpose",
+          spawn_depth: 2,
+          is_backgrounded: true,
+          description: "Inner worker",
+        }),
+        userMessage(OUTER, [trackingToolResult(INNER, "Async agent launched successfully.")], {
+          status: "async_launched",
+          agentId: "task-inner",
+        }),
+        userMessage(INNER, [{ type: "text", text: "Run echo nested." }]),
+        subagentAssistant(INNER, [
+          {
+            type: "tool_use",
+            id: INNER_BASH,
+            name: "Bash",
+            input: { command: "echo nested", description: "Echo the word nested" },
+          },
+        ]),
+        system("task_progress", {
+          task_id: "task-inner",
+          tool_use_id: INNER,
+          description: "Running Echo the word nested",
+          last_tool_name: "Bash",
+          usage: { total_tokens: 10, tool_uses: 1, duration_ms: 100 },
+        }),
+        system("background_tasks_changed", {
+          tasks: [
+            { task_id: "task-inner", task_type: "local_agent", description: "Inner worker" },
+            {
+              task_id: "bash-bg",
+              task_type: "local_bash",
+              description: "Sleep briefly then echo bg",
+            },
+          ],
+        }),
+        system("task_started", {
+          task_id: "bash-bg",
+          tool_use_id: BG_BASH,
+          task_type: "local_bash",
+          is_backgrounded: true,
+          description: "Sleep briefly then echo bg",
+        }),
+        userMessage(OUTER, [
+          trackingToolResult(BG_BASH, "Command running in background with ID: bash-bg."),
+        ]),
+        userMessage(INNER, [trackingToolResult(INNER_BASH, "nested")]),
+        subagentAssistant(INNER, [{ type: "text", text: "The output is nested." }]),
+        system("task_updated", { task_id: "task-inner", patch: { status: "completed" } }),
+        system("task_notification", {
+          task_id: "task-inner",
+          tool_use_id: INNER,
+          status: "completed",
+          output_file: "/tmp/inner.out",
+          summary: "The output is nested.",
+        }),
+        system("background_tasks_changed", {
+          tasks: [
+            {
+              task_id: "bash-bg",
+              task_type: "local_bash",
+              description: "Sleep briefly then echo bg",
+            },
+          ],
+        }),
+        system("task_updated", { task_id: "bash-bg", patch: { status: "completed" } }),
+        system("task_notification", {
+          task_id: "bash-bg",
+          tool_use_id: BG_BASH,
+          status: "completed",
+          output_file: "/tmp/bash.out",
+          summary: "Background command completed.",
+        }),
+        system("background_tasks_changed", { tasks: [] }),
+        subagentAssistant(OUTER, [{ type: "text", text: "Both outputs are in." }]),
+        system("task_updated", { task_id: "task-outer", patch: { status: "completed" } }),
+        system("task_notification", {
+          task_id: "task-outer",
+          tool_use_id: OUTER,
+          status: "completed",
+          output_file: "/tmp/outer.out",
+          summary: "Both outputs are in.",
+        }),
+        userMessage(null, [trackingToolResult(OUTER, "Both outputs are in.")], {
+          status: "completed",
+          agentId: "task-outer",
+        }),
+        success(),
+      ]) {
+        harness.query.emit(message);
+      }
+
+      const events = Array.from(yield* Fiber.join(eventsFiber));
+      const rootEvents = events.filter(isRootEvent);
+      const outerEvents = events.filter((event) => onChild(event, OUTER));
+      const innerEvents = events.filter((event) => onChild(event, INNER));
+
+      assert.deepEqual(
+        rootEvents.filter((event) => event.type === "runtime.warning").map(detailTaskIds),
+        [],
+      );
+      assert.deepEqual(
+        rootEvents
+          .filter((event) => event.type.startsWith("task."))
+          .map((event) => taskIdOf(event))
+          .filter((taskId) => taskId !== "task-outer"),
+        [],
+      );
+      const outerProgress = rootEvents.find((event) => event.type === "task.progress");
+      assert.isDefined(outerProgress);
+      assert.equal(payloadRecord(outerProgress!).toolUseId, OUTER);
+      assert.equal(payloadRecord(outerProgress!).subagentTitle, "Outer worker");
+      assert.equal(
+        rootEvents.some(
+          (event) =>
+            event.type === "content.delta" && String(payloadRecord(event).delta).includes("nested"),
+        ),
+        false,
+      );
+      assert.equal(
+        rootEvents.some((event) => event.providerRefs?.providerItemId === INNER_BASH),
+        false,
+      );
+
+      assert.deepEqual(
+        outerEvents
+          .filter((event) => event.type === "runtime.warning")
+          .map((event) => payloadRecord(event).message),
+        ["Inner worker", "Sleep briefly then echo bg"],
+      );
+      assert.deepEqual(
+        outerEvents
+          .filter((event) => event.type === "task.started" || event.type === "task.completed")
+          .map((event) => `${event.type}:${taskIdOf(event)}`),
+        [
+          "task.started:task-inner",
+          "task.started:bash-bg",
+          "task.completed:task-inner",
+          "task.completed:bash-bg",
+        ],
+      );
+      assert.equal(
+        outerEvents.some(
+          (event) => event.type === "task.progress" && payloadRecord(event).toolUseId === INNER,
+        ),
+        true,
+      );
+      const briefOf = (childEvents: ProviderRuntimeEvent[]) =>
+        childEvents
+          .filter(
+            (event) =>
+              event.type === "item.completed" && payloadRecord(event).itemType === "user_message",
+          )
+          .map((event) => payloadRecord(event).detail);
+      assert.deepEqual(briefOf(outerEvents), ["Run the background command, then spawn Inner."]);
+      assert.deepEqual(briefOf(innerEvents), ["Run echo nested."]);
+
+      assert.equal(
+        innerEvents.some(
+          (event) =>
+            event.type === "content.delta" &&
+            String(payloadRecord(event).delta).includes("The output is nested."),
+        ),
+        true,
+      );
+      assert.equal(
+        innerEvents.some(
+          (event) =>
+            event.type === "item.started" && event.providerRefs?.providerItemId === INNER_BASH,
+        ),
+        true,
+      );
+      assert.equal(
+        innerEvents.every((event) => event.providerRefs?.providerParentThreadId === THREAD_ID),
+        true,
+      );
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect(
+    "routes a subagent's descriptionless background Bash notice to its child thread via parent_task_id or raw command and retires it there on Stop",
+    () => {
+      const harness = makeHarness();
+      const OUTER = "toolu_outer_bash_owner";
+      const BG_WITH_PARENT = "toolu_bg_with_parent";
+      const BG_BY_COMMAND = "toolu_bg_by_command";
+      const cmdWithParent = "cd /repo/apple && xcodebuild build";
+      const cmdByFallback = "cd /repo/apple && swift test";
+      return Effect.gen(function* () {
+        const events = yield* eventsThroughStop(
+          harness,
+          [
+            rootToolUse(0, OUTER, "Agent", {
+              description: "Outer worker",
+              prompt: "Run two background commands without descriptions.",
+            }),
+            system("task_started", {
+              task_id: "task-outer-bash",
+              tool_use_id: OUTER,
+              task_type: "local_agent",
+              subagent_type: "worker-high",
+              spawn_depth: 1,
+              is_backgrounded: true,
+              description: "Outer worker",
+            }),
+            system("background_tasks_changed", {
+              tasks: [
+                {
+                  task_id: "task-outer-bash",
+                  task_type: "local_agent",
+                  description: "Outer worker",
+                },
+              ],
+            }),
+            userMessage(OUTER, [
+              { type: "text", text: "Run two background commands without descriptions." },
+            ]),
+            subagentAssistant(OUTER, [
+              {
+                type: "tool_use",
+                id: BG_WITH_PARENT,
+                name: "Bash",
+                input: { command: cmdWithParent, run_in_background: true },
+              },
+            ]),
+            system("background_tasks_changed", {
+              tasks: [
+                {
+                  task_id: "task-outer-bash",
+                  task_type: "local_agent",
+                  description: "Outer worker",
+                },
+                {
+                  task_id: "bash-parent-id",
+                  task_type: "local_bash",
+                  description: cmdWithParent,
+                  parent_task_id: "task-outer-bash",
+                },
+              ],
+            }),
+            system("task_started", {
+              task_id: "bash-parent-id",
+              tool_use_id: BG_WITH_PARENT,
+              task_type: "local_bash",
+              is_backgrounded: true,
+              description: cmdWithParent,
+            }),
+            userMessage(OUTER, [
+              trackingToolResult(BG_WITH_PARENT, "Command running in background."),
+            ]),
+            subagentAssistant(OUTER, [
+              {
+                type: "tool_use",
+                id: BG_BY_COMMAND,
+                name: "Bash",
+                input: { command: cmdByFallback, run_in_background: true },
+              },
+            ]),
+            system("background_tasks_changed", {
+              tasks: [
+                {
+                  task_id: "task-outer-bash",
+                  task_type: "local_agent",
+                  description: "Outer worker",
+                },
+                {
+                  task_id: "bash-parent-id",
+                  task_type: "local_bash",
+                  description: cmdWithParent,
+                  parent_task_id: "task-outer-bash",
+                },
+                {
+                  task_id: "bash-cmd-fallback",
+                  task_type: "local_bash",
+                  description: cmdByFallback,
+                },
+              ],
+            }),
+            system("task_started", {
+              task_id: "bash-cmd-fallback",
+              tool_use_id: BG_BY_COMMAND,
+              task_type: "local_bash",
+              is_backgrounded: true,
+              description: cmdByFallback,
+            }),
+          ],
+          (event) => event.type === "task.started" && taskIdOf(event) === "bash-cmd-fallback",
+        );
+
+        const rootWarnings = events
+          .filter((event) => isRootEvent(event) && event.type === "runtime.warning")
+          .flatMap(detailTaskIds);
+        assert.deepEqual(rootWarnings, ["task-outer-bash"]);
+
+        const outerWarnings = events
+          .filter((event) => onChild(event, OUTER) && event.type === "runtime.warning")
+          .map((event) => payloadRecord(event).message);
+        assert.deepEqual(outerWarnings, [cmdWithParent, cmdByFallback]);
+
+        assert.deepEqual(taskCompletions(events), [
+          { taskId: "task-outer-bash", status: "stopped", toolUseId: OUTER, onRoot: true },
+          { taskId: "bash-parent-id", status: "stopped", toolUseId: undefined, onRoot: false },
+          { taskId: "bash-cmd-fallback", status: "stopped", toolUseId: undefined, onRoot: false },
+        ]);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.effect("records a background subagent's failure on its launching tool call", () => {
+    const harness = makeHarness();
+    const BG = "toolu_background_agent";
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const eventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.takeUntil((event) => event.type === "turn.completed" && onChild(event, BG)),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* startTrackingSession(adapter);
+
+      for (const message of [
+        rootToolUse(0, BG, "Agent", {
+          description: "Background job",
+          prompt: "Do the slow thing.",
+          run_in_background: true,
+        }),
+        system("task_started", {
+          task_id: "task-bg",
+          tool_use_id: BG,
+          task_type: "local_agent",
+          subagent_type: "general-purpose",
+          is_backgrounded: true,
+          description: "Background job",
+        }),
+        userMessage(null, [trackingToolResult(BG, "Async agent launched successfully.")], {
+          status: "async_launched",
+          agentId: "task-bg",
+        }),
+        success(),
+        subagentAssistant(BG, [{ type: "text", text: "Working on it." }]),
+        system("task_notification", {
+          task_id: "task-bg",
+          tool_use_id: BG,
+          status: "failed",
+          output_file: "/tmp/bg.out",
+          summary: "It broke.",
+        }),
+      ]) {
+        harness.query.emit(message);
+      }
+
+      const events = Array.from(yield* Fiber.join(eventsFiber));
+      const rootTurnId = events.find(
+        (event) => event.type === "turn.started" && isRootEvent(event),
+      )?.turnId;
+      const finalState = events
+        .filter(
+          (event) =>
+            isRootEvent(event) &&
+            event.type === "item.updated" &&
+            event.providerRefs?.providerItemId === BG,
+        )
+        .map((event) => {
+          const data = payloadRecord(event).data as {
+            agentStates?: Record<string, { status: string }>;
+          };
+          return { status: data.agentStates?.[BG]?.status, turnId: event.turnId };
+        })
+        .find((entry) => entry.status !== undefined);
+      assert.deepEqual(finalState, { status: "failed", turnId: rootTurnId });
+      const childCompleted = events.find(
+        (event) => event.type === "turn.completed" && onChild(event, BG),
+      );
+      assert.equal(payloadRecord(childCompleted!).state, "failed");
+      assert.deepEqual(
+        events
+          .filter(
+            (event) =>
+              onChild(event, BG) &&
+              event.type === "item.completed" &&
+              payloadRecord(event).itemType === "user_message",
+          )
+          .map((event) => payloadRecord(event).detail),
+        ["Do the slow thing."],
+      );
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  const eventsThroughStop = (
+    harness: ReturnType<typeof makeHarness>,
+    messages: ReadonlyArray<SDKMessage>,
+    ready: (event: ProviderRuntimeEvent) => boolean,
+  ) =>
+    Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const settled = yield* Deferred.make<void>();
+      const eventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.tap((event) => (ready(event) ? Deferred.succeed(settled, undefined) : Effect.void)),
+        Stream.takeUntil((event) => event.type === "session.exited"),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* startTrackingSession(adapter);
+      for (const message of messages) {
+        harness.query.emit(message);
+      }
+      yield* Deferred.await(settled);
+      yield* adapter.stopSession(THREAD_ID);
+      return Array.from(yield* Fiber.join(eventsFiber));
+    });
+
+  const taskCompletions = (events: ReadonlyArray<ProviderRuntimeEvent>) =>
+    events
+      .filter((event) => event.type === "task.completed")
+      .map((event) => ({
+        taskId: taskIdOf(event),
+        status: payloadRecord(event).status,
+        toolUseId: payloadRecord(event).toolUseId,
+        onRoot: isRootEvent(event),
+      }));
+
+  const isRootTurnCompleted = (event: ProviderRuntimeEvent) =>
+    event.type === "turn.completed" && isRootEvent(event);
+
+  const backgroundLaunch = (toolUseId: string, taskId: string, announced: boolean) => [
+    rootToolUse(0, toolUseId, "Agent", {
+      description: "Background job",
+      prompt: "Do the slow thing.",
+      run_in_background: true,
+    }),
+    system("task_started", {
+      task_id: taskId,
+      tool_use_id: toolUseId,
+      task_type: "local_agent",
+      subagent_type: "general-purpose",
+      is_backgrounded: true,
+      description: "Background job",
+    }),
+    ...(announced
+      ? [
+          system("background_tasks_changed", {
+            tasks: [{ task_id: taskId, task_type: "local_agent", description: "Background job" }],
+          }),
+        ]
+      : []),
+    userMessage(null, [trackingToolResult(toolUseId, "Async agent launched successfully.")], {
+      status: "async_launched",
+      agentId: taskId,
+    }),
+    success(),
+  ];
+
+  for (const announced of [true, false]) {
+    it.effect(
+      `names a background subagent's launching tool call when Stop retires it (announced: ${announced})`,
+      () => {
+        const harness = makeHarness();
+        const BG = "toolu_background_agent_stopped";
+        return Effect.gen(function* () {
+          const events = yield* eventsThroughStop(
+            harness,
+            backgroundLaunch(BG, "task-bg-stopped", announced),
+            isRootTurnCompleted,
+          );
+          assert.deepEqual(taskCompletions(events), [
+            { taskId: "task-bg-stopped", status: "stopped", toolUseId: BG, onRoot: true },
+          ]);
+          const rootTurnId = events.find(
+            (event) => event.type === "turn.started" && isRootEvent(event),
+          )?.turnId;
+          const finalStates = events
+            .filter(
+              (event) =>
+                isRootEvent(event) &&
+                event.type === "item.updated" &&
+                event.providerRefs?.providerItemId === BG,
+            )
+            .map((event) => {
+              const data = payloadRecord(event).data as {
+                agentStates?: Record<string, { status: string }>;
+              };
+              return { status: data.agentStates?.[BG]?.status, turnId: event.turnId };
+            })
+            .filter((entry) => entry.status !== undefined);
+          assert.deepEqual(finalStates, [{ status: "stopped", turnId: rootTurnId }]);
+        }).pipe(
+          Effect.provideService(Random.Random, makeDeterministicRandomService()),
+          Effect.provide(harness.layer),
+        );
+      },
+    );
+  }
+
+  it.effect("retires a foreground subagent in flight at Stop exactly once", () => {
+    const harness = makeHarness();
+    const FG = "toolu_foreground_agent_stopped";
+    return Effect.gen(function* () {
+      const events = yield* eventsThroughStop(
+        harness,
+        [
+          rootToolUse(0, FG, "Agent", { description: "Foreground job", prompt: "Look around." }),
+          system("task_started", {
+            task_id: "task-fg-stopped",
+            tool_use_id: FG,
+            task_type: "local_agent",
+            subagent_type: "general-purpose",
+            is_backgrounded: false,
+            description: "Foreground job",
+          }),
+        ],
+        (event) => event.type === "task.started" && taskIdOf(event) === "task-fg-stopped",
+      );
+      assert.deepEqual(taskCompletions(events), [
+        { taskId: "task-fg-stopped", status: "stopped", toolUseId: FG, onRoot: true },
+      ]);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect(
+    "keeps a notified background task's outcome when a lagging snapshot re-lists it",
+    () => {
+      const harness = makeHarness();
+      const BG = "toolu_background_agent_notified";
+      const TASK = "task-bg-notified";
+      const LIVE_TASK = "task-bg-still-live";
+      return Effect.gen(function* () {
+        const events = yield* eventsThroughStop(
+          harness,
+          [
+            ...backgroundLaunch(BG, TASK, false),
+            system("task_notification", {
+              task_id: TASK,
+              tool_use_id: BG,
+              status: "completed",
+              output_file: "/tmp/bg.out",
+              summary: "Done.",
+            }),
+            system("background_tasks_changed", {
+              tasks: [
+                { task_id: TASK, task_type: "local_agent", description: "Background job" },
+                { task_id: LIVE_TASK, task_type: "local_bash", description: "Still-running shell" },
+              ],
+            }),
+          ],
+          (event) => event.type === "runtime.warning" && detailTaskIds(event).includes(LIVE_TASK),
+        );
+        assert.deepEqual(
+          events.filter((event) => event.type === "runtime.warning").flatMap(detailTaskIds),
+          [LIVE_TASK],
+        );
+        assert.deepEqual(taskCompletions(events), [
+          { taskId: TASK, status: "completed", toolUseId: BG, onRoot: true },
+          { taskId: LIVE_TASK, status: "stopped", toolUseId: undefined, onRoot: true },
+        ]);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.effect(
+    "retires a nested background subagent on the root and marks it on its launcher's thread",
+    () => {
+      const harness = makeHarness();
+      const OUTER = "toolu_outer_stopped";
+      const INNER = "toolu_inner_background_stopped";
+      return Effect.gen(function* () {
+        const events = yield* eventsThroughStop(
+          harness,
+          [
+            rootToolUse(0, OUTER, "Agent", { description: "Outer worker", prompt: "Spawn Inner." }),
+            system("task_started", {
+              task_id: "task-outer-stopped",
+              tool_use_id: OUTER,
+              task_type: "local_agent",
+              subagent_type: "general-purpose",
+              is_backgrounded: false,
+              description: "Outer worker",
+            }),
+            userMessage(OUTER, [{ type: "text", text: "Spawn Inner." }]),
+            subagentAssistant(OUTER, [
+              {
+                type: "tool_use",
+                id: INNER,
+                name: "Agent",
+                input: {
+                  description: "Inner worker",
+                  prompt: "Do the slow thing.",
+                  run_in_background: true,
+                },
+              },
+            ]),
+            system("task_started", {
+              task_id: "task-inner-stopped",
+              tool_use_id: INNER,
+              task_type: "local_agent",
+              subagent_type: "general-purpose",
+              is_backgrounded: true,
+              description: "Inner worker",
+            }),
+            userMessage(OUTER, [trackingToolResult(INNER, "Async agent launched successfully.")], {
+              status: "async_launched",
+              agentId: "task-inner-stopped",
+            }),
+          ],
+          (event) =>
+            event.type === "item.completed" &&
+            onChild(event, OUTER) &&
+            event.providerRefs?.providerItemId === INNER,
+        );
+        assert.deepEqual(taskCompletions(events), [
+          { taskId: "task-outer-stopped", status: "stopped", toolUseId: OUTER, onRoot: true },
+          { taskId: "task-inner-stopped", status: "stopped", toolUseId: INNER, onRoot: true },
+        ]);
+        const innerFinalStates = events
+          .filter(
+            (event) =>
+              event.type === "item.updated" && event.providerRefs?.providerItemId === INNER,
+          )
+          .map((event) => ({
+            status: (
+              payloadRecord(event).data as { agentStates?: Record<string, { status: string }> }
+            ).agentStates?.[INNER]?.status,
+            onLauncher: onChild(event, OUTER),
+          }))
+          .filter((entry) => entry.status !== undefined);
+        assert.deepEqual(innerFinalStates, [{ status: "stopped", onLauncher: true }]);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.effect("closes a foreground subagent's child turn on its hand-back tool result", () => {
+    const harness = makeHarness();
+    const FG = "toolu_foreground_agent";
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const eventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.takeUntil((event) => event.type === "turn.completed" && isRootEvent(event)),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* startTrackingSession(adapter);
+
+      for (const message of [
+        rootToolUse(0, FG, "Agent", { description: "Foreground job", prompt: "Look around." }),
+        system("task_started", {
+          task_id: "task-fg",
+          tool_use_id: FG,
+          task_type: "local_agent",
+          subagent_type: "general-purpose",
+          is_backgrounded: false,
+          description: "Foreground job",
+        }),
+        subagentAssistant(FG, [{ type: "text", text: "Looked around." }]),
+        userMessage(null, [trackingToolResult(FG, "Looked around.")], {
+          status: "completed",
+          agentId: "task-fg",
+        }),
+        success(),
+      ]) {
+        harness.query.emit(message);
+      }
+
+      const events = Array.from(yield* Fiber.join(eventsFiber));
+      const childCompleted = events.find(
+        (event) => event.type === "turn.completed" && onChild(event, FG),
+      );
+      assert.isDefined(childCompleted);
+      assert.equal(payloadRecord(childCompleted!).state, "completed");
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect("closes a foreground subagent's child turn when the parent turn is aborted", () => {
+    const harness = makeHarness();
+    const FG = "toolu_aborted_agent";
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const eventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.takeUntil((event) => event.type === "turn.completed" && isRootEvent(event)),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* startTrackingSession(adapter);
+
+      for (const message of [
+        rootToolUse(0, FG, "Agent", { description: "Aborted job", prompt: "Wait forever." }),
+        system("task_started", {
+          task_id: "task-aborted",
+          tool_use_id: FG,
+          task_type: "local_agent",
+          subagent_type: "general-purpose",
+          is_backgrounded: false,
+          description: "Aborted job",
+        }),
+        subagentAssistant(FG, [{ type: "text", text: "Waiting." }]),
+        {
+          type: "result",
+          subtype: "error_during_execution",
+          is_error: false,
+          errors: ["Error: Request was aborted."],
+          session_id: SESSION,
+          uuid: nextUuid(),
+        } as unknown as SDKMessage,
+      ]) {
+        harness.query.emit(message);
+      }
+
+      const events = Array.from(yield* Fiber.join(eventsFiber));
+      const childCompleted = events.find(
+        (event) => event.type === "turn.completed" && onChild(event, FG),
+      );
+      assert.isDefined(childCompleted);
+      assert.equal(payloadRecord(childCompleted!).state, "interrupted");
+      const launchClosed = events.find(
+        (event) =>
+          isRootEvent(event) &&
+          event.type === "item.completed" &&
+          event.providerRefs?.providerItemId === FG,
+      );
+      const agentStates = (
+        payloadRecord(launchClosed!).data as {
+          agentStates?: Record<string, { status: string }>;
+        }
+      ).agentStates;
+      assert.deepEqual(agentStates, { [FG]: { status: "stopped" } });
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  for (const returnedToForeground of [false, true]) {
+    it.effect(
+      `settles a foreground task left open by a turn that hit the usage limit (returned: ${returnedToForeground})`,
+      () => {
+        const harness = makeHarness();
+        const FG = "toolu_limited_agent";
+        const BASH = "toolu_limited_bash";
+        return Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          const eventsFiber = yield* adapter.streamEvents.pipe(
+            Stream.takeUntil(
+              (event) =>
+                event.type === "task.completed" && payloadRecord(event).summary === "Late notice.",
+            ),
+            Stream.runCollect,
+            Effect.forkChild,
+          );
+          yield* startTrackingSession(adapter);
+
+          for (const message of [
+            rootToolUse(0, BASH, "Bash", { command: "make", description: "Build" }),
+            system("task_started", {
+              task_id: "task-limited-bash",
+              tool_use_id: BASH,
+              task_type: "local_bash",
+              is_backgrounded: false,
+              description: "Build",
+            }),
+            rootToolUse(1, FG, "Agent", { description: "Limited job", prompt: "Dig in." }),
+            system("task_started", {
+              task_id: "task-limited",
+              tool_use_id: FG,
+              task_type: "local_agent",
+              subagent_type: "general-purpose",
+              is_backgrounded: false,
+              description: "Limited job",
+            }),
+            subagentAssistant(FG, [{ type: "text", text: "Digging." }]),
+            ...(returnedToForeground
+              ? [
+                  system("task_updated", {
+                    task_id: "task-limited-bash",
+                    patch: { is_backgrounded: true },
+                  }),
+                  system("task_updated", {
+                    task_id: "task-limited",
+                    patch: { is_backgrounded: true },
+                  }),
+                  system("task_updated", {
+                    task_id: "task-limited-bash",
+                    patch: { is_backgrounded: false },
+                  }),
+                  system("task_updated", {
+                    task_id: "task-limited",
+                    patch: { is_backgrounded: false },
+                  }),
+                ]
+              : []),
+            {
+              type: "assistant",
+              session_id: SESSION,
+              uuid: nextUuid(),
+              parent_tool_use_id: null,
+              error: "rate_limit",
+              message: {
+                id: `msg-${nextUuid()}`,
+                content: [{ type: "text", text: "You've hit your limit." }],
+                usage: { input_tokens: 0, output_tokens: 0 },
+              },
+            } as unknown as SDKMessage,
+            {
+              type: "result",
+              subtype: "success",
+              is_error: true,
+              result: "You've hit your limit.",
+              errors: [],
+              session_id: SESSION,
+              uuid: nextUuid(),
+            } as unknown as SDKMessage,
+            system("task_progress", {
+              task_id: "task-limited",
+              tool_use_id: FG,
+              description: "Still digging",
+              usage: { total_tokens: 1, tool_uses: 0, duration_ms: 1 },
+            }),
+            system("task_notification", {
+              task_id: "task-limited",
+              tool_use_id: FG,
+              status: "stopped",
+              output_file: "/tmp/limited.out",
+              summary: "Late notice.",
+            }),
+          ]) {
+            harness.query.emit(message);
+          }
+
+          const events = Array.from(yield* Fiber.join(eventsFiber));
+          const rootTurnId = events.find(
+            (event) => event.type === "turn.started" && isRootEvent(event),
+          )?.turnId;
+          const turnCompletedIndex = events.findIndex(
+            (event) => event.type === "turn.completed" && isRootEvent(event),
+          );
+          assert.equal(payloadRecord(events[turnCompletedIndex]!).state, "failed");
+          const settled = events
+            .slice(0, turnCompletedIndex)
+            .filter((event) => isRootEvent(event) && event.type === "task.completed")
+            .map((event) => ({
+              taskId: taskIdOf(event),
+              status: payloadRecord(event).status,
+              toolUseId: payloadRecord(event).toolUseId,
+              turnId: event.turnId,
+            }));
+          assert.deepEqual(settled, [
+            {
+              taskId: "task-limited-bash",
+              status: "failed",
+              toolUseId: undefined,
+              turnId: rootTurnId,
+            },
+            { taskId: "task-limited", status: "failed", toolUseId: FG, turnId: rootTurnId },
+          ]);
+          assert.equal(
+            events
+              .slice(turnCompletedIndex)
+              .some(
+                (event) => event.type === "task.progress" && taskIdOf(event) === "task-limited",
+              ),
+            false,
+          );
+        }).pipe(
+          Effect.provideService(Random.Random, makeDeterministicRandomService()),
+          Effect.provide(harness.layer),
+        );
+      },
+    );
+  }
+
+  it.effect("leaves background tasks open when the launching turn ends", () => {
+    const harness = makeHarness();
+    const BG = "toolu_bg_at_turn_end";
+    const MOVED = "toolu_moved_bash";
+    const LISTED = "toolu_listed_bash";
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const eventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.takeUntil((event) => event.type === "turn.completed" && isRootEvent(event)),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* startTrackingSession(adapter);
+
+      for (const message of [
+        rootToolUse(0, BG, "Agent", {
+          description: "Background job",
+          prompt: "Take your time.",
+          run_in_background: true,
+        }),
+        system("task_started", {
+          task_id: "task-bg-open",
+          tool_use_id: BG,
+          task_type: "local_agent",
+          subagent_type: "general-purpose",
+          is_backgrounded: true,
+          description: "Background job",
+        }),
+        userMessage(null, [trackingToolResult(BG, "Async agent launched successfully.")], {
+          status: "async_launched",
+          agentId: "task-bg-open",
+        }),
+        rootToolUse(1, MOVED, "Bash", { command: "serve", description: "Serve" }),
+        system("task_started", {
+          task_id: "task-moved",
+          tool_use_id: MOVED,
+          task_type: "local_bash",
+          is_backgrounded: false,
+          description: "Serve",
+        }),
+        system("task_updated", { task_id: "task-moved", patch: { is_backgrounded: true } }),
+        userMessage(null, [trackingToolResult(MOVED, "Moved to background.")]),
+        rootToolUse(2, LISTED, "Bash", { command: "watch", description: "Watch" }),
+        system("task_started", {
+          task_id: "task-listed",
+          tool_use_id: LISTED,
+          task_type: "local_bash",
+          is_backgrounded: false,
+          description: "Watch",
+        }),
+        system("background_tasks_changed", {
+          tasks: [
+            { task_id: "task-bg-open", task_type: "local_agent", description: "Background job" },
+            { task_id: "task-moved", task_type: "local_bash", description: "Serve" },
+            { task_id: "task-listed", task_type: "local_bash", description: "Watch" },
+          ],
+        }),
+        userMessage(null, [trackingToolResult(LISTED, "Moved to background.")]),
+        success(),
+      ]) {
+        harness.query.emit(message);
+      }
+
+      const events = Array.from(yield* Fiber.join(eventsFiber));
+      assert.deepEqual(events.filter((event) => event.type === "task.completed").map(taskIdOf), []);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect("does not repeat terminal evidence a foreground task already reported", () => {
+    const harness = makeHarness();
+    const FG = "toolu_reported_agent";
+    const BASH = "toolu_reported_bash";
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const eventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.takeUntil((event) => event.type === "turn.completed" && isRootEvent(event)),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* startTrackingSession(adapter);
+
+      for (const message of [
+        rootToolUse(0, FG, "Agent", { description: "Reported job", prompt: "Report back." }),
+        system("task_started", {
+          task_id: "task-reported",
+          tool_use_id: FG,
+          task_type: "local_agent",
+          subagent_type: "general-purpose",
+          is_backgrounded: false,
+          description: "Reported job",
+        }),
+        subagentAssistant(FG, [{ type: "text", text: "Reported." }]),
+        system("task_updated", { task_id: "task-reported", patch: { status: "completed" } }),
+        system("task_notification", {
+          task_id: "task-reported",
+          tool_use_id: FG,
+          status: "completed",
+          output_file: "/tmp/reported.out",
+          summary: "Reported.",
+        }),
+        userMessage(null, [trackingToolResult(FG, "Reported.")], {
+          status: "completed",
+          agentId: "task-reported",
+        }),
+        rootToolUse(1, BASH, "Bash", { command: "false", description: "Fail" }),
+        system("task_started", {
+          task_id: "task-reported-bash",
+          tool_use_id: BASH,
+          task_type: "local_bash",
+          is_backgrounded: false,
+          description: "Fail",
+        }),
+        system("task_updated", {
+          task_id: "task-reported-bash",
+          patch: { status: "failed", error: "exit code 1" },
+        }),
+        userMessage(null, [trackingToolResult(BASH, "exit code 1")]),
+        success(),
+      ]) {
+        harness.query.emit(message);
+      }
+
+      const events = Array.from(yield* Fiber.join(eventsFiber));
+      assert.deepEqual(
+        events
+          .filter((event) => event.type === "task.completed")
+          .map((event) => `${taskIdOf(event)}:${String(payloadRecord(event).summary)}`),
+        ["task-reported:Reported."],
+      );
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  for (const terminalSource of ["task_updated", "task_notification"] as const) {
+    it.effect(
+      `ignores settled background task telemetry until a real restart (${terminalSource})`,
+      () => {
+        const harness = makeHarness();
+        const BG = "toolu_settled_background";
+        const taskId = "task-settled-background";
+        const task = { task_id: taskId, task_type: "local_bash", description: "Background check" };
+        const other = {
+          task_id: "task-still-live",
+          task_type: "local_bash",
+          description: "Other work",
+        };
+        return Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          const eventsFiber = yield* adapter.streamEvents.pipe(
+            Stream.takeUntil((event) => event.type === "turn.completed" && isRootEvent(event)),
+            Stream.runCollect,
+            Effect.forkChild,
+          );
+          yield* startTrackingSession(adapter);
+
+          for (const message of [
+            rootToolUse(0, BG, "Bash", { command: "check", description: task.description }),
+            system("task_started", { ...task, tool_use_id: BG, is_backgrounded: true }),
+            system("background_tasks_changed", { tasks: [task] }),
+            userMessage(null, [trackingToolResult(BG, "Moved to background.")]),
+            terminalSource === "task_updated"
+              ? system("task_updated", { task_id: taskId, patch: { status: "completed" } })
+              : system("task_notification", {
+                  task_id: taskId,
+                  status: "completed",
+                  summary: "Done.",
+                }),
+            system("task_progress", { task_id: taskId, description: "Stale progress" }),
+            system("task_updated", {
+              task_id: taskId,
+              patch: { status: "running", is_backgrounded: true },
+            }),
+            system("background_tasks_changed", { tasks: [] }),
+            system("background_tasks_changed", { tasks: [task, other] }),
+            system("task_started", { ...task, tool_use_id: BG, is_backgrounded: true }),
+            system("task_progress", { task_id: taskId, description: "Resumed progress" }),
+            system("task_updated", {
+              task_id: taskId,
+              patch: { status: "running", is_backgrounded: true },
+            }),
+            system("background_tasks_changed", { tasks: [task] }),
+            system("task_notification", {
+              task_id: taskId,
+              status: "completed",
+              summary: "Resumed done.",
+            }),
+            success(),
+          ]) {
+            harness.query.emit(message);
+          }
+
+          const events = Array.from(yield* Fiber.join(eventsFiber));
+          assert.deepEqual(
+            events
+              .filter((event) => event.type === "task.progress")
+              .map((event) => payloadRecord(event).description),
+            ["Resumed progress"],
+          );
+          const reopened = events.filter(
+            (event) => event.type === "task.updated" && payloadRecord(event).status === "running",
+          );
+          assert.equal(reopened.length, 1);
+          const notices = events.filter(
+            (event) => event.type === "runtime.warning" && detailTaskIds(event).includes(taskId),
+          );
+          assert.equal(notices.length, 2);
+          const starts = events.filter(
+            (event) => event.type === "task.started" && taskIdOf(event) === taskId,
+          );
+          assert.equal(starts.length, 2);
+        }).pipe(
+          Effect.provideService(Random.Random, makeDeterministicRandomService()),
+          Effect.provide(harness.layer),
+        );
+      },
+    );
+  }
+
+  it.effect("tells the user when a queued steer never reached the subagent", () => {
+    const harness = makeHarness();
+    const STEERED = "toolu_steered_agent";
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const eventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.takeUntil((event) => event.type === "turn.completed" && isRootEvent(event)),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      const session = yield* startTrackingSession(adapter);
+
+      const before = harness.query.iteratorNextCalls;
+      harness.query.emit(
+        rootToolUse(0, STEERED, "Agent", { description: "Short job", prompt: "Be quick." }),
+      );
+      harness.query.emit(
+        system("task_started", {
+          task_id: "task-steered",
+          tool_use_id: STEERED,
+          task_type: "local_agent",
+          subagent_type: "general-purpose",
+          description: "Short job",
+        }),
+      );
+      harness.query.emit(subagentAssistant(STEERED, [{ type: "text", text: "Almost done." }]));
+      for (let i = 0; i < 10_000 && harness.query.iteratorNextCalls <= before + 2; i += 1) {
+        yield* Effect.yieldNow;
+      }
+      yield* adapter.steerSubagent(session.threadId, STEERED, { input: "Also check the docs" });
+
+      harness.query.emit(
+        system("task_notification", {
+          task_id: "task-steered",
+          tool_use_id: STEERED,
+          status: "completed",
+          output_file: "/tmp/steered.out",
+          summary: "Done.",
+        }),
+      );
+      harness.query.emit(
+        userMessage(null, [trackingToolResult(STEERED, "Done.")], {
+          status: "completed",
+          agentId: "task-steered",
+        }),
+      );
+      harness.query.emit(success());
+
+      const events = Array.from(yield* Fiber.join(eventsFiber));
+      const notice = events.find(
+        (event) => event.type === "runtime.warning" && onChild(event, STEERED),
+      );
+      assert.isDefined(notice);
+      assert.include(String(payloadRecord(notice!).message), "not delivered");
+      assert.equal(
+        (payloadRecord(notice!).detail as { undeliveredMessage?: string }).undeliveredMessage,
+        "Also check the docs",
+      );
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect(
+    "bounds settled ownership history without losing live children or routing retired tails to the parent",
+    () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const eventsFiber = yield* adapter.streamEvents.pipe(
+          Stream.takeUntil((event) => event.type === "turn.completed" && isRootEvent(event)),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* startTrackingSession(adapter);
+        const LIVE = "toolu_live_history";
+        harness.query.emit(
+          rootToolUse(0, LIVE, "Agent", { description: "Live owner", run_in_background: true }),
+        );
+        harness.query.emit(
+          system("task_started", {
+            task_id: "task-live-history",
+            tool_use_id: LIVE,
+            task_type: "local_agent",
+            subagent_type: "general-purpose",
+            is_backgrounded: true,
+          }),
+        );
+        harness.query.emit(
+          userMessage(null, [trackingToolResult(LIVE, "Started")], {
+            agentId: "task-live-history",
+            status: "running",
+          }),
+        );
+        const OWNER = "toolu_settled_owner";
+        const NESTED = "toolu_live_nested";
+        const BASH = "toolu_owner_bash";
+        harness.query.emit(rootToolUse(900, OWNER, "Agent", { description: "Settled launcher" }));
+        harness.query.emit(
+          system("task_started", {
+            task_id: "task-settled-owner",
+            tool_use_id: OWNER,
+            task_type: "local_agent",
+            subagent_type: "general-purpose",
+          }),
+        );
+        harness.query.emit(
+          subagentAssistant(OWNER, [
+            {
+              type: "tool_use",
+              id: NESTED,
+              name: "Agent",
+              input: { description: "Nested worker", run_in_background: true },
+            },
+            {
+              type: "tool_use",
+              id: BASH,
+              name: "Bash",
+              input: { command: "sleep 1", run_in_background: true },
+            },
+          ]),
+        );
+        harness.query.emit(
+          system("task_started", {
+            task_id: "task-nested-history",
+            tool_use_id: NESTED,
+            task_type: "local_agent",
+            subagent_type: "general-purpose",
+            is_backgrounded: true,
+          }),
+        );
+        harness.query.emit(
+          system("task_started", {
+            task_id: "task-bash-history",
+            tool_use_id: BASH,
+            task_type: "local_bash",
+            description: "Pinned background task",
+          }),
+        );
+        harness.query.emit(
+          userMessage(
+            OWNER,
+            [trackingToolResult(NESTED, "Started"), trackingToolResult(BASH, "Started")],
+            { status: "async_launched" },
+          ),
+        );
+        harness.query.emit(
+          system("task_notification", {
+            task_id: "task-settled-owner",
+            tool_use_id: OWNER,
+            status: "completed",
+            output_file: "/tmp/history.out",
+            summary: "Done",
+          }),
+        );
+        harness.query.emit(
+          userMessage(null, [trackingToolResult(OWNER, "Done")], {
+            agentId: "task-settled-owner",
+            status: "completed",
+          }),
+        );
+        for (let i = 0; i < 205; i += 1) {
+          const id = `toolu_retained_${i}`;
+          const taskId = `task-retained-${i}`;
+          harness.query.emit(rootToolUse(i + 1, id, "Agent", { description: `Worker ${i}` }));
+          harness.query.emit(
+            system("task_started", {
+              task_id: taskId,
+              tool_use_id: id,
+              task_type: "local_agent",
+              subagent_type: "general-purpose",
+            }),
+          );
+          harness.query.emit(subagentAssistant(id, [{ type: "text", text: `worker ${i}` }]));
+          harness.query.emit(
+            userMessage(null, [trackingToolResult(id, "Done")], {
+              agentId: taskId,
+              status: "completed",
+            }),
+          );
+        }
+        for (let i = 0; i < 205; i += 1) {
+          const id = `toolu_no_task_start_${i}`;
+          harness.query.emit(
+            rootToolUse(1000 + i, id, "Agent", { description: "Unmapped worker" }),
+          );
+          harness.query.emit(subagentAssistant(id, [{ type: "text", text: "Unmapped work" }]));
+          harness.query.emit(
+            userMessage(null, [trackingToolResult(id, "Done")], { status: "completed" }),
+          );
+        }
+        harness.query.emit(
+          subagentAssistant("toolu_retained_0", [{ type: "text", text: "RETIRED TAIL" }]),
+        );
+        harness.query.emit(
+          system("task_progress", {
+            task_id: "task-retained-0",
+            tool_use_id: "toolu_retained_0",
+            description: "RETIRED PROGRESS",
+            usage: { total_tokens: 1, tool_uses: 1, duration_ms: 1 },
+          }),
+        );
+        for (const i of [204, 0]) {
+          const alias = `toolu_resume_history_${i}`;
+          harness.query.emit(
+            rootToolUse(300 + i, alias, "SendMessage", {
+              to: `task-retained-${i}`,
+              message: "Resume",
+            }),
+          );
+          harness.query.emit(
+            system("task_started", {
+              task_id: `task-retained-${i}`,
+              tool_use_id: alias,
+              task_type: "local_agent",
+              subagent_type: "general-purpose",
+              is_backgrounded: true,
+            }),
+          );
+          harness.query.emit(subagentAssistant(alias, [{ type: "text", text: `RESUMED ${i}` }]));
+          harness.query.emit(
+            system("task_notification", {
+              task_id: `task-retained-${i}`,
+              tool_use_id: alias,
+              status: "completed",
+              output_file: "/tmp/history.out",
+              summary: "Done",
+            }),
+          );
+          harness.query.emit(userMessage(null, [trackingToolResult(alias, "Done")]));
+          if (i === 204) {
+            const latestAlias = "toolu_latest_resume";
+            harness.query.emit(
+              rootToolUse(600, latestAlias, "SendMessage", {
+                to: "task-retained-204",
+                message: "Again",
+              }),
+            );
+            harness.query.emit(
+              system("task_started", {
+                task_id: "task-retained-204",
+                tool_use_id: latestAlias,
+                task_type: "local_agent",
+                subagent_type: "general-purpose",
+                is_backgrounded: true,
+              }),
+            );
+            harness.query.emit(subagentAssistant(alias, [{ type: "text", text: "RETIRED ALIAS" }]));
+            harness.query.emit(
+              system("task_progress", {
+                task_id: "task-retained-204",
+                tool_use_id: alias,
+                description: "RETIRED TASK ALIAS",
+                usage: { total_tokens: 1, tool_uses: 1, duration_ms: 1 },
+              }),
+            );
+            harness.query.emit(
+              subagentAssistant(latestAlias, [{ type: "text", text: "LATEST ALIAS" }]),
+            );
+            harness.query.emit(
+              system("task_notification", {
+                task_id: "task-retained-204",
+                tool_use_id: latestAlias,
+                status: "completed",
+                output_file: "/tmp/history.out",
+                summary: "Done",
+              }),
+            );
+            harness.query.emit(userMessage(null, [trackingToolResult(latestAlias, "Done")]));
+          }
+        }
+        harness.query.emit(subagentAssistant(NESTED, [{ type: "text", text: "NESTED OWNER" }]));
+        harness.query.emit(
+          system("task_progress", {
+            task_id: "task-bash-history",
+            tool_use_id: BASH,
+            description: "PINNED BACKGROUND",
+            usage: { total_tokens: 1, tool_uses: 1, duration_ms: 1 },
+          }),
+        );
+        harness.query.emit(
+          system("task_notification", {
+            task_id: "task-bash-history",
+            tool_use_id: BASH,
+            status: "completed",
+            output_file: "/tmp/history.out",
+            summary: "Done",
+          }),
+        );
+        harness.query.emit(
+          system("task_notification", {
+            task_id: "task-nested-history",
+            tool_use_id: NESTED,
+            status: "completed",
+            output_file: "/tmp/history.out",
+            summary: "Done",
+          }),
+        );
+        harness.query.emit(subagentAssistant(LIVE, [{ type: "text", text: "LIVE OWNER" }]));
+        harness.query.emit(
+          system("task_notification", {
+            task_id: "task-live-history",
+            tool_use_id: LIVE,
+            status: "completed",
+            output_file: "/tmp/history.out",
+            summary: "Done",
+          }),
+        );
+        harness.query.emit(success());
+        const events = Array.from(yield* Fiber.join(eventsFiber));
+        assert.equal(
+          events.some((event) => JSON.stringify(event.payload).includes("RETIRED")),
+          false,
+        );
+        assert.equal(
+          events.filter(
+            (event) =>
+              event.type === "turn.completed" &&
+              event.providerRefs?.providerThreadId?.startsWith("toolu_no_task_start_"),
+          ).length,
+          205,
+        );
+        const resumed = (i: number) =>
+          events.find(
+            (event) =>
+              event.type === "content.delta" &&
+              String(payloadRecord(event).delta).includes(`RESUMED ${i}`),
+          );
+        assert.equal(resumed(204)?.providerRefs?.providerThreadId, "toolu_retained_204");
+        assert.equal(resumed(0)?.providerRefs?.providerThreadId, "task:task-retained-0");
+        assert.equal(
+          events.some(
+            (event) =>
+              event.type === "content.delta" &&
+              onChild(event, NESTED) &&
+              String(payloadRecord(event).delta).includes("NESTED OWNER"),
+          ),
+          true,
+        );
+        const background = events.find(
+          (event) =>
+            event.type === "task.progress" &&
+            String(payloadRecord(event).description).includes("PINNED BACKGROUND"),
+        );
+        assert.equal(background?.providerRefs?.providerThreadId, OWNER);
+        const nestedDone = events.find(
+          (event) => event.type === "task.completed" && taskIdOf(event) === "task-nested-history",
+        );
+        assert.equal(nestedDone?.providerRefs?.providerThreadId, OWNER);
+        assert.equal(
+          events.some(
+            (event) =>
+              event.type === "content.delta" &&
+              onChild(event, LIVE) &&
+              String(payloadRecord(event).delta).includes("LIVE OWNER"),
+          ),
+          true,
+        );
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.effect("resumes a subagent on its existing child thread", () => {
+    const harness = makeHarness();
+    const ORIGINAL = "toolu_original_agent";
+    const RESUME = "toolu_send_message";
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const eventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.takeUntil((event) => event.type === "turn.completed" && isRootEvent(event)),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* startTrackingSession(adapter);
+
+      for (const message of [
+        rootToolUse(0, ORIGINAL, "Agent", {
+          description: "Sleeper",
+          prompt: "Sleep, then report.",
+        }),
+        system("task_started", {
+          task_id: "task-resumable",
+          tool_use_id: ORIGINAL,
+          task_type: "local_agent",
+          subagent_type: "general-purpose",
+          description: "Sleeper",
+        }),
+        subagentAssistant(ORIGINAL, [{ type: "text", text: "First pass." }]),
+        system("task_notification", {
+          task_id: "task-resumable",
+          tool_use_id: ORIGINAL,
+          status: "completed",
+          output_file: "/tmp/resumable.out",
+          summary: "First pass.",
+        }),
+        userMessage(null, [trackingToolResult(ORIGINAL, "First pass.")], {
+          status: "completed",
+          agentId: "task-resumable",
+        }),
+        rootToolUse(1, RESUME, "SendMessage", { to: "task-resumable", message: "Keep going." }),
+        system("task_started", {
+          task_id: "task-resumable",
+          tool_use_id: RESUME,
+          task_type: "local_agent",
+          subagent_type: "general-purpose",
+          is_backgrounded: true,
+          description: "Sleeper",
+        }),
+        userMessage(null, [trackingToolResult(RESUME, "Message delivered.")]),
+        system("task_progress", {
+          task_id: "task-resumable",
+          tool_use_id: RESUME,
+          description: "Reading output",
+          usage: { total_tokens: 30, tool_uses: 2, duration_ms: 200 },
+        }),
+        userMessage(RESUME, [{ type: "text", text: "Keep going." }]),
+        subagentAssistant(RESUME, [{ type: "text", text: "Second pass." }]),
+        system("task_notification", {
+          task_id: "task-resumable",
+          tool_use_id: RESUME,
+          status: "completed",
+          output_file: "/tmp/resumable.out",
+          summary: "Second pass.",
+        }),
+        success(),
+      ]) {
+        harness.query.emit(message);
+      }
+
+      const events = Array.from(yield* Fiber.join(eventsFiber));
+      assert.equal(
+        events.some((event) => onChild(event, RESUME)),
+        false,
+      );
+      const originalEvents = events.filter((event) => onChild(event, ORIGINAL));
+      assert.equal(
+        originalEvents.some(
+          (event) =>
+            event.type === "content.delta" &&
+            String(payloadRecord(event).delta).includes("Second pass."),
+        ),
+        true,
+      );
+      assert.equal(
+        originalEvents.some(
+          (event) =>
+            event.type === "item.completed" &&
+            payloadRecord(event).itemType === "user_message" &&
+            payloadRecord(event).detail === "Keep going.",
+        ),
+        true,
+      );
+      assert.equal(
+        events.filter(
+          (event) =>
+            event.type === "turn.completed" &&
+            onChild(event, ORIGINAL) &&
+            payloadRecord(event).state === "completed",
+        ).length,
+        2,
+      );
+      const resumedProgress = events.find(
+        (event) => event.type === "task.progress" && isRootEvent(event),
+      );
+      assert.isDefined(resumedProgress);
+      assert.equal(payloadRecord(resumedProgress!).toolUseId, ORIGINAL);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  describe("steer delivery", () => {
+    const yieldUntil = (done: () => boolean, limit = 10_000) =>
+      Effect.gen(function* () {
+        for (let i = 0; i < limit && !done(); i += 1) yield* Effect.yieldNow;
+      });
+
+    const emitAndSettle = (
+      harness: ReturnType<typeof makeHarness>,
+      messages: ReadonlyArray<SDKMessage>,
+    ) =>
+      Effect.gen(function* () {
+        const before = harness.query.iteratorNextCalls;
+        for (const message of messages) harness.query.emit(message);
+        yield* yieldUntil(() => harness.query.iteratorNextCalls >= before + messages.length);
+      });
+
+    const foregroundBash = (index: number, toolUseId: string, taskId: string) => [
+      rootToolUse(index, toolUseId, "Bash", { command: "bun run test" }),
+      system("task_started", {
+        task_id: taskId,
+        tool_use_id: toolUseId,
+        task_type: "local_bash",
+        is_backgrounded: false,
+        description: "bun run test",
+      }),
+    ];
+
+    const commandLifecycle = (commandUuid: string, state: string) =>
+      ({
+        type: "command_lifecycle",
+        command_uuid: commandUuid,
+        state,
+        session_id: SESSION,
+        uuid: nextUuid(),
+      }) as unknown as SDKMessage;
+
+    const steerCommandUuid = (harness: ReturnType<typeof makeHarness>) =>
+      Effect.promise(async () => {
+        const prompts = harness.getLastCreateQueryInput()!.prompt[Symbol.asyncIterator]();
+        await prompts.next();
+        const steer = await prompts.next();
+        return steer.done ? undefined : (steer.value as { readonly uuid?: string }).uuid;
+      });
+
+    it.effect("moves running foreground work to the background when a steer is queued", () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const session = yield* startTrackingSession(adapter);
+        yield* emitAndSettle(harness, foregroundBash(0, "toolu_running_bash", "task-running"));
+        assert.deepEqual(harness.query.backgroundTasksCalls, []);
+
+        yield* adapter.steerTurn({
+          threadId: session.threadId,
+          input: "Stop the tests and fix the lint first",
+          attachments: [],
+        });
+        yield* yieldUntil(() => harness.query.backgroundTasksCalls.length > 0);
+
+        assert.deepEqual(harness.query.backgroundTasksCalls, [undefined]);
+        assert.isString(yield* steerCommandUuid(harness));
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+
+    it.effect("moves work started after a steer aside until Claude reads the steer", () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const session = yield* startTrackingSession(adapter);
+        yield* adapter.steerTurn({
+          threadId: session.threadId,
+          input: "Use the staging database",
+          attachments: [],
+        });
+        assert.deepEqual(harness.query.backgroundTasksCalls, []);
+
+        yield* emitAndSettle(harness, foregroundBash(0, "toolu_before_read", "task-before-read"));
+        yield* yieldUntil(() => harness.query.backgroundTasksCalls.length > 0);
+        assert.deepEqual(harness.query.backgroundTasksCalls, ["toolu_before_read"]);
+
+        const commandUuid = yield* steerCommandUuid(harness);
+        assert.isString(commandUuid);
+        yield* emitAndSettle(harness, [
+          commandLifecycle(commandUuid!, "queued"),
+          ...foregroundBash(1, "toolu_still_queued", "task-still-queued"),
+        ]);
+        yield* yieldUntil(() => harness.query.backgroundTasksCalls.length > 1);
+        assert.deepEqual(harness.query.backgroundTasksCalls, [
+          "toolu_before_read",
+          "toolu_still_queued",
+        ]);
+
+        yield* emitAndSettle(harness, [
+          commandLifecycle(commandUuid!, "started"),
+          ...foregroundBash(2, "toolu_after_read", "task-after-read"),
+        ]);
+        yield* yieldUntil(() => harness.query.backgroundTasksCalls.length > 2, 200);
+        assert.deepEqual(harness.query.backgroundTasksCalls, [
+          "toolu_before_read",
+          "toolu_still_queued",
+        ]);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+
+    it.effect("drops an unread steer when its turn ends", () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const session = yield* startTrackingSession(adapter);
+        yield* adapter.steerTurn({
+          threadId: session.threadId,
+          input: "Also update the changelog",
+          attachments: [],
+        });
+        yield* emitAndSettle(harness, [success()]);
+
+        yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "Next task",
+          attachments: [],
+        });
+        yield* emitAndSettle(harness, foregroundBash(0, "toolu_next_turn", "task-next-turn"));
+        yield* yieldUntil(() => harness.query.backgroundTasksCalls.length > 0, 200);
+        assert.deepEqual(harness.query.backgroundTasksCalls, []);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+  });
+});
+
+it.effect("keeps steer admission and turn ownership atomic across cooperative yielding", () => {
+  return Effect.gen(function* () {
+    for (const budget of [8, 9, 10, 11, 12, 13, 14, 15]) {
+      for (let pauseAfter = 1; pauseAfter <= 32; pauseAfter++) {
+        const baseDir = mkdtempSync(path.join(os.tmpdir(), "claude-steer-admission-"));
+        const harness = makeHarness({ baseDir, cwd: baseDir });
+        const outcome = yield* Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          yield* adapter.startSession({ threadId: THREAD_ID, runtimeMode: "full-access" });
+          const first = yield* adapter.sendTurn({
+            threadId: THREAD_ID,
+            input: "original",
+            attachments: [],
+          });
+          const prompts = harness.getLastCreateQueryInput()!.prompt[Symbol.asyncIterator]();
+          yield* Effect.promise(() => prompts.next());
+          const scheduled: Array<() => void> = [];
+          const scheduler = new MixedScheduler("async", (task) => {
+            scheduled.push(task);
+            return () => {
+              const index = scheduled.indexOf(task);
+              if (index >= 0) scheduled.splice(index, 1);
+            };
+          });
+          const services = yield* Effect.services<never>();
+          const steering = Effect.runForkWith(services)(
+            adapter
+              .steerTurn({ threadId: THREAD_ID, input: "redirect", attachments: [] })
+              .pipe(Effect.provideService(MaxOpsBeforeYield, budget)),
+            { scheduler },
+          );
+          let slices = 0;
+          const tick = () =>
+            Effect.gen(function* () {
+              if (scheduled.length === 0) {
+                yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
+              }
+              const task = scheduled.shift();
+              if (task) {
+                task();
+                slices++;
+              }
+            });
+          while (slices < pauseAfter && steering.pollUnsafe() === undefined) yield* tick();
+          const pausedBeforeTransition = steering.pollUnsafe() === undefined;
+          const terminal = yield* adapter.streamEvents.pipe(
+            Stream.filter(
+              (event) => event.type === "turn.completed" && event.turnId === first.turnId,
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkChild,
+          );
+          emitSuccessResult(harness.query, "scheduler-synthetic", "terminal", {});
+          yield* Fiber.join(terminal);
+          const next = yield* adapter.sendTurn({
+            threadId: THREAD_ID,
+            input: "replacement",
+            attachments: [],
+          });
+          let idleTicks = 0;
+          while (steering.pollUnsafe() === undefined && slices < 256 && idleTicks < 32) {
+            const before = slices;
+            yield* tick();
+            idleTicks = before === slices ? idleTicks + 1 : 0;
+          }
+          const result = steering.pollUnsafe();
+          if (result === undefined) {
+            steering.interruptUnsafe();
+            while (scheduled.length > 0) scheduled.shift()!();
+            return { budget, pauseAfter, slices, setupFailure: "scheduler did not drain" };
+          }
+          const messages: string[] = [];
+          for (let i = 0; i < (Exit.isSuccess(result) ? 2 : 1); i++) {
+            const message = yield* Effect.promise(() => prompts.next());
+            const block = message.value?.message.content[0];
+            messages.push(
+              typeof block === "object" && block?.type === "text" ? block.text : "other",
+            );
+          }
+          const staleAdmission =
+            Exit.isSuccess(result) &&
+            result.value.turnId === first.turnId &&
+            messages[0] === "replacement" &&
+            messages[1] === "redirect";
+          assert.equal((yield* adapter.listSessions())[0]?.activeTurnId, next.turnId);
+          if (Exit.isFailure(result)) {
+            const error = Option.getOrUndefined(Cause.findErrorOption(result.cause));
+            assert.instanceOf(error, ProviderAdapterValidationError);
+            assert.equal((error as ProviderAdapterValidationError).operation, "turn/steer.stale");
+            const remaining = yield* Effect.promise(() => prompts.next()).pipe(
+              Effect.timeoutOption("1 millis"),
+              Effect.forkChild,
+            );
+            yield* TestClock.adjust("1 millis");
+            assert.isTrue(
+              Option.isNone(yield* Fiber.join(remaining)),
+              "stale text must not be queued",
+            );
+          }
+          const row = {
+            budget,
+            pauseAfter,
+            slices,
+            pausedBeforeTransition,
+            outcome: result._tag,
+            firstTurnId: first.turnId,
+            nextTurnId: next.turnId,
+            steeredTurnId: Exit.isSuccess(result) ? result.value.turnId : undefined,
+            messages,
+            staleAdmission,
+          };
+          yield* adapter.stopSession(THREAD_ID);
+          return row;
+        }).pipe(
+          Effect.provideService(Random.Random, makeDeterministicRandomService()),
+          Effect.provide(harness.layer),
+          Effect.scoped,
+          Effect.ensuring(Effect.sync(() => rmSync(baseDir, { recursive: true, force: true }))),
+        );
+        if ("setupFailure" in outcome)
+          assert.fail(`native scheduler must make progress: ${outcome.setupFailure}`);
+        assert.isFalse(outcome.staleAdmission, JSON.stringify(outcome));
+        if (outcome.pausedBeforeTransition === false) break;
+      }
+    }
+  });
+});
+
+it.effect(
+  "retains Claude terminal rate-limit identity and turn-local nested quota evidence",
+  () => {
+    const harness = makeHarness({ cwd: os.tmpdir(), baseDir: os.tmpdir() });
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const session = yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "full-access",
+      });
+      const reset = Math.floor(Date.now() / 1_000) + 3_600;
+      for (const round of [0, 1, 2]) {
+        const eventsFiber = yield* adapter.streamEvents.pipe(
+          Stream.takeUntil((event) => event.type === "turn.completed"),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* adapter.sendTurn({ threadId: session.threadId, input: "Continue", attachments: [] });
+        if (round === 0)
+          harness.query.emit({
+            type: "rate_limit_event",
+            session_id: "sdk-quota-session",
+            uuid: "00000000-0000-4000-8000-000000000001",
+            rate_limit_info: { status: "rejected", rateLimitType: "five_hour", resetsAt: reset },
+          } as SDKMessage);
+        harness.query.emit({
+          type: "assistant",
+          session_id: "sdk-quota-session",
+          uuid: `quota-assistant-${round}`,
+          parent_tool_use_id: null,
+          error: "rate_limit",
+          ...(round === 2
+            ? {
+                api_error_params: {
+                  rate_limit_info: {
+                    status: "rejected",
+                    rateLimitType: "five_hour",
+                    resetsAt: reset,
+                  },
+                },
+              }
+            : {}),
+          message: {
+            id: `quota-message-${round}`,
+            content: [],
+            usage: { input_tokens: 0, output_tokens: 0 },
+          },
+        } as unknown as SDKMessage);
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: true,
+          result: "You've hit your limit.",
+          errors: [],
+          session_id: "sdk-quota-session",
+          uuid: `quota-result-${round}`,
+        } as unknown as SDKMessage);
+        const events = yield* Fiber.join(eventsFiber);
+        const completion = events.find((event) => event.type === "turn.completed");
+        assert.equal(completion?.type, "turn.completed");
+        if (completion?.type === "turn.completed") {
+          assert.equal(completion.payload.state, "failed");
+          assert.equal(completion.payload.errorCode, "rate_limit");
+          assert.deepEqual(completion.payload.usageLimit, {
+            resetAt: round === 1 ? null : new Date(reset * 1_000).toISOString(),
+          });
+        }
+        assert.ok(events.every((event) => event.type !== "runtime.error"));
+        assert.ok(events.some((event) => event.type === "runtime.warning"));
+        assert.ok(
+          events
+            .filter((event) => event.type !== "turn.completed")
+            .every((event) => !("usageLimit" in event.payload)),
+        );
+      }
+    }).pipe(Effect.provide(harness.layer), Effect.scoped);
+  },
+);
+
+it.effect(
+  "skips blocking getContextUsage and supportedModels RPCs on a fresh first turn using spawn defaults",
+  () => {
+    let resolveModels!: (models: Array<ModelInfo>) => void;
+    const pendingModels = new Promise<Array<ModelInfo>>((resolve) => {
+      resolveModels = resolve;
+    });
+    const harness = makeHarness();
+    (
+      harness.query as unknown as { supportedModels: () => Promise<Array<ModelInfo>> }
+    ).supportedModels = () => pendingModels;
+
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const session = yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "full-access",
+        modelSelection: {
+          provider: "claudeAgent",
+          model: "claude-opus-4-6",
+        },
+      });
+
+      const observation = yield* adapter.getClaudeCacheObservation!(session.threadId);
+      assert.equal(observation, undefined);
+      assert.equal(harness.query.getContextUsageCalls, 0);
+
+      const turn = yield* adapter
+        .sendTurn({
+          threadId: session.threadId,
+          input: "hello",
+          modelSelection: {
+            provider: "claudeAgent",
+            model: "claude-opus-4-6",
+          },
+        })
+        .pipe(Effect.timeoutOption("500 millis"));
+      assert.ok(Option.isSome(turn));
+      resolveModels([]);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  },
+);

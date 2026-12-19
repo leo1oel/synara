@@ -1,0 +1,64 @@
+import type {
+  ApprovalRequestId,
+  Mate,
+  ProviderApprovalDecision,
+  ThreadId,
+} from "@synara/contracts";
+
+import { MATES_ON } from "~/betaFeatures";
+import { useTranslation } from "~/i18n";
+import type { PendingApproval } from "~/session-logic";
+import { useStore } from "~/store";
+import { addMateRule } from "~/mates/matesActions";
+import { offersMateRule, ruleMateForThread } from "~/mates/matesState.logic";
+import { useMatesStore } from "~/mates/matesStore";
+
+function useMateRuleOffer(
+  threadId: ThreadId | null | undefined,
+  approval: PendingApproval | null | undefined,
+): Mate | null {
+  const provider = useStore((state) =>
+    threadId ? (state.threadSessionById?.[threadId]?.provider ?? null) : null,
+  );
+  const mate = useMatesStore((store) =>
+    MATES_ON ? ruleMateForThread(store.data, threadId) : null,
+  );
+  if (!mate || !approval) return null;
+  return offersMateRule(approval, provider) ? mate : null;
+}
+
+export function useMateRuleAction(
+  threadId: ThreadId | null | undefined,
+  approval: PendingApproval | null | undefined,
+  onRespond: (
+    requestId: ApprovalRequestId,
+    decision: ProviderApprovalDecision,
+    lifecycleGeneration?: string,
+    requestKind?: PendingApproval["requestKind"],
+  ) => Promise<void>,
+): {
+  label: string;
+  description: string;
+  mateName: string;
+  onSelect: () => Promise<void>;
+} | null {
+  const { t } = useTranslation();
+  const mate = useMateRuleOffer(threadId, approval);
+  if (!mate || !approval || !threadId) return null;
+  return {
+    label: t("mates:ruleAllowAlways", { name: mate.name }),
+    mateName: mate.name,
+    description: t("mates:ruleAllowAlwaysDesc", { name: mate.name }),
+    onSelect: async () => {
+      if (!(await addMateRule({ threadId, requestId: approval.requestId }))) {
+        throw new Error("The rule was not kept.");
+      }
+      await onRespond(
+        approval.requestId,
+        "accept",
+        approval.lifecycleGeneration,
+        approval.requestKind,
+      );
+    },
+  };
+}

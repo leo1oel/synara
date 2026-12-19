@@ -1,17 +1,30 @@
 import type {
-  ProjectId,
+  GitHubInboxState,
+  GitHubInboxListInput,
+  GitHubInboxSort,
   PullRequestActionInput,
+  PullRequestAutoFixListResult,
+  PullRequestAutoFixSetInput,
   PullRequestCommentInput,
+  PullRequestDetail,
+  PullRequestEditTitleInput,
   PullRequestSetPinnedInput,
   PullRequestState,
 } from "@synara/contracts";
+import { normalizeGitHubPullRequestUrl } from "@synara/shared/githubRepository";
 import { mutationOptions, type QueryClient } from "@tanstack/react-query";
 
 import { ensureNativeApi } from "~/nativeApi";
-import { gitQueryKeys } from "./gitReactQuery";
+import {
+  optimisticallyPatchPullRequestGitCaches,
+  pullRequestGitQueryFilters,
+  rollbackPullRequestGitCaches,
+  type GitPullRequestActionRollback,
+} from "./pullRequestGitCache";
+import { githubInboxQueryKeys } from "./githubInboxQueryOptions";
 import {
   cancelPullRequestListScopes,
-  invalidateOtherPullRequestListQueries,
+  githubInboxStateForPullRequestState,
   invalidatePullRequestListScopes,
   isPullRequestListQueryKey,
   listScopesContainingPullRequest,
@@ -47,27 +60,21 @@ import {
   type PinMutationContext,
   type PullRequestActionProtectionContext,
 } from "./pullRequestMutationCoordinator";
-import { normalizePullRequestListKeyInput, pullRequestQueryKeys } from "./pullRequestQueryOptions";
+import { pullRequestQueryKeys } from "./pullRequestQueryOptions";
 
 export const pullRequestMutationKeys = {
   action: ["pull-requests", "action"] as const,
   setPinned: ["pull-requests", "set-pinned"] as const,
   comment: ["pull-requests", "comment"] as const,
+  editTitle: ["pull-requests", "edit-title"] as const,
   forceRefresh: ["pull-requests", "force-refresh"] as const,
 };
-
-function refreshPullRequestReviewRequestCounts(queryClient: QueryClient): void {
-  // This global sidebar badge is passive UI. Mark it stale and refresh active observers without
-  // keeping the originating PR action pending while every repository is counted again.
-  void queryClient
-    .invalidateQueries({ queryKey: pullRequestQueryKeys.reviewRequestCounts })
-    .catch(() => undefined);
-}
 
 type ActionOwnedFields = { state?: PullRequestState; isDraft?: boolean; closedAt?: string | null };
 type ActionMutationContext = {
   previousDetailFields: ActionOwnedFields | null;
   listRollbackByQuery: ActionListCacheRollback[];
+  gitRollbackByQuery: GitPullRequestActionRollback[];
   optimisticListPatch: PullRequestActionListPatch;
   affectedScopes: PullRequestListQueryScope[];
   protection: PullRequestActionProtectionContext;
@@ -86,6 +93,7 @@ function optimisticPullRequestActionPatch(
     case "reopen":
       return { state: "open", closedAt: null };
     case "merge":
+    case "approve":
       return null;
   }
 }
@@ -93,45 +101,52 @@ function optimisticPullRequestActionPatch(
 function actionListScopes(
   queryClient: QueryClient,
   input: PullRequestActionInput,
-  targetState: PullRequestState | undefined,
+  targetState: GitHubInboxState | undefined,
 ): PullRequestListQueryScope[] {
   const scopes = listScopesContainingPullRequestRepository(queryClient, input);
-  if (targetState === undefined) return scopes;
-  const byKey = new Map(
-    scopes.map((scope) => [`${scope.state}\u0000${scope.projectId ?? ""}`, scope] as const),
-  );
-  const projectIds = new Set<ProjectId | null>([
-    input.projectId,
-    null,
-    ...scopes.map((scope) => scope.projectId),
-  ]);
-  for (const projectId of projectIds) {
-    const target = { state: targetState, projectId };
-    byKey.set(`${target.state}\u0000${target.projectId ?? ""}`, target);
+  if (targetState === undefined || scopes.some((scope) => scope.state === targetState)) {
+    return scopes;
   }
-  return [...byKey.values()];
+  return [...scopes, { state: targetState }];
 }
 
 function pullRequestActionTargetState(
   action: PullRequestActionInput["action"],
-): PullRequestState | undefined {
+): GitHubInboxState | undefined {
   switch (action) {
     case "close":
+    case "merge":
       return "closed";
     case "reopen":
       return "open";
-    case "merge":
-      return "merged";
     case "ready":
     case "draft":
+    case "approve":
       return undefined;
   }
+}
+
+function invalidatePullRequestActionDetails(
+  queryClient: QueryClient,
+  input: PullRequestActionInput,
+) {
+  if (input.action !== "merge") {
+    return queryClient.invalidateQueries({
+      queryKey: pullRequestQueryKeys.detail(input),
+      exact: true,
+    });
+  }
+  return queryClient.invalidateQueries({
+    predicate: (query) => {
+      const key = query.queryKey;
+      return key[0] === "pull-requests" && key[1] === "detail" && key[3] === input.repository;
+    },
+  });
 }
 
 export function pullRequestActionMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
     mutationKey: pullRequestMutationKeys.action,
-    // Manual refreshes share this scope, so their snapshot cannot race a PR state action.
     scope: { id: PULL_REQUEST_ACTION_REFRESH_SCOPE_ID },
     networkMode: "always",
     mutationFn: (input: PullRequestActionInput) => ensureNativeApi().pullRequests.action(input),
@@ -152,6 +167,7 @@ export function pullRequestActionMutationOptions(queryClient: QueryClient) {
         await Promise.all([
           queryClient.cancelQueries({ queryKey: detailKey, exact: true }),
           cancelPullRequestListScopes(queryClient, affectedScopes),
+          queryClient.cancelQueries(pullRequestGitQueryFilters(input)),
         ]);
         const previousDetail = queryClient.getQueryData<
           ActionOwnedFields & Record<string, unknown>
@@ -174,15 +190,21 @@ export function pullRequestActionMutationOptions(queryClient: QueryClient) {
             input,
             optimisticListPatch,
           ),
+          gitRollbackByQuery: optimisticallyPatchPullRequestGitCaches(
+            queryClient,
+            input,
+            optimisticListPatch,
+          ),
           affectedScopes,
           protection,
         };
       } catch (error) {
-        finishPullRequestActionProtection(queryClient, protection);
+        finishPullRequestActionProtection(queryClient, protection, "failed");
         throw error;
       }
     },
     onError: async (_error, input, context) => {
+      if (context) finishPullRequestActionProtection(queryClient, context.protection, "failed");
       const patch = optimisticPullRequestActionPatch(input.action);
       if (patch && context) {
         const previousDetailFields = context.previousDetailFields;
@@ -198,35 +220,38 @@ export function pullRequestActionMutationOptions(queryClient: QueryClient) {
           optimisticPatch: context.optimisticListPatch,
           rollbackByQuery: context.listRollbackByQuery,
         });
+        rollbackPullRequestGitCaches({
+          queryClient,
+          identity: input,
+          optimisticPatch: context.optimisticListPatch,
+          rollback: context.gitRollbackByQuery,
+        });
       }
-      // The command may have reached GitHub even when transport failed. Mark the rollback
-      // provisional so reconnect/refetch converges on server truth instead of assuming failure.
+      // The command may have reached GitHub even if transport failed, so the rollback is provisional until refetch.
       await Promise.all([
         context
           ? invalidatePullRequestListScopes(queryClient, context.affectedScopes)
           : Promise.resolve(),
-        queryClient.invalidateQueries({
-          queryKey: pullRequestQueryKeys.detail(input),
-          exact: true,
-        }),
+        invalidatePullRequestActionDetails(queryClient, input),
+        queryClient.invalidateQueries(pullRequestGitQueryFilters(input)),
       ]);
-      refreshPullRequestReviewRequestCounts(queryClient);
     },
     onSuccess: async (result, input, context) => {
-      await Promise.all([
+      // A rejection here would route through onError and roll back an action GitHub already accepted.
+      await Promise.allSettled([
         invalidatePullRequestListScopes(queryClient, context.affectedScopes),
-        queryClient.invalidateQueries({
-          queryKey: pullRequestQueryKeys.detail(input),
-          exact: true,
-        }),
-        queryClient.invalidateQueries({
-          queryKey: gitQueryKeys.pullRequest(result.workspaceRoot),
-        }),
+        invalidatePullRequestActionDetails(queryClient, input),
+        queryClient.invalidateQueries(pullRequestGitQueryFilters(input, result.workspaceRoot)),
       ]);
-      refreshPullRequestReviewRequestCounts(queryClient);
     },
-    onSettled: (_result, _error, _input, context) => {
-      if (context) finishPullRequestActionProtection(queryClient, context.protection);
+    onSettled: (_result, error, _input, context) => {
+      if (context) {
+        finishPullRequestActionProtection(
+          queryClient,
+          context.protection,
+          error ? "failed" : "succeeded",
+        );
+      }
     },
   });
 }
@@ -268,8 +293,6 @@ function rollbackPullRequestPinInListCaches(
 export function pullRequestSetPinnedMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
     mutationKey: pullRequestMutationKeys.setPinned,
-    // Pins no longer block refreshes or unrelated PRs. The coordinator serializes only writes
-    // for the same identity, while the epochs below keep optimistic callbacks field-safe.
     networkMode: "always",
     mutationFn: (input: PullRequestSetPinnedInput) =>
       runPinMutationInIdentityOrder(queryClient, input, () =>
@@ -308,8 +331,6 @@ export function pullRequestSetPinnedMutationOptions(queryClient: QueryClient) {
       const reconcileMembership = isFinalActivePinMutation(queryClient, context);
       const affectedScopes = context.affectedScopes;
       finishPinMutation(queryClient, context);
-      // A row may exist only in an exact truncated query. Revalidate the All/exact siblings
-      // once the rapid-toggle chain settles so pin membership is added or removed correctly.
       if (reconcileMembership) {
         await invalidatePullRequestListScopes(queryClient, affectedScopes);
       }
@@ -327,12 +348,8 @@ export function pullRequestCommentMutationOptions(queryClient: QueryClient) {
       const detailState = queryClient.getQueryData<{ state?: PullRequestState }>(detailKey)?.state;
       const affectedScopes = listScopesContainingPullRequestRepository(queryClient, input);
       if (detailState) {
-        // A new comment updates GitHub's `updatedAt` and can move an out-of-cap PR into either
-        // aggregate. Include those destination scopes even when no cached row proves membership.
-        affectedScopes.push(
-          { state: detailState, projectId: input.projectId },
-          { state: detailState, projectId: null },
-        );
+        // A new comment updates GitHub's updatedAt and can move an out-of-cap PR into the list.
+        affectedScopes.push({ state: githubInboxStateForPullRequestState(detailState) });
       }
       await Promise.all([
         invalidatePullRequestListScopes(queryClient, affectedScopes),
@@ -345,25 +362,59 @@ export function pullRequestCommentMutationOptions(queryClient: QueryClient) {
   });
 }
 
+export function pullRequestEditTitleMutationOptions(queryClient: QueryClient) {
+  return mutationOptions({
+    mutationKey: pullRequestMutationKeys.editTitle,
+    networkMode: "always",
+    mutationFn: (input: PullRequestEditTitleInput) =>
+      ensureNativeApi().pullRequests.editTitle(input),
+    onMutate: async (input) => {
+      const detailKey = pullRequestQueryKeys.detail(input);
+      await queryClient.cancelQueries({ queryKey: detailKey, exact: true });
+      const previousTitle = queryClient.getQueryData<PullRequestDetail>(detailKey)?.title ?? null;
+      queryClient.setQueryData<PullRequestDetail>(detailKey, (current) =>
+        current ? { ...current, title: input.title } : current,
+      );
+      return { previousTitle };
+    },
+    onError: (_error, input, context) => {
+      const previousTitle = context?.previousTitle;
+      if (previousTitle == null) return;
+      queryClient.setQueryData<PullRequestDetail>(pullRequestQueryKeys.detail(input), (current) =>
+        current && current.title === input.title ? { ...current, title: previousTitle } : current,
+      );
+    },
+    onSettled: async (_result, _error, input) => {
+      await Promise.all([
+        invalidatePullRequestListScopes(
+          queryClient,
+          listScopesContainingPullRequestRepository(queryClient, input),
+        ),
+        queryClient.invalidateQueries({
+          queryKey: pullRequestQueryKeys.detail(input),
+          exact: true,
+        }),
+      ]);
+    },
+  });
+}
+
 export function pullRequestsForceRefreshMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
     mutationKey: pullRequestMutationKeys.forceRefresh,
-    // State-changing actions and snapshots are serialized; pins remain concurrent and are
-    // merged field-by-field through the retained identity protection below.
     scope: { id: PULL_REQUEST_ACTION_REFRESH_SCOPE_ID },
     networkMode: "always",
-    mutationFn: (input: { state: PullRequestState; projectId: ProjectId | null }) =>
-      ensureNativeApi().pullRequests.list({
-        involvement: "all",
-        state: input.state,
-        projectId: input.projectId,
+    mutationFn: (input: GitHubInboxListInput) =>
+      ensureNativeApi().githubInbox.list({
+        ...input,
+        sort: input.sort ?? "created",
         forceRefresh: true,
       }),
     onMutate: async (input) => {
       const context = beginPullRequestRefresh(queryClient);
       try {
         await queryClient.cancelQueries({
-          queryKey: pullRequestQueryKeys.list(normalizePullRequestListKeyInput(input)),
+          queryKey: githubInboxQueryKeys.list(input.state, input.sort, input),
           exact: true,
         });
         return context;
@@ -372,8 +423,8 @@ export function pullRequestsForceRefreshMutationOptions(queryClient: QueryClient
         throw error;
       }
     },
-    onSuccess: async (result, input, context) => {
-      const refreshedQueryKey = pullRequestQueryKeys.list(normalizePullRequestListKeyInput(input));
+    onSuccess: (result, input, context) => {
+      const refreshedQueryKey = githubInboxQueryKeys.list(input.state, input.sort, input);
       const protectedIdentities = context
         ? protectedPinIdentitiesForRefresh(queryClient, context)
         : new Set<string>();
@@ -389,10 +440,34 @@ export function pullRequestsForceRefreshMutationOptions(queryClient: QueryClient
         refreshedQueryKey,
         preserveProtectedPinValues(actionProtectedResult, current, protectedIdentities),
       );
-      await invalidateOtherPullRequestListQueries(queryClient, refreshedQueryKey);
     },
     onSettled: (_result, _error, _input, context) => {
       finishPullRequestRefresh(queryClient, context);
+    },
+  });
+}
+
+export function pullRequestSetAutoFixMutationOptions(queryClient: QueryClient) {
+  return mutationOptions({
+    mutationFn: (input: PullRequestAutoFixSetInput) =>
+      ensureNativeApi().pullRequests.setAutoFix(input),
+    onSuccess: (result, input) => {
+      queryClient.setQueryData<PullRequestAutoFixListResult>(
+        pullRequestQueryKeys.autoFix(input.threadId),
+        (current) => ({
+          states: [
+            ...(current?.states ?? []).filter(
+              (state) =>
+                normalizeGitHubPullRequestUrl(state.pullRequestUrl) !==
+                  normalizeGitHubPullRequestUrl(input.pullRequestUrl) &&
+                normalizeGitHubPullRequestUrl(state.requestedPullRequestUrl) !==
+                  normalizeGitHubPullRequestUrl(input.pullRequestUrl) &&
+                state.pullRequestUrl !== result.state?.pullRequestUrl,
+            ),
+            ...(result.state ? [result.state] : []),
+          ],
+        }),
+      );
     },
   });
 }

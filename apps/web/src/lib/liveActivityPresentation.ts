@@ -1,16 +1,13 @@
-// FILE: liveActivityPresentation.ts
-// Purpose: Provider-agnostic labels and live timing for normalized transcript activity.
-// Layer: Web presentation helper
-
 import { useSyncExternalStore } from "react";
+import { t } from "~/i18n";
 
 import type { WorkLogLiveActivity } from "../workLog";
 import { formatClockDuration } from "../session-logic";
+import { startVisibleInterval } from "./visibleInterval";
 
-const NO_ACTIVITY_THRESHOLD_MS = 30_000;
 const LIVE_ACTIVITY_TICK_MS = 1_000;
 const liveActivityClockListeners = new Set<() => void>();
-let liveActivityClockIntervalId: number | null = null;
+let stopLiveActivityClock: (() => void) | null = null;
 let liveActivityClockNowMs = Date.now();
 
 function emitLiveActivityClockTick(): void {
@@ -24,17 +21,14 @@ function subscribeLiveActivityClock(listener: () => void): () => void {
   liveActivityClockListeners.add(listener);
   if (liveActivityClockListeners.size === 1) {
     liveActivityClockNowMs = Date.now();
-    liveActivityClockIntervalId = window.setInterval(
-      emitLiveActivityClockTick,
-      LIVE_ACTIVITY_TICK_MS,
-    );
+    stopLiveActivityClock = startVisibleInterval(emitLiveActivityClockTick, LIVE_ACTIVITY_TICK_MS);
   }
 
   return () => {
     liveActivityClockListeners.delete(listener);
-    if (liveActivityClockListeners.size === 0 && liveActivityClockIntervalId !== null) {
-      window.clearInterval(liveActivityClockIntervalId);
-      liveActivityClockIntervalId = null;
+    if (liveActivityClockListeners.size === 0) {
+      stopLiveActivityClock?.();
+      stopLiveActivityClock = null;
     }
   };
 }
@@ -64,7 +58,7 @@ export function useLiveActivityNow(activity: WorkLogLiveActivity | undefined): n
     getLiveActivityClockSnapshot,
     getLiveActivityClockSnapshot,
   );
-  return inProgress ? nowMs : Date.now();
+  return nowMs;
 }
 
 function parseTimestamp(value: string | undefined): number | null {
@@ -105,21 +99,21 @@ export function formatLiveActivityProgress(progress: number): string {
 export function formatLiveActivityStateLabel(state: WorkLogLiveActivity["state"]): string {
   switch (state) {
     case "starting":
-      return "Starting";
+      return t("chat:runStatus_starting");
     case "thinking":
-      return "Thinking";
+      return t("chat:timeline_thinking");
     case "running_tool":
-      return "Running tool";
+      return t("common:runningTool");
     case "waiting":
-      return "Waiting";
+      return t("common:waiting");
     case "streaming":
-      return "Streaming";
+      return t("common:streaming");
     case "completed":
-      return "Completed";
+      return t("workspace:triageOutcome_completed");
     case "failed":
-      return "Failed";
+      return t("chat:runStatus_failed");
     case "cancelled":
-      return "Cancelled";
+      return t("git:runStatus_cancelled");
   }
 }
 
@@ -131,43 +125,30 @@ export function formatLiveActivityElapsed(
   return elapsedMs === null ? null : formatClockDuration(elapsedMs);
 }
 
-// Live meta only exists to explain work the row can't state on its own: how long
-// something in flight has been running, or that it ended badly. A tool call that
-// simply succeeded already reads as a finished sentence ("Searched for foo in
-// src"), so it gets no status/elapsed tail — that detail lives in the disclosure.
+export interface LiveActivityMetaOptions {
+  readonly subagent?: boolean;
+}
+
 export function formatLiveActivityMeta(
   activity: WorkLogLiveActivity,
   nowMs: number,
+  options?: LiveActivityMetaOptions,
 ): string | null {
-  if (activity.state === "completed") {
+  const inProgress = isLiveActivityInProgress(activity);
+  if (activity.state === "completed" || (inProgress && !options?.subagent)) {
     return null;
   }
 
-  const parts: string[] = [];
+  const parts = [
+    inProgress ? t("common:subagentWorking") : formatLiveActivityStateLabel(activity.state),
+  ];
   const elapsed = formatLiveActivityElapsed(activity, nowMs);
-  const lastActivityAtMs = parseTimestamp(activity.lastActivityAt);
-
-  if (isLiveActivityInProgress(activity)) {
-    if (lastActivityAtMs !== null) {
-      const idleMs = Math.max(0, nowMs - lastActivityAtMs);
-      parts.push(
-        idleMs >= NO_ACTIVITY_THRESHOLD_MS
-          ? `No activity for ${formatClockDuration(idleMs)}`
-          : idleMs < 1_000
-            ? "Active now"
-            : `Active ${formatClockDuration(idleMs)} ago`,
-      );
-    }
-  } else {
-    parts.push(formatLiveActivityStateLabel(activity.state));
-  }
-
   if (elapsed !== null) {
-    parts.push(`${elapsed} elapsed`);
+    parts.push(t("common:elapsed", { duration: elapsed }));
   }
   if (activity.progress !== undefined) {
     parts.push(formatLiveActivityProgress(activity.progress));
   }
 
-  return parts.length > 0 ? parts.join(" · ") : null;
+  return parts.join(" · ");
 }

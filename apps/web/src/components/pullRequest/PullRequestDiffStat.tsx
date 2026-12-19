@@ -1,18 +1,5 @@
-// FILE: PullRequestDiffStat.tsx
-// Purpose: The "+N -M" additions/deletions counter shown wherever the pull request feature
-//          summarizes a change size. Muted by default (list rows, environment row) where the
-//          counts are ambient metadata; the "diff" tone applies the working-tree diff colors
-//          inside the detail view, where the change size is the point. Tabular-nums keeps
-//          counts column-aligned.
-// Layer: Pull request presentation
-// Exports: PullRequestDiffStat
-
 import { cn } from "~/lib/utils";
 import { PR_QUIET_INK_CLASS_NAME } from "./pullRequestText";
-
-function formatCount(value: number): string {
-  return value.toLocaleString("en-US");
-}
 
 export function PullRequestDiffStat({
   additions,
@@ -35,10 +22,10 @@ export function PullRequestDiffStat({
       )}
     >
       <span className={tone === "diff" ? "text-[var(--color-decoration-added)]" : undefined}>
-        +{formatCount(additions)}
+        +{additions.toLocaleString("en-US")}
       </span>
       <span className={tone === "diff" ? "text-[var(--color-decoration-deleted)]" : undefined}>
-        -{formatCount(deletions)}
+        -{deletions.toLocaleString("en-US")}
       </span>
     </span>
   );

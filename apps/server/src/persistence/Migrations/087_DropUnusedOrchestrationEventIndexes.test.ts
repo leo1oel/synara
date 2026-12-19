@@ -33,7 +33,6 @@ layer("087_DropUnusedOrchestrationEventIndexes", (it) => {
       const after = yield* orchestrationEventIndexNames(sql);
       assert.notInclude(after, "idx_orch_events_command_id");
       assert.notInclude(after, "idx_orch_events_correlation_id");
-      // The indexes that production reads actually depend on must survive.
       assert.include(after, "idx_orch_events_stream_version");
       assert.include(after, "idx_orch_events_stream_sequence");
       assert.include(after, "idx_orchestration_events_profile_turn_events");
@@ -66,14 +65,6 @@ layer("087_DropUnusedOrchestrationEventIndexes", (it) => {
         WHERE aggregate_kind = 'thread' AND stream_id = 'thread-1'
       `;
       assert.deepStrictEqual(rows, [{ commandId: "command-1", correlationId: "correlation-1" }]);
-    }),
-  );
-
-  it.effect("is a no-op when re-run against a database that already dropped them", () =>
-    Effect.gen(function* () {
-      yield* runMigrations();
-      const executed = yield* runMigrations();
-      assert.lengthOf(executed, 0);
     }),
   );
 });

@@ -1,7 +1,3 @@
-// FILE: useTranscriptAssistantSelectionAction.ts
-// Purpose: Own the assistant highlight -> floating action -> composer insertion flow for transcript selections.
-// Layer: Chat transcript interaction controller
-
 import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@synara/contracts";
 import {
   useEffect,
@@ -19,6 +15,7 @@ import {
   createAssistantSelectionAttachment,
   getAssistantSelectionValidationError,
 } from "../../lib/assistantSelections";
+import { selectionActionDelayForClickCount } from "../../lib/selectionActions";
 import {
   readTranscriptAssistantSelection,
   resolveTranscriptSelectionActionLayout,
@@ -78,14 +75,13 @@ export function useTranscriptAssistantSelectionAction(
     onMessagesTouchMoveBase,
     onMessagesTouchEndBase,
   } = options;
-  // Pending action keyed to its thread: a thread switch or disable derives
-  // straight back to null with no state-resetting effects. The setter reads
-  // the current thread from a ref so empty-deps callbacks never go stale.
   const [pendingActionState, setPendingActionState] = useState<{
     threadId: typeof threadId;
     action: PendingTranscriptSelectionAction;
   } | null>(null);
   const pendingActionThreadIdRef = useRef(threadId);
+  const selectionActionRequestIdRef = useRef(0);
+  const selectionActionTimerRef = useRef<number | null>(null);
   useEffect(() => {
     pendingActionThreadIdRef.current = threadId;
   }, [threadId]);
@@ -98,7 +94,16 @@ export function useTranscriptAssistantSelectionAction(
       action === null ? null : { threadId: pendingActionThreadIdRef.current, action },
     );
 
+  const cancelPendingTranscriptSelectionActionRequest = () => {
+    selectionActionRequestIdRef.current += 1;
+    if (selectionActionTimerRef.current !== null) {
+      window.clearTimeout(selectionActionTimerRef.current);
+      selectionActionTimerRef.current = null;
+    }
+  };
+
   const dismissTranscriptSelectionAction = () => {
+    cancelPendingTranscriptSelectionActionRequest();
     setPendingTranscriptSelectionAction(null);
   };
 
@@ -149,34 +154,58 @@ export function useTranscriptAssistantSelectionAction(
     const container = event.currentTarget;
     const clientX = event.clientX;
     const clientY = event.clientY;
-    window.requestAnimationFrame(() => {
-      if (!enabled || !container) {
-        setPendingTranscriptSelectionAction(null);
-        return;
-      }
+    cancelPendingTranscriptSelectionActionRequest();
+    const requestId = selectionActionRequestIdRef.current;
+    const readSelectionAfterGesture = () => {
+      selectionActionTimerRef.current = null;
+      window.requestAnimationFrame(() => {
+        if (requestId !== selectionActionRequestIdRef.current) {
+          return;
+        }
+        if (!enabled || !container.isConnected) {
+          setPendingTranscriptSelectionAction(null);
+          return;
+        }
 
-      const selectionState = readTranscriptAssistantSelection({ container });
-      if (
-        !selectionState ||
-        (canReferenceAssistantSelection &&
-          !canReferenceAssistantSelection(selectionState.selection))
-      ) {
-        setPendingTranscriptSelectionAction(null);
-        return;
-      }
+        const selectionState = readTranscriptAssistantSelection({ container });
+        if (
+          !selectionState ||
+          (canReferenceAssistantSelection &&
+            !canReferenceAssistantSelection(selectionState.selection))
+        ) {
+          setPendingTranscriptSelectionAction(null);
+          return;
+        }
 
-      const layout = resolveTranscriptSelectionActionLayout({
-        selectionRect: selectionState.selectionRect,
-        pointer: { x: clientX, y: clientY },
+        const layout = resolveTranscriptSelectionActionLayout({
+          selectionRect: selectionState.selectionRect,
+          pointer: { x: clientX, y: clientY },
+        });
+        setPendingTranscriptSelectionAction({
+          selection: selectionState.selection,
+          left: layout.left,
+          top: layout.top,
+          placement: layout.placement,
+        });
       });
-      setPendingTranscriptSelectionAction({
-        selection: selectionState.selection,
-        left: layout.left,
-        top: layout.top,
-        placement: layout.placement,
-      });
-    });
+    };
+    const delay = selectionActionDelayForClickCount(event.detail);
+    if (delay === 0) {
+      readSelectionAfterGesture();
+      return;
+    }
+    selectionActionTimerRef.current = window.setTimeout(readSelectionAfterGesture, delay);
   };
+
+  useEffect(() => {
+    return () => {
+      selectionActionRequestIdRef.current += 1;
+      if (selectionActionTimerRef.current !== null) {
+        window.clearTimeout(selectionActionTimerRef.current);
+        selectionActionTimerRef.current = null;
+      }
+    };
+  }, [enabled, threadId]);
 
   const commitTranscriptAssistantSelection = () => {
     const pendingSelection = pendingTranscriptSelectionAction;
@@ -245,14 +274,25 @@ export function useTranscriptAssistantSelectionAction(
     const handleWindowChange = () => {
       setPendingTranscriptSelectionAction(null);
     };
+    const handleSelectionChange = () => {
+      // The browser can deliver the release selectionchange after the toolbar mounts; keep it open while it still matches the captured quote.
+      const current = readTranscriptAssistantSelection({ container: document.body });
+      if (
+        current?.selection.assistantMessageId !==
+          pendingTranscriptSelectionAction.selection.assistantMessageId ||
+        current?.selection.text !== pendingTranscriptSelectionAction.selection.text
+      ) {
+        setPendingTranscriptSelectionAction(null);
+      }
+    };
 
     window.addEventListener("pointerdown", handlePointerDown);
     window.addEventListener("resize", handleWindowChange);
-    document.addEventListener("selectionchange", handleWindowChange);
+    document.addEventListener("selectionchange", handleSelectionChange);
     return () => {
       window.removeEventListener("pointerdown", handlePointerDown);
       window.removeEventListener("resize", handleWindowChange);
-      document.removeEventListener("selectionchange", handleWindowChange);
+      document.removeEventListener("selectionchange", handleSelectionChange);
     };
   }, [pendingTranscriptSelectionAction]);
 

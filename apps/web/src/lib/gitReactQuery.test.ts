@@ -1,16 +1,68 @@
-import { QueryClient } from "@tanstack/react-query";
-import { describe, expect, it } from "vitest";
+import type { GitBranchPullRequest, GitStatusResult } from "@synara/contracts";
+import { MutationObserver, QueryClient, QueryObserver } from "@tanstack/react-query";
+import { describe, expect, it, vi } from "vitest";
+
+const { readWorkingTreeDiff, createDetachedWorktree } = vi.hoisted(() => ({
+  readWorkingTreeDiff: vi.fn(async (input: { filePath?: string }) => ({
+    patch: input.filePath ?? "all",
+    truncated: false,
+  })),
+  createDetachedWorktree: vi.fn(async (input: { cwd: string; ref: string }) => ({
+    worktree: { path: `${input.cwd}-worktree`, branch: null, ref: input.ref },
+  })),
+}));
+vi.mock("../nativeApi", () => ({
+  ensureNativeApi: () => ({ git: { readWorkingTreeDiff, createDetachedWorktree } }),
+}));
 import {
-  GIT_WORKING_TREE_DIFF_LIVE_REFETCH_INTERVAL_MS,
+  gitBranchesQueryOptions,
   gitQueryKeys,
+  gitStatusQueryOptions,
+  withBranchPullRequest,
   gitWorkingTreeDiffQueryOptions,
   invalidateGitQueries,
   invalidateGitQueriesForCwds,
+  isGitExpensiveReadCapacityError,
   gitMutationKeys,
-  gitPreparePullRequestThreadMutationOptions,
-  gitPullMutationOptions,
+  gitCreateDetachedWorktreeMutationOptions,
   gitRunStackedActionMutationOptions,
+  refreshGitActionAvailability,
+  refreshGitQueriesForCwd,
+  refreshGitQueriesForCwdsAfterActivity,
+  refreshGitWorkingTreeDiffsForCwd,
+  refreshLocalGitQueriesForCwdsAfterActivity,
+  refreshGitAfterFileWrite,
 } from "./gitReactQuery";
+
+function deferredVoid() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((resolvePromise) => {
+    resolve = resolvePromise;
+  });
+  return { promise, resolve };
+}
+
+const query = (filePath?: string) => gitWorkingTreeDiffQueryOptions({ cwd: "/repo", filePath });
+
+describe("file-scoped working tree diffs", () => {
+  it("keeps each file separate from other files and the repository-wide cache", async () => {
+    const client = new QueryClient();
+    expect(await client.fetchQuery(query())).toEqual({ patch: "all", truncated: false });
+    expect(await client.fetchQuery(query("src/a.ts"))).toEqual({
+      patch: "src/a.ts",
+      truncated: false,
+    });
+    expect(await client.fetchQuery(query("src/b.ts"))).toEqual({
+      patch: "src/b.ts",
+      truncated: false,
+    });
+    expect(readWorkingTreeDiff).toHaveBeenCalledWith({
+      cwd: "/repo",
+      scope: "workingTree",
+      filePath: "src/a.ts",
+    });
+  });
+});
 
 describe("gitMutationKeys", () => {
   it("scopes stacked action keys by cwd", () => {
@@ -18,37 +70,75 @@ describe("gitMutationKeys", () => {
       gitMutationKeys.runStackedAction("/repo/b"),
     );
   });
-
-  it("scopes pull keys by cwd", () => {
-    expect(gitMutationKeys.pull("/repo/a")).not.toEqual(gitMutationKeys.pull("/repo/b"));
-  });
-
-  it("scopes pull request thread preparation keys by cwd", () => {
-    expect(gitMutationKeys.preparePullRequestThread("/repo/a")).not.toEqual(
-      gitMutationKeys.preparePullRequestThread("/repo/b"),
-    );
-  });
 });
 
 describe("git mutation options", () => {
-  const queryClient = new QueryClient();
-
-  it("attaches cwd-scoped mutation key for runStackedAction", () => {
-    const options = gitRunStackedActionMutationOptions({ cwd: "/repo/a", queryClient });
-    expect(options.mutationKey).toEqual(gitMutationKeys.runStackedAction("/repo/a"));
-  });
-
-  it("attaches cwd-scoped mutation key for pull", () => {
-    const options = gitPullMutationOptions({ cwd: "/repo/a", queryClient });
-    expect(options.mutationKey).toEqual(gitMutationKeys.pull("/repo/a"));
-  });
-
-  it("attaches cwd-scoped mutation key for preparePullRequestThread", () => {
-    const options = gitPreparePullRequestThreadMutationOptions({
-      cwd: "/repo/a",
-      queryClient,
+  it("does not keep a completed stacked action pending while Git queries refresh", async () => {
+    const queryClient = new QueryClient();
+    const cwd = "/repo/non-blocking";
+    const statusKey = gitQueryKeys.status(cwd);
+    let statusCalls = 0;
+    const statusGate = deferredVoid();
+    queryClient.setQueryData(statusKey, { branch: "main" });
+    const observer = new QueryObserver(queryClient, {
+      queryKey: statusKey,
+      queryFn: async () => {
+        statusCalls += 1;
+        await statusGate.promise;
+        return { branch: "main" };
+      },
+      staleTime: Number.POSITIVE_INFINITY,
     });
-    expect(options.mutationKey).toEqual(gitMutationKeys.preparePullRequestThread("/repo/a"));
+    const unsubscribe = observer.subscribe(() => undefined);
+    const options = gitRunStackedActionMutationOptions({ cwd, queryClient });
+
+    const callbackResult = (options.onSettled as (() => unknown) | undefined)?.();
+    expect(callbackResult).toBeUndefined();
+
+    const refresh = refreshGitQueriesForCwd(queryClient, cwd);
+    await vi.waitFor(() => expect(statusCalls).toBe(1));
+    statusGate.resolve();
+    await refresh;
+    unsubscribe();
+  });
+
+  it("resolves worktree creation without waiting for the global Git refresh", async () => {
+    const queryClient = new QueryClient();
+    const otherCwd = "/repo/other-checkout";
+    const statusKey = gitQueryKeys.status(otherCwd);
+    let statusCalls = 0;
+    const statusGate = deferredVoid();
+    queryClient.setQueryData(statusKey, { branch: "main" });
+    const observer = new QueryObserver(queryClient, {
+      queryKey: statusKey,
+      queryFn: async () => {
+        statusCalls += 1;
+        await statusGate.promise;
+        return { branch: "main" };
+      },
+      staleTime: Number.POSITIVE_INFINITY,
+    });
+    const unsubscribe = observer.subscribe(() => undefined);
+    const mutation = new MutationObserver(
+      queryClient,
+      gitCreateDetachedWorktreeMutationOptions({ queryClient }),
+    );
+
+    const result = await mutation.mutate({ cwd: "/repo/project", ref: "main" });
+
+    expect(result.worktree.path).toBe("/repo/project-worktree");
+    expect(createDetachedWorktree).toHaveBeenCalledWith({
+      cwd: "/repo/project",
+      ref: "main",
+      path: null,
+    });
+    await vi.waitFor(() => expect(statusCalls).toBe(1));
+    expect(queryClient.getQueryState(statusKey)?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(statusKey)?.fetchStatus).toBe("fetching");
+
+    statusGate.resolve();
+    await vi.waitFor(() => expect(queryClient.getQueryState(statusKey)?.fetchStatus).toBe("idle"));
+    unsubscribe();
   });
 });
 
@@ -108,16 +198,477 @@ describe("git query invalidation", () => {
       expect(queryClient.getQueryState(key)?.isInvalidated).toBe(false);
     }
   });
+
+  it("keeps availability coalesced when a refresh is upgraded to include details", async () => {
+    const queryClient = new QueryClient();
+    const cwd = "/repo/upgraded";
+    const statusKey = gitQueryKeys.status(cwd);
+    let statusCalls = 0;
+    const statusGate = deferredVoid();
+    queryClient.setQueryData(statusKey, {});
+    const observer = new QueryObserver(queryClient, {
+      queryKey: statusKey,
+      queryFn: async () => {
+        statusCalls += 1;
+        await statusGate.promise;
+        return {};
+      },
+      staleTime: Number.POSITIVE_INFINITY,
+    });
+    const unsubscribe = observer.subscribe(() => undefined);
+
+    const availability = refreshGitActionAvailability(queryClient, cwd);
+    const details = refreshGitQueriesForCwd(queryClient, cwd);
+    const repeatedAvailability = refreshGitActionAvailability(queryClient, cwd);
+
+    expect(repeatedAvailability).toBe(availability);
+    await vi.waitFor(() => expect(statusCalls).toBe(1));
+    statusGate.resolve();
+    await Promise.all([availability, details, repeatedAvailability]);
+    expect(statusCalls).toBe(1);
+    unsubscribe();
+  });
+
+  it("starts a fresh refresh when the existing one has already begun its reads", async () => {
+    const queryClient = new QueryClient();
+    const cwd = "/repo/post-mutation";
+    const statusKey = gitQueryKeys.status(cwd);
+    let branch = "main";
+    let statusCalls = 0;
+    const firstStatusGate = deferredVoid();
+    queryClient.setQueryData(statusKey, { branch });
+    const observer = new QueryObserver(queryClient, {
+      queryKey: statusKey,
+      queryFn: async () => {
+        statusCalls += 1;
+        const observed = branch;
+        if (statusCalls === 1) {
+          await firstStatusGate.promise;
+        }
+        return { branch: observed };
+      },
+      staleTime: Number.POSITIVE_INFINITY,
+    });
+    const unsubscribe = observer.subscribe(() => undefined);
+
+    const first = refreshGitActionAvailability(queryClient, cwd);
+    await vi.waitFor(() => expect(statusCalls).toBe(1));
+
+    branch = "feature";
+    const second = refreshGitActionAvailability(queryClient, cwd);
+    expect(second).not.toBe(first);
+
+    firstStatusGate.resolve();
+    await Promise.all([first, second]);
+    expect(statusCalls).toBe(2);
+    expect(queryClient.getQueryData(statusKey)).toEqual({ branch: "feature" });
+    unsubscribe();
+  });
+
+  it("cancels a cold query's initial fetch instead of adopting its pre-mutation result", async () => {
+    const queryClient = new QueryClient();
+    const cwd = "/repo/cold-cache";
+    const statusKey = gitQueryKeys.status(cwd);
+    let branch = "main";
+    let statusCalls = 0;
+    const firstStatusGate = deferredVoid();
+    // No initial cache data: the observer's mount fetch is the query's first ever fetch,
+    // which refetchQueries' cancelRefetch alone would join instead of cancelling.
+    const observer = new QueryObserver(queryClient, {
+      queryKey: statusKey,
+      queryFn: async () => {
+        statusCalls += 1;
+        const observed = branch;
+        if (statusCalls === 1) {
+          await firstStatusGate.promise;
+        }
+        return { branch: observed };
+      },
+      retry: false,
+      staleTime: Number.POSITIVE_INFINITY,
+    });
+    const unsubscribe = observer.subscribe(() => undefined);
+    await vi.waitFor(() => expect(statusCalls).toBe(1));
+
+    branch = "feature";
+    await refreshGitActionAvailability(queryClient, cwd);
+
+    expect(statusCalls).toBe(2);
+    expect(queryClient.getQueryData(statusKey)).toEqual({ branch: "feature" });
+    firstStatusGate.resolve();
+    await Promise.resolve();
+    expect(queryClient.getQueryData(statusKey)).toEqual({ branch: "feature" });
+    unsubscribe();
+  });
+
+  it("starts a fresh active diff read when a file event races its cold fetch", async () => {
+    const queryClient = new QueryClient();
+    const cwd = "/repo/cold-diff";
+    const diffKey = gitQueryKeys.workingTreeDiff(cwd, "workingTree");
+    let patch = "old";
+    let diffCalls = 0;
+    const firstDiffGate = deferredVoid();
+    const observer = new QueryObserver(queryClient, {
+      queryKey: diffKey,
+      queryFn: async () => {
+        diffCalls += 1;
+        const observed = patch;
+        if (diffCalls === 1) {
+          await firstDiffGate.promise;
+        }
+        return observed;
+      },
+      retry: false,
+      staleTime: Number.POSITIVE_INFINITY,
+    });
+    const unsubscribe = observer.subscribe(() => undefined);
+    await vi.waitFor(() => expect(diffCalls).toBe(1));
+
+    patch = "fresh";
+    await refreshGitWorkingTreeDiffsForCwd(queryClient, cwd);
+
+    expect(diffCalls).toBe(2);
+    expect(queryClient.getQueryData(diffKey)).toBe("fresh");
+    firstDiffGate.resolve();
+    await Promise.resolve();
+    expect(queryClient.getQueryData(diffKey)).toBe("fresh");
+    unsubscribe();
+  });
+
+  it("coalesces file-write bursts, reads the latest patch, and leaves branch queries alone", async () => {
+    const client = new QueryClient();
+    const cwd = "/repo/autosave";
+    const key = gitQueryKeys.workingTreeDiff(cwd, "unstaged");
+    const gate = deferredVoid();
+    let contents = "first";
+    const read = vi.fn(async () => {
+      const observed = contents;
+      if (read.mock.calls.length === 1) await gate.promise;
+      return observed;
+    });
+    const branches = vi.fn();
+    client.setQueryData(key, "baseline");
+    client.setQueryData(gitQueryKeys.branches(cwd), []);
+    const stopDiff = new QueryObserver(client, {
+      queryKey: key,
+      queryFn: read,
+      staleTime: Infinity,
+    }).subscribe(() => undefined);
+    const stopBranches = new QueryObserver(client, {
+      queryKey: gitQueryKeys.branches(cwd),
+      queryFn: branches,
+      staleTime: Infinity,
+    }).subscribe(() => undefined);
+    const refresh = refreshGitAfterFileWrite(client, cwd);
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    contents = "latest";
+    for (let index = 0; index < 20; index++)
+      expect(refreshGitAfterFileWrite(client, cwd)).toBe(refresh);
+    gate.resolve();
+    await refresh;
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(client.getQueryData(key)).toBe("latest");
+    expect(branches).not.toHaveBeenCalled();
+    stopDiff();
+    stopBranches();
+    client.clear();
+  });
+
+  it("serializes active expensive Git detail reads after status", async () => {
+    const queryClient = new QueryClient();
+    const cwd = "/repo/serialized";
+    const calls: string[] = [];
+    let activeCalls = 0;
+    let maxActiveCalls = 0;
+    const observe = (queryKey: readonly unknown[], label: string) => {
+      queryClient.setQueryData(queryKey, {});
+      const observer = new QueryObserver(queryClient, {
+        queryKey,
+        queryFn: async () => {
+          calls.push(label);
+          activeCalls += 1;
+          maxActiveCalls = Math.max(maxActiveCalls, activeCalls);
+          await Promise.resolve();
+          activeCalls -= 1;
+          return {};
+        },
+        staleTime: Number.POSITIVE_INFINITY,
+      });
+      return observer.subscribe(() => undefined);
+    };
+    const unsubscribes = [
+      observe(gitQueryKeys.status(cwd), "status"),
+      observe(gitQueryKeys.workingTreeDiffStats(cwd, "unstaged"), "stats"),
+      observe(gitQueryKeys.workingTreeDiff(cwd, "unstaged"), "patch"),
+    ];
+
+    await refreshGitQueriesForCwd(queryClient, cwd);
+
+    expect(calls).toEqual(["status", "stats", "patch"]);
+    expect(maxActiveCalls).toBe(1);
+    for (const unsubscribe of unsubscribes) unsubscribe();
+  });
+
+  it("refetches mounted blame and base-blob reads after a repository change", async () => {
+    const queryClient = new QueryClient();
+    const cwd = "/repo/revision-dependent";
+    const calls: string[] = [];
+    const observe = (queryKey: readonly unknown[], label: string) => {
+      queryClient.setQueryData(queryKey, {});
+      const observer = new QueryObserver(queryClient, {
+        queryKey,
+        queryFn: async () => {
+          calls.push(label);
+          return {};
+        },
+        staleTime: Number.POSITIVE_INFINITY,
+      });
+      return observer.subscribe(() => undefined);
+    };
+    const unsubscribes = [
+      observe(gitQueryKeys.status(cwd), "status"),
+      observe(gitQueryKeys.blameLine(cwd, "src/a.ts", 3, null, null), "blame"),
+      observe(gitQueryKeys.fileAtRev(cwd, "src/a.ts", "HEAD", null), "file-at-rev"),
+    ];
+
+    await refreshGitQueriesForCwd(queryClient, cwd);
+
+    expect(calls).toContain("blame");
+    expect(calls).toContain("file-at-rev");
+    for (const unsubscribe of unsubscribes) unsubscribe();
+  });
+
+  it("prioritizes an availability refresh between active detail reads", async () => {
+    const queryClient = new QueryClient();
+    const cwd = "/repo/prioritized";
+    const calls: string[] = [];
+    const statsGate = deferredVoid();
+    const observe = (queryKey: readonly unknown[], label: string, waitForRelease = false) => {
+      queryClient.setQueryData(queryKey, {});
+      const observer = new QueryObserver(queryClient, {
+        queryKey,
+        queryFn: async () => {
+          calls.push(label);
+          if (waitForRelease) {
+            await statsGate.promise;
+          }
+          return {};
+        },
+        staleTime: Number.POSITIVE_INFINITY,
+      });
+      return observer.subscribe(() => undefined);
+    };
+    const unsubscribes = [
+      observe(gitQueryKeys.status(cwd), "status"),
+      observe(gitQueryKeys.workingTreeDiffStats(cwd, "unstaged"), "stats", true),
+      observe(gitQueryKeys.workingTreeDiff(cwd, "unstaged"), "patch"),
+    ];
+
+    const detailsRefresh = refreshGitQueriesForCwd(queryClient, cwd);
+    await vi.waitFor(() => expect(calls).toEqual(["status", "stats"]));
+    const availabilityRefresh = refreshGitActionAvailability(queryClient, cwd);
+
+    statsGate.resolve();
+    await availabilityRefresh;
+    expect(calls).toEqual(["status", "stats", "status"]);
+
+    await detailsRefresh;
+    expect(calls).toEqual(["status", "stats", "status", "patch"]);
+    for (const unsubscribe of unsubscribes) unsubscribe();
+  });
 });
 
-describe("git working tree diff query options", () => {
-  it("accepts a live refetch interval for active diff badges", () => {
-    const options = gitWorkingTreeDiffQueryOptions({
-      cwd: "/repo/a",
-      refetchInterval: GIT_WORKING_TREE_DIFF_LIVE_REFETCH_INTERVAL_MS,
-    });
+describe("activity-driven git refresh", () => {
+  it("refreshes each checkout at most once per window and still reads the final state", async () => {
+    vi.useFakeTimers();
+    const queryClient = new QueryClient();
+    const fetchedCwds: string[] = [];
+    const observe = (cwd: string) =>
+      new QueryObserver(queryClient, {
+        queryKey: gitQueryKeys.status(cwd),
+        queryFn: async () => {
+          fetchedCwds.push(cwd);
+          return {};
+        },
+        staleTime: Number.POSITIVE_INFINITY,
+      }).subscribe(() => undefined);
+    const unsubscribers = [observe("/repo/a"), observe("/repo/b")];
+    const fetchCount = (cwd: string) => fetchedCwds.filter((entry) => entry === cwd).length;
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      fetchedCwds.length = 0;
 
-    expect(GIT_WORKING_TREE_DIFF_LIVE_REFETCH_INTERVAL_MS).toBe(4_000);
-    expect(options.refetchInterval).toBe(GIT_WORKING_TREE_DIFF_LIVE_REFETCH_INTERVAL_MS);
+      refreshGitQueriesForCwdsAfterActivity(queryClient, ["/repo/a"]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchedCwds).toEqual(["/repo/a"]);
+
+      for (let index = 0; index < 4; index += 1) {
+        refreshGitQueriesForCwdsAfterActivity(queryClient, ["/repo/a", "/repo/b"]);
+        await vi.advanceTimersByTimeAsync(300);
+      }
+      expect(fetchCount("/repo/a")).toBe(1);
+      expect(fetchCount("/repo/b")).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(fetchCount("/repo/a")).toBe(2);
+      expect(fetchCount("/repo/b")).toBe(2);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(fetchedCwds).toHaveLength(4);
+    } finally {
+      for (const unsubscribe of unsubscribers) unsubscribe();
+      vi.useRealTimers();
+    }
+  });
+});
+
+const observeAll = (queryClient: QueryClient, cwd: string, calls: string[]) => {
+  const observe = (queryKey: readonly unknown[], label: string) => {
+    queryClient.setQueryData(queryKey, {});
+    return new QueryObserver(queryClient, {
+      queryKey,
+      queryFn: async () => {
+        calls.push(label);
+        return {};
+      },
+      staleTime: Number.POSITIVE_INFINITY,
+    }).subscribe(() => undefined);
+  };
+  return [
+    observe(gitQueryKeys.githubRepository(cwd), "github-repository"),
+    observe(gitQueryKeys.status(cwd), "status"),
+    observe([...gitQueryKeys.pullRequest(cwd), "feature"], "pull-request"),
+    observe(gitQueryKeys.workingTreeDiffStats(cwd, "unstaged"), "stats"),
+  ];
+};
+
+describe("local-only git refresh", () => {
+  it("leaves GitHub repository and pull-request reads to turn-level refreshes", async () => {
+    const queryClient = new QueryClient();
+    const cwd = "/repo/local-only";
+    const calls: string[] = [];
+    const unsubscribes = observeAll(queryClient, cwd, calls);
+
+    await refreshGitQueriesForCwd(queryClient, cwd, "active-details", "local");
+    expect(calls).toEqual(["status", "stats"]);
+    expect(queryClient.getQueryState(gitQueryKeys.githubRepository(cwd))?.isInvalidated).toBe(
+      false,
+    );
+
+    calls.length = 0;
+    await refreshGitQueriesForCwd(queryClient, cwd);
+    expect(calls.toSorted()).toEqual(["github-repository", "pull-request", "stats", "status"]);
+    for (const unsubscribe of unsubscribes) unsubscribe();
+  });
+
+  it("widens a queued local refresh when a full refresh joins it", async () => {
+    const queryClient = new QueryClient();
+    const cwd = "/repo/upgraded";
+    const calls: string[] = [];
+    const unsubscribes = observeAll(queryClient, cwd, calls);
+
+    const local = refreshGitQueriesForCwd(queryClient, cwd, "active-details", "local");
+    const full = refreshGitQueriesForCwd(queryClient, cwd);
+    await Promise.all([local, full]);
+
+    expect(full).toBe(local);
+    expect(calls.toSorted()).toEqual(["github-repository", "pull-request", "stats", "status"]);
+    for (const unsubscribe of unsubscribes) unsubscribe();
+  });
+
+  it("drives tool-activity refreshes without remote reads", async () => {
+    vi.useFakeTimers();
+    const queryClient = new QueryClient();
+    const cwd = "/repo/tool-activity";
+    const calls: string[] = [];
+    const unsubscribes = observeAll(queryClient, cwd, calls);
+    try {
+      refreshLocalGitQueriesForCwdsAfterActivity(queryClient, [cwd]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toEqual(["status", "stats"]);
+    } finally {
+      for (const unsubscribe of unsubscribes) unsubscribe();
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("git expensive-read capacity retry", () => {
+  const capacityError = {
+    code: "RPC_EXPENSIVE_READ_CAPACITY_EXCEEDED",
+    retryable: true,
+    retryAfterMs: 375,
+  };
+
+  it("recognizes the typed capacity error and honors the server retry delay", () => {
+    expect(isGitExpensiveReadCapacityError(capacityError)).toBe(true);
+    expect(isGitExpensiveReadCapacityError(new Error("network"))).toBe(false);
+
+    const options = gitStatusQueryOptions("/repo");
+    expect(typeof options.retry).toBe("function");
+    expect(typeof options.retryDelay).toBe("function");
+    if (typeof options.retry !== "function" || typeof options.retryDelay !== "function") return;
+
+    expect(options.retry(0, capacityError as never)).toBe(false);
+    expect(options.retry(0, new Error("network"))).toBe(true);
+    expect(options.retry(3, new Error("network"))).toBe(false);
+    expect(options.retryDelay(0, capacityError as never)).toBe(375);
+  });
+
+  it("refetches a capacity-refused read on the backoff and keeps the success interval otherwise", () => {
+    const queries = [
+      gitStatusQueryOptions("/repo"),
+      gitBranchesQueryOptions("/repo"),
+      gitWorkingTreeDiffQueryOptions({ cwd: "/repo", refetchInterval: 4_000 }),
+    ];
+    const successIntervals = [300_000, 300_000, 4_000];
+    queries.forEach((options, index) => {
+      const interval = options.refetchInterval;
+      expect(typeof interval).toBe("function");
+      if (typeof interval !== "function") return;
+      const refused = { state: { error: capacityError, errorUpdateCount: 1 } };
+      const healthy = { state: { error: null } };
+      const failed = { state: { error: new Error("network"), errorUpdateCount: 1 } };
+      expect(interval(refused as never)).toBe(375);
+      expect(interval(healthy as never)).toBe(successIntervals[index]);
+      expect(interval(failed as never)).toBe(successIntervals[index]);
+    });
+  });
+});
+
+describe("joining local status and branch PR reads", () => {
+  const status: GitStatusResult = {
+    branch: "feature/new",
+    hasWorkingTreeChanges: false,
+    workingTree: { files: [], insertions: 0, deletions: 0 },
+    hasUpstream: false,
+    upstreamBranch: null,
+    aheadCount: 0,
+    behindCount: 0,
+  };
+  const pr: GitBranchPullRequest = {
+    number: 42,
+    title: "Imported PR",
+    url: "https://github.com/example/repo/pull/42",
+    baseBranch: "main",
+    headBranch: "remote/head",
+    state: "open",
+    isDraft: false,
+    mergeability: "unknown",
+    additions: null,
+    deletions: null,
+    changedFiles: null,
+  };
+
+  it("keeps stale PR actions absent when the checkout changes before the PR read", () => {
+    expect(withBranchPullRequest(status, { branch: "feature/old", pr })).toEqual({
+      ...status,
+      pr: null,
+    });
+    expect(withBranchPullRequest(status, undefined)).toEqual({ ...status, pr: null });
+  });
+
+  it("surfaces matching checkout PRs even when the remote head has a different name", () => {
+    expect(withBranchPullRequest(status, { branch: status.branch, pr })).toEqual({ ...status, pr });
   });
 });

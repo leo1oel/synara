@@ -1,31 +1,30 @@
-// FILE: useNowMs.ts
-// Purpose: Shared lightweight wall-clock tick for live elapsed labels.
-// Layer: Web hook
-// Exports: useNowMs
-
 import { useEffect, useState } from "react";
+import { startVisibleInterval } from "../lib/visibleInterval";
 
-export function useNowMs(enabled: boolean, intervalMs = 1_000): number {
+/** Pauses with the page unless `whileHidden` says something outside it shows the time. */
+export function useNowMs(
+  enabled: boolean,
+  intervalMs = 1_000,
+  options?: { whileHidden?: boolean },
+): number {
+  const whileHidden = options?.whileHidden ?? false;
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
     if (!enabled) {
       return;
     }
-    // Timeout-0 instead of a synchronous set: the immediate refresh lands a
-    // tick after enabling, which is invisible for elapsed-time labels and
-    // keeps this hook eligible for React Compiler optimization.
-    const timeoutId = window.setTimeout(() => {
+    const tick = () => {
       setNowMs(Date.now());
-    }, 0);
-    const intervalId = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, intervalMs);
+    };
+    if (!whileHidden) return startVisibleInterval(tick, intervalMs);
+    const refreshId = window.setTimeout(tick, 0);
+    const intervalId = window.setInterval(tick, intervalMs);
     return () => {
-      window.clearTimeout(timeoutId);
+      window.clearTimeout(refreshId);
       window.clearInterval(intervalId);
     };
-  }, [enabled, intervalMs]);
+  }, [enabled, intervalMs, whileHidden]);
 
   return nowMs;
 }

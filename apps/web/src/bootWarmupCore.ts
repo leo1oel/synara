@@ -1,0 +1,6 @@
+// Runs before the backend handshake; must never import execution-scoped stores or app runtime modules.
+
+import "react";
+import "react-dom/client";
+import "zustand";
+import "./i18n";

@@ -9,15 +9,12 @@ type ProjectAwarePullRequestEntry = Pick<
   readonly projectContexts?: ReadonlyArray<PullRequestProjectContext> | undefined;
 };
 
-/** Remote identity for a pull request. A PR belongs to a GitHub repository, not to each local
- * project or worktree that happens to have that repository checked out. */
 export function pullRequestListRepositoryIdentity(
   entry: Pick<PullRequestListEntry, "repository" | "number">,
 ): string {
   return `${entry.repository.trim().toLowerCase()}#${entry.number}`;
 }
 
-/** Project associations for a repository-level row, with a legacy fallback for older payloads. */
 export function pullRequestListProjectContexts(
   entry: ProjectAwarePullRequestEntry,
 ): PullRequestProjectContext[] {
@@ -71,7 +68,7 @@ function mergeProjectContexts(
 }
 
 function preferredProjectContext(
-  entry: Pick<PullRequestListEntry, "headBranch">,
+  entry: { readonly headBranch?: string | undefined },
   contexts: readonly PullRequestProjectContext[],
   preferredProjectId: ProjectId | undefined,
 ): PullRequestProjectContext {
@@ -80,22 +77,26 @@ function preferredProjectContext(
     : undefined;
   if (explicitlyPreferred) return explicitlyPreferred;
 
-  const normalizedHeadBranch = entry.headBranch.trim().toLowerCase();
+  const normalizedHeadBranch = entry.headBranch?.trim().toLowerCase();
   return (
-    contexts.find(
-      (context) => context.projectTitle.trim().toLowerCase() === normalizedHeadBranch,
-    ) ?? contexts[0]!
+    (normalizedHeadBranch
+      ? contexts.find(
+          (context) => context.projectTitle.trim().toLowerCase() === normalizedHeadBranch,
+        )
+      : undefined) ?? contexts[0]!
   );
 }
 
-/** Collapse project/worktree fan-out into one visible row per GitHub PR while retaining every
- * local project association. The chosen top-level project is only the context used to open the
- * detail panel; remote identity and aggregate pin state remain repository-level. */
-export function coalescePullRequestListEntries(
-  entries: readonly PullRequestListEntry[],
+type CoalescibleListEntry = ProjectAwarePullRequestEntry & {
+  readonly projectTitle: string;
+  readonly viewerReviewRequested?: boolean;
+};
+
+export function coalescePullRequestListEntries<T extends CoalescibleListEntry>(
+  entries: readonly T[],
   options: { readonly preferredProjectId?: ProjectId | undefined } = {},
-): PullRequestListEntry[] {
-  const entriesByIdentity = new Map<string, PullRequestListEntry[]>();
+): T[] {
+  const entriesByIdentity = new Map<string, T[]>();
   for (const entry of entries) {
     const identity = pullRequestListRepositoryIdentity(entry);
     const group = entriesByIdentity.get(identity);
@@ -113,12 +114,13 @@ export function coalescePullRequestListEntries(
       projectTitle: preferred.projectTitle,
       projectContexts: contexts,
       isPinned: contexts.some((context) => context.isPinned),
-      viewerReviewRequested: group.some((entry) => entry.viewerReviewRequested),
-    };
+      ...(first.viewerReviewRequested === undefined
+        ? {}
+        : { viewerReviewRequested: group.some((entry) => entry.viewerReviewRequested === true) }),
+    } as T;
   });
 }
 
-/** Update one project-owned pin inside an aggregate row without changing its selected context. */
 export function updatePullRequestListEntryProjectPin<T extends ProjectAwarePullRequestEntry>(
   entry: T,
   projectId: ProjectId,

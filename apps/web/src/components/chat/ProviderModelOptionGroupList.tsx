@@ -1,11 +1,5 @@
-// FILE: ProviderModelOptionGroupList.tsx
-// Purpose: Renders grouped provider model radio items with optional collapsible sections.
-// Layer: Chat composer presentation
-// Depends on: menu radio primitives, collapsible UI, and provider model grouping helpers.
-
 import { useState } from "react";
 
-import { StarFilledIcon, StarIcon } from "~/lib/icons";
 import { cn } from "~/lib/utils";
 import {
   resolveModelGroupDefaultOpen,
@@ -15,26 +9,32 @@ import {
   type ProviderModelOption,
   type ProviderModelOptionGroup,
 } from "../../providerModelOptions";
-import type { ProviderKind } from "@synara/contracts";
+import type { ProviderInstanceId, ProviderKind } from "@synara/contracts";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { DisclosureChevron } from "../ui/DisclosureChevron";
 import { MenuGroup, MenuGroupLabel, MenuRadioItem } from "../ui/menu";
 import {
   COMPOSER_PICKER_MODEL_GROUP_HEADER_CLASS_NAME,
   COMPOSER_PICKER_MODEL_ROW_LABEL_INDENT_CLASS_NAME,
-  COMPOSER_PICKER_RADIUS_CLASS_NAME,
 } from "./composerPickerStyles";
+import { ModelStarButton } from "./ModelStarButton";
+import { useTranslation } from "~/i18n";
 
-type FavoriteModelProvider = "cursor" | "kilo" | "opencode" | "pi";
+type FavoriteModelProvider = "cursor" | "opencode" | "pi";
 
 type ProviderModelOptionGroupListProps = {
   groupedOptions: ReadonlyArray<ProviderModelOptionGroup>;
   provider: ProviderKind;
   activeModel: string;
   isSearching: boolean;
+  instanceId: ProviderInstanceId;
   favoriteProvider: FavoriteModelProvider | null;
   favoriteModelSlugSet: ReadonlySet<string> | undefined;
-  onToggleFavorite: (provider: FavoriteModelProvider, slug: string) => void;
+  onToggleFavorite: (
+    provider: FavoriteModelProvider,
+    instanceId: ProviderInstanceId,
+    slug: string,
+  ) => void;
   onAfterSelection?: () => void;
 };
 
@@ -42,16 +42,24 @@ function ProviderModelRadioItem(
   props: Readonly<{
     provider: ProviderKind;
     modelOption: ProviderModelOption;
+    instanceId: ProviderInstanceId;
     favoriteProvider: FavoriteModelProvider | null;
     isFavorite: boolean;
     showProvenance: boolean;
-    onToggleFavorite: (provider: FavoriteModelProvider, slug: string) => void;
+    onToggleFavorite: (
+      provider: FavoriteModelProvider,
+      instanceId: ProviderInstanceId,
+      slug: string,
+    ) => void;
     onAfterSelection?: () => void;
   }>,
 ) {
+  const { t } = useTranslation();
+
   const {
     provider,
     modelOption,
+    instanceId,
     favoriteProvider,
     isFavorite,
     showProvenance,
@@ -78,37 +86,19 @@ function ProviderModelRadioItem(
       className={costMultiplierLabel ? "grid-cols-[minmax(0,1fr)_auto]" : undefined}
       trailing={
         supportsFavorites ? (
-          <button
-            type="button"
-            aria-label={
+          <ModelStarButton
+            starred={isFavorite}
+            label={
               isFavorite
-                ? `Remove ${accessibleModelName} from favourites`
-                : `Add ${accessibleModelName} to favourites`
+                ? t("chat:removeFromFavourites", { value0: accessibleModelName })
+                : t("chat:addToFavourites", { value0: accessibleModelName })
             }
-            className={cn(
-              "inline-flex size-5 shrink-0 items-center justify-center text-muted-foreground/50 transition-colors hover:bg-[color-mix(in_srgb,var(--foreground)_5%,transparent)] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring/60",
-              COMPOSER_PICKER_RADIUS_CLASS_NAME,
-              isFavorite && "text-amber-400 hover:text-amber-300",
-            )}
-            onClick={(event) => {
-              event.preventDefault();
-              event.stopPropagation();
-              onToggleFavorite(favoriteProvider, modelOption.slug);
-            }}
-            onPointerDown={(event) => {
-              event.stopPropagation();
-            }}
-          >
-            {isFavorite ? (
-              <StarFilledIcon aria-hidden="true" className="size-3" />
-            ) : (
-              <StarIcon aria-hidden="true" className="size-3" />
-            )}
-          </button>
+            onToggle={() => onToggleFavorite(favoriteProvider, instanceId, modelOption.slug)}
+          />
         ) : costMultiplierLabel && modelOption.description ? (
           <span
             title={modelOption.description}
-            className="shrink-0 text-[10px] font-medium tabular-nums text-muted-foreground/65"
+            className="shrink-0 text-ui-xs font-medium tabular-nums text-[var(--color-text-foreground-tertiary)]"
           >
             <span aria-hidden="true">{costMultiplierLabel}</span>
             <span className="sr-only">{modelOption.description}</span>
@@ -130,7 +120,7 @@ function ProviderModelRadioItem(
           {provenanceLabel ? (
             <span
               aria-hidden="true"
-              className="block min-w-0 truncate text-[10px] leading-tight text-muted-foreground/60"
+              className="block min-w-0 truncate text-ui-xs leading-tight text-[var(--color-text-foreground-tertiary)]"
             >
               {provenanceLabel}
             </span>
@@ -155,7 +145,10 @@ function CollapsibleModelGroup(
   return (
     <Collapsible open={open} onOpenChange={setOpen} className="px-0.5">
       <CollapsibleTrigger
-        className={cn(COMPOSER_PICKER_MODEL_GROUP_HEADER_CLASS_NAME, open && "text-foreground/75")}
+        className={cn(
+          COMPOSER_PICKER_MODEL_GROUP_HEADER_CLASS_NAME,
+          open && "text-muted-foreground",
+        )}
         onPointerDown={(event) => {
           event.stopPropagation();
         }}
@@ -164,7 +157,7 @@ function CollapsibleModelGroup(
         <span className="col-start-2 min-w-0 truncate normal-case tracking-normal">
           {props.group.label}
         </span>
-        <span className="col-start-3 shrink-0 justify-self-end rounded-full bg-[color-mix(in_srgb,var(--foreground)_6%,transparent)] px-1.5 py-px text-[9px] font-normal tabular-nums normal-case tracking-normal text-muted-foreground/70">
+        <span className="col-start-3 shrink-0 justify-self-end rounded-full bg-[color-mix(in_srgb,var(--foreground)_6%,transparent)] px-1.5 py-px text-ui-2xs font-normal tabular-nums normal-case tracking-normal text-[var(--color-text-foreground-tertiary)]">
           {props.group.options.length}
         </span>
       </CollapsibleTrigger>
@@ -187,6 +180,7 @@ export function ProviderModelOptionGroupList(props: ProviderModelOptionGroupList
             key={`${props.provider}:${modelOption.slug}`}
             provider={props.provider}
             modelOption={modelOption}
+            instanceId={props.instanceId}
             favoriteProvider={props.favoriteProvider}
             isFavorite={props.favoriteModelSlugSet?.has(modelOption.slug) ?? false}
             showProvenance={group.key === "__favorites__"}

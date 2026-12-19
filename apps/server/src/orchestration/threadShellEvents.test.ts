@@ -1,11 +1,10 @@
 import { EventId, MessageId, ThreadId } from "@synara/contracts";
-import type { OrchestrationEvent } from "@synara/contracts";
+import type { OrchestrationEvent, OrchestrationThreadActivity } from "@synara/contracts";
 import { describe, expect, it } from "vitest";
 
 import {
   shouldApplyDeferredThreadShellSummary,
   shouldPublishThreadShellForEvent,
-  shouldRefreshThreadShellSummary,
 } from "./threadShellEvents.ts";
 
 const threadId = ThreadId.makeUnsafe("thread-shell-events");
@@ -32,6 +31,7 @@ function event<TType extends OrchestrationEvent["type"]>(
 
 function activityEvent(
   kind: string,
+  payload: OrchestrationThreadActivity["payload"] = {},
 ): Extract<OrchestrationEvent, { type: "thread.activity-appended" }> {
   return event("thread.activity-appended", {
     threadId,
@@ -40,7 +40,7 @@ function activityEvent(
       tone: "info",
       kind,
       summary: kind,
-      payload: {},
+      payload,
       turnId: null,
       createdAt,
     },
@@ -78,7 +78,6 @@ describe("thread shell event relevance", () => {
 
   it("keeps events that update shell fields or summary state", () => {
     expect(shouldPublishThreadShellForEvent(activityEvent("approval.requested"))).toBe(true);
-    expect(shouldRefreshThreadShellSummary(activityEvent("approval.requested"))).toBe(true);
     expect(shouldApplyDeferredThreadShellSummary(activityEvent("approval.requested"))).toBe(false);
     expect(shouldPublishThreadShellForEvent(messageEvent({ role: "user", streaming: false }))).toBe(
       true,
@@ -89,5 +88,30 @@ describe("thread shell event relevance", () => {
     expect(
       shouldPublishThreadShellForEvent(messageEvent({ role: "assistant", streaming: false })),
     ).toBe(true);
+  });
+
+  it("publishes activities that can change the pending background task count", () => {
+    const backgroundNotice = activityEvent("runtime.warning", {
+      nativeEventType: "background_tasks_changed",
+      data: { tasks: [{ task_id: "task-1" }] },
+    });
+    const taskUpdated = activityEvent("task.updated", { taskId: "task-1", isBackgrounded: true });
+    const taskCompleted = activityEvent("task.completed", { taskId: "task-1" });
+    for (const relevant of [backgroundNotice, taskUpdated, taskCompleted]) {
+      expect(shouldPublishThreadShellForEvent(relevant)).toBe(true);
+      expect(shouldApplyDeferredThreadShellSummary(relevant)).toBe(false);
+    }
+  });
+
+  it("does not publish per-delta task progress or unrelated runtime warnings", () => {
+    expect(
+      shouldPublishThreadShellForEvent(
+        activityEvent("task.progress", { taskId: "task-1", isBackgrounded: true }),
+      ),
+    ).toBe(false);
+    expect(
+      shouldPublishThreadShellForEvent(activityEvent("runtime.warning", { message: "retrying" })),
+    ).toBe(false);
+    expect(shouldPublishThreadShellForEvent(activityEvent("task.started"))).toBe(false);
   });
 });

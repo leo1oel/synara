@@ -1,13 +1,21 @@
 "use client";
 
+import { GLASS_RAISED_SURFACE_CLASS_NAME } from "~/surfaceStyles";
 import { mergeProps } from "@base-ui/react/merge-props";
 import { Select as SelectPrimitive } from "@base-ui/react/select";
 import { useRender } from "@base-ui/react/use-render";
 import { cva, type VariantProps } from "class-variance-authority";
-import { ChevronDownIcon, ChevronsUpDownIcon, ChevronUpIcon } from "~/lib/icons";
+import { CheckIcon, ChevronDownIcon, ChevronsUpDownIcon, ChevronUpIcon } from "~/lib/icons";
 import * as React from "react";
 
+import { DISCLOSURE_POPUP_MOTION_CLASS } from "~/lib/disclosureMotion";
 import { cn } from "~/lib/utils";
+import { FluidHoverSurface } from "./fluid-hover-surface";
+import {
+  FIELD_CONTROL_COMPACT_HEIGHT_CLASS_NAME,
+  FIELD_CONTROL_HEIGHT_CLASS_NAME,
+  FIELD_CONTROL_LARGE_HEIGHT_CLASS_NAME,
+} from "./field-styles";
 import {
   APP_TRANSLUCENT_POPUP_SURFACE_BASE_CLASS_NAME,
   COMPOSER_PICKER_MENU_POPUP_BODY_CLASS_NAME,
@@ -16,23 +24,29 @@ import {
   COMPOSER_PICKER_SELECT_OPTION_CLASS_NAME,
   COMPOSER_SURFACE_SHADOW_CLASS_NAME,
 } from "../chat/composerPickerStyles";
+import { observeHostDismissiblePopup } from "~/latticePopupDismissal";
+import { isSynaraEmbedMode } from "~/embedMode";
+import {
+  getHostVisibleRect,
+  subscribeHostVisibleRect,
+  type VisibleRect,
+} from "~/lib/embeddedSettingsViewport";
+import { inPortalContainer } from "./portalContainer";
+
+/** Opens in the trigger's own window (see portalContainer.tsx). */
+const SelectContainedPortal = inPortalContainer(SelectPrimitive.Portal);
 
 const Select = SelectPrimitive.Root;
 
-// Every select popup uses a shared picker shell: "composer" is the app-wide
-// frosted picker (ComposerPickerSelectPopup), "settings" the settings variant
-// (SettingsSelectPopup). The legacy unstyled default surface was removed on
-// purpose — do not add it back.
 type SelectPopupSurface = "composer" | "settings";
 
 const settingsSelectOptionClassName =
-  "[&>svg]:-mx-0.5 flex cursor-default select-none items-center rounded-lg text-[length:var(--app-font-size-ui,12px)] text-[var(--color-text-foreground)] outline-none data-disabled:pointer-events-none data-highlighted:bg-[var(--color-background-button-secondary-hover)] data-highlighted:text-[var(--color-text-foreground)] data-disabled:opacity-64 [&>svg:not([class*='opacity-'])]:opacity-80 [&>svg]:pointer-events-none [&>svg]:shrink-0 grid in-data-[side=none]:min-w-[calc(var(--anchor-width)+1.25rem)]";
+  "[&>svg]:-mx-0.5 flex cursor-default select-none items-center rounded-lg text-ui leading-[var(--app-line-height-ui,16px)] font-normal text-[var(--color-text-foreground)] outline-none transition-[color,background-color] duration-120 ease-out motion-reduce:transition-none data-disabled:pointer-events-none data-highlighted:bg-[var(--color-background-button-secondary-hover)] data-highlighted:text-[var(--color-text-foreground)] data-disabled:opacity-64 [&>svg:not([class*='opacity-'])]:opacity-80 [&>svg]:pointer-events-none [&>svg]:shrink-0 grid in-data-[side=none]:min-w-[calc(var(--anchor-width)+1.25rem)]";
 
 const SelectPopupSurfaceContext = React.createContext<SelectPopupSurface>("composer");
 
-// Keep neutral select chrome on the same token families Codex uses for menus and list hover.
 const selectTriggerVariants = cva(
-  "relative inline-flex cursor-pointer select-none items-center justify-between gap-2 border rounded-md text-left text-[length:var(--app-font-size-ui,12px)] outline-none transition-[color,background-color] data-disabled:pointer-events-none data-disabled:opacity-64 sm:text-[length:var(--app-font-size-ui,12px)] [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4.5 sm:[&_svg:not([class*='size-'])]:size-4",
+  "relative inline-flex cursor-pointer select-none items-center justify-between gap-2 border rounded-md text-left text-ui outline-none transition-[color,background-color] data-disabled:pointer-events-none data-disabled:opacity-64 sm:text-ui [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4.5 sm:[&_svg:not([class*='size-'])]:size-4",
   {
     defaultVariants: {
       size: "default",
@@ -40,16 +54,18 @@ const selectTriggerVariants = cva(
     },
     variants: {
       variant: {
-        default:
-          "w-full min-w-36 border-[color:var(--color-border)] bg-[var(--color-background-control-opaque)] text-[var(--color-text-foreground)] ring-[color:var(--color-border-focus)]/16 pointer-coarse:after:absolute pointer-coarse:after:size-full pointer-coarse:after:min-h-11 focus-visible:border-[color:var(--color-border-focus)] focus-visible:ring-2 aria-invalid:border-destructive/30 focus-visible:aria-invalid:border-destructive/50 focus-visible:aria-invalid:ring-destructive/12 dark:aria-invalid:ring-destructive/20 [&_svg:not([class*='opacity-'])]:opacity-80",
+        default: `${GLASS_RAISED_SURFACE_CLASS_NAME} w-full min-w-36 border-[color:var(--color-border)] bg-[var(--color-background-control-opaque)] text-[var(--color-text-foreground)] ring-[color:var(--color-border-focus)]/16 pointer-coarse:after:absolute pointer-coarse:after:size-full pointer-coarse:after:min-h-11 focus-visible:border-[color:var(--color-border-focus)] focus-visible:ring-2 aria-invalid:border-destructive/30 focus-visible:aria-invalid:border-destructive/50 focus-visible:aria-invalid:ring-destructive/12 dark:aria-invalid:ring-destructive/20 [&_svg:not([class*='opacity-'])]:opacity-80`,
         ghost:
-          "border-transparent text-[var(--color-text-foreground-secondary)] focus-visible:ring-1 focus-visible:ring-[color:var(--color-border-focus)]/60 data-pressed:bg-[var(--color-background-elevated-secondary)] [:hover,[data-pressed]]:bg-[var(--color-background-elevated-secondary)] [:hover,[data-pressed]]:text-[var(--color-text-foreground)]",
+          "border-transparent text-muted-foreground focus-visible:ring-1 focus-visible:ring-[color:var(--color-border-focus)]/60 data-pressed:bg-[var(--color-background-elevated-secondary)] [:hover,[data-pressed]]:bg-[var(--color-background-elevated-secondary)] [:hover,[data-pressed]]:text-[var(--color-text-foreground)]",
+        filled:
+          "w-full border-transparent bg-[var(--color-background-button-secondary)] text-[var(--color-text-foreground)] focus-visible:border-[color:var(--color-border-focus)] data-popup-open:bg-[var(--color-background-button-secondary-hover)] hover:bg-[var(--color-background-button-secondary-hover)] [&_svg:not([class*='opacity-'])]:opacity-80",
       },
       size: {
-        default: "min-h-9 px-[calc(--spacing(3)-1px)] sm:min-h-8",
-        lg: "min-h-10 px-[calc(--spacing(3)-1px)] sm:min-h-9",
-        sm: "min-h-8 gap-1.5 px-[calc(--spacing(2.5)-1px)] sm:min-h-7",
-        xs: "h-7 gap-1 rounded-sm px-[calc(--spacing(2)-1px)] text-[length:var(--app-font-size-ui-sm,11px)] sm:h-6 sm:text-[length:var(--app-font-size-ui-xs,10px)] [&_svg:not([class*='size-'])]:size-4 sm:[&_svg:not([class*='size-'])]:size-3.5",
+        default: cn(FIELD_CONTROL_HEIGHT_CLASS_NAME, "px-[calc(--spacing(3)-1px)]"),
+        lg: cn(FIELD_CONTROL_LARGE_HEIGHT_CLASS_NAME, "px-[calc(--spacing(3)-1px)]"),
+        sm: cn(FIELD_CONTROL_COMPACT_HEIGHT_CLASS_NAME, "gap-1.5 px-[calc(--spacing(2.5)-1px)]"),
+        xs: "h-7 gap-1 rounded-sm px-[calc(--spacing(2)-1px)] text-ui-sm sm:h-6 sm:text-ui-xs [&_svg:not([class*='size-'])]:size-4 sm:[&_svg:not([class*='size-'])]:size-3.5",
+        chip: "h-5 gap-0.5 rounded-sm px-1 text-ui-xs sm:h-5 sm:text-ui-xs [&_svg:not([class*='size-'])]:size-2.5",
       },
     },
   },
@@ -70,7 +86,7 @@ function SelectButton({ className, size, variant, render, children, ...props }: 
   const defaultProps = {
     children: (
       <>
-        <span className="flex-1 truncate in-data-placeholder:text-muted-foreground/72">
+        <span className="flex-1 truncate in-data-placeholder:text-[var(--color-text-foreground-tertiary)]">
           {children}
         </span>
         {variant === "ghost" ? (
@@ -125,6 +141,67 @@ function SelectValue({ className, ...props }: SelectPrimitive.Value.Props) {
   );
 }
 
+// Every percent of the frame scrolled in or out of view, so the boundary
+// follows Lattice scrolling the frame while a popup is open.
+const VISIBLE_RECT_THRESHOLDS = Array.from({ length: 101 }, (_, index) => index / 100);
+
+/**
+ * The part of this document the user can see, while a settings popup is open in
+ * Lattice: `null` until first known, then the visible rect, or `undefined`
+ * when none of the frame shows. Lattice sizes the embedded Settings frame to the
+ * whole page and scrolls it inside a shorter sheet, so the frame's own viewport
+ * runs past the sheet's edges and a popup placed against it can open below the
+ * visible bottom. Lattice posts the visible part (embeddedSettingsViewport).
+ * Until it has, an IntersectionObserver stands in: WKWebView clips its rect by
+ * the window but not by the sheet, so it only keeps popups inside the window.
+ */
+function useEmbeddedVisibleRect(enabled: boolean): VisibleRect | null | undefined {
+  const hostRect = React.useSyncExternalStore(subscribeHostVisibleRect, getHostVisibleRect);
+  const [rect, setRect] = React.useState<VisibleRect | null | undefined>(null);
+  const followsHost = hostRect !== undefined;
+  React.useEffect(() => {
+    if (!enabled || followsHost) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const visible = entries.at(-1)?.intersectionRect;
+        setRect(
+          visible && visible.height > 0
+            ? { x: visible.x, y: visible.y, width: visible.width, height: visible.height }
+            : undefined,
+        );
+      },
+      { threshold: VISIBLE_RECT_THRESHOLDS },
+    );
+    observer.observe(document.documentElement);
+    return () => observer.disconnect();
+  }, [enabled, followsHost]);
+  if (!enabled) return undefined;
+  if (hostRect) return hostRect.height > 0 ? hostRect : undefined;
+  return rect;
+}
+
+/**
+ * Mounts with each open popup, so the visible part is measured as it opens. The
+ * popup stays fully transparent until that first measurement, instead of
+ * painting once against the whole frame and then jumping. It keeps its box in
+ * the layout while it waits: Base UI focuses the popup as it opens, and a
+ * `visibility: hidden` element is not focusable, so focus stayed on the
+ * trigger and the first arrow key did nothing.
+ */
+function SelectPositioner({
+  clipToVisibleFrame,
+  ...props
+}: Omit<SelectPrimitive.Positioner.Props, "style"> & { clipToVisibleFrame: boolean }) {
+  const visibleRect = useEmbeddedVisibleRect(clipToVisibleFrame);
+  return (
+    <SelectPrimitive.Positioner
+      {...props}
+      {...(visibleRect === null ? { style: { opacity: 0 } } : {})}
+      {...(visibleRect ? { collisionBoundary: visibleRect } : {})}
+    />
+  );
+}
+
 function SelectPopup({
   className,
   shellClassName,
@@ -145,7 +222,6 @@ function SelectPopup({
   alignItemWithTrigger?: SelectPrimitive.Positioner.Props["alignItemWithTrigger"];
   anchor?: SelectPrimitive.Positioner.Props["anchor"];
   surface: SelectPopupSurface;
-  /** Size/shell classes applied to the composer picker viewport wrapper. */
   shellClassName?: string;
 }) {
   const side = sideProp ?? "bottom";
@@ -177,8 +253,10 @@ function SelectPopup({
 
   return (
     <SelectPopupSurfaceContext.Provider value={surface}>
-      <SelectPrimitive.Portal>
-        <SelectPrimitive.Positioner
+      <SelectContainedPortal>
+        <SelectPositioner
+          clipToVisibleFrame={surface === "settings" && isSynaraEmbedMode()}
+          ref={observeHostDismissiblePopup}
           align={align}
           alignItemWithTrigger={alignItemWithTrigger}
           alignOffset={alignOffset}
@@ -189,7 +267,10 @@ function SelectPopup({
           sideOffset={sideOffset}
         >
           <SelectPrimitive.Popup
-            className="origin-(--transform-origin) text-[var(--color-text-foreground)]"
+            className={cn(
+              DISCLOSURE_POPUP_MOTION_CLASS,
+              "origin-(--transform-origin) text-[var(--color-text-foreground)]",
+            )}
             data-slot="select-popup"
             {...props}
           >
@@ -202,13 +283,13 @@ function SelectPopup({
             >
               <ChevronUpIcon className="relative size-4.5 sm:size-4" />
             </SelectPrimitive.ScrollUpArrow>
-            {/* Keep a hard popup viewport cap so long theme lists can always scroll
-                fully to both edges even when the positioner reports a tight height. */}
+            {/* Hard popup viewport cap so long theme lists scroll fully to both edges when the positioner reports a tight height. */}
             <div className={viewportClassName}>
               <SelectPrimitive.List
                 className={cn(listClassName, "relative z-1")}
                 data-slot="menu-popup-body"
               >
+                <FluidHoverSurface selector='[role="option"]' />
                 {children}
               </SelectPrimitive.List>
             </div>
@@ -222,8 +303,8 @@ function SelectPopup({
               <ChevronDownIcon className="relative size-4.5 sm:size-4" />
             </SelectPrimitive.ScrollDownArrow>
           </SelectPrimitive.Popup>
-        </SelectPrimitive.Positioner>
-      </SelectPrimitive.Portal>
+        </SelectPositioner>
+      </SelectContainedPortal>
     </SelectPopupSurfaceContext.Provider>
   );
 }
@@ -236,45 +317,45 @@ function SelectItem({
 }: SelectPrimitive.Item.Props & {
   hideIndicator?: boolean;
 }) {
-  const hideIndicator = hideIndicatorProp ?? false;
   const popupSurface = React.useContext(SelectPopupSurfaceContext);
+  // Settings selects always expose the same selected-state affordance. The
+  // prop remains for compact non-settings pickers whose layout intentionally
+  // omits it.
+  const hideIndicator = popupSurface === "settings" ? false : (hideIndicatorProp ?? false);
   const optionBaseClassName =
     popupSurface === "settings"
       ? settingsSelectOptionClassName
       : COMPOSER_PICKER_SELECT_OPTION_CLASS_NAME;
+  const itemLayoutClassName =
+    popupSurface === "settings"
+      ? "grid-cols-[16px_minmax(0,1fr)] gap-1 ps-1 pe-2"
+      : hideIndicator
+        ? "grid-cols-[1fr] ps-3 pe-3"
+        : "grid-cols-[1fr_auto] gap-3 px-2.5";
+  const itemTextClassName = popupSurface === "settings" ? "col-start-2" : "col-start-1";
+  const itemIndicatorClassName =
+    popupSurface === "settings"
+      ? "col-start-1 justify-self-center"
+      : "col-start-2 justify-self-end";
 
   return (
     <SelectPrimitive.Item
-      className={cn(
-        optionBaseClassName,
-        hideIndicator ? "grid-cols-[1fr] ps-3 pe-3" : "grid-cols-[1fr_auto] gap-3 px-2.5",
-        className,
-      )}
+      className={cn(optionBaseClassName, itemLayoutClassName, className)}
       data-slot="select-item"
       {...props}
     >
-      <SelectPrimitive.ItemText className="col-start-1 min-w-0" data-slot="select-item-text">
+      <SelectPrimitive.ItemText
+        className={cn(itemTextClassName, "min-w-0")}
+        data-slot="select-item-text"
+      >
         {children}
       </SelectPrimitive.ItemText>
       {hideIndicator ? null : (
         <SelectPrimitive.ItemIndicator
-          className="col-start-2 justify-self-end"
+          className={itemIndicatorClassName}
           data-slot="select-item-indicator"
         >
-          <svg
-            className="size-3"
-            fill="none"
-            height="24"
-            stroke="currentColor"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            strokeWidth="2"
-            viewBox="0 0 24 24"
-            width="24"
-            xmlns="http://www.w3.org/2000/svg"
-          >
-            <path d="M5.252 12.7 10.2 18.63 18.748 5.37" />
-          </svg>
+          <CheckIcon aria-hidden className="size-3.5 [stroke-width:1.5]" />
         </SelectPrimitive.ItemIndicator>
       )}
     </SelectPrimitive.Item>
@@ -298,7 +379,7 @@ function SelectGroup(props: SelectPrimitive.Group.Props) {
 function SelectGroupLabel(props: SelectPrimitive.GroupLabel.Props) {
   return (
     <SelectPrimitive.GroupLabel
-      className="px-2 py-1.5 font-medium text-muted-foreground text-[length:var(--app-font-size-ui-xs,10px)]"
+      className="px-2 py-1.5 font-medium text-muted-foreground text-ui-xs"
       data-slot="select-group-label"
       {...props}
     />

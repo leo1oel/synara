@@ -1,0 +1,69 @@
+import { execFileSync } from "node:child_process";
+import { appendFileSync, readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const IMAGE = /\.(png|jpg|jpeg|gif|svg|webp|ico)$/;
+
+/** Only the root docs/ tree is code-free: marketing ships .tsx under docs/ dirs and web ships a .ts under assets/. */
+export function isDocsPath(path) {
+  return (
+    path.endsWith(".md") ||
+    path.endsWith(".mdx") ||
+    path.startsWith("docs/") ||
+    path.startsWith("apps/marketing/content/") ||
+    (path.startsWith(".github/") && IMAGE.test(path))
+  );
+}
+
+export function hasCodeChanges(paths) {
+  return paths.length === 0 || paths.some((path) => !isDocsPath(path));
+}
+
+export function changedPaths({ eventName, event, cwd }) {
+  const pr = eventName === "pull_request";
+  if (!pr && (eventName !== "push" || event.forced)) return null;
+  const base = pr ? event.pull_request.base.sha : event.before;
+  if (!base || /^0+$/.test(base)) return null;
+
+  const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  const [commit, parent, second, extra] = git("log", "-1", "--format=%H %P", "HEAD")
+    .trim()
+    .split(" ");
+  if (parent !== base) return null;
+  if (pr) {
+    if (!second || second !== event.pull_request.head.sha || extra) return null;
+  } else if (commit !== event.after) return null;
+
+  // --no-renames exposes both sides of a rename; -z keeps filenames with newlines intact.
+  return git(
+    "diff",
+    "--no-renames",
+    "--name-only",
+    "-z",
+    "--ignore-submodules=none",
+    "HEAD^1",
+    "HEAD",
+    "--",
+  )
+    .split("\0")
+    .filter(Boolean);
+}
+
+function main() {
+  const env = process.env;
+  let code = true;
+  try {
+    const paths = changedPaths({
+      eventName: env.GITHUB_EVENT_NAME,
+      event: JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8")),
+    });
+    if (paths === null) console.log("Exact parent diff unavailable: running every lane.");
+    else code = hasCodeChanges(paths);
+  } catch (error) {
+    console.log(`::warning::Change detection failed (${error.message}): running every lane.`);
+  }
+  console.log(`code=${code}`);
+  if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `code=${code}\n`);
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) main();

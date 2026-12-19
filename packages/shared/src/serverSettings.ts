@@ -1,16 +1,30 @@
 import {
+  DEFAULT_CODEX_ACCOUNT_ID,
   DEFAULT_MODEL_BY_PROVIDER,
   type ModelSelection,
   type ProviderStartOptions,
+  type ProviderKind,
   type ServerSettings,
   type ServerSettingsPatch,
 } from "@synara/contracts";
+import * as Equal from "effect/Equal";
 import { deepMerge, type DeepPartial } from "./Struct";
+import { defaultInstanceIdForProvider, deriveProviderInstances } from "./providerInstances";
+
+function defaultModelForProvider(provider: ProviderKind): string | undefined {
+  // OMP resolves its model through role config, so a provider switch keeps the current model rather than inventing a default.
+  if (provider === "omp") return undefined;
+  return provider === "pi" ? "openai/gpt-5.5" : DEFAULT_MODEL_BY_PROVIDER[provider];
+}
+import { getDefaultModel } from "./model";
 
 function shouldReplaceTextGenerationModelSelection(
   patch: ServerSettingsPatch["textGenerationModelSelection"] | undefined,
 ): boolean {
-  return Boolean(patch && (patch.provider !== undefined || patch.model !== undefined));
+  return Boolean(
+    patch &&
+    (patch.provider !== undefined || patch.instanceId !== undefined || patch.model !== undefined),
+  );
 }
 
 export function applyServerSettingsPatch(
@@ -18,19 +32,84 @@ export function applyServerSettingsPatch(
   patch: ServerSettingsPatch,
 ): ServerSettings {
   const selectionPatch = patch.textGenerationModelSelection;
-  const next = deepMerge(current, patch as DeepPartial<ServerSettings>);
-  if (!selectionPatch) {
-    return next;
+  const repairSelectionPatch = patch.compileRepairModelSelection;
+  const merged = deepMerge(current, patch as DeepPartial<ServerSettings>);
+  const withInstances: ServerSettings =
+    patch.providerInstances !== undefined
+      ? { ...merged, providerInstances: patch.providerInstances }
+      : merged;
+  const newThreadSelections = patch.newThreadDefaults?.modelSelectionByProvider;
+  // A deep merge would keep options the client just cleared (fast mode off, an
+  // effort reset), so each patched provider's selection replaces the stored one.
+  let next: ServerSettings =
+    newThreadSelections !== undefined
+      ? {
+          ...withInstances,
+          newThreadDefaults: {
+            ...withInstances.newThreadDefaults,
+            modelSelectionByProvider: {
+              ...current.newThreadDefaults.modelSelectionByProvider,
+              ...newThreadSelections,
+            },
+          },
+        }
+      : withInstances;
+  if (repairSelectionPatch) {
+    const provider = repairSelectionPatch.provider ?? current.compileRepairModelSelection.provider;
+    // The repair keeps the provider instance it runs on, so a patch that names
+    // only a model, an effort or a speed never moves a work account back to the
+    // provider's default instance.
+    const instanceId =
+      repairSelectionPatch.instanceId ??
+      (repairSelectionPatch.provider !== undefined &&
+      repairSelectionPatch.provider !== current.compileRepairModelSelection.provider
+        ? defaultInstanceIdForProvider(provider)
+        : current.compileRepairModelSelection.instanceId);
+    const options = shouldReplaceTextGenerationModelSelection(repairSelectionPatch)
+      ? repairSelectionPatch.options
+      : (repairSelectionPatch.options ?? current.compileRepairModelSelection.options);
+    next = {
+      ...next,
+      compileRepairModelSelection: {
+        provider,
+        ...(instanceId !== undefined ? { instanceId } : {}),
+        model:
+          repairSelectionPatch.model ??
+          (repairSelectionPatch.provider &&
+          repairSelectionPatch.provider !== "pi" &&
+          repairSelectionPatch.provider !== current.compileRepairModelSelection.provider
+            ? (getDefaultModel(provider) ?? current.compileRepairModelSelection.model)
+            : current.compileRepairModelSelection.model),
+        ...(options !== undefined ? { options } : {}),
+      } as ModelSelection,
+    };
   }
+  if (patch.proofreadModelSelection !== undefined) {
+    // Replace rather than merge so a new override never keeps the previous
+    // model's options.
+    next = { ...next, proofreadModelSelection: patch.proofreadModelSelection };
+  }
+  if (!selectionPatch) return next;
 
-  const provider = selectionPatch.provider ?? current.textGenerationModelSelection.provider;
+  const patchedInstanceId =
+    selectionPatch.instanceId ??
+    (selectionPatch.provider
+      ? defaultInstanceIdForProvider(selectionPatch.provider)
+      : current.textGenerationModelSelection.instanceId);
+  const patchedInstance =
+    patchedInstanceId !== undefined
+      ? deriveProviderInstances(next).find((instance) => instance.instanceId === patchedInstanceId)
+      : undefined;
+  const provider =
+    patchedInstance?.driver ??
+    selectionPatch.provider ??
+    current.textGenerationModelSelection.provider;
+  const instanceId = patchedInstance?.instanceId ?? patchedInstanceId;
+  const providerChanged = provider !== current.textGenerationModelSelection.provider;
   const model =
     selectionPatch.model ??
-    (selectionPatch.provider &&
-    selectionPatch.provider !== "pi" &&
-    selectionPatch.provider !== current.textGenerationModelSelection.provider
-      ? DEFAULT_MODEL_BY_PROVIDER[selectionPatch.provider]
-      : current.textGenerationModelSelection.model);
+    (providerChanged ? defaultModelForProvider(provider) : undefined) ??
+    current.textGenerationModelSelection.model;
   const options = shouldReplaceTextGenerationModelSelection(selectionPatch)
     ? selectionPatch.options
     : (selectionPatch.options ?? current.textGenerationModelSelection.options);
@@ -39,24 +118,50 @@ export function applyServerSettingsPatch(
     ...next,
     textGenerationModelSelection: {
       provider,
+      ...(instanceId !== undefined ? { instanceId } : {}),
       model,
       ...(options !== undefined ? { options } : {}),
     } as ModelSelection,
   };
 }
 
-/** Server-owned launch options derived from the persisted non-secret settings snapshot. */
+/** New-chat defaults change with every composer pick and matter only to clients, so provider probes and refetches can skip them. */
+export function settingsChangedBeyondNewThreadDefaults<
+  Settings extends { readonly newThreadDefaults: unknown },
+>(previous: Settings, next: Settings): boolean {
+  const { newThreadDefaults: _previousDefaults, ...previousRest } = previous;
+  const { newThreadDefaults: _nextDefaults, ...nextRest } = next;
+  return !Equal.equals(previousRest, nextRest);
+}
+
 export function providerStartOptionsFromServerSettings(
   settings: ServerSettings,
 ): ProviderStartOptions {
   const { providers } = settings;
+  const selectedCodexAccount =
+    providers.codex.selectedAccountId === DEFAULT_CODEX_ACCOUNT_ID
+      ? undefined
+      : providers.codex.accounts.find(
+          (account) => account.id === providers.codex.selectedAccountId,
+        );
+  const codexBinaryPath = providers.codex.binaryPath.trim();
+  const codexHomePath = (selectedCodexAccount?.homePath || providers.codex.homePath).trim();
+  const claudeBinaryPath = providers.claudeAgent.binaryPath.trim();
   return {
     codex: {
-      ...(providers.codex.binaryPath ? { binaryPath: providers.codex.binaryPath } : {}),
-      ...(providers.codex.homePath ? { homePath: providers.codex.homePath } : {}),
+      ...(codexBinaryPath ? { binaryPath: codexBinaryPath } : {}),
+      ...(codexHomePath ? { homePath: codexHomePath } : {}),
+      ...(selectedCodexAccount?.shadowHomePath
+        ? { shadowHomePath: selectedCodexAccount.shadowHomePath }
+        : {}),
+      ...(selectedCodexAccount ? { accountId: selectedCodexAccount.id } : {}),
     },
     claudeAgent: {
-      ...(providers.claudeAgent.binaryPath ? { binaryPath: providers.claudeAgent.binaryPath } : {}),
+      ...(claudeBinaryPath ? { binaryPath: claudeBinaryPath } : {}),
+      ...(providers.claudeAgent.homePath.trim()
+        ? { homePath: providers.claudeAgent.homePath.trim() }
+        : {}),
+      enableArtifacts: providers.claudeAgent.enableArtifacts,
     },
     cursor: {
       ...(providers.cursor.binaryPath ? { binaryPath: providers.cursor.binaryPath } : {}),
@@ -71,10 +176,6 @@ export function providerStartOptionsFromServerSettings(
     droid: {
       ...(providers.droid.binaryPath ? { binaryPath: providers.droid.binaryPath } : {}),
     },
-    kilo: {
-      ...(providers.kilo.binaryPath ? { binaryPath: providers.kilo.binaryPath } : {}),
-      ...(providers.kilo.serverUrl ? { serverUrl: providers.kilo.serverUrl } : {}),
-    },
     opencode: {
       ...(providers.opencode.binaryPath ? { binaryPath: providers.opencode.binaryPath } : {}),
       ...(providers.opencode.serverUrl ? { serverUrl: providers.opencode.serverUrl } : {}),
@@ -83,6 +184,13 @@ export function providerStartOptionsFromServerSettings(
     pi: {
       ...(providers.pi.binaryPath ? { binaryPath: providers.pi.binaryPath } : {}),
       ...(providers.pi.agentDir ? { agentDir: providers.pi.agentDir } : {}),
+    },
+    devin: {
+      ...(providers.devin.binaryPath ? { binaryPath: providers.devin.binaryPath } : {}),
+    },
+    omp: {
+      ...(providers.omp.binaryPath ? { binaryPath: providers.omp.binaryPath } : {}),
+      ...(providers.omp.agentDir ? { agentDir: providers.omp.agentDir } : {}),
     },
   };
 }

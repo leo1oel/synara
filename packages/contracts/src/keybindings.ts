@@ -7,7 +7,10 @@ export const MAX_WHEN_EXPRESSION_DEPTH = 64;
 export const MAX_SCRIPT_ID_LENGTH = 24;
 export const MAX_KEYBINDINGS_COUNT = 256;
 
-const STATIC_KEYBINDING_COMMANDS = [
+/** A rule carrying it keeps the command configured, so default backfill and the web fallback never re-add a binding the user removed. */
+export const UNASSIGNED_KEYBINDING_KEY = "unassigned";
+
+export const STATIC_KEYBINDING_COMMANDS = [
   "sidebar.toggle",
   "sidebar.search",
   "sidebar.activity",
@@ -37,11 +40,17 @@ const STATIC_KEYBINDING_COMMANDS = [
   "terminal.workspace.terminal",
   "terminal.workspace.chat",
   "browser.toggle",
+  "device.toggle",
   "diff.toggle",
+  "diff.change.next",
+  "diff.change.previous",
+  "diff.wordWrap.toggle",
   "composer.focus.toggle",
+  "chat.find",
   "modelPicker.toggle",
   "model.next",
   "model.previous",
+  "model.effort.next",
   "traitsPicker.toggle",
   "settings.usage",
   "chat.new",
@@ -53,6 +62,10 @@ const STATIC_KEYBINDING_COMMANDS = [
   "chat.newCodex",
   "chat.newCursor",
   "chat.split",
+  "sidechat.toggle",
+  "rightDock.toggle",
+  "rightDock.terminal",
+  "quickChat.toggle",
   "view.recent.next",
   "view.recent.previous",
   "thread.jump.1",
@@ -64,13 +77,46 @@ const STATIC_KEYBINDING_COMMANDS = [
   "thread.jump.7",
   "thread.jump.8",
   "thread.jump.9",
+  "thread.copyId",
+  "thread.archive",
+  "thread.snooze",
+  "thread.markUnread",
   "chat.visible.next",
   "chat.visible.previous",
+  "chat.attention.next",
+  "threadTab.next",
+  "threadTab.previous",
+  "threadTab.close",
+  "threadTab.jump.1",
+  "threadTab.jump.2",
+  "threadTab.jump.3",
+  "threadTab.jump.4",
+  "threadTab.jump.5",
+  "threadTab.jump.6",
+  "threadTab.jump.7",
+  "threadTab.jump.8",
+  "threadTab.jump.9",
   "editor.openFavorite",
+  "editor.file.save",
+  "editor.commands",
+  "editor.rename",
+  "editor.goToDefinition",
+  "editor.findReferences",
+  "editor.goToSymbol",
+  "editor.goToLine",
+  "editor.problems",
+  "editor.quickFix",
+  "editor.debug.start",
+  "editor.debug.stop",
+  "editor.debug.toggleBreakpoint",
+  "editor.debug.stepOver",
+  "editor.debug.stepInto",
+  "editor.debug.stepOut",
   "git.commitAndPush",
+  "search.files",
+  "search.content",
 ] as const;
 
-// Shared list of numbered thread-jump commands used by the web shortcut UI.
 export const THREAD_JUMP_KEYBINDING_COMMANDS = [
   "thread.jump.1",
   "thread.jump.2",
@@ -84,8 +130,6 @@ export const THREAD_JUMP_KEYBINDING_COMMANDS = [
 ] as const;
 export type ThreadJumpKeybindingCommand = (typeof THREAD_JUMP_KEYBINDING_COMMANDS)[number];
 
-// Shared list of numbered space-jump commands used by the web shortcut UI. Index 0 is
-// the first tab in the space strip (Void), matching the visual order of the switcher.
 export const SPACE_JUMP_KEYBINDING_COMMANDS = [
   "space.jump.1",
   "space.jump.2",
@@ -98,6 +142,19 @@ export const SPACE_JUMP_KEYBINDING_COMMANDS = [
   "space.jump.9",
 ] as const;
 export type SpaceJumpKeybindingCommand = (typeof SPACE_JUMP_KEYBINDING_COMMANDS)[number];
+
+export const THREAD_TAB_JUMP_KEYBINDING_COMMANDS = [
+  "threadTab.jump.1",
+  "threadTab.jump.2",
+  "threadTab.jump.3",
+  "threadTab.jump.4",
+  "threadTab.jump.5",
+  "threadTab.jump.6",
+  "threadTab.jump.7",
+  "threadTab.jump.8",
+  "threadTab.jump.9",
+] as const;
+export type ThreadTabJumpKeybindingCommand = (typeof THREAD_TAB_JUMP_KEYBINDING_COMMANDS)[number];
 
 export const SCRIPT_RUN_COMMAND_PATTERN = Schema.TemplateLiteral([
   Schema.Literal("script."),
@@ -135,8 +192,11 @@ export const KeybindingsConfig = Schema.Array(KeybindingRule).check(
 );
 export type KeybindingsConfig = typeof KeybindingsConfig.Type;
 
+// A parsed key keeps `KeyboardEvent.key`'s form, so Space is " " and cannot be trimmed.
+const KeybindingShortcutKey = Schema.Union([Schema.Literal(" "), KeybindingValue]);
+
 export const KeybindingShortcut = Schema.Struct({
-  key: KeybindingValue,
+  key: KeybindingShortcutKey,
   metaKey: Schema.Boolean,
   ctrlKey: Schema.Boolean,
   shiftKey: Schema.Boolean,
@@ -145,24 +205,24 @@ export const KeybindingShortcut = Schema.Struct({
 });
 export type KeybindingShortcut = typeof KeybindingShortcut.Type;
 
-export const KeybindingWhenNode: Schema.Schema<KeybindingWhenNode> = Schema.Union([
+export const KeybindingWhenNode: Schema.Codec<KeybindingWhenNode> = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("identifier"),
     name: Schema.NonEmptyString,
   }),
   Schema.Struct({
     type: Schema.Literal("not"),
-    node: Schema.suspend((): Schema.Schema<KeybindingWhenNode> => KeybindingWhenNode),
+    node: Schema.suspend((): Schema.Codec<KeybindingWhenNode> => KeybindingWhenNode),
   }),
   Schema.Struct({
     type: Schema.Literal("and"),
-    left: Schema.suspend((): Schema.Schema<KeybindingWhenNode> => KeybindingWhenNode),
-    right: Schema.suspend((): Schema.Schema<KeybindingWhenNode> => KeybindingWhenNode),
+    left: Schema.suspend((): Schema.Codec<KeybindingWhenNode> => KeybindingWhenNode),
+    right: Schema.suspend((): Schema.Codec<KeybindingWhenNode> => KeybindingWhenNode),
   }),
   Schema.Struct({
     type: Schema.Literal("or"),
-    left: Schema.suspend((): Schema.Schema<KeybindingWhenNode> => KeybindingWhenNode),
-    right: Schema.suspend((): Schema.Schema<KeybindingWhenNode> => KeybindingWhenNode),
+    left: Schema.suspend((): Schema.Codec<KeybindingWhenNode> => KeybindingWhenNode),
+    right: Schema.suspend((): Schema.Codec<KeybindingWhenNode> => KeybindingWhenNode),
   }),
 ]);
 export type KeybindingWhenNode =
@@ -178,7 +238,11 @@ export const ResolvedKeybindingRule = Schema.Struct({
 }).annotate({ parseOptions: { onExcessProperty: "ignore" } });
 export type ResolvedKeybindingRule = typeof ResolvedKeybindingRule.Type;
 
+// A command may ship one rule per platform, so allow two per built-in command on top of the 256-rule user budget.
+export const MAX_RESOLVED_KEYBINDINGS_COUNT =
+  MAX_KEYBINDINGS_COUNT + 2 * STATIC_KEYBINDING_COMMANDS.length;
+
 export const ResolvedKeybindingsConfig = Schema.Array(ResolvedKeybindingRule).check(
-  Schema.isMaxLength(MAX_KEYBINDINGS_COUNT),
+  Schema.isMaxLength(MAX_RESOLVED_KEYBINDINGS_COUNT),
 );
 export type ResolvedKeybindingsConfig = typeof ResolvedKeybindingsConfig.Type;

@@ -1,7 +1,3 @@
-// FILE: storeProjection.ts
-// Purpose: Owns normalized slice writes, sidebar projections, and snapshot integration.
-// Exports: Pure projection transitions used by the facade and orchestration reducer.
-
 import {
   type MessageId,
   type OrchestrationReadModel,
@@ -18,11 +14,11 @@ import {
   resetThreadDetailResumeCursors,
   retainThreadDetailResumeCursors,
 } from "./threadDetailResumeCursors";
-import { getThreadFromState, getThreadsFromState } from "./threadDerivation";
+import { getThreadFromState } from "./threadDerivation";
 import {
   arraysShallowEqual,
   capThreadActivities,
-  dedupeActivitiesById,
+  dedupeActivitiesByIdAfterAppend,
   deepEqualJson,
   mapProjects,
   mapSpaces,
@@ -39,9 +35,10 @@ import {
   type ProjectNormalizationInput,
 } from "./storeNormalization";
 import {
+  forgetProjectState,
   projectCwdKey,
-  rememberProjectLocalNames,
-  rememberProjectUiState,
+  rememberProjectState,
+  resetStaleRememberedProjectState,
 } from "./storePersistence";
 import {
   EMPTY_ACTIVITY_BY_THREAD,
@@ -86,6 +83,8 @@ function toThreadShell(thread: Thread): ThreadShell {
     createdAt: thread.createdAt,
     archivedAt: thread.archivedAt ?? null,
     settledAt: thread.settledAt ?? null,
+    snoozedUntil: thread.snoozedUntil ?? null,
+    snoozeReminderAt: thread.snoozeReminderAt ?? null,
     updatedAt: thread.updatedAt,
     isPinned: thread.isPinned ?? false,
     envMode: thread.envMode,
@@ -104,11 +103,31 @@ function toThreadShell(thread: Thread): ThreadShell {
     subagentRole: thread.subagentRole ?? null,
     forkSourceThreadId: thread.forkSourceThreadId ?? null,
     sidechatSourceThreadId: thread.sidechatSourceThreadId ?? null,
+    sidechatContext: thread.sidechatContext ?? null,
+    sidechatLastActivityAt: thread.sidechatLastActivityAt ?? null,
+    sidechatExpiredAt: thread.sidechatExpiredAt ?? null,
     lastKnownPr: thread.lastKnownPr ?? null,
+    pullRequests: thread.pullRequests ?? [],
     handoff: thread.handoff ?? null,
+    ...(thread.isProjectImport ? { isProjectImport: true } : {}),
+    usageLimitRecovery: thread.usageLimitRecovery ?? null,
+    ...(thread.usageLimitRecoverySequence !== undefined
+      ? { usageLimitRecoverySequence: thread.usageLimitRecoverySequence }
+      : {}),
+    claudeCacheReview: thread.claudeCacheReview ?? null,
+    ...(thread.snoozeSequence !== undefined ? { snoozeSequence: thread.snoozeSequence } : {}),
+    ...(thread.claudeCacheReviewSequence !== undefined
+      ? { claudeCacheReviewSequence: thread.claudeCacheReviewSequence }
+      : {}),
     ...(thread.pinnedMessages !== undefined ? { pinnedMessages: thread.pinnedMessages } : {}),
-    ...(thread.threadMarkers !== undefined ? { threadMarkers: thread.threadMarkers } : {}),
     ...(thread.notes !== undefined ? { notes: thread.notes } : {}),
+    ...(thread.goal !== undefined ? { goal: thread.goal } : {}),
+    ...(thread.goalStartedAt !== undefined ? { goalStartedAt: thread.goalStartedAt } : {}),
+    ...(thread.goalPausedAt !== undefined ? { goalPausedAt: thread.goalPausedAt } : {}),
+    ...(thread.goalAchievements !== undefined ? { goalAchievements: thread.goalAchievements } : {}),
+    ...(thread.latestHumanMessageAt !== undefined
+      ? { latestHumanMessageAt: thread.latestHumanMessageAt }
+      : {}),
     ...(thread.latestUserMessageAt !== undefined
       ? { latestUserMessageAt: thread.latestUserMessageAt }
       : {}),
@@ -120,6 +139,12 @@ function toThreadShell(thread: Thread): ThreadShell {
       : {}),
     ...(thread.hasActionableProposedPlan !== undefined
       ? { hasActionableProposedPlan: thread.hasActionableProposedPlan }
+      : {}),
+    ...(thread.pendingBackgroundTaskCount !== undefined
+      ? { pendingBackgroundTaskCount: thread.pendingBackgroundTaskCount }
+      : {}),
+    ...(thread.latestReplyPreview !== undefined
+      ? { latestReplyPreview: thread.latestReplyPreview }
       : {}),
     ...(thread.pendingInteractions !== undefined
       ? { pendingInteractions: thread.pendingInteractions }
@@ -133,6 +158,9 @@ function toThreadTurnState(thread: Thread): ThreadTurnState {
     ...(thread.pendingSourceProposedPlan
       ? { pendingSourceProposedPlan: thread.pendingSourceProposedPlan }
       : {}),
+    ...(thread.pendingTurnStartMessageId !== undefined
+      ? { pendingTurnStartMessageId: thread.pendingTurnStartMessageId }
+      : {}),
   };
 }
 
@@ -141,18 +169,6 @@ interface NormalizedSlice<TId extends string, TValue> {
   readonly byId: Record<TId, TValue>;
 }
 
-/**
- * Builds the `{ ids, byId }` pair for one thread-scoped detail slice, reusing the previous
- * containers by reference whenever they are still correct.
- *
- * Two things matter for the streaming hot path (a delta rewrites one of up to 2k messages):
- * - `ids` only changes when the order or membership changes, so it is reused by reference. That
- *   keeps the outer `...ByThreadId` record from being re-spread and keeps `collectByIds`' cache
- *   and every selector comparing slice identity from invalidating.
- * - `byId` is rebuilt in one keyed pass rather than copied from the previous record. Copying a
- *   ~2k-key dictionary object (`{ ...previous }`) measures ~5x slower in V8 than building a fresh
- *   object with the same keys, and ~4x slower than this loop.
- */
 function buildNormalizedSlice<TId extends string, TValue>(
   items: readonly TValue[],
   getId: (item: TValue) => TId,
@@ -168,8 +184,6 @@ function buildNormalizedSlice<TId extends string, TValue>(
     previousItems.length === items.length &&
     previousIds.length === items.length
   ) {
-    // Object identity proves a slot is untouched with a pointer compare, so a no-op rewrite of the
-    // array (same contents, new reference) costs a scan instead of a rebuild.
     let firstChangedIndex = -1;
     for (let index = 0; index < items.length; index += 1) {
       if (previousItems[index] !== items[index]) {
@@ -180,7 +194,6 @@ function buildNormalizedSlice<TId extends string, TValue>(
     if (firstChangedIndex < 0) {
       return { ids: previousIds, byId: previousById };
     }
-    // Everything before the first changed slot is identical, so only the tail can have reordered.
     reusableIds = previousIds;
     for (let index = firstChangedIndex; index < items.length; index += 1) {
       if (previousIds[index] !== getId(items[index]!)) {
@@ -199,11 +212,11 @@ function buildNormalizedSlice<TId extends string, TValue>(
     return { ids: reusableIds, byId };
   }
 
-  const ids: TId[] = new Array<TId>(items.length);
+  const ids: TId[] = [];
   for (let index = 0; index < items.length; index += 1) {
     const item = items[index]!;
     const id = getId(item);
-    ids[index] = id;
+    ids.push(id);
     byId[id] = item;
   }
   return { ids, byId };
@@ -333,23 +346,36 @@ function sidebarThreadSummariesEqual(
     left.createdAt === right.createdAt &&
     (left.archivedAt ?? null) === (right.archivedAt ?? null) &&
     (left.settledAt ?? null) === (right.settledAt ?? null) &&
+    (left.snoozedUntil ?? null) === (right.snoozedUntil ?? null) &&
+    (left.snoozeReminderAt ?? null) === (right.snoozeReminderAt ?? null) &&
     left.updatedAt === right.updatedAt &&
     (left.isPinned ?? false) === (right.isPinned ?? false) &&
     left.latestTurn === right.latestTurn &&
     left.lastVisitedAt === right.lastVisitedAt &&
     (left.parentThreadId ?? null) === (right.parentThreadId ?? null) &&
+    (left.creationSource ?? null) === (right.creationSource ?? null) &&
+    (left.sourceThreadId ?? null) === (right.sourceThreadId ?? null) &&
     (left.subagentAgentId ?? null) === (right.subagentAgentId ?? null) &&
     (left.subagentNickname ?? null) === (right.subagentNickname ?? null) &&
     (left.subagentRole ?? null) === (right.subagentRole ?? null) &&
     left.latestUserMessageAt === right.latestUserMessageAt &&
+    left.latestHumanMessageAt === right.latestHumanMessageAt &&
     left.hasPendingApprovals === right.hasPendingApprovals &&
     left.hasPendingUserInput === right.hasPendingUserInput &&
     left.hasActionableProposedPlan === right.hasActionableProposedPlan &&
     left.hasLiveTailWork === right.hasLiveTailWork &&
+    left.pendingBackgroundWorkCount === right.pendingBackgroundWorkCount &&
+    left.hasUsageLimitRecovery === right.hasUsageLimitRecovery &&
+    left.hasClaudeCacheReview === right.hasClaudeCacheReview &&
     (left.forkSourceThreadId ?? null) === (right.forkSourceThreadId ?? null) &&
     (left.sidechatSourceThreadId ?? null) === (right.sidechatSourceThreadId ?? null) &&
+    (left.sidechatContext?.url ?? null) === (right.sidechatContext?.url ?? null) &&
+    (left.sidechatLastActivityAt ?? null) === (right.sidechatLastActivityAt ?? null) &&
+    (left.sidechatExpiredAt ?? null) === (right.sidechatExpiredAt ?? null) &&
     deepEqualJson(left.lastKnownPr ?? null, right.lastKnownPr ?? null) &&
-    (left.handoff ?? null) === (right.handoff ?? null)
+    deepEqualJson(left.pullRequests ?? [], right.pullRequests ?? []) &&
+    (left.handoff ?? null) === (right.handoff ?? null) &&
+    left.latestReplyPreview === right.latestReplyPreview
   );
 }
 
@@ -375,23 +401,38 @@ function buildSidebarThreadSummary(
     createdAt: thread.createdAt,
     archivedAt: thread.archivedAt ?? null,
     settledAt: thread.settledAt ?? null,
+    snoozedUntil: thread.snoozedUntil ?? null,
+    snoozeReminderAt: thread.snoozeReminderAt ?? null,
     updatedAt: thread.updatedAt,
     isPinned: thread.isPinned ?? false,
     latestTurn: thread.latestTurn,
     lastVisitedAt: thread.lastVisitedAt,
     parentThreadId: thread.parentThreadId ?? null,
+    creationSource: thread.creationSource ?? null,
+    sourceThreadId: thread.sourceThreadId ?? null,
     subagentAgentId: thread.subagentAgentId ?? null,
     subagentNickname: thread.subagentNickname ?? null,
     subagentRole: thread.subagentRole ?? null,
     latestUserMessageAt: metadata.latestUserMessageAt,
+    latestHumanMessageAt: metadata.latestHumanMessageAt ?? null,
     hasPendingApprovals: metadata.hasPendingApprovals,
     hasPendingUserInput: metadata.hasPendingUserInput,
     hasActionableProposedPlan: metadata.hasActionableProposedPlan,
     hasLiveTailWork: metadata.hasLiveTailWork,
+    pendingBackgroundWorkCount: metadata.pendingBackgroundWorkCount,
+    hasUsageLimitRecovery: thread.usageLimitRecovery != null,
+    hasClaudeCacheReview: thread.claudeCacheReview != null,
     forkSourceThreadId: thread.forkSourceThreadId ?? null,
     sidechatSourceThreadId: thread.sidechatSourceThreadId ?? null,
+    sidechatContext: thread.sidechatContext ?? null,
+    sidechatLastActivityAt: thread.sidechatLastActivityAt ?? null,
+    sidechatExpiredAt: thread.sidechatExpiredAt ?? null,
     lastKnownPr: thread.lastKnownPr ?? null,
+    pullRequests: thread.pullRequests ?? [],
     handoff: thread.handoff ?? null,
+    ...(thread.latestReplyPreview !== undefined
+      ? { latestReplyPreview: thread.latestReplyPreview }
+      : {}),
   };
   if (previous && sidebarThreadSummariesEqual(previous, nextSummary)) {
     return previous;
@@ -399,20 +440,7 @@ function buildSidebarThreadSummary(
   return nextSummary;
 }
 
-/**
- * The thread-id registry a full resync should install, reusing the previous array when it already
- * says the same thing.
- *
- * Both full-sync paths used to seed `threadIds: []` and let `ensureThreadRegistered` append id by
- * id. That copied the whole array once per thread — quadratic memory traffic in the thread count —
- * and, worse, guaranteed a brand-new array reference on every single snapshot even when not one id
- * had moved. Every consumer memoizing on `state.threadIds` therefore recomputed on each snapshot,
- * and the "nothing changed" fast path in `syncServerReadModel` could never fire, because its
- * identity check on this exact field always failed.
- *
- * Seeding the finished order up front makes the loop's `ensureThreadRegistered` calls no-ops, so
- * the reference survives whenever the set and the order of threads survive.
- */
+/** A fresh array per snapshot made every threadIds memoizer recompute and the nothing-changed fast path never fire; seed the finished order. */
 function reuseThreadIdRegistry(
   previous: ThreadId[] | undefined,
   nextThreadIds: ReadonlySet<ThreadId>,
@@ -452,40 +480,21 @@ function retainThreadScopedRecord<T>(
   if (!record) {
     return {};
   }
-  let changed = false;
-  const nextRecord: Record<ThreadId, T> = {};
-  for (const [threadId, value] of Object.entries(record) as [ThreadId, T][]) {
-    if (!nextThreadIds.has(threadId)) {
-      changed = true;
-      continue;
+  let retained = record;
+  for (const id of Object.keys(record) as ThreadId[]) {
+    if (!nextThreadIds.has(id)) {
+      if (retained === record) retained = { ...record };
+      delete retained[id];
     }
-    nextRecord[threadId] = value;
   }
-  return changed ? nextRecord : record;
+  return retained;
 }
 
-/**
- * The per-entry "keep the object already stored, or take the new one" rule for the three
- * thread-keyed shell slices.
- *
- * Both writers below need it: `writeThreadShellProjection` upserts a single thread into the
- * existing records, `rebuildThreadShellRecords` builds all three from scratch for a snapshot.
- * Keeping the rule in one place is what makes their outputs comparable — a thread that did not
- * actually change has to yield the same object either way, or a snapshot arriving after an event
- * would swap references that consumers memoize on for no reason.
- */
 function resolveShellEntry(previous: ThreadShell | undefined, next: ThreadShell): ThreadShell {
   return previous !== undefined && threadShellsEqual(previous, next) ? previous : next;
 }
 
-/**
- * `undefined` here means "store no key at all", not "store `undefined`".
- *
- * A thread without a session is represented by an absent key rather than an explicit `null`, so the
- * event path and the snapshot path agree on the record's shape and not just on what it says — two
- * records that differ only in that detail compare unequal and force a needless rebuild downstream.
- * `threadDerivation` reads both back as `null`.
- */
+/** undefined means store no key: event and snapshot paths must agree on record shape or equal records compare unequal and force rebuilds. */
 function resolveSessionEntry(
   previous: ThreadSession | null | undefined,
   next: ThreadSession | null,
@@ -548,25 +557,11 @@ function writeThreadShellProjection(
   return nextState;
 }
 
-/**
- * Rebuilds the three thread-keyed shell records for a full snapshot in a single pass.
- *
- * `writeThreadShellProjection` is the right shape for a single upserted thread, but a full snapshot
- * used to run it once per thread against records this function had just emptied. Every equality
- * guard therefore failed by construction, so each of the three records was re-spread for every
- * thread: O(n²) property copies per snapshot. Measured on this projection, a snapshot cost 1.3 ms at
- * 200 threads, 59.5 ms at 1000 and 418 ms at 2000 — the last two are a visible main-thread stall on
- * every shell push. Accumulating into three plain objects and comparing once at the end brings the
- * same work to 0.26 ms / 2.4 ms / 4.0 ms.
- *
- * Each entry goes through the same `resolve*Entry` rule the per-thread writer uses, so the two
- * paths cannot drift: a thread that did not change keeps the object already stored, and a thread
- * without a session leaves no key behind. Reusing the previous object per entry is also what lets
- * the whole record be returned by reference when a snapshot changes nothing.
- */
+/** Per-thread writes against emptied records failed every equality guard: O(n^2) copies, 418 ms at 2000 threads; one pass takes about 4 ms. */
 function rebuildThreadShellRecords(
   state: AppState,
   snapshotThreads: readonly OrchestrationShellSnapshot["threads"][number][],
+  snapshotSequence: number,
 ): {
   threadShellById: Record<ThreadId, ThreadShell>;
   threadSessionById: Record<ThreadId, ThreadSession | null>;
@@ -581,7 +576,19 @@ function rebuildThreadShellRecords(
   const threadTurnStateById = {} as Record<ThreadId, ThreadTurnState>;
 
   for (const thread of snapshotThreads) {
-    const next = normalizeThreadShellSnapshot(thread, getThreadFromState(state, thread.id));
+    const previousThread = getThreadFromState(state, thread.id);
+    const next = normalizeThreadShellSnapshot(
+      thread,
+      previousThread,
+      thread.claudeCacheReview != null ||
+        previousThread?.claudeCacheReviewSequence !== undefined ||
+        thread.snoozedUntil != null ||
+        thread.snoozeReminderAt != null ||
+        previousThread?.snoozeSequence !== undefined
+        ? snapshotSequence
+        : undefined,
+      { restoringSession: true },
+    );
     const threadId = next.shell.id;
 
     threadShellById[threadId] = resolveShellEntry(previousShellById[threadId], next.shell);
@@ -610,50 +617,59 @@ function rebuildThreadShellRecords(
   };
 }
 
+function withThreadEntry<T>(
+  record: Record<ThreadId, T> | undefined,
+  id: ThreadId,
+  value: T,
+  batchBase?: Record<ThreadId, T>,
+): Record<ThreadId, T> {
+  if (!batchBase || !record || record === batchBase || id === "__proto__") {
+    return { ...record, [id]: value };
+  }
+  record[id] = value;
+  return record;
+}
+
 function writeThreadDetailSyncState(
   state: AppState,
   threadId: ThreadId,
   syncState: ThreadDetailSyncState,
+  batchBase?: AppState,
 ): AppState {
   if (state.threadDetailSyncById?.[threadId] === syncState) {
     return state;
   }
   return {
     ...state,
-    threadDetailSyncById: {
-      ...(state.threadDetailSyncById ?? {}),
-      [threadId]: syncState,
-    },
+    threadDetailSyncById: withThreadEntry(
+      state.threadDetailSyncById,
+      threadId,
+      syncState,
+      batchBase?.threadDetailSyncById,
+    ),
   };
 }
 
 function clearThreadDetailSyncState(state: AppState, threadId: ThreadId): AppState {
-  // Single-thread detail-wipe choke point: every transition that removes or
-  // invalidates a thread's cached detail (removeThreadState, eviction, sync
-  // failure reset) funnels through here, so this is where the resume-cursor
-  // invariant is enforced — wiped detail must never leave a cursor that would
-  // let a resubscribe gap-replay on top of missing history. The full-sync
-  // paths cover their bulk invalidations separately: the shell snapshot prunes
-  // with `retainThreadDetailResumeCursors`, the read-model resync resets all.
+  // Single choke point for detail wipes: wiped detail must never leave a resume cursor that would gap-replay on top of missing history.
   clearThreadDetailResumeCursor(threadId);
   if (
-    state.threadDetailSyncById === undefined ||
-    !Object.hasOwn(state.threadDetailSyncById, threadId)
+    !Object.hasOwn(state.threadDetailSyncById ?? {}, threadId) &&
+    !Object.hasOwn(state.threadDetailRevisionSequenceById ?? {}, threadId)
   ) {
     return state;
   }
-  const { [threadId]: _removed, ...threadDetailSyncById } = state.threadDetailSyncById;
-  return { ...state, threadDetailSyncById };
+  const { [threadId]: _removed, ...threadDetailSyncById } = state.threadDetailSyncById ?? {};
+  const { [threadId]: _revision, ...threadDetailRevisionSequenceById } =
+    state.threadDetailRevisionSequenceById ?? {};
+  return { ...state, threadDetailSyncById, threadDetailRevisionSequenceById };
 }
 
 export function markThreadDetailSyncFailedInClientState(
   state: AppState,
   threadId: ThreadId,
 ): AppState {
-  // Applied detail outranks a late stream failure: keep rendering the data we have.
-  if (state.threadDetailSyncById?.[threadId] === "synced") {
-    return state;
-  }
+  // A synced thread downgrades too: keeping synced would let the client treat frozen cached detail as live; cached entries keep rendering.
   return writeThreadDetailSyncState(state, threadId, "failed");
 }
 
@@ -667,41 +683,52 @@ export function clearThreadDetailSyncFailureInClientState(
   return clearThreadDetailSyncState(state, threadId);
 }
 
-function writeThreadState(state: AppState, nextThread: Thread, previousThread?: Thread): AppState {
+function writeThreadState(
+  state: AppState,
+  nextThread: Thread,
+  previousThread?: Thread,
+  batchBase?: AppState,
+): AppState {
   const nextShell = toThreadShell(nextThread);
   const nextTurnState = toThreadTurnState(nextThread);
   const previousShell = state.threadShellById?.[nextThread.id];
   const previousTurnState = state.threadTurnStateById?.[nextThread.id];
 
-  let nextState = ensureThreadRegistered(state, nextThread.id);
+  let nextState = batchBase ? state : ensureThreadRegistered(state, nextThread.id);
 
   if (!threadShellsEqual(previousShell, nextShell)) {
     nextState = {
       ...nextState,
-      threadShellById: {
-        ...(nextState.threadShellById ?? EMPTY_THREAD_SHELL_BY_ID),
-        [nextThread.id]: nextShell,
-      },
+      threadShellById: withThreadEntry(
+        nextState.threadShellById,
+        nextThread.id,
+        nextShell,
+        batchBase?.threadShellById,
+      ),
     };
   }
 
   if (!threadSessionsEqual(previousThread?.session ?? null, nextThread.session)) {
     nextState = {
       ...nextState,
-      threadSessionById: {
-        ...(nextState.threadSessionById ?? EMPTY_THREAD_SESSION_BY_ID),
-        [nextThread.id]: nextThread.session,
-      },
+      threadSessionById: withThreadEntry(
+        nextState.threadSessionById,
+        nextThread.id,
+        nextThread.session,
+        batchBase?.threadSessionById,
+      ),
     };
   }
 
   if (!threadTurnStatesEqual(previousTurnState, nextTurnState)) {
     nextState = {
       ...nextState,
-      threadTurnStateById: {
-        ...(nextState.threadTurnStateById ?? EMPTY_THREAD_TURN_STATE_BY_ID),
-        [nextThread.id]: nextTurnState,
-      },
+      threadTurnStateById: withThreadEntry(
+        nextState.threadTurnStateById,
+        nextThread.id,
+        nextTurnState,
+        batchBase?.threadTurnStateById,
+      ),
     };
   }
 
@@ -718,27 +745,37 @@ function writeThreadState(state: AppState, nextThread: Thread, previousThread?: 
     if (slice.ids !== previousIds) {
       nextState = {
         ...nextState,
-        messageIdsByThreadId: {
-          ...(nextState.messageIdsByThreadId ?? EMPTY_MESSAGE_IDS_BY_THREAD),
-          [nextThread.id]: slice.ids,
-        },
+        messageIdsByThreadId: withThreadEntry(
+          nextState.messageIdsByThreadId,
+          nextThread.id,
+          slice.ids,
+          batchBase?.messageIdsByThreadId,
+        ),
       };
     }
     if (slice.byId !== previousById) {
       nextState = {
         ...nextState,
-        messageByThreadId: {
-          ...(nextState.messageByThreadId ?? EMPTY_MESSAGE_BY_THREAD),
-          [nextThread.id]: slice.byId,
-        },
+        messageByThreadId: withThreadEntry(
+          nextState.messageByThreadId,
+          nextThread.id,
+          slice.byId,
+          batchBase?.messageByThreadId,
+        ),
       };
     }
   }
 
   if (previousThread?.activities !== nextThread.activities) {
-    const activities = capThreadActivities(dedupeActivitiesById(nextThread.activities));
     const previousIds = nextState.activityIdsByThreadId?.[nextThread.id];
     const previousById = nextState.activityByThreadId?.[nextThread.id];
+    const activities = capThreadActivities(
+      dedupeActivitiesByIdAfterAppend(
+        nextThread.activities,
+        previousThread?.activities,
+        previousById,
+      ),
+    );
     const slice = buildNormalizedSlice(
       activities,
       activityId,
@@ -749,19 +786,23 @@ function writeThreadState(state: AppState, nextThread: Thread, previousThread?: 
     if (slice.ids !== previousIds) {
       nextState = {
         ...nextState,
-        activityIdsByThreadId: {
-          ...(nextState.activityIdsByThreadId ?? EMPTY_ACTIVITY_IDS_BY_THREAD),
-          [nextThread.id]: slice.ids,
-        },
+        activityIdsByThreadId: withThreadEntry(
+          nextState.activityIdsByThreadId,
+          nextThread.id,
+          slice.ids,
+          batchBase?.activityIdsByThreadId,
+        ),
       };
     }
     if (slice.byId !== previousById) {
       nextState = {
         ...nextState,
-        activityByThreadId: {
-          ...(nextState.activityByThreadId ?? EMPTY_ACTIVITY_BY_THREAD),
-          [nextThread.id]: slice.byId,
-        },
+        activityByThreadId: withThreadEntry(
+          nextState.activityByThreadId,
+          nextThread.id,
+          slice.byId,
+          batchBase?.activityByThreadId,
+        ),
       };
     }
   }
@@ -779,19 +820,23 @@ function writeThreadState(state: AppState, nextThread: Thread, previousThread?: 
     if (slice.ids !== previousIds) {
       nextState = {
         ...nextState,
-        proposedPlanIdsByThreadId: {
-          ...(nextState.proposedPlanIdsByThreadId ?? EMPTY_PROPOSED_PLAN_IDS_BY_THREAD),
-          [nextThread.id]: slice.ids,
-        },
+        proposedPlanIdsByThreadId: withThreadEntry(
+          nextState.proposedPlanIdsByThreadId,
+          nextThread.id,
+          slice.ids,
+          batchBase?.proposedPlanIdsByThreadId,
+        ),
       };
     }
     if (slice.byId !== previousById) {
       nextState = {
         ...nextState,
-        proposedPlanByThreadId: {
-          ...(nextState.proposedPlanByThreadId ?? EMPTY_PROPOSED_PLAN_BY_THREAD),
-          [nextThread.id]: slice.byId,
-        },
+        proposedPlanByThreadId: withThreadEntry(
+          nextState.proposedPlanByThreadId,
+          nextThread.id,
+          slice.byId,
+          batchBase?.proposedPlanByThreadId,
+        ),
       };
     }
   }
@@ -809,19 +854,23 @@ function writeThreadState(state: AppState, nextThread: Thread, previousThread?: 
     if (slice.ids !== previousIds) {
       nextState = {
         ...nextState,
-        turnDiffIdsByThreadId: {
-          ...(nextState.turnDiffIdsByThreadId ?? EMPTY_TURN_DIFF_IDS_BY_THREAD),
-          [nextThread.id]: slice.ids,
-        },
+        turnDiffIdsByThreadId: withThreadEntry(
+          nextState.turnDiffIdsByThreadId,
+          nextThread.id,
+          slice.ids,
+          batchBase?.turnDiffIdsByThreadId,
+        ),
       };
     }
     if (slice.byId !== previousById) {
       nextState = {
         ...nextState,
-        turnDiffSummaryByThreadId: {
-          ...(nextState.turnDiffSummaryByThreadId ?? EMPTY_TURN_DIFF_BY_THREAD),
-          [nextThread.id]: slice.byId,
-        },
+        turnDiffSummaryByThreadId: withThreadEntry(
+          nextState.turnDiffSummaryByThreadId,
+          nextThread.id,
+          slice.byId,
+          batchBase?.turnDiffSummaryByThreadId,
+        ),
       };
     }
   }
@@ -899,7 +948,6 @@ export function evictThreadDetailFromClientState(state: AppState, threadId: Thre
     (record) => record !== undefined && Object.hasOwn(record, threadId),
   );
   if (!hasNormalizedDetail) {
-    // A sync flag without normalized detail is stale; clear it so hydration restarts cleanly.
     return clearThreadDetailSyncState(state, threadId);
   }
 
@@ -920,29 +968,28 @@ export function evictThreadDetailFromClientState(state: AppState, threadId: Thre
   const { [threadId]: _removedDiffs, ...turnDiffSummaryByThreadId } =
     state.turnDiffSummaryByThreadId ?? EMPTY_TURN_DIFF_BY_THREAD;
 
-  return clearThreadDetailSyncState(
-    {
-      ...state,
-      messageIdsByThreadId,
-      messageByThreadId,
-      activityIdsByThreadId,
-      activityByThreadId,
-      proposedPlanIdsByThreadId,
-      proposedPlanByThreadId,
-      turnDiffIdsByThreadId,
-      turnDiffSummaryByThreadId,
-    },
+  // Summary fields derived from the wiped detail (background work, live tail)
+  // would otherwise keep their last value until an unrelated shell event lands.
+  return commitThreadProjection(
+    clearThreadDetailSyncState(
+      {
+        ...state,
+        messageIdsByThreadId,
+        messageByThreadId,
+        activityIdsByThreadId,
+        activityByThreadId,
+        proposedPlanIdsByThreadId,
+        proposedPlanByThreadId,
+        turnDiffIdsByThreadId,
+        turnDiffSummaryByThreadId,
+      },
+      threadId,
+    ),
     threadId,
   );
 }
 
-/**
- * Sequence at (or after) which a deletion is guaranteed to be reflected in server snapshots.
- * When the deletion arrives as a domain event we know it exactly; for optimistic client-side
- * deletes we only have a lower bound — the delete cannot have been recorded before the newest
- * snapshot we have already integrated, so `shellSnapshotSequence + 1` is safe. Re-deleting keeps
- * the highest known sequence, because retiring later is always the safe direction.
- */
+/** Optimistic deletes only have a lower bound: the delete cannot predate the newest integrated snapshot, so shellSnapshotSequence + 1 is safe. */
 function nextTombstoneSequence<TId extends string>(
   tombstones: Record<TId, number> | undefined,
   id: TId,
@@ -954,13 +1001,7 @@ function nextTombstoneSequence<TId extends string>(
   return existing === undefined ? candidate : Math.max(existing, candidate);
 }
 
-/**
- * Retires tombstones the late-snapshot guard no longer needs.
- *
- * A tombstone only has to survive until an authoritative snapshot generated at or after the
- * deletion proves the row is gone. Snapshots older than that can still carry the deleted row, so
- * they must never retire it; that is what keeps the resurrection guard intact.
- */
+/** A tombstone must survive until a snapshot at or after the deletion proves the row gone; older snapshots can still carry it. */
 function retireDeletionTombstones<TId extends string>(
   tombstones: Record<TId, number> | undefined,
   snapshotSequence: number,
@@ -981,24 +1022,11 @@ function retireDeletionTombstones<TId extends string>(
   return retiredAny ? retained : tombstones;
 }
 
-/**
- * True when `snapshotSequence` predates the newest snapshot we have already integrated.
- *
- * Such a snapshot can still carry rows deleted after it was generated, and the tombstone that
- * would have filtered them may already have been retired by the newer snapshot — at which point
- * the row silently comes back. The tombstone map cannot tell "never deleted" from "deleted and
- * already confirmed gone", so the whole stale payload has to be rejected before it is merged.
- */
+/** A snapshot older than the newest integrated one can resurrect rows whose tombstone was already retired; reject the whole payload. */
 function isStaleSnapshot(state: AppState, snapshotSequence: number): boolean {
   return snapshotSequence < (state.shellSnapshotSequence ?? 0);
 }
 
-/**
- * Drops thread/project tombstones that `snapshot` has authoritatively confirmed absent.
- *
- * The sequence guard here only keeps retirement honest; it is not what stops a stale snapshot from
- * resurrecting a row. That is `isStaleSnapshot`, applied before any merge happens.
- */
 function retireConfirmedDeletionTombstones(
   state: AppState,
   snapshotSequence: number,
@@ -1046,7 +1074,7 @@ export function removeDeletedThreadFromClientState(
     state.deletedThreadIdsById?.[threadId] === sequence
       ? state.deletedThreadIdsById
       : {
-          ...(state.deletedThreadIdsById ?? {}),
+          ...state.deletedThreadIdsById,
           [threadId]: sequence,
         };
   const nextState = removeThreadState(state, threadId);
@@ -1064,6 +1092,11 @@ function removeProjectState(state: AppState, projectId: Project["id"]): AppState
     if (shell.projectId === projectId) {
       threadIds.add(shell.id);
     }
+  }
+
+  const removedProject = state.projects.find((project) => project.id === projectId);
+  if (removedProject) {
+    forgetProjectState(removedProject.cwd);
   }
 
   const nextProjects = state.projects.some((project) => project.id === projectId)
@@ -1100,7 +1133,7 @@ export function removeDeletedProjectFromClientState(
     state.deletedProjectIdsById?.[projectId] === sequence
       ? state.deletedProjectIdsById
       : {
-          ...(state.deletedProjectIdsById ?? {}),
+          ...state.deletedProjectIdsById,
           [projectId]: sequence,
         };
   const nextState = removeProjectState(state, projectId);
@@ -1119,18 +1152,18 @@ function commitThreadProjection(
     updateSidebarSummary?: boolean;
   },
 ): AppState {
+  const shouldUpdateSidebarSummary = options?.updateSidebarSummary ?? true;
+  const previousSummary = state.sidebarThreadSummaryById[threadId];
+  if (!shouldUpdateSidebarSummary && previousSummary !== undefined) {
+    return state;
+  }
+
   const nextThread = getThreadFromState(state, threadId);
   if (!nextThread) {
     return state;
   }
 
-  const shouldUpdateSidebarSummary = options?.updateSidebarSummary ?? true;
-
-  const previousSummary = state.sidebarThreadSummaryById[threadId];
-  const nextSummary =
-    shouldUpdateSidebarSummary || previousSummary === undefined
-      ? buildSidebarThreadSummary(nextThread, previousSummary)
-      : previousSummary;
+  const nextSummary = buildSidebarThreadSummary(nextThread, previousSummary);
 
   if (nextSummary === previousSummary) {
     return state;
@@ -1153,6 +1186,7 @@ function deriveThreadStateSignals(
 ): Pick<
   Thread,
   | "latestUserMessageAt"
+  | "latestHumanMessageAt"
   | "hasPendingApprovals"
   | "hasPendingUserInput"
   | "hasActionableProposedPlan"
@@ -1168,6 +1202,10 @@ function deriveThreadStateSignals(
   );
   return {
     latestUserMessageAt: metadata.latestUserMessageAt,
+    latestHumanMessageAt:
+      thread.latestHumanMessageAt !== undefined
+        ? thread.latestHumanMessageAt
+        : metadata.latestHumanMessageAt,
     hasPendingApprovals:
       actionableInteractions?.some((interaction) => interaction.interactionKind === "approval") ??
       metadata.hasPendingApprovals,
@@ -1182,6 +1220,7 @@ function withDerivedThreadStateSignals(thread: Thread): Thread {
   const nextSignals = deriveThreadStateSignals(thread);
   if (
     thread.latestUserMessageAt === nextSignals.latestUserMessageAt &&
+    thread.latestHumanMessageAt === nextSignals.latestHumanMessageAt &&
     thread.hasPendingApprovals === nextSignals.hasPendingApprovals &&
     thread.hasPendingUserInput === nextSignals.hasPendingUserInput &&
     thread.hasActionableProposedPlan === nextSignals.hasActionableProposedPlan
@@ -1219,6 +1258,16 @@ export function applyThreadUpdate(
   });
 }
 
+function rebuildSidebarSummaries(state: AppState, threadIds: ReadonlySet<ThreadId>) {
+  const previous = state.sidebarThreadSummaryById;
+  const summaries: Record<string, SidebarThreadSummary> = {};
+  for (const id of threadIds) {
+    const thread = getThreadFromState(state, id);
+    if (thread) summaries[id] = buildSidebarThreadSummary(thread, previous[id]);
+  }
+  return recordsShallowEqual(previous, summaries) ? previous : summaries;
+}
+
 export function syncServerShellSnapshot(
   state: AppState,
   snapshot: OrchestrationShellSnapshot,
@@ -1226,8 +1275,7 @@ export function syncServerShellSnapshot(
   if (isStaleSnapshot(state, snapshot.snapshotSequence)) {
     return state;
   }
-  rememberProjectUiState(state.projects);
-  rememberProjectLocalNames(state.projects);
+  rememberProjectState(state.projects);
   const deletedProjectIdsById = state.deletedProjectIdsById ?? {};
   const deletedThreadIdsById = state.deletedThreadIdsById ?? {};
   const snapshotThreads = snapshot.threads.filter(
@@ -1238,17 +1286,19 @@ export function syncServerShellSnapshot(
   const snapshotProjects = snapshot.projects.filter(
     (project) => deletedProjectIdsById[project.id] === undefined,
   );
+  resetStaleRememberedProjectState(
+    new Set(snapshotProjects.map((project) => projectCwdKey(project.workspaceRoot))),
+  );
   const spaces = mapSpaces(snapshot.spaces ?? [], state.spaces ?? []);
   const projects = mapProjects(snapshotProjects, state.projects);
+  rememberProjectState(projects);
   const nextThreadIds = new Set(snapshotThreads.map((thread) => thread.id));
-  // The retains below prune detail slices down to the snapshot's threads; any
-  // resume cursor for a pruned thread must fall with its detail.
   retainThreadDetailResumeCursors(nextThreadIds);
 
   const normalizedState: AppState = {
     ...state,
     threadIds: reuseThreadIdRegistry(state.threadIds, nextThreadIds),
-    ...rebuildThreadShellRecords(state, snapshotThreads),
+    ...rebuildThreadShellRecords(state, snapshotThreads, snapshot.snapshotSequence),
     messageIdsByThreadId: retainThreadScopedRecord(state.messageIdsByThreadId, nextThreadIds),
     messageByThreadId: retainThreadScopedRecord(state.messageByThreadId, nextThreadIds),
     activityIdsByThreadId: retainThreadScopedRecord(state.activityIdsByThreadId, nextThreadIds),
@@ -1264,21 +1314,13 @@ export function syncServerShellSnapshot(
       nextThreadIds,
     ),
     threadDetailSyncById: retainThreadScopedRecord(state.threadDetailSyncById, nextThreadIds),
+    threadDetailRevisionSequenceById: retainThreadScopedRecord(
+      state.threadDetailRevisionSequenceById,
+      nextThreadIds,
+    ),
   };
 
-  const threads = getThreadsFromState(normalizedState);
-  const nextSidebarThreadSummaryById = Object.fromEntries(
-    threads.map((thread) => [
-      thread.id,
-      buildSidebarThreadSummary(thread, state.sidebarThreadSummaryById[thread.id]),
-    ]),
-  ) as Record<string, SidebarThreadSummary>;
-  const sidebarThreadSummaryById = recordsShallowEqual(
-    state.sidebarThreadSummaryById,
-    nextSidebarThreadSummaryById,
-  )
-    ? state.sidebarThreadSummaryById
-    : nextSidebarThreadSummaryById;
+  const sidebarThreadSummaryById = rebuildSidebarSummaries(normalizedState, nextThreadIds);
 
   return retireConfirmedDeletionTombstones(
     {
@@ -1300,17 +1342,22 @@ function syncServerThreadDetailWithOptions(
   thread: ReadModelThread,
   options?: {
     updateSidebarSummary?: boolean;
+    snapshotSequence?: number;
+    replaceHistory?: boolean;
   },
 ): AppState {
   const previousThread = getThreadFromState(state, thread.id);
-  const nextThreadDetail = options
-    ? mergeReadModelThreadDetailWithLiveHotPath(thread, previousThread)
-    : thread;
+  const nextThreadDetail =
+    options && !options.replaceHistory
+      ? mergeReadModelThreadDetailWithLiveHotPath(thread, previousThread, options.snapshotSequence)
+      : thread;
   return writeThreadDetailSyncState(
     commitThreadProjection(
       writeThreadState(
         state,
-        normalizeThreadFromReadModel(nextThreadDetail, previousThread),
+        normalizeThreadFromReadModel(nextThreadDetail, previousThread, options?.snapshotSequence, {
+          restoringSession: !state.threadsHydrated,
+        }),
         previousThread,
       ),
       thread.id,
@@ -1333,14 +1380,38 @@ export function syncServerThreadDetail(state: AppState, thread: ReadModelThread)
   return syncServerThreadDetailWithOptions(state, thread);
 }
 
-export function syncServerThreadDetailHotPath(state: AppState, thread: ReadModelThread): AppState {
+export function syncServerThreadDetailHotPath(
+  state: AppState,
+  thread: ReadModelThread,
+  snapshotSequence?: number,
+  historyRevisionSequence?: number,
+): AppState {
   if (
     state.deletedProjectIdsById?.[thread.projectId] !== undefined ||
     state.deletedThreadIdsById?.[thread.id] !== undefined
   ) {
     return removeThreadState(state, thread.id);
   }
-  return syncServerThreadDetailWithOptions(state, thread, { updateSidebarSummary: false });
+  const previousRevision = state.threadDetailRevisionSequenceById?.[thread.id];
+  const next = syncServerThreadDetailWithOptions(state, thread, {
+    updateSidebarSummary: false,
+    // Streaming text can be ahead of a normal projection, but a newly observed rollback must not revive messages the server removed.
+    replaceHistory:
+      previousRevision !== undefined &&
+      historyRevisionSequence !== undefined &&
+      historyRevisionSequence !== previousRevision,
+    ...(snapshotSequence !== undefined ? { snapshotSequence } : {}),
+  });
+  if (historyRevisionSequence === undefined || historyRevisionSequence === previousRevision) {
+    return next;
+  }
+  return {
+    ...next,
+    threadDetailRevisionSequenceById: {
+      ...next.threadDetailRevisionSequenceById,
+      [thread.id]: historyRevisionSequence,
+    },
+  };
 }
 
 export function applyShellEvent(state: AppState, event: OrchestrationShellStreamEvent): AppState {
@@ -1364,12 +1435,16 @@ export function applyShellEvent(state: AppState, event: OrchestrationShellStream
       }
       const nextState = writeThreadShellProjection(
         state,
-        normalizeThreadShellSnapshot(event.thread, getThreadFromState(state, event.thread.id)),
+        normalizeThreadShellSnapshot(
+          event.thread,
+          getThreadFromState(state, event.thread.id),
+          event.sequence,
+          { restoringSession: !state.threadsHydrated },
+        ),
       );
       return commitThreadProjection(nextState, event.thread.id);
     }
     case "thread-removed":
-      // Shell removals can be retryable draft rollbacks; explicit delete reconciliation owns tombstones.
       return removeThreadState(state, event.threadId);
   }
 }
@@ -1378,12 +1453,9 @@ export function syncServerReadModel(state: AppState, readModel: OrchestrationRea
   if (isStaleSnapshot(state, readModel.snapshotSequence)) {
     return state;
   }
-  rememberProjectUiState(state.projects);
-  rememberProjectLocalNames(state.projects);
+  rememberProjectState(state.projects);
   const deletedProjectIdsById = state.deletedProjectIdsById ?? {};
   const deletedThreadIdsById = state.deletedThreadIdsById ?? {};
-  // Ids the server still reports as live at this snapshot sequence; anything else is either
-  // absent or server-side soft-deleted, which is what lets a tombstone retire safely.
   const livePresentThreadIds = new Set<string>(
     readModel.threads.filter((thread) => thread.deletedAt === null).map((thread) => thread.id),
   );
@@ -1394,12 +1466,14 @@ export function syncServerReadModel(state: AppState, readModel: OrchestrationRea
     (readModel.spaces ?? []).filter((space) => space.deletedAt === null),
     state.spaces ?? [],
   );
-  const projects = mapProjects(
-    readModel.projects.filter(
-      (project) => project.deletedAt === null && deletedProjectIdsById[project.id] === undefined,
-    ),
-    state.projects,
+  const liveProjects = readModel.projects.filter(
+    (project) => project.deletedAt === null && deletedProjectIdsById[project.id] === undefined,
   );
+  resetStaleRememberedProjectState(
+    new Set(liveProjects.map((project) => projectCwdKey(project.workspaceRoot))),
+  );
+  const projects = mapProjects(liveProjects, state.projects);
+  rememberProjectState(projects);
   const nextThreads = readModel.threads
     .filter(
       (thread) =>
@@ -1409,14 +1483,21 @@ export function syncServerReadModel(state: AppState, readModel: OrchestrationRea
     )
     .map((thread) => {
       const existing = getThreadFromState(state, thread.id);
-      return normalizeThreadFromReadModel(thread, existing);
+      return normalizeThreadFromReadModel(
+        thread,
+        existing,
+        thread.claudeCacheReview != null ||
+          existing?.claudeCacheReviewSequence !== undefined ||
+          thread.snoozedUntil != null ||
+          thread.snoozeReminderAt != null ||
+          existing?.snoozeSequence !== undefined
+          ? readModel.snapshotSequence
+          : undefined,
+        { restoringSession: true },
+      );
     });
   const nextThreadIds = new Set(nextThreads.map((thread) => thread.id));
-  // This full resync (including the "Repair local state" action) replaces
-  // every thread's detail wholesale: pruned threads lose their detail, and a
-  // surviving thread's cursor would vouch for history the replacement does not
-  // contain. No cursor survives — the next subscribe takes a snapshot and
-  // re-establishes one that matches what is actually cached.
+  // A full resync replaces every thread's detail, so no cursor may survive; the next subscribe takes a snapshot and re-establishes one.
   resetThreadDetailResumeCursors();
   let normalizedState: AppState = {
     ...state,
@@ -1439,30 +1520,21 @@ export function syncServerReadModel(state: AppState, readModel: OrchestrationRea
       nextThreadIds,
     ),
     threadDetailSyncById: retainThreadScopedRecord(state.threadDetailSyncById, nextThreadIds),
+    threadDetailRevisionSequenceById: retainThreadScopedRecord(
+      state.threadDetailRevisionSequenceById,
+      nextThreadIds,
+    ),
   };
+  const batchBase = normalizedState;
   for (const thread of nextThreads) {
-    // Read-model threads carry full detail (messages, activities), so they are synced by definition.
-    // The previous thread is a cache hit here (it was already materialized above) and lets the
-    // slice writer reuse untouched ids/records instead of rebuilding them.
     normalizedState = writeThreadDetailSyncState(
-      writeThreadState(normalizedState, thread, getThreadFromState(state, thread.id)),
+      writeThreadState(normalizedState, thread, getThreadFromState(state, thread.id), batchBase),
       thread.id,
       "synced",
+      batchBase,
     );
   }
-  const threads = getThreadsFromState(normalizedState);
-  const nextSidebarThreadSummaryById = Object.fromEntries(
-    threads.map((thread) => [
-      thread.id,
-      buildSidebarThreadSummary(thread, state.sidebarThreadSummaryById[thread.id]),
-    ]),
-  ) as Record<string, SidebarThreadSummary>;
-  const sidebarThreadSummaryById = recordsShallowEqual(
-    state.sidebarThreadSummaryById,
-    nextSidebarThreadSummaryById,
-  )
-    ? state.sidebarThreadSummaryById
-    : nextSidebarThreadSummaryById;
+  const sidebarThreadSummaryById = rebuildSidebarSummaries(normalizedState, nextThreadIds);
   if (
     spaces === state.spaces &&
     projects === state.projects &&
@@ -1480,12 +1552,10 @@ export function syncServerReadModel(state: AppState, readModel: OrchestrationRea
     normalizedState.turnDiffIdsByThreadId === state.turnDiffIdsByThreadId &&
     normalizedState.turnDiffSummaryByThreadId === state.turnDiffSummaryByThreadId &&
     normalizedState.threadDetailSyncById === state.threadDetailSyncById &&
+    normalizedState.threadDetailRevisionSequenceById === state.threadDetailRevisionSequenceById &&
     state.threadsHydrated
   ) {
-    // Nothing to merge, but the snapshot is still authoritative at its own sequence. Recording it
-    // keeps `shellSnapshotSequence` honest, which is what later optimistic deletes derive their
-    // tombstone lower bound from — otherwise a tombstone created after this point could be retired
-    // by a snapshot that predates the deletion.
+    // Record the snapshot's sequence even with nothing to merge, so later optimistic deletes derive an honest tombstone lower bound.
     const advanced =
       readModel.snapshotSequence > (state.shellSnapshotSequence ?? 0)
         ? { ...state, shellSnapshotSequence: readModel.snapshotSequence }

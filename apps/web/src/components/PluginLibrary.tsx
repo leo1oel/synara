@@ -1,8 +1,4 @@
-// FILE: PluginLibrary.tsx
-// Purpose: Hosts the plugin and skill browser surfaced from provider discovery APIs.
-// Layer: Route-level screen
-// Exports: PluginLibrary
-
+import { COARSE_HIT_AREA_CLASS_NAME, FOCUS_RING_CLASS_NAME } from "~/touchTargetStyles";
 import {
   PROVIDER_DISPLAY_NAMES,
   type ProviderKind,
@@ -11,22 +7,13 @@ import {
 } from "@synara/contracts";
 import { useQuery } from "@tanstack/react-query";
 import React, { useMemo, type ReactNode, useDeferredValue, useState } from "react";
-import type { IconType } from "react-icons";
-import {
-  SiCanva,
-  SiFigma,
-  SiGithub,
-  SiGmail,
-  SiGooglecalendar,
-  SiGoogledrive,
-  SiHuggingface,
-  SiLinear,
-  SiNotion,
-  SiSlack,
-  SiStripe,
-  SiVercel,
-} from "react-icons/si";
 import { PROVIDER_ICON_COMPONENT_BY_PROVIDER } from "./ProviderIcon";
+import {
+  type BrandArtwork,
+  KNOWN_BRAND_ARTWORK,
+  normalizeBrandKey,
+  readableBrandColor,
+} from "~/lib/brandIcons";
 import { useStore } from "~/store";
 import { DEFAULT_PROVIDER_ORDER } from "~/providerOrdering";
 import {
@@ -47,16 +34,10 @@ import {
 } from "~/lib/providerDiscoveryReactQuery";
 import { serverConfigQueryOptions } from "~/lib/serverReactQuery";
 import { useFocusedChatContext } from "~/focusedChatContext";
-import {
-  CheckIcon,
-  CircleAlertIcon,
-  HammerIcon,
-  ListChecksIcon,
-  PluginIcon,
-  SearchIcon,
-} from "~/lib/icons";
+import { CheckIcon, CircleAlertIcon, HammerIcon, ListChecksIcon, PluginIcon } from "~/lib/icons";
 import { cn } from "~/lib/utils";
-import { InputGroup, InputGroupAddon, InputGroupInput, InputGroupText } from "./ui/input-group";
+import { CHAT_BACKGROUND_CLASS_NAME } from "./chat/composerPickerStyles";
+import { SearchInput } from "./ui/search-input";
 import { SidebarInset } from "./ui/sidebar";
 import { SidebarHeaderNavigationControls } from "./SidebarHeaderNavigationControls";
 import {
@@ -64,8 +45,7 @@ import {
   useDesktopTopBarWindowControlsGutterClassName,
 } from "~/hooks/useDesktopTopBarGutter";
 import { Skeleton } from "./ui/skeleton";
-
-// ── Types ──────────────────────────────────────────────────────────────────
+import { useTranslation, t } from "~/i18n";
 
 type DiscoveryTab = "plugins" | "skills";
 type ProviderCapabilities = { plugins: boolean; skills: boolean };
@@ -75,33 +55,11 @@ type PluginEntry = {
   plugin: ProviderPluginDescriptor;
   isFeatured: boolean;
 };
-type PluginBrandArtwork = {
-  color: string;
-  icon: IconType;
-};
-
-// ── Constants ──────────────────────────────────────────────────────────────
 
 const PROVIDER_ICON: Record<ProviderKind, React.FC<React.SVGProps<SVGSVGElement>>> = {
   ...PROVIDER_ICON_COMPONENT_BY_PROVIDER,
   codex: HammerIcon,
 };
-const KNOWN_PLUGIN_BRANDS: Record<string, PluginBrandArtwork> = {
-  canva: { icon: SiCanva, color: "#00C4CC" },
-  figma: { icon: SiFigma, color: "#F24E1E" },
-  github: { icon: SiGithub, color: "#181717" },
-  gmail: { icon: SiGmail, color: "#EA4335" },
-  googlecalendar: { icon: SiGooglecalendar, color: "#4285F4" },
-  googledrive: { icon: SiGoogledrive, color: "#0F9D58" },
-  huggingface: { icon: SiHuggingface, color: "#FF9D00" },
-  linear: { icon: SiLinear, color: "#5E6AD2" },
-  notion: { icon: SiNotion, color: "#111111" },
-  slack: { icon: SiSlack, color: "#4A154B" },
-  stripe: { icon: SiStripe, color: "#635BFF" },
-  vercel: { icon: SiVercel, color: "#111111" },
-};
-
-// ── Utilities ──────────────────────────────────────────────────────────────
 
 function pluginEntryKey(entry: Pick<PluginEntry, "marketplacePath" | "plugin">): string {
   return `${entry.marketplacePath}::${entry.plugin.name}`;
@@ -109,25 +67,18 @@ function pluginEntryKey(entry: Pick<PluginEntry, "marketplacePath" | "plugin">):
 
 function sectionTitle(value: string): string {
   const n = value.trim();
-  return n.length === 0 ? "Unknown" : n;
+  return n.length === 0 ? t("common:common_unknown") : n;
 }
 
 function resolvePluginAccent(plugin: ProviderPluginDescriptor): string | undefined {
   return plugin.interface?.brandColor?.trim() || undefined;
 }
 
-function normalizeBrandKey(value: string | undefined): string {
-  return (value ?? "")
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, "");
-}
-
 function resolvePluginLogo(plugin: ProviderPluginDescriptor): string | undefined {
   return plugin.interface?.logo?.trim() || undefined;
 }
 
-function resolvePluginBrand(plugin: ProviderPluginDescriptor): PluginBrandArtwork | undefined {
+function resolvePluginBrand(plugin: ProviderPluginDescriptor): BrandArtwork | undefined {
   const candidates = [
     plugin.interface?.composerIcon,
     plugin.interface?.displayName,
@@ -136,14 +87,13 @@ function resolvePluginBrand(plugin: ProviderPluginDescriptor): PluginBrandArtwor
 
   for (const candidate of candidates) {
     if (!candidate) continue;
-    const knownBrand = KNOWN_PLUGIN_BRANDS[candidate];
+    const knownBrand = KNOWN_BRAND_ARTWORK[candidate];
     if (knownBrand) return knownBrand;
   }
 
   return undefined;
 }
 
-/** Stable hue 0–359 from a string, for consistent per-item icon colors. */
 function nameToHue(name: string): number {
   let h = 0;
   for (let i = 0; i < name.length; i++) {
@@ -151,8 +101,6 @@ function nameToHue(name: string): number {
   }
   return Math.abs(h) % 360;
 }
-
-// ── Icon glyphs ────────────────────────────────────────────────────────────
 
 function PluginGlyph({ plugin }: { plugin: ProviderPluginDescriptor }) {
   const accent = resolvePluginAccent(plugin);
@@ -170,11 +118,10 @@ function PluginGlyph({ plugin }: { plugin: ProviderPluginDescriptor }) {
         boxShadow: `0 0 0 0.5px hsl(${hue} 40% 30% / 0.35)`,
       };
 
-  // Prefer metadata-provided artwork so marketplace plugins keep their own branding.
   if (logo && !logoFailed) {
     return (
       <span
-        className="inline-flex size-11 shrink-0 items-center justify-center rounded-[14px] border border-border/60 bg-background"
+        className="inline-flex size-11 shrink-0 items-center justify-center rounded-[14px] border border-border bg-background"
         style={accent ? { boxShadow: `0 0 0 0.5px ${accent}25` } : undefined}
       >
         <img
@@ -192,10 +139,13 @@ function PluginGlyph({ plugin }: { plugin: ProviderPluginDescriptor }) {
     const BrandIcon = brand.icon;
     return (
       <span
-        className="inline-flex size-11 shrink-0 items-center justify-center rounded-[14px] border border-border/60 bg-background"
+        className="inline-flex size-11 shrink-0 items-center justify-center rounded-[14px] border border-border bg-background"
         style={accent ? { boxShadow: `0 0 0 0.5px ${accent}25` } : undefined}
       >
-        <BrandIcon className="size-5" style={{ color: brand.color }} />
+        <BrandIcon
+          className="size-5"
+          style={{ color: readableBrandColor(brand.color) ?? "var(--foreground)" }}
+        />
       </span>
     );
   }
@@ -225,8 +175,6 @@ function SkillGlyph({ skill }: { skill: ProviderSkillDescriptor }) {
   );
 }
 
-// ── UI controls ────────────────────────────────────────────────────────────
-
 function TabButton({
   label,
   active,
@@ -240,10 +188,12 @@ function TabButton({
     <button
       type="button"
       className={cn(
-        "inline-flex h-10 items-center border-b-2 px-1 text-[13px] font-medium transition-colors",
+        "inline-flex h-10 items-center rounded-t-sm border-b-2 px-1 text-ui-lg font-medium transition-colors",
+        FOCUS_RING_CLASS_NAME,
+        COARSE_HIT_AREA_CLASS_NAME,
         active
           ? "border-foreground text-foreground"
-          : "border-transparent text-muted-foreground hover:text-foreground/80",
+          : "border-transparent text-muted-foreground hover:text-muted-foreground",
       )}
       aria-pressed={active}
       onClick={onClick}
@@ -271,7 +221,9 @@ function ProviderToggleButton({
     <button
       type="button"
       className={cn(
-        "inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium transition-colors",
+        "inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-ui font-medium transition-colors",
+        FOCUS_RING_CLASS_NAME,
+        COARSE_HIT_AREA_CLASS_NAME,
         active
           ? "bg-[var(--color-text-foreground)] text-[var(--color-background-surface)] shadow-xs"
           : "text-muted-foreground hover:bg-[var(--sidebar-accent)] hover:text-foreground",
@@ -289,10 +241,10 @@ function ProviderToggleButton({
 
 function EmptyPanel({ title, description }: { title: string; description: string }) {
   return (
-    <div className="flex min-h-40 items-center justify-center rounded-xl border border-dashed border-border/60 bg-background/40 px-5 py-6 text-center">
+    <div className="flex min-h-40 items-center justify-center rounded-xl border border-dashed border-border bg-background/40 px-5 py-6 text-center">
       <div className="max-w-sm space-y-1">
-        <p className="text-sm font-medium text-foreground">{title}</p>
-        <p className="text-xs text-muted-foreground">{description}</p>
+        <p className="text-ui-lg leading-snug font-medium text-foreground">{title}</p>
+        <p className="text-ui leading-snug text-muted-foreground">{description}</p>
       </div>
     </div>
   );
@@ -300,7 +252,7 @@ function EmptyPanel({ title, description }: { title: string; description: string
 
 function InlineWarning({ children }: { children: ReactNode }) {
   return (
-    <div className="flex items-start gap-2 rounded-xl border border-amber-500/20 bg-amber-500/6 px-3 py-2.5 text-xs text-muted-foreground">
+    <div className="flex items-start gap-2 rounded-xl border border-amber-500/20 bg-amber-500/6 px-3 py-2.5 text-ui leading-snug text-muted-foreground">
       <CircleAlertIcon className="mt-0.5 size-3.5 shrink-0 text-amber-500" />
       <div>{children}</div>
     </div>
@@ -310,13 +262,11 @@ function InlineWarning({ children }: { children: ReactNode }) {
 function InstalledStatus({ installed }: { installed: boolean }) {
   if (!installed) return null;
   return (
-    <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg border border-border/40 text-muted-foreground/60">
+    <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg border border-[color:var(--color-border-light)] text-[var(--color-text-foreground-tertiary)]">
       <CheckIcon className="size-3.5" />
     </span>
   );
 }
-
-// ── Grid items ─────────────────────────────────────────────────────────────
 
 function PluginGridItem({ entry }: { entry: PluginEntry }) {
   const description =
@@ -328,10 +278,10 @@ function PluginGridItem({ entry }: { entry: PluginEntry }) {
     <div className="flex items-center gap-3 rounded-xl px-3 py-3 transition-colors hover:bg-[var(--sidebar-accent)]">
       <PluginGlyph plugin={entry.plugin} />
       <div className="min-w-0 flex-1">
-        <p className="text-[13px] font-semibold leading-snug text-foreground">
+        <p className="text-ui-lg font-semibold leading-snug text-foreground">
           {entry.plugin.interface?.displayName ?? entry.plugin.name}
         </p>
-        <p className="mt-0.5 truncate text-[12px] text-muted-foreground">{description}</p>
+        <p className="mt-0.5 truncate text-ui text-muted-foreground">{description}</p>
       </div>
       <InstalledStatus installed={isInstalledProviderPlugin(entry.plugin)} />
     </div>
@@ -339,17 +289,19 @@ function PluginGridItem({ entry }: { entry: PluginEntry }) {
 }
 
 function SkillGridItem({ skill }: { skill: ProviderSkillDescriptor }) {
+  const { t } = useTranslation();
+
   const description =
-    skill.interface?.shortDescription ?? skill.description ?? "No description available.";
+    skill.interface?.shortDescription ?? skill.description ?? t("common:noDescriptionAvailable");
 
   return (
     <div className="flex items-center gap-3 rounded-xl px-3 py-3 transition-colors hover:bg-[var(--sidebar-accent)]">
       <SkillGlyph skill={skill} />
       <div className="min-w-0 flex-1">
-        <p className="text-[13px] font-semibold leading-snug text-foreground">
+        <p className="text-ui-lg font-semibold leading-snug text-foreground">
           {skill.interface?.displayName ?? skill.name}
         </p>
-        <p className="mt-0.5 truncate text-[12px] text-muted-foreground">{description}</p>
+        <p className="mt-0.5 truncate text-ui text-muted-foreground">{description}</p>
       </div>
       <InstalledStatus installed={skill.enabled} />
     </div>
@@ -360,9 +312,13 @@ function SectionHeader({ title }: { title: string }) {
   return <h2 className="px-3 pb-1 pt-2 text-[15px] font-semibold text-foreground">{title}</h2>;
 }
 
-// ── Main component ─────────────────────────────────────────────────────────
+export function PluginLibrary(props?: {
+  readonly cwd?: string | null;
+  readonly embedded?: boolean;
+}) {
+  const { t } = useTranslation();
 
-export function PluginLibrary() {
+  const embedded = props?.embedded ?? false;
   const desktopTopBarTrafficLightGutterClassName = useDesktopTopBarTrafficLightGutterClassName();
   const desktopTopBarWindowControlsGutterClassName =
     useDesktopTopBarWindowControlsGutterClassName();
@@ -384,6 +340,8 @@ export function PluginLibrary() {
   const providerThreadId = focusedThreadId;
 
   const serverConfigQuery = useQuery(serverConfigQueryOptions());
+  // Lattice has no provider enablement gate, so every provider stays eligible.
+  const enabledProviderOrder = DEFAULT_PROVIDER_ORDER;
   const codexCapabilitiesQuery = useQuery(providerComposerCapabilitiesQueryOptions("codex"));
   const claudeCapabilitiesQuery = useQuery(providerComposerCapabilitiesQueryOptions("claudeAgent"));
   const cursorCapabilitiesQuery = useQuery(providerComposerCapabilitiesQueryOptions("cursor"));
@@ -392,9 +350,10 @@ export function PluginLibrary() {
   );
   const grokCapabilitiesQuery = useQuery(providerComposerCapabilitiesQueryOptions("grok"));
   const droidCapabilitiesQuery = useQuery(providerComposerCapabilitiesQueryOptions("droid"));
-  const kiloCapabilitiesQuery = useQuery(providerComposerCapabilitiesQueryOptions("kilo"));
   const openCodeCapabilitiesQuery = useQuery(providerComposerCapabilitiesQueryOptions("opencode"));
   const piCapabilitiesQuery = useQuery(providerComposerCapabilitiesQueryOptions("pi"));
+  const devinCapabilitiesQuery = useQuery(providerComposerCapabilitiesQueryOptions("devin"));
+  const ompCapabilitiesQuery = useQuery(providerComposerCapabilitiesQueryOptions("omp"));
 
   const providerCapabilities: Record<ProviderKind, ProviderCapabilities> = {
     codex: {
@@ -409,6 +368,10 @@ export function PluginLibrary() {
       plugins: supportsPluginDiscovery(cursorCapabilitiesQuery.data),
       skills: supportsSkillDiscovery(cursorCapabilitiesQuery.data),
     },
+    devin: {
+      plugins: supportsPluginDiscovery(devinCapabilitiesQuery.data),
+      skills: supportsSkillDiscovery(devinCapabilitiesQuery.data),
+    },
     antigravity: {
       plugins: supportsPluginDiscovery(antigravityCapabilitiesQuery.data),
       skills: supportsSkillDiscovery(antigravityCapabilitiesQuery.data),
@@ -421,10 +384,6 @@ export function PluginLibrary() {
       plugins: supportsPluginDiscovery(droidCapabilitiesQuery.data),
       skills: supportsSkillDiscovery(droidCapabilitiesQuery.data),
     },
-    kilo: {
-      plugins: supportsPluginDiscovery(kiloCapabilitiesQuery.data),
-      skills: supportsSkillDiscovery(kiloCapabilitiesQuery.data),
-    },
     opencode: {
       plugins: supportsPluginDiscovery(openCodeCapabilitiesQuery.data),
       skills: supportsSkillDiscovery(openCodeCapabilitiesQuery.data),
@@ -433,35 +392,41 @@ export function PluginLibrary() {
       plugins: supportsPluginDiscovery(piCapabilitiesQuery.data),
       skills: supportsSkillDiscovery(piCapabilitiesQuery.data),
     },
+    omp: {
+      plugins: supportsPluginDiscovery(ompCapabilitiesQuery.data),
+      skills: supportsSkillDiscovery(ompCapabilitiesQuery.data),
+    },
   };
 
-  // Auto-fallback: when the current tab/provider combo is unsupported, render
-  // the first capable provider. Derived (not synced into state) so switching
-  // tabs never renders an unsupported frame, and the user's own selection
-  // resurfaces if its provider becomes capable again.
   const supportsSelectedTab =
     selectedTab === "plugins"
       ? providerCapabilities[selectedProvider].plugins
       : providerCapabilities[selectedProvider].skills;
   const providerFallbackOrder =
     selectedTab === "plugins"
-      ? DEFAULT_PROVIDER_ORDER
-      : [preferredProvider, ...DEFAULT_PROVIDER_ORDER.filter((p) => p !== preferredProvider)];
+      ? enabledProviderOrder
+      : [preferredProvider, ...enabledProviderOrder.filter((p) => p !== preferredProvider)];
   const effectiveProvider = supportsSelectedTab
     ? selectedProvider
     : (providerFallbackOrder.find((provider) =>
         selectedTab === "plugins"
           ? providerCapabilities[provider].plugins
           : providerCapabilities[provider].skills,
-      ) ?? selectedProvider);
+      ) ??
+      providerFallbackOrder[0] ??
+      selectedProvider);
 
-  const discoveryCwd = resolveProviderDiscoveryCwd({
-    activeThreadWorktreePath: activeThread?.worktreePath ?? null,
-    activeProjectCwd: activeProject?.cwd ?? null,
-    serverCwd: serverConfigQuery.data?.cwd ?? null,
-  });
+  const discoveryCwd = embedded
+    ? (props?.cwd?.trim() ?? "") || null
+    : resolveProviderDiscoveryCwd({
+        activeThreadWorktreePath: activeThread?.worktreePath ?? null,
+        activeProjectCwd: activeProject?.cwd ?? null,
+        serverCwd: serverConfigQuery.data?.cwd ?? null,
+      });
 
-  const providerLabel = PROVIDER_DISPLAY_NAMES[effectiveProvider];
+  const providerLabel = enabledProviderOrder.includes(effectiveProvider)
+    ? PROVIDER_DISPLAY_NAMES[effectiveProvider]
+    : null;
   const canListPlugins = providerCapabilities[effectiveProvider].plugins;
   const canListSkills = providerCapabilities[effectiveProvider].skills;
 
@@ -529,12 +494,200 @@ export function PluginLibrary() {
     ? rankProviderDiscoveryItems(discoveredSkills, skillSearchQuery, buildSkillSearchFields)
     : discoveredSkills;
 
-  // ── Render ───────────────────────────────────────────────────────────────
+  const tabsAndProviderPicker = (
+    <>
+      <div className="flex items-end gap-3">
+        <TabButton
+          label={t("common:plugin_pluginsTab")}
+          active={selectedTab === "plugins"}
+          onClick={() => setSelectedTab("plugins")}
+        />
+        <TabButton
+          label={t("common:plugin_skillsSection")}
+          active={selectedTab === "skills"}
+          onClick={() => setSelectedTab("skills")}
+        />
+      </div>
+      <div className="flex-1" />
+      <div className="-my-2 min-w-0 overflow-x-auto py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        <div className="inline-flex rounded-full border border-border bg-background/60 p-0.5">
+          {enabledProviderOrder.map((provider) => {
+            const capabilities = providerCapabilities[provider];
+            const label = PROVIDER_DISPLAY_NAMES[provider];
+            return (
+              <ProviderToggleButton
+                key={provider}
+                label={label}
+                provider={provider}
+                active={effectiveProvider === provider}
+                disabled={!capabilities.plugins && !capabilities.skills}
+                onClick={() => {
+                  setSelectedProvider(provider);
+                  if (selectedTab === "plugins" && !capabilities.plugins && capabilities.skills) {
+                    setSelectedTab("skills");
+                  }
+                  if (selectedTab === "skills" && !capabilities.skills && capabilities.plugins) {
+                    setSelectedTab("plugins");
+                  }
+                }}
+              />
+            );
+          })}
+        </div>
+      </div>
+    </>
+  );
 
-  return (
-    <SidebarInset className="h-dvh min-h-0 overflow-hidden isolate">
+  const body = (
+    <div className={embedded ? undefined : "min-h-0 flex-1 overflow-y-auto"}>
+      {!embedded ? (
+        <div className="px-6 py-10 text-center">
+          <h1 className="text-[28px] font-semibold text-foreground">
+            {providerLabel
+              ? t("common:makeWorkYourWay", { value0: providerLabel })
+              : t("common:pluginsAndSkills")}
+          </h1>
+        </div>
+      ) : null}
+
+      <div className="mx-auto max-w-2xl px-6 pb-6">
+        <SearchInput
+          disabled={enabledProviderOrder.length === 0}
+          value={selectedTab === "plugins" ? pluginSearch : skillSearch}
+          onChange={(e) => {
+            if (selectedTab === "plugins") setPluginSearch(e.target.value);
+            else setSkillSearch(e.target.value);
+          }}
+          placeholder={
+            selectedTab === "plugins" ? t("common:searchPlugins") : t("common:searchSkills")
+          }
+          aria-label={
+            selectedTab === "plugins" ? t("common:searchPlugins") : t("common:searchSkills")
+          }
+        />
+      </div>
+
+      {((!discoveryCwd && selectedTab === "skills") ||
+        (selectedTab === "plugins" && !!pluginsQuery.data?.remoteSyncError) ||
+        (selectedTab === "plugins" &&
+          (pluginsQuery.data?.marketplaceLoadErrors.length ?? 0) > 0)) && (
+        <div className="mx-auto max-w-2xl space-y-1.5 px-6 pb-4">
+          {!discoveryCwd && selectedTab === "skills" ? (
+            <InlineWarning>{t("common:skillsNeedAWorkspacePathOpenAProjectOr")}</InlineWarning>
+          ) : null}
+          {selectedTab === "plugins" && pluginsQuery.data?.remoteSyncError ? (
+            <InlineWarning>{pluginsQuery.data.remoteSyncError}</InlineWarning>
+          ) : null}
+          {selectedTab === "plugins" &&
+          (pluginsQuery.data?.marketplaceLoadErrors.length ?? 0) > 0 ? (
+            <InlineWarning>
+              {pluginsQuery.data?.marketplaceLoadErrors
+                .map((err) => `${sectionTitle(err.marketplacePath)}: ${err.message}`)
+                .join(" • ")}
+            </InlineWarning>
+          ) : null}
+        </div>
+      )}
+
+      <div className="px-3 pb-10 sm:px-5">
+        {selectedTab === "plugins" ? (
+          <>
+            {!canListPlugins ? (
+              <div className="mx-auto max-w-2xl">
+                <EmptyPanel
+                  title={
+                    providerLabel
+                      ? t("common:pluginsUnavailableFor", { value0: providerLabel })
+                      : t("common:noEnabledProviders")
+                  }
+                  description={
+                    providerLabel
+                      ? t("common:thisProviderDoesNotExposePluginDiscovery")
+                      : t("common:enableAProviderInSettingsProvidersToBrowsePlugins")
+                  }
+                />
+              </div>
+            ) : pluginsQuery.isLoading && pluginEntries.length === 0 ? (
+              <div className="space-y-1">
+                {["1", "2", "3", "4", "5", "6"].map((k) => (
+                  <Skeleton key={k} className="h-[68px] w-full rounded-xl" />
+                ))}
+              </div>
+            ) : filteredPluginEntries.length === 0 ? (
+              <EmptyPanel
+                title={t("common:noInstalledPluginsFound")}
+                description={t("common:thisViewOnlyShowsPluginsAlreadyAvailableInYour")}
+              />
+            ) : (
+              <div className="space-y-6">
+                {marketplaceSections.map((section) => (
+                  <div key={section.key}>
+                    <SectionHeader title={section.title} />
+                    <div className="grid grid-cols-1 sm:grid-cols-2">
+                      {section.entries.map((entry) => (
+                        <PluginGridItem key={pluginEntryKey(entry)} entry={entry} />
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+            {!canListSkills ? (
+              <div className="mx-auto max-w-2xl">
+                <EmptyPanel
+                  title={
+                    providerLabel
+                      ? t("common:skillsUnavailableFor", { value0: providerLabel })
+                      : t("common:noEnabledProviders")
+                  }
+                  description={
+                    providerLabel
+                      ? t("common:thisProviderDoesNotExposeSkillDiscovery")
+                      : t("common:enableAProviderInSettingsProvidersToBrowsePlugins")
+                  }
+                />
+              </div>
+            ) : skillsQuery.isLoading && discoveredSkills.length === 0 ? (
+              <div className="space-y-1">
+                {["1", "2", "3", "4", "5", "6"].map((k) => (
+                  <Skeleton key={k} className="h-[68px] w-full rounded-xl" />
+                ))}
+              </div>
+            ) : filteredSkills.length === 0 ? (
+              <EmptyPanel
+                title={t("common:plugin_noSkillsFound")}
+                description={t("common:noSkillsMatchThisSearch")}
+              />
+            ) : (
+              <div>
+                <SectionHeader title={t("common:plugin_skillsSection")} />
+                <div className="grid grid-cols-1 sm:grid-cols-2">
+                  {filteredSkills.map((skill) => (
+                    <SkillGridItem key={skill.path} skill={skill} />
+                  ))}
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+
+  return embedded ? (
+    <div className="flex flex-col">
+      <div className="flex flex-wrap items-center gap-3 pb-2">{tabsAndProviderPicker}</div>
+      {body}
+    </div>
+  ) : (
+    <SidebarInset
+      className="h-dvh min-h-0 overflow-hidden isolate"
+      surfaceClassName={CHAT_BACKGROUND_CLASS_NAME}
+    >
       <div className="flex h-full flex-col">
-        {/* ── Top nav ───────────────────────────────────────────────────── */}
         <div
           className={cn(
             "drag-region flex shrink-0 items-center gap-3 border-b border-border px-4 sm:px-6",
@@ -542,168 +695,10 @@ export function PluginLibrary() {
             desktopTopBarWindowControlsGutterClassName,
           )}
         >
-          <SidebarHeaderNavigationControls />
-          <div className="flex items-end gap-3">
-            <TabButton
-              label="Plugins"
-              active={selectedTab === "plugins"}
-              onClick={() => setSelectedTab("plugins")}
-            />
-            <TabButton
-              label="Skills"
-              active={selectedTab === "skills"}
-              onClick={() => setSelectedTab("skills")}
-            />
-          </div>
-          <div className="flex-1" />
-          <div className="inline-flex rounded-full border border-border/60 bg-background/60 p-0.5">
-            {DEFAULT_PROVIDER_ORDER.map((provider) => {
-              const capabilities = providerCapabilities[provider];
-              const label = PROVIDER_DISPLAY_NAMES[provider];
-              return (
-                <ProviderToggleButton
-                  key={provider}
-                  label={label}
-                  provider={provider}
-                  active={effectiveProvider === provider}
-                  disabled={!capabilities.plugins && !capabilities.skills}
-                  onClick={() => {
-                    setSelectedProvider(provider);
-                    if (selectedTab === "plugins" && !capabilities.plugins && capabilities.skills) {
-                      setSelectedTab("skills");
-                    }
-                    if (selectedTab === "skills" && !capabilities.skills && capabilities.plugins) {
-                      setSelectedTab("plugins");
-                    }
-                  }}
-                />
-              );
-            })}
-          </div>
+          <SidebarHeaderNavigationControls collapsedGapClassName="-me-3" />
+          {tabsAndProviderPicker}
         </div>
-
-        {/* ── Scrollable body ───────────────────────────────────────────── */}
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          {/* Hero */}
-          <div className="px-6 py-10 text-center">
-            <h1 className="text-[28px] font-semibold text-foreground">
-              Make {providerLabel} work your way
-            </h1>
-          </div>
-
-          {/* Search */}
-          <div className="mx-auto max-w-2xl px-6 pb-6">
-            <InputGroup className="rounded-xl bg-background/70 shadow-xs">
-              <InputGroupAddon>
-                <InputGroupText>
-                  <SearchIcon className="size-4 text-muted-foreground/60" />
-                </InputGroupText>
-              </InputGroupAddon>
-              <InputGroupInput
-                value={selectedTab === "plugins" ? pluginSearch : skillSearch}
-                onChange={(e) => {
-                  if (selectedTab === "plugins") setPluginSearch(e.target.value);
-                  else setSkillSearch(e.target.value);
-                }}
-                placeholder={selectedTab === "plugins" ? "Search plugins" : "Search skills"}
-                className="text-sm"
-              />
-            </InputGroup>
-          </div>
-
-          {/* Warnings */}
-          {((!discoveryCwd && selectedTab === "skills") ||
-            (selectedTab === "plugins" && !!pluginsQuery.data?.remoteSyncError) ||
-            (selectedTab === "plugins" &&
-              (pluginsQuery.data?.marketplaceLoadErrors.length ?? 0) > 0)) && (
-            <div className="mx-auto max-w-2xl space-y-1.5 px-6 pb-4">
-              {!discoveryCwd && selectedTab === "skills" ? (
-                <InlineWarning>
-                  Skills need a workspace path. Open a project or thread first.
-                </InlineWarning>
-              ) : null}
-              {selectedTab === "plugins" && pluginsQuery.data?.remoteSyncError ? (
-                <InlineWarning>{pluginsQuery.data.remoteSyncError}</InlineWarning>
-              ) : null}
-              {selectedTab === "plugins" &&
-              (pluginsQuery.data?.marketplaceLoadErrors.length ?? 0) > 0 ? (
-                <InlineWarning>
-                  {pluginsQuery.data?.marketplaceLoadErrors
-                    .map((err) => `${sectionTitle(err.marketplacePath)}: ${err.message}`)
-                    .join(" • ")}
-                </InlineWarning>
-              ) : null}
-            </div>
-          )}
-
-          {/* Grid content */}
-          <div className="px-3 pb-10 sm:px-5">
-            {selectedTab === "plugins" ? (
-              <>
-                {!canListPlugins ? (
-                  <div className="mx-auto max-w-2xl">
-                    <EmptyPanel
-                      title={`Plugins unavailable for ${providerLabel}`}
-                      description="This provider does not expose plugin discovery."
-                    />
-                  </div>
-                ) : pluginsQuery.isLoading && pluginEntries.length === 0 ? (
-                  <div className="space-y-1">
-                    {["1", "2", "3", "4", "5", "6"].map((k) => (
-                      <Skeleton key={k} className="h-[68px] w-full rounded-xl" />
-                    ))}
-                  </div>
-                ) : filteredPluginEntries.length === 0 ? (
-                  <EmptyPanel
-                    title="No installed plugins found"
-                    description="This view only shows plugins already available in your Codex setup."
-                  />
-                ) : (
-                  <div className="space-y-6">
-                    {marketplaceSections.map((section) => (
-                      <div key={section.key}>
-                        <SectionHeader title={section.title} />
-                        <div className="grid grid-cols-1 sm:grid-cols-2">
-                          {section.entries.map((entry) => (
-                            <PluginGridItem key={pluginEntryKey(entry)} entry={entry} />
-                          ))}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </>
-            ) : (
-              <>
-                {!canListSkills ? (
-                  <div className="mx-auto max-w-2xl">
-                    <EmptyPanel
-                      title={`Skills unavailable for ${providerLabel}`}
-                      description="This provider does not expose skill discovery."
-                    />
-                  </div>
-                ) : skillsQuery.isLoading && discoveredSkills.length === 0 ? (
-                  <div className="space-y-1">
-                    {["1", "2", "3", "4", "5", "6"].map((k) => (
-                      <Skeleton key={k} className="h-[68px] w-full rounded-xl" />
-                    ))}
-                  </div>
-                ) : filteredSkills.length === 0 ? (
-                  <EmptyPanel title="No skills found" description="No skills match this search." />
-                ) : (
-                  <div>
-                    <SectionHeader title="Skills" />
-                    <div className="grid grid-cols-1 sm:grid-cols-2">
-                      {filteredSkills.map((skill) => (
-                        <SkillGridItem key={skill.path} skill={skill} />
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </>
-            )}
-          </div>
-        </div>
+        {body}
       </div>
     </SidebarInset>
   );

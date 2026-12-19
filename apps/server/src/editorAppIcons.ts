@@ -1,10 +1,3 @@
-// FILE: editorAppIcons.ts
-// Purpose: Extract native installed-app icons for editor integrations and cache
-//          the normalized image files on disk for cheap repeat HTTP requests.
-// Layer: Server HTTP utility
-// Exports: editor icon route constant plus cached icon resolver.
-// Depends on: editor metadata, platform app discovery, filesystem, and OS icon tools.
-
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
@@ -14,6 +7,7 @@ import { promisify } from "node:util";
 
 import { EDITORS, type EditorId } from "@synara/contracts";
 import { EDITOR_ICON_ROUTE_PATH } from "@synara/shared/editorIcons";
+import { execProcessFile } from "@synara/shared/processRuntime";
 
 import {
   getEditorMacApplications,
@@ -29,14 +23,9 @@ const execFileAsync = promisify(execFile);
 const MAX_DESKTOP_FILES_TO_SCAN = 1_500;
 const MAX_ICON_FILES_TO_SCAN = 8_000;
 const MAX_WINDOWS_PACKAGE_ICON_FILES_TO_SCAN = 1_200;
-// Editors installed as CLI-only (no app bundle / desktop icon) never resolve a
-// native icon. Cache that "structural" miss long enough to avoid re-running the
-// subprocess + filesystem scans on every menu open, while still picking up a
-// freshly installed editor within a few minutes.
-const NEGATIVE_ICON_CACHE_TTL_MS = 300_000; // 5 min
-// Editor rows render at ~14px. Cap the cached raster so a 512-1024px .icns is not
-// served (and re-decoded) at full resolution on every menu open; 128px stays crisp
-// on hi-dpi while shrinking payloads by one to two orders of magnitude.
+// Cache the CLI-only editor icon miss for 5 minutes to avoid rerunning subprocess and filesystem scans on every menu open.
+const NEGATIVE_ICON_CACHE_TTL_MS = 300_000;
+// Editor rows render at about 14px; 128px stays crisp on hi-dpi without decoding 512-1024px .icns on every menu open.
 const ICON_MAX_DIMENSION_PX = 128;
 
 export interface CachedEditorIcon {
@@ -303,6 +292,15 @@ function editorCommandCandidates(editor: EditorDefinition): ReadonlySet<string> 
   );
 }
 
+function identityValueExactlyMatchesCandidate(
+  value: string,
+  candidates: readonly string[],
+): boolean {
+  const normalizedValue = normalizeDesktopMatchValue(value);
+  const lastSegment = normalizeDesktopMatchValue(value.split(".").at(-1) ?? "");
+  return candidates.some((candidate) => normalizedValue === candidate || lastSegment === candidate);
+}
+
 function identityValueMatchesCandidate(value: string, candidates: readonly string[]): boolean {
   const normalizedValue = normalizeDesktopMatchValue(value);
   const tokens = desktopIdentityTokens(value);
@@ -329,27 +327,36 @@ function normalizeDesktopExecToken(token: string): string {
   return normalizeDesktopMatchValue(path.basename(token).replace(/\.(?:bat|cmd|com|exe|sh)$/i, ""));
 }
 
+type DesktopFileMatch = "exact" | "partial" | null;
+
 function desktopFileMatchesEditor(
   content: string,
   desktopPath: string,
   editor: EditorDefinition,
-): boolean {
+): DesktopFileMatch {
   const identityCandidates = editorIdentityCandidates(editor);
   const identityValues = [
     path.basename(desktopPath, ".desktop"),
     ...parseDesktopEntryValues(content, "Name"),
     ...parseDesktopEntryValues(content, "StartupWMClass"),
   ];
-  if (identityValues.some((value) => identityValueMatchesCandidate(value, identityCandidates))) {
-    return true;
+  if (
+    identityValues.some((value) => identityValueExactlyMatchesCandidate(value, identityCandidates))
+  ) {
+    return "exact";
   }
 
   const commandCandidates = editorCommandCandidates(editor);
-  return parseDesktopEntryValues(content, "Exec").some((execValue) =>
+  const execMatches = parseDesktopEntryValues(content, "Exec").some((execValue) =>
     splitDesktopExecTokens(execValue)
       .map(normalizeDesktopExecToken)
       .some((token) => commandCandidates.has(token)),
   );
+  if (execMatches) return "exact";
+
+  return identityValues.some((value) => identityValueMatchesCandidate(value, identityCandidates))
+    ? "partial"
+    : null;
 }
 
 async function findDesktopFile(
@@ -357,6 +364,7 @@ async function findDesktopFile(
   env: NodeJS.ProcessEnv,
 ): Promise<string | null> {
   let scanned = 0;
+  let partialMatch: string | null = null;
   for (const dir of desktopSearchDirs(env)) {
     if (!(await directoryExists(dir))) continue;
     const pendingDirs = [dir];
@@ -365,7 +373,7 @@ async function findDesktopFile(
       if (!currentDir) continue;
       const entries = await fs.readdir(currentDir, { withFileTypes: true }).catch(() => []);
       for (const entry of entries) {
-        if (++scanned > MAX_DESKTOP_FILES_TO_SCAN) return null;
+        if (++scanned > MAX_DESKTOP_FILES_TO_SCAN) return partialMatch;
         const candidate = path.join(currentDir, entry.name);
         if (entry.isDirectory()) {
           pendingDirs.push(candidate);
@@ -373,11 +381,14 @@ async function findDesktopFile(
         }
         if (!entry.name.endsWith(".desktop") || !(await fileExists(candidate))) continue;
         const content = await fs.readFile(candidate, "utf8").catch(() => null);
-        if (content && desktopFileMatchesEditor(content, candidate, editor)) return candidate;
+        if (!content) continue;
+        const match = desktopFileMatchesEditor(content, candidate, editor);
+        if (match === "exact") return candidate;
+        if (match === "partial") partialMatch ??= candidate;
       }
     }
   }
-  return null;
+  return partialMatch;
 }
 
 function parseDesktopIconName(content: string): string | null {
@@ -608,18 +619,14 @@ async function materializeCachedIcon(input: {
 }): Promise<void> {
   await fs.mkdir(path.dirname(input.outputPath), { recursive: true });
 
-  // Build into a unique temp file, then atomically rename into place. This keeps
-  // HTTP readers and concurrent resolvers (distinct env keys can map to the same
-  // source/output) from ever observing a half-written icon file.
+  // Write to a unique temp file then rename, so HTTP readers and concurrent resolvers never see a half-written icon.
   const tempPath = `${input.outputPath}.${crypto.randomUUID()}.tmp`;
   try {
     await writeIconArtifact({ source: input.source, outputPath: tempPath });
     await fs.rename(tempPath, input.outputPath);
   } catch (error) {
     await fs.rm(tempPath, { force: true }).catch(() => {});
-    // A concurrent resolver may have won the rename race (notably on Windows,
-    // where renaming onto an existing file throws). If the output now exists,
-    // the icon is materialized regardless of who wrote it.
+    // A concurrent resolver may have won the rename race (on Windows renaming onto an existing file throws); an existing output is fine.
     if (await fileExists(input.outputPath)) return;
     throw error;
   }
@@ -635,7 +642,6 @@ async function writeIconArtifact(input: {
   }
 
   if (input.source.transform === "sips-icns") {
-    // Convert .icns -> png and downscale to the display cap in a single pass.
     await execFileAsync("sips", [
       "-s",
       "format",
@@ -660,7 +666,15 @@ async function writeIconArtifact(input: {
     "$bitmap.Dispose()",
     "$icon.Dispose()",
   ].join("; ");
-  await execFileAsync("powershell.exe", ["-NoProfile", "-Command", script]);
+  // Go through the shared process boundary so the interpreter resolves and no PowerShell window flashes on Windows.
+  await new Promise<void>((resolve, reject) => {
+    execProcessFile(
+      "powershell.exe",
+      ["-NoProfile", "-Command", script],
+      { encoding: "utf8" },
+      (error) => (error ? reject(error) : resolve()),
+    );
+  });
 }
 
 async function resolveCachedEditorIconUncached(input: {

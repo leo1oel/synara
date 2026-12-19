@@ -1,6 +1,3 @@
-// FILE: providerUsage/http.ts
-// Purpose: Bounded JSON helper for provider usage, backed by the pinned outbound authority.
-
 import { decodeOutboundJson, outboundHttp } from "@synara/shared/outboundHttp";
 
 export interface FetchJsonResult {
@@ -12,16 +9,42 @@ export interface FetchJsonResult {
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 
+// Only reads are cancelled: a token refresh is a POST, and one the provider already accepted must still be stored.
+let usageReadController = new AbortController();
+
+export function providerUsageReadSignal(): AbortSignal {
+  return usageReadController.signal;
+}
+
+export function stopProviderUsageReads(): void {
+  usageReadController.abort();
+}
+
+export function resumeProviderUsageReads(): void {
+  if (usageReadController.signal.aborted) {
+    usageReadController = new AbortController();
+  }
+}
+
 export async function fetchJson(input: {
   service: string;
   url: string;
   allowedOrigins: ReadonlyArray<string>;
   method?: "GET" | "POST";
+  readOnly?: boolean;
   headers?: Record<string, string>;
   body?: unknown;
+  bodyFormat?: "json" | "form";
   timeoutMs?: number;
+  allowLoopbackHttp?: boolean;
 }): Promise<FetchJsonResult> {
-  const encodedBody = input.body === undefined ? undefined : JSON.stringify(input.body);
+  const encodedBody =
+    input.body === undefined
+      ? undefined
+      : input.bodyFormat === "form"
+        ? new URLSearchParams(input.body as Record<string, string>).toString()
+        : JSON.stringify(input.body);
+  const method = input.method ?? "GET";
   const response = await outboundHttp.request({
     policy: {
       service: input.service,
@@ -33,10 +56,13 @@ export async function fetchJson(input: {
       maxConcurrent: 4,
       maxQueued: 8,
       requirePublicAddress: true,
+      allowBenchmarkAddressRange: true,
+      ...(input.allowLoopbackHttp === true ? { allowLoopbackHttp: true } : {}),
     },
     url: input.url,
-    method: input.method ?? "GET",
+    method,
     headers: input.headers,
+    ...(method === "GET" || input.readOnly ? { signal: usageReadController.signal } : {}),
     ...(encodedBody === undefined ? {} : { body: encodedBody }),
   });
 
@@ -55,30 +81,44 @@ export async function fetchJson(input: {
   };
 }
 
-/** Provider backends reject the access token once it is stale; treat that as "needs re-auth". */
+/** Check isEdgeBlockedResponse first: a CDN 403 is not a token rejection. */
 export function isAuthFailureStatus(status: number): boolean {
   return status === 401 || status === 403;
 }
 
-/** The backend is throttling requests; callers should back off rather than blank the usage panel. */
+/** Cloudflare sometimes answers a healthy request with an HTML 403 challenge: transient, so no refresh or re-auth. */
+export function isEdgeBlockedResponse(
+  result: Pick<FetchJsonResult, "status" | "json" | "headers">,
+): boolean {
+  if (result.status !== 403) {
+    return false;
+  }
+  if (result.headers.has("cf-mitigated")) {
+    return true;
+  }
+  if (/\btext\/html\b/iu.test(result.headers.get("content-type") ?? "")) {
+    return true;
+  }
+  return result.json === null && /cloudflare/iu.test(result.headers.get("server") ?? "");
+}
+
 export function isRateLimitStatus(status: number): boolean {
   return status === 429;
 }
 
-/**
- * Parse an HTTP `Retry-After` header into a positive delay in ms, honoring both the delta-seconds
- * (`"120"`) and HTTP-date (`"Wed, 21 Oct 2026 07:28:00 GMT"`) forms. Returns undefined when the
- * header is absent, malformed, or already in the past so callers can fall back to a default backoff.
- */
 export function parseRetryAfterMs(headers: Headers, nowMs: number): number | undefined {
   const raw = headers.get("retry-after");
   if (!raw) {
     return undefined;
   }
   const trimmed = raw.trim();
-  const seconds = Number(trimmed);
-  if (Number.isFinite(seconds)) {
-    return seconds > 0 ? seconds * 1000 : undefined;
+  if (/^\d+$/u.test(trimmed)) {
+    const milliseconds = Number(trimmed) * 1000;
+    return milliseconds > 0 && Number.isSafeInteger(milliseconds) ? milliseconds : undefined;
+  }
+  // Reject number-like strings before Date.parse can read values such as 1.5 or +10 as implementation-defined dates.
+  if (/^[+\-.\d]/u.test(trimmed)) {
+    return undefined;
   }
   const dateMs = Date.parse(trimmed);
   if (Number.isFinite(dateMs)) {

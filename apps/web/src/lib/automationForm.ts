@@ -1,9 +1,6 @@
-// FILE: automationForm.ts
-// Purpose: Owns automation form state, schedule conversion, and API payload helpers.
-// Layer: Web lib (pure form/domain helpers)
-// Exports: form builders, schedule formatters, warning adapters, and payload mappers.
-
 import {
+  AUTOMATION_NAME_MAX_LENGTH,
+  AUTOMATION_PROMPT_MAX_LENGTH,
   DEFAULT_AUTOMATION_FAST_INTERVAL_MAX_ITERATIONS,
   DEFAULT_AUTOMATION_MINIMUM_INTERVAL_SECONDS,
 } from "@synara/contracts";
@@ -13,7 +10,6 @@ import type {
   AutomationMode,
   AutomationNotificationPolicy,
   AutomationSchedule,
-  AutomationUpdateInput,
   AutomationWorktreeMode,
   ModelSelection,
   ProjectId,
@@ -36,6 +32,13 @@ import {
   type AutomationDraftWarning,
   type AutomationDraftWarningId,
 } from "./automationDraft";
+import {
+  DEFAULT_AUTOMATION_FAILURE_POLICY_VALUE,
+  automationFailurePolicyValue,
+  stopAfterConsecutiveFailuresFromPolicyValue,
+  type AutomationFailurePolicyValue,
+} from "./automationFailurePolicy";
+import { getFormatLocale, t } from "~/i18n";
 
 export const defaultModelSelection: ModelSelection = {
   provider: "codex",
@@ -46,9 +49,6 @@ export const TIME_OF_DAY_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 const LEGACY_WALL_CLOCK_TIMEZONE = "UTC";
 
-// --- Schedule form shape ----------------------------------------------------
-
-/** UI-level cadence options shown in the schedule picker (each maps onto an AutomationSchedule). */
 export type ScheduleKind =
   | "manual"
   | "once"
@@ -92,7 +92,7 @@ export type AutomationFormState = {
   readonly notificationPolicy: AutomationNotificationPolicy;
   readonly targetThreadId: string;
   readonly maxIterations: string;
-  readonly stopOnError: boolean;
+  readonly stopAfterFailures: AutomationFailurePolicyValue;
   readonly stopWhen: string;
 };
 
@@ -116,9 +116,6 @@ function scheduleTimezone(schedule: AutomationSchedule, fallbackTimezone: string
   );
 }
 
-// --- Schedule conversion and labels ----------------------------------------
-
-/** Pick the schedule option that represents a stored schedule (interval 1h reads as "Hourly"). */
 export function scheduleKindFromSchedule(schedule: AutomationSchedule): ScheduleKind {
   switch (schedule.type) {
     case "daily":
@@ -130,6 +127,7 @@ export function scheduleKindFromSchedule(schedule: AutomationSchedule): Schedule
     case "interval":
       return schedule.everySeconds === 3600 ? "hourly" : "custom";
     case "manual":
+    case "project-event":
       return "manual";
     case "once":
       return "once";
@@ -138,7 +136,6 @@ export function scheduleKindFromSchedule(schedule: AutomationSchedule): Schedule
   }
 }
 
-/** Build a schedule for the chosen kind, reusing time/day/interval from `current` where it applies. */
 export function scheduleFromKind(
   kind: ScheduleKind,
   current: AutomationSchedule,
@@ -213,18 +210,16 @@ export function updateWeeklyScheduleTime(
   return { ...schedule, timeOfDay };
 }
 
-const DATE_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
-  month: "short",
-  day: "numeric",
-  hour: "numeric",
-  minute: "2-digit",
-});
-
-export function formatDateTime(value: string | null): string {
-  if (!value) return "Not scheduled";
+export function formatDateTime(value: string | null, locale = getFormatLocale()): string {
+  if (!value) return t("automation:schedule_notScheduled");
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
-  return DATE_TIME_FORMATTER.format(date);
+  return new Intl.DateTimeFormat(locale, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(date);
 }
 
 function timezoneSuffix(schedule: AutomationSchedule): string {
@@ -240,37 +235,52 @@ function timezoneSuffix(schedule: AutomationSchedule): string {
   return " UTC";
 }
 
-function formatIntervalSchedule(seconds: number): string {
-  return seconds % 60 === 0 ? `Every ${seconds / 60} min` : `Every ${seconds} sec`;
+function formatIntervalSchedule(seconds: number, locale: string | undefined): string {
+  return seconds % 60 === 0
+    ? t("automation:everyMin", { amount: new Intl.NumberFormat(locale).format(seconds / 60) })
+    : t("automation:everySec", { amount: new Intl.NumberFormat(locale).format(seconds) });
 }
 
-function formatIntervalCadence(seconds: number): string {
-  if (seconds === 3600) return "Hourly";
-  if (seconds % 3600 === 0) return `Every ${seconds / 3600}h`;
-  if (seconds % 60 === 0) return `Every ${seconds / 60}m`;
-  return `Every ${seconds}s`;
+function formatIntervalCadence(seconds: number, locale: string | undefined): string {
+  if (seconds === 3600) return t("automation:schedule_hourly");
+  if (seconds % 3600 === 0)
+    return t("automation:everyH", { amount: new Intl.NumberFormat(locale).format(seconds / 3600) });
+  if (seconds % 60 === 0)
+    return t("automation:everyM", { amount: new Intl.NumberFormat(locale).format(seconds / 60) });
+  return t("automation:everyS", { amount: new Intl.NumberFormat(locale).format(seconds) });
 }
 
-export function formatSchedule(schedule: AutomationSchedule): string {
+export function formatSchedule(schedule: AutomationSchedule, locale = getFormatLocale()): string {
   switch (schedule.type) {
     case "manual":
-      return "Manual";
+      return t("workspace:schedule_manual");
+    case "project-event":
+      return t("automation:projectEvents");
     case "once":
-      return `Once ${formatDateTime(schedule.runAt)}`;
+      return t("automation:once", { time: formatDateTime(schedule.runAt, locale) });
     case "interval":
-      return formatIntervalSchedule(schedule.everySeconds);
+      return formatIntervalSchedule(schedule.everySeconds, locale);
     case "daily":
-      return `Daily ${schedule.timeOfDay}${timezoneSuffix(schedule)}`;
+      return t("automation:daily", {
+        time: schedule.timeOfDay,
+        timezone: timezoneSuffix(schedule),
+      });
     case "weekdays":
-      return `Weekdays ${schedule.timeOfDay}${timezoneSuffix(schedule)}`;
+      return t("automation:weekdays", {
+        time: schedule.timeOfDay,
+        timezone: timezoneSuffix(schedule),
+      });
     case "weekly":
-      return `Weekly ${weekdayLabel(schedule.dayOfWeek)} ${schedule.timeOfDay}${timezoneSuffix(schedule)}`;
+      return t("automation:weekly", {
+        day: weekdayLabel(schedule.dayOfWeek),
+        time: schedule.timeOfDay,
+        timezone: timezoneSuffix(schedule),
+      });
     case "cron":
       return `Cron ${schedule.expression} ${schedule.timezone}`;
   }
 }
 
-/** "09:00" -> "9:00": drops the leading zero on the hour for friendlier cadence labels. */
 export function formatClockTime(timeOfDay: string): string {
   const [hours, minutes] = timeOfDay.split(":");
   const hour = Number.parseInt(hours ?? "", 10);
@@ -278,72 +288,105 @@ export function formatClockTime(timeOfDay: string): string {
   return `${hour}:${minutes ?? "00"}`;
 }
 
-export function formatCadence(schedule: AutomationSchedule): string {
+export function formatCadence(schedule: AutomationSchedule, locale = getFormatLocale()): string {
   switch (schedule.type) {
     case "manual":
-      return "Manual";
+      return t("workspace:schedule_manual");
+    case "project-event":
+      return t("automation:onProjectEvents");
     case "once":
-      return formatDateTime(schedule.runAt);
+      return formatDateTime(schedule.runAt, locale);
     case "interval":
-      return formatIntervalCadence(schedule.everySeconds);
+      return formatIntervalCadence(schedule.everySeconds, locale);
     case "daily":
-      return `Daily at ${formatClockTime(schedule.timeOfDay)}`;
+      return t("automation:schedule_dailyAt", { time: formatClockTime(schedule.timeOfDay) });
     case "weekdays":
-      return `Weekdays at ${formatClockTime(schedule.timeOfDay)}`;
+      return t("automation:schedule_weekdaysAt", { time: formatClockTime(schedule.timeOfDay) });
     case "weekly":
-      return `${weekdayLabel(schedule.dayOfWeek)} at ${formatClockTime(schedule.timeOfDay)}`;
+      return t("automation:schedule_weeklyAt", {
+        day: weekdayLabel(schedule.dayOfWeek),
+        time: formatClockTime(schedule.timeOfDay),
+      });
     case "cron":
       return `Cron ${schedule.expression}`;
   }
 }
 
-function formatIntervalCadenceLong(seconds: number): string {
-  if (seconds === 3600) return "Hourly";
-  if (seconds % 3600 === 0) return `Every ${seconds / 3600} hours`;
-  if (seconds === 60) return "Every minute";
-  if (seconds % 60 === 0) return `Every ${seconds / 60} minutes`;
-  return seconds === 1 ? "Every second" : `Every ${seconds} seconds`;
+function formatIntervalCadenceLong(seconds: number, locale: string | undefined): string {
+  if (seconds === 3600) return t("automation:schedule_hourly");
+  if (seconds % 3600 === 0)
+    return t("automation:everyHours", {
+      amount: new Intl.NumberFormat(locale).format(seconds / 3600),
+    });
+  if (seconds === 60) return t("automation:everyMinute");
+  if (seconds % 60 === 0)
+    return t("automation:everyMinutes", {
+      amount: new Intl.NumberFormat(locale).format(seconds / 60),
+    });
+  return seconds === 1
+    ? t("automation:everySecond")
+    : t("automation:everySeconds", { amount: new Intl.NumberFormat(locale).format(seconds) });
 }
 
-/** Like {@link formatCadence} but with interval units spelled out ("Every 5 minutes"). */
-export function formatCadenceLong(schedule: AutomationSchedule): string {
+export function formatCadenceLong(
+  schedule: AutomationSchedule,
+  locale = getFormatLocale(),
+): string {
   return schedule.type === "interval"
-    ? formatIntervalCadenceLong(schedule.everySeconds)
-    : formatCadence(schedule);
+    ? formatIntervalCadenceLong(schedule.everySeconds, locale)
+    : formatCadence(schedule, locale);
 }
 
-/**
- * Countdown phrase for an upcoming run: "now", "in 5 minutes", "in 9 hours", "in 3 days".
- * A past-due `nextRunAt` (scheduler catching up) also reads "now". Null when unscheduled
- * or unparseable so callers can drop the segment entirely.
- */
-export function formatNextRun(nextRunAt: string | null, now: number = Date.now()): string | null {
+export function formatNextRun(
+  nextRunAt: string | null,
+  now: number = Date.now(),
+  locale = getFormatLocale(),
+): string | null {
   if (!nextRunAt) return null;
   const time = new Date(nextRunAt).getTime();
   if (Number.isNaN(time)) return null;
   const seconds = Math.round((time - now) / 1000);
-  if (seconds < 60) return "now";
+  if (seconds < 60) return t("chat:relativeTime_now");
   const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return minutes === 1 ? "in 1 minute" : `in ${minutes} minutes`;
+  if (minutes < 60)
+    return t(minutes === 1 ? "automation:inMinute" : "automation:inMinutes", {
+      amount: new Intl.NumberFormat(locale).format(minutes),
+      count: minutes,
+    });
   const hours = Math.round(minutes / 60);
-  if (hours < 24) return hours === 1 ? "in 1 hour" : `in ${hours} hours`;
+  if (hours < 24)
+    return t(hours === 1 ? "automation:inHour" : "automation:inHours", {
+      amount: new Intl.NumberFormat(locale).format(hours),
+      count: hours,
+    });
   const days = Math.round(hours / 24);
-  return days === 1 ? "in 1 day" : `in ${days} days`;
+  return t(days === 1 ? "automation:inDay" : "automation:inDays", {
+    amount: new Intl.NumberFormat(locale).format(days),
+    count: days,
+  });
+}
+
+const WEEKDAY_LABEL_FORMAT = new Intl.DateTimeFormat("en", { weekday: "short", timeZone: "UTC" });
+const PROMPT_LIMIT_NUMBER_FORMAT = new Intl.NumberFormat("en-US");
+const localeNumberFormats = new Map<string, Intl.NumberFormat>();
+
+function formatLocaleNumber(locale: string, value: number): string {
+  let format = localeNumberFormats.get(locale);
+  if (!format) {
+    format = new Intl.NumberFormat(locale);
+    localeNumberFormats.set(locale, format);
+  }
+  return format.format(value);
 }
 
 export function weekdayLabel(value: number): string {
-  return ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][value] ?? "Sun";
+  const day = Number.isInteger(value) && value >= 0 && value <= 6 ? value : 0;
+  return WEEKDAY_LABEL_FORMAT.format(new Date(Date.UTC(2026, 9, 4 + day)));
 }
-
-// --- Thread automation lookups ---------------------------------------------
-// Automations that continue a thread are the only kind bound to one; both the
-// Environment panel and the sidebar surface them keyed by that thread, whether the
-// user chose it (heartbeat) or the automation created it for itself (dedicated).
 
 const byAutomationName = (left: AutomationDefinition, right: AutomationDefinition): number =>
   left.name.localeCompare(right.name);
 
-/** Automations continuing a single thread, sorted by name. */
 export function automationsForThread(
   definitions: readonly AutomationDefinition[],
   threadId: ThreadId,
@@ -353,7 +396,6 @@ export function automationsForThread(
     .toSorted(byAutomationName);
 }
 
-/** All thread-bound automations grouped by the thread they continue (each list sorted by name). */
 export function groupAutomationsByContinuedThread(
   definitions: readonly AutomationDefinition[],
 ): Map<ThreadId, AutomationDefinition[]> {
@@ -376,9 +418,45 @@ export function groupAutomationsByContinuedThread(
   return byThreadId;
 }
 
-// --- Form state and API payloads -------------------------------------------
+export const AUTOMATION_INTERVAL_PRESET_SECONDS: readonly number[] = [
+  900, 1800, 3600, 7200, 21600, 43200, 86400,
+];
 
-function intervalFormPartsFromSeconds(everySeconds: number): {
+export function formatIntervalPresetLabel(seconds: number, translate: typeof t = t): string {
+  if (seconds === 3600) return translate("automation:intervalEveryHour");
+  if (seconds % 3600 === 0)
+    return translate("automation:intervalEveryHours", { count: seconds / 3600 });
+  if (seconds >= 60 && seconds % 60 === 0)
+    return translate("automation:intervalEveryMinutes", { count: seconds / 60 });
+  return translate("automation:intervalEverySeconds", { count: seconds });
+}
+
+export function automationIntervalPresetOptions({
+  currentSeconds,
+  includeHourly,
+  translate = t,
+}: {
+  readonly currentSeconds?: number | undefined;
+  readonly includeHourly: boolean;
+  readonly translate?: typeof t;
+}): readonly { readonly value: string; readonly label: string }[] {
+  const presetSeconds = includeHourly
+    ? AUTOMATION_INTERVAL_PRESET_SECONDS
+    : AUTOMATION_INTERVAL_PRESET_SECONDS.filter((seconds) => seconds !== 3600);
+  const presets = presetSeconds.map((seconds) => ({
+    value: String(seconds),
+    label: formatIntervalPresetLabel(seconds, translate),
+  }));
+  if (currentSeconds === undefined || presetSeconds.includes(currentSeconds)) {
+    return presets;
+  }
+  return [
+    { value: String(currentSeconds), label: formatIntervalPresetLabel(currentSeconds, translate) },
+    ...presets,
+  ];
+}
+
+export function intervalFormPartsFromSeconds(everySeconds: number): {
   readonly amount: string;
   readonly unit: IntervalUnit;
 } {
@@ -392,7 +470,6 @@ export function formFromDefinition(
   fallbackProjectId: string,
   fallbackModelSelection: ModelSelection = defaultModelSelection,
 ): AutomationFormState {
-  // New automations default to a daily schedule; existing definitions keep their saved cadence.
   const schedule = definition?.schedule ?? { type: "daily" as const, timeOfDay: "09:00" };
   const timezone = scheduleTimezone(
     schedule,
@@ -430,7 +507,9 @@ export function formFromDefinition(
     notificationPolicy: definition?.notificationPolicy ?? "all",
     targetThreadId: definition?.targetThreadId ?? "",
     maxIterations: definition?.maxIterations != null ? String(definition.maxIterations) : "",
-    stopOnError: definition?.stopOnError ?? true,
+    stopAfterFailures: definition
+      ? automationFailurePolicyValue(definition.stopAfterConsecutiveFailures)
+      : DEFAULT_AUTOMATION_FAILURE_POLICY_VALUE,
     stopWhen: definition
       ? stopWhenFromCompletionPolicy(definition.completionPolicy ?? { type: "none" })
       : "",
@@ -513,7 +592,12 @@ export function automationFastIntervalLimitMessage(form: AutomationFormState): s
     schedule.everySeconds < DEFAULT_AUTOMATION_MINIMUM_INTERVAL_SECONDS &&
     (maxIterations === null || maxIterations > DEFAULT_AUTOMATION_FAST_INTERVAL_MAX_ITERATIONS)
   ) {
-    return `Intervals under one minute need max iterations set to ${DEFAULT_AUTOMATION_FAST_INTERVAL_MAX_ITERATIONS} runs or fewer.`;
+    return t("automation:intervalsUnderOneMinuteNeedMaxIterationsSetTo", {
+      amount: formatLocaleNumber(
+        getFormatLocale(),
+        DEFAULT_AUTOMATION_FAST_INTERVAL_MAX_ITERATIONS,
+      ),
+    });
   }
   return null;
 }
@@ -533,16 +617,20 @@ function modelSelectionsMatch(left: ModelSelection, right: ModelSelection): bool
   const rightOptions = "options" in right ? right.options : undefined;
   return (
     left.provider === right.provider &&
+    (left.instanceId ?? left.provider) === (right.instanceId ?? right.provider) &&
     left.model === right.model &&
     JSON.stringify(leftOptions ?? null) === JSON.stringify(rightOptions ?? null)
   );
 }
 
 function modelIdentityMatches(left: ModelSelection, right: ModelSelection): boolean {
-  return left.provider === right.provider && left.model === right.model;
+  return (
+    left.provider === right.provider &&
+    (left.instanceId ?? left.provider) === (right.instanceId ?? right.provider) &&
+    left.model === right.model
+  );
 }
 
-// Automation edits keep saved provider start options unless the provider/model identity changes.
 export function providerOptionsForAutomationModelSelection(
   definition: Pick<AutomationDefinition, "modelSelection" | "providerOptions">,
   nextModelSelection: ModelSelection,
@@ -551,18 +639,6 @@ export function providerOptionsForAutomationModelSelection(
   return modelIdentityMatches(definition.modelSelection, nextModelSelection)
     ? definition.providerOptions
     : (currentProviderOptions ?? {});
-}
-
-export function providerOptionsForAutomationEdit(
-  definition: Pick<AutomationDefinition, "modelSelection" | "providerOptions">,
-  form: Pick<AutomationFormState, "modelSelection">,
-  currentProviderOptions?: ProviderStartOptions,
-): ProviderStartOptions | undefined {
-  return providerOptionsForAutomationModelSelection(
-    definition,
-    form.modelSelection,
-    currentProviderOptions,
-  );
 }
 
 export function modelSelectionForProjectChange(
@@ -600,27 +676,15 @@ export function createInputFromForm(
     ...(providerOptions ? { providerOptions } : {}),
     mode: form.mode,
     notificationPolicy: form.notificationPolicy,
-    // Only heartbeat carries a thread the user picked; a dedicated automation is given
-    // its own thread by the server after its first run.
     targetThreadId: automationRequiresTargetThread(form.mode)
       ? (form.targetThreadId as ThreadId)
       : null,
     maxIterations,
-    stopOnError: form.stopOnError,
+    stopAfterConsecutiveFailures: stopAfterConsecutiveFailuresFromPolicyValue(
+      form.stopAfterFailures,
+    ),
     completionPolicy: completionPolicyFromStopWhen(stopWhen),
     ...(acknowledgedRisks ? { acknowledgedRisks } : {}),
-  };
-}
-
-export function updateInputFromForm(
-  definition: AutomationDefinition,
-  form: AutomationFormState,
-  providerOptions?: ProviderStartOptions,
-  acknowledgedRisks?: AutomationCreateInput["acknowledgedRisks"],
-): AutomationUpdateInput {
-  return {
-    id: definition.id,
-    ...createInputFromForm(form, providerOptions, acknowledgedRisks),
   };
 }
 
@@ -644,18 +708,74 @@ export function acknowledgedRiskIdsForFormWarnings(
   return acknowledgedRiskIdsForDraft(warnings, acknowledgedWarningIds);
 }
 
-export function isFormSubmittable(form: AutomationFormState): boolean {
-  if (!form.name.trim() || !form.prompt.trim() || !form.projectId) return false;
-  if (automationRequiresTargetThread(form.mode) && !form.targetThreadId) return false;
-  if (automationFastIntervalLimitMessage(form)) return false;
+export function automationNameError(name: string): string | null {
+  const trimmed = name.trim();
+  if (!trimmed) return t("automation:addAName");
+  if (trimmed.length > AUTOMATION_NAME_MAX_LENGTH) {
+    return t("automation:nameMustBeCharactersOrFewer", {
+      amount: formatLocaleNumber(getFormatLocale(), AUTOMATION_NAME_MAX_LENGTH),
+    });
+  }
+  return null;
+}
+
+// Deliberately structural: range semantics stay with the server's parser so this cannot drift; it only stops obviously incomplete input.
+const CRON_FIELD_PATTERN = /^[\d*,/-]+$/;
+
+export function automationCronExpressionError(expression: string): string | null {
+  const fields = expression.trim().split(/\s+/).filter(Boolean);
+  if (fields.length !== 5 || !fields.every((field) => CRON_FIELD_PATTERN.test(field))) {
+    return t("automation:useA5FieldCronExpressionMinuteHourDay");
+  }
+  return null;
+}
+
+export function automationTimezoneError(timezone: string): string | null {
+  const trimmed = timezone.trim();
+  if (!trimmed) return t("automation:addATimezone");
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: trimmed });
+  } catch {
+    return t("automation:unknownTimezone");
+  }
+  return null;
+}
+
+export function automationPromptError(prompt: string): string | null {
+  const trimmed = prompt.trim();
+  if (!trimmed) return t("automation:addAPrompt");
+  if (trimmed.length > AUTOMATION_PROMPT_MAX_LENGTH) {
+    return t("automation:promptMustBeCharactersOrFewer", {
+      amount: PROMPT_LIMIT_NUMBER_FORMAT.format(AUTOMATION_PROMPT_MAX_LENGTH),
+    });
+  }
+  return null;
+}
+
+export function automationFormSubmitBlockReason(
+  form: AutomationFormState,
+  warnings: readonly AutomationDraftWarning[],
+  acknowledgedWarningIds: ReadonlySet<AutomationDraftWarningId>,
+): string | null {
+  const nameError = automationNameError(form.name);
+  if (nameError) return nameError;
+  const promptError = automationPromptError(form.prompt);
+  if (promptError) return promptError;
+  if (!form.projectId) return t("automation:pickAProject");
+  if (automationRequiresTargetThread(form.mode) && !form.targetThreadId) {
+    return t("automation:pickATargetThread");
+  }
+  const fastIntervalMessage = automationFastIntervalLimitMessage(form);
+  if (fastIntervalMessage) return fastIntervalMessage;
   if (
     form.scheduleKind === "custom" &&
     (!form.intervalAmount.trim() || Number.parseInt(form.intervalAmount, 10) <= 0)
   ) {
-    return false;
+    return t("automation:setAValidInterval");
   }
-  if (form.scheduleKind === "cron" && !form.cronExpression.trim()) return false;
-  if (form.scheduleKind === "once" && !form.onceRunAt.trim()) return false;
+  if (form.scheduleKind === "cron" && !form.cronExpression.trim())
+    return t("automation:addACronExpression");
+  if (form.scheduleKind === "once" && !form.onceRunAt.trim()) return t("automation:pickARunTime");
   if (
     (form.scheduleKind === "daily" ||
       form.scheduleKind === "weekdays" ||
@@ -663,7 +783,7 @@ export function isFormSubmittable(form: AutomationFormState): boolean {
       form.scheduleKind === "weekly") &&
     !form.timezone.trim()
   ) {
-    return false;
+    return t("automation:addATimezone");
   }
   if (
     (form.scheduleKind === "daily" ||
@@ -671,7 +791,18 @@ export function isFormSubmittable(form: AutomationFormState): boolean {
       form.scheduleKind === "weekly") &&
     !TIME_OF_DAY_PATTERN.test(form.timeOfDay)
   ) {
-    return false;
+    return t("automation:setAValidTime");
   }
-  return true;
+  if (
+    warnings.some(
+      (warning) => warning.requiresAcknowledgement && !acknowledgedWarningIds.has(warning.id),
+    )
+  ) {
+    return t("automation:acknowledgeTheFlaggedRisksFirst");
+  }
+  return null;
+}
+
+export function isFormSubmittable(form: AutomationFormState): boolean {
+  return automationFormSubmitBlockReason(form, [], new Set()) === null;
 }

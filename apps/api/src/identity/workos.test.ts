@@ -1,0 +1,796 @@
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { createServer, type RequestListener } from "node:http";
+import { text } from "node:stream/consumers";
+import { generateKeyPair, SignJWT } from "jose";
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
+import type { WorkosApiConfig } from "../config";
+import { startFakeWorkos, type FakeWorkos } from "../testing/fakeWorkos";
+import { ACCESS_TOKEN_MAX_AGE_SECONDS } from "./sessionRevocationWindow";
+import {
+  classifyAuthorizationCodeFailure,
+  classifyMagicAuthFailure,
+  createWorkosIdentityProvider,
+} from "./workos";
+
+function createWorkosAuth(config: WorkosApiConfig) {
+  const { verifier, organizations } = createWorkosIdentityProvider(config);
+  return { ...verifier, ...organizations };
+}
+
+let workos: FakeWorkos;
+
+beforeAll(async () => {
+  workos = await startFakeWorkos();
+});
+
+afterAll(async () => {
+  await workos.close();
+});
+
+function discoveryPath(clientId: string): string {
+  return `/user_management/${clientId}/.well-known/openid-configuration`;
+}
+
+describe("verifyAccessToken", () => {
+  it("checks that the user still exists before provisioning from a cached identity", async () => {
+    const user = workos.addUser({ id: "user_deleted_before_provision", email: "gone@example.net" });
+    const { verifier, grants } = createWorkosIdentityProvider(workos.config());
+    await verifier.deleteUser!(user.id);
+    const requestsBefore = workos.requests.length;
+
+    await expect(
+      grants.resolveEnvironmentScope({ userId: user.id, sessionId: "session_deleted" }, user.email),
+    ).rejects.toMatchObject({ status: 404 });
+    expect(workos.requests.slice(requestsBefore)).not.toContainEqual(
+      expect.objectContaining({ method: "POST", path: "/organizations" }),
+    );
+  });
+
+  it("asks for a lazily read email only to provision, and never provisions when that read fails", async () => {
+    const member = workos.addUser({ id: "user_lazy_email_member" });
+    const org = workos.addOrganization({ name: "Lazy email workspace" });
+    workos.addMembership(org.id, member.id);
+    const { verifier, grants } = createWorkosIdentityProvider(workos.config());
+    const unused = vi.fn(async () => member.email);
+    await expect(
+      grants.resolveEnvironmentScope(
+        { userId: member.id, sessionId: "session_lazy", orgId: org.id },
+        unused,
+        { freshMembership: true },
+      ),
+    ).resolves.toMatchObject({ kind: "scoped", organization: { orgId: org.id } });
+    expect(unused).not.toHaveBeenCalled();
+
+    const orphan = workos.addUser({ id: "user_lazy_email_deleted" });
+    await verifier.deleteUser!(orphan.id);
+    const requestsBefore = workos.requests.length;
+    await expect(
+      grants.resolveEnvironmentScope(
+        { userId: orphan.id, sessionId: "session_lazy_deleted" },
+        async () => (await verifier.getUser(orphan.id)).email,
+        { freshMembership: true },
+      ),
+    ).rejects.toMatchObject({ status: 404 });
+    expect(workos.requests.slice(requestsBefore)).not.toContainEqual(
+      expect.objectContaining({ method: "POST", path: "/organizations" }),
+    );
+  });
+
+  it("preserves migrated ownership across email/SSO grants, refresh, membership and revocation", async () => {
+    const user = workos.addUser({
+      id: "user_production_migration",
+      email: "migration@example.net",
+    });
+    workos.addOrganization({ id: "org_production_migration", name: "Personal migration" });
+    workos.addMembership("org_production_migration", user.id);
+    const { verifier, grants } = createWorkosIdentityProvider(
+      workos.config({
+        workosIdentityMap: {
+          clientId: workos.clientId,
+          users: { user_existing_migration: user.id },
+          organizations: { org_existing_migration: "org_production_migration" },
+        },
+      }),
+    );
+    await expect(verifier.getUser("user_existing_migration")).resolves.toMatchObject({
+      id: "user_existing_migration",
+      email: user.email,
+    });
+    await verifier.createOtpChallenge({ email: user.email });
+    const signedIn = await verifier.authenticateWithOtp({
+      email: user.email,
+      code: workos.currentMagicAuth(user.email)!.code,
+    });
+    expect(signedIn.user.id).toBe("user_existing_migration");
+    const refreshed = await verifier.refreshTokens({
+      refreshToken: signedIn.refreshToken,
+      organizationId: "org_existing_migration",
+    });
+    expect(refreshed.organizationId).toBe("org_existing_migration");
+    const session = await verifier.verifyAccessToken(refreshed.accessToken);
+    expect(session).toMatchObject({
+      userId: "user_existing_migration",
+      orgId: "org_existing_migration",
+    });
+    await expect(
+      grants.resolveEnvironmentScope(session, user.email, { freshMembership: true }),
+    ).resolves.toMatchObject({ kind: "scoped", organization: { orgId: "org_existing_migration" } });
+    await expect(grants.countOrganizationMembers("org_existing_migration", 2)).resolves.toBe(1);
+    const verifierString = "migration-test-pkce-verifier";
+    const code = workos.issueAuthorizationCode(user.email, {
+      codeChallenge: createHash("sha256").update(verifierString).digest("base64url"),
+    });
+    await expect(
+      verifier.exchangeAuthorizationCode({ code, codeVerifier: verifierString }),
+    ).resolves.toMatchObject({ user: { id: "user_existing_migration" } });
+    const other = await workos.signAccessToken({
+      sub: "user_other_migration",
+      sid: "session_other",
+    });
+    await expect(verifier.verifyAccessToken(other)).resolves.toMatchObject({
+      userId: "user_other_migration",
+    });
+    const sibling = await workos.signAccessToken({ sub: user.id, clientId: "client_other" });
+    await expect(verifier.verifyAccessToken(sibling)).rejects.toThrow();
+    workos.removeMembership("org_production_migration", user.id);
+    await expect(
+      grants.resolveEnvironmentScope(session, user.email, { freshMembership: true }),
+    ).resolves.toMatchObject({ kind: "selection_required", why: "not_a_member" });
+    await verifier.deleteUser!("user_existing_migration");
+    await expect(verifier.getUser("user_existing_migration")).rejects.toMatchObject({
+      status: 404,
+    });
+    await expect(verifier.deleteUser!("user_existing_migration")).resolves.toBeUndefined();
+  });
+  it("returns the user and session ids from a valid token", async () => {
+    const auth = createWorkosAuth(workos.config());
+    const token = await workos.signAccessToken({ sub: "user_123", sid: "session_456" });
+    await expect(auth.verifyAccessToken(token)).resolves.toEqual({
+      userId: "user_123",
+      sessionId: "session_456",
+    });
+  });
+
+  it("rejects an expired token", async () => {
+    const auth = createWorkosAuth(workos.config());
+    const token = await workos.signAccessToken({
+      sub: "user_123",
+      sid: "session_456",
+      expiresIn: "-1s",
+    });
+    await expect(auth.verifyAccessToken(token)).rejects.toThrow();
+  });
+
+  it("rejects an unexpired token older than the accepted age", async () => {
+    const auth = createWorkosAuth(workos.config());
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const stale = await workos.signAccessToken({
+      sub: "user_123",
+      sid: "session_456",
+      expiresIn: "24h",
+      issuedAt: nowSeconds - ACCESS_TOKEN_MAX_AGE_SECONDS - 60,
+    });
+    await expect(auth.verifyAccessToken(stale)).rejects.toThrow(/older than the accepted age/u);
+
+    const inHand = await workos.signAccessToken({
+      sub: "user_123",
+      sid: "session_456",
+      expiresIn: "24h",
+      issuedAt: nowSeconds - ACCESS_TOKEN_MAX_AGE_SECONDS + 60,
+    });
+    await expect(auth.verifyAccessToken(inHand)).resolves.toMatchObject({ userId: "user_123" });
+  });
+
+  it("rejects a token without an iat claim, whose age cannot be bounded", async () => {
+    const auth = createWorkosAuth(workos.config());
+    const token = await workos.signAccessToken({
+      sub: "user_123",
+      sid: "session_456",
+      issuedAt: null,
+    });
+    await expect(auth.verifyAccessToken(token)).rejects.toThrow(/older than the accepted age/u);
+  });
+
+  it("accepts a token whose iat is slightly ahead of this clock", async () => {
+    const auth = createWorkosAuth(workos.config());
+    const token = await workos.signAccessToken({
+      sub: "user_123",
+      sid: "session_456",
+      issuedAt: Math.floor(Date.now() / 1000) + 30,
+    });
+    await expect(auth.verifyAccessToken(token)).resolves.toMatchObject({ userId: "user_123" });
+  });
+
+  it("rejects a token signed by a key the JWKS does not publish", async () => {
+    const other = await generateKeyPair("RS256");
+    const token = await new SignJWT({ sub: "user_123", sid: "session_456" })
+      .setProtectedHeader({ alg: "RS256", kid: "not-in-the-jwks" })
+      .setIssuedAt()
+      .setExpirationTime("5m")
+      .sign(other.privateKey);
+    const auth = createWorkosAuth(workos.config());
+    await expect(auth.verifyAccessToken(token)).rejects.toThrow();
+  });
+
+  it("rejects a token from an unexpected issuer", async () => {
+    const auth = createWorkosAuth(workos.config());
+    const token = await workos.signAccessToken({
+      sub: "user_123",
+      sid: "session_456",
+      issuer: "https://evil.example.com/",
+    });
+    await expect(auth.verifyAccessToken(token)).rejects.toThrow();
+  });
+
+  it("rejects a token when a wrong issuer is pinned", async () => {
+    const auth = createWorkosAuth(workos.config({ workosIssuer: `${workos.origin}/` }));
+    const token = await workos.signAccessToken({ sub: "user_123", sid: "session_456" });
+    await expect(auth.verifyAccessToken(token)).rejects.toThrow();
+  });
+
+  it("accepts a token whose issuer matches an explicit override", async () => {
+    const auth = createWorkosAuth(workos.config({ workosIssuer: "https://auth.example.com" }));
+    const token = await workos.signAccessToken({
+      sub: "user_123",
+      sid: "session_456",
+      issuer: "https://auth.example.com",
+    });
+    await expect(auth.verifyAccessToken(token)).resolves.toMatchObject({ userId: "user_123" });
+  });
+
+  it("omits orgId for a token minted without the claim", async () => {
+    const auth = createWorkosAuth(workos.config());
+    const token = await workos.signAccessToken({ sub: "user_123", sid: "session_456" });
+    await expect(auth.verifyAccessToken(token)).resolves.toEqual({
+      userId: "user_123",
+      sessionId: "session_456",
+    });
+  });
+
+  it("returns the org_id claim when the token carries one", async () => {
+    const auth = createWorkosAuth(workos.config());
+    const token = await workos.signAccessToken({
+      sub: "user_123",
+      sid: "session_456",
+      orgId: "org_789",
+    });
+    await expect(auth.verifyAccessToken(token)).resolves.toEqual({
+      userId: "user_123",
+      sessionId: "session_456",
+      orgId: "org_789",
+    });
+  });
+
+  it("rejects a token minted for a different application in the same environment", async () => {
+    const auth = createWorkosAuth(workos.config());
+    const token = await workos.signAccessToken({
+      sub: "user_123",
+      sid: "session_456",
+      clientId: "client_01SIBLING",
+    });
+    await expect(auth.verifyAccessToken(token)).rejects.toThrow();
+  });
+
+  it("rejects a token carrying no client_id claim", async () => {
+    const auth = createWorkosAuth(workos.config());
+    const token = await workos.signAccessToken({
+      sub: "user_123",
+      sid: "session_456",
+      clientId: null,
+    });
+    await expect(auth.verifyAccessToken(token)).rejects.toThrow();
+  });
+
+  it("accepts a token whose client_id is this application's", async () => {
+    const auth = createWorkosAuth(workos.config());
+    const token = await workos.signAccessToken({
+      sub: "user_123",
+      sid: "session_456",
+      clientId: workos.clientId,
+    });
+    await expect(auth.verifyAccessToken(token)).resolves.toMatchObject({ userId: "user_123" });
+  });
+
+  it("rejects a malformed token", async () => {
+    const auth = createWorkosAuth(workos.config());
+    await expect(auth.verifyAccessToken("not-a-jwt")).rejects.toThrow();
+  });
+
+  it("rejects a token missing the session id", async () => {
+    const auth = createWorkosAuth(workos.config());
+    const token = await workos.signAccessToken({ sub: "user_123" });
+    await expect(auth.verifyAccessToken(token)).rejects.toThrow();
+  });
+});
+
+describe("issuer discovery", () => {
+  it("verifies against the environment-scoped issuer the metadata advertises", async () => {
+    expect(workos.issuer.endsWith(`/${workos.clientId}`)).toBe(false);
+    const auth = createWorkosAuth(workos.config());
+    const token = await workos.signAccessToken({ sub: "user_disco", sid: "session_disco" });
+    await expect(auth.verifyAccessToken(token)).resolves.toEqual({
+      userId: "user_disco",
+      sessionId: "session_disco",
+    });
+  });
+
+  it("fetches the metadata document exactly once across concurrent verifications", async () => {
+    const auth = createWorkosAuth(workos.config());
+    const before = workos.requests.length;
+    const tokens = await Promise.all(
+      [1, 2, 3, 4, 5].map((n) => workos.signAccessToken({ sub: `user_${n}`, sid: `session_${n}` })),
+    );
+
+    await Promise.all(tokens.map((token) => auth.verifyAccessToken(token)));
+
+    const discoveries = workos.requests
+      .slice(before)
+      .filter((request) => request.path === discoveryPath(workos.clientId));
+    expect(discoveries).toHaveLength(1);
+  });
+
+  it("classifies unavailable discovery metadata as a provider fault", async () => {
+    const auth = createWorkosAuth(workos.config({ workosApiUrl: "http://127.0.0.1:1" }));
+    const token = await workos.signAccessToken({ sub: "user_123", sid: "session_456" });
+    await expect(auth.verifyAccessToken(token)).rejects.toMatchObject({
+      name: "IdentityProviderError",
+      status: 503,
+    });
+  });
+
+  it("bounds the discovery fetch with an abort signal", async () => {
+    const realFetch = globalThis.fetch;
+    const signals: Array<AbortSignal | null | undefined> = [];
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(((
+      ...args: Parameters<typeof fetch>
+    ) => {
+      const [input, init] = args;
+      if (String(input).includes(".well-known/openid-configuration")) {
+        signals.push(init?.signal);
+      }
+      return realFetch(...args);
+    }) as typeof fetch);
+
+    try {
+      const auth = createWorkosAuth(workos.config());
+      const token = await workos.signAccessToken({ sub: "user_abort", sid: "session_abort" });
+      await expect(auth.verifyAccessToken(token)).resolves.toMatchObject({ userId: "user_abort" });
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(signals).toHaveLength(1);
+    expect(signals[0]).toBeInstanceOf(AbortSignal);
+  });
+
+  it("skips discovery entirely when both the issuer and JWKS url are pinned", async () => {
+    const auth = createWorkosAuth(
+      workos.config({
+        workosIssuer: workos.issuer,
+        workosJwksUrl: `${workos.origin}/sso/jwks/${workos.clientId}`,
+      }),
+    );
+    const before = workos.requests.length;
+    const token = await workos.signAccessToken({ sub: "user_pinned", sid: "session_pinned" });
+
+    await expect(auth.verifyAccessToken(token)).resolves.toMatchObject({ userId: "user_pinned" });
+    expect(
+      workos.requests.slice(before).filter((r) => r.path === discoveryPath(workos.clientId)),
+    ).toHaveLength(0);
+  });
+});
+
+describe("organizations", () => {
+  it("lists a user's memberships with the organization names served inline", async () => {
+    const auth = createWorkosAuth(workos.config());
+    const user = workos.addUser({});
+    const acme = workos.addOrganization({ name: "Acme Corp" });
+    const other = workos.addOrganization({ name: "Side Project" });
+    workos.addMembership(acme.id, user.id);
+    workos.addMembership(other.id, user.id);
+    const before = workos.requests.length;
+
+    const memberships = await auth.listUserOrganizationMemberships(user.id);
+
+    expect(memberships).toEqual(
+      expect.arrayContaining([
+        { orgId: acme.id, orgName: "Acme Corp" },
+        { orgId: other.id, orgName: "Side Project" },
+      ]),
+    );
+    expect(memberships).toHaveLength(2);
+    expect(workos.requests.slice(before)).toHaveLength(1);
+    expect(workos.requests[before]?.authorization).toBe(`Bearer ${workos.apiKey}`);
+    expect(workos.requests[before]?.path).toBe("/user_management/organization_memberships");
+  });
+
+  it("paginates membership authorization inputs beyond WorkOS's 100-row cap", async () => {
+    const auth = createWorkosAuth(workos.config());
+    const user = workos.addUser({});
+    for (let index = 0; index < 101; index += 1) {
+      const organization = workos.addOrganization({ name: `Org ${index}` });
+      workos.addMembership(organization.id, user.id);
+    }
+    const before = workos.requests.length;
+    await expect(auth.listUserOrganizationMemberships(user.id)).resolves.toHaveLength(101);
+    expect(
+      workos.requests
+        .slice(before)
+        .filter((request) => request.path === "/user_management/organization_memberships"),
+    ).toHaveLength(2);
+  });
+
+  it("returns an empty list for a user in no organizations", async () => {
+    const auth = createWorkosAuth(workos.config());
+    await expect(auth.listUserOrganizationMemberships(workos.addUser({}).id)).resolves.toEqual([]);
+  });
+
+  it("does not return another user's memberships", async () => {
+    const auth = createWorkosAuth(workos.config());
+    const owner = workos.addUser({});
+    const stranger = workos.addUser({});
+    const org = workos.addOrganization({ name: "Owner Only" });
+    workos.addMembership(org.id, owner.id);
+
+    await expect(auth.listUserOrganizationMemberships(stranger.id)).resolves.toEqual([]);
+  });
+
+  describe("malformed listing responses", () => {
+    const malformed: Array<[string, unknown]> = [
+      ["a body with no data array", { object: "list" }],
+      ["a data field that is not an array", { object: "list", data: { organization_id: "org_a" } }],
+      ["an entry that is not an object", { object: "list", data: ["org_a"] }],
+      ["an entry with no organization id", { object: "list", data: [{ status: "active" }] }],
+      [
+        "an entry whose organization id is blank",
+        { object: "list", data: [{ organization_id: "" }] },
+      ],
+    ];
+
+    it.each(malformed)("throws on %s", async (_label, body) => {
+      const auth = createWorkosAuth(
+        workos.config({
+          workosIssuer: workos.issuer,
+          workosJwksUrl: `${workos.origin}/sso/jwks/${workos.clientId}`,
+        }),
+      );
+      const spy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+        new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+      try {
+        await expect(auth.listUserOrganizationMemberships("user_1")).rejects.toThrow();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
+
+  it("creates an organization through the Organizations API and returns its id", async () => {
+    const auth = createWorkosAuth(workos.config());
+    const before = workos.requests.length;
+
+    const created = await auth.createOrganization("Personal — ada@example.com");
+
+    expect(created.orgName).toBe("Personal — ada@example.com");
+    expect(created.orgId).toMatch(/^org_/);
+    expect(workos.requests[before]?.path).toBe("/organizations");
+    expect(workos.requests[before]?.authorization).toBe(`Bearer ${workos.apiKey}`);
+  });
+
+  it("creates a membership that the listing then returns", async () => {
+    const auth = createWorkosAuth(workos.config());
+    const user = workos.addUser({});
+    const org = await auth.createOrganization("Fresh Workspace");
+
+    await auth.createOrganizationMembership(org.orgId, user.id);
+
+    await expect(auth.listUserOrganizationMemberships(user.id)).resolves.toEqual([
+      { orgId: org.orgId, orgName: "Fresh Workspace" },
+    ]);
+  });
+
+  it("throws a WorkosApiError when the membership already exists", async () => {
+    const auth = createWorkosAuth(workos.config());
+    const user = workos.addUser({});
+    const org = await auth.createOrganization("Duplicate Test");
+    await auth.createOrganizationMembership(org.orgId, user.id);
+
+    await expect(auth.createOrganizationMembership(org.orgId, user.id)).rejects.toMatchObject({
+      name: "IdentityProviderError",
+      status: 409,
+    });
+  });
+});
+
+describe("getUser", () => {
+  it("sends the API key and maps the WorkOS user to our shape", async () => {
+    const user = workos.addUser({
+      email: "ada@example.com",
+      first_name: "Ada",
+      last_name: "Lovelace",
+      profile_picture_url: "https://cdn.example.com/ada.png",
+    });
+    const auth = createWorkosAuth(workos.config());
+    const before = workos.requests.length;
+
+    await expect(auth.getUser(user.id)).resolves.toEqual({
+      id: user.id,
+      email: "ada@example.com",
+      name: "Ada Lovelace",
+      avatarUrl: "https://cdn.example.com/ada.png",
+    });
+    expect(workos.requests[before]?.authorization).toBe(`Bearer ${workos.apiKey}`);
+  });
+
+  it("omits name and avatar when WorkOS has neither", async () => {
+    const user = workos.addUser({ email: "nameless@example.com" });
+    const auth = createWorkosAuth(workos.config());
+    await expect(auth.getUser(user.id)).resolves.toEqual({
+      id: user.id,
+      email: "nameless@example.com",
+    });
+  });
+
+  it("builds a name from whichever name parts exist", async () => {
+    const user = workos.addUser({ email: "grace@example.com", first_name: "Grace" });
+    const auth = createWorkosAuth(workos.config());
+    await expect(auth.getUser(user.id)).resolves.toMatchObject({ name: "Grace" });
+  });
+
+  it("throws when WorkOS returns an error status", async () => {
+    const auth = createWorkosAuth(workos.config());
+    await expect(auth.getUser("user_does_not_exist")).rejects.toThrow();
+  });
+});
+
+async function testWorkosAuth(
+  timeouts: Pick<WorkosApiConfig, "workosRequestTimeoutMs" | "workosGrantTimeoutMs">,
+  onGrant?: RequestListener,
+) {
+  const server = createServer((request, response) => {
+    if (!onGrant) return;
+    if (request.method !== "POST" || request.url !== "/user_management/authenticate") {
+      response.writeHead(404).end();
+      return;
+    }
+    onGrant(request, response);
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  onTestFinished(() => {
+    server.closeAllConnections();
+    return server[Symbol.asyncDispose]();
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("failed to bind");
+  return createWorkosAuth(
+    workos.config({ ...timeouts, workosApiUrl: `http://127.0.0.1:${address.port}` }),
+  );
+}
+
+describe("request deadlines", () => {
+  it("aborts a hung provider call at the deadline as a 504 provider fault", async () => {
+    const auth = await testWorkosAuth({ workosRequestTimeoutMs: 200 });
+    const caught = await auth.getUser("user_1").catch((error: unknown) => error);
+    expect(caught).toMatchObject({ name: "IdentityProviderError", status: 504 });
+    expect((caught as Error).message).toBe("WorkOS /user_management/users/user_1 timed out");
+  });
+
+  it("gives grant calls the longer grant deadline, not the request one", async () => {
+    const { WORKOS_GRANT_TIMEOUT_MS, WORKOS_REQUEST_TIMEOUT_MS } = await import("./workos");
+    expect(WORKOS_GRANT_TIMEOUT_MS).toBeGreaterThan(WORKOS_REQUEST_TIMEOUT_MS);
+
+    const auth = await testWorkosAuth(
+      { workosRequestTimeoutMs: 100, workosGrantTimeoutMs: 5_000 },
+      async (request, response) => {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        const upstream = await fetch(`${workos.origin}/user_management/authenticate`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: await text(request),
+        });
+        response
+          .writeHead(upstream.status, { "content-type": "application/json" })
+          .end(await upstream.text());
+      },
+    );
+
+    workos.addUser({ email: "slow-grant@example.com" });
+    await fetch(`${workos.origin}/user_management/magic_auth`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "slow-grant@example.com" }),
+    });
+    const live = workos.currentMagicAuth("slow-grant@example.com");
+    if (!live) throw new Error("no live magic auth");
+
+    const tokens = await auth.authenticateWithOtp({
+      email: "slow-grant@example.com",
+      code: live.code,
+    });
+    expect(tokens.user.email).toBe("slow-grant@example.com");
+  });
+
+  it("still aborts a grant call that exceeds the grant deadline", async () => {
+    const auth = await testWorkosAuth({ workosRequestTimeoutMs: 50, workosGrantTimeoutMs: 200 });
+    const caught = await auth
+      .authenticateWithOtp({ email: "hang@example.com", code: "123456" })
+      .catch((error: unknown) => error);
+    expect(caught).toMatchObject({ name: "IdentityProviderError", status: 504 });
+    expect((caught as Error).message).toBe("WorkOS /user_management/authenticate timed out");
+  });
+});
+
+it("revokes the verified session across refresh rotations without ending other sign-ins", async () => {
+  const auth = createWorkosAuth(workos.config());
+  const email = `session-revoke-${crypto.randomUUID()}@example.test`;
+  await auth.createOtpChallenge({ email });
+  const first = await auth.authenticateWithOtp({
+    email,
+    code: workos.currentMagicAuth(email)!.code,
+  });
+  const binding = await auth.verifyAccessToken(first.accessToken);
+  const rotated = await auth.refreshTokens({ refreshToken: first.refreshToken });
+  expect((await auth.verifyAccessToken(rotated.accessToken)).sessionId).toBe(binding.sessionId);
+  await auth.createOtpChallenge({ email });
+  const other = await auth.authenticateWithOtp({
+    email,
+    code: workos.currentMagicAuth(email)!.code,
+  });
+  await auth.revokeSession(binding.sessionId);
+  await expect(auth.refreshTokens({ refreshToken: rotated.refreshToken })).rejects.toThrow(
+    "refresh token was rejected",
+  );
+  await expect(auth.refreshTokens({ refreshToken: other.refreshToken })).resolves.toMatchObject({
+    user: { id: binding.userId },
+  });
+});
+
+describe("refreshTokens", () => {
+  const SHORT_REFRESH_BUDGET = { workosGrantTimeoutMs: 2_000 };
+
+  async function refreshAgainst(status: number, body: unknown) {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const respond = vi.fn<RequestListener>((_request, response) => {
+      response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+    });
+    const startedAt = performance.now();
+    const auth = await testWorkosAuth(SHORT_REFRESH_BUDGET, respond);
+    const error = await auth
+      .refreshTokens({ refreshToken: "rt_test" })
+      .catch((error: unknown) => error);
+    return {
+      error,
+      attempts: respond.mock.calls.length,
+      elapsedMs: performance.now() - startedAt,
+    };
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("classifies 400 invalid_grant as a terminal refusal", async () => {
+    const { error, attempts } = await refreshAgainst(400, {
+      error: "invalid_grant",
+      error_description: "Refresh token is invalid or spent",
+    });
+    expect(error).toMatchObject({ name: "RefreshRejectedError" });
+    expect(attempts).toBe(1);
+  });
+
+  it.each([
+    [408, 3, { message: "timeout" }],
+    [429, 3, { message: "slow down" }],
+    [400, 1, { error: "invalid_request", error_description: "malformed" }],
+    [503, 3, { message: "unavailable" }],
+  ])("surfaces provider status %i after %i attempts", async (status, attempts, body) => {
+    const result = await refreshAgainst(status, body);
+    expect(result).toMatchObject({ attempts, error: { name: "IdentityProviderError", status } });
+    expect(result.elapsedMs).toBeLessThan(SHORT_REFRESH_BUDGET.workosGrantTimeoutMs);
+  });
+
+  it("backs off contention and replays the same request until WorkOS answers", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const requests: Array<{ body: string; at: number }> = [];
+    const auth = await testWorkosAuth(SHORT_REFRESH_BUDGET, async (request, response) => {
+      const body = await text(request);
+      requests.push({ body, at: performance.now() });
+      if (requests.length < 3) {
+        response
+          .writeHead(429, { "content-type": "application/json" })
+          .end(JSON.stringify({ message: "slow down" }));
+        return;
+      }
+      response.writeHead(200, { "content-type": "application/json" }).end(
+        JSON.stringify({
+          access_token: "access_rotated",
+          refresh_token: "refresh_rotated",
+          user: { id: "user_1", email: "ada@example.com" },
+        }),
+      );
+    });
+    const tokens = await auth.refreshTokens({ refreshToken: "refresh_initial" });
+
+    expect(tokens).toMatchObject({
+      accessToken: "access_rotated",
+      refreshToken: "refresh_rotated",
+    });
+    expect(requests).toHaveLength(3);
+    expect(new Set(requests.map(({ body }) => body)).size).toBe(1);
+    const [first, second, third] = requests.map(({ at }) => at);
+    expect(second! - first!).toBeGreaterThanOrEqual(200);
+    expect(third! - second!).toBeGreaterThanOrEqual(450);
+  });
+
+  it("recovers the original rotated pair after the provider response is interrupted", async () => {
+    const requests: string[] = [];
+    let minted: string | undefined;
+    const pair = {
+      access_token: "access_rotated",
+      refresh_token: "refresh_rotated",
+      user: { id: "user_1", email: "ada@example.com" },
+      organization_id: "org_1",
+    };
+    const auth = await testWorkosAuth({}, async (request, response) => {
+      const body = await text(request);
+      requests.push(body);
+      if (!minted) {
+        minted = JSON.stringify(pair);
+        response.writeHead(200, { "content-type": "application/json" });
+        response.write(minted.slice(0, 8), () => response.destroy());
+        return;
+      }
+      if (body !== requests[0]) {
+        response.writeHead(400).end(JSON.stringify({ error: "invalid_grant" }));
+        return;
+      }
+      response.writeHead(200, { "content-type": "application/json" }).end(minted);
+    });
+    const tokens = await auth.refreshTokens({
+      refreshToken: "refresh_initial",
+      organizationId: "org_1",
+    });
+
+    expect(requests).toHaveLength(2);
+    expect(tokens).toMatchObject({
+      accessToken: "access_rotated",
+      refreshToken: "refresh_rotated",
+      organizationId: "org_1",
+    });
+  });
+
+  it("bounds response-body reads and stops when the configured refresh deadline is exhausted", async () => {
+    const respond = vi.fn<RequestListener>((_request, response) => {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.write('{"access_token":');
+    });
+    const auth = await testWorkosAuth({ workosGrantTimeoutMs: 500 }, respond);
+    await expect(auth.refreshTokens({ refreshToken: "rt_test" })).rejects.toMatchObject({
+      name: "IdentityProviderError",
+      status: 504,
+    });
+    expect(respond).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("grant failure classification", () => {
+  it("classifies email_verification_required off the Magic Auth grant", () => {
+    expect(classifyMagicAuthFailure({ code: "email_verification_required" })).toBe(
+      "email_verification_required",
+    );
+  });
+
+  it("classifies it off the authorization-code grant too", () => {
+    expect(classifyAuthorizationCodeFailure({ code: "email_verification_required" })).toBe(
+      "email_verification_required",
+    );
+  });
+
+  it("yields undefined for an unrecognised refusal body", () => {
+    expect(classifyMagicAuthFailure({ code: "something_new" })).toBeUndefined();
+  });
+});

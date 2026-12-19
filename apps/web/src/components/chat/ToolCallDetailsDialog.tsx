@@ -1,43 +1,42 @@
-// FILE: ToolCallDetailsDialog.tsx
-// Purpose: Inline details content for command and file-change transcript rows.
-// Layer: Chat presentation component
-// Exports: ToolCallDetailsContent
-// Depends on: WorkLogEntry.toolDetails
-
-import type { ReactNode } from "react";
-import { createMarkdownCodeFence, formatShellTranscript } from "~/lib/toolCallDetailsFormatting";
+import { Fragment, type ReactNode } from "react";
+import { createMarkdownCodeFence } from "~/lib/toolCallDetailsFormatting";
 import { cn } from "~/lib/utils";
 import type { TimestampFormat } from "../../appSettings";
-import type { WorkLogToolDetails, WorkLogToolOutputDetails } from "../../lib/toolCallDetails";
-import type { WorkLogLiveActivity } from "../../workLog";
-import {
-  formatLiveActivityElapsed,
-  formatLiveActivityProgress,
-  formatLiveActivityStateLabel,
-  useLiveActivityNow,
-} from "../../lib/liveActivityPresentation";
-import { formatTimestamp } from "../../timestampFormat";
+import type { WorkLogToolDetails } from "../../lib/toolCallDetails";
+import type { WorkLogLiveActivity, WorkLogNestedToolCall } from "../../workLog";
+import { useLiveActivityNow } from "../../lib/liveActivityPresentation";
 import ChatMarkdown from "../ChatMarkdown";
+import { useTranslation } from "~/i18n";
+import {
+  liveActivitySection,
+  toolDetailSections,
+  type WorkDetailOutputMeta,
+  type WorkDetailSection,
+} from "./workDetailSections";
 
-const DETAIL_HEADER_CLASS_NAME = "border-b border-border/45 px-3 py-2 text-[10px] font-medium";
+const DETAIL_HEADER_CLASS_NAME =
+  "border-b border-[color:var(--color-border)] px-3 py-2 text-ui-xs font-medium";
 const DETAIL_CODE_BLOCK_CLASS_NAME =
-  "max-h-[min(46vh,30rem)] overflow-auto whitespace-pre-wrap break-words font-chat-code text-[11px] leading-relaxed text-foreground/88";
-const TOOL_DETAILS_MARKDOWN_CLASS_NAME =
-  "text-[length:var(--app-font-size-ui,12px)] leading-relaxed";
+  "max-h-[min(46vh,30rem)] overflow-auto whitespace-pre-wrap break-words font-chat-code text-chat-code leading-relaxed text-foreground";
+const TOOL_DETAILS_MARKDOWN_CLASS_NAME = "text-ui leading-relaxed";
 
 export function ToolCallDetailsContent({
   details,
   activity,
+  nestedToolCalls,
   timestampFormat,
 }: {
   details: WorkLogToolDetails | undefined;
   activity?: WorkLogLiveActivity | undefined;
+  nestedToolCalls?: ReadonlyArray<WorkLogNestedToolCall> | undefined;
   timestampFormat: TimestampFormat;
 }) {
-  if (!details && !activity) {
+  const { t } = useTranslation();
+
+  if (!details && !activity && (nestedToolCalls?.length ?? 0) === 0) {
     return (
-      <div className="rounded-lg border border-border/45 bg-background/60 px-3 py-2 text-sm text-muted-foreground">
-        No detailed payload was available for this tool call.
+      <div className="rounded-lg border border-[color:var(--color-border)] bg-foreground/2 px-3 py-2 text-ui leading-snug text-muted-foreground">
+        {t("chat:toolCallDetails_noPayload")}
       </div>
     );
   }
@@ -47,23 +46,53 @@ export function ToolCallDetailsContent({
       {activity ? (
         <LiveActivityMetadata activity={activity} timestampFormat={timestampFormat} />
       ) : null}
+      {toolDetailSections(details, nestedToolCalls, t).map((section) => (
+        <ToolDetailSectionContent
+          key={`${section.kind}:${"title" in section ? section.title : ""}`}
+          section={section}
+        />
+      ))}
+    </>
+  );
+}
 
-      {details?.command ? (
+function ToolDetailSectionContent({ section }: { section: WorkDetailSection }) {
+  switch (section.kind) {
+    case "calls":
+      return (
+        <ToolDetailSection title={section.title}>
+          <ul className="space-y-1">
+            {section.calls.map((call, index) => (
+              <li
+                key={`${call.tool}:${index}`}
+                className="flex min-w-0 items-baseline justify-between gap-2 rounded-md border border-[color:var(--color-border)] bg-foreground/2 px-2 py-1"
+              >
+                <span className="min-w-0 break-words font-chat-code text-chat-code text-foreground">
+                  {call.tool}
+                </span>
+                {call.status ? (
+                  <span className="shrink-0 text-ui-xs text-muted-foreground">{call.status}</span>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        </ToolDetailSection>
+      );
+    case "command":
+      return (
         <div className="space-y-2">
-          <MarkdownToolCodeBlock language="bash">
-            {formatShellTranscript(details.command, details.output)}
-          </MarkdownToolCodeBlock>
-          {details.output ? <ToolOutputMetadata output={details.output} /> : null}
+          <MarkdownToolCodeBlock language="bash">{section.transcript}</MarkdownToolCodeBlock>
+          <ToolOutputMetadata meta={section.meta} />
         </div>
-      ) : null}
-
-      {details?.files?.length ? (
-        <ToolDetailSection title="Files">
+      );
+    case "files":
+      return (
+        <ToolDetailSection title={section.title}>
           <div className="flex flex-wrap gap-1.5">
-            {details.files.map((file) => (
+            {section.files.map((file) => (
               <span
                 key={file}
-                className="max-w-full rounded-md border border-border/45 bg-background/70 px-2 py-1 font-chat-code text-[11px] text-foreground/82"
+                className="max-w-full rounded-md border border-[color:var(--color-border)] bg-foreground/2 px-2 py-1 font-chat-code text-chat-code text-foreground"
                 title={file}
               >
                 {file}
@@ -71,36 +100,44 @@ export function ToolCallDetailsContent({
             ))}
           </div>
         </ToolDetailSection>
-      ) : null}
-
-      {details?.diff ? (
-        <ToolDetailSection title="Diff">
-          <DiffCodeBlock>{details.diff}</DiffCodeBlock>
+      );
+    case "diff":
+      return (
+        <ToolDetailSection title={section.title}>
+          <DiffCodeBlock>{section.diff}</DiffCodeBlock>
         </ToolDetailSection>
-      ) : null}
-
-      {details?.edits?.length ? (
-        <ToolDetailSection title="Edits">
+      );
+    case "diff-unavailable":
+      return (
+        <ToolDetailSection title={section.title}>
+          <p className="text-ui-sm text-muted-foreground" data-tool-diff-unavailable="true">
+            {section.text}
+          </p>
+        </ToolDetailSection>
+      );
+    case "edits":
+      return (
+        <ToolDetailSection title={section.title}>
           <div className="space-y-3">
-            {details.edits.map((edit, index) => (
+            {section.edits.map((edit, index) => (
               <div
                 key={`${edit.path ?? "edit"}:${index}`}
-                className="overflow-hidden rounded-lg border border-border/45 bg-background/58"
+                className="overflow-hidden rounded-lg border border-[color:var(--color-border)] bg-foreground/2"
               >
                 {edit.path ? (
-                  <div className="border-b border-border/45 px-3 py-2 font-chat-code text-[11px] text-muted-foreground/72">
+                  <div className="border-b border-[color:var(--color-border)] px-3 py-2 font-chat-code text-chat-code text-muted-foreground">
                     {edit.path}
                   </div>
                 ) : null}
                 <div className="grid gap-0 md:grid-cols-2">
-                  {edit.oldText !== undefined ? (
-                    <TextChangeBlock title="Before" tone="remove">
-                      {edit.oldText}
+                  {edit.before ? (
+                    <TextChangeBlock title={edit.before.label} tone="remove">
+                      {edit.before.text}
                     </TextChangeBlock>
                   ) : null}
-                  {edit.newText !== undefined ? (
-                    <TextChangeBlock title="After" tone="add">
-                      {edit.newText}
+                  {edit.after ? (
+                    <TextChangeBlock title={edit.after.label} tone="add">
+                      {edit.after.text}
                     </TextChangeBlock>
                   ) : null}
                 </div>
@@ -108,25 +145,35 @@ export function ToolCallDetailsContent({
             ))}
           </div>
         </ToolDetailSection>
-      ) : null}
-
-      {details?.content ? (
-        <ToolDetailSection title="Written Content">
-          <MarkdownToolCodeBlock language="text">{details.content}</MarkdownToolCodeBlock>
+      );
+    case "code":
+      return (
+        <ToolDetailSection title={section.title}>
+          <MarkdownToolCodeBlock language="text">{section.text}</MarkdownToolCodeBlock>
         </ToolDetailSection>
-      ) : null}
-
-      {details?.output && !details.command ? <ToolOutputSection output={details.output} /> : null}
-    </>
-  );
-}
-
-function formatActivityTimestamp(value: string, timestampFormat: TimestampFormat): string {
-  const timestamp = Date.parse(value);
-  if (Number.isNaN(timestamp)) {
-    return value;
+      );
+    case "output":
+      return (
+        <ToolDetailSection title={section.title}>
+          <div className="space-y-3">
+            {section.blocks.map((block) =>
+              block.label === null ? (
+                <MarkdownToolCodeBlock key="output" language="text">
+                  {block.text}
+                </MarkdownToolCodeBlock>
+              ) : (
+                <LabeledCodeBlock key={block.label} title={block.label} tone={block.tone}>
+                  {block.text}
+                </LabeledCodeBlock>
+              ),
+            )}
+            <ToolOutputMetadata meta={section.meta} />
+          </div>
+        </ToolDetailSection>
+      );
+    case "fields":
+      return null;
   }
-  return formatTimestamp(value, timestampFormat);
 }
 
 function LiveActivityMetadata({
@@ -136,51 +183,29 @@ function LiveActivityMetadata({
   activity: WorkLogLiveActivity;
   timestampFormat: TimestampFormat;
 }) {
-  const stateLabel = formatLiveActivityStateLabel(activity.state);
+  const { t, formatLocale } = useTranslation();
   const nowMs = useLiveActivityNow(activity);
-  const elapsed = formatLiveActivityElapsed(activity, nowMs);
-  const progress =
-    activity.progress !== undefined ? formatLiveActivityProgress(activity.progress) : null;
+  const section = liveActivitySection(activity, nowMs, t, timestampFormat, formatLocale);
 
   return (
-    <ToolDetailSection title="Activity">
-      <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-3 gap-y-1.5 rounded-lg border border-border/45 bg-background/60 px-3 py-2.5 text-[11px]">
-        <dt className="text-muted-foreground/56">Status</dt>
-        <dd className="text-foreground/84">{stateLabel}</dd>
-        {activity.startedAt ? (
-          <>
-            <dt className="text-muted-foreground/56">Started</dt>
-            <dd className="text-foreground/84">
-              <time dateTime={activity.startedAt} title={activity.startedAt}>
-                {formatActivityTimestamp(activity.startedAt, timestampFormat)}
-              </time>
+    <ToolDetailSection title={section.title ?? ""}>
+      <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-3 gap-y-1.5 rounded-lg border border-[color:var(--color-border)] bg-foreground/2 px-3 py-2.5 text-ui-sm">
+        {section.fields.map((field) => (
+          <Fragment key={field.label}>
+            <dt className="text-muted-foreground">{field.label}</dt>
+            <dd
+              className={cn("break-words text-foreground", field.numeric ? "tabular-nums" : null)}
+            >
+              {field.dateTime ? (
+                <time dateTime={field.dateTime} title={field.dateTime}>
+                  {field.value}
+                </time>
+              ) : (
+                field.value
+              )}
             </dd>
-          </>
-        ) : null}
-        <dt className="text-muted-foreground/56">Last activity</dt>
-        <dd className="text-foreground/84">
-          <time dateTime={activity.lastActivityAt} title={activity.lastActivityAt}>
-            {formatActivityTimestamp(activity.lastActivityAt, timestampFormat)}
-          </time>
-        </dd>
-        {elapsed ? (
-          <>
-            <dt className="text-muted-foreground/56">Elapsed</dt>
-            <dd className="tabular-nums text-foreground/84">{elapsed}</dd>
-          </>
-        ) : null}
-        {progress ? (
-          <>
-            <dt className="text-muted-foreground/56">Progress</dt>
-            <dd className="tabular-nums text-foreground/84">{progress}</dd>
-          </>
-        ) : null}
-        {activity.detail ? (
-          <>
-            <dt className="text-muted-foreground/56">Detail</dt>
-            <dd className="break-words text-foreground/84">{activity.detail}</dd>
-          </>
-        ) : null}
+          </Fragment>
+        ))}
       </dl>
     </ToolDetailSection>
   );
@@ -199,62 +224,37 @@ function MarkdownToolCodeBlock(props: { language: string; children: string }) {
 function ToolDetailSection(props: { title: string; children: ReactNode }) {
   return (
     <section className="space-y-2">
-      <h3 className="text-[11px] font-medium text-muted-foreground/56">{props.title}</h3>
+      <h3 className="text-ui-sm font-medium text-muted-foreground">{props.title}</h3>
       {props.children}
     </section>
   );
 }
 
-function ToolOutputMetadata({ output }: { output: WorkLogToolOutputDetails }) {
-  if (output.exitCode === undefined && !output.truncated) {
-    return null;
-  }
+function ToolOutputMetadata({ meta }: { meta: WorkDetailOutputMeta | null }) {
+  if (!meta) return null;
   return (
-    <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground/68">
-      {output.exitCode !== undefined ? (
-        <span className="rounded-full border border-border/45 px-2 py-0.5">
-          Exit code {output.exitCode}
+    <div className="flex flex-wrap items-center gap-2 text-ui-sm text-muted-foreground">
+      {meta.exitCode ? (
+        <span className="rounded-full border border-[color:var(--color-border)] px-2 py-0.5">
+          {meta.exitCode}
         </span>
       ) : null}
-      {output.truncated ? (
-        <span className="rounded-full border border-amber-500/30 bg-amber-500/8 px-2 py-0.5 text-amber-200/90">
-          Truncated
+      {meta.truncated ? (
+        <span className="rounded-full border border-warning/30 bg-warning/8 px-2 py-0.5 text-warning">
+          {meta.truncated}
         </span>
       ) : null}
     </div>
   );
 }
 
-function ToolOutputSection({ output }: { output: WorkLogToolOutputDetails }) {
-  return (
-    <ToolDetailSection title="Output">
-      <div className="space-y-3">
-        {output.output ? (
-          <MarkdownToolCodeBlock language="text">{output.output}</MarkdownToolCodeBlock>
-        ) : null}
-        {output.stdout ? (
-          <LabeledCodeBlock title="Stdout" tone="output">
-            {output.stdout}
-          </LabeledCodeBlock>
-        ) : null}
-        {output.stderr ? (
-          <LabeledCodeBlock title="Stderr" tone="error">
-            {output.stderr}
-          </LabeledCodeBlock>
-        ) : null}
-        <ToolOutputMetadata output={output} />
-      </div>
-    </ToolDetailSection>
-  );
-}
-
 function LabeledCodeBlock(props: { title: string; tone: "output" | "error"; children: string }) {
   return (
-    <div className="overflow-hidden rounded-lg border border-border/45 bg-background/58">
+    <div className="overflow-hidden rounded-lg border border-[color:var(--color-border)] bg-foreground/2">
       <div
         className={cn(
           DETAIL_HEADER_CLASS_NAME,
-          props.tone === "error" ? "text-rose-200/88" : "text-muted-foreground/60",
+          props.tone === "error" ? "text-destructive" : "text-muted-foreground",
         )}
       >
         {props.title}
@@ -268,14 +268,16 @@ function TextChangeBlock(props: { title: string; tone: "add" | "remove"; childre
   return (
     <div
       className={cn(
-        "min-w-0 border-border/45 md:[&:not(:first-child)]:border-l",
-        props.tone === "add" ? "bg-emerald-500/5" : "bg-rose-500/5",
+        "min-w-0 border-[color:var(--color-border)] md:[&:not(:first-child)]:border-l",
+        props.tone === "add" ? "bg-success/5" : "bg-destructive/5",
       )}
     >
       <div
         className={cn(
           DETAIL_HEADER_CLASS_NAME,
-          props.tone === "add" ? "text-emerald-200/82" : "text-rose-200/82",
+          props.tone === "add"
+            ? "text-[var(--color-decoration-added)]"
+            : "text-[var(--color-decoration-deleted)]",
         )}
       >
         {props.title}
@@ -290,10 +292,10 @@ function ToolCodeBlock(props: { children: string; tone?: "default" | "command"; 
     <pre
       className={cn(
         DETAIL_CODE_BLOCK_CLASS_NAME,
-        props.tone === "command" && "text-sky-100/92",
+        props.tone === "command" && "text-foreground",
         props.bare
           ? "px-3 py-2.5"
-          : "rounded-lg border border-border/45 bg-background/70 px-3 py-2.5",
+          : "rounded-lg border border-[color:var(--color-border)] bg-foreground/2 px-3 py-2.5",
       )}
     >
       {props.children}
@@ -304,20 +306,20 @@ function ToolCodeBlock(props: { children: string; tone?: "default" | "command"; 
 function DiffCodeBlock({ children }: { children: string }) {
   const lines = children.split(/\r?\n/);
   return (
-    <pre className="max-h-[min(52vh,34rem)] overflow-auto rounded-lg border border-border/45 bg-background/70 px-0 py-2 font-chat-code text-[11px] leading-relaxed">
+    <pre className="max-h-[min(52vh,34rem)] overflow-auto rounded-lg border border-[color:var(--color-border)] bg-foreground/2 px-0 py-2 font-chat-code text-chat-code leading-relaxed">
       {lines.map((line, index) => (
         <span
           key={`${index}:${line.slice(0, 24)}`}
           className={cn(
             "block min-w-max whitespace-pre-wrap break-words px-3",
             line.startsWith("+") && !line.startsWith("+++")
-              ? "bg-emerald-500/8 text-emerald-100/92"
+              ? "bg-success/8 text-[var(--color-decoration-added)]"
               : null,
             line.startsWith("-") && !line.startsWith("---")
-              ? "bg-rose-500/8 text-rose-100/92"
+              ? "bg-destructive/8 text-[var(--color-decoration-deleted)]"
               : null,
-            line.startsWith("@@") ? "text-sky-200/90" : null,
-            /^(diff --git|index |--- |\+\+\+ )/.test(line) ? "text-muted-foreground/62" : null,
+            line.startsWith("@@") ? "text-info" : null,
+            /^(diff --git|index |--- |\+\+\+ )/.test(line) ? "text-muted-foreground" : null,
           )}
         >
           {line.length > 0 ? line : " "}

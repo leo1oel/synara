@@ -102,10 +102,14 @@ function readFeatureFlagState(): FeatureFlagState {
       return cachedFeatureFlagState;
     }
 
+    const nextState = normalizeFeatureFlagState(raw ? JSON.parse(raw) : null);
     cachedRawFeatureFlagState = raw;
-    cachedFeatureFlagState = normalizeFeatureFlagState(raw ? JSON.parse(raw) : null);
-    return cachedFeatureFlagState;
+    cachedFeatureFlagState = nextState;
+    return nextState;
   } catch {
+    // Do not cache a raw value whose parse failed, or a later read of the same value would resurrect the previous state.
+    cachedRawFeatureFlagState = undefined;
+    cachedFeatureFlagState = DEFAULT_FEATURE_FLAG_STATE;
     return DEFAULT_FEATURE_FLAG_STATE;
   }
 }
@@ -119,9 +123,7 @@ function writeFeatureFlagState(state: FeatureFlagState): void {
       window.localStorage.setItem(FEATURE_FLAG_STORAGE_KEY, raw);
       cachedRawFeatureFlagState = raw;
       cachedFeatureFlagState = state;
-    } catch {
-      // Local feature flags are best-effort developer tools.
-    }
+    } catch {}
   }
 
   for (const listener of listeners) {

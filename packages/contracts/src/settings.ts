@@ -1,14 +1,48 @@
 import { Schema } from "effect";
-import { TrimmedString } from "./baseSchemas";
+import { IsoDateTime, NonNegativeInt, TrimmedString } from "./baseSchemas";
 import { DEFAULT_GIT_TEXT_GENERATION_MODEL } from "./model";
-import { ModelSelection, ProviderKind, ThreadEnvironmentMode } from "./orchestration";
+import { ModelSelection, ProviderKind, RuntimeMode, ThreadEnvironmentMode } from "./orchestration";
+import { ProviderInstanceConfigMap, ProviderInstanceId } from "./providerInstance";
 
 const StringSetting = TrimmedString.check(Schema.isMaxLength(4096));
 const CustomModels = Schema.Array(Schema.String.check(Schema.isMaxLength(256))).pipe(
   Schema.withDecodingDefault(() => []),
 );
+export const DEFAULT_CODEX_ACCOUNT_ID = "default";
+
+export const SidechatExpiry = Schema.Literals(["1h", "24h", "never"]);
+export type SidechatExpiry = typeof SidechatExpiry.Type;
+export const THREAD_TITLE_MAX_WORDS_OPTIONS = [3, 4, 5, 6, 7, 8] as const;
+export const ThreadTitleMaxWords = Schema.Literals(THREAD_TITLE_MAX_WORDS_OPTIONS);
+export type ThreadTitleMaxWords = typeof ThreadTitleMaxWords.Type;
+export const DEFAULT_THREAD_TITLE_MAX_WORDS: ThreadTitleMaxWords = 6;
+
+export const SourceControlWritingStyle = Schema.Literals(["repository", "conventional", "custom"]);
+export type SourceControlWritingStyle = typeof SourceControlWritingStyle.Type;
+export const MAX_SOURCE_CONTROL_CUSTOM_INSTRUCTIONS_LENGTH = 4096;
+export const SourceControlCustomInstructions = Schema.String.check(
+  Schema.isMaxLength(MAX_SOURCE_CONTROL_CUSTOM_INSTRUCTIONS_LENGTH),
+);
+
+export const CodexAccountId = TrimmedString.check(Schema.isMaxLength(64));
+export type CodexAccountId = typeof CodexAccountId.Type;
+
+export const CodexAccountConfig = Schema.Struct({
+  id: CodexAccountId,
+  label: StringSetting.pipe(Schema.withDecodingDefault(() => "")),
+  homePath: StringSetting.pipe(Schema.withDecodingDefault(() => "")),
+  shadowHomePath: StringSetting.pipe(Schema.withDecodingDefault(() => "")),
+});
+export type CodexAccountConfig = typeof CodexAccountConfig.Type;
+
+const CodexAccountConfigs = Schema.Array(CodexAccountConfig).pipe(
+  Schema.withDecodingDefault(() => []),
+);
 
 const ProviderSettingsBase = {
+  // Compatibility-only view field. The server normalizes persisted values to true
+  // (a persisted false first moves onto `providerInstances.<kind>.enabled`) and the
+  // patch contract deliberately has no corresponding mutation.
   enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(() => true)),
   binaryPath: StringSetting.pipe(Schema.withDecodingDefault(() => "")),
   customModels: CustomModels,
@@ -18,17 +52,48 @@ export const CodexServerProviderSettings = Schema.Struct({
   ...ProviderSettingsBase,
   binaryPath: StringSetting.pipe(Schema.withDecodingDefault(() => "codex")),
   homePath: StringSetting.pipe(Schema.withDecodingDefault(() => "")),
+  accounts: CodexAccountConfigs,
+  selectedAccountId: CodexAccountId.pipe(
+    Schema.withDecodingDefault(() => DEFAULT_CODEX_ACCOUNT_ID),
+  ),
 });
 export type CodexServerProviderSettings = typeof CodexServerProviderSettings.Type;
 
 export const ClaudeServerProviderSettings = Schema.Struct({
   ...ProviderSettingsBase,
   binaryPath: StringSetting.pipe(Schema.withDecodingDefault(() => "claude")),
+  homePath: StringSetting.pipe(Schema.withDecodingDefault(() => "")),
   launchArgs: Schema.String.check(Schema.isMaxLength(4096)).pipe(
     Schema.withDecodingDefault(() => ""),
   ),
+  // Claude Code keeps Artifact publishing (and `/design`, `/slides`) off for Agent SDK sessions unless the host opts in.
+  enableArtifacts: Schema.Boolean.pipe(Schema.withDecodingDefault(() => false)),
+  // On by default, as upstream: resuming a large session after a long pause
+  // re-caches the whole history in one request, which can take several percent
+  // of a usage window. Synara asks the way Claude Code's interactive resume
+  // prompt does; embedded (SDK) Claude Code alone never asks.
+  confirmColdCacheResume: Schema.Boolean.pipe(Schema.withDecodingDefault(() => true)),
+  // Lattice profile only. Off by default: the embedded panel's Claude loads only
+  // Lattice's MCP server (strictMcpConfig), because Claude Code otherwise waits
+  // for every user-configured MCP server and claude.ai connector before its
+  // first request. On restores the user's own MCP servers at that startup cost.
+  loadUserMcpServers: Schema.Boolean.pipe(Schema.withDecodingDefault(() => false)),
 });
 export type ClaudeServerProviderSettings = typeof ClaudeServerProviderSettings.Type;
+
+export const TURN_IDLE_TIMEOUT_CHOICES = [
+  "default",
+  "5",
+  "10",
+  "15",
+  "20",
+  "30",
+  "60",
+  "120",
+  "off",
+] as const;
+export const TurnIdleTimeout = Schema.Literals(TURN_IDLE_TIMEOUT_CHOICES);
+export type TurnIdleTimeout = typeof TurnIdleTimeout.Type;
 
 export const AntigravityServerProviderSettings = Schema.Struct({
   ...ProviderSettingsBase,
@@ -64,62 +129,112 @@ export const OpenCodeServerProviderSettings = Schema.Struct({
 });
 export type OpenCodeServerProviderSettings = typeof OpenCodeServerProviderSettings.Type;
 
-export const KiloServerProviderSettings = Schema.Struct({
-  ...ProviderSettingsBase,
-  binaryPath: StringSetting.pipe(Schema.withDecodingDefault(() => "kilo")),
-  serverUrl: StringSetting.pipe(Schema.withDecodingDefault(() => "")),
-  serverPasswordConfigured: Schema.Boolean.pipe(Schema.withDecodingDefault(() => false)),
-});
-export type KiloServerProviderSettings = typeof KiloServerProviderSettings.Type;
-
 export const PiServerProviderSettings = Schema.Struct({
   ...ProviderSettingsBase,
   binaryPath: StringSetting.pipe(Schema.withDecodingDefault(() => "pi")),
   agentDir: StringSetting.pipe(Schema.withDecodingDefault(() => "")),
 });
 export type PiServerProviderSettings = typeof PiServerProviderSettings.Type;
+export const OmpServerProviderSettings = Schema.Struct({
+  ...ProviderSettingsBase,
+  binaryPath: StringSetting.pipe(Schema.withDecodingDefault(() => "omp")),
+  agentDir: StringSetting.pipe(Schema.withDecodingDefault(() => "")),
+});
+export type OmpServerProviderSettings = typeof OmpServerProviderSettings.Type;
+
+export const DevinServerProviderSettings = Schema.Struct({
+  ...ProviderSettingsBase,
+  binaryPath: StringSetting.pipe(Schema.withDecodingDefault(() => "devin")),
+});
+export type DevinServerProviderSettings = typeof DevinServerProviderSettings.Type;
 
 const DisabledSkillNames = Schema.Array(Schema.String.check(Schema.isMaxLength(256))).pipe(
   Schema.withDecodingDefault(() => []),
 );
 
-// User-level skill toggles. Skills are keyed by lowercased name because the
-// unified catalog dedupes provider copies of the same skill by name.
 export const SkillsServerSettings = Schema.Struct({
   disabled: DisabledSkillNames,
 });
 export type SkillsServerSettings = typeof SkillsServerSettings.Type;
 
+export const KeepAwakeMode = Schema.Literals(["always", "agent", "off"]);
+export type KeepAwakeMode = typeof KeepAwakeMode.Type;
+export const DEFAULT_KEEP_AWAKE_MODE: KeepAwakeMode = "off";
+
+export const NewThreadDefaults = Schema.Struct({
+  modelSelectionByProvider: Schema.Record(ProviderInstanceId, ModelSelection).pipe(
+    Schema.withDecodingDefault(() => ({})),
+  ),
+  activeProvider: Schema.NullOr(ProviderInstanceId).pipe(Schema.withDecodingDefault(() => null)),
+  runtimeMode: Schema.NullOr(RuntimeMode).pipe(Schema.withDecodingDefault(() => null)),
+});
+export type NewThreadDefaults = typeof NewThreadDefaults.Type;
+
 export const ServerSettings = Schema.Struct({
+  autoResumeAfterUsageLimits: Schema.Boolean.pipe(Schema.withDecodingDefault(() => false)),
+  // Off by default: switching spends another account's allowance and continues from a summary.
+  autoSwitchAccountOnUsageLimit: Schema.Boolean.pipe(Schema.withDecodingDefault(() => false)),
+  // Server-owned epoch: disabling invalidates pending waits across a rapid re-enable/restart.
+  usageLimitRecoveryEpoch: NonNegativeInt.pipe(Schema.withDecodingDefault(() => 0)),
+  backgroundCompactionEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(() => false)),
   enableAssistantStreaming: Schema.Boolean.pipe(Schema.withDecodingDefault(() => true)),
   enableProviderUpdateChecks: Schema.Boolean.pipe(Schema.withDecodingDefault(() => true)),
+  keepAwakeMode: KeepAwakeMode.pipe(Schema.withDecodingDefault(() => DEFAULT_KEEP_AWAKE_MODE)),
+  turnIdleTimeout: TurnIdleTimeout.pipe(Schema.withDecodingDefault(() => "default" as const)),
+  lowerProviderProcessPriority: Schema.Boolean.pipe(Schema.withDecodingDefault(() => true)),
   defaultThreadEnvMode: ThreadEnvironmentMode.pipe(Schema.withDecodingDefault(() => "local")),
   addProjectBaseDirectory: StringSetting.pipe(Schema.withDecodingDefault(() => "")),
+  githubInboxIncludeUpstreams: Schema.Boolean.pipe(Schema.withDecodingDefault(() => false)),
+  inboxChatRecapsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(() => true)),
+  sidechatExpiry: SidechatExpiry.pipe(Schema.withDecodingDefault(() => "1h")),
+  threadTitleMaxWords: ThreadTitleMaxWords.pipe(
+    Schema.withDecodingDefault(() => DEFAULT_THREAD_TITLE_MAX_WORDS),
+  ),
+  sourceControlWritingStyle: SourceControlWritingStyle.pipe(
+    Schema.withDecodingDefault(() => "repository"),
+  ),
+  sourceControlCustomInstructions: SourceControlCustomInstructions.pipe(
+    Schema.withDecodingDefault(() => ""),
+  ),
+  gitAttributionEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(() => true)),
   textGenerationModelSelection: ModelSelection.pipe(
     Schema.withDecodingDefault(() => ({
       provider: "codex" as const,
       model: DEFAULT_GIT_TEXT_GENERATION_MODEL,
     })),
   ),
+  compileRepairModelSelection: ModelSelection.pipe(
+    Schema.withDecodingDefault(() => ({
+      provider: "codex" as const,
+      model: DEFAULT_GIT_TEXT_GENERATION_MODEL,
+    })),
+  ),
+  // Lattice proofreading. Null inherits textGenerationModelSelection, so an
+  // install that never chose a proofreading model follows its Git writing model.
+  proofreadModelSelection: Schema.NullOr(ModelSelection).pipe(
+    Schema.withDecodingDefault(() => null),
+  ),
   providers: Schema.Struct({
     codex: CodexServerProviderSettings.pipe(Schema.withDecodingDefault(() => ({}))),
     claudeAgent: ClaudeServerProviderSettings.pipe(Schema.withDecodingDefault(() => ({}))),
     cursor: CursorServerProviderSettings.pipe(Schema.withDecodingDefault(() => ({}))),
+    devin: DevinServerProviderSettings.pipe(Schema.withDecodingDefault(() => ({}))),
     antigravity: AntigravityServerProviderSettings.pipe(Schema.withDecodingDefault(() => ({}))),
     grok: GrokServerProviderSettings.pipe(Schema.withDecodingDefault(() => ({}))),
     droid: DroidServerProviderSettings.pipe(Schema.withDecodingDefault(() => ({}))),
-    kilo: KiloServerProviderSettings.pipe(Schema.withDecodingDefault(() => ({}))),
     opencode: OpenCodeServerProviderSettings.pipe(Schema.withDecodingDefault(() => ({}))),
     pi: PiServerProviderSettings.pipe(Schema.withDecodingDefault(() => ({}))),
+    omp: OmpServerProviderSettings.pipe(Schema.withDecodingDefault(() => ({}))),
   }).pipe(Schema.withDecodingDefault(() => ({}))),
+  providerInstances: ProviderInstanceConfigMap.pipe(Schema.withDecodingDefault(() => ({}))),
   skills: SkillsServerSettings.pipe(Schema.withDecodingDefault(() => ({}))),
+  newThreadDefaults: NewThreadDefaults.pipe(Schema.withDecodingDefault(() => ({}))),
+  onboardingCompletedAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
 export const DEFAULT_SERVER_SETTINGS: ServerSettings = Schema.decodeSync(ServerSettings)({});
 
-// Public settings are structurally separate so the RPC contract can remain an
-// explicitly redacted boundary if server-only settings gain more fields later.
 export const ServerSettingsView = ServerSettings;
 export type ServerSettingsView = typeof ServerSettingsView.Type;
 
@@ -129,34 +244,60 @@ export const DEFAULT_SERVER_SETTINGS_VIEW: ServerSettingsView = Schema.decodeSyn
 
 const ModelSelectionPatch = Schema.Struct({
   provider: Schema.optionalKey(ProviderKind),
+  instanceId: Schema.optionalKey(ProviderInstanceId),
   model: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(256))),
-  options: Schema.optionalKey(Schema.Unknown),
+  // Provider options arrive untyped (effort, speed, variant, thinking), but they
+  // must be carried as JSON: the RPC's JSON codec encodes `Schema.Unknown` as
+  // null, which silently dropped every option this patch wrote — a task's
+  // reasoning effort and speed among them.
+  options: Schema.optionalKey(Schema.Json),
 });
 
 const ProviderSettingsBasePatch = {
-  enabled: Schema.optionalKey(Schema.Boolean),
   binaryPath: Schema.optionalKey(StringSetting),
   customModels: Schema.optionalKey(CustomModels),
 };
 
 export const ServerSettingsPatch = Schema.Struct({
+  autoResumeAfterUsageLimits: Schema.optionalKey(Schema.Boolean),
+  autoSwitchAccountOnUsageLimit: Schema.optionalKey(Schema.Boolean),
+  backgroundCompactionEnabled: Schema.optionalKey(Schema.Boolean),
   enableAssistantStreaming: Schema.optionalKey(Schema.Boolean),
   enableProviderUpdateChecks: Schema.optionalKey(Schema.Boolean),
+  keepAwakeMode: Schema.optionalKey(KeepAwakeMode),
+  turnIdleTimeout: Schema.optionalKey(TurnIdleTimeout),
+  lowerProviderProcessPriority: Schema.optionalKey(Schema.Boolean),
   defaultThreadEnvMode: Schema.optionalKey(ThreadEnvironmentMode),
   addProjectBaseDirectory: Schema.optionalKey(StringSetting),
+  githubInboxIncludeUpstreams: Schema.optionalKey(Schema.Boolean),
+  inboxChatRecapsEnabled: Schema.optionalKey(Schema.Boolean),
+  sidechatExpiry: Schema.optionalKey(SidechatExpiry),
+  threadTitleMaxWords: Schema.optionalKey(ThreadTitleMaxWords),
+  sourceControlWritingStyle: Schema.optionalKey(SourceControlWritingStyle),
+  sourceControlCustomInstructions: Schema.optionalKey(SourceControlCustomInstructions),
+  gitAttributionEnabled: Schema.optionalKey(Schema.Boolean),
   textGenerationModelSelection: Schema.optionalKey(ModelSelectionPatch),
+  compileRepairModelSelection: Schema.optionalKey(ModelSelectionPatch),
+  // A whole selection replaces the override; null returns to inheriting.
+  proofreadModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   providers: Schema.optionalKey(
     Schema.Struct({
       codex: Schema.optionalKey(
         Schema.Struct({
           ...ProviderSettingsBasePatch,
           homePath: Schema.optionalKey(StringSetting),
+          accounts: Schema.optionalKey(CodexAccountConfigs),
+          selectedAccountId: Schema.optionalKey(CodexAccountId),
         }),
       ),
       claudeAgent: Schema.optionalKey(
         Schema.Struct({
           ...ProviderSettingsBasePatch,
+          homePath: Schema.optionalKey(StringSetting),
           launchArgs: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(4096))),
+          enableArtifacts: Schema.optionalKey(Schema.Boolean),
+          confirmColdCacheResume: Schema.optionalKey(Schema.Boolean),
+          loadUserMcpServers: Schema.optionalKey(Schema.Boolean),
         }),
       ),
       cursor: Schema.optionalKey(
@@ -168,13 +309,6 @@ export const ServerSettingsPatch = Schema.Struct({
       antigravity: Schema.optionalKey(Schema.Struct(ProviderSettingsBasePatch)),
       grok: Schema.optionalKey(Schema.Struct(ProviderSettingsBasePatch)),
       droid: Schema.optionalKey(Schema.Struct(ProviderSettingsBasePatch)),
-      kilo: Schema.optionalKey(
-        Schema.Struct({
-          ...ProviderSettingsBasePatch,
-          serverUrl: Schema.optionalKey(StringSetting),
-          serverPassword: Schema.optionalKey(StringSetting),
-        }),
-      ),
       opencode: Schema.optionalKey(
         Schema.Struct({
           ...ProviderSettingsBasePatch,
@@ -190,13 +324,32 @@ export const ServerSettingsPatch = Schema.Struct({
           agentDir: Schema.optionalKey(StringSetting),
         }),
       ),
+      devin: Schema.optionalKey(Schema.Struct(ProviderSettingsBasePatch)),
+      omp: Schema.optionalKey(
+        Schema.Struct({
+          ...ProviderSettingsBasePatch,
+          binaryPath: Schema.optionalKey(StringSetting),
+          agentDir: Schema.optionalKey(StringSetting),
+        }),
+      ),
     }),
   ),
+  providerInstances: Schema.optionalKey(ProviderInstanceConfigMap),
   skills: Schema.optionalKey(
     Schema.Struct({
       disabled: Schema.optionalKey(Schema.Array(Schema.String.check(Schema.isMaxLength(256)))),
     }),
   ),
+  newThreadDefaults: Schema.optionalKey(
+    Schema.Struct({
+      modelSelectionByProvider: Schema.optionalKey(
+        Schema.Record(ProviderInstanceId, ModelSelection),
+      ),
+      activeProvider: Schema.optionalKey(Schema.NullOr(ProviderInstanceId)),
+      runtimeMode: Schema.optionalKey(Schema.NullOr(RuntimeMode)),
+    }),
+  ),
+  onboardingCompletedAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 

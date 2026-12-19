@@ -1,11 +1,6 @@
-// FILE: threadUnblock.ts
-// Purpose: Abandons the provider delivery blockers that quarantine a thread.
-// Layer: Web orchestration helper
-// Exports: unblockThreadFromClient, describeThreadUnblockResult, isProviderDeliveryReconciliationConflict, type ThreadUnblockResult
-
+import { t } from "~/i18n";
 import type { NativeApi, ThreadId } from "@synara/contracts";
 
-/** Code the server returns when a blocker no longer matches the requested state. */
 export const PROVIDER_DELIVERY_RECONCILIATION_CONFLICT_CODE =
   "PROVIDER_DELIVERY_RECONCILIATION_CONFLICT";
 
@@ -17,17 +12,11 @@ type ThreadUnblockApi = Pick<
 >;
 
 export type ThreadUnblockResult =
-  /** At least one blocker was abandoned, so the thread accepts commands again. */
+  /** Delivery blockers were abandoned; provider runtime recovery is separate. */
   | { readonly kind: "unblocked"; readonly reconciledCount: number }
-  /** Nothing was blocking the thread anymore. */
   | { readonly kind: "already-clear" }
-  /** Every blocker changed state concurrently (another client or a restart settled it). */
   | { readonly kind: "resolved-elsewhere" };
 
-/**
- * The reconciliation conflict is expected, not exceptional: two clients (or a
- * client and a server restart) can race to settle the same blocker.
- */
 export function isProviderDeliveryReconciliationConflict(error: unknown): boolean {
   return (
     typeof error === "object" &&
@@ -37,15 +26,7 @@ export function isProviderDeliveryReconciliationConflict(error: unknown): boolea
   );
 }
 
-/**
- * Settles every delivery that keeps a thread quarantined by abandoning it: the
- * ambiguous command is never replayed (it may have reached the provider), but
- * the server replays the side effects that were skipped after it, so messages
- * sent while the thread was blocked are dispatched again.
- *
- * Blockers are reconciled oldest-first because abandoning one replays the
- * commands that follow it, which can settle the later blockers on its own.
- */
+/** Blockers are reconciled oldest-first because abandoning one replays the commands after it, which can settle later blockers. */
 export async function unblockThreadFromClient(
   api: ThreadUnblockApi,
   threadId: ThreadId,
@@ -72,8 +53,26 @@ export async function unblockThreadFromClient(
     }
   }
 
+  // Reconciliation replays skipped messages. If the provider is still broken,
+  // that replay can create a new blocker before the RPC returns. Do not clear
+  // the error banner or announce success from the old delivery's outcome alone.
+  const remaining = await api.listProviderDeliveryBlockers({ threadId });
+  if (remaining.length > 0) {
+    throw new Error(
+      "The provider is still blocking this thread. " +
+        (remaining[0]?.lastError ?? t("lattice:resolveTheProviderErrorBeforeRetrying")),
+    );
+  }
+
   if (reconciledCount > 0) return { kind: "unblocked", reconciledCount };
   return conflictCount > 0 ? { kind: "resolved-elsewhere" } : { kind: "already-clear" };
+}
+
+export function resolveThreadUnblockTarget(
+  targetThreadId: unknown,
+  fallbackThreadId: ThreadId | null,
+): ThreadId | null {
+  return typeof targetThreadId === "string" ? (targetThreadId as ThreadId) : fallbackThreadId;
 }
 
 export type ThreadUnblockNotice = {
@@ -82,29 +81,27 @@ export type ThreadUnblockNotice = {
   readonly description: string;
 };
 
-/** Copy for each outcome. Every branch tells the user what to do next, because
- *  the command that failed is deliberately never re-sent on their behalf. */
 export function describeThreadUnblockResult(result: ThreadUnblockResult): ThreadUnblockNotice {
   switch (result.kind) {
     case "unblocked":
       return {
         type: "success",
-        title: "Thread unblocked",
+        title: t("lattice:deliveryBlockersCleared"),
         description:
-          "Messages skipped while it was blocked were retried. Resend your last message if the thread stays idle.",
+          "Skipped messages were retried. Resend your last message if idle; clearing a delivery blocker does not repair a provider runtime error.",
       };
     case "resolved-elsewhere":
       return {
         type: "info",
-        title: "Blocker already cleared",
-        description: "Another session settled the failure. Resend your last message to continue.",
+        title: t("chat:threadBlockerCleared"),
+        description: t("chat:threadBlockerClearedDescription"),
       };
     case "already-clear":
       return {
         type: "info",
-        title: "Thread is already unblocked",
+        title: t("lattice:noDeliveryBlockers"),
         description:
-          "No provider failure is holding it back. Resend your last message to continue.",
+          "No delivery is blocking this thread. If the provider still reports an error, resolve it before you resend your message.",
       };
   }
 }

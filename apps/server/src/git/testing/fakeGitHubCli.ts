@@ -1,30 +1,28 @@
-// FILE: fakeGitHubCli.ts
-// Purpose: Shared test fake for the GitHubCli service — scripted `gh` responses (PR lists,
-//          views, checkout, repo lookups) plus a call log for command assertions.
-// Layer: Server test utility (imported by *.test.ts only; never by production code)
-// Note: list responses decode through the live layer's decodePullRequestListJson so raw
-//       gh-shaped fixtures ("OPEN", "CONFLICTING", …) normalize exactly like production.
-
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 
-import { Effect } from "effect";
+import { Effect, Semaphore } from "effect";
 import type {
   GitPullRequestCheck,
   GitPullRequestComment,
   PullRequestMergeCapabilities,
+  PullRequestStack,
 } from "@synara/contracts";
 
 import { GitHubCliError } from "../Errors.ts";
+import { GITHUB_READ_SLOTS } from "../githubReadGate.ts";
 import {
   decodePullRequestListJson,
-  decodeRepositoryPullRequestListJson,
-  PULL_REQUEST_LIST_JSON_FIELDS,
+  decodeRepositoryInboxJson,
+  decodeRepositoryInvolvementJson,
 } from "../Layers/GitHubCli.ts";
 import {
   type GitHubCliShape,
+  type GitHubIssueDetailData,
   type GitHubPullRequestDetailData,
-  type GitHubPullRequestListItem,
   type GitHubPullRequestSummary,
+  type GitHubRepositoryChangeProbe,
+  type GitHubRepositoryInboxLookup,
   PULL_REQUEST_SUMMARY_JSON_FIELDS,
 } from "../Services/GitHubCli.ts";
 
@@ -32,6 +30,7 @@ export interface FakeGhScenario {
   prListSequence?: string[];
   prListByHeadSelector?: Record<string, string>;
   createdPrUrl?: string;
+  createdRepositoryUrl?: string;
   defaultBranch?: string;
   pullRequest?: {
     number: number;
@@ -40,24 +39,30 @@ export interface FakeGhScenario {
     baseRefName: string;
     headRefName: string;
     state?: "open" | "closed" | "merged";
+    isDraft?: boolean;
     isCrossRepository?: boolean;
     headRepositoryNameWithOwner?: string | null;
     headRepositoryOwnerLogin?: string | null;
   };
   repositoryCloneUrls?: Record<string, { url: string; sshUrl: string }>;
   pullRequestChecks?: GitPullRequestCheck[];
+  pullRequestHeadSha?: string;
   pullRequestReviewComments?: GitPullRequestComment[];
   pullRequestReviewCommentsTruncated?: boolean;
   failWith?: GitHubCliError;
   reviewCommentsError?: GitHubCliError;
   createPullRequestError?: GitHubCliError;
   viewerLogin?: string;
-  repositoryPullRequestListJson?: string;
+  repositoryInboxJson?: Record<string, string>;
+  repositoryChangeProbe?: GitHubRepositoryChangeProbe;
+  repositoryInvolvementError?: GitHubCliError;
+  repositoryInboxItems?: Record<number, GitHubRepositoryInboxLookup>;
+  issueDetail?: GitHubIssueDetailData;
   pullRequestDetail?: GitHubPullRequestDetailData;
-  pullRequestListItems?: GitHubPullRequestListItem[];
-  reviewRequestedPullRequestNumbers?: number[];
+  pullRequestStack?: PullRequestStack | null;
   mergeCapabilities?: PullRequestMergeCapabilities;
   pullRequestDiff?: { patch: string; truncated: boolean };
+  mergeOutcome?: "merged" | "enqueued";
 }
 
 export type FakePullRequest = NonNullable<FakeGhScenario["pullRequest"]>;
@@ -88,9 +93,11 @@ function isGitHubCliError(error: unknown): error is GitHubCliError {
 export function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
   service: GitHubCliShape;
   ghCalls: string[];
+  createdPrBodies: string[];
 } {
   const prListQueue = [...(scenario.prListSequence ?? [])];
   const ghCalls: string[] = [];
+  const createdPrBodies: string[] = [];
 
   const execute: GitHubCliShape["execute"] = (input) => {
     const args = [...input.args];
@@ -121,12 +128,38 @@ export function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
     }
 
     if (args[0] === "pr" && args[1] === "create") {
+      const bodyFileIndex = args.indexOf("--body-file");
+      const bodyFile = bodyFileIndex >= 0 ? args[bodyFileIndex + 1] : undefined;
+      if (bodyFile) {
+        createdPrBodies.push(readFileSync(bodyFile, "utf8"));
+      }
       if (scenario.createPullRequestError) {
         return Effect.fail(scenario.createPullRequestError);
       }
       return Effect.succeed({
         stdout:
           (scenario.createdPrUrl ?? "https://github.com/example-org/sample-repo/pull/101") + "\n",
+        stderr: "",
+        code: 0,
+        signal: null,
+        timedOut: false,
+      });
+    }
+
+    if (args[0] === "repo" && args[1] === "create") {
+      const requestedName = args[2] ?? "sample-repo";
+      const repositoryUrl =
+        scenario.createdRepositoryUrl ??
+        `https://github.com/${requestedName.includes("/") ? requestedName : `example-org/${requestedName}`}`;
+      const sourceIndex = args.indexOf("--source");
+      const remoteIndex = args.indexOf("--remote");
+      const source = sourceIndex >= 0 ? args[sourceIndex + 1] : input.cwd;
+      const remoteName = remoteIndex >= 0 ? args[remoteIndex + 1] : "origin";
+      if (source && remoteName) {
+        runGitSyncForFakeGh(source, ["remote", "add", remoteName, `${repositoryUrl}.git`]);
+      }
+      return Effect.succeed({
+        stdout: `${repositoryUrl}\n`,
         stderr: "",
         code: 0,
         signal: null,
@@ -271,8 +304,15 @@ export function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
       ],
     }).pipe(Effect.flatMap((result) => decodePullRequestListJson(result.stdout)));
 
+  const fakeInboxFixture = (input: { repository: string; state: string }) =>
+    scenario.repositoryInboxJson?.[`${input.repository}:${input.state}`] ??
+    fakeInboxGraphQlJson({ viewer: scenario.viewerLogin ?? "viewer" });
+
+  const readSlots = Semaphore.makeUnsafe(GITHUB_READ_SLOTS);
+
   return {
     service: {
+      withRead: (effect) => readSlots.withPermits(1)(effect),
       execute,
       getViewerLogin: (input) => {
         ghCalls.push(`api user --jq .login [cwd=${input.cwd}]`);
@@ -280,19 +320,48 @@ export function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
           ? Effect.fail(scenario.failWith)
           : Effect.succeed(scenario.viewerLogin ?? "viewer");
       },
-      listRepositoryPullRequests: (input) => {
-        const involvementArgs =
-          input.involvement === "authored"
-            ? ` --author ${input.viewer}`
-            : input.involvement === "reviewing"
-              ? ` --search review-requested:${input.viewer}`
-              : "";
-        ghCalls.push(
-          `pr list --repo ${input.repository}${involvementArgs} --state ${input.state} --limit ${input.limit ?? 50} --json ${PULL_REQUEST_LIST_JSON_FIELDS}`,
+      listRepositoryInbox: (input) => {
+        ghCalls.push(`api graphql inbox ${input.repository} ${input.state}`);
+        if (scenario.failWith) return Effect.fail(scenario.failWith);
+        return decodeRepositoryInboxJson(fakeInboxFixture(input));
+      },
+      listRepositoryInboxInvolvement: (input) => {
+        ghCalls.push(`api graphql inbox-involvement ${input.repository} ${input.state}`);
+        const failure = scenario.failWith ?? scenario.repositoryInvolvementError;
+        if (failure) return Effect.fail(failure);
+        return decodeRepositoryInvolvementJson(fakeInboxFixture(input));
+      },
+      probeRepositoryInboxChanges: (input) => {
+        ghCalls.push(`api -i repos/${input.repository}/issues (etag=${input.etag ?? "none"})`);
+        if (scenario.failWith) return Effect.fail(scenario.failWith);
+        return Effect.succeed(
+          scenario.repositoryChangeProbe ?? { changed: true, etag: `"etag-${ghCalls.length}"` },
         );
-        return scenario.failWith
-          ? Effect.fail(scenario.failWith)
-          : decodeRepositoryPullRequestListJson(scenario.repositoryPullRequestListJson ?? "[]");
+      },
+      getRepositoryInboxItems: (input) => {
+        ghCalls.push(`api graphql inbox-items ${input.repository} ${input.numbers.join(",")}`);
+        if (scenario.failWith) return Effect.fail(scenario.failWith);
+        const results = new Map<number, GitHubRepositoryInboxLookup>();
+        for (const number of input.numbers) {
+          results.set(number, scenario.repositoryInboxItems?.[number] ?? { _tag: "not-found" });
+        }
+        return Effect.succeed(results);
+      },
+      getIssueDetail: (input) => {
+        ghCalls.push(`issue view ${input.number} --repo ${input.repository}`);
+        if (scenario.failWith) return Effect.fail(scenario.failWith);
+        return scenario.issueDetail
+          ? Effect.succeed(scenario.issueDetail)
+          : Effect.fail(
+              new GitHubCliError({
+                operation: "getIssueDetail",
+                detail: "Fake issue detail was not configured.",
+              }),
+            );
+      },
+      commentOnIssue: (input) => {
+        ghCalls.push(`issue comment ${input.number} --repo ${input.repository}`);
+        return scenario.failWith ? Effect.fail(scenario.failWith) : Effect.void;
       },
       getPullRequestDetail: (input) => {
         ghCalls.push(`pr view ${input.number} --repo ${input.repository}`);
@@ -305,6 +374,12 @@ export function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
                 detail: "Fake pull request detail was not configured.",
               }),
             );
+      },
+      getPullRequestStack: (input) => {
+        ghCalls.push(`graphql stack ${input.number} --repo ${input.repository}`);
+        return scenario.failWith
+          ? Effect.fail(scenario.failWith)
+          : Effect.succeed(scenario.pullRequestStack ?? null);
       },
       getRepositoryMergeCapabilities: (input) => {
         ghCalls.push(`repo view ${input.repository} --json merge-capabilities`);
@@ -321,36 +396,24 @@ export function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
         ghCalls.push(`pr diff ${input.number} --repo ${input.repository}`);
         return Effect.succeed(scenario.pullRequestDiff ?? { patch: "", truncated: false });
       },
+      updatePullRequestBranch: (input) => {
+        ghCalls.push(`pr update-branch ${input.number} --repo ${input.repository}`);
+        return scenario.failWith ? Effect.fail(scenario.failWith) : Effect.void;
+      },
       runPullRequestAction: (input) => {
         ghCalls.push(
           `pr action ${input.action} ${input.number} --repo ${input.repository}${input.mergeMethod ? ` --${input.mergeMethod}` : ""}`,
         );
-        return scenario.failWith ? Effect.fail(scenario.failWith) : Effect.void;
-      },
-      getPullRequestListItem: (input) => {
-        ghCalls.push(`pr view ${input.number} --repo ${input.repository} (list-item)`);
-        const item = scenario.pullRequestListItems?.find((entry) => entry.number === input.number);
-        return item
-          ? Effect.succeed(item)
-          : Effect.fail(
-              scenario.failWith ??
-                new GitHubCliError({
-                  operation: "getPullRequestListItem",
-                  detail: "Pull request not found.",
-                  reason: "other",
-                }),
-            );
-      },
-      listReviewRequestedPullRequestNumbers: (input) => {
-        ghCalls.push(
-          `search prs --repo ${input.repository} --review-requested ${input.viewer} --state open --limit ${input.limit ?? 1_000} --json number`,
-        );
         return scenario.failWith
           ? Effect.fail(scenario.failWith)
-          : Effect.succeed(scenario.reviewRequestedPullRequestNumbers ?? []);
+          : Effect.succeed({ mergeOutcome: scenario.mergeOutcome ?? null });
       },
       commentOnPullRequest: (input) => {
         ghCalls.push(`pr comment ${input.number} --repo ${input.repository}`);
+        return scenario.failWith ? Effect.fail(scenario.failWith) : Effect.void;
+      },
+      editPullRequestTitle: (input) => {
+        ghCalls.push(`pr edit-title ${input.number} --repo ${input.repository}`);
         return scenario.failWith ? Effect.fail(scenario.failWith) : Effect.void;
       },
       listOpenPullRequests: (input) =>
@@ -371,6 +434,7 @@ export function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
             input.title,
             "--body-file",
             input.bodyFile,
+            ...(input.draft === true ? ["--draft"] : []),
           ],
         }).pipe(Effect.asVoid),
       getDefaultBranch: (input) =>
@@ -406,12 +470,13 @@ export function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
             "view",
             input.reference,
             "--json",
-            `${PULL_REQUEST_SUMMARY_JSON_FIELDS},statusCheckRollup`,
+            `${PULL_REQUEST_SUMMARY_JSON_FIELDS},headRefOid,statusCheckRollup`,
           ],
         }).pipe(
           Effect.map((result) => ({
             summary: JSON.parse(result.stdout) as GitHubPullRequestSummary,
             checks: scenario.pullRequestChecks ?? [],
+            headSha: scenario.pullRequestHeadSha ?? null,
           })),
         ),
       getPullRequestReviewComments: (input) => {
@@ -427,5 +492,104 @@ export function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
       },
     },
     ghCalls,
+    createdPrBodies,
   };
+}
+
+type FakeInboxNode = Record<string, unknown>;
+
+export function fakeInboxPullRequestNode(
+  number: number,
+  overrides: FakeInboxNode = {},
+): FakeInboxNode {
+  return {
+    __typename: "PullRequest",
+    number,
+    title: `PR ${number}`,
+    url: `https://github.com/acme/app/pull/${number}`,
+    state: "OPEN",
+    isDraft: false,
+    additions: 1,
+    deletions: 0,
+    createdAt: "2026-07-01T00:00:00Z",
+    updatedAt: "2026-07-02T00:00:00Z",
+    closedAt: null,
+    mergedAt: null,
+    headRefName: `feature-${number}`,
+    baseRefName: "main",
+    reviewDecision: null,
+    mergeable: "MERGEABLE",
+    author: { __typename: "User", login: "someone", avatarUrl: null, url: null, name: null },
+    reviewRequests: { nodes: [] },
+    labels: { nodes: [] },
+    assignees: { nodes: [] },
+    comments: { totalCount: 0 },
+    stackEntry: null,
+    stack: null,
+    ...overrides,
+  };
+}
+
+export function fakeInboxIssueNode(number: number, overrides: FakeInboxNode = {}): FakeInboxNode {
+  return {
+    __typename: "Issue",
+    number,
+    title: `Issue ${number}`,
+    url: `https://github.com/acme/app/issues/${number}`,
+    state: "OPEN",
+    stateReason: null,
+    createdAt: "2026-07-01T00:00:00Z",
+    updatedAt: "2026-07-02T00:00:00Z",
+    closedAt: null,
+    author: { __typename: "User", login: "someone", avatarUrl: null, url: null, name: null },
+    labels: { nodes: [] },
+    assignees: { nodes: [] },
+    comments: { totalCount: 0 },
+    ...overrides,
+  };
+}
+
+export function fakeInboxGraphQlJson(input: {
+  viewer?: string;
+  pullRequests?: FakeInboxNode[];
+  pullRequestTotalCount?: number;
+  issues?: FakeInboxNode[];
+  issueTotalCount?: number;
+  mine?: FakeInboxNode[];
+  mineIssueCount?: number;
+  reviewRequested?: number[] | null;
+  reviewRequestedCount?: number;
+  rateLimit?: { cost?: number; remaining: number; resetAt: string } | null;
+  errors?: Array<{ type?: string; message: string; path?: Array<string | number> }>;
+}): string {
+  const pullRequests = input.pullRequests ?? [];
+  const issues = input.issues ?? [];
+  const mine = input.mine ?? [];
+  const reviewRequested = input.reviewRequested === undefined ? [] : input.reviewRequested;
+  return JSON.stringify({
+    data: {
+      viewer: { login: input.viewer ?? "viewer" },
+      rateLimit:
+        input.rateLimit === undefined
+          ? { cost: 5, remaining: 4_900, resetAt: "2026-07-15T01:00:00Z" }
+          : input.rateLimit,
+      repository: {
+        pullRequests: {
+          totalCount: input.pullRequestTotalCount ?? pullRequests.length,
+          nodes: pullRequests,
+        },
+        issues: { totalCount: input.issueTotalCount ?? issues.length, nodes: issues },
+      },
+      mine: { issueCount: input.mineIssueCount ?? mine.length, nodes: mine },
+      ...(reviewRequested === null
+        ? {}
+        : {
+            reviewRequested: {
+              issueCount: input.reviewRequestedCount ?? reviewRequested.length,
+              nodes: reviewRequested.map((number) => ({ number })),
+            },
+          }),
+    },
+    ...(input.errors ? { errors: input.errors } : {}),
+  });
 }

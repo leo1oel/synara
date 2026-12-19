@@ -1,35 +1,18 @@
-// FILE: KanbanNewTaskDialog.tsx
-// Purpose: Linear-style "New task" dialog — a compact composer that drafts a task
-//          (prompt + provider/model/effort + permissions + mode + environment + voice)
-//          and drops it into the board's Draft column. Model state is driven through
-//          a scratch composer-draft-store thread so the split model + effort/options
-//          pickers work exactly like a fresh chat composer; the project's regular
-//          composer draft is untouched.
-// Layer: Kanban UI component
-// Exports: KanbanNewTaskDialog
-
-import type {
-  ProjectId,
-  ProviderInteractionMode,
-  ProviderKind,
-  RuntimeMode,
-} from "@synara/contracts";
+import type { ProjectId, ProviderInteractionMode } from "@synara/contracts";
 import { useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
+  getProviderInstanceOptions,
   getProviderStartOptions,
   resolveAssistantDeliveryMode,
   useAppSettings,
 } from "~/appSettings";
-import { RuntimeUsageControls } from "~/components/BranchToolbar";
 import {
   ComposerPromptEditor,
   type ComposerPromptEditorHandle,
 } from "~/components/ComposerPromptEditor";
 import { ComposerCommandMenu } from "~/components/chat/ComposerCommandMenu";
-import { ProviderModelPicker } from "~/components/chat/ProviderModelPicker";
-import { TraitsPicker } from "~/components/chat/TraitsPicker";
 import {
   ComposerLocalDirectoryMenu,
   type ComposerLocalDirectoryMenuHandle,
@@ -38,13 +21,13 @@ import { ComposerReferenceAttachments } from "~/components/chat/ComposerReferenc
 import { ComposerVoiceButton } from "~/components/chat/ComposerVoiceButton";
 import { ComposerVoiceRecorderBar } from "~/components/chat/ComposerVoiceRecorderBar";
 import { useComposerVoiceController } from "~/components/chat/useComposerVoiceController";
-import { resolveRuntimeModelDescriptor } from "~/components/chat/runtimeModelCapabilities";
 import {
   COMPOSER_COMMAND_MENU_INLINE_WRAPPER_CLASS_NAME,
   COMPOSER_EDITOR_MIN_HEIGHT_CLASS_NAME,
   COMPOSER_EDITOR_TYPOGRAPHY_CLASS_NAME,
 } from "~/components/chat/composerPickerStyles";
 import { Button } from "~/components/ui/button";
+import { ChatComputerLabel } from "~/components/hosts/ComputerPicker";
 import {
   Dialog,
   DialogDescription,
@@ -54,38 +37,35 @@ import {
   DialogTitle,
 } from "~/components/ui/dialog";
 import { Switch } from "~/components/ui/switch";
-import { useProviderModelCatalog } from "~/hooks/useProviderModelCatalog";
 import { useRefreshProviderStatusesNow } from "~/hooks/useProviderStatusRefresh";
+import { useNewChatDefault } from "~/hooks/useNewChatDefault";
 import { useProviderStatusesForLocalConfig } from "~/hooks/useProviderStatusesForLocalConfig";
+import { useScratchModelCatalog } from "~/hooks/useScratchModelCatalog";
 import { useComposerDropzone } from "~/hooks/useComposerDropzone";
 import { toastManager } from "~/components/ui/toast";
 import { useTheme } from "~/hooks/useTheme";
 import { ChevronRightIcon, LoaderCircleIcon, PaperclipIcon } from "~/lib/icons";
 import { formatComposerMentionToken } from "~/lib/composerMentions";
-import { findProviderStatus } from "~/lib/providerAvailability";
+import { resolveVoiceTranscriptionTarget } from "~/lib/providerAvailability";
 import { resolveProviderDiscoveryCwd } from "~/lib/providerDiscovery";
-import {
-  normalizeRuntimeModeForProvider,
-  providerModelSupportsAutoRuntimeMode,
-} from "~/lib/runtimeMode";
 import { serverConfigQueryOptions } from "~/lib/serverReactQuery";
 import { cn } from "~/lib/utils";
-import {
-  type ComposerFileAttachment,
-  type DraftThreadEnvMode,
-  useComposerDraftStore,
-} from "../../composerDraftStore";
-import { buildModelSelection } from "../../providerModelOptions";
-import { type ExpandedImagePreview } from "../chat/ExpandedImagePreview";
+import { type ComposerFileAttachment, type DraftThreadEnvMode } from "../../composerDraftStore";
 import { ExpandedImageOverlay } from "../chat/ExpandedImageOverlay";
+import { useExpandedImagePreview } from "../chat/useExpandedImagePreview";
 import { useStore } from "../../store";
-import { DEFAULT_INTERACTION_MODE, DEFAULT_RUNTIME_MODE } from "../../types";
+import { DEFAULT_INTERACTION_MODE } from "../../types";
 import { appendKanbanTaskTranscript, buildKanbanTaskPreview } from "./KanbanNewTaskDialog.logic";
 import { KanbanTaskExtrasMenu } from "./KanbanTaskExtrasMenu";
 import { KanbanTaskProjectPicker } from "./KanbanTaskProjectPicker";
+import {
+  ScratchModelPickers,
+  ScratchRuntimeControls,
+} from "~/components/chat/ScratchAgentControls";
 import { useKanbanTaskComposerMenu } from "./useKanbanTaskComposerMenu";
 import { useKanbanTaskScratchDraft } from "./useKanbanTaskScratchDraft";
 import { useKanbanTaskSubmit } from "./useKanbanTaskSubmit";
+import { useTranslation } from "~/i18n";
 
 const EMPTY_COMPOSER_FILES: ReadonlyArray<ComposerFileAttachment> = [];
 
@@ -98,28 +78,23 @@ export interface KanbanNewTaskProjectOption {
 
 export interface KanbanNewTaskDialogProps {
   onOpenChange: (open: boolean) => void;
-  /** Boards available as task destinations, in board display order. */
   projectOptions: ReadonlyArray<KanbanNewTaskProjectOption>;
   initialProjectId: ProjectId | null;
-  /** Seeds the "Send as draft" toggle — true when opened from the Draft column's "+". */
   initialSendAsDraft?: boolean;
 }
 
-/**
- * Mount with a fresh `key` per open so all draft state initializes lazily; closing
- * is signalled through onOpenChange(false) and the parent unmounts the dialog.
- */
 export function KanbanNewTaskDialog({
   onOpenChange,
   projectOptions,
   initialProjectId,
   initialSendAsDraft: initialSendAsDraftProp,
 }: KanbanNewTaskDialogProps) {
+  const { t } = useTranslation();
+
   const initialSendAsDraft = initialSendAsDraftProp ?? false;
   const { settings } = useAppSettings();
   const { resolvedTheme } = useTheme();
   const assistantDeliveryMode = resolveAssistantDeliveryMode(settings);
-  const providerOptionsForDispatch = useMemo(() => getProviderStartOptions(settings), [settings]);
   const projects = useStore((state) => state.projects);
   const serverConfigQuery = useQuery(serverConfigQueryOptions());
   const providerStatuses = useProviderStatusesForLocalConfig();
@@ -132,6 +107,8 @@ export function KanbanNewTaskDialog({
   const [selectedProjectId, setSelectedProjectId] = useState<ProjectId | null>(
     () => initialProjectId ?? projectOptions[0]?.id ?? null,
   );
+  const newChatDefault = useNewChatDefault(settings);
+  const draft = useKanbanTaskScratchDraft({ newChatDefault, settings });
   const {
     scratchThreadId,
     prompt,
@@ -146,31 +123,30 @@ export function KanbanNewTaskDialog({
     pendingImageCount,
     waitForPendingImages,
     selectedProvider,
+    selectedProviderInstanceId,
     selectedModel,
-    selectedModelSupportsAutoMode,
-    selectedProviderModelOptions,
     setPrompt,
-    handleProviderModelChange: setScratchProviderModel,
     addComposerImages,
     removeComposerImage,
     clearComposerAssistantSelections,
     clearComposerFileComments,
     removeComposerTerminalContext,
-  } = useKanbanTaskScratchDraft({ defaultProvider: settings.defaultProvider });
+  } = draft;
   const promptRef = useRef(prompt);
+  const providerInstances = useMemo(() => getProviderInstanceOptions(settings), [settings]);
+  const providerOptionsForDispatch = useMemo(
+    () => getProviderStartOptions(settings, selectedProviderInstanceId),
+    [selectedProviderInstanceId, settings],
+  );
 
-  const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>(DEFAULT_RUNTIME_MODE);
   const [interactionMode, setInteractionMode] =
     useState<ProviderInteractionMode>(DEFAULT_INTERACTION_MODE);
   const [envMode, setEnvMode] = useState<DraftThreadEnvMode>("local");
-  // Off by default: a new task is sent straight to In Progress (like starting a
-  // fresh chat). The Draft column's "+" opens the dialog with the toggle on, so
-  // the task parks in Draft — matching where the user clicked.
   const [sendAsDraft, setSendAsDraft] = useState(initialSendAsDraft);
-  const [isModelPickerOpen, setIsModelPickerOpen] = useState(false);
-  const [isTraitsPickerOpen, setIsTraitsPickerOpen] = useState(false);
+  const [sendAsGoal, setSendAsGoal] = useState(false);
   const [isDragOverComposer, setIsDragOverComposer] = useState(false);
-  const [expandedImage, setExpandedImage] = useState<ExpandedImagePreview | null>(null);
+  const { expandedImage, setExpandedImage, closeExpandedImage, navigateExpandedImage } =
+    useExpandedImagePreview();
   const selectedProject = useMemo(
     () => projects.find((project) => project.id === selectedProjectId) ?? null,
     [projects, selectedProjectId],
@@ -181,71 +157,31 @@ export function KanbanNewTaskDialog({
     serverCwd: serverConfigQuery.data?.cwd ?? null,
   });
 
-  // Voice transcription always rides on the Codex ChatGPT session, regardless of
-  // which provider the task targets — gate the mic on the Codex status.
-  const voiceProviderStatus = useMemo(
-    () => findProviderStatus(providerStatuses, "codex"),
-    [providerStatuses],
+  // Voice transcription always rides on the Codex ChatGPT session whatever provider the task targets, so gate the mic on Codex status.
+  const voiceProviderTarget = useMemo(
+    () =>
+      resolveVoiceTranscriptionTarget({
+        statuses: providerStatuses,
+        providerInstances,
+        selectedProvider,
+        selectedProviderInstanceId,
+      }),
+    [providerInstances, providerStatuses, selectedProvider, selectedProviderInstanceId],
   );
-  const selectedProviderStatus = useMemo(
-    () => findProviderStatus(providerStatuses, selectedProvider),
-    [providerStatuses, selectedProvider],
-  );
-
-  const modelHintByProvider = useMemo<Partial<Record<ProviderKind, string | null>>>(
-    () => ({ [selectedProvider]: selectedModel }),
-    [selectedProvider, selectedModel],
-  );
+  const voiceProviderStatus = voiceProviderTarget?.status ?? null;
+  const catalog = useScratchModelCatalog({
+    draft,
+    providerStatuses,
+    discoveryCwd: providerModelDiscoveryCwd,
+  });
   const {
     modelOptionsByProvider,
-    loadingModelProviders,
-    runtimeModelsByProvider,
-    selectedRuntimeModel,
+    modelOptionsByProviderInstance,
     selectedRuntimeAgents,
-  } = useProviderModelCatalog({
-    selectedProvider,
-    // Keep discovery warm whenever either picker can open so cursor/codex effort
-    // and fast-mode controls are populated, not just the model list.
-    discoveryEnabled: isModelPickerOpen || isTraitsPickerOpen,
-    cwd: providerModelDiscoveryCwd,
-    modelHintByProvider,
-  });
-  const selectedRuntimeModelForCapabilities = useMemo(
-    () =>
-      selectedRuntimeModel ??
-      (selectedProvider === "claudeAgent" && typeof selectedModelSupportsAutoMode === "boolean"
-        ? {
-            slug: selectedModel ?? "default",
-            name: selectedModel ?? "default",
-            supportsAutoMode: selectedModelSupportsAutoMode,
-          }
-        : undefined),
-    [selectedModel, selectedModelSupportsAutoMode, selectedProvider, selectedRuntimeModel],
-  );
-  const handleProviderModelChange = useCallback(
-    (provider: ProviderKind, model: Parameters<typeof setScratchProviderModel>[1]) => {
-      const runtimeModel = resolveRuntimeModelDescriptor({
-        provider,
-        model,
-        runtimeModels: runtimeModelsByProvider[provider],
-      });
-      setRuntimeMode((current) => normalizeRuntimeModeForProvider(current, provider));
-      setScratchProviderModel(provider, model, runtimeModel?.supportsAutoMode);
-    },
-    [runtimeModelsByProvider, setScratchProviderModel],
-  );
-  useEffect(() => {
-    if (
-      runtimeMode === "auto" &&
-      !providerModelSupportsAutoRuntimeMode(
-        selectedProvider,
-        selectedRuntimeModelForCapabilities,
-        selectedProviderStatus,
-      )
-    ) {
-      setRuntimeMode("approval-required");
-    }
-  }, [runtimeMode, selectedProvider, selectedProviderStatus, selectedRuntimeModelForCapabilities]);
+    runtimeMode,
+    runtimeModelForCapabilities,
+    handleProviderModelChange,
+  } = catalog;
   const trimmedPrompt = prompt.trim();
   const hasSendableContent =
     trimmedPrompt.length > 0 ||
@@ -262,8 +198,9 @@ export function KanbanNewTaskDialog({
     selectedProjectId,
     hasSendableContent,
     selectedProvider,
+    selectedProviderInstanceId,
     selectedModel,
-    selectedModelSupportsAutoMode: selectedRuntimeModelForCapabilities?.supportsAutoMode,
+    selectedModelSupportsAutoMode: runtimeModelForCapabilities?.supportsAutoMode,
     taskPreview,
     trimmedPrompt,
     scratchThreadId,
@@ -271,9 +208,11 @@ export function KanbanNewTaskDialog({
     interactionMode,
     envMode,
     sendAsDraft,
-    defaultProvider: settings.defaultProvider,
+    sendAsGoal,
+    newChatDefault,
     assistantDeliveryMode,
     providerOptionsForDispatch,
+    providerInstances,
     providerStatuses,
     isPreparingImages,
     waitForPendingImages,
@@ -311,7 +250,10 @@ export function KanbanNewTaskDialog({
     composerMentions,
     scratchThreadId,
     selectedProvider,
+    selectedProviderInstanceId,
     modelOptionsByProvider,
+    modelOptionsByProviderInstance,
+    providerInstances,
     selectedRuntimeAgents,
     selectedProjectCwd: selectedProject?.cwd ?? null,
     serverCwd: serverConfigQuery.data?.cwd ?? null,
@@ -320,40 +262,11 @@ export function KanbanNewTaskDialog({
     hiddenProviders: settings.hiddenProviders,
     providerOrder: settings.providerOrder,
     piAgentDir: settings.piAgentDir || null,
+    ompAgentDir: settings.ompAgentDir || null,
     handleProviderModelChange,
     setInteractionMode,
     onCreate: handleCreateRequest,
   });
-
-  // Providers without a static default (e.g. Pi) resolve their model once
-  // discovery delivers the catalog.
-  useEffect(() => {
-    if (selectedModel !== null) {
-      return;
-    }
-    const firstOption = modelOptionsByProvider[selectedProvider][0];
-    if (firstOption) {
-      useComposerDraftStore.getState().setModelSelection(
-        scratchThreadId,
-        buildModelSelection(
-          selectedProvider,
-          firstOption.slug,
-          undefined,
-          resolveRuntimeModelDescriptor({
-            provider: selectedProvider,
-            model: firstOption.slug,
-            runtimeModels: runtimeModelsByProvider[selectedProvider],
-          })?.supportsAutoMode,
-        ),
-      );
-    }
-  }, [
-    modelOptionsByProvider,
-    runtimeModelsByProvider,
-    scratchThreadId,
-    selectedModel,
-    selectedProvider,
-  ]);
 
   const handleTranscriptReady = useCallback(
     (transcript: string) => {
@@ -367,6 +280,8 @@ export function KanbanNewTaskDialog({
     activeThreadId: null,
     threadId: scratchThreadId,
     selectedProvider,
+    selectedProviderInstanceId,
+    voiceProviderInstanceId: voiceProviderTarget?.instanceId ?? "codex",
     activeProviderStatus: voiceProviderStatus,
     pendingUserInputCount: 0,
     onTranscriptReady: handleTranscriptReady,
@@ -384,8 +299,6 @@ export function KanbanNewTaskDialog({
 
   const isVoiceActive = voice.isVoiceRecording || voice.isVoiceTranscribing;
 
-  // Cmd/Ctrl+Enter submits from anywhere in the dialog, not just the textarea —
-  // the focus is often on a picker (model/effort/project) when the user commits.
   const handleSubmitShortcut = useCallback(
     (event: React.KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
@@ -409,11 +322,11 @@ export function KanbanNewTaskDialog({
       onUnsupportedFiles: (files) => {
         toastManager.add({
           type: "warning",
-          title: "Only images can be attached to new tasks.",
+          title: t("common:onlyImagesCanBeAttachedToNewTasks"),
           description:
             files.length === 1
-              ? "That file was not added."
-              : `${files.length} files were not added.`,
+              ? t("common:thatFileWasNotAdded")
+              : t("common:filesWereNotAdded", { value0: files.length }),
         });
       },
     },
@@ -436,25 +349,9 @@ export function KanbanNewTaskDialog({
     },
     [addComposerImages, scheduleComposerFocus],
   );
-  const closeExpandedImage = useCallback(() => {
-    setExpandedImage(null);
-  }, []);
-  const navigateExpandedImage = useCallback((direction: -1 | 1) => {
-    setExpandedImage((existing) => {
-      if (!existing || existing.images.length <= 1) {
-        return existing;
-      }
-      return {
-        ...existing,
-        index: (existing.index + direction + existing.images.length) % existing.images.length,
-      };
-    });
-  }, []);
-
   return (
     <Dialog open onOpenChange={onOpenChange}>
       <DialogPopup className="max-w-3xl rounded-3xl" onKeyDown={handleSubmitShortcut}>
-        {/* Linear-style breadcrumb header: project chip › title, same type size. */}
         <DialogHeader className="px-4 pt-3.5 pb-0">
           <div className="flex min-w-0 items-center gap-2">
             <KanbanTaskProjectPicker
@@ -462,17 +359,16 @@ export function KanbanNewTaskDialog({
               selectedProjectId={selectedProjectId}
               onProjectIdChange={setSelectedProjectId}
             />
-            <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground/50" aria-hidden />
-            <DialogTitle className="font-system-ui truncate font-medium text-[length:var(--app-font-size-ui,12px)] leading-none">
-              New task
+            <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+            <DialogTitle className="font-system-ui truncate font-medium text-ui leading-none">
+              {t("common:kanban_newTask")}
             </DialogTitle>
+            <ChatComputerLabel />
           </div>
           <DialogDescription className="sr-only">
-            Draft a prompt and place it in the board&apos;s Draft column. Drag it to In Progress to
-            send it.
+            {t("common:draftAPromptAndPlaceItInTheBoard")}
           </DialogDescription>
         </DialogHeader>
-        {/* Flush, borderless composer body: same Lexical prompt editor and attachment row as chat. */}
         <DialogPanel
           className="px-4 pt-2 pb-2"
           onDragEnter={onComposerDragEnter}
@@ -526,11 +422,12 @@ export function KanbanNewTaskDialog({
             />
             {isPreparingImages ? (
               <div
-                className="flex items-center gap-1.5 py-1 text-xs text-muted-foreground"
+                className="flex items-center gap-1.5 py-1 text-ui leading-snug text-muted-foreground"
                 role="status"
               >
                 <LoaderCircleIcon className="size-3.5 animate-spin" />
-                Optimizing {pendingImageCount === 1 ? "image" : "images"}…
+                {t("chat:optimizing")}{" "}
+                {pendingImageCount === 1 ? t("common:image") : t("chat:images")}…
               </div>
             ) : null}
             <ComposerPromptEditor
@@ -540,11 +437,11 @@ export function KanbanNewTaskDialog({
               terminalContexts={composerTerminalContexts}
               mentionReferences={composerMentions}
               disabled={voice.isVoiceTranscribing}
-              placeholder="Describe the task, @tag files/folders, paste images, or use / for skills"
+              placeholder={t("common:describeTheTaskTagFilesFoldersPasteImagesOr")}
               className={cn(
                 COMPOSER_EDITOR_MIN_HEIGHT_CLASS_NAME,
                 COMPOSER_EDITOR_TYPOGRAPHY_CLASS_NAME,
-                "px-0 py-0 text-sm",
+                "px-0 py-0",
               )}
               onRemoveTerminalContext={removeComposerTerminalContext}
               onChange={onPromptChange}
@@ -553,17 +450,13 @@ export function KanbanNewTaskDialog({
             />
           </div>
         </DialogPanel>
-        {/* Linear-style footer (not DialogFooter, whose !important button overrides
-            would deform the chips): a chips row mirroring the chat composer
-            (`+` extras + permissions left, model + effort right), then a hairline
-            separator and a compact bottom bar with voice on the left and the
-            create controls on the right. */}
         <div className="flex w-full flex-col">
           <div className="px-4 pb-2.5">
             {isVoiceActive ? (
               <ComposerVoiceRecorderBar
                 durationLabel={voice.voiceRecordingDurationLabel}
                 isRecording={voice.isVoiceRecording}
+                isWaitingForAudio={voice.isVoiceWaitingForAudio}
                 isTranscribing={voice.isVoiceTranscribing}
                 waveformLevels={voice.voiceWaveformLevels}
                 onDiscard={voice.cancelComposerVoiceRecording}
@@ -578,43 +471,13 @@ export function KanbanNewTaskDialog({
                     envMode={envMode}
                     onEnvModeChange={setEnvMode}
                   />
-                  <RuntimeUsageControls
-                    provider={selectedProvider}
-                    runtimeModel={selectedRuntimeModelForCapabilities}
-                    providerStatus={selectedProviderStatus}
-                    runtimeMode={runtimeMode}
-                    onRuntimeModeChange={setRuntimeMode}
-                  />
+                  <ScratchRuntimeControls draft={draft} catalog={catalog} />
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
-                  {/* Same split controls as a fresh chat composer: model picker plus
-                      the separate effort/thinking/speed picker. */}
-                  <ProviderModelPicker
-                    compact
-                    provider={selectedProvider}
-                    model={selectedModel ?? ""}
-                    lockedProvider={null}
-                    providers={providerStatuses}
-                    modelOptionsByProvider={modelOptionsByProvider}
-                    loadingModelProviders={loadingModelProviders}
-                    hiddenProviders={settings.hiddenProviders}
-                    providerOrder={settings.providerOrder}
-                    onProviderModelChange={handleProviderModelChange}
-                    open={isModelPickerOpen}
-                    onOpenChange={setIsModelPickerOpen}
-                  />
-                  <TraitsPicker
-                    provider={selectedProvider}
-                    threadId={scratchThreadId}
-                    model={selectedModel}
-                    runtimeModel={selectedRuntimeModel}
-                    runtimeModels={runtimeModelsByProvider[selectedProvider]}
-                    runtimeAgents={selectedRuntimeAgents}
-                    modelOptions={selectedProviderModelOptions}
-                    prompt={prompt}
-                    onPromptChange={setPrompt}
-                    open={isTraitsPickerOpen}
-                    onOpenChange={setIsTraitsPickerOpen}
+                  <ScratchModelPickers
+                    draft={draft}
+                    catalog={catalog}
+                    providerStatuses={providerStatuses}
                   />
                 </div>
               </div>
@@ -635,9 +498,9 @@ export function KanbanNewTaskDialog({
                   type="button"
                   size="icon-sm"
                   variant="ghost"
-                  className="mr-1 shrink-0 text-muted-foreground/70 hover:text-foreground"
-                  aria-label="Attach images"
-                  title="Attach images"
+                  className="mr-1 shrink-0 text-muted-foreground hover:text-foreground"
+                  aria-label={t("common:kanban_attachImages")}
+                  title={t("common:kanban_attachImages")}
                   onClick={() => fileInputRef.current?.click()}
                 >
                   <PaperclipIcon className="size-4" />
@@ -647,6 +510,7 @@ export function KanbanNewTaskDialog({
                 <ComposerVoiceButton
                   disabled={!selectedProject}
                   isRecording={voice.isVoiceRecording}
+                  isStarting={voice.isVoiceStarting}
                   isTranscribing={voice.isVoiceTranscribing}
                   durationLabel={voice.voiceRecordingDurationLabel}
                   onClick={() => void voice.startComposerVoiceRecording()}
@@ -654,15 +518,30 @@ export function KanbanNewTaskDialog({
               ) : null}
             </div>
             <div className="flex shrink-0 items-center gap-3">
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+              <label className="flex cursor-pointer items-center gap-2 text-ui leading-snug text-muted-foreground">
                 <Switch
                   checked={sendAsDraft}
                   onCheckedChange={(checked) => setSendAsDraft(checked === true)}
                 />
-                Send as draft
+                {t("common:kanban_sendAsDraft")}
+              </label>
+              <label
+                className="flex cursor-pointer items-center gap-2 text-ui-xs text-muted-foreground"
+                title={sendAsDraft ? t("common:turnOffSendAsDraftToSendAsGoal") : undefined}
+              >
+                <Switch
+                  checked={sendAsGoal && !sendAsDraft}
+                  disabled={sendAsDraft}
+                  onCheckedChange={(checked) => setSendAsGoal(checked === true)}
+                />
+                {t("common:sendAsGoal")}
               </label>
               <Button size="sm" onClick={handleCreateRequest} disabled={!canCreate}>
-                {isCreating ? "Creating..." : isPreparingImages ? "Optimizing..." : "Create task"}
+                {isCreating
+                  ? t("common:kanban_creating")
+                  : isPreparingImages
+                    ? t("common:optimizing")
+                    : t("common:kanban_createTask")}
               </Button>
             </div>
           </div>

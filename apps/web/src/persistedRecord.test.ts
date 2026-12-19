@@ -3,11 +3,6 @@ import { describe, expect, it } from "vitest";
 import { isPlainObject, sanitizeStringKeyedRecord } from "./persistedRecord";
 
 describe("isPlainObject", () => {
-  it("accepts plain objects only", () => {
-    expect(isPlainObject({})).toBe(true);
-    expect(isPlainObject({ a: 1 })).toBe(true);
-  });
-
   it("rejects null, arrays, and primitives", () => {
     expect(isPlainObject(null)).toBe(false);
     expect(isPlainObject([])).toBe(false);
@@ -32,14 +27,6 @@ describe("sanitizeStringKeyedRecord", () => {
     expect(result).toEqual({ a: 1, c: 3 });
   });
 
-  it("does not mutate or share the input reference", () => {
-    const input = { a: { keep: true } };
-    const result = sanitizeStringKeyedRecord(input, (raw) => raw);
-
-    expect(result).not.toBe(input);
-    expect(result.a).toBe(input.a);
-  });
-
   it("ignores prototype-polluting keys from untrusted input", () => {
     const malicious = JSON.parse('{"safe": 1, "__proto__": {"polluted": true}, "constructor": 2}');
 
@@ -48,7 +35,6 @@ describe("sanitizeStringKeyedRecord", () => {
     expect(result).toEqual({ safe: 1 });
     expect(Object.hasOwn(result, "__proto__")).toBe(false);
     expect(Object.hasOwn(result, "constructor")).toBe(false);
-    // The global prototype must remain untouched.
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 });

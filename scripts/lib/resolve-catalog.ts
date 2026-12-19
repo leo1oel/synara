@@ -1,9 +1,3 @@
-/**
- * Resolve `catalog:` dependency specs using the workspace catalog.
- *
- * Pure function: returns a new record with every `catalog:…` value replaced by
- * the concrete version string found in `catalog`. Throws on missing entries.
- */
 export function resolveCatalogDependencies(
   dependencies: Record<string, unknown>,
   catalog: Record<string, unknown>,
@@ -16,7 +10,8 @@ export function resolveCatalogDependencies(
       }
 
       const catalogKey = spec.slice("catalog:".length).trim();
-      const lookupKey = catalogKey.length > 0 ? catalogKey : name;
+      const dependencyName = name.slice(name.lastIndexOf(">") + 1).trim();
+      const lookupKey = catalogKey.length > 0 ? catalogKey : dependencyName;
       const resolved = catalog[lookupKey];
 
       if (typeof resolved !== "string" || resolved.length === 0) {

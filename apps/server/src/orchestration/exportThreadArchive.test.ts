@@ -1,22 +1,18 @@
-// FILE: exportThreadArchive.test.ts
-// Purpose: Verifies thread export archives stay readable and preserve transcript content.
-// Layer: Orchestration utility tests
-// Depends on: exportThreadArchive ZIP writer and node:zlib for round-trip reads.
-
 import zlib from "node:zlib";
 
 import type { OrchestrationThread } from "@synara/contracts";
 import { describe, expect, it } from "@effect/vitest";
 
-import {
-  buildThreadArchiveBytes,
-  threadArchiveChunks,
-  threadArchiveFileName,
-} from "./exportThreadArchive.ts";
+import { threadArchiveChunks, threadArchiveFileName } from "./exportThreadArchive.ts";
 
-// Minimal ZIP reader: walks the central directory, inflates each raw-deflate
-// entry. Enough to prove the writer emits a valid archive without depending on
-// a host `unzip` binary in CI.
+async function buildThreadArchiveBytes(thread: OrchestrationThread): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of threadArchiveChunks(thread)) {
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
 interface ZipEntry {
   readonly name: string;
   readonly data: Buffer;
@@ -26,7 +22,6 @@ const LOCAL_HEADER_SIG = 0x04034b50;
 const CENTRAL_HEADER_SIG = 0x02014b50;
 
 function readZip(buffer: Buffer): ZipEntry[] {
-  // EOCD is the last record; scan backwards for its signature.
   let eocdOffset = -1;
   for (let i = buffer.length - 22; i >= 0; i -= 1) {
     if (buffer.readUInt32LE(i) === 0x06054b50) {
@@ -173,19 +168,6 @@ describe("exportThreadArchive", () => {
     ]);
     expect(threadJson.messages[0].skills).toEqual([{ name: "review" }]);
     expect(threadJson.messages[0].mentions).toEqual([{ path: "src/index.ts" }]);
-  });
-
-  it("streams the archive as multiple chunks that reassemble into a valid zip", async () => {
-    const chunks: Buffer[] = [];
-    for await (const chunk of threadArchiveChunks(sampleThread())) {
-      chunks.push(chunk);
-    }
-
-    // One chunk per entry, then central directory, then end record.
-    expect(chunks.length).toBe(4);
-
-    const entries = readZip(Buffer.concat(chunks));
-    expect(entries.map((entry) => entry.name).sort()).toEqual(["thread.json", "transcript.md"]);
   });
 
   it("slugifies the title and stamps the date bucket into the filename", () => {

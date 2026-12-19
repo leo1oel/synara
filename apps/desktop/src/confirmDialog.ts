@@ -1,4 +1,5 @@
 import { type BrowserWindow, dialog } from "electron";
+import { t } from "./i18n";
 
 const CONFIRM_BUTTON_INDEX = 1;
 
@@ -13,7 +14,7 @@ export async function showDesktopConfirmDialog(
 
   const options = {
     type: "question" as const,
-    buttons: ["No", "Yes"],
+    buttons: [t("desktop:common_no"), t("desktop:common_yes")],
     defaultId: CONFIRM_BUTTON_INDEX,
     cancelId: 0,
     noLink: true,

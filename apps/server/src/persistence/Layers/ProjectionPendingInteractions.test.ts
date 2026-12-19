@@ -1,7 +1,13 @@
-import { ApprovalRequestId, ThreadId } from "@synara/contracts";
+import { ApprovalRequestId, ProjectionPendingInteractionStatus, ThreadId } from "@synara/contracts";
 import { assert, it } from "@effect/vitest";
 import { Effect, Layer } from "effect";
 
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import {
+  RESPONDING_INTERACTION_RECLAIM_GRACE_MS,
+  isPendingInteractionResponseClaimable,
+} from "@synara/shared/pendingInteractions";
+import { buildStalePendingRequestFailureDetail } from "@synara/shared/threadSummary";
 import { ProjectionPendingInteractionRepository } from "../Services/ProjectionPendingInteractions.ts";
 import { ProjectionPendingInteractionRepositoryLive } from "./ProjectionPendingInteractions.ts";
 import { SqlitePersistenceMemory } from "./Sqlite.ts";
@@ -133,6 +139,55 @@ layer("ProjectionPendingInteractionRepository", (it) => {
     }),
   );
 
+  it.effect(
+    "never reclaims an explicitly invalidated callback, but preserves replacements and other threads",
+    () =>
+      Effect.gen(function* () {
+        const repository = yield* ProjectionPendingInteractionRepository;
+        const sql = yield* SqlClient.SqlClient;
+        const threadId = ThreadId.makeUnsafe("expired-thread");
+        const requestId = ApprovalRequestId.makeUnsafe("expired-request");
+        const row = {
+          interactionKind: "userInput" as const,
+          threadId,
+          requestId,
+          turnId: null,
+          lifecycleGeneration: "old",
+          status: "uncertain" as const,
+          decision: null,
+          responseCommandId: null,
+          responseRequestedAt: null,
+          createdAt: "2026-09-10T10:00:00.000Z",
+          resolvedAt: null,
+        };
+        yield* repository.upsert(row);
+        const payload = JSON.stringify({
+          requestId,
+          lifecycleGeneration: "old",
+          detail: buildStalePendingRequestFailureDetail("user-input", requestId),
+        });
+        yield* sql`INSERT INTO projection_thread_activities (activity_id, thread_id, tone, kind, summary, payload_json, turn_id, created_at, sequence)
+        VALUES ('expired-activity', ${threadId}, 'error', 'provider.user-input.respond.failed', 'Expired', ${payload}, NULL, '2026-09-10T10:01:00.000Z', 1)`;
+        const claim = {
+          threadId,
+          requestId,
+          interactionKind: "userInput" as const,
+          lifecycleGeneration: "old",
+          responseCommandId: "retry-expired" as never,
+          decision: null,
+          requestedAt: "2026-09-10T10:02:00.000Z",
+        };
+        assert.isFalse(yield* repository.claimResponse(claim));
+        assert.deepEqual(yield* repository.listUnsettled({ threadId }), [row]);
+        yield* repository.upsert({ ...row, lifecycleGeneration: "new", status: "pending" });
+        assert.equal((yield* repository.listUnsettled({ threadId })).length, 1);
+        assert.isTrue(yield* repository.claimResponse({ ...claim, lifecycleGeneration: "new" }));
+        const otherThread = ThreadId.makeUnsafe("other-expired-thread");
+        yield* repository.upsert({ ...row, threadId: otherThread });
+        assert.isTrue(yield* repository.claimResponse({ ...claim, threadId: otherThread }));
+      }),
+  );
+
   it.effect("re-claims an uncertain interaction so a later response can settle it", () =>
     Effect.gen(function* () {
       const repository = yield* ProjectionPendingInteractionRepository;
@@ -199,7 +254,6 @@ layer("ProjectionPendingInteractionRepository", (it) => {
         responseRequestedAt: "2026-07-14T12:30:00.000Z",
       });
 
-      // Inside the grace period the in-flight claim still shields the row.
       assert.strictEqual(
         yield* repository.claimResponse({
           threadId,
@@ -212,7 +266,6 @@ layer("ProjectionPendingInteractionRepository", (it) => {
         }),
         false,
       );
-      // A claim that never settled must not lock the interaction out forever.
       assert.strictEqual(
         yield* repository.claimResponse({
           threadId,
@@ -225,7 +278,6 @@ layer("ProjectionPendingInteractionRepository", (it) => {
         }),
         true,
       );
-      // A responding row without a claim timestamp is orphaned by definition.
       yield* repository.upsert({
         ...base,
         requestId: ApprovalRequestId.makeUnsafe("request-reclaim-no-timestamp"),
@@ -243,6 +295,56 @@ layer("ProjectionPendingInteractionRepository", (it) => {
         }),
         true,
       );
+    }),
+  );
+
+  it.effect("claims exactly the rows the shared claimable predicate accepts", () =>
+    Effect.gen(function* () {
+      const repository = yield* ProjectionPendingInteractionRepository;
+      const threadId = ThreadId.makeUnsafe("thread-claim-matrix");
+      const requestedAt = "2026-07-14T13:00:00.000Z";
+      const before = (ms: number) => new Date(Date.parse(requestedAt) - ms).toISOString();
+      const ages = {
+        none: null,
+        fresh: before(1_000),
+        atCutoff: before(RESPONDING_INTERACTION_RECLAIM_GRACE_MS),
+        stale: before(RESPONDING_INTERACTION_RECLAIM_GRACE_MS + 1_000),
+      } as const;
+
+      for (const status of ProjectionPendingInteractionStatus.literals) {
+        for (const [age, responseRequestedAt] of Object.entries(ages)) {
+          const requestId = ApprovalRequestId.makeUnsafe(`request-claim-matrix-${status}-${age}`);
+          yield* repository.upsert({
+            interactionKind: "approval",
+            requestId,
+            threadId,
+            turnId: null,
+            lifecycleGeneration: "generation-matrix",
+            status,
+            decision: null,
+            responseCommandId: null,
+            responseRequestedAt,
+            createdAt: "2026-07-14T12:59:00.000Z",
+            resolvedAt: null,
+          });
+
+          const claimed = yield* repository.claimResponse({
+            threadId,
+            interactionKind: "approval",
+            requestId,
+            lifecycleGeneration: "generation-matrix",
+            responseCommandId: `command-claim-matrix-${status}-${age}` as never,
+            decision: "accept",
+            requestedAt,
+          });
+
+          assert.strictEqual(
+            claimed,
+            isPendingInteractionResponseClaimable({ status, responseRequestedAt, requestedAt }),
+            `${status} with ${age} response`,
+          );
+        }
+      }
     }),
   );
 });

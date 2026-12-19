@@ -1,0 +1,198 @@
+import type { ModelSelection, ThreadId } from "@synara/contracts";
+
+import { modelSelectionStorageKey } from "../../composerDraftModels";
+import { modelSelectionsEqual } from "../ChatView.logic";
+
+const PERSIST_DEBOUNCE_MS = 300;
+const QUEUED_TURN_START_WINDOW_MS = 30_000;
+
+export interface ThreadModelSelectionView {
+  readonly threadId: ThreadId;
+  readonly serverModelSelection: ModelSelection | null | undefined;
+  readonly composerModelSelection: ModelSelection;
+  readonly queuedModelSelections: ReadonlyArray<ModelSelection>;
+}
+
+export function threadModelSelectionToPersist(input: {
+  serverModelSelection: ModelSelection | null | undefined;
+  composerModelSelection: ModelSelection;
+  acrossProviders?: boolean;
+}): ModelSelection | null {
+  const { serverModelSelection, composerModelSelection } = input;
+  if (!serverModelSelection) return null;
+  if (
+    modelSelectionStorageKey(serverModelSelection) !==
+    modelSelectionStorageKey(composerModelSelection)
+  ) {
+    return input.acrossProviders === true ? composerModelSelection : null;
+  }
+  return modelSelectionsEqual(serverModelSelection, composerModelSelection)
+    ? null
+    : composerModelSelection;
+}
+
+interface QueuedSelection {
+  readonly selection: ModelSelection;
+  leftQueueAt: number | null;
+}
+
+interface ThreadSyncState {
+  view: ThreadModelSelectionView | null;
+  timer: ReturnType<typeof setTimeout> | null;
+  stopWaitingForSend: (() => void) | null;
+  inFlight: number;
+  serverAtPendingStart: ModelSelection | null | undefined;
+  queued: QueuedSelection[];
+}
+
+function isPending(state: ThreadSyncState): boolean {
+  return state.timer !== null || state.stopWaitingForSend !== null || state.inFlight > 0;
+}
+
+export interface ThreadModelSelectionSync {
+  updateView: (view: ThreadModelSelectionView) => void;
+  committed: (threadId: ThreadId) => void;
+  serverChanged: (threadId: ThreadId) => void;
+  flush: (threadId: ThreadId) => void;
+}
+
+export function createThreadModelSelectionSync(deps: {
+  acrossProviders?: boolean;
+  persist: (threadId: ThreadId, modelSelection: ModelSelection) => Promise<unknown>;
+  showSelection: (threadId: ThreadId, modelSelection: ModelSelection) => void;
+  reportFailure: (error: unknown) => void;
+  isSending: (threadId: ThreadId) => boolean;
+  subscribeSends: (listener: () => void) => () => void;
+  now?: () => number;
+}): ThreadModelSelectionSync {
+  const now = deps.now ?? Date.now;
+  const threads = new Map<ThreadId, ThreadSyncState>();
+
+  const stateFor = (threadId: ThreadId): ThreadSyncState => {
+    let state = threads.get(threadId);
+    if (!state) {
+      state = {
+        view: null,
+        timer: null,
+        stopWaitingForSend: null,
+        inFlight: 0,
+        serverAtPendingStart: undefined,
+        queued: [],
+      };
+      threads.set(threadId, state);
+    }
+    return state;
+  };
+
+  const schedule = (threadId: ThreadId) => {
+    const state = stateFor(threadId);
+    if (!isPending(state)) state.serverAtPendingStart = state.view?.serverModelSelection;
+    if (state.stopWaitingForSend !== null) return;
+    if (state.timer !== null) clearTimeout(state.timer);
+    state.timer = setTimeout(() => {
+      state.timer = null;
+      write(threadId);
+    }, PERSIST_DEBOUNCE_MS);
+  };
+
+  const settle = (threadId: ThreadId) => {
+    const state = stateFor(threadId);
+    if (isPending(state)) return;
+    if (state.view?.serverModelSelection !== state.serverAtPendingStart) show(threadId);
+  };
+
+  const write = (threadId: ThreadId) => {
+    const state = stateFor(threadId);
+    if (deps.isSending(threadId)) {
+      const stopWaiting = deps.subscribeSends(() => {
+        if (deps.isSending(threadId)) return;
+        stopWaiting();
+        state.stopWaitingForSend = null;
+        write(threadId);
+      });
+      state.stopWaitingForSend = stopWaiting;
+      return;
+    }
+    const modelSelection = state.view
+      ? threadModelSelectionToPersist({
+          ...state.view,
+          acrossProviders: deps.acrossProviders === true,
+        })
+      : null;
+    if (!modelSelection) {
+      settle(threadId);
+      return;
+    }
+    state.inFlight += 1;
+    deps.persist(threadId, modelSelection).then(
+      () => {
+        state.inFlight -= 1;
+        settle(threadId);
+      },
+      (error: unknown) => {
+        state.inFlight -= 1;
+        deps.reportFailure(error);
+        const stored = state.view?.serverModelSelection;
+        if (stored && !isPending(state)) deps.showSelection(threadId, stored);
+      },
+    );
+  };
+
+  const show = (threadId: ThreadId) => {
+    const state = stateFor(threadId);
+    const view = state.view;
+    if (!view?.serverModelSelection || isPending(state)) return;
+    const stored = view.serverModelSelection;
+    const currentTime = now();
+    const queuedTurnStart = state.queued.findIndex(
+      (entry) =>
+        (entry.leftQueueAt === null ||
+          currentTime - entry.leftQueueAt < QUEUED_TURN_START_WINDOW_MS) &&
+        modelSelectionsEqual(entry.selection, stored),
+    );
+    if (queuedTurnStart !== -1) {
+      state.queued.splice(queuedTurnStart, 1);
+      if (!modelSelectionsEqual(stored, view.composerModelSelection)) {
+        schedule(threadId);
+        return;
+      }
+    }
+    deps.showSelection(threadId, stored);
+  };
+
+  return {
+    updateView(view) {
+      const state = stateFor(view.threadId);
+      const currentTime = now();
+      const stillQueued = new Set(view.queuedModelSelections);
+      for (const entry of state.queued) {
+        if (entry.leftQueueAt === null && !stillQueued.has(entry.selection)) {
+          entry.leftQueueAt = currentTime;
+        }
+      }
+      const tracked = new Set(state.queued.map((entry) => entry.selection));
+      for (const selection of view.queuedModelSelections) {
+        if (!tracked.has(selection)) state.queued.push({ selection, leftQueueAt: null });
+      }
+      state.queued = state.queued.filter(
+        (entry) =>
+          entry.leftQueueAt === null ||
+          currentTime - entry.leftQueueAt < QUEUED_TURN_START_WINDOW_MS,
+      );
+      state.view = view;
+    },
+    committed(threadId) {
+      schedule(threadId);
+    },
+    serverChanged(threadId) {
+      show(threadId);
+    },
+    flush(threadId) {
+      const state = threads.get(threadId);
+      if (!state || state.timer === null) return;
+      clearTimeout(state.timer);
+      state.timer = null;
+      write(threadId);
+    },
+  };
+}

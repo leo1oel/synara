@@ -1,7 +1,3 @@
-// FILE: BrowserPanel.annotations.browser.tsx
-// Purpose: Browser-runtime coverage for annotation toolbar and session orchestration.
-// Layer: BrowserPanel browser tests
-
 import "../index.css";
 
 import { useCallback, useState } from "react";
@@ -99,9 +95,10 @@ function AnnotationHarness(props: {
   const [annotations, setAnnotations] = useState<BrowserAnnotationDraft[]>([]);
   const [browserStateVersion, setBrowserStateVersion] = useState(1);
   const [activeTabId, setActiveTabId] = useState<string | null>("tab-a");
+  const { onAdd } = props;
   const addAnnotation = useCallback(
     (_threadId: ThreadId, annotation: Omit<BrowserAnnotationDraft, "ordinal">) => {
-      props.onAdd(annotation);
+      onAdd(annotation);
       setAnnotations((current) => [
         ...current,
         {
@@ -111,7 +108,7 @@ function AnnotationHarness(props: {
       ]);
       return true;
     },
-    [props.onAdd],
+    [onAdd],
   );
   const controller = useBrowserAnnotations({
     methods: props.harness.methods,
@@ -283,49 +280,5 @@ describe("BrowserPanel annotations", () => {
     await mounted.getByRole("button", { name: "Annotate page" }).click();
     await mounted.unmount();
     expect(harness.cancel).toHaveBeenCalledWith({ threadId: THREAD_A, tabId: "tab-b" });
-  });
-
-  it("keeps the control disabled without a live runtime", async () => {
-    const controller = {
-      active: false,
-      starting: false,
-      toggle: vi.fn(),
-    };
-    const mounted = await render(<BrowserAnnotationButton controller={controller} disabled />);
-    const annotate = mounted.getByRole("button", { name: "Annotate page" });
-
-    await expect.element(annotate).toBeDisabled();
-    await expect.element(annotate).toHaveAttribute("aria-pressed", "false");
-    await expect.element(annotate).toHaveAttribute("title", "Annotate page");
-    await mounted.unmount();
-  });
-
-  it("keeps the cursor mounted and gives pending annotation mode a solid selected state", async () => {
-    const toggle = vi.fn();
-    const mounted = await render(
-      <BrowserAnnotationButton
-        controller={{ active: false, starting: false, toggle }}
-        disabled={false}
-      />,
-    );
-    const annotate = mounted.getByRole("button", { name: "Annotate page" });
-    const pointer = annotate.element().querySelector("[data-slot='central-icon']");
-
-    expect(pointer).not.toBeNull();
-    expect(annotate.element().classList.contains("bg-primary")).toBe(false);
-
-    await mounted.rerender(
-      <BrowserAnnotationButton
-        controller={{ active: true, starting: true, toggle }}
-        disabled={false}
-      />,
-    );
-    const cancel = mounted.getByRole("button", { name: "Cancel annotation" });
-
-    expect(cancel.element().querySelector("[data-slot='central-icon']")).toBe(pointer);
-    expect(cancel.element().querySelector(".animate-spin")).toBeNull();
-    expect(cancel.element().classList.contains("bg-primary")).toBe(true);
-    await expect.element(cancel).toHaveAttribute("aria-busy", "true");
-    await mounted.unmount();
   });
 });

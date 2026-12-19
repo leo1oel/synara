@@ -1,7 +1,3 @@
-// FILE: outboundHttp.ts
-// Purpose: Owns bounded, origin-pinned, DNS-safe outbound HTTP for server integrations.
-// Layer: Shared Node/Electron network security boundary
-
 import { randomUUID } from "node:crypto";
 import type { LookupAddress } from "node:dns";
 import * as Dns from "node:dns/promises";
@@ -10,9 +6,11 @@ import * as Https from "node:https";
 import * as Net from "node:net";
 
 import {
+  assertExactLoopbackIpAddress,
   assertJsonWithinLimits,
   assertOutboundUrlAllowed,
   assertPublicIpAddress,
+  isBenchmarkIpAddress,
   normalizeOutboundOrigin,
   stripOutboundSensitiveHeaders,
 } from "./outboundHttpPolicy";
@@ -51,6 +49,8 @@ export interface OutboundHttpPolicy {
   readonly maxConcurrent: number;
   readonly maxQueued: number;
   readonly requirePublicAddress?: boolean;
+  readonly allowLoopbackHttp?: boolean | "ipv4-subnet";
+  readonly allowBenchmarkAddressRange?: boolean;
 }
 
 export interface OutboundHttpRequest {
@@ -60,6 +60,7 @@ export interface OutboundHttpRequest {
   readonly headers?: ConstructorParameters<typeof Headers>[0];
   readonly body?: string | Uint8Array;
   readonly signal?: AbortSignal;
+  readonly stopReadingAfter?: (chunk: Uint8Array, headers: Headers) => boolean;
 }
 
 export interface OutboundHttpResponse {
@@ -154,11 +155,13 @@ interface AdmissionWaiter {
 class AdmissionGate {
   private active = 0;
   private readonly waiters: AdmissionWaiter[] = [];
+  private readonly limit: number;
+  private readonly maxQueued: number;
 
-  constructor(
-    private readonly limit: number,
-    private readonly maxQueued: number,
-  ) {}
+  constructor(limit: number, maxQueued: number) {
+    this.limit = limit;
+    this.maxQueued = maxQueued;
+  }
 
   async acquire(signal?: AbortSignal): Promise<() => void> {
     if (signal?.aborted) {
@@ -259,22 +262,43 @@ function requestHeaders(headers: Headers): Record<string, string> {
   return result;
 }
 
-async function resolvePinnedAddress(
+interface PinnedAddress {
+  readonly address: string;
+  readonly family: 4 | 6;
+}
+
+/** All addresses stay pinned so a dual-stack host is reachable without IPv6 (Happy Eyeballs falls back to IPv4); never re-resolve. */
+async function resolvePinnedAddresses(
   url: URL,
   requirePublicAddress: boolean,
+  allowLoopbackHttp: boolean | "ipv4-subnet",
+  allowBenchmarkAddressRange: boolean,
   signal: AbortSignal,
-): Promise<{ readonly address: string; readonly family: 4 | 6 }> {
+): Promise<ReadonlyArray<PinnedAddress>> {
   if (signal.aborted) throw abortedError(signal.reason);
-  const literalFamily = Net.isIP(url.hostname);
+  const hostname =
+    url.hostname.startsWith("[") && url.hostname.endsWith("]")
+      ? url.hostname.slice(1, -1)
+      : url.hostname;
+  const requireLoopbackAddress = allowLoopbackHttp && url.protocol === "http:";
+  const assertAddressAllowed = (address: string) => {
+    if (requireLoopbackAddress)
+      assertExactLoopbackIpAddress(address, allowLoopbackHttp === "ipv4-subnet");
+    else if (requirePublicAddress) {
+      if (allowBenchmarkAddressRange && isBenchmarkIpAddress(address)) return;
+      assertPublicIpAddress(address);
+    }
+  };
+  const literalFamily = Net.isIP(hostname);
   if (literalFamily === 4 || literalFamily === 6) {
-    if (requirePublicAddress) assertPublicIpAddress(url.hostname);
-    return { address: url.hostname, family: literalFamily };
+    assertAddressAllowed(hostname);
+    return [{ address: hostname, family: literalFamily }];
   }
 
   let addresses: ReadonlyArray<{ readonly address: string; readonly family: 4 | 6 }>;
   try {
     addresses = (await Promise.race([
-      Dns.lookup(url.hostname, { all: true, verbatim: true }),
+      Dns.lookup(hostname, { all: true, verbatim: true }),
       new Promise<never>((_resolve, reject) => {
         signal.addEventListener("abort", () => reject(abortedError(signal.reason)), {
           once: true,
@@ -288,37 +312,37 @@ async function resolvePinnedAddress(
   if (addresses.length === 0) {
     throw new OutboundHttpError("dns", "Outbound destination DNS lookup returned no addresses.");
   }
-  if (requirePublicAddress) {
-    for (const result of addresses) assertPublicIpAddress(result.address);
-  }
-  const selected = addresses[0];
-  if (!selected) {
-    throw new OutboundHttpError("dns", "Outbound destination DNS lookup returned no addresses.");
-  }
-  return selected;
+  for (const result of addresses) assertAddressAllowed(result.address);
+  return addresses;
 }
 
-/**
- * Custom `http`/`https` lookup that always returns the already-pinned address.
- * Modern Node/Bun Happy Eyeballs pass `{ all: true }` and expect the array
- * callback form; the legacy single-address form alone crashes those runtimes.
- */
+/** Happy Eyeballs passes `{ all: true }` and expects the array callback form; the single-address form crashes it. */
 export function invokePinnedDnsLookup(
-  pinned: { readonly address: string; readonly family: 4 | 6 },
+  pinned: PinnedAddress | ReadonlyArray<PinnedAddress>,
   options: { readonly all?: boolean | undefined } | undefined,
-  // Match Node/Bun's Happy Eyeballs lookup callback shape (`LookupAddress[]`, not
-  // a readonly structural twin) so `http.request({ lookup })` typechecks.
+  // Match Node/Bun's `LookupAddress[]` callback shape so `http.request({ lookup })` typechecks.
   callback: (
     err: NodeJS.ErrnoException | null,
     address: string | LookupAddress[],
     family?: number,
   ) => void,
 ): void {
-  if (options?.all) {
-    callback(null, [{ address: pinned.address, family: pinned.family }]);
-    return;
-  }
-  callback(null, pinned.address, pinned.family);
+  const addresses: ReadonlyArray<PinnedAddress> = "address" in pinned ? [pinned] : pinned;
+  queueMicrotask(() => {
+    const first = addresses[0];
+    if (!first) {
+      callback(Object.assign(new Error("No pinned address."), { code: "ENOTFOUND" }), "");
+      return;
+    }
+    if (options?.all) {
+      callback(
+        null,
+        addresses.map(({ address, family }) => ({ address, family })),
+      );
+      return;
+    }
+    callback(null, first.address, first.family);
+  });
 }
 
 async function requestHop(input: {
@@ -328,9 +352,18 @@ async function requestHop(input: {
   readonly body?: Uint8Array;
   readonly maxResponseBytes: number;
   readonly requirePublicAddress: boolean;
+  readonly allowLoopbackHttp: boolean | "ipv4-subnet";
+  readonly allowBenchmarkAddressRange: boolean;
   readonly signal: AbortSignal;
+  readonly stopReadingAfter?: (chunk: Uint8Array, headers: Headers) => boolean;
 }): Promise<OutboundHttpResponse> {
-  const pinned = await resolvePinnedAddress(input.url, input.requirePublicAddress, input.signal);
+  const pinned = await resolvePinnedAddresses(
+    input.url,
+    input.requirePublicAddress,
+    input.allowLoopbackHttp,
+    input.allowBenchmarkAddressRange,
+    input.signal,
+  );
 
   return await new Promise<OutboundHttpResponse>((resolve, reject) => {
     let settled = false;
@@ -378,6 +411,23 @@ async function requestHop(input: {
 
         const chunks: Uint8Array[] = [];
         let size = 0;
+        const finish = () => {
+          const body = new Uint8Array(size);
+          let offset = 0;
+          for (const chunk of chunks) {
+            body.set(chunk, offset);
+            offset += chunk.byteLength;
+          }
+          settle({
+            status: response.statusCode ?? 0,
+            headers,
+            body,
+            url: input.url.href,
+          });
+        };
+        const stopReadingAfter = isRedirectStatus(response.statusCode ?? 0)
+          ? undefined
+          : input.stopReadingAfter;
         response.on("data", (chunk: Buffer | Uint8Array | string) => {
           const bytes =
             typeof chunk === "string" ? new TextEncoder().encode(chunk) : new Uint8Array(chunk);
@@ -393,27 +443,30 @@ async function requestHop(input: {
             return;
           }
           chunks.push(bytes);
-        });
-        response.once("end", () => {
-          const body = new Uint8Array(size);
-          let offset = 0;
-          for (const chunk of chunks) {
-            body.set(chunk, offset);
-            offset += chunk.byteLength;
+          if (settled || !stopReadingAfter) return;
+          // A throwing caller hook must fail this request, not escape the event emitter and take the process down.
+          let stop: boolean;
+          try {
+            stop = stopReadingAfter(bytes, headers);
+          } catch (cause) {
+            response.destroy();
+            settle(new OutboundHttpError("request", "Outbound response reader failed.", cause));
+            return;
           }
-          settle({
-            status: response.statusCode ?? 0,
-            headers,
-            body,
-            url: input.url.href,
-          });
+          if (stop) {
+            finish();
+            response.destroy();
+          }
         });
-        response.once("error", (cause) => {
+        response.once("end", finish);
+        // `on`, not `once`: a stream can emit `error` more than once, and a later emit with no listener is fatal to the process.
+        response.on("error", (cause) => {
           settle(new OutboundHttpError("request", "Outbound response failed.", cause));
         });
       },
     );
-    request.once("error", (cause) => {
+    // `on` too: Happy Eyeballs emits `error` per address, and an unhandled `error` after `once` detaches would exit the server.
+    request.on("error", (cause) => {
       if (input.signal.aborted) {
         settle(abortedError(input.signal.reason));
       } else {
@@ -432,8 +485,16 @@ function isRedirectStatus(status: number): boolean {
 export class OutboundHttpClient {
   async request(input: OutboundHttpRequest): Promise<OutboundHttpResponse> {
     const policy = input.policy;
-    const allowedOrigins = policy.allowedOrigins.map(normalizeOutboundOrigin);
-    let url = assertOutboundUrlAllowed({ url: input.url, allowedOrigins });
+    const allowLoopbackHttp = policy.allowLoopbackHttp ?? false;
+    const originOptions = { allowLoopbackHttp };
+    const allowedOrigins = policy.allowedOrigins.map((origin) =>
+      normalizeOutboundOrigin(origin, originOptions),
+    );
+    let url = assertOutboundUrlAllowed({
+      url: input.url,
+      allowedOrigins,
+      ...originOptions,
+    });
     let method = input.method ?? "GET";
     let body = bodyBytes(input.body);
     if ((body?.byteLength ?? 0) > policy.maxRequestBytes) {
@@ -475,7 +536,10 @@ export class OutboundHttpClient {
           ...(body ? { body } : {}),
           maxResponseBytes: policy.maxResponseBytes,
           requirePublicAddress: policy.requirePublicAddress ?? true,
+          allowLoopbackHttp,
+          allowBenchmarkAddressRange: policy.allowBenchmarkAddressRange === true,
           signal: controller.signal,
+          ...(input.stopReadingAfter ? { stopReadingAfter: input.stopReadingAfter } : {}),
         });
         if (!isRedirectStatus(response.status)) return response;
         if (redirects >= policy.maxRedirects) {
@@ -494,8 +558,15 @@ export class OutboundHttpClient {
         const nextUrl = assertOutboundUrlAllowed({
           url: new URL(location, url),
           allowedOrigins,
+          ...originOptions,
         });
         if (nextUrl.origin !== url.origin) {
+          if (allowLoopbackHttp) {
+            throw new OutboundHttpError(
+              "invalid-redirect",
+              "Loopback HTTP redirects must remain on the original origin.",
+            );
+          }
           headers = stripOutboundSensitiveHeaders(headers);
         }
         if (response.status === 303) {

@@ -1,4 +1,7 @@
+import { isSupportedLocalImagePath } from "@synara/shared/localPreviewFiles";
 import { Effect, FileSystem, Layer, Path } from "effect";
+
+import { isContainedPath } from "../../workspace/realPathContainment";
 
 import {
   ProjectFaviconResolver,
@@ -26,6 +29,15 @@ const FAVICON_CANDIDATES = [
   "assets/icon.png",
   "assets/logo.svg",
   "assets/logo.png",
+] as const;
+
+const NESTED_FAVICON_CANDIDATES = [
+  "apps/web/public/favicon.svg",
+  "apps/web/public/favicon.ico",
+  "apps/web/public/favicon.png",
+  "web/public/favicon.svg",
+  "web/public/favicon.ico",
+  "web/public/favicon.png",
 ] as const;
 
 const ICON_SOURCE_FILES = [
@@ -60,30 +72,39 @@ export const makeProjectFaviconResolver = Effect.gen(function* () {
     return [path.join(projectCwd, "public", clean), path.join(projectCwd, clean)];
   };
 
-  const isPathWithinProject = (projectCwd: string, candidatePath: string): boolean => {
-    const relative = path.relative(path.resolve(projectCwd), path.resolve(candidatePath));
-    return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-  };
+  // Return canonical paths so later reads do not follow the discovered symlink.
+  const resolveContainedPath = Effect.fn(function* (projectCwd: string, candidate: string) {
+    if (!isContainedPath(projectCwd, path.resolve(candidate))) return null;
+    const canonicalPath = yield* fileSystem
+      .realPath(candidate)
+      .pipe(Effect.catch(() => Effect.succeed(null)));
+    return canonicalPath && isContainedPath(projectCwd, canonicalPath) ? canonicalPath : null;
+  });
 
   const findExistingFile = Effect.fn(function* (
     projectCwd: string,
     candidates: ReadonlyArray<string>,
   ) {
     for (const candidate of candidates) {
-      if (!isPathWithinProject(projectCwd, candidate)) {
-        continue;
-      }
+      if (!isSupportedLocalImagePath(candidate)) continue;
+      const canonicalPath = yield* resolveContainedPath(projectCwd, candidate);
+      if (!canonicalPath || !isSupportedLocalImagePath(canonicalPath)) continue;
       const stats = yield* fileSystem
-        .stat(candidate)
+        .stat(canonicalPath)
         .pipe(Effect.catch(() => Effect.succeed(null)));
       if (stats?.type === "File") {
-        return candidate;
+        return canonicalPath;
       }
     }
     return null;
   });
 
-  const resolvePath: ProjectFaviconResolverShape["resolvePath"] = Effect.fn(function* (cwd) {
+  const resolvePath: ProjectFaviconResolverShape["resolvePath"] = Effect.fn(function* (projectCwd) {
+    const cwd = yield* fileSystem
+      .realPath(projectCwd)
+      .pipe(Effect.catch(() => Effect.succeed(null)));
+    if (!cwd) return null;
+
     for (const candidate of FAVICON_CANDIDATES) {
       const existing = yield* findExistingFile(cwd, [path.join(cwd, candidate)]);
       if (existing) {
@@ -92,7 +113,8 @@ export const makeProjectFaviconResolver = Effect.gen(function* () {
     }
 
     for (const sourceFile of ICON_SOURCE_FILES) {
-      const sourcePath = path.join(cwd, sourceFile);
+      const sourcePath = yield* resolveContainedPath(cwd, path.join(cwd, sourceFile));
+      if (!sourcePath) continue;
       const source = yield* fileSystem
         .readFileString(sourcePath)
         .pipe(Effect.catch(() => Effect.succeed(null)));
@@ -107,6 +129,31 @@ export const makeProjectFaviconResolver = Effect.gen(function* () {
       if (existing) {
         return existing;
       }
+    }
+
+    for (const candidate of NESTED_FAVICON_CANDIDATES) {
+      const existing = yield* findExistingFile(cwd, [path.join(cwd, candidate)]);
+      if (existing) {
+        return existing;
+      }
+    }
+
+    // Limit to app-like first-level folders so a sidebar refresh does not scan unrelated source or dependency directories.
+    const children = yield* fileSystem
+      .readDirectory(cwd)
+      .pipe(Effect.catch(() => Effect.succeed([] as string[])));
+    const appFolders = children
+      .filter((name) => !name.startsWith(".") && /(?:web|front|dash|app|client|site)/i.test(name))
+      .toSorted()
+      .slice(0, 16);
+    for (const folder of appFolders) {
+      const existing = yield* findExistingFile(
+        cwd,
+        ["favicon.svg", "favicon.ico", "favicon.png"].map((name) =>
+          path.join(cwd, folder, "public", name),
+        ),
+      );
+      if (existing) return existing;
     }
 
     return null;

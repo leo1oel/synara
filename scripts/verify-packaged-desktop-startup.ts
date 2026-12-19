@@ -1,7 +1,4 @@
 #!/usr/bin/env node
-// FILE: verify-packaged-desktop-startup.ts
-// Purpose: Launches a packaged desktop payload from an isolated temporary tree before upload.
-// Layer: Release verification script
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import {
@@ -20,6 +17,12 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { listPackage } from "@electron/asar";
+import { CLOUDFLARED_VERSION } from "@synara/shared/cloudflared";
+import { spawnProcess, spawnProcessSync } from "@synara/shared/processRuntime";
+import { teardownChildProcessTree } from "../apps/server/src/platform/supervisedProcessTeardown.ts";
+import { findMacBundleArchitectureMismatches } from "./lib/mac-bundle-architecture.ts";
+
 export type PackagedDesktopPlatform = "linux" | "mac" | "win";
 
 export interface PackagedDesktopStartupOptions {
@@ -28,6 +31,7 @@ export interface PackagedDesktopStartupOptions {
   readonly arch: string;
   readonly version: string;
   readonly timeoutMs: number;
+  readonly executableName: string;
 }
 
 export function parsePackagedDesktopStartupArgs(
@@ -42,7 +46,14 @@ export function parsePackagedDesktopStartupArgs(
     }
     values.set(name, value);
   }
-  const known = new Set(["--assets-dir", "--platform", "--arch", "--version", "--timeout-ms"]);
+  const known = new Set([
+    "--assets-dir",
+    "--platform",
+    "--arch",
+    "--version",
+    "--timeout-ms",
+    "--executable-name",
+  ]);
   for (const name of values.keys()) {
     if (!known.has(name)) throw new Error(`Unknown packaged startup argument: ${name}.`);
   }
@@ -59,12 +70,17 @@ export function parsePackagedDesktopStartupArgs(
   if (!Number.isInteger(timeoutMs) || timeoutMs < 5_000 || timeoutMs > 180_000) {
     throw new Error("--timeout-ms must be an integer between 5000 and 180000.");
   }
+  const executableName = values.get("--executable-name")?.trim() || "synara";
+  if (!/^[A-Za-z0-9._-]+$/.test(executableName) || executableName.includes("..")) {
+    throw new Error(`Invalid packaged startup executable name: ${executableName}.`);
+  }
   return {
     assetsDirectory: resolve(required("--assets-dir")),
     platform,
     arch: required("--arch"),
     version: required("--version"),
     timeoutMs,
+    executableName,
   };
 }
 
@@ -116,9 +132,19 @@ interface LaunchCommand {
   readonly command: string;
   readonly args: ReadonlyArray<string>;
   readonly cwd: string;
+  readonly runtime: PackagedRuntime;
 }
 
-function prepareMacLaunch(assetsDirectory: string, extractionRoot: string): LaunchCommand {
+interface PackagedRuntime {
+  readonly executable: string;
+  readonly resourcesDirectory: string;
+}
+
+function prepareMacLaunch(
+  assetsDirectory: string,
+  extractionRoot: string,
+  arch: string,
+): LaunchCommand {
   const archive = requireSingleAsset(assetsDirectory, ".zip");
   runCommand("ditto", ["-x", "-k", archive, extractionRoot]);
   const appBundles = readdirSync(extractionRoot).filter((entry) => entry.endsWith(".app"));
@@ -126,16 +152,32 @@ function prepareMacLaunch(assetsDirectory: string, extractionRoot: string): Laun
     throw new Error(`Expected one packaged macOS app in ${basename(archive)}.`);
   }
   const appBundle = join(extractionRoot, appBundles[0]!);
+  const mismatches = findMacBundleArchitectureMismatches(appBundle, arch);
+  if (mismatches.length > 0) {
+    throw new Error(`Packaged macOS ${arch} app has foreign binaries:\n${mismatches.join("\n")}`);
+  }
   const executables = findFiles(join(appBundle, "Contents", "MacOS"), (candidate) =>
     statSync(candidate).isFile(),
   );
   if (executables.length !== 1) {
     throw new Error(`Expected one macOS main executable, found ${executables.length}.`);
   }
-  return { command: executables[0]!, args: [], cwd: appBundle };
+  return {
+    command: executables[0]!,
+    args: [],
+    cwd: appBundle,
+    runtime: {
+      executable: executables[0]!,
+      resourcesDirectory: join(appBundle, "Contents", "Resources"),
+    },
+  };
 }
 
-function prepareLinuxLaunch(assetsDirectory: string, extractionRoot: string): LaunchCommand {
+function prepareLinuxLaunch(
+  assetsDirectory: string,
+  extractionRoot: string,
+  executableName: string,
+): LaunchCommand {
   const collectedAppImage = requireSingleAsset(assetsDirectory, ".AppImage");
   const appImage = join(extractionRoot, basename(collectedAppImage));
   copyFileSync(collectedAppImage, appImage);
@@ -150,7 +192,23 @@ function prepareLinuxLaunch(assetsDirectory: string, extractionRoot: string): La
     command: "xvfb-run",
     args: ["-a", appRun, "--no-sandbox", "--disable-gpu"],
     cwd: join(extractionRoot, "squashfs-root"),
+    runtime: {
+      executable: join(extractionRoot, "squashfs-root", executableName),
+      resourcesDirectory: join(extractionRoot, "squashfs-root", "resources"),
+    },
   };
+}
+
+function isCookieReader(path: string): boolean {
+  return /(^|[/\\])rookie[-_]cookies(?:[./\\-]|$)/i.test(path);
+}
+
+export function verifyWindowsCookieReaderAbsent(resourcesDirectory: string): void {
+  const bundled = listPackage(join(resourcesDirectory, "app.asar"), { isPack: false });
+  const reader = bundled.find(isCookieReader) ?? findFiles(resourcesDirectory, isCookieReader)[0];
+  if (reader)
+    throw new Error(`Windows installer contains a disabled browser cookie reader: ${reader}.`);
+  console.log("Verified the Windows installer does not bundle the browser cookie reader.");
 }
 
 function prepareWindowsLaunch(assetsDirectory: string, extractionRoot: string): LaunchCommand {
@@ -170,12 +228,119 @@ function prepareWindowsLaunch(assetsDirectory: string, extractionRoot: string): 
   }
   runCommand("7z", ["x", "-y", `-o${applicationRoot}`, applicationArchives[0]!]);
   const executables = findFiles(applicationRoot, (candidate) =>
-    /[/\\]Synara\.exe$/i.test(candidate),
+    /[/\\]Synara[^/\\]*\.exe$/i.test(candidate),
   );
   if (executables.length !== 1) {
-    throw new Error(`Expected one extracted Synara.exe, found ${executables.length}.`);
+    throw new Error(
+      `Expected one extracted Synara application executable, found ${executables.length}.`,
+    );
   }
-  return { command: executables[0]!, args: [], cwd: dirname(executables[0]!) };
+  const executable = executables[0]!;
+  const resourcesDirectory = join(dirname(executable), "resources");
+  verifyWindowsCookieReaderAbsent(resourcesDirectory);
+  return {
+    command: executable,
+    args: [],
+    cwd: dirname(executable),
+    runtime: { executable, resourcesDirectory },
+  };
+}
+
+export async function verifyPackagedRuntimeDependencies(
+  runtime: PackagedRuntime,
+  isolatedEnvironment: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): Promise<void> {
+  const entry = join(
+    runtime.resourcesDirectory,
+    "app.asar",
+    "apps/server/dist/runtimeDependencySmoke.mjs",
+  );
+  const env: NodeJS.ProcessEnv = { ...isolatedEnvironment, ELECTRON_RUN_AS_NODE: "1" };
+  delete env.NODE_OPTIONS;
+  delete env.NODE_PATH;
+  const result = spawnSync(runtime.executable, [entry], {
+    cwd: runtime.resourcesDirectory,
+    env,
+    encoding: "utf8",
+    timeout: timeoutMs,
+    killSignal: "SIGKILL",
+    windowsHide: true,
+    maxBuffer: 1024 * 1024,
+  });
+  if (result.error || result.status !== 0) {
+    const detail = result.error?.message ?? (result.stderr || result.stdout)?.trim();
+    throw new Error(
+      `Packaged runtime dependency smoke failed (exit=${result.status ?? "unknown"}): ${detail}`,
+    );
+  }
+  console.log("Packaged runtime dependency smoke passed from isolated state.");
+  await verifyPackagedCloudflared(runtime, isolatedEnvironment, timeoutMs);
+}
+
+async function verifyPackagedCloudflared(
+  runtime: PackagedRuntime,
+  isolatedEnvironment: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): Promise<void> {
+  const binary = join(
+    runtime.resourcesDirectory,
+    "cloudflared",
+    process.platform === "win32" ? "cloudflared.exe" : "cloudflared",
+  );
+  if (!existsSync(binary)) throw new Error("Packaged Cloudflare connector is missing.");
+  const directory = mkdtempSync(join(tmpdir(), "synara-connector-smoke-"));
+  const env = Object.fromEntries(
+    ["PATH", "SystemRoot", "TMPDIR", "TMP", "TEMP"].flatMap((name) =>
+      isolatedEnvironment[name] === undefined ? [] : [[name, isolatedEnvironment[name]]],
+    ),
+  );
+  try {
+    const version = spawnProcessSync(binary, ["--version"], {
+      cwd: directory,
+      env,
+      encoding: "utf8",
+      timeout: Math.min(timeoutMs, 10_000),
+      maxBuffer: 64 * 1024,
+    });
+    const actualVersion = version.stdout?.match(/^cloudflared version (\S+)/m)?.[1];
+    if (version.error || version.status !== 0 || actualVersion !== CLOUDFLARED_VERSION) {
+      throw new Error(
+        `Packaged Cloudflare connector version mismatch: expected ${CLOUDFLARED_VERSION}, received ${actualVersion ?? "unavailable"}.`,
+      );
+    }
+    const child = spawnProcess(
+      binary,
+      ["access", "tcp", "--hostname", "unused.invalid", "--url", "127.0.0.1:0"],
+      { cwd: directory, env, stdio: "ignore", ownProcessGroup: true },
+    );
+    let launchError: Error | null = null;
+    child.once("error", (error) => {
+      launchError = error;
+    });
+    try {
+      const exited = await waitForExit(child, 300);
+      if (launchError || exited || child.pid === undefined) {
+        throw new Error(
+          "Packaged Cloudflare connector did not stay alive for its local Access smoke.",
+        );
+      }
+    } finally {
+      await teardownChildProcessTree(child);
+    }
+    console.log(
+      JSON.stringify({
+        cloudflared: actualVersion,
+        platform: process.platform,
+        packagedHelper: true,
+        executableStarted: true,
+        teardownVerified: true,
+        liveCloudflare: false,
+      }),
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 }
 
 function prepareLaunch(
@@ -183,17 +348,17 @@ function prepareLaunch(
   extractionRoot: string,
 ): LaunchCommand {
   if (options.platform === "mac") {
-    return prepareMacLaunch(options.assetsDirectory, extractionRoot);
+    return prepareMacLaunch(options.assetsDirectory, extractionRoot, options.arch);
   }
   if (options.platform === "linux") {
-    return prepareLinuxLaunch(options.assetsDirectory, extractionRoot);
+    return prepareLinuxLaunch(options.assetsDirectory, extractionRoot, options.executableName);
   }
   return prepareWindowsLaunch(options.assetsDirectory, extractionRoot);
 }
 
 export function createPackagedDesktopSmokeEnvironment(
   root: string,
-  options: Pick<PackagedDesktopStartupOptions, "platform" | "version">,
+  options: Pick<PackagedDesktopStartupOptions, "platform" | "version" | "executableName">,
   inheritedEnvironment: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
@@ -206,10 +371,12 @@ export function createPackagedDesktopSmokeEnvironment(
     XDG_CACHE_HOME: join(root, "xdg-cache"),
     XDG_DATA_HOME: join(root, "xdg-data"),
     SYNARA_HOME: join(root, "synara-home"),
+    SYNARA_REMOTE_HOME: join(root, "synara-remote-home"),
     SYNARA_DISABLE_AUTO_UPDATE: "1",
     ELECTRON_ENABLE_LOGGING: "1",
   };
   delete env.SYNARA_AUTH_TOKEN;
+  delete env.SYNARA_ACCOUNT_URL;
   delete env.ELECTRON_RUN_AS_NODE;
   for (const path of [
     env.HOME,
@@ -219,11 +386,17 @@ export function createPackagedDesktopSmokeEnvironment(
     env.XDG_CACHE_HOME,
     env.XDG_DATA_HOME,
     env.SYNARA_HOME,
+    env.SYNARA_REMOTE_HOME,
   ]) {
     if (path) mkdirSync(path, { recursive: true });
   }
   if (options.platform === "mac") {
-    const userDataPath = join(env.HOME!, "Library", "Application Support", "synara");
+    const userDataPath = join(
+      env.HOME!,
+      "Library",
+      "Application Support",
+      options.executableName === "synara-remote" ? options.executableName : "synara",
+    );
     mkdirSync(userDataPath, { recursive: true });
     // Prevent the packaged app's update-only icon repair from registering this
     // temporary bundle in the runner's normal Launch Services database.
@@ -253,6 +426,7 @@ async function terminateProcessTree(child: ChildProcess): Promise<void> {
     spawnSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], {
       stdio: "ignore",
       windowsHide: true,
+      timeout: 30_000,
     });
     await waitForExit(child, 5_000);
     return;
@@ -284,9 +458,24 @@ function hasStartupProof(logPath: string): boolean {
   }
 }
 
-export function resolveNativePackagedDesktopPlatform(
-  platform: NodeJS.Platform,
-): PackagedDesktopPlatform {
+const STARTUP_DIAGNOSTIC_TAIL_LENGTH = 16_384;
+
+export function readPackagedStartupLogTails(logDirectory: string): string {
+  return ["desktop-main.log", "server-child.log"]
+    .map((name) => {
+      try {
+        const tail = readFileSync(join(logDirectory, name), "utf8").slice(
+          -STARTUP_DIAGNOSTIC_TAIL_LENGTH,
+        );
+        return `${name}:\n${tail}`;
+      } catch {
+        return `${name}: unavailable`;
+      }
+    })
+    .join("\n");
+}
+
+function resolveNativePackagedDesktopPlatform(platform: NodeJS.Platform): PackagedDesktopPlatform {
   if (platform === "darwin") return "mac";
   if (platform === "win32") return "win";
   return "linux";
@@ -306,10 +495,17 @@ export async function verifyPackagedDesktopStartup(
   mkdirSync(extractionRoot, { recursive: true });
 
   let child: ChildProcess | null = null;
+  let logDirectory: string | null = null;
+  let outputTail = "";
+  let startupFailure: { error: unknown } | undefined;
   try {
     const launch = prepareLaunch(options, extractionRoot);
     const env = createPackagedDesktopSmokeEnvironment(join(temporaryRoot, "state"), options);
-    const logPath = join(env.SYNARA_HOME!, "userdata", "logs", "desktop-main.log");
+    await verifyPackagedRuntimeDependencies(launch.runtime, env, options.timeoutMs);
+    const appHome =
+      options.executableName === "synara-remote" ? env.SYNARA_REMOTE_HOME! : env.SYNARA_HOME!;
+    logDirectory = join(appHome, "userdata", "logs");
+    const logPath = join(logDirectory, "desktop-main.log");
     child = spawn(launch.command, [...launch.args], {
       cwd: launch.cwd,
       env,
@@ -328,16 +524,21 @@ export async function verifyPackagedDesktopStartup(
     child.once("error", (error) => {
       childOutcome.launchError = error;
     });
-    child.stdout?.resume();
-    child.stderr?.resume();
+    const retainOutputTail = (chunk: Buffer) => {
+      outputTail = (outputTail + chunk.toString("utf8")).slice(-STARTUP_DIAGNOSTIC_TAIL_LENGTH);
+    };
+    child.stdout?.on("data", retainOutputTail);
+    child.stderr?.on("data", retainOutputTail);
 
     const deadline = Date.now() + options.timeoutMs;
+    let passed = false;
     while (Date.now() < deadline) {
       if (hasStartupProof(logPath)) {
         console.log(
           `Packaged ${options.platform}/${options.arch} startup smoke passed from isolated state.`,
         );
-        return;
+        passed = true;
+        break;
       }
       if (childOutcome.launchError) {
         throw new Error(`Packaged app could not start: ${childOutcome.launchError.message}`);
@@ -349,29 +550,53 @@ export async function verifyPackagedDesktopStartup(
       }
       await new Promise((resolveDelay) => setTimeout(resolveDelay, 200));
     }
-    throw new Error(`Packaged startup proof timed out after ${options.timeoutMs}ms.`);
-  } finally {
-    if (child) {
-      await terminateProcessTree(child);
+    if (!passed) {
+      throw new Error(`Packaged startup proof timed out after ${options.timeoutMs}ms.`);
     }
+  } catch (error) {
+    startupFailure = { error };
+    if (logDirectory) {
+      console.error(readPackagedStartupLogTails(logDirectory));
+      console.error(`Packaged process output tail:\n${outputTail || "No output captured."}`);
+    }
+  }
+  let cleanupFailure: { error: unknown } | undefined;
+  if (child) {
     try {
-      rmSync(temporaryRoot, {
-        recursive: true,
-        force: true,
-        maxRetries: process.platform === "win32" ? 20 : 0,
-        retryDelay: process.platform === "win32" ? 250 : 100,
-      });
+      await terminateProcessTree(child);
     } catch (error) {
-      if (
-        process.platform !== "win32" ||
-        !(error instanceof Error && "code" in error && error.code === "EPERM")
-      ) {
-        throw error;
+      cleanupFailure = { error };
+      if (startupFailure) console.error("Packaged smoke process cleanup failed:", error);
+    }
+  }
+  try {
+    rmSync(temporaryRoot, {
+      recursive: true,
+      force: true,
+      maxRetries: process.platform === "win32" ? 20 : 0,
+      retryDelay: process.platform === "win32" ? 250 : 100,
+    });
+  } catch (error) {
+    if (
+      process.platform !== "win32" ||
+      !(error instanceof Error && "code" in error && error.code === "EPERM")
+    ) {
+      if (startupFailure || cleanupFailure) {
+        console.error("Packaged smoke directory cleanup failed:", error);
+      } else {
+        cleanupFailure = { error };
       }
+    } else {
       console.warn(
         `Could not remove Windows smoke temp directory; leaving it for runner cleanup: ${temporaryRoot}`,
       );
     }
+  }
+  if (startupFailure) {
+    throw startupFailure.error;
+  }
+  if (cleanupFailure) {
+    throw cleanupFailure.error;
   }
 }
 

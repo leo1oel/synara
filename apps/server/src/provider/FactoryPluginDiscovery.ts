@@ -1,8 +1,3 @@
-// FILE: FactoryPluginDiscovery.ts
-// Purpose: Reads Factory's local plugin marketplaces into Synara's provider discovery contracts.
-// Layer: Provider filesystem discovery
-// Exports: listFactoryPlugins and readFactoryPlugin.
-
 import * as fs from "node:fs/promises";
 import * as nodePath from "node:path";
 
@@ -121,7 +116,10 @@ function resolvePluginPath(marketplacePath: string, source: string): string | nu
   const resolvedMarketplace = nodePath.resolve(marketplacePath);
   const resolvedPlugin = nodePath.resolve(resolvedMarketplace, source);
   const relative = nodePath.relative(resolvedMarketplace, resolvedPlugin);
-  return relative === "" || relative.startsWith("..") || nodePath.isAbsolute(relative)
+  return relative === "" ||
+    relative === ".." ||
+    relative.startsWith(`..${nodePath.sep}`) ||
+    nodePath.isAbsolute(relative)
     ? null
     : resolvedPlugin;
 }
@@ -160,7 +158,6 @@ async function pluginDescriptor(input: {
   };
 }
 
-// Lists locally registered Factory marketplaces without mutating or refreshing them.
 export async function listFactoryPlugins(
   homeDir: string,
   cwd?: string,
@@ -210,7 +207,6 @@ export async function listFactoryPlugins(
   };
 }
 
-// Reads one marketplace plugin plus its bundled skills for the plugin detail panel.
 export async function readFactoryPlugin(input: {
   readonly homeDir: string;
   readonly marketplacePath: string;

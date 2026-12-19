@@ -5,12 +5,21 @@ import type {
   ProjectReadFileResult,
   ProjectResolveOutOfRootFileReferenceResult,
   ProjectDiscoverScriptsResult,
+  ProjectSearchContentResult,
   ProjectSearchEntriesResult,
   ProjectSearchLocalEntriesResult,
 } from "@synara/contracts";
+import { PROJECT_SEARCH_CONTENT_MIN_QUERY_LENGTH, ThreadId } from "@synara/contracts";
 import { isLocalAbsolutePath } from "@synara/shared/path";
 import { queryOptions, type QueryClient } from "@tanstack/react-query";
 import { ensureNativeApi } from "~/nativeApi";
+import {
+  EXPENSIVE_READ_RETRY_OPTIONS,
+  expensiveReadErrorRefetchInterval,
+} from "./expensiveReadRetry";
+import { createActivityRefreshThrottle } from "./activityRefreshThrottle";
+import { buildLocalImageUrl, normalizeMarkdownImagePath } from "./localImageUrls";
+import { resolveWorkspaceFileReferenceBatched } from "./workspaceFileReferenceBatch";
 
 export const projectQueryKeys = {
   all: ["projects"] as const,
@@ -18,9 +27,15 @@ export const projectQueryKeys = {
     ["projects", "list-directories", cwd, relativePath, includeFiles] as const,
   readFile: (cwd: string | null, relativePath: string | null) =>
     ["projects", "read-file", cwd, relativePath] as const,
-  localPreviewGrant: (path: string | null) => ["projects", "local-preview-grant", path] as const,
+  localPreviewGrant: (
+    path: string | null,
+    cwd: string | null = null,
+    threadId: string | null = null,
+  ) => ["projects", "local-preview-grant", path, cwd, threadId] as const,
   resolveOutOfRootFileReference: (cwd: string | null, relativePath: string | null) =>
     ["projects", "resolve-out-of-root-file-reference", cwd, relativePath] as const,
+  resolveWorkspaceFileReference: (cwd: string | null, relativePath: string | null) =>
+    ["projects", "resolve-workspace-file-reference", cwd, relativePath] as const,
   discoverScripts: (cwd: string | null, depth: number) =>
     ["projects", "discover-scripts", cwd, depth] as const,
   searchEntries: (
@@ -31,10 +46,66 @@ export const projectQueryKeys = {
   ) => ["projects", "search-entries", cwd, query, limit, kind] as const,
   searchLocalEntries: (rootPath: string | null, query: string, limit: number) =>
     ["projects", "search-local-entries", rootPath, query, limit] as const,
+  searchContent: (cwd: string | null, query: string, limit: number) =>
+    ["projects", "search-content", cwd, query, limit] as const,
 };
 
-// Scope live file-change invalidations to one workspace so unrelated
-// project/worktree caches stay warm (mirrors invalidateGitQueriesForCwds).
+interface ActiveProjectFileRefresh {
+  requestedGeneration: number;
+  promise: Promise<void>;
+}
+
+const activeProjectFileRefreshes = new WeakMap<
+  QueryClient,
+  Map<string, ActiveProjectFileRefresh>
+>();
+
+/** A watcher can emit while the first read is in flight; invalidation alone would join it and cache pre-change contents. */
+export function refetchFreshProjectFileQuery(
+  queryClient: QueryClient,
+  input: { readonly cwd: string | null; readonly relativePath: string | null },
+): Promise<void> {
+  const queryKey = projectQueryKeys.readFile(input.cwd, input.relativePath);
+  const refreshKey = JSON.stringify(queryKey);
+  let refreshes = activeProjectFileRefreshes.get(queryClient);
+  if (!refreshes) {
+    refreshes = new Map();
+    activeProjectFileRefreshes.set(queryClient, refreshes);
+  }
+  const existing = refreshes.get(refreshKey);
+  if (existing) {
+    existing.requestedGeneration += 1;
+    void queryClient
+      .cancelQueries({ queryKey, exact: true, fetchStatus: "fetching" })
+      .catch(() => undefined);
+    return existing.promise;
+  }
+
+  const entry: ActiveProjectFileRefresh = {
+    requestedGeneration: 1,
+    promise: Promise.resolve(),
+  };
+  refreshes.set(refreshKey, entry);
+  entry.promise = (async () => {
+    let completedGeneration = 0;
+    while (completedGeneration < entry.requestedGeneration) {
+      const targetGeneration = entry.requestedGeneration;
+      await queryClient.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
+      await queryClient.cancelQueries({ queryKey, exact: true, fetchStatus: "fetching" });
+      await queryClient.refetchQueries(
+        { queryKey, exact: true, type: "active" },
+        { cancelRefetch: true },
+      );
+      completedGeneration = targetGeneration;
+    }
+  })().finally(() => {
+    if (refreshes.get(refreshKey) === entry) {
+      refreshes.delete(refreshKey);
+    }
+  });
+  return entry.promise;
+}
+
 export function invalidateProjectFileQueriesForCwds(
   queryClient: QueryClient,
   cwds: Iterable<string>,
@@ -47,7 +118,32 @@ export function invalidateProjectFileQueriesForCwds(
       queryClient.invalidateQueries({
         queryKey: ["projects", "resolve-out-of-root-file-reference", cwd] as const,
       }),
+      queryClient.invalidateQueries({
+        queryKey: ["projects", "resolve-workspace-file-reference", cwd] as const,
+      }),
       queryClient.invalidateQueries({ queryKey: ["projects", "search-entries", cwd] as const }),
+    ]),
+  );
+}
+
+export const invalidateProjectFileQueriesForCwdsAfterActivity = createActivityRefreshThrottle(
+  (queryClient, cwd) => {
+    void invalidateProjectFileQueriesForCwds(queryClient, [cwd]);
+  },
+);
+
+export function invalidateSettledTurnProjectQueriesForCwds(
+  queryClient: QueryClient,
+  cwds: Iterable<string>,
+) {
+  const uniqueCwds = [...new Set([...cwds].filter((cwd) => cwd.length > 0))];
+  return Promise.all(
+    uniqueCwds.flatMap((cwd) => [
+      queryClient.invalidateQueries({ queryKey: ["projects", "discover-scripts", cwd] as const }),
+      queryClient.invalidateQueries({ queryKey: ["projects", "search-content", cwd] as const }),
+      queryClient.invalidateQueries({
+        queryKey: ["projects", "search-local-entries", cwd] as const,
+      }),
     ]),
   );
 }
@@ -59,7 +155,12 @@ const DEFAULT_DISCOVER_SCRIPTS_DEPTH = 2;
 const DEFAULT_DISCOVER_SCRIPTS_STALE_TIME = 30_000;
 const DEFAULT_SEARCH_LOCAL_ENTRIES_LIMIT = 50;
 const DEFAULT_SEARCH_LOCAL_ENTRIES_STALE_TIME = 10_000;
+const DEFAULT_SEARCH_CONTENT_LIMIT = 50;
+const DEFAULT_SEARCH_CONTENT_STALE_TIME = 10_000;
+// Mirrors the contracts schema bound: below this length the server rejects the request at decode time, so keep the query disabled.
+export const SEARCH_CONTENT_MIN_QUERY_LENGTH = PROJECT_SEARCH_CONTENT_MIN_QUERY_LENGTH;
 const DEFAULT_READ_FILE_STALE_TIME = 5_000;
+const DEFAULT_WORKSPACE_FILE_REFERENCE_STALE_TIME = 15_000;
 const LOCAL_PREVIEW_GRANT_REFRESH_SAFETY_MS = 15_000;
 const LOCAL_PREVIEW_GRANT_MIN_REFETCH_INTERVAL_MS = 1_000;
 export const LOCAL_PREVIEW_GRANT_MAX_REFETCH_INTERVAL_MS = 30_000;
@@ -74,7 +175,20 @@ const EMPTY_SEARCH_LOCAL_ENTRIES_RESULT: ProjectSearchLocalEntriesResult = {
   entries: [],
   truncated: false,
 };
+const EMPTY_SEARCH_CONTENT_RESULT: ProjectSearchContentResult = {
+  matches: [],
+  truncated: false,
+};
 const ABSOLUTE_LOCAL_READ_CWD = "/";
+
+export function prewarmProjectSearchIndex(cwd: string | null): void {
+  if (!cwd) return;
+  try {
+    void ensureNativeApi()
+      .projects.prewarmSearchIndex({ cwd })
+      .catch(() => undefined);
+  } catch {}
+}
 
 export function isLocalPreviewGrantUsable(
   grant: Pick<ProjectCreateLocalFilePreviewGrantResult, "expiresAt"> | null | undefined,
@@ -87,8 +201,6 @@ export function isLocalPreviewGrantUsable(
   );
 }
 
-// Refresh short-lived preview grants while a file pane is open, with a cap so
-// backend restarts recover quickly instead of waiting for the full token TTL.
 export function localPreviewGrantRefetchIntervalMs(
   grant: Pick<ProjectCreateLocalFilePreviewGrantResult, "expiresAt"> | null | undefined,
   nowMs = Date.now(),
@@ -149,26 +261,54 @@ export function projectReadFileQueryOptions(input: {
       : null);
   return queryOptions<ProjectReadFileResult>({
     queryKey: projectQueryKeys.readFile(input.cwd, input.relativePath),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const api = ensureNativeApi();
       if (!effectiveCwd || !input.relativePath) {
         throw new Error("Workspace file read is unavailable.");
       }
-      return api.projects.readFile({
-        cwd: effectiveCwd,
-        relativePath: input.relativePath,
-        ...(input.previewGrant ? { previewGrant: input.previewGrant } : {}),
-      });
+      return api.projects.readFile(
+        {
+          cwd: effectiveCwd,
+          relativePath: input.relativePath,
+          ...(input.previewGrant ? { previewGrant: input.previewGrant } : {}),
+        },
+        { signal },
+      );
     },
     enabled: (input.enabled ?? true) && effectiveCwd !== null && input.relativePath !== null,
     staleTime: input.staleTime ?? DEFAULT_READ_FILE_STALE_TIME,
+    // File-not-found must surface at once for out-of-root relocation; capacity is retried in place by the transport.
+    retry: false,
+    refetchInterval: expensiveReadErrorRefetchInterval,
   });
 }
 
-// Locates a workspace-relative reference that failed to read because it never
-// existed under the workspace root: the server retries it against ancestors of
-// the root (bounded to the home directory) and returns the real absolute path,
-// or null. The caller then reopens the file through the preview-grant flow.
+export function projectResolveWorkspaceFileReferenceQueryOptions(input: {
+  cwd: string | null;
+  relativePath: string | null;
+  enabled?: boolean;
+}) {
+  return queryOptions<string | null>({
+    queryKey: projectQueryKeys.resolveWorkspaceFileReference(input.cwd, input.relativePath),
+    queryFn: () => {
+      if (!input.cwd || !input.relativePath) {
+        throw new Error("Workspace file reference resolution is unavailable.");
+      }
+      return resolveWorkspaceFileReferenceBatched({
+        cwd: input.cwd,
+        relativePath: input.relativePath,
+      });
+    },
+    enabled:
+      (input.enabled ?? true) &&
+      input.cwd !== null &&
+      input.relativePath !== null &&
+      typeof window !== "undefined",
+    staleTime: DEFAULT_WORKSPACE_FILE_REFERENCE_STALE_TIME,
+    ...EXPENSIVE_READ_RETRY_OPTIONS,
+  });
+}
+
 export function projectResolveOutOfRootFileReferenceQueryOptions(input: {
   cwd: string | null;
   relativePath: string | null;
@@ -186,28 +326,88 @@ export function projectResolveOutOfRootFileReferenceQueryOptions(input: {
         relativePath: input.relativePath,
       });
     },
-    enabled: (input.enabled ?? true) && input.cwd !== null && input.relativePath !== null,
+    enabled:
+      (input.enabled ?? true) &&
+      input.cwd !== null &&
+      input.relativePath !== null &&
+      typeof window !== "undefined",
     staleTime: 30_000,
   });
 }
 
 export function projectLocalPreviewGrantQueryOptions(input: {
   path: string | null;
+  cwd?: string | null | undefined;
+  threadId?: string | null | undefined;
   enabled?: boolean;
   staleTime?: number;
 }) {
   return queryOptions<ProjectCreateLocalFilePreviewGrantResult>({
-    queryKey: projectQueryKeys.localPreviewGrant(input.path),
+    queryKey: projectQueryKeys.localPreviewGrant(
+      input.path,
+      input.cwd ?? null,
+      input.threadId ?? null,
+    ),
     queryFn: async () => {
       const api = ensureNativeApi();
       if (!input.path) {
         throw new Error("Local file preview grant is unavailable.");
       }
-      return api.projects.createLocalFilePreviewGrant({ path: input.path });
+      return api.projects.createLocalFilePreviewGrant({
+        path: input.path,
+        ...(input.cwd ? { cwd: input.cwd } : {}),
+        ...(input.threadId ? { threadId: ThreadId.makeUnsafe(input.threadId) } : {}),
+      });
     },
     enabled: (input.enabled ?? true) && input.path !== null,
     staleTime: input.staleTime ?? 60_000,
+    // Grant failures are deterministic; retrying delays the directory redirect and external editor handoff.
+    retry: false,
     refetchInterval: (query) => localPreviewGrantRefetchIntervalMs(query.state.data),
+  });
+}
+
+/** Retries a preview grant only when the server marks the failure transient. */
+export function retryLocalPreviewGrant(failureCount: number, error: unknown): boolean {
+  return (
+    failureCount < 2 &&
+    typeof error === "object" &&
+    error !== null &&
+    "retryable" in error &&
+    error.retryable === true
+  );
+}
+
+/**
+ * A local-image URL authorized by a freshly issued preview grant, for opening or
+ * downloading an image on demand. A backgrounded chat can outlive a grant's TTL
+ * or a server restart, so the grant is renewed at the point of use.
+ */
+export async function fetchGrantedLocalImageUrl(
+  queryClient: QueryClient,
+  input: {
+    src: string;
+    cwd: string | undefined;
+    threadId?: string | null | undefined;
+    download?: boolean;
+  },
+): Promise<string> {
+  const grant = await queryClient.fetchQuery({
+    ...projectLocalPreviewGrantQueryOptions({
+      path: normalizeMarkdownImagePath(input.src),
+      cwd: input.cwd,
+      threadId: input.threadId,
+      // An HTTP denial must not reuse a token invalidated by a server restart.
+      staleTime: 0,
+    }),
+    retry: retryLocalPreviewGrant,
+  });
+  return buildLocalImageUrl({
+    src: input.src,
+    cwd: input.cwd,
+    canonicalPath: grant.canonicalPath,
+    download: input.download ?? false,
+    grant: grant.grant,
   });
 }
 
@@ -240,6 +440,7 @@ export function projectSearchEntriesQueryOptions(input: {
   cwd: string | null;
   query: string;
   enabled?: boolean;
+  allowEmptyQuery?: boolean;
   kind?: ProjectEntry["kind"];
   limit?: number;
   staleTime?: number;
@@ -259,9 +460,13 @@ export function projectSearchEntriesQueryOptions(input: {
         ...(input.kind ? { kind: input.kind } : {}),
       });
     },
-    enabled: (input.enabled ?? true) && input.cwd !== null && input.query.length > 0,
+    enabled:
+      (input.enabled ?? true) &&
+      input.cwd !== null &&
+      (input.allowEmptyQuery === true || input.query.length > 0),
     staleTime: input.staleTime ?? DEFAULT_SEARCH_ENTRIES_STALE_TIME,
     placeholderData: (previous) => previous ?? EMPTY_SEARCH_ENTRIES_RESULT,
+    ...EXPENSIVE_READ_RETRY_OPTIONS,
   });
 }
 
@@ -277,20 +482,59 @@ export function projectSearchLocalEntriesQueryOptions(input: {
   const trimmedQuery = input.query.trim();
   return queryOptions({
     queryKey: projectQueryKeys.searchLocalEntries(input.rootPath, trimmedQuery, limit),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const api = ensureNativeApi();
       if (!input.rootPath) {
         throw new Error("Local entry search is unavailable.");
       }
-      return api.projects.searchLocalEntries({
-        rootPath: input.rootPath,
-        query: trimmedQuery,
-        limit,
-        ...(input.includeFiles !== undefined ? { includeFiles: input.includeFiles } : {}),
-      });
+      return api.projects.searchLocalEntries(
+        {
+          rootPath: input.rootPath,
+          query: trimmedQuery,
+          limit,
+          ...(input.includeFiles !== undefined ? { includeFiles: input.includeFiles } : {}),
+        },
+        { signal },
+      );
     },
     enabled: (input.enabled ?? true) && input.rootPath !== null && trimmedQuery.length >= 2,
     staleTime: input.staleTime ?? DEFAULT_SEARCH_LOCAL_ENTRIES_STALE_TIME,
     placeholderData: (previous) => previous ?? EMPTY_SEARCH_LOCAL_ENTRIES_RESULT,
+    ...EXPENSIVE_READ_RETRY_OPTIONS,
+  });
+}
+
+export function projectSearchContentQueryOptions(input: {
+  cwd: string | null;
+  query: string;
+  enabled?: boolean;
+  limit?: number;
+  staleTime?: number;
+}) {
+  const limit = input.limit ?? DEFAULT_SEARCH_CONTENT_LIMIT;
+  const trimmedQuery = input.query.trim();
+  return queryOptions({
+    queryKey: projectQueryKeys.searchContent(input.cwd, trimmedQuery, limit),
+    queryFn: async ({ signal }) => {
+      const api = ensureNativeApi();
+      if (!input.cwd) {
+        throw new Error("Workspace content search is unavailable.");
+      }
+      return api.projects.searchContent(
+        {
+          cwd: input.cwd,
+          query: trimmedQuery,
+          limit,
+        },
+        { signal },
+      );
+    },
+    enabled:
+      (input.enabled ?? true) &&
+      input.cwd !== null &&
+      trimmedQuery.length >= SEARCH_CONTENT_MIN_QUERY_LENGTH,
+    staleTime: input.staleTime ?? DEFAULT_SEARCH_CONTENT_STALE_TIME,
+    placeholderData: (previous) => previous ?? EMPTY_SEARCH_CONTENT_RESULT,
+    ...EXPENSIVE_READ_RETRY_OPTIONS,
   });
 }

@@ -49,7 +49,7 @@ const pngDimensions = (
   }
   const width = data.readUInt32BE(16);
   const height = data.readUInt32BE(20);
-  if (width < 1 || height < 1 || width > MAX_SCREENSHOT_WIDTH || height > MAX_FULL_PAGE_HEIGHT) {
+  if (width < 1 || height < 1) {
     screenshotTooLarge(runtime);
   }
   return { width, height };
@@ -66,10 +66,28 @@ const boundedUrl = (value: string): string => {
 const captureViewport = async (
   runtime: BrowserAutomationVisibleRuntime,
   signal?: AbortSignal,
+  rect?: Electron.Rectangle,
 ): Promise<{ readonly png: Buffer; readonly width: number; readonly height: number }> => {
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    // Immediately after load/resize the compositor can reject a capture or
+    // return an empty image before the first frame of the new surface arrives.
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 32));
     throwIfAborted(signal);
-    let image = await drainOnAbort(runtime.webContents.capturePage(), signal);
+    let image;
+    try {
+      image = await drainOnAbort(runtime.webContents.capturePage(rect), signal);
+    } catch {
+      throwIfAborted(signal);
+      if (runtime.webContents.isDestroyed()) {
+        browserHostError({
+          code: "BrowserRuntimeDisconnected",
+          retryable: true,
+          phase: "runtime",
+          effectMayHaveCommitted: false,
+        });
+      }
+      continue;
+    }
     const initialSize = image.getSize();
     if (initialSize.width > MAX_SCREENSHOT_WIDTH || initialSize.height > MAX_FULL_PAGE_HEIGHT) {
       const scale = Math.min(
@@ -85,11 +103,33 @@ const captureViewport = async (
     const png = image.toPNG();
     if (png.byteLength >= 24) {
       const dimensions = pngDimensions(runtime, png);
-      if (png.byteLength > MAX_SCREENSHOT_BYTES) screenshotTooLarge(runtime);
+      if (
+        png.byteLength > MAX_SCREENSHOT_BYTES ||
+        dimensions.width > MAX_SCREENSHOT_WIDTH ||
+        dimensions.height > MAX_FULL_PAGE_HEIGHT
+      )
+        screenshotTooLarge(runtime);
       return { png, ...dimensions };
     }
   }
-  screenshotTooLarge(runtime);
+  browserHostError({
+    code: "BrowserMalformedResponse",
+    tabId: runtime.tabId as BrowserTabId,
+    retryable: true,
+    phase: "snapshot",
+    effectMayHaveCommitted: false,
+  });
+};
+
+// A parked guest may not apply a pending zoom until Viz has a consumer.
+// Request only one pixel, using the same serialized capture and drain as proof.
+export const flushBrowserViewport = async (
+  runtime: BrowserAutomationVisibleRuntime,
+  signal: AbortSignal,
+): Promise<void> => {
+  await withScreenshotLock(() =>
+    captureViewport(runtime, signal, { x: 0, y: 0, width: 1, height: 1 }),
+  );
 };
 
 const captureFullPage = async (
@@ -102,10 +142,10 @@ const captureFullPage = async (
   readonly clipped: boolean;
 }> => {
   const metrics = await sendCdpCommand<{
-    readonly contentSize?: { readonly width?: number; readonly height?: number };
+    readonly cssContentSize: { readonly width: number; readonly height: number };
   }>(runtime, "Page.getLayoutMetrics", {}, signal);
-  const rawWidth = Math.max(1, Math.ceil(metrics.contentSize?.width ?? 1));
-  const rawHeight = Math.max(1, Math.ceil(metrics.contentSize?.height ?? 1));
+  const rawWidth = Math.max(1, Math.ceil(metrics.cssContentSize.width));
+  const rawHeight = Math.max(1, Math.ceil(metrics.cssContentSize.height));
   const width = Math.min(MAX_SCREENSHOT_WIDTH, rawWidth);
   const height = Math.min(MAX_FULL_PAGE_HEIGHT, rawHeight);
   const clipped = width < rawWidth || height < rawHeight;
@@ -129,6 +169,8 @@ const captureFullPage = async (
         typeof response.data === "string" ? Buffer.from(response.data, "base64") : Buffer.alloc(0);
       if (data.byteLength < 24) continue;
       const dimensions = pngDimensions(runtime, data);
+      if (dimensions.width > MAX_SCREENSHOT_WIDTH || dimensions.height > MAX_FULL_PAGE_HEIGHT)
+        break;
       if (data.byteLength <= MAX_SCREENSHOT_BYTES) {
         return { png: data, ...dimensions, clipped };
       }
@@ -138,7 +180,6 @@ const captureFullPage = async (
   screenshotTooLarge(runtime);
 };
 
-/** Capture pixels from the same visible guest, serialized across Chromium. */
 export const captureBrowserScreenshot = async (
   runtime: BrowserAutomationVisibleRuntime,
   input: Pick<BrowserScreenshotInput, "fullPage">,
@@ -146,9 +187,29 @@ export const captureBrowserScreenshot = async (
 ): Promise<BrowserScreenshotHostOutput> =>
   withScreenshotLock(async () => {
     throwIfAborted(signal);
-    const captured = input.fullPage
-      ? await captureFullPage(runtime, signal)
-      : { ...(await captureViewport(runtime, signal)), clipped: false };
+    let subscribed = false;
+    const stopFrames = () => {
+      if (!subscribed) return;
+      subscribed = false;
+      if (!runtime.webContents.isDestroyed()) runtime.webContents.endFrameSubscription();
+    };
+    // A hidden native view needs a Viz capture consumer across CDP's temporary
+    // full-page resize; it keeps pixels flowing without revealing or focusing it.
+    if (input.fullPage && runtime.webContents.getType() !== "webview") {
+      runtime.webContents.beginFrameSubscription(true, () => {});
+      subscribed = true;
+      signal?.addEventListener("abort", stopFrames, { once: true });
+    }
+    let captured;
+    try {
+      throwIfAborted(signal);
+      captured = input.fullPage
+        ? await captureFullPage(runtime, signal)
+        : { ...(await captureViewport(runtime, signal)), clipped: false };
+    } finally {
+      signal?.removeEventListener("abort", stopFrames);
+      stopFrames();
+    }
     throwIfAborted(signal);
     const metadata = {
       mimeType: "image/png" as const,

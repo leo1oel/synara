@@ -1,6 +1,6 @@
-import { MessageId, ThreadId } from "@synara/contracts";
+import { MessageId, ThreadId, TurnId } from "@synara/contracts";
 import { assert, it } from "@effect/vitest";
-import { Effect, Layer } from "effect";
+import { Effect, Layer, Option } from "effect";
 
 import { ProjectionThreadMessageRepository } from "../Services/ProjectionThreadMessages.ts";
 import { ProjectionThreadMessageRepositoryLive } from "./ProjectionThreadMessages.ts";
@@ -334,7 +334,6 @@ layer("ProjectionThreadMessageRepository", (it) => {
         updatedAt: "2026-02-28T19:31:01.000Z",
       });
 
-      // A later streaming update omits the origin; it must not be cleared.
       yield* repository.upsert({
         messageId,
         threadId,
@@ -375,8 +374,6 @@ layer("ProjectionThreadMessageRepository", (it) => {
           updatedAt: "2026-02-28T19:32:01.000Z",
         });
 
-        // A human edit-and-resend replays through the decider, which stamps an
-        // explicit "user" origin; the row must stop being labeled automation.
         yield* repository.upsert({
           messageId,
           threadId,
@@ -393,6 +390,155 @@ layer("ProjectionThreadMessageRepository", (it) => {
         const rows = yield* repository.listByThreadId({ threadId });
         assert.equal(rows.length, 1);
         assert.equal(rows[0]?.dispatchOrigin, "user");
+      }),
+  );
+
+  it.effect("reads a turn's newest message id per role in causal order", () =>
+    Effect.gen(function* () {
+      const repository = yield* ProjectionThreadMessageRepository;
+      const threadId = ThreadId.makeUnsafe("thread-newest-by-turn");
+      const turnId = TurnId.makeUnsafe("turn-newest");
+      const write = (input: {
+        readonly messageId: string;
+        readonly role: "user" | "assistant";
+        readonly turnId?: TurnId | null;
+        readonly sequence?: number;
+        readonly createdAt: string;
+      }) =>
+        repository.upsert({
+          messageId: MessageId.makeUnsafe(input.messageId),
+          threadId,
+          turnId: input.turnId === undefined ? turnId : input.turnId,
+          role: input.role,
+          text: input.messageId,
+          isStreaming: false,
+          source: "native",
+          ...(input.sequence !== undefined ? { sequence: input.sequence } : {}),
+          createdAt: input.createdAt,
+          updatedAt: input.createdAt,
+        });
+
+      yield* write({
+        messageId: "user",
+        role: "user",
+        sequence: 1,
+        createdAt: "2026-10-01T00:00:00.000Z",
+      });
+      yield* write({
+        messageId: "assistant-legacy-unsequenced",
+        role: "assistant",
+        createdAt: "2026-10-01T00:00:09.000Z",
+      });
+      yield* write({
+        messageId: "assistant-sequenced-newest",
+        role: "assistant",
+        sequence: 3,
+        createdAt: "2026-10-01T00:00:01.000Z",
+      });
+      yield* write({
+        messageId: "assistant-sequenced-older",
+        role: "assistant",
+        sequence: 2,
+        createdAt: "2026-10-01T00:00:05.000Z",
+      });
+      yield* write({
+        messageId: "assistant-other-turn",
+        role: "assistant",
+        turnId: TurnId.makeUnsafe("turn-other"),
+        sequence: 4,
+        createdAt: "2026-10-01T00:00:06.000Z",
+      });
+
+      assert.deepStrictEqual(
+        yield* repository.getNewestIdByThreadTurnRole({ threadId, turnId, role: "assistant" }),
+        Option.some(MessageId.makeUnsafe("assistant-sequenced-newest")),
+      );
+      assert.deepStrictEqual(
+        yield* repository.getNewestIdByThreadTurnRole({ threadId, turnId, role: "user" }),
+        Option.some(MessageId.makeUnsafe("user")),
+      );
+      assert.deepStrictEqual(
+        yield* repository.getNewestIdByThreadTurnRole({
+          threadId,
+          turnId: TurnId.makeUnsafe("turn-missing"),
+          role: "assistant",
+        }),
+        Option.none(),
+      );
+    }),
+  );
+
+  it.effect(
+    "reads when the assistant last spoke, past silent check-ins and streaming replies",
+    () =>
+      Effect.gen(function* () {
+        const repository = yield* ProjectionThreadMessageRepository;
+        const threadId = ThreadId.makeUnsafe("thread-last-spoke");
+        let sequence = 0;
+        const write = (input: {
+          readonly messageId: string;
+          readonly role: "user" | "assistant";
+          readonly text: string;
+          readonly createdAt: string;
+          readonly isStreaming?: boolean;
+        }) =>
+          repository.upsert({
+            messageId: MessageId.makeUnsafe(input.messageId),
+            threadId,
+            turnId: null,
+            role: input.role,
+            text: input.text,
+            isStreaming: input.isStreaming ?? false,
+            source: "native",
+            sequence: (sequence += 1),
+            createdAt: input.createdAt,
+            updatedAt: input.createdAt,
+          });
+
+        assert.strictEqual(yield* repository.getLatestSpokenAssistantMessageAt({ threadId }), null);
+        yield* write({
+          messageId: "reply",
+          role: "assistant",
+          text: "PR #12 is ready.",
+          createdAt: "2026-12-01T10:00:00.000Z",
+        });
+        yield* write({
+          messageId: "wake",
+          role: "user",
+          text: "Check in.",
+          createdAt: "2026-12-01T11:00:00.000Z",
+        });
+        for (const [index, text] of ["SILENT", " silent… ", "SILENT.!\n", "", "   "].entries()) {
+          yield* write({
+            messageId: `quiet-${index}`,
+            role: "assistant",
+            text,
+            createdAt: `2026-12-01T12:0${index}:00.000Z`,
+          });
+        }
+        yield* write({
+          messageId: "streaming",
+          role: "assistant",
+          text: "Looking",
+          isStreaming: true,
+          createdAt: "2026-12-01T13:00:00.000Z",
+        });
+
+        assert.strictEqual(
+          yield* repository.getLatestSpokenAssistantMessageAt({ threadId }),
+          "2026-12-01T10:00:00.000Z",
+        );
+
+        yield* write({
+          messageId: "speaks",
+          role: "assistant",
+          text: "SILENT mode is off now.",
+          createdAt: "2026-12-01T14:00:00.000Z",
+        });
+        assert.strictEqual(
+          yield* repository.getLatestSpokenAssistantMessageAt({ threadId }),
+          "2026-12-01T14:00:00.000Z",
+        );
       }),
   );
 });

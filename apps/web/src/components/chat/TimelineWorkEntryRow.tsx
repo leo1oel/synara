@@ -1,11 +1,13 @@
 // FILE: TimelineWorkEntryRow.tsx
 // Purpose: Renders transcript work/tool rows and their inline details.
 // Layer: Web chat presentation component
-// Exports: TimelineWorkEntryRow, EditedFileRowContent, prefersCompactWorkEntryRow
+// Exports: TimelineWorkEntryRow, EditedFileRowContent
 
+import { t, useTranslation } from "~/i18n";
 import type { TurnId } from "@synara/contracts";
 import {
   createElement,
+  Fragment,
   memo,
   useCallback,
   useEffect,
@@ -18,17 +20,24 @@ import {
 
 import { basenameOfPath } from "~/file-icons";
 import type { TimestampFormat } from "../../appSettings";
+import { formatTimestamp } from "../../timestampFormat";
 import {
   ArrowUpCircleIcon,
   BackgroundTrayIcon,
+  BookIcon,
   BotIcon,
   CheckIcon,
   CircleAlertIcon,
   CircleQuestionIcon,
+  ContextCompactionIcon,
+  ComputerUseIcon,
   EyeIcon,
+  FileReadIcon,
   GitHubIcon,
   GlobeIcon,
-  HammerIcon,
+  ToolCallIcon,
+  HandoffIcon,
+  HistoryIcon,
   type LucideIcon,
   McpIcon,
   PencilIcon,
@@ -38,7 +47,9 @@ import {
   WebSearchIcon,
   ZapIcon,
 } from "~/lib/icons";
+import { TaskListCard } from "./TaskListCard";
 import { describeLinkChip } from "~/lib/linkChips";
+import { computerToolName, describeComputerToolCall } from "~/lib/computerToolPresentation";
 import { cn } from "~/lib/utils";
 
 import { isFileChangeWorkLogEntry, type WorkLogEntry } from "../../session-logic";
@@ -46,44 +57,72 @@ import {
   formatAgentActivityEntryPreview,
   isAgentActivityWorkEntry,
   isCodexActivityStatusWorkEntry,
+  isPlainRuntimeNoticeWorkEntry,
   isReasoningUpdateWorkEntry,
 } from "./agentActivity.logic";
 import { AutomationCreatedCard } from "./AutomationCreatedCard";
+import { McpConnectorProposalCard } from "../settings/McpConnectorProposalCard";
+import { SecretRequestCard } from "./SecretRequestCard";
+import { MCP_CONNECTORS_ON } from "~/betaFeatures";
+import { BackgroundTaskRow } from "./BackgroundTaskRow";
+import { getChatTranscriptTextStyle } from "./chatTypography";
+import { SubagentRunCard } from "./SubagentRunCard";
+import { SkillSubagentProgress } from "./SkillSubagentProgress";
+import { ConnectedComputerSetupRequiredCard } from "./ComputerSetupRequiredCard";
+import { ComputerControlDeniedCard } from "./ComputerControlDeniedCard";
 import ChatMarkdown from "../ChatMarkdown";
 import { DiffStatLabel } from "./DiffStatLabel";
 import { type ExpandedImagePreview } from "./ExpandedImagePreview";
+import { WorkEntryImageStrip } from "./WorkEntryImageStrip";
 import { LinkChipIcon } from "../LinkChipIcon";
+import { McpServerIcon } from "./McpServerIcon";
 import { normalizeCompactToolLabel } from "./MessagesTimeline.logic";
-import { SynaraLogo } from "../SynaraLogo";
+import { SynaraLogo } from "@synara/profile-ui/logo";
 import { ToolCallDetailsContent } from "./ToolCallDetailsDialog";
+import {
+  providerContextSections,
+  providerHandoffSections,
+  type WorkDetailSection,
+} from "./workDetailSections";
 import { DisclosureChevron } from "../ui/DisclosureChevron";
 import { DisclosureRegion } from "../ui/DisclosureRegion";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import { fileDiffStatsByPath, resolveFileDiffStatByChangedPath } from "~/lib/diffRendering";
+import { fileDiffStatsByPath, resolveFileDiffStatByChangedPath } from "~/lib/diffTheme";
 import {
-  extractToolArgumentField,
+  extractFilePathFromDetail,
   isPrefixedToolArgumentSummary,
 } from "../../lib/toolArgumentSummary";
 import {
+  deriveCommandReadTargets,
   deriveFriendlyCommandTarget,
+  deriveLiteralCommand,
   deriveSynaraMcpToolTitle,
   extractWebFetchUrl,
+  isGenericToolTitle,
   isSynaraBrowserToolCall,
   normalizeToolTextForComparison,
   resolveCommandVisualKind,
   sanitizeSynaraMcpToolPreview,
   type SynaraMcpToolStatus,
 } from "../../lib/toolCallLabel";
-import { formatLiveActivityMeta, useLiveActivityNow } from "../../lib/liveActivityPresentation";
-import { openWorkspaceFileReference, useWorkspaceFileOpener } from "../../lib/workspaceFileOpener";
+import {
+  formatLiveActivityMeta,
+  isLiveActivityInProgress,
+  useLiveActivityNow,
+} from "../../lib/liveActivityPresentation";
+import { READ_TOOL_NAMES, SEARCH_TOOL_NAMES } from "./toolCallGroup.logic";
+import { deriveToolFailureSummary } from "../../lib/toolCallDetails";
+import {
+  canOpenWorkspaceFileReference,
+  openWorkspaceFileReference,
+  useWorkspaceFileOpener,
+} from "../../lib/workspaceFileOpener";
+import { DISCLOSURE_CLEANUP_BUFFER_MS, DISCLOSURE_TRANSITION_MS } from "../../lib/disclosureMotion";
+import { MUTED_LABEL_TEXT_CLASS_NAME, MUTED_LABEL_TEXT_COLOR } from "~/surfaceStyles";
 
-const TRANSCRIPT_DISCLOSURE_TRANSITION_MS = 220;
-const TRANSCRIPT_DISCLOSURE_CLEANUP_BUFFER_MS = 40;
 const WORK_ROW_MUTED_HOVER_TONE: Record<"tool-row" | "file-row", string> = {
-  "tool-row":
-    "text-muted-foreground/70 transition-colors group-hover/tool-row:text-foreground group-focus-visible/tool-row:text-foreground",
-  "file-row":
-    "text-muted-foreground/70 transition-colors group-hover/file-row:text-foreground group-focus-visible/file-row:text-foreground",
+  "tool-row": `${MUTED_LABEL_TEXT_CLASS_NAME} transition-colors group-hover/tool-row:text-foreground group-focus-visible/tool-row:text-foreground`,
+  "file-row": `${MUTED_LABEL_TEXT_CLASS_NAME} transition-colors group-hover/file-row:text-foreground group-focus-visible/file-row:text-foreground`,
 };
 const EMPTY_FILE_DIFF_STATS: ReadonlyMap<string, { additions: number; deletions: number }> =
   new Map();
@@ -103,48 +142,29 @@ function workToneIcon(tone: TimelineWorkEntry["tone"]): {
   if (tone === "error") {
     return {
       icon: CircleAlertIcon,
-      className: "text-muted-foreground/50",
+      className: "text-[var(--color-text-foreground-tertiary)]",
     };
   }
   if (tone === "thinking") {
     return {
       icon: BotIcon,
-      className: "text-muted-foreground/40",
+      className: "text-[var(--color-text-foreground-tertiary)]",
     };
   }
   if (tone === "info") {
     return {
       icon: CheckIcon,
-      className: "text-muted-foreground/50",
+      className: "text-[var(--color-text-foreground-tertiary)]",
     };
   }
   return {
-    icon: ZapIcon,
-    className: "text-muted-foreground/45",
+    icon: BookIcon,
+    className: "text-[var(--color-text-foreground-tertiary)]",
   };
 }
 
-/**
- * Try to extract a clean file path from a detail string that may contain JSON.
- * Handles patterns like:
- *   Read {"file_path":"/Users/foo/bar.ts","offset":10}
- *   {"file_path":"/path/to/file.ts"}
- */
-function extractFilePathFromDetail(detail: string): string | null {
-  const plainPathMatch = /^(.+?\.[A-Za-z0-9][A-Za-z0-9._-]*)(?::\d+)?(?::\d+)?$/u.exec(
-    detail.trim(),
-  );
-  if (plainPathMatch?.[1]?.includes("/")) {
-    return plainPathMatch[1].trim();
-  }
-  // "path" is generic enough that a nested match (e.g. inside a config object)
-  // may not be the file the tool acted on — only regex-scan truncated JSON.
-  return extractToolArgumentField(detail, ["file_path", "filePath", "path", "filename"], {
-    fallbackScan: "whenUnparsed",
-  });
-}
-
 function workEntryPreview(workEntry: TimelineWorkEntry): string | null {
+  if (workEntry.monitorNotification) return null;
   if (isReasoningUpdateWorkEntry(workEntry)) {
     return formatAgentActivityEntryPreview(workEntry);
   }
@@ -155,14 +175,11 @@ function workEntryPreview(workEntry: TimelineWorkEntry): string | null {
 
   if (workEntry.itemType === "command_execution" || workEntry.command || workEntry.rawCommand) {
     const command = workEntry.command ?? workEntry.rawCommand;
-    // Running and settled command rows share one target so the row text only
-    // swaps tense ("Searching for foo in src" → "Searched for foo in src").
     if (command) return deriveFriendlyCommandTarget(command);
   }
 
   if (workEntry.preview) return workEntry.preview;
 
-  // Prefer clean basenames from changedFiles
   if (workEntry.changedFiles && workEntry.changedFiles.length > 0) {
     const names = workEntry.changedFiles.map((p) => basenameOfPath(p));
     if (names.length === 1) return names[0]!;
@@ -173,50 +190,58 @@ function workEntryPreview(workEntry: TimelineWorkEntry): string | null {
     return workEntry.detail ?? workEntry.subagentAction?.prompt ?? null;
   }
 
-  // For detail, try to extract a clean file path first
   if (workEntry.detail) {
     const filePath = extractFilePathFromDetail(workEntry.detail);
     if (filePath) return basenameOfPath(filePath);
 
-    // For file-related entries, the heading alone is enough — don't show raw JSON
     if (isFileRelated) return null;
 
-    // For other entries, if the detail looks like raw JSON, skip it
     const trimmedDetail = workEntry.detail.trim();
     if (trimmedDetail.startsWith("{") || trimmedDetail.startsWith("[")) return null;
 
-    // Dynamic/MCP tool calls surface their arguments as `ToolName: {json}` —
-    // transport detail, not a human summary. The raw call stays in toolDetails.
-    // Failed calls keep their detail inline: it may carry the error text (e.g.
-    // an MCP error serialized as `McpError: {json}`), and on a failure more
-    // information beats a tidy row.
+    // MCP tool calls show args as `ToolName: {json}`; failed calls keep their detail since it may carry the error text.
     if (toolWorkEntryStatus(workEntry) !== "failed" && isPrefixedToolArgumentSummary(trimmedDetail))
       return null;
 
     const readLinesMatch = /^Read\s+(\d+\s+lines?)$/i.exec(trimmedDetail);
     if (readLinesMatch?.[1]) return readLinesMatch[1];
 
-    // Clean, non-JSON detail — show it
     return trimmedDetail;
   }
 
   return null;
 }
 
-// Provider read tools (e.g. Claude's `Read`) arrive as generic dynamic tool calls
-// without a `file-read` requestKind, so match their tool name to surface the search icon
-// instead of the generic tool/wrench fallback.
-function isFileReadToolEntry(workEntry: TimelineWorkEntry): boolean {
-  const name = (workEntry.toolName ?? "").toLowerCase().replace(/[^a-z]/g, "");
-  return name === "read" || name === "readfile" || name === "viewfile";
+function toolIdentityWord(workEntry: TimelineWorkEntry): string {
+  if (workEntry.toolName) {
+    return workEntry.toolName.toLowerCase().replace(/[^a-z]/g, "");
+  }
+  if (workEntry.itemType === "web_search") return "";
+  const firstWord = workEntry.toolTitle?.trim().split(/\s+/, 1)[0] ?? "";
+  return firstWord.toLowerCase().replace(/[^a-z]/g, "");
 }
 
-// Command rows reuse toolCallLabel's wrapper-aware classifier so wrapped git/gh
-// commands get the GitHub mark while ordinary commands keep the terminal icon.
+// Read and search tools arrive as generic dynamic calls without a `requestKind`, so only
+// their name can pick the icon.
+function isFileReadToolEntry(workEntry: TimelineWorkEntry): boolean {
+  return READ_TOOL_NAMES.has(toolIdentityWord(workEntry));
+}
+
+function isSearchToolEntry(workEntry: TimelineWorkEntry): boolean {
+  return SEARCH_TOOL_NAMES.has(toolIdentityWord(workEntry));
+}
+
 function commandWorkEntryIcon(workEntry: TimelineWorkEntry): LucideIcon {
   const command = workEntry.command ?? workEntry.rawCommand;
-  switch (command ? resolveCommandVisualKind(command) : "terminal") {
-    case "inspect":
+  if (!command) {
+    if (isFileReadToolEntry(workEntry)) return FileReadIcon;
+    if (isSearchToolEntry(workEntry)) return SearchIcon;
+    return TerminalIcon;
+  }
+  switch (resolveCommandVisualKind(command)) {
+    case "read":
+      return FileReadIcon;
+    case "search":
       return SearchIcon;
     case "git":
     case "github":
@@ -227,16 +252,40 @@ function commandWorkEntryIcon(workEntry: TimelineWorkEntry): LucideIcon {
 }
 
 function workEntryIcon(workEntry: TimelineWorkEntry): LucideIcon {
-  // User-input rows read as a question (awaiting an answer) and an upload
-  // (answer submitted) rather than the generic "info" checkmark.
   if (workEntry.activityKind === "user-input.requested") return CircleQuestionIcon;
   if (workEntry.activityKind === "user-input.resolved") return ArrowUpCircleIcon;
-  // "Moved to background" notices read as a tray drop, not a warning check.
+  if (workEntry.activityKind === "context-compaction") return ContextCompactionIcon;
+  if (
+    workEntry.activityKind === "checkpoint.baseline.skipped" ||
+    workEntry.activityKind === "checkpoint.revert.conflicts"
+  )
+    return CircleAlertIcon;
+  // Plain runtime notices share the tool-row look: a warning glyph, not italics.
+  if (isPlainRuntimeNoticeWorkEntry(workEntry)) return CircleAlertIcon;
   if (workEntry.nativeEventType === "background_tasks_changed") return BackgroundTrayIcon;
+  if (workEntry.monitorNotification)
+    return workEntry.monitorNotification.outcome === "failed" ? CircleAlertIcon : EyeIcon;
+  if (workEntry.backgroundTaskCompletion) {
+    return workEntry.backgroundTaskCompletion.taskType === "local_agent"
+      ? AgentTaskIcon
+      : BackgroundTrayIcon;
+  }
+  if (workEntry.subagentProgress) {
+    return workEntry.subagentProgress.outcome === "failed" ? CircleAlertIcon : AgentTaskIcon;
+  }
+  if (workEntry.providerHandoff) {
+    return workEntry.providerHandoff.status === "failed" ? CircleAlertIcon : HandoffIcon;
+  }
+  if (workEntry.providerContextLifecycle) {
+    return workEntry.providerContextLifecycle.nativeHistory === "unavailable"
+      ? CircleAlertIcon
+      : HistoryIcon;
+  }
 
   if (workEntry.requestKind === "command") return commandWorkEntryIcon(workEntry);
-  if (workEntry.requestKind === "file-read") return SearchIcon;
+  if (workEntry.requestKind === "file-read") return FileReadIcon;
   if (workEntry.requestKind === "file-change") return PencilIcon;
+  if (workEntry.requestKind === "tool") return McpIcon;
 
   if (workEntry.itemType === "command_execution" || workEntry.command) {
     return commandWorkEntryIcon(workEntry);
@@ -244,16 +293,18 @@ function workEntryIcon(workEntry: TimelineWorkEntry): LucideIcon {
   if (workEntry.itemType === "file_change") {
     return PencilIcon;
   }
-  if (workEntry.itemType === "web_search") return WebSearchIcon;
   if (workEntry.itemType === "image_generation") return ZapIcon;
   if (workEntry.itemType === "image_view") return EyeIcon;
-  if (isFileReadToolEntry(workEntry)) return SearchIcon;
+  // Pi maps native grep/find to web_search and ACP read/execute land on dynamic_tool_call, so tool names outrank the generic buckets.
+  if (isFileReadToolEntry(workEntry)) return FileReadIcon;
+  if (isSearchToolEntry(workEntry)) return SearchIcon;
+  if (workEntry.itemType === "web_search") return WebSearchIcon;
 
   switch (workEntry.itemType) {
     case "mcp_tool_call":
       return SkillCubeIcon;
     case "dynamic_tool_call":
-      return HammerIcon;
+      return ToolCallIcon;
     case "collab_agent_tool_call":
       return AgentTaskIcon;
   }
@@ -261,17 +312,13 @@ function workEntryIcon(workEntry: TimelineWorkEntry): LucideIcon {
   return workToneIcon(workEntry.tone).icon;
 }
 
-// Dynamic icon selection is data, not a component declaration. Keeping the
-// createElement call in this module helper avoids presenting a render-local
-// component binding to React Compiler.
+// createElement lives in this module helper to avoid giving React Compiler a render-local component binding.
 export function renderWorkEntryIcon(Icon: LucideIcon, className: string): ReactElement {
   return createElement(Icon, { className });
 }
 
-// The leading glyph for a tool row: recognizable product and surface icons win
-// over the kind-derived entry icon. Shared with the collapsed tool-group summary
-// row, which borrows its first entry's icon.
 export function workEntryLeftIcon(workEntry: TimelineWorkEntry): LucideIcon {
+  if (isComputerWorkEntry(workEntry)) return ComputerUseIcon;
   if (isGitHubMcpToolCall(workEntry)) return GitHubIcon;
   if (isSynaraBrowserWorkEntry(workEntry)) return GlobeIcon;
   if (isSynaraToolCall(workEntry)) return SynaraToolIcon;
@@ -279,18 +326,22 @@ export function workEntryLeftIcon(workEntry: TimelineWorkEntry): LucideIcon {
   return workEntryIcon(workEntry);
 }
 
+function isComputerWorkEntry(workEntry: TimelineWorkEntry): boolean {
+  return (
+    computerToolName(workEntry.toolName) !== null ||
+    /^Computer Use:/i.test(workEntry.toolTitle ?? "")
+  );
+}
+
 function isGitHubMcpToolCall(workEntry: TimelineWorkEntry): boolean {
   const toolName = workEntry.toolName?.trim().toLowerCase();
   return Boolean(toolName?.startsWith("mcp__codex_apps__github"));
 }
 
-// Synara's own agent-gateway tools (synara_list_threads, synara_create_thread,
-// ...) get the Synara mark instead of the generic MCP glyph. Providers report
-// the call differently: Claude prefixes the MCP server (mcp__synara__*), ACP
-// agents surface the bare tool name (synara_*), and Codex reports server/tool
-// pairs that the label humanizer renders as "Synara: ...".
+// Providers name Synara tools differently: Claude mcp__synara__*, ACP bare synara_*, Codex server/tool pairs shown as "Synara: ...".
 function toolWorkEntryStatus(workEntry: TimelineWorkEntry): SynaraMcpToolStatus {
   if (workEntry.toolStatus) return workEntry.toolStatus;
+  if (workEntry.liveActivity && isLiveActivityInProgress(workEntry.liveActivity)) return "running";
   return workEntry.activityKind !== undefined && workEntry.activityKind !== "tool.completed"
     ? "running"
     : "completed";
@@ -316,31 +367,6 @@ function isSynaraToolCall(workEntry: TimelineWorkEntry): boolean {
   );
 }
 
-// Render command, agent-task, file-change, and file-read rows at the tighter
-// compact density so every tool-call line shares one height regardless of whether
-// it carries a disclosure chevron.
-export function prefersCompactWorkEntryRow(workEntry: TimelineWorkEntry): boolean {
-  if (isCodexActivityStatusWorkEntry(workEntry)) {
-    return true;
-  }
-  // Commands stay compact even when surfaced with a non-terminal icon (read-only
-  // inspections like `cat` now use the file-read search icon).
-  if (workEntry.itemType === "command_execution" || workEntry.command || workEntry.rawCommand) {
-    return true;
-  }
-  const EntryIcon = workEntryIcon(workEntry);
-  return (
-    EntryIcon === TerminalIcon ||
-    EntryIcon === HammerIcon ||
-    EntryIcon === AgentTaskIcon ||
-    EntryIcon === PencilIcon ||
-    EntryIcon === SkillCubeIcon ||
-    // File-read / inspect rows (e.g. `Read …`) surface the search icon and have no
-    // disclosure chevron; keep them at the same compact height as command rows.
-    EntryIcon === SearchIcon
-  );
-}
-
 function capitalizePhrase(value: string): string {
   const trimmed = value.trim();
   if (trimmed.length === 0) {
@@ -349,13 +375,35 @@ function capitalizePhrase(value: string): string {
   return `${trimmed.charAt(0).toUpperCase()}${trimmed.slice(1)}`;
 }
 
-function toolWorkEntryHeading(workEntry: TimelineWorkEntry): string {
-  const synaraTitle = deriveSynaraMcpToolTitle({
-    toolName: workEntry.toolName,
-    title: workEntry.toolTitle,
-    fallbackLabel: workEntry.label,
-    status: toolWorkEntryStatus(workEntry),
-  });
+function toolWorkEntryHeading(workEntry: TimelineWorkEntry, translate: typeof t): string {
+  if (workEntry.displayToolTitle) return capitalizePhrase(workEntry.displayToolTitle);
+  if (computerToolName(workEntry.toolName)) {
+    for (const candidate of [workEntry.toolTitle, workEntry.label]) {
+      const title = normalizeCompactToolLabel(candidate ?? "");
+      if (title && !isGenericToolTitle(title) && !computerToolName(title)) {
+        return capitalizePhrase(title);
+      }
+    }
+    return describeComputerToolCall({ toolName: workEntry.toolName, args: undefined })!.summary;
+  }
+  // Task, Monitor, and checkpoint progress are semantic copy, not tool lifecycle
+  // labels. Stripping "started" / "completed" makes a revert's two outcomes identical.
+  if (
+    workEntry.activityKind === "turn.tasks.updated" ||
+    workEntry.monitorNotification ||
+    workEntry.activityKind?.startsWith("checkpoint.revert.")
+  ) {
+    return capitalizePhrase(workEntry.label);
+  }
+  const synaraTitle = deriveSynaraMcpToolTitle(
+    {
+      toolName: workEntry.toolName,
+      title: workEntry.toolTitle,
+      fallbackLabel: workEntry.label,
+      status: toolWorkEntryStatus(workEntry),
+    },
+    translate,
+  );
   if (synaraTitle) {
     return synaraTitle;
   }
@@ -365,17 +413,257 @@ function toolWorkEntryHeading(workEntry: TimelineWorkEntry): string {
   return capitalizePhrase(normalizeCompactToolLabel(workEntry.toolTitle));
 }
 
-function combineWorkEntryDisplayText(heading: string, preview: string | null): string {
-  if (!preview) {
-    return heading;
+// The app's own tool verbs ("Read", "Searched", "Ran command") are display copy; provider
+// titles and the object half of the sentence (paths, commands) stay as reported.
+// Comparisons keep using the English heading, so only the shown text is translated.
+function localizeToolHeading(heading: string): string {
+  switch (heading) {
+    case "Read":
+      return t("chat:detail_read_command");
+    case "Reading":
+      return t("chat:reading");
+    case "Edited":
+      return t("chat:timeline_edited");
+    case "Searched":
+      return t("chat:searched");
+    case "Searching":
+      return t("chat:searching");
+    case "Search":
+      return t("workspace:primaryActions_search");
+    case "Searched the web":
+      return t("chat:searchedTheWeb");
+    case "Listed":
+      return t("chat:listed");
+    case "Listing":
+      return t("chat:listing");
+    case "Ran":
+      return t("chat:ran");
+    case "Running":
+      return t("chat:runStatus_running_command");
+    case "Ran command":
+      return t("lattice:ranCommand");
+    case "Checked":
+      return t("chat:checked");
+    case "Checking":
+      return t("chat:providerModelPicker_checking_command");
+    case "Created":
+      return t("settings:created");
+    case "Creating":
+      return t("chat:creating");
+    case "Found":
+      return t("chat:found");
+    case "Finding":
+      return t("chat:finding");
+    case "Inspected":
+      return t("chat:inspected");
+    case "Inspecting":
+      return t("chat:inspecting");
+    case "Compared":
+      return t("chat:compared");
+    case "Comparing":
+      return t("chat:comparing");
+    case "Removed":
+      return t("chat:removed");
+    case "Removing":
+      return t("chat:removing");
+    case "Reviewed":
+      return t("chat:reviewed");
+    case "Reviewing":
+      return t("chat:reviewing");
+    case "Staged":
+      return t("git:gitPanel_staged");
+    case "Staging":
+      return t("chat:staging");
+    case "Committed":
+      return t("chat:committed");
+    case "Committing":
+      return t("chat:committing");
+    case "Pulled":
+      return t("chat:pulled");
+    case "Pulling":
+      return t("chat:pulling");
+    case "Pushed":
+      return t("workspace:pushed");
+    case "Pushing":
+      return t("chat:pushing");
+    case "Switched to":
+      return t("chat:switchedTo");
+    case "Switching to":
+      return t("chat:switchingTo");
+    case "Agent task":
+      return t("chat:agentTask");
+    case "Generated image":
+      return t("chat:generatedImage_generatedImage");
+    case "Viewed image":
+      return t("chat:viewedImage");
+    case "Tool":
+      return t("chat:tool");
+    case "Provider retrying":
+      return t("chat:providerRetrying");
+    default:
+      return heading;
   }
-  return normalizeToolTextForComparison(heading) === normalizeToolTextForComparison(preview)
-    ? heading
-    : `${heading} ${preview}`;
+}
+
+function combineWorkEntryDisplayText(heading: string, preview: string | null): string {
+  const shownHeading = localizeToolHeading(heading);
+  if (!preview) {
+    return shownHeading;
+  }
+  if (normalizeToolTextForComparison(heading) === normalizeToolTextForComparison(preview)) {
+    return shownHeading;
+  }
+  // Search rows read "Searched for <query> in <path>"; translate the whole sentence so the
+  // English prepositions don't stay behind in other languages.
+  if (heading === "Searched" || heading === "Searching") {
+    const running = heading === "Searching";
+    const both = /^for (.+) in (.+)$/su.exec(preview);
+    if (both) {
+      const values = { query: both[1]!, path: both[2]! };
+      return running ? t("lattice:searchingForIn", values) : t("lattice:searchedForIn", values);
+    }
+    const queryOnly = /^for (.+)$/su.exec(preview);
+    if (queryOnly) {
+      const values = { query: queryOnly[1]! };
+      return running ? t("lattice:searchingFor", values) : t("lattice:searchedFor", values);
+    }
+    const pathOnly = /^in (.+)$/su.exec(preview);
+    if (pathOnly) {
+      const values = { path: pathOnly[1]! };
+      return running ? t("lattice:searchingIn", values) : t("lattice:searchedIn", values);
+    }
+  }
+  return `${shownHeading} ${preview === "current directory" ? t("chat:currentDirectory") : preview}`;
+}
+
+function commandRowDisplay(
+  workEntry: TimelineWorkEntry,
+): { heading: string; object: string; literal: boolean } | null {
+  const command = workEntry.rawCommand ?? workEntry.command;
+  if (
+    (workEntry.tone !== "tool" && workEntry.toolStatus !== "failed") ||
+    !command ||
+    !(
+      workEntry.itemType === "command_execution" ||
+      workEntry.requestKind === "command" ||
+      workEntry.command
+    )
+  ) {
+    return null;
+  }
+  const status = toolWorkEntryStatus(workEntry);
+  const running = status === "running";
+  const cancelledHeading =
+    status === "cancelled" ? (workEntry.toolDeclined ? "chat:declined" : "chat:stopped") : null;
+  const readTargets = deriveCommandReadTargets(command);
+  if (readTargets) {
+    return {
+      heading: cancelledHeading ?? (running ? "chat:reading" : "chat:detail_read"),
+      object: readTargets.join(", "),
+      literal: false,
+    };
+  }
+  const literal = deriveLiteralCommand(command);
+  return literal
+    ? {
+        heading: cancelledHeading ?? (running ? "chat:runStatus_running" : "chat:ran"),
+        object: literal,
+        literal: true,
+      }
+    : null;
+}
+
+export function workEntryFailureMetaText(workEntry: TimelineWorkEntry): string | null {
+  if (toolWorkEntryStatus(workEntry) !== "failed") return null;
+  const { exitCode } = deriveToolFailureSummary(workEntry.toolDetails);
+  return exitCode !== null
+    ? t("lattice:failedExit", { code: exitCode })
+    : t("chat:runStatus_failed");
+}
+
+export interface WorkEntryDisplayParts {
+  heading: string;
+  preview: string | null;
+  displayText: string;
+  commandLiteral: string | null;
+}
+
+export function renderWorkEntrySentence(parts: WorkEntryDisplayParts): ReactNode {
+  if (parts.commandLiteral === null) {
+    return parts.displayText;
+  }
+  return (
+    <>
+      {parts.heading} <span data-command-literal="true">{parts.commandLiteral}</span>
+    </>
+  );
+}
+
+export function workEntryDisplayParts(
+  workEntry: TimelineWorkEntry,
+  translate: typeof t = t,
+): WorkEntryDisplayParts {
+  const commandDisplay = commandRowDisplay(workEntry);
+  if (commandDisplay) {
+    const heading = translate(commandDisplay.heading, { context: "command" });
+    return {
+      heading,
+      preview: commandDisplay.object,
+      displayText: `${heading} ${commandDisplay.object}`,
+      commandLiteral: commandDisplay.literal ? commandDisplay.object : null,
+    };
+  }
+  if (workEntry.fullNotice) {
+    return {
+      heading: workEntry.label,
+      preview: null,
+      displayText: workEntry.label,
+      commandLiteral: null,
+    };
+  }
+  const webFetchUrl = extractWebFetchUrl(workEntry);
+  const heading = toolWorkEntryHeading(workEntry, translate);
+  const rawPreview = workEntryPreview(workEntry);
+  const preview =
+    !isGitHubMcpToolCall(workEntry) &&
+    (isSynaraBrowserWorkEntry(workEntry) || isSynaraToolCall(workEntry))
+      ? sanitizeSynaraMcpToolPreview(
+          {
+            preview: rawPreview,
+            heading,
+            status: toolWorkEntryStatus(workEntry),
+          },
+          translate,
+        )
+      : rawPreview;
+  const displayText = webFetchUrl
+    ? describeLinkChip(webFetchUrl).label
+    : (isReasoningUpdateWorkEntry(workEntry) || workEntry.activityKind === "tool.summary") &&
+        preview
+      ? preview
+      : combineWorkEntryDisplayText(heading, preview);
+  return { heading, preview, displayText, commandLiteral: null };
 }
 
 function isFileChangeWorkEntry(workEntry: TimelineWorkEntry): boolean {
   return isFileChangeWorkLogEntry(workEntry);
+}
+
+function isProseWorkEntry(workEntry: TimelineWorkEntry): boolean {
+  return (
+    (isReasoningUpdateWorkEntry(workEntry) && Boolean(workEntry.toolCallId)) ||
+    workEntry.activityKind === "tool.summary"
+  );
+}
+
+export function workEntryProseText(
+  workEntry: TimelineWorkEntry,
+  displayText: string,
+): string | null {
+  if (!isProseWorkEntry(workEntry)) return null;
+  const source = workEntry.detail ?? workEntry.preview ?? displayText;
+  const text = source.replace(/<!--[\s\S]*?-->/gu, "").trim();
+  return text.length > 0 ? text : null;
 }
 
 function commandTooltipContent(command: string, displayText: string) {
@@ -383,12 +671,16 @@ function commandTooltipContent(command: string, displayText: string) {
     <div className="max-w-96 whitespace-pre-wrap leading-tight">
       <div className="space-y-2">
         <div className="space-y-0.5">
-          <div className="text-muted-foreground/70">Summary</div>
+          <div className="text-[var(--color-text-foreground-tertiary)]">
+            {t("chat:timeline_summaryLabel")}
+          </div>
           <div>{displayText}</div>
         </div>
         <div className="space-y-0.5">
-          <div className="text-muted-foreground/70">Raw call</div>
-          <code className="block whitespace-pre-wrap break-words font-chat-code text-[11px] text-foreground/92">
+          <div className="text-[var(--color-text-foreground-tertiary)]">
+            {t("chat:timeline_rawCall")}
+          </div>
+          <code className="block whitespace-pre-wrap break-words font-chat-code text-chat-code text-foreground">
             {command}
           </code>
         </div>
@@ -397,9 +689,6 @@ function commandTooltipContent(command: string, displayText: string) {
   );
 }
 
-// Hover content for a tool-call row: the rich command card when a raw command is
-// present, otherwise the plain label (used to reveal truncated text / file paths).
-// Returns null when there's nothing worth showing so the row renders untouched.
 function toolRowTooltipContent(
   rawCommand: string | null | undefined,
   displayText: string,
@@ -411,10 +700,6 @@ function toolRowTooltipContent(
   return fallback ? <span className="whitespace-pre-wrap">{fallback}</span> : null;
 }
 
-// Frosted hover tooltip for tool-call rows — the same surface (via the `default`
-// variant) as the sidebar thread/project hover cards, so the rows read as one
-// system. Replaces the native `title` tooltip; renders the trigger untouched when
-// there's no content to show.
 function ToolRowTooltip(props: { content: ReactNode; children: ReactElement }) {
   if (!props.content) {
     return props.children;
@@ -429,49 +714,100 @@ function ToolRowTooltip(props: { content: ReactNode; children: ReactElement }) {
   );
 }
 
+export function workEntryDiffStats(
+  workEntry: TimelineWorkEntry,
+): ReadonlyMap<string, { additions: number; deletions: number }> {
+  const details = workEntry.toolDetails;
+  // A patch cut to fit the stored activity would count only the lines that were kept.
+  return isFileChangeWorkEntry(workEntry) && !details?.output?.truncated
+    ? fileDiffStatsByPath(details?.diff)
+    : EMPTY_FILE_DIFF_STATS;
+}
+
+/** Entries drawn as a card of their own, with nothing to open in place. */
+function isWorkEntryCard(workEntry: TimelineWorkEntry): boolean {
+  return Boolean(
+    workEntry.computerSetupRequired ||
+    workEntry.computerControlDenied ||
+    workEntry.backgroundTask ||
+    (workEntry.taskList?.length ?? 0) > 0 ||
+    workEntry.subagentRun ||
+    workEntry.secretRequest ||
+    workEntry.connectorProposalId ||
+    workEntry.automation,
+  );
+}
+
+export function workEntryHasInlineDetails(
+  workEntry: TimelineWorkEntry,
+  opensReadFile: boolean,
+): boolean {
+  if (isWorkEntryCard(workEntry)) return false;
+  return Boolean(
+    workEntry.providerContextLifecycle ||
+    workEntry.providerHandoff ||
+    workEntry.monitorNotification ||
+    workEntry.toolDetails ||
+    (workEntry.nestedToolCalls?.length ?? 0) > 0 ||
+    (workEntry.liveActivity && !opensReadFile),
+  );
+}
+
+export function workEntryReadFilePath(workEntry: TimelineWorkEntry): string | null {
+  return workEntry.detail &&
+    (workEntry.requestKind === "file-read" || isFileReadToolEntry(workEntry))
+    ? extractFilePathFromDetail(workEntry.detail)
+    : null;
+}
+
 export const TimelineWorkEntryRow = memo(function TimelineWorkEntryRow(props: {
   workEntry: TimelineWorkEntry;
   chatMetaFontSizePx: number;
   textFontSizePx?: number;
   density?: "default" | "compact";
+  mutedProse?: boolean;
   fileDiffStatByPath?: ReadonlyMap<string, { additions: number; deletions: number }>;
   markdownCwd: string | undefined;
+  threadId?: string | null | undefined;
   onImageExpand: (preview: ExpandedImagePreview) => void;
   turnId?: TurnId;
   onOpenTurnDiff?: (turnId: TurnId, filePath?: string) => void;
   onOpenAgentActivity?: (activityId: string) => void;
   onOpenAutomation?: (automationId: string) => void;
+  computerControlEnabled?: boolean;
+  onEnableComputerControl?: () => void;
   timestampFormat: TimestampFormat;
 }) {
-  // Defaults are applied in the body (not in the destructuring pattern): a default
-  // value inside a destructuring pattern makes React Compiler bail out on the whole
-  // component, silently dropping memoization for every tool-call row.
+  const { t, formatLocale } = useTranslation();
+
+  // Defaults are applied in the body: a default inside a destructuring pattern makes React Compiler bail out on the whole component.
   const {
     workEntry,
     chatMetaFontSizePx,
     textFontSizePx: textFontSizePxProp,
     density: densityProp,
+    mutedProse,
     fileDiffStatByPath,
     markdownCwd,
+    threadId,
     onImageExpand,
     turnId,
     onOpenTurnDiff,
     onOpenAgentActivity,
     onOpenAutomation,
+    computerControlEnabled,
+    onEnableComputerControl,
     timestampFormat,
   } = props;
   const textFontSizePx = textFontSizePxProp ?? chatMetaFontSizePx;
   const density = densityProp ?? "default";
   const compact = density === "compact";
   const isCodexStatusRow = isCodexActivityStatusWorkEntry(workEntry);
+  const isPlainRuntimeNoticeRow = isPlainRuntimeNoticeWorkEntry(workEntry);
   const EntryIcon = workEntryIcon(workEntry);
-  // Web-fetch tool calls surface the target site (favicon + URL) instead of the raw
-  // `WebFetch: {json}` arguments, reusing the same link-chip icon/label path as
-  // composer and markdown links so every site reference looks identical.
   const webFetchUrl = extractWebFetchUrl(workEntry);
-  // Standard tool rows keep one discoverable left glyph. Codex status rows
-  // deliberately skip it and reuse only the shared tool-label typography.
   const isGitHubToolRow = isGitHubMcpToolCall(workEntry);
+  const isComputerToolRow = isComputerWorkEntry(workEntry);
   const isSynaraBrowserToolRow = !isGitHubToolRow && isSynaraBrowserWorkEntry(workEntry);
   const isSynaraToolRow =
     !isGitHubToolRow && !isSynaraBrowserToolRow && isSynaraToolCall(workEntry);
@@ -483,40 +819,21 @@ export const TimelineWorkEntryRow = memo(function TimelineWorkEntryRow(props: {
   const LeftIcon = workEntryLeftIcon(workEntry);
   const leftIconKind = webFetchUrl
     ? "web-fetch"
-    : isGitHubToolRow || EntryIcon === GitHubIcon
-      ? "github"
-      : isSynaraBrowserToolRow
-        ? "browser"
-        : isSynaraToolRow
-          ? "synara"
-          : isMcpToolRow
-            ? "mcp"
-            : undefined;
-  const heading = toolWorkEntryHeading(workEntry);
-  const rawPreview = workEntryPreview(workEntry);
-  const preview =
-    isSynaraBrowserToolRow || isSynaraToolRow
-      ? sanitizeSynaraMcpToolPreview({
-          preview: rawPreview,
-          heading,
-          status: toolWorkEntryStatus(workEntry),
-        })
-      : rawPreview;
-  // One sentence per row, live or settled: the tool's own verb plus what it acted
-  // on ("Searched for foo in src"). Lifecycle state is never spelled out here —
-  // the verb already carries the tense and `liveActivityMetaText` covers the rest.
-  const displayText = webFetchUrl
-    ? describeLinkChip(webFetchUrl).label
-    : isReasoningUpdateWorkEntry(workEntry) && preview
-      ? preview
-      : combineWorkEntryDisplayText(heading, preview);
-  const showInlineAgentTaskPreview =
-    workEntry.itemType === "collab_agent_tool_call" &&
-    Boolean(preview) &&
-    normalizeToolTextForComparison(heading) !== normalizeToolTextForComparison(preview ?? "");
+    : isComputerToolRow
+      ? "computer"
+      : isGitHubToolRow || EntryIcon === GitHubIcon
+        ? "github"
+        : isSynaraBrowserToolRow
+          ? "browser"
+          : isSynaraToolRow
+            ? "synara"
+            : isMcpToolRow
+              ? "mcp"
+              : undefined;
+  const displayParts = workEntryDisplayParts(workEntry, t);
+  const { displayText } = displayParts;
   const rawCommand = workEntry.rawCommand ?? workEntry.command;
-  const hoverText =
-    rawCommand ?? (showInlineAgentTaskPreview ? heading : (webFetchUrl ?? displayText));
+  const hoverText = rawCommand ?? webFetchUrl ?? displayText;
   const changedFiles = workEntry.changedFiles ?? [];
   const showEditedRows = isFileChangeWorkEntry(workEntry) && changedFiles.length > 0;
   const canOpenAgentActivity = Boolean(onOpenAgentActivity) && isAgentActivityWorkEntry(workEntry);
@@ -524,27 +841,73 @@ export const TimelineWorkEntryRow = memo(function TimelineWorkEntryRow(props: {
     ? () => onOpenAgentActivity?.(workEntry.id)
     : undefined;
   const hasToolDetails = Boolean(workEntry.toolDetails);
-  // File-read rows open the referenced file in the in-app viewer when the
-  // hosting surface provides an opener (right-dock file pane / editor pane).
+  const providerContextLifecycle = workEntry.providerContextLifecycle;
+  const providerHandoff = workEntry.providerHandoff;
+  const monitorNotification = workEntry.monitorNotification;
   const opener = useWorkspaceFileOpener();
-  // Per-file +N/-M parsed from this tool call's own patch, used as a fallback when
-  // the turn-diff summary isn't in scope (e.g. standalone work rows) so every
-  // "Edited <file>" row can still show diff stats.
-  const toolDiffStatsByPath = useMemo(
-    () =>
-      isFileChangeWorkEntry(workEntry)
-        ? fileDiffStatsByPath(workEntry.toolDetails?.diff)
-        : EMPTY_FILE_DIFF_STATS,
-    [workEntry],
+  const toolDiffStatsByPath = useMemo(() => workEntryDiffStats(workEntry), [workEntry]);
+  const isSubagentTaskRow = workEntry.itemType === "collab_agent_tool_call";
+  const liveActivityNowMs = useLiveActivityNow(
+    isSubagentTaskRow ? workEntry.liveActivity : undefined,
   );
-  const liveActivityNowMs = useLiveActivityNow(workEntry.liveActivity);
-  const liveActivityMetaText = workEntry.liveActivity
-    ? formatLiveActivityMeta(workEntry.liveActivity, liveActivityNowMs)
-    : null;
+  const failureMetaText = workEntryFailureMetaText(workEntry);
+  const liveActivityMetaText =
+    failureMetaText || workEntry.toolDeclined
+      ? null
+      : workEntry.liveActivity
+        ? formatLiveActivityMeta(workEntry.liveActivity, liveActivityNowMs, {
+            subagent: isSubagentTaskRow,
+          })
+        : null;
+  if (workEntry.computerSetupRequired) {
+    return (
+      <ConnectedComputerSetupRequiredCard
+        {...workEntry.computerSetupRequired}
+        textFontSizePx={textFontSizePx}
+        metaFontSizePx={chatMetaFontSizePx}
+      />
+    );
+  }
 
-  // A created-automation row renders as its own card instead of a tool-call line.
-  // Kept after the hooks above so the early return never changes hook order.
+  const computerControlDenied = workEntry.computerControlDenied;
+  if (computerControlDenied) {
+    return (
+      <div className={cn(compact ? "py-0.5" : "py-1")}>
+        <ComputerControlDeniedCard
+          {...(computerControlEnabled !== undefined ? { computerControlEnabled } : {})}
+          textFontSizePx={textFontSizePx}
+          metaFontSizePx={chatMetaFontSizePx}
+          {...(onEnableComputerControl ? { onEnable: onEnableComputerControl } : {})}
+        />
+      </div>
+    );
+  }
+
+  if (workEntry.backgroundTask) {
+    return <BackgroundTaskRow task={workEntry.backgroundTask} fontSizePx={textFontSizePx} />;
+  }
+
+  if (workEntry.taskList && workEntry.taskList.length > 0) {
+    return (
+      <div className={cn(compact ? "py-0.5" : "py-1")}>
+        <TaskListCard label={capitalizePhrase(workEntry.label)} tasks={workEntry.taskList} />
+      </div>
+    );
+  }
+
+  if (workEntry.subagentRun) {
+    return <SubagentRunCard workEntry={workEntry} fontSizePx={textFontSizePx} />;
+  }
+
   const automation = workEntry.automation;
+  if (workEntry.secretRequest) {
+    return <SecretRequestCard request={workEntry.secretRequest} threadId={threadId} />;
+  }
+  if (workEntry.connectorProposalId) {
+    return MCP_CONNECTORS_ON ? (
+      <McpConnectorProposalCard proposalId={workEntry.connectorProposalId} />
+    ) : null;
+  }
   if (automation) {
     return (
       <div className={cn(compact ? "py-0.5" : "py-1")}>
@@ -561,24 +924,41 @@ export const TimelineWorkEntryRow = memo(function TimelineWorkEntryRow(props: {
     );
   }
 
+  const proseText = workEntryProseText(workEntry, displayText);
+  if (proseText !== null) {
+    return (
+      <div className="py-1" data-work-entry-prose="true">
+        <ChatMarkdown
+          text={proseText}
+          cwd={markdownCwd}
+          threadId={threadId}
+          directionMode="auto-blocks"
+          isStreaming={false}
+          style={{
+            ...getChatTranscriptTextStyle(textFontSizePx),
+            ...(mutedProse ? { color: MUTED_LABEL_TEXT_COLOR } : {}),
+          }}
+          onImageExpand={onImageExpand}
+        />
+      </div>
+    );
+  }
+
+  const readDetailPath =
+    opener !== null && !canOpenAgentActivity ? workEntryReadFilePath(workEntry) : null;
   const readFilePath =
-    opener !== null &&
-    !canOpenAgentActivity &&
-    workEntry.detail &&
-    (workEntry.requestKind === "file-read" || isFileReadToolEntry(workEntry))
-      ? extractFilePathFromDetail(workEntry.detail)
+    readDetailPath !== null && canOpenWorkspaceFileReference(opener, readDetailPath)
+      ? readDetailPath
       : null;
   const canOpenReadFile = readFilePath !== null;
   const canOpenToolDetails =
-    !canOpenAgentActivity &&
-    Boolean(workEntry.toolDetails || (workEntry.liveActivity && !canOpenReadFile));
+    !canOpenAgentActivity && workEntryHasInlineDetails(workEntry, canOpenReadFile);
   const openReadFile = readFilePath
-    ? () => openWorkspaceFileReference(opener, readFilePath)
+    ? () => void openWorkspaceFileReference(opener, readFilePath)
     : undefined;
   const prefetchReadFile =
     readFilePath && opener?.prefetchFile ? () => opener.prefetchFile?.(readFilePath) : undefined;
 
-  // Use the text font size (matching the UI settings) for tool call rows
   const rowFontSizePx = textFontSizePx;
 
   return (
@@ -586,9 +966,6 @@ export const TimelineWorkEntryRow = memo(function TimelineWorkEntryRow(props: {
       {showEditedRows ? (
         <div className="space-y-0.5">
           {changedFiles.map((changedFilePath) => {
-            // Prefer the turn-diff summary's per-file stat; fall back to the stat
-            // parsed from this tool call's own patch so the +N/-M shows even when
-            // no summary is in scope (standalone work rows) or it lacks the file.
             const summaryStat = fileDiffStatByPath?.get(changedFilePath);
             const changedFileStat =
               summaryStat && summaryStat.additions + summaryStat.deletions > 0
@@ -620,6 +997,7 @@ export const TimelineWorkEntryRow = memo(function TimelineWorkEntryRow(props: {
                   key={`${workEntry.id}:${changedFilePath}`}
                   details={workEntry.toolDetails}
                   activity={workEntry.liveActivity}
+                  nestedToolCalls={workEntry.nestedToolCalls}
                   compact={compact}
                   tooltip={<span className="whitespace-pre-wrap">{changedFilePath}</span>}
                   summaryClassName={editedRowClassName}
@@ -666,61 +1044,45 @@ export const TimelineWorkEntryRow = memo(function TimelineWorkEntryRow(props: {
                 >
                   {webFetchUrl ? (
                     <LinkChipIcon url={webFetchUrl} className={compact ? "size-3.5" : "size-4"} />
+                  ) : isMcpToolRow && LeftIcon === McpIcon && workEntry.mcpServer ? (
+                    <McpServerIcon
+                      serverName={workEntry.mcpServer}
+                      className={compact ? "size-3.5" : "size-4"}
+                    />
                   ) : (
                     renderWorkEntryIcon(LeftIcon, compact ? "size-3.5" : "size-4")
                   )}
                 </span>
               ) : null}
-              <div
-                className={cn(
-                  "min-w-0 overflow-hidden",
-                  // Single-line tool labels size to their content so the disclosure
-                  // chevron can sit right after the name; the multi-line markdown
-                  // preview still needs the full row width.
-                  showInlineAgentTaskPreview && "flex-1",
-                )}
-              >
-                {showInlineAgentTaskPreview ? (
-                  <div className={cn(compact ? "space-y-[1px]" : "space-y-0.5")}>
-                    <p
-                      className="truncate font-medium leading-5 text-muted-foreground/72"
-                      style={{ fontSize: `${rowFontSizePx}px` }}
-                    >
-                      <span data-work-entry-display-text="true">{heading}</span>
-                      {liveActivityMetaText ? (
-                        <span data-live-activity-meta="true"> · {liveActivityMetaText}</span>
-                      ) : null}
-                    </p>
-                    <ChatMarkdown
-                      text={preview ?? ""}
-                      cwd={markdownCwd}
-                      isStreaming={false}
-                      className="leading-relaxed"
-                      style={{
-                        color: "color-mix(in srgb, var(--muted-foreground) 72%, transparent)",
-                        fontSize: `${Math.max(11, rowFontSizePx - 1)}px`,
-                        lineHeight: compact ? "18px" : "19px",
-                      }}
-                      onImageExpand={onImageExpand}
-                    />
-                  </div>
-                ) : (
-                  <p
-                    className={cn(
-                      compact ? "truncate leading-5" : "truncate leading-6",
-                      // Match the leading icon's tone so the row reads as one muted unit, and
-                      // brighten the whole row to foreground on hover/focus instead of a fill.
-                      WORK_ROW_MUTED_HOVER_TONE["tool-row"],
-                    )}
-                    data-codex-status-row={isCodexStatusRow ? "true" : undefined}
-                    style={{ fontSize: `${rowFontSizePx}px` }}
-                  >
-                    <span data-work-entry-display-text="true">{displayText}</span>
-                    {liveActivityMetaText ? (
-                      <span data-live-activity-meta="true"> · {liveActivityMetaText}</span>
-                    ) : null}
-                  </p>
-                )}
+              <div className="min-w-0 overflow-hidden">
+                <p
+                  className={cn(
+                    workEntry.fullNotice ? "whitespace-normal break-words" : "truncate",
+                    compact ? "leading-5" : "leading-6",
+                    WORK_ROW_MUTED_HOVER_TONE["tool-row"],
+                  )}
+                  data-runtime-notice-row={isPlainRuntimeNoticeRow ? "true" : undefined}
+                  data-codex-status-row={isCodexStatusRow ? "true" : undefined}
+                  style={{ fontSize: `${rowFontSizePx}px` }}
+                >
+                  <span data-work-entry-display-text="true">
+                    {renderWorkEntrySentence(displayParts)}
+                  </span>
+                  {liveActivityMetaText ? (
+                    <span data-live-activity-meta="true"> · {liveActivityMetaText}</span>
+                  ) : null}
+                  <SkillSubagentProgress
+                    workEntry={workEntry}
+                    threadId={threadId}
+                    running={!failureMetaText && toolWorkEntryStatus(workEntry) === "running"}
+                  />
+                  {failureMetaText ? (
+                    <span className="text-destructive" data-tool-failure-meta="true">
+                      {" "}
+                      · {failureMetaText}
+                    </span>
+                  ) : null}
+                </p>
               </div>
             </>
           );
@@ -729,6 +1091,26 @@ export const TimelineWorkEntryRow = memo(function TimelineWorkEntryRow(props: {
               <ToolDetailsDisclosure
                 details={workEntry.toolDetails}
                 activity={workEntry.liveActivity}
+                nestedToolCalls={workEntry.nestedToolCalls}
+                detailContent={
+                  monitorNotification ? (
+                    <div className="space-y-1 text-ui-sm">
+                      <time
+                        className="text-ui-xs text-muted-foreground"
+                        dateTime={workEntry.createdAt}
+                      >
+                        {formatTimestamp(workEntry.createdAt, timestampFormat, formatLocale)}
+                      </time>
+                      <pre className="whitespace-pre-wrap break-words font-chat-code">
+                        {monitorNotification.output}
+                      </pre>
+                    </div>
+                  ) : providerContextLifecycle ? (
+                    <ProviderContextLifecycleDetails info={providerContextLifecycle} />
+                  ) : providerHandoff ? (
+                    <ProviderHandoffDetails info={providerHandoff} />
+                  ) : undefined
+                }
                 compact={compact}
                 timestampFormat={timestampFormat}
                 tooltip={toolRowTooltipContent(rawCommand, displayText, displayText)}
@@ -738,7 +1120,7 @@ export const TimelineWorkEntryRow = memo(function TimelineWorkEntryRow(props: {
             );
           }
 
-          const rowContent = (
+          return (
             <AgentActivityOpenSurface
               canOpen={canOpenAgentActivity || canOpenReadFile}
               compact={compact}
@@ -753,18 +1135,19 @@ export const TimelineWorkEntryRow = memo(function TimelineWorkEntryRow(props: {
               {rowContentChildren}
             </AgentActivityOpenSurface>
           );
-
-          return rowContent;
         })()
       )}
+      <WorkEntryImageStrip
+        workEntry={workEntry}
+        cwd={markdownCwd}
+        threadId={threadId}
+        compact={compact}
+        onImageExpand={onImageExpand}
+      />
     </div>
   );
 });
 
-// Inner content for an "Edited <file> +n/-m" row. Mirrors the tool-call row treatment
-// (muted leading icon + label that brightens to foreground on hover/focus, same font
-// size) so edited rows read as the same visual unit. Callers own the interactive wrapper
-// (`group/file-row` button or disclosure summary) and pass the diff stat when available.
 export function EditedFileRowContent(props: {
   filePath: string;
   additions: number | undefined;
@@ -772,6 +1155,8 @@ export function EditedFileRowContent(props: {
   fontSizePx: number;
   compact: boolean;
 }) {
+  const { t } = useTranslation();
+
   const { filePath, additions, deletions, fontSizePx, compact } = props;
   const hasStat = (additions ?? 0) + (deletions ?? 0) > 0;
   return (
@@ -790,13 +1175,12 @@ export function EditedFileRowContent(props: {
         className={cn("font-system-ui shrink-0", WORK_ROW_MUTED_HOVER_TONE["file-row"])}
         style={{ fontSize: `${fontSizePx}px` }}
       >
-        Edited
+        {t("chat:timeline_edited")}
       </span>
       <span
         className={cn(
           "font-system-ui max-w-[28rem] truncate underline-offset-2",
           WORK_ROW_MUTED_HOVER_TONE["file-row"],
-          // Filename doubles as a link affordance: underline on the same row hover/focus.
           "group-hover/file-row:underline group-focus-visible/file-row:underline",
         )}
         style={{ fontSize: `${fontSizePx}px` }}
@@ -819,11 +1203,9 @@ function AgentActivityOpenSurface(props: {
   canOpen: boolean;
   children: ReactNode;
   compact: boolean;
-  /** Warm-up hook fired on hover/focus so opening feels instant. */
   onHover?: (() => void) | undefined;
   onOpen?: (() => void) | undefined;
   title?: string | undefined;
-  /** Styled frosted hover tooltip (preferred over the native `title`). */
   tooltip?: ReactNode;
   dataToolDetailTrigger?: boolean | undefined;
 }) {
@@ -833,8 +1215,7 @@ function AgentActivityOpenSurface(props: {
     props.canOpen ? "cursor-pointer focus-visible:outline-none" : "cursor-default",
   );
 
-  // Wrap the real DOM element (not this component) so Base UI's tooltip trigger
-  // can attach its hover handlers and compose with our own onClick/onPointerEnter.
+  // Wrap the real DOM element so Base UI's tooltip trigger can attach its hover handlers.
   const surface = props.canOpen ? (
     <button
       type="button"
@@ -855,12 +1236,82 @@ function AgentActivityOpenSurface(props: {
   return <ToolRowTooltip content={props.tooltip}>{surface}</ToolRowTooltip>;
 }
 
+function ProviderDetailSections({
+  sections,
+  source,
+}: {
+  sections: ReadonlyArray<WorkDetailSection>;
+  source: "context" | "handoff";
+}) {
+  return sections.map((section) =>
+    section.kind === "fields" ? (
+      <dl
+        key={section.kind}
+        className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-3 gap-y-1.5 rounded-lg border border-[color:var(--color-border-light)] bg-background/60 px-3 py-2.5 text-ui-sm"
+      >
+        {section.fields.map((field) => (
+          <Fragment key={field.label}>
+            <dt className="text-[var(--color-text-foreground-tertiary)]">{field.label}</dt>
+            <dd className="text-foreground">{field.value}</dd>
+          </Fragment>
+        ))}
+      </dl>
+    ) : section.kind === "code" ? (
+      <section key={section.kind} className="space-y-2">
+        <h3 className="text-ui-sm font-medium text-[var(--color-text-foreground-tertiary)]">
+          {section.title}
+        </h3>
+        <pre
+          className="max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-[color:var(--color-border-light)] bg-background/60 px-3 py-2.5 font-chat-code text-chat-code leading-relaxed text-foreground"
+          data-session-context-recap-preview={source === "context" ? "true" : undefined}
+          data-provider-handoff-context={source === "handoff" ? "true" : undefined}
+        >
+          {section.text}
+        </pre>
+        {section.hint ? (
+          <p className="text-ui-xs text-[var(--color-text-foreground-tertiary)]">{section.hint}</p>
+        ) : null}
+      </section>
+    ) : null,
+  );
+}
+
+function ProviderContextLifecycleDetails(props: {
+  info: NonNullable<TimelineWorkEntry["providerContextLifecycle"]>;
+}) {
+  const { t, formatLocale } = useTranslation();
+  return (
+    <div className="space-y-3" data-provider-context-lifecycle-details="true">
+      <ProviderDetailSections
+        source="context"
+        sections={providerContextSections(props.info, t, formatLocale)}
+      />
+    </div>
+  );
+}
+
+export function ProviderHandoffDetails(props: {
+  info: NonNullable<TimelineWorkEntry["providerHandoff"]>;
+}) {
+  const { t, formatLocale } = useTranslation();
+  return (
+    <div className="space-y-3" data-provider-handoff-details="true">
+      <ProviderDetailSections
+        source="handoff"
+        sections={providerHandoffSections(props.info, t, formatLocale)}
+      />
+    </div>
+  );
+}
+
 function ToolDetailsDisclosure(props: {
   children: ReactNode;
   compact: boolean;
   dataFileChangeRow?: boolean | undefined;
   details?: TimelineWorkEntry["toolDetails"] | undefined;
   activity?: TimelineWorkEntry["liveActivity"] | undefined;
+  nestedToolCalls?: TimelineWorkEntry["nestedToolCalls"] | undefined;
+  detailContent?: ReactNode;
   summaryClassName?: string | undefined;
   timestampFormat: TimestampFormat;
   tooltip?: ReactNode;
@@ -908,7 +1359,7 @@ function ToolDetailsDisclosure(props: {
       cleanupTimeoutRef.current = window.setTimeout(() => {
         cleanupTimeoutRef.current = null;
         setRenderDetails(false);
-      }, TRANSCRIPT_DISCLOSURE_TRANSITION_MS + TRANSCRIPT_DISCLOSURE_CLEANUP_BUFFER_MS);
+      }, DISCLOSURE_TRANSITION_MS + DISCLOSURE_CLEANUP_BUFFER_MS);
     },
     [clearMotionTimers],
   );
@@ -929,7 +1380,7 @@ function ToolDetailsDisclosure(props: {
       {props.children}
       <DisclosureChevron
         open={open}
-        className="text-muted-foreground/38 group-hover/tool-row:text-foreground group-hover/file-row:text-foreground group-focus-visible/tool-row:text-foreground group-focus-visible/file-row:text-foreground"
+        className="text-[var(--color-text-foreground-tertiary)] group-hover/tool-row:text-foreground group-hover/file-row:text-foreground group-focus-visible/tool-row:text-foreground group-focus-visible/file-row:text-foreground"
       />
     </button>
   );
@@ -943,11 +1394,14 @@ function ToolDetailsDisclosure(props: {
           contentClassName={cn("min-w-0 pt-2", props.compact ? "ml-5" : "ml-7")}
         >
           <div data-tool-details-inline="true">
-            <ToolCallDetailsContent
-              details={props.details}
-              activity={props.activity}
-              timestampFormat={props.timestampFormat}
-            />
+            {props.detailContent ?? (
+              <ToolCallDetailsContent
+                details={props.details}
+                activity={props.activity}
+                nestedToolCalls={props.nestedToolCalls}
+                timestampFormat={props.timestampFormat}
+              />
+            )}
           </div>
         </DisclosureRegion>
       ) : null}

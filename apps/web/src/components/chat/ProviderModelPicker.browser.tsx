@@ -1,11 +1,27 @@
-import { type ModelSlug, type ProviderKind, type ServerProviderStatus } from "@synara/contracts";
-import { page } from "vitest/browser";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import "../../index.css";
+import {
+  type ModelSlug,
+  type ProviderInstanceId,
+  type ProviderKind,
+  type ServerProviderStatus,
+} from "@synara/contracts";
+import { useState } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
-import { ProviderModelPicker } from "./ProviderModelPicker";
-import type { ProviderModelOption } from "../../providerModelOptions";
+import {
+  ProviderModelPicker,
+  type ProviderModelOptionsByProviderInstance,
+  type ProviderModelPickerInstance,
+} from "./ProviderModelPicker";
+import { mergeDynamicModelOptions, type ProviderModelOption } from "../../providerModelOptions";
 import { FAVORITE_MODEL_STORAGE_KEYS } from "../../lib/modelFavorites";
+import { appHistory } from "../../appNavigation";
+import { SYNARA_OPEN_SETTINGS } from "../../embedMode";
+import { t, setLanguagePreference } from "../../i18n";
+
+setLanguagePreference("en");
 
 const MODEL_OPTIONS_BY_PROVIDER = {
   claudeAgent: [
@@ -33,14 +49,7 @@ const MODEL_OPTIONS_BY_PROVIDER = {
     },
     { slug: "custom:GPT-5.6-Luna-0", name: "Custom GPT-5.6 Luna" },
   ],
-  kilo: [
-    {
-      slug: "kilo/kilo-auto/free",
-      name: "Kilo Auto Free",
-      upstreamProviderId: "kilo",
-      upstreamProviderName: "Kilo",
-    },
-  ],
+  omp: [],
   opencode: [
     {
       slug: "opencode/nemotron-3-super-free",
@@ -53,6 +62,14 @@ const MODEL_OPTIONS_BY_PROVIDER = {
       name: "GPT-5",
       upstreamProviderId: "openai",
       upstreamProviderName: "OpenAI",
+    },
+  ],
+  devin: [
+    {
+      slug: "devin/swe-1.7",
+      name: "SWE 1.7",
+      upstreamProviderId: "devin",
+      upstreamProviderName: "Devin",
     },
   ],
   pi: [
@@ -145,11 +162,50 @@ const PI_FAVORITE_SORT_MODELS = [
   },
 ] satisfies ReadonlyArray<ProviderModelOption & { slug: ModelSlug }>;
 
+const PI_BRANDED_MODELS = mergeDynamicModelOptions({
+  provider: "pi",
+  staticOptions: [],
+  dynamicModels: [
+    {
+      slug: "zai/glm-5.3-flash",
+      name: "GLM-5.3-Flash",
+      upstreamProviderId: "zai",
+      upstreamProviderName: "Z.AI",
+    },
+    {
+      slug: "deepseek/deepseek-v4-flash",
+      name: "Deepseek V4 Flash",
+      upstreamProviderId: "deepseek",
+      upstreamProviderName: "DeepSeek",
+    },
+  ],
+}) satisfies ReadonlyArray<ProviderModelOption & { slug: ModelSlug }>;
+
+function providerStatus(
+  provider: ProviderKind,
+  overrides: Partial<ServerProviderStatus> = {},
+): ServerProviderStatus {
+  return {
+    provider,
+    instanceId: provider,
+    driver: provider,
+    status: "ready",
+    available: true,
+    authStatus: "authenticated",
+    checkedAt: "2026-04-10T10:00:00.000Z",
+    ...overrides,
+  };
+}
+
 async function mountPicker(props: {
   provider: ProviderKind;
   model: ModelSlug;
   lockedProvider: ProviderKind | null;
   providers?: ReadonlyArray<ServerProviderStatus>;
+  providerInstances?: ReadonlyArray<ProviderModelPickerInstance>;
+  selectedProviderInstanceId?: ProviderInstanceId;
+  showProviderInstanceChoices?: boolean;
+  modelOptionsByProviderInstance?: ProviderModelOptionsByProviderInstance;
   loadingModelProviders?: Partial<Record<ProviderKind, boolean>>;
   onSelectionCommitted?: () => void;
   modelOptionsByProvider?: Record<
@@ -161,18 +217,32 @@ async function mountPicker(props: {
   document.body.append(host);
   const onProviderModelChange = vi.fn();
   const screen = await render(
-    <ProviderModelPicker
-      provider={props.provider}
-      model={props.model}
-      lockedProvider={props.lockedProvider}
-      modelOptionsByProvider={props.modelOptionsByProvider ?? MODEL_OPTIONS_BY_PROVIDER}
-      {...(props.loadingModelProviders
-        ? { loadingModelProviders: props.loadingModelProviders }
-        : {})}
-      {...(props.providers ? { providers: props.providers } : {})}
-      {...(props.onSelectionCommitted ? { onSelectionCommitted: props.onSelectionCommitted } : {})}
-      onProviderModelChange={onProviderModelChange}
-    />,
+    <>
+      <ProviderModelPicker
+        provider={props.provider}
+        model={props.model}
+        lockedProvider={props.lockedProvider}
+        modelOptionsByProvider={props.modelOptionsByProvider ?? MODEL_OPTIONS_BY_PROVIDER}
+        {...(props.providerInstances ? { providerInstances: props.providerInstances } : {})}
+        {...(props.selectedProviderInstanceId
+          ? { selectedProviderInstanceId: props.selectedProviderInstanceId }
+          : {})}
+        {...(props.showProviderInstanceChoices !== undefined
+          ? { showProviderInstanceChoices: props.showProviderInstanceChoices }
+          : {})}
+        {...(props.modelOptionsByProviderInstance
+          ? { modelOptionsByProviderInstance: props.modelOptionsByProviderInstance }
+          : {})}
+        {...(props.loadingModelProviders
+          ? { loadingModelProviders: props.loadingModelProviders }
+          : {})}
+        {...(props.providers ? { providers: props.providers } : {})}
+        {...(props.onSelectionCommitted
+          ? { onSelectionCommitted: props.onSelectionCommitted }
+          : {})}
+        onProviderModelChange={onProviderModelChange}
+      />
+    </>,
     { container: host },
   );
 
@@ -186,9 +256,142 @@ async function mountPicker(props: {
 }
 
 describe("ProviderModelPicker", () => {
+  beforeEach(async () => {
+    await page.viewport(1000, 700);
+  });
+
   afterEach(() => {
     document.body.innerHTML = "";
     localStorage.clear();
+    sessionStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  it("keeps Cursor groups reachable after expanding in a narrow bottom-docked picker", async () => {
+    const viewport = { width: window.innerWidth, height: window.innerHeight };
+    await page.viewport(380, 600);
+    const models = ["Cursor", "xAI", "Anthropic", "OpenAI", "Google", "Moonshot AI"].flatMap(
+      (provider, group) =>
+        Array.from({ length: 8 }, (_, index) => ({
+          slug: `group-${group}-model-${index}` as ModelSlug,
+          name: `${provider} model ${index}`,
+          upstreamProviderId: provider.toLowerCase(),
+          upstreamProviderName: provider,
+        })),
+    );
+    const mounted = await mountPicker({
+      provider: "codex",
+      model: "gpt-5-codex",
+      lockedProvider: null,
+      providers: (["codex", "claudeAgent", "cursor", "droid", "pi"] as const).map((provider) =>
+        providerStatus(provider),
+      ),
+      modelOptionsByProvider: { ...MODEL_OPTIONS_BY_PROVIDER, cursor: models },
+    });
+    try {
+      const trigger = page.getByRole("button").element() as HTMLElement;
+      trigger.parentElement!.style.cssText = "position:fixed;bottom:16px;left:16px";
+      await page.getByRole("button").click();
+      await page.getByRole("menuitem", { name: "Cursor", exact: true }).click();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Droid", exact: true }))
+        .not.toBeInTheDocument();
+      const group = page.getByRole("button", { name: "Anthropic 8", exact: true });
+      await expect.element(group).toBeVisible();
+      await group.click();
+      await page.screenshot();
+      await page.getByRole("menuitemradio", { name: /^Anthropic model 3/ }).hover();
+      await new Promise((resolve) => window.setTimeout(resolve, 600));
+      await page.getByRole("menuitemradio", { name: /^Anthropic model 3/ }).click();
+      expect(mounted.onProviderModelChange).toHaveBeenCalledWith(
+        "cursor",
+        "group-2-model-3",
+        "cursor",
+      );
+      await expect.element(page.getByRole("menu")).not.toBeInTheDocument();
+      await page.getByRole("button").click();
+      await page.getByRole("menuitem", { name: "Cursor", exact: true }).click();
+      await page.getByPlaceholder("Search models or providers").fill("Anthropic");
+      await page.getByRole("menuitem", { name: "Back", exact: true }).click();
+      await page.getByRole("menuitem", { name: "Droid", exact: true }).click();
+      await page.getByRole("menuitemradio", { name: "Custom GPT-5.6 Luna" }).click();
+      expect(mounted.onProviderModelChange).toHaveBeenLastCalledWith(
+        "droid",
+        "custom:GPT-5.6-Luna-0",
+        "droid",
+      );
+    } finally {
+      await mounted.cleanup();
+      await page.viewport(viewport.width, viewport.height);
+    }
+  });
+
+  it("waits for hover intent and cancels providers crossed on the way to Codex", async () => {
+    const mounted = await mountPicker({
+      provider: "codex",
+      model: "gpt-5-codex",
+      lockedProvider: null,
+      providers: (["codex", "droid", "pi"] as const).map((provider) => providerStatus(provider)),
+    });
+    try {
+      await page.getByRole("button").click();
+      for (const name of ["Pi", "Droid"]) {
+        await page.getByRole("menuitem", { name, exact: true }).hover();
+        await new Promise((resolve) => window.setTimeout(resolve, 200));
+        expect(document.querySelector('[data-slot="menu-sub-content"]')).toBeNull();
+      }
+      await page.getByRole("menuitem", { name: "Codex", exact: true }).hover();
+      await expect
+        .element(page.getByRole("menuitemradio", { name: "GPT-5.3 Codex" }))
+        .toBeVisible();
+      expect(document.body.textContent).not.toContain("GPT-5.6 Luna");
+      expect(document.body.textContent).not.toContain("Claude Sonnet 4.5");
+      await page.getByRole("menuitemradio", { name: "GPT-5.3 Codex" }).click();
+      expect(mounted.onProviderModelChange).toHaveBeenCalledWith("codex", "gpt-5.3-codex", "codex");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("uses one scroll container for a long Droid submenu", async () => {
+    const models = Array.from({ length: 40 }, (_, index) => ({
+      slug: `droid-model-${index}` as ModelSlug,
+      name: `Droid Model ${index}`,
+    }));
+    const mounted = await mountPicker({
+      provider: "droid",
+      model: models[0]!.slug,
+      lockedProvider: null,
+      providers: [providerStatus("droid")],
+      modelOptionsByProvider: { ...MODEL_OPTIONS_BY_PROVIDER, droid: models },
+    });
+    try {
+      await page.getByRole("button").click();
+      await page.getByRole("menuitem", { name: "Droid", exact: true }).click();
+      await expect
+        .element(page.getByRole("menuitemradio", { name: "Droid Model 0", exact: true }))
+        .toBeVisible();
+      const popup = document.querySelector<HTMLElement>('[data-slot="menu-sub-content"]')!;
+      const scrollers = Array.from(popup.querySelectorAll<HTMLElement>("*")).filter(
+        (element) =>
+          /auto|scroll/.test(getComputedStyle(element).overflowY) &&
+          element.scrollHeight > element.clientHeight,
+      );
+      expect(scrollers).toHaveLength(1);
+      const viewport = { width: window.innerWidth, height: window.innerHeight };
+      await page.viewport(900, 700);
+      await page.screenshot();
+      await page.viewport(viewport.width, viewport.height);
+      scrollers[0]!.scrollTop = scrollers[0]!.scrollHeight;
+      await page.getByRole("menuitemradio", { name: "Droid Model 39", exact: true }).click();
+      expect(mounted.onProviderModelChange).toHaveBeenCalledWith(
+        "droid",
+        "droid-model-39",
+        "droid",
+      );
+    } finally {
+      await mounted.cleanup();
+    }
   });
 
   it("shows provider submenus when provider switching is allowed", async () => {
@@ -196,6 +399,7 @@ describe("ProviderModelPicker", () => {
       provider: "claudeAgent",
       model: "claude-opus-4-6",
       lockedProvider: null,
+      providers: [providerStatus("codex"), providerStatus("claudeAgent")],
     });
 
     try {
@@ -212,22 +416,324 @@ describe("ProviderModelPicker", () => {
     }
   });
 
-  it("shows models directly when the provider is locked mid-thread", async () => {
+  it("selects an enabled provider instance when switching providers", async () => {
     const mounted = await mountPicker({
-      provider: "claudeAgent",
-      model: "claude-opus-4-6",
-      lockedProvider: "claudeAgent",
+      provider: "codex",
+      model: "gpt-5-codex",
+      lockedProvider: null,
+      providerInstances: [
+        {
+          instanceId: "opencode",
+          provider: "opencode",
+          label: "Default OpenCode",
+          enabled: false,
+          isDefault: true,
+        },
+        {
+          instanceId: "opencode_work",
+          provider: "opencode",
+          label: "Work OpenCode",
+          enabled: true,
+          isDefault: false,
+        },
+      ],
+      providers: [
+        {
+          provider: "opencode",
+          instanceId: "opencode_work",
+          driver: "opencode",
+          status: "ready",
+          available: true,
+          authStatus: "authenticated",
+          checkedAt: "2026-04-10T10:00:00.000Z",
+        },
+      ],
+      modelOptionsByProviderInstance: {
+        opencode_work: [{ slug: "work/opencode-model", name: "Work OpenCode Model" }],
+      },
     });
 
     try {
       await page.getByRole("button").click();
+      await page.getByText("OpenCode").click();
+      await page.getByRole("menuitemradio", { name: "Work OpenCode Model" }).click();
 
+      expect(mounted.onProviderModelChange).toHaveBeenCalledWith(
+        "opencode",
+        "work/opencode-model",
+        "opencode_work",
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("lists each account of a provider as its own named entry", async () => {
+    const mounted = await mountPicker({
+      provider: "codex",
+      model: "gpt-5-codex",
+      lockedProvider: null,
+      selectedProviderInstanceId: "codex_work",
+      providerInstances: [
+        { instanceId: "codex", provider: "codex", label: "Codex", enabled: true, isDefault: true },
+        {
+          instanceId: "codex_work",
+          provider: "codex",
+          label: "Work",
+          accentColor: "#16a34a",
+          enabled: true,
+          isDefault: false,
+        },
+        {
+          instanceId: "codex_side",
+          provider: "codex",
+          label: "Side",
+          enabled: true,
+          isDefault: false,
+        },
+        {
+          instanceId: "codex_old",
+          provider: "codex",
+          label: "Old",
+          enabled: false,
+          isDefault: false,
+        },
+      ],
+      providers: [
+        providerStatus("codex"),
+        providerStatus("codex", { instanceId: "codex_work", displayName: "Work" }),
+        providerStatus("codex", {
+          instanceId: "codex_side",
+          displayName: "Side",
+          authStatus: "unauthenticated",
+        }),
+      ],
+      modelOptionsByProviderInstance: {
+        codex_work: [
+          { slug: "gpt-5-codex", name: "GPT-5 Codex" },
+          { slug: "gpt-5-work-codex", name: "GPT-5 Work Codex" },
+        ],
+      },
+    });
+
+    try {
+      const trigger = page.getByRole("button").element();
+      expect(trigger.textContent).toContain("Work · GPT-5 Codex");
+      expect(trigger.querySelector<HTMLElement>("[data-accent]")?.dataset.accent).toBe("#16a34a");
+
+      await page.getByRole("button").click();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Codex", exact: true }))
+        .toBeVisible();
+      const signedOut = page.getByRole("menuitem", { name: /Codex · Side/ });
+      await expect.element(signedOut).not.toHaveAttribute("aria-disabled", "true");
+      expect(signedOut.element().textContent).toContain("Sign in");
+      expect(document.body.textContent ?? "").not.toContain("Old");
+
+      await page.getByRole("menuitem", { name: /Codex · Work/ }).click();
+      await expect
+        .element(page.getByRole("menuitemradio", { name: "GPT-5 Codex" }))
+        .toHaveAttribute("aria-checked", "true");
+      await page.getByRole("menuitemradio", { name: "GPT-5 Work Codex" }).click();
+
+      expect(mounted.onProviderModelChange).toHaveBeenCalledWith(
+        "codex",
+        "gpt-5-work-codex",
+        "codex_work",
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("keeps account choices out of the model picker", async () => {
+    const mounted = await mountPicker({
+      provider: "codex",
+      model: "gpt-5-codex",
+      lockedProvider: "codex",
+      showProviderInstanceChoices: false,
+      selectedProviderInstanceId: "codex",
+      providerInstances: [
+        {
+          instanceId: "codex",
+          provider: "codex",
+          label: "Personal",
+          enabled: true,
+          isDefault: true,
+        },
+        {
+          instanceId: "codex_work",
+          provider: "codex",
+          label: "Work",
+          enabled: true,
+          isDefault: false,
+        },
+      ],
+      providers: [
+        providerStatus("codex"),
+        providerStatus("codex", { instanceId: "codex_work", displayName: "Work" }),
+      ],
+    });
+
+    try {
+      await page.getByRole("button").click();
       await vi.waitFor(() => {
-        const text = document.body.textContent ?? "";
-        expect(text).toContain("Claude Sonnet 4.6");
-        expect(text).toContain("Claude Haiku 4.5");
-        expect(text).not.toContain("Codex");
+        expect(document.body.textContent ?? "").not.toContain("Work");
+        expect(document.body.textContent ?? "").toContain("GPT-5 Codex");
       });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("keeps embedded account choices for standalone picker callers", async () => {
+    const mounted = await mountPicker({
+      provider: "codex",
+      model: "gpt-5-codex",
+      lockedProvider: "codex",
+      selectedProviderInstanceId: "codex",
+      providerInstances: [
+        {
+          instanceId: "codex",
+          provider: "codex",
+          label: "Personal",
+          enabled: true,
+          isDefault: true,
+        },
+        {
+          instanceId: "codex_work",
+          provider: "codex",
+          label: "Work",
+          enabled: true,
+          isDefault: false,
+        },
+      ],
+      providers: [
+        providerStatus("codex"),
+        providerStatus("codex", { instanceId: "codex_work", displayName: "Work" }),
+      ],
+      modelOptionsByProviderInstance: {
+        codex_work: [{ slug: "gpt-5-work-codex", name: "GPT-5 Work Codex" }],
+      },
+    });
+
+    try {
+      await page.getByRole("button").click();
+      await page.getByRole("menuitemradio", { name: "Work" }).click();
+
+      expect(mounted.onProviderModelChange).toHaveBeenCalledWith(
+        "codex",
+        "gpt-5-work-codex",
+        "codex_work",
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("shows a removed active account and commits a valid replacement account", async () => {
+    const mounted = await mountPicker({
+      provider: "codex",
+      model: "gpt-5-codex",
+      lockedProvider: null,
+      selectedProviderInstanceId: "codex_removed",
+      providerInstances: [
+        {
+          instanceId: "codex",
+          provider: "codex",
+          label: "Personal",
+          enabled: true,
+          isDefault: true,
+        },
+      ],
+      providers: [providerStatus("codex")],
+    });
+
+    try {
+      await expect
+        .element(page.getByRole("button", { name: /Missing account · GPT-5 Codex/ }))
+        .toBeInTheDocument();
+      await page.getByRole("button", { name: /Missing account · GPT-5 Codex/ }).click();
+      await page.getByText("Codex", { exact: true }).click();
+
+      const missingAccount = page.getByRole("menuitemradio", { name: /Missing account/ });
+      await expect.element(missingAccount).toBeDisabled();
+      await page.getByRole("menuitemradio", { name: "Personal" }).click();
+
+      expect(mounted.onProviderModelChange).toHaveBeenCalledWith("codex", "gpt-5-codex", "codex");
+      expect(mounted.onProviderModelChange).not.toHaveBeenCalledWith(
+        "codex",
+        "gpt-5-codex",
+        "codex_removed",
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("preserves the selected same-provider instance when selecting one of its models", async () => {
+    const mounted = await mountPicker({
+      provider: "codex",
+      model: "gpt-5-work-codex",
+      lockedProvider: "codex",
+      selectedProviderInstanceId: "codex_work",
+      providerInstances: [
+        {
+          instanceId: "codex",
+          provider: "codex",
+          label: "Personal",
+          enabled: true,
+          isDefault: true,
+        },
+        {
+          instanceId: "codex_work",
+          provider: "codex",
+          label: "Work",
+          enabled: true,
+          isDefault: false,
+        },
+      ],
+      providers: [
+        providerStatus("codex"),
+        providerStatus("codex", { instanceId: "codex_work", displayName: "Work" }),
+      ],
+      modelOptionsByProviderInstance: {
+        codex_work: [
+          { slug: "gpt-5-work-codex", name: "GPT-5 Work Codex" },
+          { slug: "gpt-5-work-fast", name: "GPT-5 Work Fast" },
+        ],
+      },
+    });
+
+    try {
+      await page.getByRole("button").click();
+      await page.getByRole("menuitemradio", { name: "GPT-5 Work Fast" }).click();
+
+      expect(mounted.onProviderModelChange).toHaveBeenCalledWith(
+        "codex",
+        "gpt-5-work-fast",
+        "codex_work",
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("hides disabled provider models even when an existing thread is locked to it", async () => {
+    const mounted = await mountPicker({
+      provider: "codex",
+      model: "gpt-5-codex",
+      lockedProvider: "codex",
+      providers: [providerStatus("codex", { enabled: false, available: false })],
+    });
+    try {
+      await page.getByRole("button").click();
+      expect(
+        page.getByRole("menuitemradio", { name: "GPT-5 Codex", exact: true }).elements(),
+      ).toHaveLength(0);
+      expect(
+        page.getByRole("menuitemradio", { name: "GPT-5.3 Codex", exact: true }).elements(),
+      ).toHaveLength(0);
     } finally {
       await mounted.cleanup();
     }
@@ -242,14 +748,168 @@ describe("ProviderModelPicker", () => {
 
     try {
       await page.getByRole("button").click();
+      await expect
+        .element(page.getByRole("menuitemradio", { name: "Claude Haiku 4.5" }))
+        .toBeVisible();
+      expect(document.body.textContent).not.toContain("Codex");
       await page.getByRole("menuitemradio", { name: "Claude Sonnet 4.6" }).click();
 
       expect(mounted.onProviderModelChange).toHaveBeenCalledWith(
         "claudeAgent",
         "claude-sonnet-4-6",
+        "claudeAgent",
       );
     } finally {
       await mounted.cleanup();
+    }
+  });
+
+  it.each(["omp", "omp_work"] as const)(
+    "requires an explicit real-model selection for a stale role key on %s",
+    async (instanceId) => {
+      const mounted = await mountPicker({
+        provider: "omp",
+        model: " role:smol ",
+        lockedProvider: "omp",
+        selectedProviderInstanceId: instanceId,
+        providerInstances: [
+          {
+            instanceId,
+            provider: "omp",
+            label: "OMP",
+            enabled: true,
+            isDefault: instanceId === "omp",
+          },
+        ],
+        modelOptionsByProvider: { ...MODEL_OPTIONS_BY_PROVIDER, omp: [] },
+        modelOptionsByProviderInstance: {
+          [instanceId]: [{ slug: "upstream/catalog-model", name: "Catalog Model" }],
+        },
+      });
+
+      try {
+        await page.getByRole("button", { name: /Select OMP model/ }).click();
+        await expect
+          .element(page.getByRole("status"))
+          .toHaveTextContent(
+            "This saved OMP role is no longer supported. Choose an OMP model before sending.",
+          );
+        expect(mounted.onProviderModelChange).not.toHaveBeenCalled();
+        await expect
+          .element(page.getByRole("menuitemradio", { name: "Catalog Model" }))
+          .toHaveAttribute("aria-checked", "false");
+
+        await page.getByRole("menuitemradio", { name: "Catalog Model" }).click();
+        expect(mounted.onProviderModelChange).toHaveBeenCalledExactlyOnceWith(
+          "omp",
+          "upstream/catalog-model",
+          instanceId,
+        );
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  it("commits an opaque OMP model selector unchanged without a role dispatch path", async () => {
+    const mounted = await mountPicker({
+      provider: "omp",
+      model: "opaque-custom-selector",
+      lockedProvider: "omp",
+      modelOptionsByProvider: {
+        ...MODEL_OPTIONS_BY_PROVIDER,
+        omp: [
+          {
+            slug: "provider/router:max",
+            name: "Private Router",
+          },
+        ],
+      },
+    });
+
+    try {
+      await page.getByRole("button").click();
+      await page.getByRole("menuitemradio", { name: "Private Router" }).click();
+
+      expect(mounted.onProviderModelChange).toHaveBeenCalledExactlyOnceWith(
+        "omp",
+        "provider/router:max",
+        "omp",
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it.each(["role:smol", "opaque-private-model"])(
+    "keeps OMP selector %s when explicitly changing accounts, without a model fallback",
+    async (model) => {
+      const mounted = await mountPicker({
+        provider: "omp",
+        model,
+        lockedProvider: "omp",
+        selectedProviderInstanceId: "omp",
+        providerInstances: [
+          { instanceId: "omp", provider: "omp", label: "Personal", enabled: true, isDefault: true },
+          {
+            instanceId: "omp_work",
+            provider: "omp",
+            label: "Work",
+            enabled: true,
+            isDefault: false,
+          },
+        ],
+        providers: [providerStatus("omp"), providerStatus("omp", { instanceId: "omp_work" })],
+        modelOptionsByProviderInstance: {
+          omp_work: [{ slug: "upstream/work-model", name: "Work Model" }],
+        },
+      });
+      try {
+        await page.getByRole("button").click();
+        expect(mounted.onProviderModelChange).not.toHaveBeenCalled();
+        await page.getByRole("menuitemradio", { name: "Work", exact: true }).click();
+        expect(mounted.onProviderModelChange).toHaveBeenCalledExactlyOnceWith(
+          "omp",
+          model,
+          "omp_work",
+        );
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  it("keeps branded Pi model labels stable after selection", async () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+
+    function ControlledPiPicker() {
+      const [model, setModel] = useState<ModelSlug>("deepseek/deepseek-v4-flash");
+      return (
+        <ProviderModelPicker
+          provider="pi"
+          model={model}
+          lockedProvider="pi"
+          modelOptionsByProvider={{
+            ...MODEL_OPTIONS_BY_PROVIDER,
+            pi: PI_BRANDED_MODELS,
+          }}
+          onProviderModelChange={(_provider, nextModel) => setModel(nextModel)}
+        />
+      );
+    }
+
+    const screen = await render(<ControlledPiPicker />, { container: host });
+    try {
+      await expect.element(page.getByRole("button", { name: /DeepSeek V4 Flash/u })).toBeVisible();
+      await page.getByRole("button", { name: /DeepSeek V4 Flash/u }).click();
+      await page.getByRole("menuitemradio", { name: "GLM 5.3 Flash" }).click();
+
+      await expect.element(page.getByRole("button", { name: /GLM 5.3 Flash/u })).toBeVisible();
+      expect(document.body.textContent ?? "").not.toContain("Glm 5.3 Flash");
+    } finally {
+      await screen.unmount();
+      host.remove();
     }
   });
 
@@ -600,26 +1260,18 @@ describe("ProviderModelPicker", () => {
     }
   });
 
-  it("shows unavailable providers as disabled rows", async () => {
+  it("hides unavailable providers and offers provider settings", async () => {
     const mounted = await mountPicker({
       provider: "codex",
       model: "gpt-5-codex",
       lockedProvider: null,
       providers: [
-        {
-          provider: "codex",
-          status: "ready",
-          available: true,
-          authStatus: "authenticated",
-          checkedAt: "2026-04-10T10:00:00.000Z",
-        },
-        {
-          provider: "claudeAgent",
+        providerStatus("codex"),
+        providerStatus("claudeAgent", {
           status: "error",
           available: false,
           authStatus: "unauthenticated",
-          checkedAt: "2026-04-10T10:00:00.000Z",
-        },
+        }),
       ],
     });
 
@@ -629,28 +1281,62 @@ describe("ProviderModelPicker", () => {
       await vi.waitFor(() => {
         const text = document.body.textContent ?? "";
         expect(text).toContain("Codex");
-        expect(text).toContain("Claude");
-        expect(text).toContain("Sign in");
+        expect(text).not.toContain("Claude");
+        expect(text).not.toContain("Sign in");
       });
+      await expect.element(page.getByRole("menuitem", { name: "Add Providers" })).toBeVisible();
     } finally {
       await mounted.cleanup();
     }
   });
 
-  it("does not make providers selectable before live status is known", async () => {
+  it("opens provider settings when an installed provider needs sign-in", async () => {
     const mounted = await mountPicker({
       provider: "codex",
       model: "gpt-5-codex",
       lockedProvider: null,
       providers: [
-        {
-          provider: "codex",
-          status: "ready",
+        providerStatus("codex"),
+        providerStatus("antigravity", {
+          status: "error",
           available: true,
-          authStatus: "authenticated",
-          checkedAt: "2026-04-10T10:00:00.000Z",
-        },
+          authStatus: "unauthenticated",
+        }),
       ],
+    });
+    // The browser runner's frame has a parent, so the picker hands Settings to the host
+    // the way the Lattice embed does instead of routing in-frame.
+    const postMessage = vi.spyOn(window.parent, "postMessage");
+    const pushSpy = vi.spyOn(appHistory, "push").mockImplementation(() => undefined);
+
+    try {
+      await page.getByRole("button").click();
+      const signIn = page.getByRole("menuitem", { name: /Antigravity/ });
+      await expect.element(signIn).toBeVisible();
+      await expect.element(signIn).not.toHaveAttribute("aria-disabled", "true");
+      expect(signIn.element().textContent).toContain("Sign in");
+
+      await signIn.click();
+      await vi.waitFor(() => {
+        expect(postMessage).toHaveBeenCalledWith(
+          { type: SYNARA_OPEN_SETTINGS, section: "providers" },
+          "*",
+        );
+      });
+      expect(pushSpy).not.toHaveBeenCalled();
+    } finally {
+      pushSpy.mockRestore();
+      postMessage.mockRestore();
+      await mounted.cleanup();
+    }
+  });
+
+  it("hides providers before live status is known", async () => {
+    const mounted = await mountPicker({
+      provider: "codex",
+      model: "gpt-5-codex",
+      lockedProvider: null,
+      providers: [providerStatus("codex")],
     });
 
     try {
@@ -658,8 +1344,77 @@ describe("ProviderModelPicker", () => {
 
       await vi.waitFor(() => {
         const text = document.body.textContent ?? "";
-        expect(text).toContain("Claude");
-        expect(text).toContain("Checking");
+        expect(text).not.toContain("Claude");
+        expect(text).not.toContain("Checking");
+      });
+      await expect.element(page.getByRole("menuitem", { name: "Add Providers" })).toBeVisible();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("asks the Lattice host to open provider settings from the embedded picker", async () => {
+    sessionStorage.setItem(
+      "synara.poc.embed-mode",
+      JSON.stringify({
+        workspaceRoot: "/repo/project",
+        theme: "dark",
+        surface: "chrome",
+        hostOrigin: window.location.origin,
+        locale: "zh-CN",
+      }),
+    );
+    const postMessage = vi.spyOn(window.parent, "postMessage");
+    const mounted = await mountPicker({
+      provider: "codex",
+      model: "gpt-5-codex",
+      lockedProvider: null,
+      providers: [providerStatus("codex")],
+    });
+
+    try {
+      await page.getByRole("button").click();
+      await page.getByRole("menuitem", { name: "Add Providers" }).click();
+
+      await vi.waitFor(() => {
+        expect(postMessage).toHaveBeenCalledWith(
+          { type: SYNARA_OPEN_SETTINGS, section: "providers" },
+          window.location.origin,
+        );
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("asks the Lattice host even when embed hostOrigin was not stored", async () => {
+    sessionStorage.setItem(
+      "synara.poc.embed-mode",
+      JSON.stringify({
+        workspaceRoot: "/repo/project",
+        theme: "dark",
+        surface: "chrome",
+        hostOrigin: null,
+        locale: "zh-CN",
+      }),
+    );
+    const postMessage = vi.spyOn(window.parent, "postMessage");
+    const mounted = await mountPicker({
+      provider: "codex",
+      model: "gpt-5-codex",
+      lockedProvider: null,
+      providers: [providerStatus("codex")],
+    });
+
+    try {
+      await page.getByRole("button").click();
+      await page.getByRole("menuitem", { name: "Add Providers" }).click();
+
+      await vi.waitFor(() => {
+        expect(postMessage).toHaveBeenCalledWith(
+          { type: SYNARA_OPEN_SETTINGS, section: "providers" },
+          "*",
+        );
       });
     } finally {
       await mounted.cleanup();
@@ -672,21 +1427,13 @@ describe("ProviderModelPicker", () => {
       model: "gpt-5-codex",
       lockedProvider: null,
       providers: [
-        {
-          provider: "codex",
-          status: "ready",
-          available: true,
-          authStatus: "authenticated",
-          checkedAt: "2026-04-10T10:00:00.000Z",
-        },
-        {
-          provider: "claudeAgent",
+        providerStatus("codex"),
+        providerStatus("claudeAgent", {
           status: "warning",
           available: true,
           authStatus: "unknown",
-          checkedAt: "2026-04-10T10:00:00.000Z",
           message: "Could not verify auth status.",
-        },
+        }),
       ],
     });
 
@@ -701,6 +1448,257 @@ describe("ProviderModelPicker", () => {
       await expect.element(page.getByText("Unavailable")).not.toBeInTheDocument();
     } finally {
       await mounted.cleanup();
+    }
+  });
+});
+
+describe("ProviderModelPicker dismissal", () => {
+  afterEach(() => {
+    document.body.innerHTML = "";
+    localStorage.clear();
+  });
+
+  const lockedClaude = {
+    provider: "claudeAgent",
+    model: "claude-opus-4-6",
+    lockedProvider: "claudeAgent",
+  } as const;
+
+  function pickerAccount(
+    instanceId: ProviderInstanceId,
+    provider: ProviderKind,
+    label: string,
+    isDefault: boolean,
+    enabled = true,
+  ) {
+    return { instanceId, provider, label, enabled, isDefault };
+  }
+
+  function codexAccountProps(model: "gpt-5-codex" | "retired-codex-model") {
+    return {
+      provider: "codex",
+      model,
+      lockedProvider: "codex",
+      selectedProviderInstanceId: "codex",
+      providerInstances: [
+        pickerAccount("codex", "codex", "Personal", true),
+        pickerAccount("codex_work", "codex", "Work", false),
+      ],
+      providers: [
+        providerStatus("codex"),
+        providerStatus("codex", { instanceId: "codex_work", displayName: "Work" }),
+      ],
+    } as const;
+  }
+
+  function openMenuPopups(): Element[] {
+    return Array.from(document.querySelectorAll('[data-slot="menu-popup"]'));
+  }
+
+  function triggerButton(): HTMLElement {
+    const trigger = document.querySelector<HTMLElement>('[data-slot="menu-trigger"]');
+    if (!trigger) throw new Error("picker trigger is missing");
+    return trigger;
+  }
+
+  async function waitForMenu(count: number) {
+    await vi.waitFor(() => expect(openMenuPopups()).toHaveLength(count));
+  }
+
+  async function expectTriggerFocused() {
+    await vi.waitFor(() => expect(document.activeElement).toBe(triggerButton()));
+  }
+
+  async function openMenu() {
+    await page.getByRole("button").click();
+    await waitForMenu(1);
+  }
+
+  async function withPicker(
+    props: Parameters<typeof mountPicker>[0],
+    run: (mounted: Awaited<ReturnType<typeof mountPicker>>) => Promise<void>,
+    { open = true } = {},
+  ) {
+    const mounted = await mountPicker(props);
+    try {
+      if (open) await openMenu();
+      await run(mounted);
+    } finally {
+      await mounted.cleanup();
+    }
+  }
+
+  it.each([
+    {
+      title: "closes after picking another model",
+      option: "Claude Sonnet 4.6",
+      expected: ["claudeAgent", "claude-sonnet-4-6", "claudeAgent"],
+    },
+    {
+      title: "closes when the model already in use is picked again",
+      option: "Claude Opus 4.6",
+      expected: undefined,
+    },
+  ] as const)("$title", async ({ option, expected }) => {
+    await withPicker(lockedClaude, async (mounted) => {
+      await page.getByRole("menuitemradio", { name: option }).click();
+
+      await waitForMenu(0);
+      if (expected) {
+        expect(mounted.onProviderModelChange).toHaveBeenCalledWith(...expected);
+      }
+    });
+  });
+
+  it.each(["gpt-5-codex", "retired-codex-model"] as const)(
+    "closes when the account already in use is picked again without replacing %s",
+    async (model) => {
+      await withPicker(codexAccountProps(model), async (mounted) => {
+        await page.getByRole("menuitemradio", { name: "Personal" }).click();
+
+        await waitForMenu(0);
+        expect(mounted.onProviderModelChange).not.toHaveBeenCalled();
+      });
+    },
+  );
+
+  it("keeps the picker open when choosing another provider's checked account", async () => {
+    await withPicker(
+      {
+        provider: "codex",
+        model: "gpt-5-codex",
+        lockedProvider: null,
+        providerInstances: [
+          pickerAccount("claudeAgent", "claudeAgent", "Personal Claude", true),
+          pickerAccount("claudeAgent_work", "claudeAgent", "Work Claude", false, false),
+        ],
+        providers: [providerStatus("codex"), providerStatus("claudeAgent")],
+      },
+      async (mounted) => {
+        await page.getByRole("menuitem", { name: "Claude", exact: true }).click();
+        const account = page.getByRole("menuitemradio", { name: "Personal Claude" });
+        await expect.element(account).toHaveAttribute("aria-checked", "true");
+        await account.click();
+
+        expect(mounted.onProviderModelChange).toHaveBeenCalledWith(
+          "claudeAgent",
+          "claude-opus-4-6",
+          "claudeAgent",
+        );
+        expect(triggerButton().getAttribute("aria-expanded")).toBe("true");
+        await expect
+          .element(page.getByRole("menuitemradio", { name: "Claude Sonnet 4.6" }))
+          .toBeVisible();
+      },
+    );
+  });
+
+  it("closes on Escape and returns focus to the trigger", async () => {
+    await withPicker(lockedClaude, async () => {
+      await userEvent.keyboard("{Escape}");
+      await waitForMenu(0);
+      await expectTriggerFocused();
+      expect(triggerButton().getAttribute("aria-expanded")).toBe("false");
+    });
+  });
+
+  it("closes after an arrow-key selection", async () => {
+    await withPicker(lockedClaude, async (mounted) => {
+      await userEvent.keyboard("{ArrowDown}{ArrowDown}{Enter}");
+      await vi.waitFor(() =>
+        expect(mounted.onProviderModelChange).toHaveBeenCalledWith(
+          "claudeAgent",
+          "claude-sonnet-4-6",
+          "claudeAgent",
+        ),
+      );
+      await waitForMenu(0);
+      await expectTriggerFocused();
+    });
+  });
+
+  it("closes when the user clicks outside the panel", async () => {
+    await withPicker(lockedClaude, async (mounted) => {
+      document.body.dispatchEvent(
+        new PointerEvent("pointerdown", { bubbles: true, cancelable: true }),
+      );
+
+      await waitForMenu(0);
+      expect(mounted.onProviderModelChange).not.toHaveBeenCalled();
+    });
+  });
+
+  it("closes when the app navigates while it is open", async () => {
+    await withPicker(
+      lockedClaude,
+      async () => {
+        const pushSpy = vi.spyOn(appHistory, "push").mockImplementation(() => undefined);
+        try {
+          await openMenu();
+          pushSpy.mockRestore();
+          appHistory.push("/settings");
+          await waitForMenu(0);
+        } finally {
+          pushSpy.mockRestore();
+        }
+      },
+      { open: false },
+    );
+  });
+
+  it("closes before opening provider settings from its own row", async () => {
+    await withPicker(
+      {
+        provider: "codex",
+        model: "gpt-5-codex",
+        lockedProvider: null,
+        providers: [providerStatus("codex")],
+      },
+      async () => {
+        // The browser runner frames the page, so settings go to the parent window
+        // (the Lattice host path) instead of pushing the route.
+        const postMessage = vi.spyOn(window.parent, "postMessage");
+        const pushSpy = vi.spyOn(appHistory, "push").mockImplementation(() => undefined);
+        try {
+          await openMenu();
+          await page.getByRole("menuitem", { name: "Add Providers" }).click();
+          await waitForMenu(0);
+          expect(postMessage).toHaveBeenCalledWith(
+            { type: SYNARA_OPEN_SETTINGS, section: "providers" },
+            "*",
+          );
+          expect(pushSpy).not.toHaveBeenCalled();
+        } finally {
+          pushSpy.mockRestore();
+          postMessage.mockRestore();
+        }
+      },
+      { open: false },
+    );
+  });
+
+  it("closes when the picker becomes disabled while open", async () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const picker = (disabled: boolean) => (
+      <ProviderModelPicker
+        provider="claudeAgent"
+        model="claude-opus-4-6"
+        lockedProvider="claudeAgent"
+        modelOptionsByProvider={MODEL_OPTIONS_BY_PROVIDER}
+        onProviderModelChange={vi.fn()}
+        disabled={disabled}
+      />
+    );
+
+    const screen = await render(picker(false), { container: host });
+    try {
+      await openMenu();
+      await screen.rerender(picker(true));
+      await waitForMenu(0);
+    } finally {
+      await screen.unmount();
+      host.remove();
     }
   });
 });

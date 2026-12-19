@@ -1,20 +1,17 @@
-// FILE: threadBootstrap.ts
-// Purpose: Pure helpers for draft reuse and terminal-thread promotion payloads.
-// Layer: Web bootstrap/domain helpers
-// Exports: draft patching, reuse checks, and terminal creation state resolution.
-
 import {
   DEFAULT_RUNTIME_MODE,
   type ModelSelection,
   type OrchestrationThreadPullRequest,
   type ProjectId,
   type ProviderInteractionMode,
+  type ProviderInstanceId,
   type ProviderKind,
   type RuntimeMode,
   type ThreadEnvironmentMode,
   type ThreadId,
 } from "@synara/contracts";
 import { resolveThreadEnvironmentMode } from "@synara/shared/threadEnvironment";
+import type { NewChatDefault } from "../appSettings";
 import {
   type ComposerThreadDraftState,
   type DraftThreadEnvMode,
@@ -41,9 +38,6 @@ export interface InheritedThreadContext {
   envMode: DraftThreadEnvMode;
 }
 
-// Carry the active surface's branch/worktree/env into a new thread bootstrap.
-// A pending draft wins outright; otherwise we derive the env mode from the
-// active thread's worktree so a fresh thread inherits the same workspace shape.
 export function resolveInheritedThreadContext(input: {
   activeThread:
     | Pick<Thread, "branch" | "worktreePath" | "workingDirectory" | "envMode">
@@ -104,12 +98,15 @@ export type ThreadBootstrapPlan = DraftReusePlanStored | DraftReusePlanRoute | D
 interface ResolveTerminalThreadCreationStateInput {
   activeDraftThread: DraftThreadState | null;
   activeThread: ActiveThreadSnapshot | null;
-  defaultProvider?: ProviderKind | null | undefined;
+  newChatDefault: NewChatDefault | null;
   draftComposerState: ComposerThreadDraftState | null;
   draftThread: DraftThreadState | null;
   options: NewThreadOptions | undefined;
   projectDefaultModelSelection: ModelSelection | null;
   projectId: ProjectId;
+  resolveProviderForInstanceId?: (
+    instanceId: ProviderInstanceId,
+  ) => ProviderKind | null | undefined;
 }
 
 export interface TerminalThreadCreationState {
@@ -123,7 +120,6 @@ export interface TerminalThreadCreationState {
   workingDirectory: string | null;
 }
 
-// Normalize the currently active server thread into a stable snapshot for pure helpers.
 export function createActiveThreadSnapshot(
   activeThread:
     | {
@@ -151,7 +147,6 @@ export function createActiveThreadSnapshot(
   };
 }
 
-// Normalize the currently active draft thread into a stable snapshot for pure helpers.
 export function createActiveDraftThreadSnapshot(
   activeDraftThread: DraftThreadState | null | undefined,
   projectId: ProjectId,
@@ -174,7 +169,6 @@ export function createActiveDraftThreadSnapshot(
   };
 }
 
-// Decide whether we should reuse a stored draft, the current route draft, or create a fresh one.
 export function resolveThreadBootstrapPlan(input: {
   entryPoint: ThreadPrimarySurface;
   latestActiveDraftThread: DraftThreadState | null;
@@ -206,26 +200,28 @@ export function resolveThreadBootstrapPlan(input: {
   return { kind: "fresh" };
 }
 
-// Build the initial draft-thread metadata for a brand new thread bootstrap.
 export function createFreshDraftThreadSeed(input: {
   createdAt: string;
   entryPoint: ThreadPrimarySurface;
   options: NewThreadOptions | undefined;
+  defaultEnvMode?: DraftThreadEnvMode;
+  defaultRuntimeMode?: RuntimeMode;
 }): Omit<DraftThreadState, "projectId" | "interactionMode"> {
   return {
     createdAt: input.createdAt,
     branch: input.options?.branch ?? null,
     worktreePath: input.options?.worktreePath ?? null,
     workingDirectory: input.options?.workingDirectory ?? null,
-    envMode: input.options?.envMode ?? "local",
-    runtimeMode: DEFAULT_RUNTIME_MODE,
+    envMode:
+      input.options?.envMode ??
+      (input.options?.worktreePath ? "worktree" : (input.defaultEnvMode ?? "local")),
+    runtimeMode: input.defaultRuntimeMode ?? DEFAULT_RUNTIME_MODE,
     entryPoint: input.entryPoint,
     ...(input.options?.temporary ? { isTemporary: true } : {}),
   };
 }
 
-// Detect whether the caller wants to override stored draft context before reuse.
-export function hasDraftContextOverrides(options?: NewThreadOptions): boolean {
+function hasDraftContextOverrides(options?: NewThreadOptions): boolean {
   return (
     options?.branch !== undefined ||
     options?.worktreePath !== undefined ||
@@ -234,7 +230,6 @@ export function hasDraftContextOverrides(options?: NewThreadOptions): boolean {
   );
 }
 
-// Build the exact patch we should apply to an existing draft before reusing it.
 export function buildDraftThreadContextPatch(
   entryPoint: ThreadPrimarySurface,
   options?: NewThreadOptions,
@@ -263,7 +258,6 @@ export function buildDraftThreadContextPatch(
   };
 }
 
-// Reuse only when the active route draft already belongs to the target project and surface.
 export function shouldReuseActiveDraftThread(input: {
   draftThread: DraftThreadState | null;
   entryPoint: ThreadPrimarySurface;
@@ -277,13 +271,13 @@ export function shouldReuseActiveDraftThread(input: {
 } {
   return Boolean(
     input.draftThread &&
+    input.draftThread.promotedTo === undefined &&
     input.routeThreadId &&
     input.draftThread.projectId === input.projectId &&
     input.draftThread.entryPoint === input.entryPoint,
   );
 }
 
-// Resolve the durable thread payload for terminal-first promotion from the most specific state.
 export function resolveTerminalThreadCreationState(
   input: ResolveTerminalThreadCreationStateInput,
 ): TerminalThreadCreationState {
@@ -309,7 +303,10 @@ export function resolveTerminalThreadCreationState(
           ? input.activeThread.modelSelection
           : null,
       projectModelSelection: input.projectDefaultModelSelection,
-      defaultProvider: input.defaultProvider,
+      newChatDefault: input.newChatDefault,
+      ...(input.resolveProviderForInstanceId
+        ? { resolveProviderForInstanceId: input.resolveProviderForInstanceId }
+        : {}),
     }),
     runtimeMode:
       input.draftThread?.runtimeMode ??
@@ -318,17 +315,12 @@ export function resolveTerminalThreadCreationState(
         ? input.activeDraftThread.runtimeMode
         : null) ??
       DEFAULT_RUNTIME_MODE,
-    interactionMode:
-      // Plan mode is an explicit composer/thread choice. Do not copy it from
-      // the previously active thread into a fresh session bootstrap.
-      input.draftThread?.interactionMode ?? DEFAULT_INTERACTION_MODE,
+    interactionMode: input.draftThread?.interactionMode ?? DEFAULT_INTERACTION_MODE,
     lastKnownPr:
       input.draftThread?.lastKnownPr ??
-      (input.activeThread?.projectId === input.projectId
-        ? (input.activeThread.lastKnownPr ?? null)
-        : null) ??
+      (input.activeThread?.projectId === input.projectId ? input.activeThread.lastKnownPr : null) ??
       (input.activeDraftThread?.projectId === input.projectId
-        ? (input.activeDraftThread.lastKnownPr ?? null)
+        ? input.activeDraftThread.lastKnownPr
         : null) ??
       null,
     envMode: hasExplicitEnvModeOverride

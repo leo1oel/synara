@@ -1,18 +1,15 @@
-// FILE: vite.config.ts
-// Purpose: Builds the Synara web client and controls diagnostic source maps.
-// Layer: Web build config
-// Depends on: Vite, Tailwind, React compiler, TanStack Router.
-
 import fs from "node:fs/promises";
 import path from "node:path";
 import zlib from "node:zlib";
 import { promisify } from "node:util";
 import tailwindcss from "@tailwindcss/vite";
-import react, { reactCompilerPreset } from "@vitejs/plugin-react";
-import babel from "@rolldown/plugin-babel";
+import react from "@vitejs/plugin-react";
 import { tanstackRouter } from "@tanstack/router-plugin/vite";
 import { defineConfig, type Plugin } from "vite";
 import pkg from "./package.json" with { type: "json" };
+import { bootChunkGroups } from "./scripts/boot-chunk-groups";
+import { listFiles, pruneProductionIcons } from "./scripts/production-assets";
+import { createViteReactCompilerPlugin } from "./scripts/react-compiler-vite";
 
 const port = Number(process.env.PORT ?? 5733);
 const sourcemapEnv = process.env.SYNARA_WEB_SOURCEMAP?.trim().toLowerCase();
@@ -24,25 +21,64 @@ const buildSourcemap =
       ? "hidden"
       : false;
 
-const CENTRAL_ICON_DIR = "central-icons-reversed";
-const CENTRAL_ICON_NAME_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
-const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx"]);
+const USED_SHIKI_THEMES = new Set(["github-light", "github-dark"]);
+const USED_PIERRE_THEMES = new Set(["pierre-light", "pierre-dark"]);
+const PRUNED_SHIKI_THEME_ID = "\0synara-pruned-shiki-theme";
 
-async function listFiles(root: string): Promise<string[]> {
-  const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => []);
-  const result: string[] = [];
-  for (const entry of entries) {
-    const entryPath = path.join(root, entry.name);
-    if (entry.isDirectory()) {
-      result.push(...(await listFiles(entryPath)));
-    } else if (entry.isFile()) {
-      result.push(entryPath);
-    }
-  }
-  return result;
+// Stub the 60+ unused Shiki and @pierre/theme variant chunks referenced behind dynamic imports so dist/assets omits them.
+function pruneUnusedShikiThemesPlugin(): Plugin {
+  return {
+    name: "synara-prune-unused-shiki-themes",
+    apply: "build",
+    enforce: "pre",
+    resolveId: {
+      filter: { id: /^(?:@shikijs\/themes|shiki\/themes|@pierre\/theme)\// },
+      handler(source) {
+        const shikiMatch = /^(?:@shikijs\/themes|shiki\/themes)\/([^/]+)$/.exec(source);
+        if (shikiMatch?.[1] && !USED_SHIKI_THEMES.has(shikiMatch[1])) {
+          return PRUNED_SHIKI_THEME_ID;
+        }
+        const pierreMatch = /^@pierre\/theme\/([^/]+)$/.exec(source);
+        if (pierreMatch?.[1] && !USED_PIERRE_THEMES.has(pierreMatch[1])) {
+          return PRUNED_SHIKI_THEME_ID;
+        }
+        return null;
+      },
+    },
+    load: {
+      filter: { id: /^\0synara-pruned-shiki-theme$/ },
+      handler() {
+        return "export default undefined;";
+      },
+    },
+  };
 }
 
-// Finds literal icon basenames in source, then prunes the copied public icon set after build.
+// Electron and supported browsers load woff2 natively; strip woff and ttf fallbacks so Vite skips 40 unused font files (~0.8 MB).
+function katexWoff2OnlyPlugin(): Plugin {
+  return {
+    name: "synara-katex-woff2-only",
+    apply: "build",
+    enforce: "pre",
+    transform: {
+      filter: { id: /katex(?:\.min)?\.css/ },
+      handler(code, id) {
+        const normalized = id.replaceAll("\\", "/").split("?")[0] ?? "";
+        if (!/\/katex\/dist\/katex(?:\.min)?\.css$/.test(normalized)) {
+          return null;
+        }
+        const next = code.replace(
+          /,url\(fonts\/KaTeX_[^)]+\.woff\)\s*format\("woff"\),url\(fonts\/KaTeX_[^)]+\.ttf\)\s*format\("truetype"\)/g,
+          "",
+        );
+        return next === code ? null : { code: next, map: null };
+      },
+    },
+  };
+}
+
+// Prune before compression. closeBundle hooks are parallel by default;
+// enforce: "post" alone does not make the asynchronous compression hook wait.
 function centralIconPrunePlugin(): Plugin {
   let resolvedRoot = process.cwd();
   let resolvedOutDir = "dist";
@@ -53,51 +89,22 @@ function centralIconPrunePlugin(): Plugin {
       resolvedRoot = config.root;
       resolvedOutDir = path.resolve(config.root, config.build.outDir);
     },
-    async closeBundle() {
-      const publicIconDir = path.join(resolvedRoot, "public", CENTRAL_ICON_DIR);
-      const distIconDir = path.join(resolvedOutDir, CENTRAL_ICON_DIR);
-      const iconFiles = await fs.readdir(publicIconDir).catch(() => []);
-      const availableIcons = new Set(
-        iconFiles
-          .filter((name) => name.endsWith(".svg"))
-          .map((name) => name.slice(0, -".svg".length)),
-      );
-      if (availableIcons.size === 0) return;
-
-      const sourceFiles = (await listFiles(path.join(resolvedRoot, "src"))).filter((file) =>
-        SOURCE_EXTENSIONS.has(path.extname(file)),
-      );
-      const requiredIcons = new Set<string>();
-      const literalPattern = /["'`]([a-z0-9][a-z0-9-]*)["'`]/g;
-      for (const sourceFile of sourceFiles) {
-        const source = await fs.readFile(sourceFile, "utf8").catch(() => "");
-        for (const match of source.matchAll(literalPattern)) {
-          const iconName = match[1];
-          if (
-            iconName &&
-            CENTRAL_ICON_NAME_PATTERN.test(iconName) &&
-            availableIcons.has(iconName)
-          ) {
-            requiredIcons.add(iconName);
-          }
-        }
-      }
-
-      if (requiredIcons.size === 0) return;
-      const copiedIconFiles = await fs.readdir(distIconDir).catch(() => []);
-      let removedCount = 0;
-      await Promise.all(
-        copiedIconFiles.map(async (fileName) => {
-          if (!fileName.endsWith(".svg")) return;
-          const iconName = fileName.slice(0, -".svg".length);
-          if (requiredIcons.has(iconName)) return;
-          removedCount += 1;
-          await fs.rm(path.join(distIconDir, fileName), { force: true });
-        }),
-      );
-      console.info(
-        `[central-icons] kept ${requiredIcons.size}/${availableIcons.size} referenced SVGs, pruned ${removedCount}.`,
-      );
+    closeBundle: {
+      order: "pre",
+      sequential: true,
+      async handler() {
+        await pruneProductionIcons(path.join(resolvedRoot, "public"), resolvedOutDir, [
+          path.join(resolvedRoot, "src"),
+          path.resolve(resolvedRoot, "../../packages/contracts/src"),
+          path.resolve(resolvedRoot, "../../packages/shared/src"),
+        ]);
+        // MSW is used by the dev-served browser tests, never the production app.
+        await Promise.all(
+          ["", ".gz", ".br"].map((suffix) =>
+            fs.rm(path.join(resolvedOutDir, `mockServiceWorker.js${suffix}`), { force: true }),
+          ),
+        );
+      },
     },
   };
 }
@@ -106,13 +113,11 @@ const gzip = promisify(zlib.gzip);
 const brotliCompress = promisify(zlib.brotliCompress);
 
 const PRECOMPRESS_EXTENSIONS = new Set([".js", ".mjs", ".css", ".html", ".svg", ".json", ".map"]);
-// Below this size, compression savings don't beat the extra header bytes and
-// the sidecar file overhead.
 const PRECOMPRESS_MIN_BYTES = 1024;
 
-// Emits .gz and .br sidecars next to compressible build outputs so the server
-// can serve precompressed bytes by Accept-Encoding instead of compressing on
-// the request path (apps/server/src/http.ts static route).
+// Remove stale sidecars instead of skipping: partial or watch builds would otherwise serve a stale compressed body.
+const removeStale = (sidecarPath: string) => fs.rm(sidecarPath, { force: true });
+
 function precompressPlugin(): Plugin {
   let resolvedOutDir = "dist";
   return {
@@ -127,15 +132,7 @@ function precompressPlugin(): Plugin {
       const files = (await listFiles(resolvedOutDir)).filter((file) =>
         PRECOMPRESS_EXTENSIONS.has(path.extname(file)),
       );
-      // A sidecar whose source shrank below threshold or stopped compressing
-      // smaller must be removed, not just skipped: emptyOutDir protects full
-      // builds, but partial/watch builds would otherwise serve a stale
-      // compressed body under a current filename.
-      const removeStale = (sidecarPath: string) => fs.rm(sidecarPath, { force: true });
-      // Write to a temp file and rename: a watch-build server reading a
-      // sidecar mid-write would otherwise get a truncated compressed stream.
-      // Rename is atomic within a directory, so readers see either the old
-      // sidecar or the complete new one.
+      // Write a temp file and rename: a watch-build server could otherwise read a truncated sidecar; rename is atomic.
       let tempSequence = 0;
       const writeSidecarAtomically = async (sidecarPath: string, data: Buffer) => {
         // Unique per write so concurrent builds against one outDir cannot
@@ -153,8 +150,6 @@ function precompressPlugin(): Plugin {
             await Promise.all([removeStale(`${file}.gz`), removeStale(`${file}.br`)]);
             return;
           }
-          // Max-quality brotli on thousands of small files dominates plugin
-          // wall-clock; below 16 KiB quality 9 is byte-for-byte competitive.
           const brotliQuality =
             source.byteLength < 16 * 1024 ? 9 : zlib.constants.BROTLI_MAX_QUALITY;
           const [gzipped, brotlied] = await Promise.all([
@@ -182,6 +177,67 @@ function precompressPlugin(): Plugin {
   };
 }
 
+const BOOT_STEPS = [
+  { name: "boot-warmup-css", root: "src/bootWarmupCss.ts" },
+  { name: "boot-warmup-core", root: "src/bootWarmupCore.ts" },
+  { name: "boot-warmup-router", root: "src/bootWarmupRouter.ts" },
+  { name: "boot-main", root: "src/main.tsx" },
+  { name: "boot-chat", root: "src/routes/_chat.tsx?tsr-split=component" },
+  { name: "boot-thread", root: "src/routes/_chat.$threadId.tsx?tsr-split=component" },
+] as const;
+
+function bootPreloadManifestPlugin(): Plugin {
+  let normalizedBase = "/";
+  return {
+    name: "synara-boot-preload-manifest",
+    apply: "build",
+    configResolved(config) {
+      normalizedBase = config.base.endsWith("/") ? config.base : `${config.base}/`;
+    },
+    transformIndexHtml: {
+      order: "post",
+      handler(_html, ctx) {
+        if (!ctx.bundle) return;
+        const js: string[] = [];
+        const css: string[] = [];
+        for (const fileName of Object.keys(ctx.bundle)) {
+          if (
+            /^assets\/(?:boot-(?:warmup|main|chat|thread)-|_chat\.index-|RestoreOrCreateChatRoute-).*\.js$/u.test(
+              fileName,
+            )
+          ) {
+            js.push(`${normalizedBase}${fileName}`);
+          } else if (/^assets\/boot-(?:warmup|main|chat|thread)-.*\.css$/u.test(fileName)) {
+            css.push(`${normalizedBase}${fileName}`);
+          }
+        }
+        const stepRank = (asset: string): number => {
+          if (asset.includes("/boot-warmup-")) return 0;
+          if (asset.includes("/boot-main-")) return 1;
+          if (asset.includes("/boot-chat-")) return 2;
+          if (asset.includes("/_chat.index-") || asset.includes("/RestoreOrCreateChatRoute-")) {
+            return 3;
+          }
+          return 4;
+        };
+        js.sort((a, b) => stepRank(a) - stepRank(b) || a.localeCompare(b));
+        css.sort((a, b) => stepRank(a) - stepRank(b) || a.localeCompare(b));
+        if (js.length === 0 && css.length === 0) return;
+        return [
+          {
+            tag: "meta",
+            attrs: {
+              name: "synara-boot-preload",
+              content: JSON.stringify({ js, css }),
+            },
+            injectTo: "head",
+          },
+        ];
+      },
+    },
+  };
+}
+
 export default defineConfig({
   plugins: [
     tanstackRouter({
@@ -189,28 +245,28 @@ export default defineConfig({
       autoCodeSplitting: true,
     }),
     react(),
-    babel({
-      // We need to be explicit about the parser options after moving to @vitejs/plugin-react v6.0.0
-      // This is because the babel plugin only automatically parses typescript and jsx based on relative paths (e.g. "**/*.ts")
-      // whereas the previous version of the plugin parsed all files with a .ts extension.
-      // This is causing our packages/ directory to fail to parse, as they are not relative to the CWD.
-      parserOpts: { plugins: ["typescript", "jsx"] },
-      presets: [reactCompilerPreset()],
-    }),
+    createViteReactCompilerPlugin(buildSourcemap),
     tailwindcss(),
+    katexWoff2OnlyPlugin(),
+    pruneUnusedShikiThemesPlugin(),
+    bootPreloadManifestPlugin(),
     centralIconPrunePlugin(),
     precompressPlugin(),
   ],
+  worker: {
+    plugins: () => [pruneUnusedShikiThemesPlugin()],
+  },
   optimizeDeps: {
     include: [
       "@pierre/diffs",
       "@pierre/diffs/react",
       "@pierre/diffs/worker/worker.js",
+      "shiki/core",
+      "shiki/engine/javascript",
       "react-icons/gr",
     ],
   },
   define: {
-    // In dev mode, tell the web app where the WebSocket server lives
     "import.meta.env.VITE_WS_URL": JSON.stringify(process.env.VITE_WS_URL ?? ""),
     "import.meta.env.APP_VERSION": JSON.stringify(pkg.version),
   },
@@ -221,9 +277,7 @@ export default defineConfig({
     port,
     strictPort: true,
     hmr: {
-      // Explicit config so Vite's HMR WebSocket connects reliably
-      // inside Electron's BrowserWindow. Vite 8 uses console.debug for
-      // connection logs — enable "Verbose" in DevTools to see them.
+      // Explicit HMR config so the WebSocket connects reliably inside Electron's BrowserWindow; Vite 8 logs via console.debug.
       protocol: "ws",
       host: "localhost",
     },
@@ -232,13 +286,38 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: true,
     sourcemap: buildSourcemap,
-    // The largest chunks are intentionally lazy-loaded editor grammars,
-    // terminal runtime code, and the chat route—not initial-load bundles.
     chunkSizeWarningLimit: 850,
     rolldownOptions: {
       checks: {
-        // React Compiler is expected to dominate transform time in this app.
         pluginTimings: false,
+      },
+      output: {
+        // Automatic chunking makes ~300 small shared chunks queuing on six HTTP/1.1 connections; these groups load boot in ~30 files.
+        codeSplitting: {
+          groups: [
+            {
+              name: "boot-vendor",
+              tags: ["$initial"],
+              test: /[\\/]node_modules[\\/]/,
+              priority: 1003,
+            },
+            {
+              name: "boot-shared",
+              tags: ["$initial"],
+              test: /[\\/]packages[\\/]/,
+              priority: 1002,
+            },
+            { name: "boot", tags: ["$initial"], priority: 1001 },
+            ...bootChunkGroups({
+              root: import.meta.dirname,
+              entry: "src/bootstrap.ts",
+              steps: BOOT_STEPS,
+              bandBytes: 1_000_000,
+              maxBandsPerStep: 40,
+              priority: 1000,
+            }),
+          ],
+        },
       },
     },
   },

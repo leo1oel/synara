@@ -1,0 +1,54 @@
+import { Effect, Semaphore } from "effect";
+
+import { GITHUB_INBOX_RATE_LIMIT_FALLBACK_PAUSE_MS } from "../githubInbox/githubInbox.logic";
+import { GitHubCliError } from "./Errors";
+
+export const GITHUB_READ_SLOTS = 6;
+
+export interface GitHubReadGate {
+  readonly withRead: <A, E, R>(
+    effect: Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E | GitHubCliError, R>;
+  readonly noteFailure: (error: unknown) => void;
+}
+
+export function makeGitHubReadGate(options?: { readonly now?: () => number }): GitHubReadGate {
+  const now = options?.now ?? Date.now;
+  const slots = Semaphore.makeUnsafe(GITHUB_READ_SLOTS);
+  let pausedUntil = 0;
+
+  const noteFailure: GitHubReadGate["noteFailure"] = (error) => {
+    if (error instanceof GitHubCliError && error.reason === "rate-limited") {
+      pausedUntil = Math.max(pausedUntil, now() + GITHUB_INBOX_RATE_LIMIT_FALLBACK_PAUSE_MS);
+    }
+  };
+
+  const failWhilePaused = Effect.suspend(() =>
+    pausedUntil > now()
+      ? Effect.fail(
+          new GitHubCliError({
+            operation: "withRead",
+            detail: "GitHub rate limit reached. Synara will retry after the limit resets.",
+            reason: "rate-limited",
+          }),
+        )
+      : Effect.void,
+  );
+
+  return {
+    noteFailure,
+    withRead: (effect) =>
+      failWhilePaused.pipe(
+        Effect.andThen(
+          slots.withPermits(1)(
+            // Checked again once a slot is free: a read queued before the limit hit must not run.
+            failWhilePaused.pipe(
+              Effect.andThen(
+                effect.pipe(Effect.tapError((error) => Effect.sync(() => noteFailure(error)))),
+              ),
+            ),
+          ),
+        ),
+      ),
+  };
+}

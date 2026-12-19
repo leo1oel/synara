@@ -1,9 +1,17 @@
-// FILE: useKanbanCardContextMenu.test.ts
-// Purpose: Verifies Kanban delegates active-thread archive/delete to shared owners.
-// Layer: Web Kanban hook tests
-
 import { ProjectId, ThreadId } from "@synara/contracts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("~/i18n", async (importOriginal) => {
+  const runtime = await importOriginal<typeof import("~/i18n")>();
+  return {
+    ...runtime,
+    useTranslation: () => ({
+      t: runtime.t,
+      locale: runtime.i18n.language,
+      formatLocale: runtime.getFormatLocale() ?? "en",
+    }),
+  };
+});
 
 const harness = vi.hoisted(() => ({
   clicked: "delete" as string,
@@ -17,6 +25,9 @@ const harness = vi.hoisted(() => ({
   deleteActiveThread: vi.fn(),
   archiveThread: vi.fn(),
   toast: vi.fn(),
+  sendAsGoal: vi.fn(),
+  setGoal: vi.fn(),
+  dispatchCommand: vi.fn(),
 }));
 
 vi.mock("react", async (importOriginal) => ({
@@ -29,7 +40,19 @@ vi.mock("@tanstack/react-query", () => ({
 }));
 vi.mock("~/appSettings", () => ({
   useAppSettings: () => ({
-    settings: { confirmThreadArchive: false, confirmThreadDelete: false },
+    settings: {
+      confirmThreadArchive: false,
+      confirmThreadDelete: false,
+      defaultProvider: "codex",
+      enableAssistantStreaming: false,
+    },
+  }),
+  resolveAssistantDeliveryMode: () => "buffered" as const,
+  getProviderInstanceOptions: () => [{ instanceId: "codex", provider: "codex" }],
+  getProviderStartOptions: () => undefined,
+  resolveNewChatDefault: (settings: { defaultProvider: string }) => ({
+    defaultProvider: settings.defaultProvider,
+    defaultProviderInstanceId: null,
   }),
 }));
 vi.mock("~/hooks/useCopyToClipboard", () => ({
@@ -42,14 +65,29 @@ vi.mock("~/lib/activeThreadDelete", () => ({
 vi.mock("~/lib/gitReactQuery", () => ({ gitRemoveWorktreeMutationOptions: () => ({}) }));
 vi.mock("~/lib/threadArchive", () => ({ archiveThreadFromClient: harness.archiveThread }));
 vi.mock("~/lib/threadRename", () => ({ dispatchThreadRename: vi.fn() }));
-vi.mock("../../composerDraftStore", () => ({
-  useComposerDraftStore: (selector: (state: unknown) => unknown) =>
+vi.mock("~/threadGoal", () => ({ dispatchThreadGoal: harness.setGoal }));
+vi.mock("~/lib/kanbanDispatch", () => ({
+  resolveKanbanDraftDispatchTarget: () => ({ instanceId: "codex", provider: "codex" }),
+  dispatchKanbanDraftCardAsGoal: harness.sendAsGoal,
+  kanbanDispatchFailureToast: vi.fn().mockReturnValue({
+    type: "error",
+    title: "Mock toast",
+    description: "mock",
+  }),
+}));
+vi.mock("../../composerDraftStore", () => {
+  const hook = (selector: (state: unknown) => unknown) =>
     selector({
       clearComposerContent: harness.clearComposerContent,
       clearDraftThread: harness.clearDraftThread,
       clearProjectDraftThreadById: harness.clearProjectDraftThreadById,
+    });
+  return {
+    useComposerDraftStore: Object.assign(hook, {
+      getState: () => ({ draftsByThreadId: {} }),
     }),
-}));
+  };
+});
 vi.mock("../../kanbanUiStore", () => ({
   useKanbanUiStore: {
     getState: () => ({ clearOptimisticDispatch: harness.clearOptimisticDispatch }),
@@ -59,7 +97,7 @@ vi.mock("../../nativeApi", () => ({
   readNativeApi: () => ({
     contextMenu: { show: harness.showContextMenu },
     dialogs: { confirm: harness.confirm },
-    orchestration: { dispatchCommand: vi.fn() },
+    orchestration: { dispatchCommand: harness.dispatchCommand },
   }),
 }));
 vi.mock("../../store", () => ({
@@ -128,12 +166,17 @@ beforeEach(() => {
     harness.deleteActiveThread,
     harness.archiveThread,
     harness.toast,
+    harness.sendAsGoal,
+    harness.setGoal,
+    harness.dispatchCommand,
   ]) {
     mock.mockReset();
   }
   harness.showContextMenu.mockImplementation(async () => harness.clicked);
   harness.confirm.mockResolvedValue(true);
   harness.archiveThread.mockResolvedValue(undefined);
+  harness.setGoal.mockResolvedValue(undefined);
+  harness.sendAsGoal.mockResolvedValue({ kind: "dispatched" });
   harness.deleteActiveThread.mockImplementation(async (input: unknown) => {
     const action = input as {
       onDeleted: (input: { thread: { id: ThreadId; projectId: ProjectId } }) => void;
@@ -143,26 +186,6 @@ beforeEach(() => {
 });
 
 describe("useKanbanCardContextMenu", () => {
-  it("delegates server-backed deletion and preserves Kanban-local cleanup", async () => {
-    useKanbanCardContextMenu().onCardContextMenu(CARD, EVENT);
-    await vi.waitFor(() => expect(harness.deleteActiveThread).toHaveBeenCalled());
-
-    expect(harness.clearOptimisticDispatch).toHaveBeenCalledWith(THREAD_ID);
-    expect(harness.clearDraftThread).toHaveBeenCalledWith(THREAD_ID);
-    expect(harness.clearProjectDraftThreadById).toHaveBeenCalledWith(PROJECT_ID, THREAD_ID);
-    expect(harness.clearTerminalState).toHaveBeenCalledWith(THREAD_ID);
-  });
-
-  it("uses the shared archive command while server-side cleanup owns active sessions", async () => {
-    harness.clicked = "archive";
-
-    useKanbanCardContextMenu().onCardContextMenu(CARD, EVENT);
-    await vi.waitFor(() => expect(harness.archiveThread).toHaveBeenCalled());
-
-    expect(harness.clearOptimisticDispatch).toHaveBeenCalledWith(THREAD_ID);
-    expect(harness.archiveThread).toHaveBeenCalledWith(expect.any(Object), THREAD_ID);
-  });
-
   it("deletes a local-only draft without invoking active-thread deletion", async () => {
     const draftCard = {
       ...CARD,

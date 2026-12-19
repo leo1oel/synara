@@ -1,11 +1,6 @@
-/**
- * Sanitize an arbitrary string into a valid, lowercase git branch fragment.
- * Strips quotes, collapses separators, limits to 64 chars.
- */
 export const WORKTREE_BRANCH_PREFIX = "synara";
 const TEMP_WORKTREE_BRANCH_PATTERN = /^([a-z0-9][a-z0-9-]*)\/[0-9a-f]{8}$/;
-// Exact 64-bit namespace fingerprints preserve pre-cutover worktrees without
-// retaining retired first-party names in source or matching arbitrary namespaces.
+// Exact 64-bit namespace fingerprints keep pre-cutover worktrees working without retaining retired names in source.
 const PRE_CUTOVER_WORKTREE_NAMESPACE_HASHES = new Set([0x8559131d2c062cf0n, 0xd53b4ab95395e345n]);
 
 function hashWorktreeNamespace(value: string): bigint {
@@ -39,10 +34,6 @@ export function sanitizeBranchFragment(raw: string): string {
   return branchFragment.length > 0 ? branchFragment : "update";
 }
 
-/**
- * Sanitize a string into a `feature/…` branch name.
- * Preserves an existing `feature/` prefix or slash-separated namespace.
- */
 export function sanitizeFeatureBranchName(raw: string): string {
   const sanitized = sanitizeBranchFragment(raw);
   if (sanitized.includes("/")) {
@@ -60,22 +51,39 @@ function resolveUniqueBranchName(
 ): string {
   const existingNames = new Set(existingBranchNames.map((branch) => branch.toLowerCase()));
 
-  if (!existingNames.has(resolvedBase)) {
-    return resolvedBase;
-  }
+  const conflictComponent = (name: string): number | undefined => {
+    const components = name.split("/");
+    for (let index = 0; index < components.length; index += 1) {
+      if (existingNames.has(components.slice(0, index + 1).join("/"))) {
+        return index;
+      }
+    }
+    if ([...existingNames].some((branch) => branch.startsWith(`${name}/`))) {
+      return components.length - 1;
+    }
+    return undefined;
+  };
 
+  let component = conflictComponent(resolvedBase);
+  if (component === undefined) return resolvedBase;
+
+  const components = resolvedBase.split("/");
   let suffix = 2;
-  while (existingNames.has(`${resolvedBase}-${suffix}`)) {
-    suffix += 1;
+  while (true) {
+    const candidateComponents = [...components];
+    candidateComponents[component] = `${components[component]}-${suffix}`;
+    const candidate = candidateComponents.join("/");
+    const conflict = conflictComponent(candidate);
+    if (conflict === undefined) return candidate;
+    if (conflict < component) {
+      component = conflict;
+      suffix = 2;
+    } else {
+      suffix += 1;
+    }
   }
-
-  return `${resolvedBase}-${suffix}`;
 }
 
-/**
- * Resolve a unique `feature/…` branch name that doesn't collide with
- * any existing branch. Appends a numeric suffix when needed.
- */
 export function resolveAutoFeatureBranchName(
   existingBranchNames: readonly string[],
   preferredBranch?: string,
@@ -125,8 +133,6 @@ export function buildTemporaryWorktreeBranchName(): string {
   return `${WORKTREE_BRANCH_PREFIX}/${token}`;
 }
 
-// Preserve semantic thread branches when transient worktree placeholders briefly
-// appear in git status during rename/bootstrap transitions.
 export function resolveThreadBranchRegressionGuard(input: {
   currentBranch: string | null;
   nextBranch: string | null;
@@ -154,7 +160,6 @@ export function mergeGitStatusParts<Local extends object, Remote extends object>
       upstreamBranch: null,
       aheadCount: 0,
       behindCount: 0,
-      pr: null,
     }),
   } as Local & Remote;
 }

@@ -1,23 +1,17 @@
-/**
- * ProviderRuntimeReconcilerLive - Repairs live runtime/projection divergence.
- *
- * This is the same-process counterpart to startupTurnReconciliation. It uses
- * Adapter sessions as live evidence and always settles ambiguous missing-event
- * cases as interrupted rather than inventing successful completion.
- *
- * @module ProviderRuntimeReconcilerLive
- */
 import {
   CommandId,
   EventId,
   type OrchestrationSession,
   type OrchestrationThreadShell,
 } from "@synara/contracts";
-import { Cause, Duration, Effect, Layer, Option, Schedule } from "effect";
+import { Cause, Duration, Effect, Layer, Option, Queue, Schedule, Semaphore, Stream } from "effect";
 
 import { OrchestrationEngineService } from "../../orchestration/Services/OrchestrationEngine.ts";
 import { OrchestrationReactor } from "../../orchestration/Services/OrchestrationReactor.ts";
-import { ProjectionSnapshotQuery } from "../../orchestration/Services/ProjectionSnapshotQuery.ts";
+import {
+  ProjectionSnapshotQuery,
+  type ProjectionStaleInFlightThreadCursor,
+} from "../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import {
   PROVIDER_RUNTIME_INGESTION_CONSUMER,
   ProviderRuntimeEventRepository,
@@ -26,6 +20,7 @@ import {
   bindingActiveTurnId,
   DEFAULT_RUNTIME_RECONCILIATION_STALE_AFTER_MS,
   planProviderRuntimeReconciliation,
+  RUNTIME_RECONCILIATION_MAX_STALLED_START_AGE_MS,
   type ProviderRuntimeReconciliationPlan,
 } from "../providerRuntimeReconciliation.ts";
 import {
@@ -39,18 +34,23 @@ import {
 } from "../Services/ProviderSessionDirectory.ts";
 
 const DEFAULT_RECONCILIATION_INTERVAL_MS = 5_000;
+const IDLE_RECONCILIATION_INTERVAL_MS = 30_000;
+const IDLE_RECONCILIATION_STREAK_THRESHOLD = 2;
 const DEFAULT_RECONCILIATION_CANDIDATE_LIMIT = 256;
 
 export interface ProviderRuntimeReconcilerLiveOptions {
+  readonly now?: () => number;
   readonly intervalMs?: number;
   readonly staleAfterMs?: number;
+  readonly maxStalledStartAgeMs?: number;
   readonly candidateLimit?: number;
 }
 
 function reconciliationKey(plan: ProviderRuntimeReconciliationPlan): string {
+  const operation = plan.action === "align-running-turn" ? plan.action : "settle-running-turn";
   return `provider-runtime-reconcile:${JSON.stringify([
     plan.provider,
-    plan.action,
+    operation,
     plan.threadId,
     plan.projectedTurnId,
     plan.runtimeTurnId,
@@ -73,6 +73,10 @@ const make = (options?: ProviderRuntimeReconcilerLiveOptions) =>
       1,
       Math.floor(options?.staleAfterMs ?? DEFAULT_RUNTIME_RECONCILIATION_STALE_AFTER_MS),
     );
+    const maxStalledStartAgeMs = Math.max(
+      staleAfterMs,
+      Math.floor(options?.maxStalledStartAgeMs ?? RUNTIME_RECONCILIATION_MAX_STALLED_START_AGE_MS),
+    );
     const candidateLimit = Math.max(
       1,
       Math.min(
@@ -81,7 +85,6 @@ const make = (options?: ProviderRuntimeReconcilerLiveOptions) =>
       ),
     );
 
-    /** Compares everything that constitutes a repair; `updatedAt` always moves. */
     const isSameProjectedSession = (
       current: OrchestrationSession | null,
       next: OrchestrationSession,
@@ -89,6 +92,7 @@ const make = (options?: ProviderRuntimeReconcilerLiveOptions) =>
       current !== null &&
       current.status === next.status &&
       current.providerName === next.providerName &&
+      current.providerInstanceId === next.providerInstanceId &&
       current.runtimeMode === next.runtimeMode &&
       current.activeTurnId === next.activeTurnId &&
       current.lastError === next.lastError;
@@ -115,6 +119,13 @@ const make = (options?: ProviderRuntimeReconcilerLiveOptions) =>
           plan.action === "settle-terminal-projection"
             ? plan.terminalSession.providerName
             : plan.provider,
+        providerInstanceId:
+          plan.action === "settle-terminal-projection"
+            ? plan.terminalSession.providerInstanceId
+            : (input.binding?.providerInstanceId ??
+              thread.session?.providerInstanceId ??
+              thread.modelSelection.instanceId ??
+              thread.modelSelection.provider),
         runtimeMode:
           plan.action === "settle-terminal-projection"
             ? plan.terminalSession.runtimeMode
@@ -134,29 +145,21 @@ const make = (options?: ProviderRuntimeReconcilerLiveOptions) =>
             : plan.action === "settle-terminal-projection"
               ? plan.terminalSession.lastError
               : null,
-        // Always `now`. Replaying a terminal session's original timestamp keeps
-        // the staleness clock frozen, so the same repair is replanned forever.
         updatedAt: now,
       };
 
-      // Nothing left to repair: the projected session already matches the plan
-      // and no turn is left running. Dispatching anyway writes two fresh events
-      // on every tick for as long as the thread stays a candidate.
-      if (
-        thread.latestTurn?.state !== "running" &&
-        isSameProjectedSession(thread.session, session)
-      ) {
+      const turnNeedsRepair =
+        plan.action === "align-running-turn"
+          ? thread.latestTurn?.turnId !== plan.runtimeTurnId ||
+            thread.latestTurn.state !== "running" ||
+            thread.latestTurn.completedAt !== null
+          : thread.latestTurn?.state === "running";
+      if (!turnNeedsRepair && isSameProjectedSession(thread.session, session)) {
         return;
       }
 
       const key = reconciliationKey(plan);
-      // Command ids identify attempts because timestamps can legitimately
-      // change between retries. The activity id identifies the semantic repair,
-      // allowing projectors to suppress a repeated visible recovery while a
-      // failed or lagging session update remains safe to retry.
       const attemptKey = `${key}:${crypto.randomUUID()}`;
-      // Session first: it is the repair. If only one of the two lands, it must
-      // be the one that unsticks the thread, not the note explaining it.
       yield* orchestrationEngine.dispatch({
         type: "thread.session.set",
         commandId: CommandId.makeUnsafe(`${attemptKey}:session`),
@@ -189,10 +192,7 @@ const make = (options?: ProviderRuntimeReconcilerLiveOptions) =>
         createdAt: now,
       });
 
-      // The durable binding still advertises the turn that was just settled,
-      // which keeps the thread a reconciliation candidate forever. Only merge
-      // into an existing row: an upsert would otherwise resurrect a binding for
-      // a thread that no longer has one.
+      // Only merge into an existing binding row; an upsert would resurrect a binding for a thread that no longer has one.
       if (
         input.binding !== undefined &&
         session.activeTurnId === null &&
@@ -206,16 +206,34 @@ const make = (options?: ProviderRuntimeReconcilerLiveOptions) =>
       }
     });
 
+    const reconciliationLock = yield* Semaphore.make(1);
+    let candidateCursor: ProjectionStaleInFlightThreadCursor | null = null;
+    let lastReconcileFoundCandidates = false;
+
     const reconcileNow = Effect.gen(function* () {
-      const nowMs = Date.now();
-      const candidateThreadIds = yield* projectionSnapshotQuery.listStaleInFlightThreadIds({
-        updatedBefore: new Date(nowMs - staleAfterMs).toISOString(),
+      const nowMs = (options?.now ?? Date.now)();
+      const updatedBefore = new Date(nowMs - staleAfterMs).toISOString();
+      let page = yield* projectionSnapshotQuery.listStaleInFlightThreadPage({
+        updatedBefore,
         limit: candidateLimit,
+        ...(candidateCursor === null ? {} : { after: candidateCursor }),
       });
+      if (page.threadIds.length === 0 && candidateCursor !== null) {
+        candidateCursor = null;
+        page = yield* projectionSnapshotQuery.listStaleInFlightThreadPage({
+          updatedBefore,
+          limit: candidateLimit,
+        });
+      }
+      candidateCursor = page.nextCursor;
+      const candidateThreadIds = page.threadIds;
+      lastReconcileFoundCandidates = candidateThreadIds.length > 0;
       if (candidateThreadIds.length === 0) return;
       const [bindings, liveSessions, pumpHealth, runtimeJournalLagging] = yield* Effect.all(
         [
-          directory.listBindings(),
+          Effect.forEach(candidateThreadIds, (threadId) => directory.getBinding(threadId), {
+            concurrency: 1,
+          }).pipe(Effect.map((found) => found.flatMap(Option.toArray))),
           providerService.listSessions(),
           providerService.getRuntimeEventPumpHealth?.() ?? Effect.succeed([]),
           runtimeEvents.hasPendingEventsForThreads({
@@ -225,11 +243,9 @@ const make = (options?: ProviderRuntimeReconcilerLiveOptions) =>
         ],
         { concurrency: 4 },
       );
-      const threads = (yield* Effect.forEach(
-        candidateThreadIds,
-        (threadId) => projectionSnapshotQuery.getThreadShellById(threadId),
-        { concurrency: 8 },
-      )).flatMap(Option.toArray);
+      const threads = yield* projectionSnapshotQuery.getThreadShellsByIds(candidateThreadIds, {
+        includeLatestMessageActivity: true,
+      });
       const threadById = new Map(threads.map((thread) => [thread.id, thread]));
       const bindingByThreadId = new Map(bindings.map((binding) => [binding.threadId, binding]));
       const plans = planProviderRuntimeReconciliation({
@@ -240,6 +256,7 @@ const make = (options?: ProviderRuntimeReconcilerLiveOptions) =>
         runtimeJournalLagging,
         nowMs,
         staleAfterMs,
+        maxStalledStartAgeMs,
       });
       if (plans.length === 0) return;
 
@@ -272,7 +289,7 @@ const make = (options?: ProviderRuntimeReconcilerLiveOptions) =>
         { concurrency: 1, discard: true },
       );
       yield* orchestrationReactor.reconcileSettledOpenTurns;
-    });
+    }).pipe(reconciliationLock.withPermits(1));
 
     const reconcileSafely = reconcileNow.pipe(
       Effect.catchCause((cause) =>
@@ -284,10 +301,54 @@ const make = (options?: ProviderRuntimeReconcilerLiveOptions) =>
       ),
     );
 
-    const start = () =>
-      Effect.forkScoped(
-        reconcileSafely.pipe(Effect.repeat(Schedule.spaced(Duration.millis(intervalMs)))),
+    const start = () => {
+      if (options?.intervalMs !== undefined) {
+        return Effect.forkScoped(
+          reconcileSafely.pipe(Effect.repeat(Schedule.spaced(Duration.millis(intervalMs)))),
+        ).pipe(Effect.asVoid);
+      }
+      return Effect.forkScoped(
+        Effect.gen(function* () {
+          const wake = yield* Queue.sliding<void>(1);
+          const domainEventSubscription = orchestrationEngine.subscribeDomainEvents;
+          if (domainEventSubscription) {
+            const domainEvents = yield* domainEventSubscription;
+            yield* domainEvents.pipe(
+              Stream.filter(
+                (event) =>
+                  event.type === "thread.turn-start-requested" ||
+                  event.type === "thread.session-set" ||
+                  event.type === "thread.turn-interrupt-requested",
+              ),
+              Stream.runForEach(() => Effect.sync(() => Queue.offerUnsafe(wake, undefined))),
+              Effect.forkScoped,
+            );
+          }
+          let idleStreak = 0;
+          while (true) {
+            yield* reconcileSafely;
+            const liveSessions = yield* providerService
+              .listSessions()
+              .pipe(Effect.catch(() => Effect.succeed([])));
+            const hasActivity = lastReconcileFoundCandidates || liveSessions.length > 0;
+            idleStreak = hasActivity
+              ? 0
+              : Math.min(idleStreak + 1, IDLE_RECONCILIATION_STREAK_THRESHOLD);
+            const delayMs =
+              idleStreak >= IDLE_RECONCILIATION_STREAK_THRESHOLD
+                ? Math.max(intervalMs, IDLE_RECONCILIATION_INTERVAL_MS)
+                : intervalMs;
+            const woke = yield* Effect.sleep(Duration.millis(delayMs)).pipe(
+              Effect.as(false),
+              Effect.raceFirst(Queue.take(wake).pipe(Effect.as(true))),
+            );
+            if (woke) {
+              idleStreak = 0;
+            }
+          }
+        }),
       ).pipe(Effect.asVoid);
+    };
 
     return { reconcileNow, start } satisfies ProviderRuntimeReconcilerShape;
   });

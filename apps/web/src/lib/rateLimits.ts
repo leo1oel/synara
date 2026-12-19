@@ -1,22 +1,19 @@
-// FILE: rateLimits.ts
-// Purpose: Centralizes rate-limit parsing, normalization, formatting, and row derivation
-// for provider runtime events so UI components can stay presentation-only.
-
+import { t } from "~/i18n";
 import type { OrchestrationThread } from "@synara/contracts";
 import { providerUsageLearnMoreHref } from "@synara/shared/providerUsage";
 
 export interface RateLimitWindow {
   window: string;
-  usedPercent?: number;
-  utilization?: number;
-  resetsAt?: string;
-  windowDurationMins?: number;
+  usedPercent?: number | undefined;
+  utilization?: number | undefined;
+  resetsAt?: string | undefined;
+  windowDurationMins?: number | undefined;
 }
 
 export interface ProviderRateLimit {
   provider: string;
   updatedAt: string;
-  limits?: RateLimitWindow[];
+  limits?: ReadonlyArray<RateLimitWindow>;
   usedPercent?: number;
   utilization?: number;
   resetsAt?: string;
@@ -32,12 +29,20 @@ export interface VisibleRateLimitRow {
   windowDurationMins?: number;
 }
 
+export const ACCOUNT_RATE_LIMIT_ACTIVITY_KINDS: ReadonlySet<string> = new Set([
+  "account.rate-limits.updated",
+  "account.rate-limited",
+]);
+
 const WINDOW_ORDER = new Map([
   ["5h", 0],
-  ["Weekly", 1],
-  ["Sonnet", 2],
-  ["Opus", 3],
-  ["Current", 4],
+  ["Daily", 1],
+  ["Weekly", 2],
+  ["Fable", 3],
+  ["Sonnet", 4],
+  ["Opus", 5],
+  ["Usage credits", 6],
+  ["Current", 7],
 ]);
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -89,19 +94,26 @@ export function normalizeRateLimitLabel(
   label: string | undefined,
   windowDurationMins?: number,
 ): string {
-  const durationLabel = windowLabelFromDuration(windowDurationMins);
-  if (durationLabel) return durationLabel;
-  if (!label) return "Current";
+  if (!label) return windowLabelFromDuration(windowDurationMins) ?? "Current";
 
   const normalized = label
     .trim()
     .toLowerCase()
     .replace(/[_\s-]+/g, "_");
-  if (normalized === "session" || normalized === "five_hour" || normalized === "5h") {
-    return "5h";
+  if (normalized.startsWith("core_") || normalized.startsWith("claude_")) {
+    return humanizeLabel(label);
   }
-  if (normalized === "weekly" || normalized === "seven_day" || normalized === "7d") {
-    return "Weekly";
+  // Claude Code calls seven_day_overage_included the Fable limit: a model sublimit, not the weekly limit or credits.
+  if (
+    normalized === "seven_day_fable" ||
+    normalized === "weekly_fable" ||
+    normalized === "fable" ||
+    normalized === "seven_day_overage_included" ||
+    normalized === "weekly_overage_included" ||
+    normalized === "weekly_overage" ||
+    normalized === "weekly_(overage)"
+  ) {
+    return "Fable";
   }
   if (
     normalized === "seven_day_sonnet" ||
@@ -113,7 +125,26 @@ export function normalizeRateLimitLabel(
   if (normalized === "seven_day_opus" || normalized === "weekly_opus" || normalized === "opus") {
     return "Opus";
   }
-  return label;
+  if (normalized === "overage" || normalized === "usage_credits") {
+    return "Usage credits";
+  }
+  const durationLabel = windowLabelFromDuration(windowDurationMins);
+  if (durationLabel) return durationLabel;
+  if (normalized === "session" || normalized === "five_hour" || normalized === "5h") {
+    return "5h";
+  }
+  if (normalized === "weekly" || normalized === "seven_day" || normalized === "7d") {
+    return "Weekly";
+  }
+  return humanizeLabel(label);
+}
+
+function humanizeLabel(label: string): string {
+  return label
+    .split(/[_\s-]+/)
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(" ");
 }
 
 function compareWindowLabels(a: string, b: string): number {
@@ -225,9 +256,14 @@ function extractLimitsFromClaudePayload(
   if (!info) return undefined;
 
   const rateLimitType = typeof info.rateLimitType === "string" ? info.rateLimitType : undefined;
+  const label = normalizeRateLimitLabel(rateLimitType);
   const windowDurationMins =
-    rateLimitType === "five_hour" ? 300 : rateLimitType === "seven_day" ? 10_080 : undefined;
-  const normalized = normalizeLimitWindow(rateLimitType ?? "Current", {
+    label === "5h"
+      ? 300
+      : label === "Weekly" || label === "Fable" || label === "Sonnet" || label === "Opus"
+        ? 10_080
+        : undefined;
+  const normalized = normalizeLimitWindow(label, {
     utilization: info.utilization,
     resetsAt: info.resetsAt,
     windowDurationMins,
@@ -265,10 +301,7 @@ export function deriveAccountRateLimits(
 
   for (const thread of threads) {
     for (const activity of thread.activities) {
-      if (
-        activity.kind !== "account.rate-limits.updated" &&
-        activity.kind !== "account.rate-limited"
-      ) {
+      if (!ACCOUNT_RATE_LIMIT_ACTIVITY_KINDS.has(activity.kind)) {
         continue;
       }
 
@@ -360,30 +393,29 @@ export function formatRateLimitRemainingPercent(remainingPercent: number | undef
   return `${Math.round(Math.min(100, Math.max(0, remainingPercent)))}%`;
 }
 
-/** Relative reset countdown, e.g. "Resets in 2h 16m" / "Resets in 5d 11h". */
-export function formatRateLimitResetCountdown(resetsAt: string): string {
+export function formatRateLimitResetCountdown(resetsAt: string, translate: typeof t = t): string {
   const resetMs = Date.parse(resetsAt);
   if (Number.isNaN(resetMs)) {
     return "";
   }
   const diffMs = resetMs - Date.now();
   if (diffMs <= 0) {
-    return "Resets soon";
+    return translate("settings:usageResetsSoon");
   }
   const totalMinutes = Math.floor(diffMs / 60_000);
   const days = Math.floor(totalMinutes / 1_440);
   const hours = Math.floor((totalMinutes % 1_440) / 60);
   const minutes = totalMinutes % 60;
   if (days > 0) {
-    return `Resets in ${days}d ${hours}h`;
+    return translate("settings:usageResetsDaysHours", { days, hours });
   }
   if (hours > 0) {
-    return `Resets in ${hours}h ${minutes}m`;
+    return translate("settings:usageResetsHoursMinutes", { hours, minutes });
   }
   if (minutes > 0) {
-    return `Resets in ${minutes}m`;
+    return translate("settings:usageResetsMinutes", { minutes });
   }
-  return "Resets soon";
+  return translate("settings:usageResetsSoon");
 }
 
 export function deriveRateLimitLearnMoreHref(
@@ -488,4 +520,16 @@ export function mergeProviderRateLimits(
   }
 
   return Array.from(merged.values());
+}
+
+export function rateLimitWindowDisplayLabel(label: string, translate: typeof t = t): string {
+  const keys: Readonly<Record<string, string>> = {
+    "5h": "settings:usageWindowFiveHours",
+    Weekly: "settings:usageWindowWeekly",
+    Daily: "settings:usageWindowDaily",
+    Current: "settings:usageWindowCurrent",
+    "Usage credits": "settings:usageWindowCredits",
+  };
+  const key = Object.hasOwn(keys, label) ? keys[label] : undefined;
+  return key ? translate(key) : label;
 }

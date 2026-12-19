@@ -1,10 +1,11 @@
+import { FILESYSTEM_PATH_MAX_LENGTH, type FilesystemBrowseInput } from "@synara/contracts";
 import {
   isExplicitRelativePath,
   isUncPath,
   isWindowsAbsolutePath,
   isWindowsDrivePath,
 } from "@synara/shared/path";
-import { isWindowsPlatform } from "./utils";
+import { getNavigatorPlatform, isWindowsPlatform } from "./utils";
 
 function isRootPath(value: string): boolean {
   return value === "/" || value === "\\" || /^[a-zA-Z]:[/\\]?$/.test(value);
@@ -38,7 +39,7 @@ function trimTrailingPathSeparators(value: string): string {
   return /^[a-zA-Z]:$/.test(trimmed) ? `${trimmed}\\` : trimmed;
 }
 
-function preferredPathSeparator(value: string): "/" | "\\" {
+export function preferredPathSeparator(value: string): "/" | "\\" {
   const absolutePathKind = getAbsolutePathKind(value);
   if (absolutePathKind === "windows") {
     return "\\";
@@ -70,6 +71,28 @@ export function expandProjectHomePath(value: string, homeDir: string | null): st
 
 export function hasTrailingPathSeparator(value: string): boolean {
   return (getAbsolutePathKind(value) === "unix" ? /\/$/ : /[\\/]$/).test(value);
+}
+
+// Older hosts only resolve a browse request against cwd for explicit relative paths.
+export function folderBrowseInput(partialPath: string, cwd?: string): FilesystemBrowseInput {
+  if (!cwd) return { partialPath };
+
+  const path = partialPath.trim();
+  const windowsRelative = getAbsolutePathKind(cwd) !== "unix" && /^(?:[a-z]:|\\)/i.test(path);
+  if (
+    !path ||
+    path.length + 2 > FILESYSTEM_PATH_MAX_LENGTH ||
+    getAbsolutePathKind(path) ||
+    windowsRelative ||
+    isExplicitRelativePath(path) ||
+    path === "~" ||
+    path.startsWith("~/") ||
+    path.startsWith("~\\")
+  ) {
+    return { partialPath, cwd };
+  }
+
+  return { partialPath: `./${path}`, cwd };
 }
 
 export { isExplicitRelativePath as isExplicitRelativeProjectPath };
@@ -118,10 +141,7 @@ function splitAbsolutePath(value: string): {
   return null;
 }
 
-export function isFilesystemBrowseQuery(
-  value: string,
-  platform = typeof navigator === "undefined" ? "" : navigator.platform,
-): boolean {
+export function isFilesystemBrowseQuery(value: string, platform = getNavigatorPlatform()): boolean {
   const allowWindowsPaths = isWindowsPlatform(platform);
   return (
     value.startsWith("./") ||
@@ -130,6 +150,7 @@ export function isFilesystemBrowseQuery(
     value.startsWith("..\\") ||
     value.startsWith("/") ||
     value.startsWith("~/") ||
+    (allowWindowsPaths && value.startsWith("~\\")) ||
     (allowWindowsPaths && isWindowsAbsolutePath(value))
   );
 }

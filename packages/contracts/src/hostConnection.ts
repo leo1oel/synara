@@ -1,0 +1,86 @@
+import { Schema } from "effect";
+
+import { IsoDateTime, TrimmedNonEmptyString } from "./baseSchemas";
+
+/** Mirrors TransportKind in @synara/shared/transportRace, which is runtime code and cannot be imported here. */
+export const HostConnectionTransport = Schema.Literals([
+  "loopback",
+  "lan",
+  "tailscale",
+  "ssh",
+  "cloudflare",
+  "relay",
+]);
+export type HostConnectionTransport = typeof HostConnectionTransport.Type;
+
+export const HostConnectionState = Schema.Literals([
+  "connecting",
+  "connected",
+  "idle",
+  "reconnecting",
+  "needs-sign-in",
+  "revoked",
+  "incompatible",
+  "stopped",
+]);
+export type HostConnectionState = typeof HostConnectionState.Type;
+
+export const RemoteConnectionUnavailable = Schema.Struct({
+  code: Schema.Literal("REMOTE_CONNECTION_REQUIRES_ATTENTION"),
+  state: Schema.Literals(["needs-sign-in", "revoked", "incompatible", "stopped"]),
+});
+export type RemoteConnectionUnavailable = typeof RemoteConnectionUnavailable.Type;
+
+export const RemoteExecutionScope = Schema.Struct({
+  environmentId: TrimmedNonEmptyString,
+  accountAuthority: TrimmedNonEmptyString,
+  userId: TrimmedNonEmptyString,
+  organizationId: TrimmedNonEmptyString,
+  channel: Schema.Literals(["stable", "beta", "canary", "dev"]),
+});
+export type RemoteExecutionScope = typeof RemoteExecutionScope.Type;
+
+export const HostConnection = Schema.Struct({
+  executionScope: Schema.optional(RemoteExecutionScope),
+  state: Schema.optional(HostConnectionState),
+  environmentId: Schema.optional(TrimmedNonEmptyString),
+  hostId: TrimmedNonEmptyString,
+  hostName: TrimmedNonEmptyString,
+  transport: HostConnectionTransport,
+  startedAt: IsoDateTime,
+  credentialExpiresAt: IsoDateTime,
+  wsPath: TrimmedNonEmptyString,
+});
+export type HostConnection = typeof HostConnection.Type;
+
+export const HostsConnectInput = Schema.Struct({
+  hostId: TrimmedNonEmptyString,
+});
+export type HostsConnectInput = typeof HostsConnectInput.Type;
+
+export const HostsDisconnectInput = Schema.Struct({
+  hostId: TrimmedNonEmptyString,
+});
+export type HostsDisconnectInput = typeof HostsDisconnectInput.Type;
+
+export const DesiredHostConnection = Schema.Struct({
+  hostId: TrimmedNonEmptyString,
+  environmentId: TrimmedNonEmptyString,
+  label: TrimmedNonEmptyString,
+  state: Schema.optional(HostConnectionState),
+  nextRetryAt: Schema.optional(IsoDateTime),
+});
+export type DesiredHostConnection = typeof DesiredHostConnection.Type;
+
+export const PairedHost = Schema.Struct({
+  hostId: TrimmedNonEmptyString,
+  environmentId: TrimmedNonEmptyString,
+});
+export type PairedHost = typeof PairedHost.Type;
+
+export const ListHostConnectionsResponse = Schema.Struct({
+  pairedHosts: Schema.optional(Schema.Array(PairedHost)),
+  desiredHosts: Schema.optional(Schema.Array(DesiredHostConnection)),
+  connections: Schema.Array(HostConnection),
+});
+export type ListHostConnectionsResponse = typeof ListHostConnectionsResponse.Type;

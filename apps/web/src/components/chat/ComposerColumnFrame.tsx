@@ -1,10 +1,3 @@
-// FILE: ComposerColumnFrame.tsx
-// Purpose: Shared composer column wrapper and the stacked-activity rail that must
-// live inside it (queued follow-ups, active plan/task activity). Keeps stacked panels
-// aligned with the composer input instead of the full gutter viewport.
-// Layer: Chat composer layout
-// Exports: ComposerColumnFrame, ComposerStackedHeaderFrame
-
 import {
   createContext,
   memo,
@@ -37,14 +30,15 @@ interface ComposerColumnFrameProps {
   className?: string;
 }
 
-/** Centers the composer column at the shared chat max width. */
 export const ComposerColumnFrame = function ComposerColumnFrame({
   children,
   className,
 }: ComposerColumnFrameProps) {
   return (
     <ComposerColumnFrameContext.Provider value={true}>
-      <div className={cn(COMPOSER_COLUMN_FRAME_CLASS_NAME, className)}>{children}</div>
+      <div data-chat-composer-column="" className={cn(COMPOSER_COLUMN_FRAME_CLASS_NAME, className)}>
+        {children}
+      </div>
     </ComposerColumnFrameContext.Provider>
   );
 };
@@ -52,35 +46,18 @@ export const ComposerColumnFrame = function ComposerColumnFrame({
 interface ComposerStackedHeaderFrameProps extends HTMLAttributes<HTMLDivElement> {
   children: ReactNode;
   ref?: Ref<HTMLDivElement> | undefined;
-  /** Lets clicks pass through the side margins to the transcript underneath. */
-  passthroughSideMargins?: boolean;
 }
 
-/** Full-width rail for panels stacked flush above the composer input. */
 export const ComposerStackedHeaderFrame = memo(function ComposerStackedHeaderFrame({
   children,
   className,
   ref,
-  passthroughSideMargins: passthroughSideMarginsProp,
   ...rest
 }: ComposerStackedHeaderFrameProps) {
-  const passthroughSideMargins = passthroughSideMarginsProp ?? false;
   useComposerColumnFrameContext("ComposerStackedHeaderFrame");
 
-  const frameClassName = cn(COMPOSER_STACKED_HEADER_FRAME_CLASS_NAME, className);
-
-  if (passthroughSideMargins) {
-    return (
-      <div className="pointer-events-none w-full">
-        <div ref={ref} className={cn("pointer-events-auto", frameClassName)} {...rest}>
-          {children}
-        </div>
-      </div>
-    );
-  }
-
   return (
-    <div ref={ref} className={frameClassName} {...rest}>
+    <div ref={ref} className={cn(COMPOSER_STACKED_HEADER_FRAME_CLASS_NAME, className)} {...rest}>
       {children}
     </div>
   );

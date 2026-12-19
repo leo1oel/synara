@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import {
   clampPdfScale,
-  formatZoomPercent,
   nextZoomScale,
   PDF_MAX_SCALE,
   PDF_MIN_SCALE,
@@ -28,12 +27,10 @@ describe("resolvePdfScale", () => {
   const page = { width: 100, height: 200 };
 
   it("fits width using the usable container width minus margins", () => {
-    // usable = 148 - 24*2 = 100; 100 / 100 = 1
     expect(resolvePdfScale({ type: "fit-width" }, page, { width: 148, height: 999 })).toBe(1);
   });
 
   it("fits page to the smaller of width-fit and height-fit", () => {
-    // fit-width = 1; usable height = 148 - 48 = 100; 100/200 = 0.5 -> min = 0.5
     expect(resolvePdfScale({ type: "fit-page" }, page, { width: 148, height: 148 })).toBe(0.5);
   });
 
@@ -67,13 +64,5 @@ describe("zoom stepping", () => {
 
   it("floors zoom-out at the min scale when below the first preset", () => {
     expect(previousZoomScale(0.5)).toBe(PDF_MIN_SCALE);
-  });
-});
-
-describe("formatZoomPercent", () => {
-  it("formats scale as a rounded percentage", () => {
-    expect(formatZoomPercent(1)).toBe("100%");
-    expect(formatZoomPercent(1.25)).toBe("125%");
-    expect(formatZoomPercent(0.5)).toBe("50%");
   });
 });

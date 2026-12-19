@@ -1,9 +1,14 @@
 import type { DesktopUpdateState } from "@synara/contracts";
+import type { SynaraDesktopFlavor } from "@synara/shared/desktopIdentity";
 
 export type DownloadProgressSample = {
   readonly percent?: number | null;
   readonly transferred?: number | null;
 };
+
+export function canCheckForDesktopUpdates(state: DesktopUpdateState): boolean {
+  return state.status !== "checking" && state.status !== "downloading";
+}
 
 export function getDownloadStallTimeoutMessage(timeoutMs: number): string {
   const timeoutSeconds = Math.max(1, Math.round(timeoutMs / 1000));
@@ -80,7 +85,11 @@ type ParsedUpdateVersion = {
 };
 
 function parseUpdateVersion(version: string): ParsedUpdateVersion | null {
-  const match = version.trim().match(/^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/);
+  const match = version
+    .trim()
+    .match(
+      /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/,
+    );
   if (!match?.[1] || !match[2] || !match[3]) {
     return null;
   }
@@ -103,9 +112,49 @@ export function isUpdateVersionNewer(currentVersion: string, candidateVersion: s
   if (candidate.minor !== current.minor) return candidate.minor > current.minor;
   if (candidate.patch !== current.patch) return candidate.patch > current.patch;
 
-  // Treat stable as newer than the same prerelease, but never reinstall the
-  // exact same stable version from a stale updater cache.
+  if (current.prerelease !== null && candidate.prerelease !== null) {
+    const candidateParts = candidate.prerelease.split(".");
+    const currentParts = current.prerelease.split(".");
+    for (let index = 0; index < Math.max(candidateParts.length, currentParts.length); index += 1) {
+      const candidatePart = candidateParts[index];
+      const currentPart = currentParts[index];
+      if (candidatePart === undefined) return false;
+      if (currentPart === undefined) return true;
+      const candidateNumeric = /^\d+$/.test(candidatePart);
+      const currentNumeric = /^\d+$/.test(currentPart);
+      if (candidateNumeric && currentNumeric) {
+        if (Number(candidatePart) !== Number(currentPart)) {
+          return Number(candidatePart) > Number(currentPart);
+        }
+        continue;
+      }
+      if (candidateNumeric !== currentNumeric) return !candidateNumeric;
+      if (candidatePart !== currentPart) return candidatePart > currentPart;
+    }
+    return false;
+  }
+
   return current.prerelease !== null && candidate.prerelease === null;
+}
+
+/** electron-updater's GitHub provider falls back to latest-mac.yml, so Remote would install stable and silently swap flavor and home. */
+export function isUpdateVersionAllowedForFlavor(
+  candidateVersion: string,
+  flavor: SynaraDesktopFlavor,
+): boolean {
+  const candidate = parseUpdateVersion(candidateVersion);
+  if (!candidate) {
+    return flavor !== "remote" && flavor !== "production";
+  }
+  if (flavor === "remote") {
+    return (
+      candidate.prerelease === flavor || (candidate.prerelease?.startsWith(`${flavor}.`) ?? false)
+    );
+  }
+  if (flavor === "production") {
+    return candidate.prerelease === null;
+  }
+  return true;
 }
 
 export function nextStatusAfterDownloadFailure(
@@ -131,7 +180,6 @@ export function shouldCheckForUpdatesOnForeground(args: {
     return false;
   }
 
-  // Ignore fleeting blur/focus churn from window transitions and native dialogs.
   if (foregroundedAtMs - backgroundedAtMs < minBackgroundDurationMs) {
     return false;
   }
@@ -169,4 +217,54 @@ export function getAutoUpdateDisabledReason(args: {
     return "Automatic updates on Linux require running the AppImage build.";
   }
   return null;
+}
+
+/** Both `files[]` and the legacy `path` are inspected by base name; electron-updater falls back to the first `files[]` entry when none matches. */
+export function updateFilesMatchRuntimeArch(
+  info: {
+    readonly path?: string | undefined;
+    readonly files?: ReadonlyArray<{ readonly url?: string | undefined }> | undefined;
+  },
+  platform: NodeJS.Platform,
+  arch: string,
+): boolean {
+  if (platform !== "linux") return true;
+  const candidates = [info.path, ...(info.files ?? []).map((file) => file.url)];
+  const appImages = candidates.flatMap((url) => {
+    if (typeof url !== "string") return [];
+    const basename = payloadBasename(url);
+    return /\.AppImage$/i.test(basename) ? [basename] : [];
+  });
+  if (appImages.length === 0) return false;
+  return appImages.every((name) =>
+    arch === "arm64" ? /arm64\.AppImage$/i.test(name) : !/arm64/i.test(name),
+  );
+}
+
+function payloadBasename(value: string): string {
+  try {
+    const pathname = new URL(value, "https://payload.invalid/").pathname;
+    return pathname.slice(pathname.lastIndexOf("/") + 1);
+  } catch {
+    return "";
+  }
+}
+
+export function shouldAcceptAvailableUpdate(input: {
+  readonly currentVersion: string;
+  readonly version: string | null | undefined;
+  readonly flavor: SynaraDesktopFlavor;
+  readonly info: {
+    readonly path?: string | undefined;
+    readonly files?: ReadonlyArray<{ readonly url?: string | undefined }> | undefined;
+  };
+  readonly platform: NodeJS.Platform;
+  readonly arch: string;
+}): boolean {
+  return (
+    typeof input.version === "string" &&
+    isUpdateVersionAllowedForFlavor(input.version, input.flavor) &&
+    isUpdateVersionNewer(input.currentVersion, input.version) &&
+    updateFilesMatchRuntimeArch(input.info, input.platform, input.arch)
+  );
 }

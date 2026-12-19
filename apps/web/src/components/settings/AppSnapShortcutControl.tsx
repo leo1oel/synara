@@ -1,6 +1,3 @@
-// FILE: AppSnapShortcutControl.tsx
-// Purpose: Record, validate, and save AppSnap's global two-key shortcut.
-
 import {
   type DesktopAppSnapKeyChord,
   type DesktopAppSnapShortcut,
@@ -26,6 +23,7 @@ import { cn } from "~/lib/utils";
 import { Button } from "~/components/ui/button";
 import { Kbd, KbdGroup } from "~/components/ui/kbd";
 import { toastManager } from "~/components/ui/toast";
+import { useTranslation } from "~/i18n";
 
 type ShortcutCheckState =
   | { status: "idle"; availability: null }
@@ -34,21 +32,19 @@ type ShortcutCheckState =
 
 interface CaptureState {
   capturing: boolean;
-  /** Physical modifier codes currently held, in press order. */
   heldModifierCodes: readonly string[];
-  /** Guidance after an invalid press; capture stays active so the user can retry. */
   hint: string | null;
 }
 
 const IDLE_CAPTURE: CaptureState = { capturing: false, heldModifierCodes: [], hint: null };
 
 function heldModifiers(codes: readonly string[]): readonly DesktopAppSnapShortcutModifier[] {
-  const modifiers: DesktopAppSnapShortcutModifier[] = [];
+  const modifiers = new Set<DesktopAppSnapShortcutModifier>();
   for (const code of codes) {
     const modifier = appSnapModifierFromEventCode(code);
-    if (modifier && !modifiers.includes(modifier)) modifiers.push(modifier);
+    if (modifier) modifiers.add(modifier);
   }
-  return modifiers;
+  return [...modifiers];
 }
 
 export function AppSnapShortcutControl({
@@ -64,6 +60,8 @@ export function AppSnapShortcutControl({
   keybindings: ResolvedKeybindingsConfig;
   onSaved: (shortcut: DesktopAppSnapShortcut, state: DesktopAppSnapState) => void;
 }) {
+  const { t } = useTranslation();
+
   const [capture, setCapture] = useState<CaptureState>(IDLE_CAPTURE);
   const [candidate, setCandidate] = useState<DesktopAppSnapShortcut>(shortcut);
   const [checkState, setCheckState] = useState<ShortcutCheckState>({
@@ -71,8 +69,7 @@ export function AppSnapShortcutControl({
     availability: null,
   });
   const checkIdRef = useRef(0);
-  // Source of truth for held modifiers: consecutive keydowns can arrive before
-  // React re-renders, so the render-time capture state may lag one event behind.
+  // Consecutive keydowns can arrive before React re-renders, so the render-time capture state may lag one event behind this ref.
   const heldCodesRef = useRef<string[]>([]);
   const labels = appSnapShortcutLabels(candidate);
   const changed = !sameAppSnapShortcut(candidate, shortcut);
@@ -88,7 +85,7 @@ export function AppSnapShortcutControl({
     const conflictCommand = appSnapShortcutConflictCommand(nextCandidate, keybindings);
     if (conflictCommand) {
       const commandLabel = shortcutSheetCommandLabel(conflictCommand) ?? conflictCommand;
-      reportUnavailable(`Synara already uses this for “${commandLabel}”.`);
+      reportUnavailable(`Lattice already uses this for “${commandLabel}”.`);
       return;
     }
     const systemConflict = appSnapShortcutSystemConflict(nextCandidate);
@@ -98,7 +95,7 @@ export function AppSnapShortcutControl({
     }
     const bridge = window.desktopBridge?.appSnap;
     if (!bridge) {
-      reportUnavailable("Requires the Synara desktop app on macOS.");
+      reportUnavailable("Requires the Lattice desktop app on macOS.");
       return;
     }
     setCheckState({ status: "checking", availability: null });
@@ -182,21 +179,19 @@ export function AppSnapShortcutControl({
     const bridge = window.desktopBridge?.appSnap;
     if (!bridge) return;
     const result = await bridge.setShortcut(nextShortcut);
-    // The manager adopts every well-formed shortcut, so keep settings in sync
-    // even if availability regressed between the check and the save.
     onSaved(nextShortcut, result.state);
     if (result.availability.available) {
       toastManager.add({
         type: "success",
-        title: "AppSnap shortcut saved",
+        title: t("settings:appSnapShortcutSaved"),
         description: enabled
-          ? "The shortcut is reserved while AppSnap is enabled."
-          : "The shortcut will be reserved when you enable AppSnap.",
+          ? t("settings:theShortcutIsReservedWhileAppSnapIsEnabled")
+          : t("settings:theShortcutWillBeReservedWhenYouEnableAppSnap"),
       });
     } else if (result.availability.reason) {
       toastManager.add({
         type: "error",
-        title: "AppSnap shortcut saved, but unavailable",
+        title: t("settings:appSnapShortcutSavedButUnavailable"),
         description: result.availability.reason,
       });
     }
@@ -224,7 +219,7 @@ export function AppSnapShortcutControl({
       <div className="flex flex-wrap items-center gap-2 sm:justify-end">
         <button
           type="button"
-          aria-label="Record AppSnap shortcut"
+          aria-label={t("settings:recordAppSnapShortcut")}
           aria-pressed={capture.capturing}
           onClick={startCapture}
           onKeyDown={captureKeyDown}
@@ -234,7 +229,7 @@ export function AppSnapShortcutControl({
             "flex min-h-8 items-center gap-1.5 rounded-md border px-2 outline-none transition-colors",
             capture.capturing
               ? "border-primary bg-primary/10 ring-2 ring-primary/20"
-              : "border-[color:var(--color-border)] hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-primary/30",
+              : "border-[color:var(--color-border)] hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-[color:var(--color-border-focus)]",
           )}
         >
           {capture.capturing ? (
@@ -243,25 +238,27 @@ export function AppSnapShortcutControl({
                 {capturedModifiers.map((modifier) => (
                   <Kbd key={modifier}>{appSnapShortcutModifierLabel(modifier)}</Kbd>
                 ))}
-                <span className="text-xs text-muted-foreground">+</span>
-                <span className="animate-pulse px-0.5 text-xs text-muted-foreground">…</span>
+                <span className="text-ui leading-snug text-muted-foreground">+</span>
+                <span className="animate-pulse px-0.5 text-ui leading-snug text-muted-foreground">
+                  …
+                </span>
               </KbdGroup>
             ) : (
-              <span className="animate-pulse px-1 text-xs font-medium text-muted-foreground">
-                Press two keys…
+              <span className="animate-pulse px-1 text-ui leading-snug font-medium text-muted-foreground">
+                {t("settings:pressTwoKeys")}
               </span>
             )
           ) : (
             <KbdGroup>
               <Kbd>{labels[0]}</Kbd>
-              <span className="text-xs text-muted-foreground">+</span>
+              <span className="text-ui leading-snug text-muted-foreground">+</span>
               <Kbd>{labels[1]}</Kbd>
             </KbdGroup>
           )}
         </button>
         {changed ? (
           <Button size="xs" disabled={!canSave} onClick={() => void saveShortcut(candidate)}>
-            Save
+            {t("computer:form_save")}
           </Button>
         ) : candidate.kind !== "both-option-keys" ? (
           <Button
@@ -269,14 +266,14 @@ export function AppSnapShortcutControl({
             variant="ghost"
             onClick={() => void saveShortcut(DEFAULT_APP_SNAP_SHORTCUT)}
           >
-            Reset
+            {t("common:theme_reset")}
           </Button>
         ) : null}
       </div>
       <span
         role="status"
         className={cn(
-          "max-w-72 text-right text-[11px]",
+          "max-w-72 text-right text-ui-sm",
           checkState.availability?.available === false
             ? "text-destructive"
             : checkState.availability?.available === true

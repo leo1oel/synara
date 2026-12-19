@@ -1,9 +1,3 @@
-// FILE: localServerMonitor.ts
-// Purpose: Finds local development servers listening on localhost/private ports and
-//          stops a selected server process after re-validating it is still a dev listener.
-// Layer: Server runtime utility used by the WebSocket RPC layer.
-// Depends on: node child_process lsof/ps output and shared server contract shapes.
-
 import { execFile } from "node:child_process";
 import path from "node:path";
 
@@ -43,6 +37,7 @@ export interface ParsedLsofListener {
 export interface LocalServerProcessInfo {
   readonly ppid: number;
   readonly commandLine: string;
+  readonly rawCommandLine?: string;
 }
 
 interface DevServerCandidateInput {
@@ -77,16 +72,16 @@ const EXCLUDED_PROCESS_COMMANDS = new Set([
   "synara",
 ]);
 
-// Chromium/Electron spawns child processes (renderers, GPU, utility, plugin hosts) that can hold
-// a localhost port yet are app internals, never dev servers — e.g. Discord's RPC helper sits on
-// :6463, inside the broad dev-port range. The `--type=` flag is Chromium's own child-process
-// marker, so it's a precise signal independent of which app spawned it.
+// Chromium/Electron child processes can hold a localhost port yet are not dev servers (e.g. Discord RPC :6463); --type= marks them.
 const CHROMIUM_CHILD_ARGS_PATTERN =
   /--type=(?:renderer|gpu-process|gpu|utility|zygote|plugin|ppapi|broker|crashpad-handler)\b/i;
 
-// Electron/Chromium per-role helper executables ("Discord Helper (Renderer)", "Slack Helper
-// (GPU)") — matched by name so they're filtered even when the full arg list is unavailable.
+// Electron/Chromium per-role helper executables ("Discord Helper (Renderer)") are matched by name when args are unavailable.
 const APP_HELPER_COMMAND_PATTERN = /\bhelper\s*\((?:renderer|gpu|plugin|alerts)\)/i;
+
+// Turbo in the ancestry can make a Vitest fixture look like a dev server; match the listener itself so a real Vite child survives.
+const VITEST_LISTENER_PATTERN =
+  /(?:^vitest|\/vitest\/dist\/workers\/[^/\s]+\.js|\/\.bin\/vitest(?:\.cmd)?|\/vitest\/vitest\.mjs)(?=[\s"']|$)/i;
 
 const DEV_COMMAND_LABELS = new Map<string, string>([
   ["air", "Air"],
@@ -121,6 +116,7 @@ const DEV_ARGS_PATTERN =
 
 const pageTitleCache = new Map<string, CachedPageTitle>();
 const pageTitleInFlight = new Map<string, Promise<string | null>>();
+const pageTitleProbeArgs = new WeakMap<ServerLocalServerProcess, string>();
 
 function execFileText(command: string, args: readonly string[]): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -129,7 +125,9 @@ function execFileText(command: string, args: readonly string[]): Promise<string>
       [...args],
       { encoding: "utf8", maxBuffer: PROCESS_OUTPUT_MAX_BUFFER_BYTES },
       (error, stdout) => {
-        if (error) {
+        // lsof returns 1 for a batch when even one process has gone away or is inaccessible; keep only the cwd records it returned.
+        const partialCwds = command === "lsof" && args.includes("cwd") && error?.code === 1;
+        if (error && !partialCwds) {
           reject(error);
           return;
         }
@@ -141,7 +139,7 @@ function execFileText(command: string, args: readonly string[]): Promise<string>
 
 function parseLsofEndpoint(
   name: string,
-  protocol: ParsedLsofListener["protocol"],
+  wildcardFamily: ParsedLsofListener["family"],
 ): Pick<ParsedLsofListener, "host" | "port" | "family"> | null {
   const cleaned = name.replace(/\s+\(LISTEN\)$/i, "").trim();
   const bracketMatch = /^\[([^\]]+)\]:(\d+)$/.exec(cleaned);
@@ -168,16 +166,15 @@ function parseLsofEndpoint(
   return {
     host,
     port,
-    family: host.includes(":") ? "tcp6" : protocol === "tcp" && host === "*" ? "tcp" : "tcp4",
+    family: host === "*" ? wildcardFamily : host.includes(":") ? "tcp6" : "tcp4",
   };
 }
 
-// Parses `lsof -F pcPn` listener records into one row per listening address.
 export function parseLsofTcpListenOutput(output: string): ParsedLsofListener[] {
   const listeners: ParsedLsofListener[] = [];
   let currentPid: number | null = null;
   let currentCommand = "";
-  let currentProtocol: ParsedLsofListener["protocol"] = "tcp";
+  let wildcardFamily: ParsedLsofListener["family"] = "tcp";
 
   for (const rawLine of output.split(/\r?\n/g)) {
     const line = rawLine.trim();
@@ -191,29 +188,33 @@ export function parseLsofTcpListenOutput(output: string): ParsedLsofListener[] {
       const pid = Number(value);
       currentPid = Number.isInteger(pid) && pid > 0 ? pid : null;
       currentCommand = "";
-      currentProtocol = "tcp";
+      wildcardFamily = "tcp";
       continue;
     }
     if (field === "c") {
       currentCommand = value.trim();
       continue;
     }
-    if (field === "P") {
-      currentProtocol = "tcp";
+    if (field === "f") {
+      wildcardFamily = "tcp";
+      continue;
+    }
+    if (field === "t") {
+      wildcardFamily = value === "IPv4" ? "tcp4" : value === "IPv6" ? "tcp6" : "tcp";
       continue;
     }
     if (field !== "n" || currentPid === null) {
       continue;
     }
 
-    const endpoint = parseLsofEndpoint(value, currentProtocol);
+    const endpoint = parseLsofEndpoint(value, wildcardFamily);
     if (!endpoint) {
       continue;
     }
     listeners.push({
       pid: currentPid,
       command: currentCommand || "unknown",
-      protocol: currentProtocol,
+      protocol: "tcp",
       ...endpoint,
     });
   }
@@ -221,8 +222,6 @@ export function parseLsofTcpListenOutput(output: string): ParsedLsofListener[] {
   return listeners;
 }
 
-// Parses `lsof -d cwd -Fn` records into a pid -> working-directory map. Each
-// process appears as a `p<pid>` line followed by an `n<path>` line for its cwd.
 export function parseLsofCwdOutput(output: string): Map<number, string> {
   const cwdByPid = new Map<number, string>();
   let currentPid: number | null = null;
@@ -249,16 +248,20 @@ export function parseLsofCwdOutput(output: string): Map<number, string> {
   return cwdByPid;
 }
 
-function parseProcessInfo(output: string): Map<number, LocalServerProcessInfo> {
+export function parseProcessInfo(output: string): Map<number, LocalServerProcessInfo> {
   const rows = new Map<number, LocalServerProcessInfo>();
   for (const line of output.split(/\r?\n/g)) {
     const match = line.match(/^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/);
     if (!match) {
       continue;
     }
+    const rawCommandLine = match[3] ?? "";
     rows.set(Number(match[1]), {
       ppid: Number(match[2]),
-      commandLine: redactSensitiveProcessArgs(match[3] ?? "").slice(0, MAX_PROCESS_ARGS_CHARS),
+      commandLine: redactSensitiveProcessArgs(rawCommandLine, {
+        truncateSensitiveEnvironmentRemainder: true,
+      }).slice(0, MAX_PROCESS_ARGS_CHARS),
+      rawCommandLine,
     });
   }
   return rows;
@@ -270,15 +273,43 @@ function tokenizeCommandLine(commandLine: string): string[] {
     .filter((token) => token.length > 0);
 }
 
-function normalizeCommandName(command: string, args: string): string {
-  const firstToken = tokenizeCommandLine(args)[0] ?? command;
+function commandTokenName(token: string): string {
   return path
-    .basename(firstToken || command)
+    .basename(token)
     .replace(/\.[cm]?js$/i, "")
     .toLowerCase();
 }
 
-// Some dev tools let a generic child own the port while the parent has the useful command.
+function normalizeCommandName(command: string, args: string): string {
+  return commandTokenName(tokenizeCommandLine(args)[0] ?? command);
+}
+
+function processCommandTokens(command: string, args: string): string[] {
+  return tokenizeCommandLine(`${command} ${args}`);
+}
+
+function isExpoDevServerCommand(command: string, args: string): boolean {
+  return processCommandTokens(command, args).some((token) => {
+    const normalizedToken = token.replaceAll("\\", "/").toLowerCase();
+    return (
+      commandTokenName(token) === "expo" || normalizedToken.includes("/node_modules/@expo/cli/")
+    );
+  });
+}
+
+function isMetroDevServerCommand(command: string, args: string): boolean {
+  const tokens = processCommandTokens(command, args);
+  const tokenNames = tokens.map(commandTokenName);
+  const reactNativeIndex = tokenNames.indexOf("react-native");
+  return (
+    tokenNames.includes("metro") ||
+    tokens.some((token) =>
+      token.replaceAll("\\", "/").toLowerCase().includes("/node_modules/metro/"),
+    ) ||
+    (reactNativeIndex >= 0 && tokenNames.slice(reactNativeIndex + 1).includes("start"))
+  );
+}
+
 function processLineageCommandLines(
   pid: number,
   processInfoByPid: ReadonlyMap<number, LocalServerProcessInfo>,
@@ -297,8 +328,9 @@ function processLineageCommandLines(
     if (!processInfo) {
       break;
     }
-    if (processInfo.commandLine) {
-      commandLines.push(processInfo.commandLine);
+    const commandLine = processInfo.rawCommandLine ?? processInfo.commandLine;
+    if (commandLine) {
+      commandLines.push(commandLine);
     }
     if (processInfo.ppid <= 1) {
       break;
@@ -343,20 +375,23 @@ function devScriptNameFromArgs(args: string): string | null {
   return match?.[1] ?? null;
 }
 
-function detectDevServerKindFromText(input: DevServerCandidateInput): string | null {
+export function detectDevServerKindFromText(input: DevServerCandidateInput): string | null {
   const commandName = normalizeCommandName(input.command, input.args);
+  const text = normalizeProcessText(input.command, input.args);
+  if (isExpoDevServerCommand(input.command, input.args)) return "Expo";
+  if (isMetroDevServerCommand(input.command, input.args)) return "Metro";
+
   const directToolLabel = DEV_COMMAND_LABELS.get(commandName);
   if (directToolLabel) {
     if (commandName === "next" && !/\bnext\s+dev\b/i.test(input.args)) return null;
     return directToolLabel;
   }
-
-  const text = normalizeProcessText(input.command, input.args);
-  if (/(^|[\s/\\])vite(?:\.js|\.mjs|\.cjs)?(?:\s|$)/i.test(text)) return "Vite";
+  if (/(^|[\s/\\])vite(?:\.js|\.mjs|\.cjs)?(?:\s|$)/i.test(text)) {
+    return "Vite";
+  }
   if (/\bnext\s+dev\b/i.test(text)) return "Next.js";
   if (/\bnuxt\b/i.test(text)) return "Nuxt";
   if (/\bastro\b/i.test(text)) return "Astro";
-  if (/\bexpo\b/i.test(text)) return "Expo";
   if (/\bwebpack(?:-dev-server|\s+serve)\b/i.test(text)) return "Webpack";
   if (/\bparcel\b/i.test(text)) return "Parcel";
   if (/\buvicorn\b/i.test(text)) return "Uvicorn";
@@ -379,29 +414,6 @@ function detectDevServerKindFromText(input: DevServerCandidateInput): string | n
 
   if (DEV_ARGS_PATTERN.test(text)) return "Dev Server";
   return null;
-}
-
-export function isLikelyDevServerProcess(input: DevServerCandidateInput): boolean {
-  return !isIgnoredLocalServerProcess(input) && detectDevServerKindFromText(input) !== null;
-}
-
-function formatDisplayName(command: string, args: string): string {
-  const textKind = detectDevServerKindFromText({ command, args, ports: [] });
-  if (textKind) return textKind;
-  const text = normalizeProcessText(command, args);
-  if (/\bvite\b/.test(text)) return "Vite";
-  if (/\bnext\b/.test(text)) return "Next.js";
-  if (/\bnuxt\b/.test(text)) return "Nuxt";
-  if (/\bastro\b/.test(text)) return "Astro";
-  if (/\bexpo\b/.test(text)) return "Expo";
-  if (/\bwebpack\b/.test(text)) return "Webpack";
-  if (/\bparcel\b/.test(text)) return "Parcel";
-  if (/\buvicorn\b/.test(text)) return "Uvicorn";
-  if (/\bflask\b/.test(text)) return "Flask";
-  if (/(?:manage\.py\s+runserver)|\bdjango\b/.test(text)) return "Django";
-  if (/(?:php\s+artisan\s+serve)|\blaravel\b/.test(text)) return "Laravel";
-  if (/\brails\b/.test(text)) return "Rails";
-  return path.basename(command).replace(/\.[cm]?js$/i, "") || command;
 }
 
 function addressUrl(address: Omit<ServerLocalServerAddress, "url">): string | null {
@@ -471,7 +483,6 @@ function extractMetaContent(html: string, names: readonly string[]): string | nu
   return null;
 }
 
-// Pulls a human label from small HTML previews without depending on a DOM runtime.
 export function extractLocalServerPageTitle(html: string): string | null {
   const metaTitle = extractMetaContent(html, ["application-name", "og:title", "twitter:title"]);
   if (metaTitle) {
@@ -685,6 +696,14 @@ function pageTitleCandidateUrls(server: ServerLocalServerProcess): string[] {
   return localServerCandidateUrls(server.addresses);
 }
 
+function allowsPageTitleProbe(server: ServerLocalServerProcess): boolean {
+  const detectionArgs = pageTitleProbeArgs.get(server) ?? server.args;
+  if (server.displayName === "Expo" || isExpoDevServerCommand(server.command, detectionArgs)) {
+    return tokenizeCommandLine(detectionArgs).includes("--web");
+  }
+  return server.displayName !== "Metro" && !isMetroDevServerCommand(server.command, detectionArgs);
+}
+
 async function firstResolvedPageTitle(
   urls: readonly string[],
   fetchTitle: (url: string) => Promise<string | null>,
@@ -721,6 +740,9 @@ export async function enrichLocalServerProcessesWithPageTitles(
   fetchTitle: (url: string) => Promise<string | null> = resolvePageTitleFromUrl,
 ): Promise<ServerLocalServerProcess[]> {
   return mapWithConcurrency(servers, PAGE_TITLE_FETCH_CONCURRENCY, async (server) => {
+    if (!allowsPageTitleProbe(server)) {
+      return server;
+    }
     const pageTitle = await firstResolvedPageTitle(pageTitleCandidateUrls(server), fetchTitle);
     return pageTitle ? { ...server, pageTitle } : server;
   });
@@ -779,21 +801,29 @@ function toServerProcess(
   const command = listeners[0]?.command ?? "unknown";
   const processInfo = processInfoByPid.get(pid);
   const args = processInfo?.commandLine ?? command;
+  if (VITEST_LISTENER_PATTERN.test((processInfo?.rawCommandLine ?? args).replaceAll("\\", "/"))) {
+    return null;
+  }
   const detectionArgs = processLineageCommandLines(pid, processInfoByPid) ?? args;
-  if (!isLikelyDevServerProcess({ command, args: detectionArgs, ports })) {
+  const candidate = { command, args: detectionArgs, ports };
+  if (isIgnoredLocalServerProcess(candidate)) {
+    return null;
+  }
+  const displayName = detectDevServerKindFromText(candidate);
+  if (!displayName) {
     return null;
   }
 
   const isStoppable = isProcessSignalable(pid);
   const cwd = resolveProcessCwd(pid, processInfoByPid, cwdByPid);
-  return {
+  const server: ServerLocalServerProcess = {
     id: `${pid}:${ports.join(",")}`,
     pid,
     ...(typeof processInfo?.ppid === "number" && processInfo.ppid > 0
       ? { ppid: processInfo.ppid }
       : {}),
     command,
-    displayName: formatDisplayName(command, detectionArgs),
+    displayName,
     ...(cwd ? { cwd } : {}),
     args,
     ports,
@@ -801,11 +831,10 @@ function toServerProcess(
     isStoppable,
     ...(isStoppable ? {} : { stopDisabledReason: "Synara cannot signal this process." }),
   };
+  pageTitleProbeArgs.set(server, detectionArgs);
+  return server;
 }
 
-// Resolves the working directory for a listener, walking up the process lineage
-// when the listening pid itself has no resolvable cwd (e.g. a generic child that
-// inherited the dev tool's directory). Mirrors how command lines are resolved.
 function resolveProcessCwd(
   pid: number,
   processInfoByPid: ReadonlyMap<number, LocalServerProcessInfo>,
@@ -847,7 +876,7 @@ async function readLsofListeners(): Promise<ParsedLsofListener[]> {
   if (process.platform === "win32") {
     return [];
   }
-  const output = await execFileText("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcPn"]).catch(
+  const output = await execFileText("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcftPn"]).catch(
     () => "",
   );
   return parseLsofTcpListenOutput(output);
@@ -873,8 +902,6 @@ async function readProcessInfoBatch(
   return parseProcessInfo(output);
 }
 
-// Resolves each pid's working directory via `lsof -d cwd`. Only user-owned
-// processes are reported (which dev servers are); others are silently absent.
 async function readProcessCwdBatch(pids: readonly number[]): Promise<Map<number, string>> {
   if (pids.length === 0 || process.platform === "win32") {
     return new Map();
@@ -906,7 +933,6 @@ async function readProcessInfoWithAncestors(
   return allProcessInfo;
 }
 
-// Builds UI-ready process rows from raw listener rows; exported for focused parser tests.
 export function buildLocalServerProcesses(
   listeners: readonly ParsedLsofListener[],
   processInfoByPid: ReadonlyMap<number, LocalServerProcessInfo> = new Map(),
@@ -925,18 +951,43 @@ export function buildLocalServerProcesses(
   );
 }
 
-export async function listLocalServers(): Promise<ServerListLocalServersResult> {
+export async function scanLocalServers(options?: {
+  requireListenerCwd: boolean;
+}): Promise<ServerLocalServerProcess[]> {
   const listeners = await readLsofListeners();
   const pids = [...new Set(listeners.map((listener) => listener.pid))];
   const processInfoByPid = await readProcessInfoWithAncestors(pids);
-  // Resolve cwd across the full lineage so a generic port-holding child can fall
-  // back to its dev-tool parent's directory (cwd is inherited across fork/exec).
   const cwdByPid = await readProcessCwdBatch([...new Set([...pids, ...processInfoByPid.keys()])]);
-  const servers = buildLocalServerProcesses(listeners, processInfoByPid, cwdByPid);
-  return {
-    generatedAt: new Date().toISOString(),
-    servers: await enrichLocalServerProcessesWithPageTitles(servers),
-  };
+  if (options?.requireListenerCwd) {
+    return buildLocalServerProcesses(
+      listeners.filter(({ pid }) => cwdByPid.has(pid)),
+      processInfoByPid,
+      cwdByPid,
+    );
+  }
+  return buildLocalServerProcesses(listeners, processInfoByPid, cwdByPid);
+}
+
+let pendingList: Promise<ServerListLocalServersResult> | undefined;
+export function listLocalServers(): Promise<ServerListLocalServersResult> {
+  pendingList ??= scanLocalServers()
+    .then(async (servers) => ({
+      generatedAt: new Date().toISOString(),
+      servers: await enrichLocalServerProcessesWithPageTitles(servers),
+    }))
+    .finally(() => {
+      pendingList = undefined;
+    });
+  return pendingList;
+}
+
+export async function findLocalServerForStop(
+  input: ServerStopLocalServerInput,
+): Promise<ServerLocalServerProcess | null> {
+  const servers = await scanLocalServers();
+  return (
+    servers.find((server) => server.pid === input.pid && server.ports.includes(input.port)) ?? null
+  );
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -952,17 +1003,12 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// Revalidates the pid/port before signaling so stale UI rows cannot kill arbitrary processes.
 export async function stopLocalServer(
   input: ServerStopLocalServerInput,
   prevalidatedTarget?: ServerLocalServerProcess | null,
 ): Promise<ServerStopLocalServerResult> {
   const target =
-    prevalidatedTarget !== undefined
-      ? prevalidatedTarget
-      : (await listLocalServers()).servers.find(
-          (server) => server.pid === input.pid && server.ports.includes(input.port),
-        );
+    prevalidatedTarget !== undefined ? prevalidatedTarget : await findLocalServerForStop(input);
 
   if (!target) {
     return {

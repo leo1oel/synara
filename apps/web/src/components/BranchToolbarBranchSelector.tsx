@@ -1,13 +1,20 @@
+import { localizeGitText } from "../lib/gitLocalization";
 // Purpose: Branch/worktree picker for the chat toolbar.
 // Coordinates branch checkout/create actions and decorates rows with git metadata.
 // Depends on: git React Query helpers, native API mutations, and toolbar selection rules.
 // Note: the "Create branch" footer row uses raw <button> because it is a
 // menu-item-style affordance inside a ComboboxPopup, not a generic action.
-import type { GitBranch, GitStashInfoResult, GitStatusResult, NativeApi } from "@synara/contracts";
-import { pluralize } from "@synara/shared/text";
-import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import type {
+  GitBranch,
+  GitStashInfoResult,
+  GitStatusResult,
+  NativeApi,
+  ProjectId,
+} from "@synara/contracts";
+import { pluralize } from "~/i18n/pluralize";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ChevronDownIcon, PlusIcon } from "~/lib/icons";
+import { ChevronDownIcon, GitBranchIcon, PlusIcon, SearchIcon } from "~/lib/icons";
 import { CentralIcon } from "~/lib/central-icons";
 import {
   type CSSProperties,
@@ -25,9 +32,11 @@ import {
   gitBranchesQueryOptions,
   gitQueryKeys,
   gitStatusQueryOptions,
-  invalidateGitQueries,
+  refreshGitQueriesScoped,
 } from "../lib/gitReactQuery";
+import { cn } from "../lib/utils";
 import { readNativeApi } from "../nativeApi";
+import { useProjectEnvironmentStore } from "../projectEnvironmentStore";
 import { parsePullRequestReference } from "../pullRequestReference";
 import {
   dedupeRemoteBranchesWithLocalMatches,
@@ -35,9 +44,11 @@ import {
   EnvMode,
   resolveBranchSelectionTarget,
   resolveBranchToolbarValue,
+  resolveDefaultWorktreeBaseBranch,
   shouldSyncLocalThreadBranch,
 } from "./BranchToolbar.logic";
 import { Button } from "./ui/button";
+import { DiffStat } from "./ui/diff-stat";
 import {
   Dialog,
   DialogDescription,
@@ -64,18 +75,19 @@ import {
   EnvironmentRowBody,
   EnvironmentRowChevron,
 } from "./chat/environment/EnvironmentRow";
-import { COMPOSER_TOOLBAR_PICKER_TRIGGER_CLASS_NAME } from "./chat/composerPickerStyles";
+import {
+  COMPOSER_PICKER_MENU_SURFACE_CHROME_CLASS_NAME,
+  COMPOSER_TOOLBAR_PICKER_TRIGGER_CLASS_NAME,
+} from "./chat/composerPickerStyles";
 import { ELEVATED_HOVER_SURFACE_CLASS_NAME } from "../surfaceStyles";
 import type { ThreadWorkspacePatch } from "../types";
+import { t, useTranslation } from "~/i18n";
 
-/**
- * Where the selector is rendered. `toolbar` keeps the compact composer-footer pill;
- * `panel` makes the trigger a full-width Environment panel row and drops its menu
- * downward instead of upward.
- */
 export type BranchSelectorVariant = "toolbar" | "panel";
 
 interface BranchToolbarBranchSelectorProps {
+  /** Absent in Lattice's Changes view, which has no project and never picks a worktree base. */
+  projectId?: ProjectId;
   activeProjectCwd: string;
   activeThreadBranch: string | null;
   activeWorktreePath: string | null;
@@ -83,10 +95,13 @@ interface BranchToolbarBranchSelectorProps {
   effectiveEnvMode: EnvMode;
   envLocked: boolean;
   hasServerThread: boolean;
+  isThreadSettled: boolean;
   onSetThreadWorkspace: (patch: ThreadWorkspacePatch) => void;
   onCheckoutPullRequestRequest?: (reference: string) => void;
   onComposerFocusRequest?: () => void;
   variant?: BranchSelectorVariant;
+  /** Applies Lattice's embedded Source Control field/menu visual contract. */
+  latticeSourceControl?: boolean;
 }
 
 type StashDiscardDialogState = {
@@ -96,8 +111,8 @@ type StashDiscardDialogState = {
   loading: boolean;
 };
 
-function toBranchActionErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "An error occurred.";
+function toBranchActionErrorMessage(error: unknown, fallback: string): string {
+  return error instanceof Error ? error.message : fallback;
 }
 
 const DIRTY_WORKTREE_ERROR_PATTERN =
@@ -160,13 +175,19 @@ function isGitIndexWriteError(error: unknown): boolean {
   return GIT_INDEX_WRITE_PATTERN.test(message);
 }
 
-function formatDirtyWorktreeDescription(files: string[]): string {
+function formatDirtyWorktreeDescription(translate: typeof t, files: string[]): string {
   const basenames = files.map((file) => file.split("/").pop() ?? file);
   if (basenames.length <= 3) {
-    return `${basenames.join(", ")} ${pluralize(basenames.length, "has", "have")} uncommitted changes. Commit or stash before switching.`;
+    return translate("lattice:haveUncommittedChangesCommitOrStashBefore", {
+      files: basenames.join(", "),
+      count: basenames.length,
+    });
   }
   const remaining = basenames.length - 2;
-  return `${basenames.slice(0, 2).join(", ")} and ${remaining} other ${pluralize(remaining, "file")} have uncommitted changes. Commit or stash before switching.`;
+  return translate("lattice:andOtherFilesHaveUncommittedChangesCommit", {
+    files: basenames.slice(0, 2).join(", "),
+    count: remaining,
+  });
 }
 
 function handleCheckoutError(
@@ -176,15 +197,23 @@ function handleCheckoutError(
     branch: string;
     cwd: string;
     fallbackTitle: string;
+    translate: typeof t;
     onSuccess: () => void;
-    queryClient: QueryClient;
-    runBranchAction: (action: () => Promise<void>) => void;
+    runBranchAction: (
+      action: () => Promise<void>,
+      options?: { readonly refreshCwds?: readonly string[] },
+    ) => void;
     onRequestDiscardStash: (input: { cwd: string }) => void;
   },
 ): void {
+  const errorMessage = (error: unknown) =>
+    toBranchActionErrorMessage(error, input.translate("common:proposedPlan_unknownError"));
+  // Recovery always acts on input.cwd, which can differ from the selector's own checkout
+  // (e.g. "Stash & Switch" from a dedicated worktree back to the project root), so every
+  // retry passes it as the awaited refresh scope instead of relying on the default.
+  const retryRefreshOptions = { refreshCwds: [input.cwd] } as const;
   const retryStashAndCheckout = async (): Promise<void> => {
     await input.api.git.stashAndCheckout({ cwd: input.cwd, branch: input.branch });
-    await invalidateGitQueries(input.queryClient);
     input.onSuccess();
   };
 
@@ -193,14 +222,16 @@ function handleCheckoutError(
     if (!lockError) return;
     const lockFileLabel = lockError.lockPath
       ? lockError.lockPath.split("/").slice(-2).join("/")
-      : ".git/index.lock";
+      : t("common:gitIndexLock");
     addBranchRecoveryToast({
       type: "error",
-      title: "Git index is locked.",
-      description: `${lockFileLabel} already exists. Close any running Git operation, remove the stale lock file if none is running, then retry.`,
-      data: { copyText: toBranchActionErrorMessage(error) },
+      title: input.translate("common:gitIndexIsLocked"),
+      description: input.translate("common:alreadyExistsCloseAnyRunningGitOperationRemoveThe", {
+        value0: lockFileLabel,
+      }),
+      data: { copyText: errorMessage(error) },
       actionProps: {
-        children: "Remove lock & retry",
+        children: input.translate("lattice:removeLockRetry"),
         onClick: () => {
           input.runBranchAction(async () => {
             try {
@@ -209,7 +240,7 @@ function handleCheckoutError(
             } catch (retryError) {
               handleCheckoutError(retryError, input);
             }
-          });
+          }, retryRefreshOptions);
         },
       },
     });
@@ -218,12 +249,11 @@ function handleCheckoutError(
   const addGitIndexWriteToast = (error: unknown): void => {
     addBranchRecoveryToast({
       type: "error",
-      title: "Git index could not be written.",
-      description:
-        "Git could not update the repository index. Retry after any current Git operation finishes.",
-      data: { copyText: toBranchActionErrorMessage(error) },
+      title: input.translate("common:gitIndexCouldNotBeWritten"),
+      description: input.translate("common:gitCouldNotUpdateTheRepositoryIndexRetryAfter"),
+      data: { copyText: errorMessage(error) },
       actionProps: {
-        children: "Retry stash & switch",
+        children: input.translate("lattice:retryStashSwitch"),
         onClick: () => {
           input.runBranchAction(async () => {
             try {
@@ -231,7 +261,7 @@ function handleCheckoutError(
             } catch (retryError) {
               handleCheckoutError(retryError, input);
             }
-          });
+          }, retryRefreshOptions);
         },
       },
     });
@@ -239,14 +269,14 @@ function handleCheckoutError(
 
   const dirtyWorktree = parseDirtyWorktreeError(error);
   if (dirtyWorktree) {
-    const copyText = toBranchActionErrorMessage(error);
+    const copyText = errorMessage(error);
     addBranchRecoveryToast({
       type: "warning",
-      title: "Uncommitted changes block checkout.",
-      description: formatDirtyWorktreeDescription(dirtyWorktree.files),
+      title: t("common:uncommittedChangesBlockCheckout"),
+      description: formatDirtyWorktreeDescription(t, dirtyWorktree.files),
       data: { copyText },
       actionProps: {
-        children: "Stash & Switch",
+        children: input.translate("lattice:stashSwitch"),
         onClick: () => {
           closeActiveBranchRecoveryToast();
           input.runBranchAction(async () => {
@@ -262,16 +292,16 @@ function handleCheckoutError(
                 return;
               }
               if (isStashConflictError(stashError)) {
-                await invalidateGitQueries(input.queryClient);
                 input.onSuccess();
                 addBranchRecoveryToast({
                   type: "warning",
-                  title: "Changes saved, but not reapplied.",
-                  description:
-                    "Synara switched branches and kept your changes in a stash because they could not be restored onto this branch cleanly.",
-                  data: { copyText: toBranchActionErrorMessage(stashError) },
+                  title: input.translate("common:changesSavedButNotReapplied"),
+                  description: input.translate(
+                    "common:synaraSwitchedBranchesAndKeptYourChangesInA",
+                  ),
+                  data: { copyText: errorMessage(stashError) },
                   actionProps: {
-                    children: "Discard stash",
+                    children: input.translate("common:discardStash"),
                     className:
                       "border-destructive bg-destructive text-white shadow-destructive/24 hover:bg-destructive/90",
                     onClick: () => {
@@ -285,21 +315,22 @@ function handleCheckoutError(
               if (parseDirtyWorktreeError(stashError)) {
                 addBranchRecoveryToast({
                   type: "error",
-                  title: "Cannot switch branches.",
-                  description:
-                    "Some conflicting files are not covered by git stash, such as ignored files. Move or remove them before switching.",
-                  data: { copyText: toBranchActionErrorMessage(stashError) },
+                  title: input.translate("common:cannotSwitchBranches"),
+                  description: input.translate(
+                    "common:someConflictingFilesAreNotCoveredByGitStash",
+                  ),
+                  data: { copyText: errorMessage(stashError) },
                 });
                 return;
               }
               addBranchRecoveryToast({
                 type: "error",
-                title: "Failed to stash and switch.",
-                description: toBranchActionErrorMessage(stashError),
-                data: { copyText: toBranchActionErrorMessage(stashError) },
+                title: input.translate("common:failedToStashAndSwitch"),
+                description: errorMessage(stashError),
+                data: { copyText: errorMessage(stashError) },
               });
             }
-          });
+          }, retryRefreshOptions);
         },
       },
     });
@@ -318,10 +349,10 @@ function handleCheckoutError(
   addBranchRecoveryToast({
     type: "error",
     title: isUnresolvedIndexError(error)
-      ? "Unresolved conflicts in the repository."
+      ? t("common:unresolvedConflictsInTheRepository")
       : input.fallbackTitle,
-    description: toBranchActionErrorMessage(error),
-    data: { copyText: toBranchActionErrorMessage(error) },
+    description: errorMessage(error),
+    data: { copyText: errorMessage(error) },
   });
 }
 
@@ -329,21 +360,22 @@ function getBranchTriggerLabel(input: {
   activeWorktreePath: string | null;
   effectiveEnvMode: EnvMode;
   resolvedActiveBranch: string | null;
+  isDetachedCheckout: boolean;
 }): string {
   const { activeWorktreePath, effectiveEnvMode, resolvedActiveBranch } = input;
   if (!resolvedActiveBranch) {
-    return "Select branch";
+    return input.isDetachedCheckout ? t("common:detachedHEAD") : t("common:selectBranch");
   }
   if (effectiveEnvMode === "worktree" && !activeWorktreePath) {
-    return `From ${resolvedActiveBranch}`;
+    return t("common:from", { value0: resolvedActiveBranch });
   }
   return resolvedActiveBranch;
 }
 
 function getCreateBranchActionLabel(trimmedBranchQuery: string): string {
   return trimmedBranchQuery.length > 0
-    ? `Create and checkout "${trimmedBranchQuery}"`
-    : "Create and checkout new branch...";
+    ? t("common:createAndCheckout", { value0: trimmedBranchQuery })
+    : t("common:createAndCheckoutNewBranch");
 }
 
 function getCurrentBranchChangeSummary(
@@ -366,6 +398,7 @@ function getCurrentBranchChangeSummary(
 }
 
 export function BranchToolbarBranchSelector({
+  projectId,
   activeProjectCwd,
   activeThreadBranch,
   activeWorktreePath,
@@ -373,11 +406,14 @@ export function BranchToolbarBranchSelector({
   effectiveEnvMode,
   envLocked,
   hasServerThread,
+  isThreadSettled,
   onSetThreadWorkspace,
   onCheckoutPullRequestRequest,
   onComposerFocusRequest,
+  latticeSourceControl: latticeSourceControlProp,
   variant: variantProp,
 }: BranchToolbarBranchSelectorProps) {
+  const latticeSourceControl = latticeSourceControlProp ?? false;
   const variant = variantProp ?? "toolbar";
   const isPanel = variant === "panel";
   const queryClient = useQueryClient();
@@ -395,12 +431,27 @@ export function BranchToolbarBranchSelector({
   );
   const hasOriginRemote = branchesQuery.data?.hasOriginRemote ?? false;
   const currentGitBranch =
-    branchStatusQuery.data?.branch ?? branches.find((branch) => branch.current)?.name ?? null;
+    branchStatusQuery.data !== undefined
+      ? branchStatusQuery.data.branch
+      : (branches.find((branch) => branch.current)?.name ?? null);
+  const rememberedWorktreeBaseBranch = useProjectEnvironmentStore((state) =>
+    projectId ? state.worktreeBaseBranchByProjectId[projectId] : undefined,
+  );
+  const defaultWorktreeBaseBranch = resolveDefaultWorktreeBaseBranch({
+    rememberedBranch: rememberedWorktreeBaseBranch,
+    branches: branchesQuery.data?.branches,
+    fallbackBranch: currentGitBranch,
+  });
+  // Save the remembered base on the draft only once the branch list confirms it exists.
+  const isDefaultWorktreeBaseConfirmed =
+    rememberedWorktreeBaseBranch === undefined || branchesQuery.data !== undefined;
   const canonicalActiveBranch = resolveBranchToolbarValue({
     envMode: effectiveEnvMode,
     activeWorktreePath,
     activeThreadBranch,
     currentGitBranch,
+    defaultWorktreeBaseBranch,
+    gitStatusResolved: branchStatusQuery.data !== undefined,
   });
   const branchNames = useMemo(() => branches.map((branch) => branch.name), [branches]);
   const branchByName = useMemo(
@@ -452,6 +503,7 @@ export function BranchToolbarBranchSelector({
         activeThreadBranch,
         currentGitBranch,
         hasServerThread,
+        isThreadSettled,
         isBranchActionPending,
       })
     ) {
@@ -465,14 +517,20 @@ export function BranchToolbarBranchSelector({
     currentGitBranch,
     effectiveEnvMode,
     hasServerThread,
+    isThreadSettled,
     isBranchActionPending,
     onSetThreadWorkspace,
   ]);
 
-  const runBranchAction = (action: () => Promise<void>) => {
+  const runBranchAction = (
+    action: () => Promise<void>,
+    options?: { readonly refreshCwds?: readonly string[] },
+  ) => {
     startBranchActionTransition(async () => {
       await action().catch(() => undefined);
-      await invalidateGitQueries(queryClient).catch(() => undefined);
+      // Only the acted-on checkout gates re-enabling; other cached repos refresh in the background so a slow worktree cannot block.
+      const awaitedCwds = options?.refreshCwds ?? (branchCwd ? [branchCwd] : []);
+      await refreshGitQueriesScoped(queryClient, awaitedCwds).catch(() => undefined);
     });
   };
 
@@ -482,58 +540,66 @@ export function BranchToolbarBranchSelector({
     setIsCreateBranchDialogOpen(true);
   }, [canPrefillCreateBranch, hasExactBranchMatch, trimmedBranchQuery]);
 
-  const openStashDiscardDialog = useCallback((input: { cwd: string }) => {
-    const api = readNativeApi();
-    setStashDiscardDialog({
-      cwd: input.cwd,
-      error: api ? null : "Native API is unavailable.",
-      info: null,
-      loading: Boolean(api),
-    });
-    if (!api) return;
-    void api.git.stashInfo({ cwd: input.cwd }).then(
-      (info) => {
-        setStashDiscardDialog((current) =>
-          current?.cwd === input.cwd ? { ...current, error: null, info, loading: false } : current,
-        );
-      },
-      (error) => {
-        setStashDiscardDialog((current) =>
-          current?.cwd === input.cwd
-            ? {
-                ...current,
-                error: toBranchActionErrorMessage(error),
-                info: null,
-                loading: false,
-              }
-            : current,
-        );
-      },
-    );
-  }, []);
+  const openStashDiscardDialog = useCallback(
+    (input: { cwd: string }) => {
+      const api = readNativeApi();
+      setStashDiscardDialog({
+        cwd: input.cwd,
+        error: api ? null : t("lattice:nativeAPIIsUnavailable"),
+        info: null,
+        loading: Boolean(api),
+      });
+      if (!api) return;
+      void api.git.stashInfo({ cwd: input.cwd }).then(
+        (info) => {
+          setStashDiscardDialog((current) =>
+            current?.cwd === input.cwd
+              ? { ...current, error: null, info, loading: false }
+              : current,
+          );
+        },
+        (error) => {
+          setStashDiscardDialog((current) =>
+            current?.cwd === input.cwd
+              ? {
+                  ...current,
+                  error: toBranchActionErrorMessage(error, t("common:proposedPlan_unknownError")),
+                  info: null,
+                  loading: false,
+                }
+              : current,
+          );
+        },
+      );
+    },
+    [t],
+  );
 
-  const discardStashFromDialog = useCallback(() => {
+  const discardStashFromDialog = () => {
     const dialog = stashDiscardDialog;
     const api = readNativeApi();
     if (!dialog || !api || isDroppingStash) return;
     setIsDroppingStash(true);
-    runBranchAction(async () => {
-      try {
-        if (!dialog.info) return;
-        await api.git.stashDrop({ cwd: dialog.cwd, stashRef: dialog.info.stashRef });
-        setStashDiscardDialog(null);
-      } finally {
-        setIsDroppingStash(false);
-      }
-    });
-  }, [isDroppingStash, runBranchAction, stashDiscardDialog]);
+    runBranchAction(
+      async () => {
+        try {
+          if (!dialog.info) return;
+          await api.git.stashDrop({ cwd: dialog.cwd, stashRef: dialog.info.stashRef });
+          setStashDiscardDialog(null);
+        } finally {
+          setIsDroppingStash(false);
+        }
+      },
+      { refreshCwds: [dialog.cwd] },
+    );
+  };
 
   const selectBranch = (branch: GitBranch) => {
     const api = readNativeApi();
     if (!api || !branchCwd || isBranchActionPending) return;
 
-    // In new-worktree mode, selecting a branch sets the base branch.
-    if (isSelectingWorktreeBase) {
+    if (isSelectingWorktreeBase && projectId) {
+      useProjectEnvironmentStore.getState().setProjectWorktreeBaseBranch(projectId, branch.name);
       onSetThreadWorkspace({ branch: branch.name, worktreePath: null });
       setIsBranchMenuOpen(false);
       onComposerFocusRequest?.();
@@ -546,7 +612,6 @@ export function BranchToolbarBranchSelector({
       branch,
     });
 
-    // If the branch already lives in a worktree, point the thread there.
     if (selectionTarget.reuseExistingWorktree) {
       onSetThreadWorkspace({
         branch: branch.name,
@@ -564,45 +629,47 @@ export function BranchToolbarBranchSelector({
     setIsBranchMenuOpen(false);
     onComposerFocusRequest?.();
 
-    runBranchAction(async () => {
-      setOptimisticBranch(selectedBranchName);
-      try {
-        await api.git.checkout({ cwd: selectionTarget.checkoutCwd, branch: branch.name });
-        await invalidateGitQueries(queryClient);
-      } catch (error) {
-        handleCheckoutError(error, {
-          api,
-          branch: branch.name,
-          cwd: selectionTarget.checkoutCwd,
-          fallbackTitle: "Failed to checkout branch.",
-          onSuccess: () => {
-            setOptimisticBranch(selectedBranchName);
-            onSetThreadWorkspace({
-              branch: selectedBranchName,
-              worktreePath: selectionTarget.nextWorktreePath,
-            });
-          },
-          queryClient,
-          runBranchAction,
-          onRequestDiscardStash: openStashDiscardDialog,
-        });
-        return;
-      }
-
-      let nextBranchName = selectedBranchName;
-      if (branch.isRemote) {
-        const status = await api.git.status({ cwd: branchCwd }).catch(() => null);
-        if (status?.branch) {
-          nextBranchName = status.branch;
+    runBranchAction(
+      async () => {
+        setOptimisticBranch(selectedBranchName);
+        try {
+          await api.git.checkout({ cwd: selectionTarget.checkoutCwd, branch: branch.name });
+        } catch (error) {
+          handleCheckoutError(error, {
+            api,
+            branch: branch.name,
+            cwd: selectionTarget.checkoutCwd,
+            fallbackTitle: t("lattice:failedToCheckoutBranch"),
+            translate: t,
+            onSuccess: () => {
+              setOptimisticBranch(selectedBranchName);
+              onSetThreadWorkspace({
+                branch: selectedBranchName,
+                worktreePath: selectionTarget.nextWorktreePath,
+              });
+            },
+            runBranchAction,
+            onRequestDiscardStash: openStashDiscardDialog,
+          });
+          return;
         }
-      }
 
-      setOptimisticBranch(nextBranchName);
-      onSetThreadWorkspace({
-        branch: nextBranchName,
-        worktreePath: selectionTarget.nextWorktreePath,
-      });
-    });
+        let nextBranchName = selectedBranchName;
+        if (branch.isRemote) {
+          const status = await api.git.status({ cwd: branchCwd }).catch(() => null);
+          if (status?.branch) {
+            nextBranchName = status.branch;
+          }
+        }
+
+        setOptimisticBranch(nextBranchName);
+        onSetThreadWorkspace({
+          branch: nextBranchName,
+          worktreePath: selectionTarget.nextWorktreePath,
+        });
+      },
+      { refreshCwds: [selectionTarget.checkoutCwd] },
+    );
   };
 
   const createBranch = (rawName: string) => {
@@ -625,7 +692,8 @@ export function BranchToolbarBranchSelector({
             api,
             branch: name,
             cwd: branchCwd,
-            fallbackTitle: "Failed to checkout branch.",
+            fallbackTitle: t("lattice:failedToCheckoutBranch"),
+            translate: t,
             onSuccess: () => {
               setOptimisticBranch(name);
               onSetThreadWorkspace({
@@ -635,7 +703,6 @@ export function BranchToolbarBranchSelector({
               setBranchQuery("");
               setCreateBranchName("");
             },
-            queryClient,
             runBranchAction,
             onRequestDiscardStash: openStashDiscardDialog,
           });
@@ -644,8 +711,8 @@ export function BranchToolbarBranchSelector({
       } catch (error) {
         toastManager.add({
           type: "error",
-          title: "Failed to create branch.",
-          description: toBranchActionErrorMessage(error),
+          title: t("common:failedToCreateBranch"),
+          description: toBranchActionErrorMessage(error, t("common:proposedPlan_unknownError")),
         });
         return;
       }
@@ -665,16 +732,18 @@ export function BranchToolbarBranchSelector({
       effectiveEnvMode !== "worktree" ||
       activeWorktreePath ||
       activeThreadBranch ||
-      !currentGitBranch
+      !isDefaultWorktreeBaseConfirmed ||
+      !defaultWorktreeBaseBranch
     ) {
       return;
     }
-    onSetThreadWorkspace({ branch: currentGitBranch, worktreePath: null });
+    onSetThreadWorkspace({ branch: defaultWorktreeBaseBranch, worktreePath: null });
   }, [
     activeThreadBranch,
     activeWorktreePath,
-    currentGitBranch,
+    defaultWorktreeBaseBranch,
     effectiveEnvMode,
+    isDefaultWorktreeBaseConfirmed,
     onSetThreadWorkspace,
   ]);
 
@@ -735,11 +804,19 @@ export function BranchToolbarBranchSelector({
     shouldVirtualizeBranchList,
   ]);
 
-  const triggerLabel = getBranchTriggerLabel({
-    activeWorktreePath,
-    effectiveEnvMode,
-    resolvedActiveBranch,
-  });
+  const triggerLabel = localizeGitText(
+    t,
+    getBranchTriggerLabel({
+      activeWorktreePath,
+      effectiveEnvMode,
+      resolvedActiveBranch,
+      isDetachedCheckout:
+        branchesQuery.data?.isRepo === true &&
+        branchStatusQuery.data?.branch === null &&
+        (effectiveEnvMode !== "worktree" || activeWorktreePath !== null),
+    }),
+  );
+  const panelPickerItemClassName = isPanel ? "rounded-md px-2 py-1 text-ui sm:text-ui" : undefined;
 
   function renderPickerItem(itemValue: string, index: number, style?: CSSProperties) {
     if (checkoutPullRequestItemValue && itemValue === checkoutPullRequestItemValue) {
@@ -749,6 +826,7 @@ export function BranchToolbarBranchSelector({
           key={itemValue}
           index={index}
           value={itemValue}
+          className={panelPickerItemClassName}
           style={style}
           onClick={() => {
             if (!prReference || !onCheckoutPullRequestRequest) {
@@ -761,8 +839,8 @@ export function BranchToolbarBranchSelector({
           }}
         >
           <div className="flex min-w-0 flex-col items-start py-1">
-            <span className="truncate font-medium">Checkout Pull Request</span>
-            <span className="truncate text-muted-foreground text-xs">{prReference}</span>
+            <span className="truncate font-medium">{t("common:checkoutPullRequest")}</span>
+            <span className="truncate text-muted-foreground text-ui-xs">{prReference}</span>
           </div>
         </ComboboxItem>
       );
@@ -777,13 +855,13 @@ export function BranchToolbarBranchSelector({
       branchStatusQuery.data,
     );
     const badge = branch.current
-      ? "current"
+      ? t("common:current")
       : hasSecondaryWorktree
-        ? "worktree"
+        ? t("lattice:worktree")
         : branch.isRemote
-          ? "remote"
+          ? t("lattice:remote")
           : branch.isDefault
-            ? "default"
+            ? t("lattice:default")
             : null;
     return (
       <ComboboxItem
@@ -791,11 +869,11 @@ export function BranchToolbarBranchSelector({
         key={itemValue}
         index={index}
         value={itemValue}
-        className={
-          itemValue === resolvedActiveBranch
-            ? "bg-[var(--color-background-elevated-secondary)] text-[var(--color-text-foreground)]"
-            : undefined
-        }
+        className={cn(
+          panelPickerItemClassName,
+          itemValue === resolvedActiveBranch &&
+            "bg-[var(--color-background-elevated-secondary)] text-[var(--color-text-foreground)]",
+        )}
         style={style}
         onClick={() => selectBranch(branch)}
       >
@@ -804,21 +882,21 @@ export function BranchToolbarBranchSelector({
             <div className="flex items-center justify-between gap-2">
               <span className="truncate">{itemValue}</span>
               {badge && (
-                <span className="shrink-0 text-[10px] text-muted-foreground/45">{badge}</span>
+                <span className="shrink-0 text-ui-xs text-[var(--color-text-foreground-tertiary)]">
+                  {badge}
+                </span>
               )}
             </div>
             {currentBranchChangeSummary ? (
-              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] leading-4">
+              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-ui-sm leading-4">
                 <span className="text-muted-foreground">
-                  Uncommitted: {currentBranchChangeSummary.fileCount.toLocaleString()}{" "}
-                  {pluralize(currentBranchChangeSummary.fileCount, "file")}
+                  {t("lattice:uncommittedFiles", { count: currentBranchChangeSummary.fileCount })}
                 </span>
-                <span className="font-mono tabular-nums text-success">
-                  +{currentBranchChangeSummary.insertions.toLocaleString()}
-                </span>
-                <span className="font-mono tabular-nums text-destructive">
-                  -{currentBranchChangeSummary.deletions.toLocaleString()}
-                </span>
+                <DiffStat
+                  className="font-mono"
+                  insertions={currentBranchChangeSummary.insertions}
+                  deletions={currentBranchChangeSummary.deletions}
+                />
               </div>
             ) : null}
           </div>
@@ -842,42 +920,64 @@ export function BranchToolbarBranchSelector({
       value={resolvedActiveBranch}
     >
       <ComboboxTrigger
-        className={
+        data-lattice-source-control={latticeSourceControl || undefined}
+        className={cn(
           isPanel
             ? ENVIRONMENT_ROW_CLASS_NAME
-            : `${COMPOSER_TOOLBAR_PICKER_TRIGGER_CLASS_NAME} disabled:cursor-not-allowed disabled:opacity-50`
-        }
+            : `${COMPOSER_TOOLBAR_PICKER_TRIGGER_CLASS_NAME} min-w-0 disabled:cursor-not-allowed disabled:opacity-50`,
+          isPanel && isBranchMenuOpen && "bg-[var(--color-background-elevated-secondary)]",
+        )}
         disabled={(branchesQuery.isLoading && branches.length === 0) || isBranchActionPending}
       >
         {isPanel ? (
           <EnvironmentRowBody
-            icon={<CentralIcon name="branch" className={ENVIRONMENT_ROW_ICON_CLASS_NAME} />}
+            icon={<GitBranchIcon className={ENVIRONMENT_ROW_ICON_CLASS_NAME} />}
             label={triggerLabel}
-            trailing={<EnvironmentRowChevron />}
+            trailing={<EnvironmentRowChevron open={isBranchMenuOpen} />}
           />
         ) : (
           <>
-            <CentralIcon name="branch" className="size-3.5 shrink-0" />
-            <span className="max-w-[240px] truncate">{triggerLabel}</span>
-            <ChevronDownIcon className="size-3 opacity-60" />
+            <GitBranchIcon className="size-3.5 shrink-0" />
+            <span className="min-w-0 max-w-[240px] truncate" title={triggerLabel}>
+              {triggerLabel}
+            </span>
+            <EnvironmentRowChevron open={isBranchMenuOpen} />
           </>
         )}
       </ComboboxTrigger>
-      <ComboboxPopup align="end" side={isPanel ? "bottom" : "top"} className="w-80">
-        <div className="border-b p-1">
+      <ComboboxPopup
+        align={isPanel ? "start" : "end"}
+        side={isPanel ? "bottom" : "top"}
+        className={cn(
+          isPanel ? "w-64 min-w-0" : "w-80",
+          isPanel && COMPOSER_PICKER_MENU_SURFACE_CHROME_CLASS_NAME,
+          latticeSourceControl && "lattice-source-control-popup",
+        )}
+      >
+        <div className={cn("border-b", isPanel ? "p-1.5" : "p-1")}>
           <ComboboxInput
-            className="rounded-xl border-[color:var(--color-border)] bg-[var(--color-background-control-opaque)] shadow-none before:hidden has-focus-visible:border-[color:var(--color-border-focus)] has-focus-visible:ring-0 [&_input]:font-sans"
+            className={cn(
+              "border-border shadow-none before:hidden hover:border-foreground/25 has-focus-visible:border-foreground/25 has-focus-visible:ring-0",
+              isPanel ? "rounded-md" : "rounded-lg",
+            )}
             inputClassName="ring-0"
-            placeholder="Search branches..."
+            placeholder={t("common:searchBranches")}
             showTrigger={false}
-            size="sm"
+            size={isPanel ? "sm" : "default"}
+            startAddon={
+              <SearchIcon
+                className={cn("text-muted-foreground/70", isPanel ? "size-3" : "size-3.5")}
+                aria-hidden="true"
+              />
+            }
+            variant="soft"
             value={branchQuery}
             onChange={(event) => setBranchQuery(event.target.value)}
           />
         </div>
-        <ComboboxEmpty>No branches found.</ComboboxEmpty>
+        <ComboboxEmpty>{t("common:noBranchesFound")}</ComboboxEmpty>
 
-        <ComboboxList ref={setBranchListRef} className="max-h-56">
+        <ComboboxList ref={setBranchListRef} className={cn("max-h-56", isPanel && "max-h-48")}>
           {shouldVirtualizeBranchList ? (
             <div
               className="relative"
@@ -902,15 +1002,26 @@ export function BranchToolbarBranchSelector({
           )}
         </ComboboxList>
         {!isSelectingWorktreeBase ? (
-          <div className="border-t border-[color:var(--color-border-light)] p-1">
+          <div
+            className={cn(
+              "border-t border-[color:var(--color-border-light)]",
+              isPanel ? "p-1.5" : "p-1",
+            )}
+          >
             <button
               type="button"
-              className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-[var(--color-text-foreground)] disabled:cursor-not-allowed disabled:opacity-50 ${ELEVATED_HOVER_SURFACE_CLASS_NAME}`}
+              className={cn(
+                "flex w-full items-center gap-2 rounded-md px-2 text-left text-[var(--color-text-foreground)] outline-none focus-visible:bg-[var(--color-background-elevated-secondary)] disabled:cursor-not-allowed disabled:opacity-50",
+                isPanel ? "py-1 text-ui" : "py-1.5 text-ui",
+                ELEVATED_HOVER_SURFACE_CLASS_NAME,
+              )}
               disabled={isBranchActionPending}
               onClick={openCreateBranchDialog}
             >
               <PlusIcon className="size-3.5 shrink-0" />
-              <span className="truncate">{getCreateBranchActionLabel(trimmedBranchQuery)}</span>
+              <span className="truncate">
+                {localizeGitText(t, getCreateBranchActionLabel(trimmedBranchQuery))}
+              </span>
             </button>
           </div>
         ) : null}
@@ -926,9 +1037,11 @@ export function BranchToolbarBranchSelector({
       >
         <DialogPopup className="max-w-md">
           <DialogHeader>
-            <DialogTitle>Create Branch</DialogTitle>
+            <DialogTitle>{t("common:createBranch")}</DialogTitle>
             <DialogDescription>
-              {`Create and switch to a new branch from ${resolvedActiveBranch ?? currentGitBranch ?? "the current HEAD"}.`}
+              {t("common:createAndSwitchToANewBranchFrom", {
+                value0: resolvedActiveBranch ?? currentGitBranch ?? t("common:theCurrentHEAD"),
+              })}
             </DialogDescription>
           </DialogHeader>
           <DialogPanel className="space-y-3">
@@ -936,6 +1049,7 @@ export function BranchToolbarBranchSelector({
               className="space-y-3"
               onSubmit={(event) => {
                 event.preventDefault();
+                event.stopPropagation();
                 const nextName = createBranchName.trim();
                 if (!nextName || branchByName.has(nextName)) {
                   return;
@@ -945,19 +1059,21 @@ export function BranchToolbarBranchSelector({
               }}
             >
               <div className="space-y-1.5">
-                <label className="block font-medium text-sm" htmlFor="branch-create-name">
-                  Branch name
+                <label className="block font-medium text-ui" htmlFor="branch-create-name">
+                  {t("common:branchName")}
                 </label>
                 <Input
                   autoFocus
                   id="branch-create-name"
-                  placeholder="feature/my-change"
+                  placeholder={t("common:featureMyChange")}
                   value={createBranchName}
                   onChange={(event) => setCreateBranchName(event.target.value)}
                 />
               </div>
               {branchByName.has(createBranchName.trim()) ? (
-                <p className="text-destructive text-sm">A branch with this name already exists.</p>
+                <p className="text-destructive text-ui">
+                  {t("common:aBranchWithThisNameAlreadyExists")}
+                </p>
               ) : null}
               <DialogFooter variant="bare">
                 <Button
@@ -969,7 +1085,7 @@ export function BranchToolbarBranchSelector({
                     setCreateBranchName("");
                   }}
                 >
-                  Cancel
+                  {t("common:form_cancel")}
                 </Button>
                 <Button
                   type="submit"
@@ -979,7 +1095,7 @@ export function BranchToolbarBranchSelector({
                     branchByName.has(createBranchName.trim())
                   }
                 >
-                  Create and switch
+                  {t("common:createAndSwitch")}
                 </Button>
               </DialogFooter>
             </form>
@@ -997,53 +1113,61 @@ export function BranchToolbarBranchSelector({
       >
         <DialogPopup className="max-w-xl">
           <DialogHeader>
-            <DialogTitle>Discard saved stash?</DialogTitle>
+            <DialogTitle>{t("common:discardSavedStash")}</DialogTitle>
             <DialogDescription>
-              This will permanently drop the stash entry that preserved your uncommitted changes.
+              {t("common:thisWillPermanentlyDropTheStashEntryThatPreserved")}
             </DialogDescription>
           </DialogHeader>
           <DialogPanel className="space-y-4">
             {stashDiscardDialog?.loading ? (
-              <p className="text-muted-foreground text-sm">Loading stash details...</p>
+              <p className="text-muted-foreground text-ui">{t("common:loadingStashDetails")}</p>
             ) : stashDiscardDialog?.error ? (
-              <p className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-destructive text-sm">
+              <p className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-destructive text-ui leading-snug">
                 {stashDiscardDialog.error}
               </p>
             ) : stashDiscardDialog?.info ? (
               <>
-                <div className="grid gap-2 rounded-lg border border-[color:var(--color-border-light)] bg-[var(--color-background-elevated-secondary)] p-3 text-sm">
+                <div className="grid gap-2 rounded-lg border border-[color:var(--color-border-light)] bg-[var(--color-background-elevated-secondary)] p-3 text-ui leading-snug">
                   <div className="flex min-w-0 gap-2">
-                    <span className="w-20 shrink-0 text-muted-foreground">Branch</span>
+                    <span className="w-20 shrink-0 text-muted-foreground">
+                      {t("common:sessionStatus_branch")}
+                    </span>
                     <span className="min-w-0 truncate font-medium">
-                      {stashDiscardDialog.info.branch ?? currentGitBranch ?? "Detached HEAD"}
+                      {stashDiscardDialog.info.branch ??
+                        currentGitBranch ??
+                        t("common:detachedHEAD")}
                     </span>
                   </div>
                   <div className="flex min-w-0 gap-2">
-                    <span className="w-20 shrink-0 text-muted-foreground">Worktree</span>
-                    <span className="min-w-0 truncate font-mono text-xs">
+                    <span className="w-20 shrink-0 text-muted-foreground">
+                      {t("common:worktreeMode_worktree")}
+                    </span>
+                    <span className="min-w-0 truncate font-mono text-ui-xs">
                       {stashDiscardDialog.info.cwd}
                     </span>
                   </div>
                   <div className="flex min-w-0 gap-2">
-                    <span className="w-20 shrink-0 text-muted-foreground">Stash</span>
-                    <span className="min-w-0 truncate font-mono text-xs">
+                    <span className="w-20 shrink-0 text-muted-foreground">{t("common:stash")}</span>
+                    <span className="min-w-0 truncate font-mono text-ui-xs">
                       {stashDiscardDialog.info.stashRef}
                     </span>
                   </div>
                   <div className="flex min-w-0 gap-2">
-                    <span className="w-20 shrink-0 text-muted-foreground">Name</span>
+                    <span className="w-20 shrink-0 text-muted-foreground">
+                      {t("common:scripts_name")}
+                    </span>
                     <span className="min-w-0 truncate">{stashDiscardDialog.info.message}</span>
                   </div>
                 </div>
                 <div className="space-y-2">
-                  <p className="font-medium text-sm">
-                    Changed files ({stashDiscardDialog.info.files.length})
+                  <p className="font-medium text-ui">
+                    {t("lattice:changedFiles", { count: stashDiscardDialog.info.files.length })}
                   </p>
                   {stashDiscardDialog.info.files.length > 0 ? (
                     <ul className="max-h-48 overflow-auto rounded-lg border border-[color:var(--color-border-light)] bg-[var(--color-background-control-opaque)] py-1">
                       {stashDiscardDialog.info.files.map((file) => (
                         <li
-                          className="truncate px-3 py-1 font-mono text-muted-foreground text-xs"
+                          className="truncate px-3 py-1 font-mono text-muted-foreground text-ui leading-snug"
                           key={file}
                           title={file}
                         >
@@ -1052,8 +1176,8 @@ export function BranchToolbarBranchSelector({
                       ))}
                     </ul>
                   ) : (
-                    <p className="rounded-lg border border-[color:var(--color-border-light)] px-3 py-2 text-muted-foreground text-sm">
-                      Git did not report changed file names for this stash.
+                    <p className="rounded-lg border border-[color:var(--color-border-light)] px-3 py-2 text-muted-foreground text-ui">
+                      {t("common:gitDidNotReportChangedFileNamesForThis")}
                     </p>
                   )}
                 </div>
@@ -1069,7 +1193,7 @@ export function BranchToolbarBranchSelector({
                 setIsDroppingStash(false);
               }}
             >
-              Keep stash
+              {t("common:keepStash")}
             </Button>
             <Button
               variant="destructive"
@@ -1077,7 +1201,7 @@ export function BranchToolbarBranchSelector({
               disabled={!stashDiscardDialog?.info || isDroppingStash}
               onClick={discardStashFromDialog}
             >
-              {isDroppingStash ? "Discarding..." : "Discard stash"}
+              {isDroppingStash ? t("common:discarding") : t("common:discardStash")}
             </Button>
           </DialogFooter>
         </DialogPopup>

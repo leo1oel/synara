@@ -1,16 +1,25 @@
-// FILE: composerDraftStore.ts
-// Purpose: Public Zustand facade for composer drafts, model choices, attachments, and persistence.
-// Exports: Stable composer draft API, hooks, and promotion helpers.
+import { executionStorage } from "./lib/hosts/executionStorage";
 
-import { type ModelSelection, type ProviderKind, type ThreadId } from "@synara/contracts";
+import {
+  type ModelSelection,
+  type ProviderInstanceId,
+  type ProviderKind,
+  type RuntimeMode,
+  type ThreadId,
+} from "@synara/contracts";
+import { useMemo } from "react";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { useShallow } from "zustand/react/shallow";
 
 import { createComposerDraftStoreState } from "./composerDraftActions";
 import {
   COMPOSER_DRAFT_STORAGE_KEY,
   COMPOSER_DRAFT_STORAGE_VERSION,
+  composerThreadDraftIsPending,
+  composerThreadDraftPreviewText,
   selectComposerThreadDraft,
+  selectThreadIdsWithPendingDraft,
   type ComposerDraftStoreState,
   type ComposerThreadDraftState,
 } from "./composerDraftDomain";
@@ -31,13 +40,17 @@ import {
   flushStorageBeforePageHide,
   type StateStorage,
 } from "./lib/storage";
+import { DEFAULT_RUNTIME_MODE } from "./types";
 
 export {
   findSupersededComposerImageBlobAttachments,
   isComposerImageBlobReferenced,
+  stageQueuedComposerImageBlobs,
 } from "./composerDraftAttachments";
 export {
   captureComposerPromptHistorySavedDraft,
+  composerThreadDraftIsPending,
+  queuedComposerTurnHasPendingImages,
   COMPOSER_DRAFT_STORAGE_KEY,
   COMPOSER_DRAFT_STORAGE_VERSION,
   PersistedComposerImageAttachment,
@@ -48,6 +61,7 @@ export type {
   ComposerDraftStoreState,
   ComposerFileAttachment,
   ComposerImageAttachment,
+  ComposerDraftContent,
   ComposerPromptHistorySavedDraft,
   ComposerThreadDraftState,
   DraftThreadEnvMode,
@@ -56,10 +70,12 @@ export type {
   QueuedComposerPlanFollowUp,
   QueuedComposerTurn,
   RestoredComposerSourceProposedPlan,
+  SharedNewThreadDefaults,
 } from "./composerDraftDomain";
 export type { BrowserAnnotationDraft } from "./lib/browserAnnotations";
 export {
   deriveEffectiveComposerModelState,
+  providerInstanceModelSelectionKey,
   resolvePreferredComposerModelSelection,
 } from "./composerDraftModels";
 export type { EffectiveComposerModelState } from "./composerDraftModels";
@@ -67,7 +83,7 @@ export { partializeComposerDraftStoreState } from "./composerDraftPersistence";
 
 const COMPOSER_PERSIST_DEBOUNCE_MS = 300;
 const composerBaseStorage: StateStorage =
-  typeof localStorage !== "undefined" ? localStorage : createMemoryStorage();
+  typeof localStorage !== "undefined" ? executionStorage : createMemoryStorage();
 const composerPersistStorage = createDeferredPersistStorage<
   ComposerDraftStoreState,
   PersistedComposerDraftStoreState
@@ -77,9 +93,10 @@ const composerPersistStorage = createDeferredPersistStorage<
   debounceMs: COMPOSER_PERSIST_DEBOUNCE_MS,
 });
 
-// Flush pending composer draft writes before the page goes away so at most one
-// debounce window of changes can be lost.
-flushStorageBeforePageHide(() => composerPersistStorage.flush());
+export function flushComposerDraftStorage(): void {
+  composerPersistStorage.flush();
+}
+flushStorageBeforePageHide(flushComposerDraftStorage);
 
 export const useComposerDraftStore = create<ComposerDraftStoreState>()(
   persist(
@@ -87,8 +104,6 @@ export const useComposerDraftStore = create<ComposerDraftStoreState>()(
     {
       name: COMPOSER_DRAFT_STORAGE_KEY,
       version: COMPOSER_DRAFT_STORAGE_VERSION,
-      // Partialization is owned by deferred storage so serialization does not run
-      // on each keystroke and instead happens once per 300ms flush window.
       storage: composerPersistStorage,
       migrate: migratePersistedComposerDraftStoreState,
       merge: (persistedState, currentState) => {
@@ -107,40 +122,66 @@ export const useComposerDraftStore = create<ComposerDraftStoreState>()(
           projectDraftThreadIdByProjectId: normalizedPersisted.projectDraftThreadIdByProjectId,
           stickyModelSelectionByProvider: normalizedPersisted.stickyModelSelectionByProvider ?? {},
           stickyActiveProvider: normalizedPersisted.stickyActiveProvider ?? null,
+          stickyRuntimeMode: normalizedPersisted.stickyRuntimeMode ?? null,
         };
       },
     },
   ),
 );
 
+export function resolveNewThreadRuntimeMode(): RuntimeMode {
+  return useComposerDraftStore.getState().stickyRuntimeMode ?? DEFAULT_RUNTIME_MODE;
+}
+
 export function useComposerThreadDraft(threadId: ThreadId): ComposerThreadDraftState {
   return useComposerDraftStore((state) => selectComposerThreadDraft(state, threadId));
+}
+
+export function useThreadHasPendingDraft(threadId: ThreadId): boolean {
+  return useComposerDraftStore((state) => {
+    const draft = state.draftsByThreadId[threadId];
+    return draft !== undefined && composerThreadDraftIsPending(draft);
+  });
+}
+
+export function useThreadDraftPreviewText(threadId: ThreadId): string | null {
+  return useComposerDraftStore((state) =>
+    composerThreadDraftPreviewText(state.draftsByThreadId[threadId]),
+  );
+}
+
+export function useThreadIdsWithPendingDraft(): ReadonlySet<ThreadId> {
+  const threadIds = useComposerDraftStore(useShallow(selectThreadIdsWithPendingDraft));
+  return useMemo(() => new Set(threadIds), [threadIds]);
 }
 
 export function useEffectiveComposerModelState(input: {
   threadId: ThreadId;
   selectedProvider: ProviderKind;
+  selectedProviderInstanceId?: ProviderInstanceId | null | undefined;
   threadModelSelection: ModelSelection | null | undefined;
   projectModelSelection: ModelSelection | null | undefined;
   customModelsByProvider: Record<ProviderKind, readonly string[]>;
   availableModelOptionsByProvider?: Partial<
     Record<ProviderKind, ReadonlyArray<{ slug: string; name: string }>>
   >;
+  claudeCliVersion?: string | null | undefined;
 }): EffectiveComposerModelState {
   const draft = useComposerThreadDraft(input.threadId);
   return deriveEffectiveComposerModelState({
     draft,
     selectedProvider: input.selectedProvider,
+    selectedProviderInstanceId: input.selectedProviderInstanceId,
     threadModelSelection: input.threadModelSelection,
     projectModelSelection: input.projectModelSelection,
     customModelsByProvider: input.customModelsByProvider,
     ...(input.availableModelOptionsByProvider !== undefined
       ? { availableModelOptionsByProvider: input.availableModelOptionsByProvider }
       : {}),
+    claudeCliVersion: input.claudeCliVersion,
   });
 }
 
-// Mark drafts as promoted first; route/composer cleanup happens after the server thread starts.
 export function markPromotedDraftThreads(serverThreadIds: ReadonlySet<ThreadId>): void {
   const store = useComposerDraftStore.getState();
   const draftThreadIds = Object.keys(store.draftThreadsByThreadId) as ThreadId[];

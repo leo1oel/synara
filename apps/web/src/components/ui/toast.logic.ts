@@ -1,11 +1,57 @@
+export const DEFAULT_TOAST_TIMEOUT_MS = 10_000;
+
+export type ToastCopyItem = {
+  readonly label: string;
+  readonly text: string;
+};
+
+export function shouldUseCompactToast(toast: {
+  readonly description?: unknown;
+  readonly actionProps?: unknown;
+  readonly data?:
+    | {
+        readonly compactContextual?: boolean;
+        readonly copyItems?: ReadonlyArray<unknown>;
+        readonly copyText?: string;
+        readonly diagnosticId?: string;
+        readonly secondaryActionProps?: unknown;
+      }
+    | undefined;
+}): boolean {
+  if (toast.data?.compactContextual) {
+    return true;
+  }
+  return (
+    !toast.description &&
+    !toast.data?.copyText &&
+    !toast.data?.diagnosticId &&
+    !toast.data?.copyItems?.length &&
+    !toast.actionProps &&
+    !toast.data?.secondaryActionProps
+  );
+}
+
 export function shouldHideCollapsedToastContent(
   visibleToastIndex: number,
   visibleToastCount: number,
 ): boolean {
-  // Keep the front-most toast readable even if Base UI marks it as "behind"
-  // due to toasts hidden by thread filtering.
+  // Keep the front-most toast readable even if Base UI marks it behind because thread filtering hid other toasts.
   if (visibleToastCount <= 1) return false;
   return visibleToastIndex > 0;
+}
+
+export function shouldRunVisibleToastAutoDismiss({
+  paused,
+  documentVisible,
+  windowFocused,
+  toastFocused,
+}: {
+  paused: boolean;
+  documentVisible: boolean;
+  windowFocused: boolean;
+  toastFocused: boolean;
+}): boolean {
+  return !paused && documentVisible && windowFocused && !toastFocused;
 }
 
 type ToastWithHeight = {

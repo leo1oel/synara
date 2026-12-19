@@ -1,0 +1,227 @@
+import type {
+  ModelSelection,
+  NewThreadDefaults,
+  ProviderInstanceId,
+  ServerSettingsPatch,
+} from "@synara/contracts";
+import * as Equal from "effect/Equal";
+
+import type { ComposerDraftStoreState, SharedNewThreadDefaults } from "../composerDraftStore";
+
+export type NewThreadDefaultsPatch = NonNullable<ServerSettingsPatch["newThreadDefaults"]>;
+
+export type NewThreadDefaultsField = `selection:${string}` | "activeProvider" | "runtimeMode";
+
+const WRITE_DEBOUNCE_MS = 300;
+
+function selectionField(instanceId: string): NewThreadDefaultsField {
+  return `selection:${instanceId}`;
+}
+
+function readLocalDefaults(state: ComposerDraftStoreState): SharedNewThreadDefaults {
+  return {
+    modelSelectionByProvider: state.stickyModelSelectionByProvider,
+    activeProvider: state.stickyActiveProvider,
+    runtimeMode: state.stickyRuntimeMode,
+  };
+}
+
+export function newThreadDefaultsToMigrate(
+  server: SharedNewThreadDefaults,
+  local: SharedNewThreadDefaults,
+): NewThreadDefaultsField[] {
+  const empty: SharedNewThreadDefaults = {
+    modelSelectionByProvider: {},
+    activeProvider: null,
+    runtimeMode: null,
+  };
+  const serverHasModel =
+    Object.keys(server.modelSelectionByProvider).length > 0 || server.activeProvider !== null;
+  return changedNewThreadDefaultsFields(empty, local).filter((field) =>
+    field === "runtimeMode" ? server.runtimeMode === null : !serverHasModel,
+  );
+}
+
+export function changedNewThreadDefaultsFields(
+  previous: SharedNewThreadDefaults,
+  next: SharedNewThreadDefaults,
+): NewThreadDefaultsField[] {
+  const fields: NewThreadDefaultsField[] = [];
+  const instanceIds = new Set([
+    ...Object.keys(previous.modelSelectionByProvider),
+    ...Object.keys(next.modelSelectionByProvider),
+  ]) as Set<ProviderInstanceId>;
+  for (const instanceId of instanceIds) {
+    if (
+      !Equal.equals(
+        previous.modelSelectionByProvider[instanceId],
+        next.modelSelectionByProvider[instanceId],
+      )
+    ) {
+      fields.push(selectionField(instanceId));
+    }
+  }
+  if (previous.activeProvider !== next.activeProvider) fields.push("activeProvider");
+  if (previous.runtimeMode !== next.runtimeMode) fields.push("runtimeMode");
+  return fields;
+}
+
+export function newThreadDefaultsPatch(
+  local: SharedNewThreadDefaults,
+  fields: Iterable<NewThreadDefaultsField>,
+): NewThreadDefaultsPatch {
+  const modelSelectionByProvider: Record<ProviderInstanceId, ModelSelection> = {};
+  let activeProvider: ProviderInstanceId | null | undefined;
+  let runtimeMode: SharedNewThreadDefaults["runtimeMode"] | undefined;
+  for (const field of fields) {
+    if (field === "activeProvider") {
+      activeProvider = local.activeProvider;
+    } else if (field === "runtimeMode") {
+      runtimeMode = local.runtimeMode;
+    } else {
+      const instanceId = field.slice("selection:".length) as ProviderInstanceId;
+      const selection = local.modelSelectionByProvider[instanceId];
+      if (selection) modelSelectionByProvider[instanceId] = selection;
+    }
+  }
+  return {
+    ...(Object.keys(modelSelectionByProvider).length > 0 ? { modelSelectionByProvider } : {}),
+    ...(activeProvider !== undefined ? { activeProvider } : {}),
+    ...(runtimeMode !== undefined ? { runtimeMode } : {}),
+  };
+}
+
+export function mergeNewThreadDefaults(
+  server: SharedNewThreadDefaults,
+  local: SharedNewThreadDefaults,
+  localFields: ReadonlySet<NewThreadDefaultsField>,
+): SharedNewThreadDefaults {
+  const modelSelectionByProvider = { ...server.modelSelectionByProvider };
+  for (const field of localFields) {
+    if (!field.startsWith("selection:")) continue;
+    const instanceId = field.slice("selection:".length) as ProviderInstanceId;
+    const selection = local.modelSelectionByProvider[instanceId];
+    if (selection) modelSelectionByProvider[instanceId] = selection;
+  }
+  return {
+    modelSelectionByProvider,
+    activeProvider: localFields.has("activeProvider")
+      ? local.activeProvider
+      : server.activeProvider,
+    runtimeMode: localFields.has("runtimeMode") ? local.runtimeMode : server.runtimeMode,
+  };
+}
+
+export interface NewThreadDefaultsSync {
+  receive: (server: NewThreadDefaults) => void;
+  dispose: () => void;
+}
+
+interface NewThreadDefaultsStore {
+  getState: () => ComposerDraftStoreState;
+  subscribe: (
+    listener: (state: ComposerDraftStoreState, previous: ComposerDraftStoreState) => void,
+  ) => () => void;
+}
+
+export function createNewThreadDefaultsSync(input: {
+  store: NewThreadDefaultsStore;
+  write: (patch: NewThreadDefaultsPatch) => Promise<NewThreadDefaults | undefined>;
+}): NewThreadDefaultsSync {
+  let server: SharedNewThreadDefaults | null = null;
+  let disposed = false;
+  let adoptingServer = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let writeGeneration = 0;
+  const dirty = new Set<NewThreadDefaultsField>();
+  // Only the latest write's answer releases a field that another write is still carrying.
+  const writing = new Map<NewThreadDefaultsField, number>();
+
+  const adopt = (defaults: SharedNewThreadDefaults) => {
+    const next = mergeNewThreadDefaults(
+      defaults,
+      readLocalDefaults(input.store.getState()),
+      new Set([...dirty, ...writing.keys()]),
+    );
+    adoptingServer = true;
+    try {
+      input.store.getState().applySharedNewThreadDefaults(next);
+    } finally {
+      adoptingServer = false;
+    }
+  };
+
+  const flush = () => {
+    timer = null;
+    if (disposed || dirty.size === 0) return;
+    const fields = [...dirty];
+    dirty.clear();
+    const generation = ++writeGeneration;
+    for (const field of fields) writing.set(field, generation);
+    const patch = newThreadDefaultsPatch(readLocalDefaults(input.store.getState()), fields);
+    const settle = () => {
+      const owned = fields.filter((field) => writing.get(field) === generation);
+      for (const field of owned) writing.delete(field);
+      return new Set(owned);
+    };
+    input.write(patch).then(
+      (reply) => {
+        const owned = settle();
+        if (disposed || server === null) return;
+        // An answer can trail a push the server sent after it, so it only speaks for the fields this write still owns.
+        if (reply) server = mergeNewThreadDefaults(server, reply, owned);
+        adopt(server);
+      },
+      () => {
+        settle();
+        if (!disposed && server) adopt(server);
+      },
+    );
+  };
+
+  const schedule = () => {
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(flush, WRITE_DEBOUNCE_MS);
+  };
+
+  const unsubscribe = input.store.subscribe((state, previous) => {
+    if (adoptingServer || server === null || disposed) return;
+    if (
+      state.stickyModelSelectionByProvider === previous.stickyModelSelectionByProvider &&
+      state.stickyActiveProvider === previous.stickyActiveProvider &&
+      state.stickyRuntimeMode === previous.stickyRuntimeMode
+    ) {
+      return;
+    }
+    const fields = changedNewThreadDefaultsFields(
+      readLocalDefaults(previous),
+      readLocalDefaults(state),
+    );
+    if (fields.length === 0) return;
+    for (const field of fields) dirty.add(field);
+    schedule();
+  });
+
+  return {
+    receive(next) {
+      if (disposed) return;
+      const isFirstRead = server === null;
+      server = next;
+      if (isFirstRead) {
+        const migrated = newThreadDefaultsToMigrate(
+          next,
+          readLocalDefaults(input.store.getState()),
+        );
+        for (const field of migrated) dirty.add(field);
+        if (migrated.length > 0) schedule();
+      }
+      adopt(next);
+    },
+    dispose() {
+      disposed = true;
+      unsubscribe();
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+    },
+  };
+}

@@ -1,12 +1,12 @@
-// FILE: Sidebar.uiState.ts
-// Purpose: Persists sidebar-only UI preferences plus the last chat route for restore flows.
-// Layer: Browser storage helper
-// Exports: sidebar UI state read/write helpers.
+import { executionStorage } from "../lib/hosts/executionStorage";
 
 import { normalizeWorkspaceRootForComparison } from "@synara/shared/threadWorkspace";
 import type { LastThreadRoute } from "../chatRouteRestore";
+import type { ActivityGroupMode, ActivityScopeSelection } from "./SidebarActivityView.logic";
 
 const SIDEBAR_UI_STATE_STORAGE_KEY = "synara:sidebar-ui:v1";
+
+const sameTabWriteListeners = new Set<() => void>();
 
 export type SidebarUiState = {
   chatSectionExpanded: boolean;
@@ -14,8 +14,9 @@ export type SidebarUiState = {
   projectThreadListExtraPagesByCwd: Record<string, number>;
   dismissedThreadStatusKeyByThreadId: Record<string, string>;
   lastThreadRoute: LastThreadRoute | null;
-  /** Swaps the Projects surface for the flat task-feed Activity view. */
   activityViewEnabled: boolean;
+  activityScope: ActivityScopeSelection;
+  activityGroupMode: ActivityGroupMode;
 };
 
 const DEFAULT_SIDEBAR_UI_STATE: SidebarUiState = {
@@ -25,10 +26,11 @@ const DEFAULT_SIDEBAR_UI_STATE: SidebarUiState = {
   dismissedThreadStatusKeyByThreadId: {},
   lastThreadRoute: null,
   activityViewEnabled: false,
+  activityScope: null,
+  activityGroupMode: "time",
 };
 
-// Persisted paging is a request, not a promise: render-time clamping trims it to the real
-// thread count, so the cap here only guards against absurd/corrupted stored values.
+// Persisted paging is a request, clamped at render time; this cap only guards against corrupted stored values.
 const MAX_PERSISTED_THREAD_LIST_EXTRA_PAGES = 1000;
 
 export function normalizeSidebarProjectThreadListCwd(cwd: string): string {
@@ -40,6 +42,10 @@ function sanitizeThreadListExtraPages(value: unknown): number {
     return 0;
   }
   return Math.min(Math.max(0, Math.floor(value)), MAX_PERSISTED_THREAD_LIST_EXTRA_PAGES);
+}
+
+function sanitizeActivityScope(value: unknown): ActivityScopeSelection {
+  return typeof value === "string" && value.length > 0 ? (value as ActivityScopeSelection) : null;
 }
 
 function sanitizeProjectThreadListExtraPagesByCwd(
@@ -55,7 +61,6 @@ function sanitizeProjectThreadListExtraPagesByCwd(
     if (normalizedCwd.length === 0 || extraPages <= 0) {
       continue;
     }
-    // Duplicate cwds that normalize to the same key keep the deepest paging.
     extraPagesByCwd[normalizedCwd] = Math.max(extraPagesByCwd[normalizedCwd] ?? 0, extraPages);
   }
   return extraPagesByCwd;
@@ -67,7 +72,7 @@ export function readSidebarUiState(): SidebarUiState {
   }
 
   try {
-    const raw = window.localStorage.getItem(SIDEBAR_UI_STATE_STORAGE_KEY);
+    const raw = executionStorage.getItem(SIDEBAR_UI_STATE_STORAGE_KEY);
     if (!raw) {
       return DEFAULT_SIDEBAR_UI_STATE;
     }
@@ -76,7 +81,6 @@ export function readSidebarUiState(): SidebarUiState {
       chatSectionExpanded?: boolean;
       chatThreadListExtraPages?: number;
       projectThreadListExtraPagesByCwd?: Record<string, unknown>;
-      /** Legacy (pre-paging) all-or-nothing "Show more" flags, migrated to one extra page. */
       chatThreadListExpanded?: boolean;
       expandedProjectThreadListCwds?: string[];
       dismissedThreadStatusKeyByThreadId?: Record<string, string>;
@@ -85,6 +89,8 @@ export function readSidebarUiState(): SidebarUiState {
         splitViewId?: unknown;
       } | null;
       activityViewEnabled?: boolean;
+      activityScope?: unknown;
+      activityGroupMode?: unknown;
     };
 
     const lastThreadRoute =
@@ -103,7 +109,6 @@ export function readSidebarUiState(): SidebarUiState {
     const projectThreadListExtraPagesByCwd = sanitizeProjectThreadListExtraPagesByCwd(
       parsed.projectThreadListExtraPagesByCwd,
     );
-    // Legacy state expanded whole lists at once; the closest paged equivalent is one extra page.
     for (const legacyCwd of parsed.expandedProjectThreadListCwds ?? []) {
       if (typeof legacyCwd !== "string") {
         continue;
@@ -133,18 +138,15 @@ export function readSidebarUiState(): SidebarUiState {
       ),
       lastThreadRoute,
       activityViewEnabled: parsed.activityViewEnabled === true,
+      activityScope: sanitizeActivityScope(parsed.activityScope),
+      activityGroupMode: parsed.activityGroupMode === "project" ? "project" : "time",
     };
   } catch {
     return DEFAULT_SIDEBAR_UI_STATE;
   }
 }
 
-/**
- * Notifies when another tab rewrites the persisted sidebar UI state. Every tab
- * persists this key wholesale from its in-memory state, so without adopting
- * external writes a two-tab session silently fights over fields like the
- * Activity view toggle (last writer wins and the toggle feels "stuck").
- */
+/** Every tab persists this key wholesale, so without adopting external writes two tabs fight over fields like the Activity toggle. */
 export function subscribeSidebarUiState(listener: (state: SidebarUiState) => void): () => void {
   if (typeof window === "undefined") {
     return () => {};
@@ -157,13 +159,49 @@ export function subscribeSidebarUiState(listener: (state: SidebarUiState) => voi
   return () => window.removeEventListener("storage", handleStorage);
 }
 
+let snapshotRaw: string | null | undefined;
+let snapshot: SidebarUiState = DEFAULT_SIDEBAR_UI_STATE;
+
+/** Parsed again only when the stored text changed, so it keeps one reference between writes as useSyncExternalStore requires. */
+export function readSidebarUiStateSnapshot(): SidebarUiState {
+  if (typeof window === "undefined") {
+    return DEFAULT_SIDEBAR_UI_STATE;
+  }
+  let raw: string | null = null;
+  try {
+    raw = window.localStorage.getItem(SIDEBAR_UI_STATE_STORAGE_KEY);
+  } catch {
+    raw = null;
+  }
+  if (raw !== snapshotRaw) {
+    snapshotRaw = raw;
+    snapshot = readSidebarUiState();
+  }
+  return snapshot;
+}
+
+export function subscribeSidebarUiStateWrites(listener: () => void): () => void {
+  if (typeof window === "undefined") {
+    return () => {};
+  }
+  const handleStorage = (event: StorageEvent) => {
+    if (event.key === SIDEBAR_UI_STATE_STORAGE_KEY) listener();
+  };
+  sameTabWriteListeners.add(listener);
+  window.addEventListener("storage", handleStorage);
+  return () => {
+    sameTabWriteListeners.delete(listener);
+    window.removeEventListener("storage", handleStorage);
+  };
+}
+
 export function persistSidebarUiState(input: SidebarUiState): void {
   if (typeof window === "undefined") {
     return;
   }
 
   try {
-    window.localStorage.setItem(
+    executionStorage.setItem(
       SIDEBAR_UI_STATE_STORAGE_KEY,
       JSON.stringify({
         chatSectionExpanded: input.chatSectionExpanded,
@@ -185,9 +223,12 @@ export function persistSidebarUiState(input: SidebarUiState): void {
             }
           : null,
         activityViewEnabled: input.activityViewEnabled,
+        activityScope: sanitizeActivityScope(input.activityScope),
+        activityGroupMode: input.activityGroupMode === "project" ? "project" : "time",
       }),
     );
   } catch {
-    // Ignore storage errors so sidebar rendering keeps working when persistence is unavailable.
+    return;
   }
+  for (const listener of sameTabWriteListeners) listener();
 }

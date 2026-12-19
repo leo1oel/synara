@@ -53,7 +53,7 @@ function renderTranscriptPaneMarkup(
 }
 
 describe("ChatTranscriptPane", () => {
-  it("renders agent activity detail in place of the message timeline", () => {
+  it("renders agent activity detail over the message timeline, which stays mounted", () => {
     const markup = renderTranscriptPaneMarkup({
       agentActivityDetail: {
         id: "agent-task-1",
@@ -85,15 +85,26 @@ describe("ChatTranscriptPane", () => {
     expect(markup).toContain("Back");
     expect(markup).toContain("Checked the sidebar issue.");
     expect(markup).not.toContain("Scroll to bottom");
+    expect(markup).toContain('aria-hidden="true" inert=""');
+    expect(markup).not.toContain('inert=""><div data-agent-activity-detail');
   });
-
-  it("centers the scroll button inside the inset chat column", () => {
+  it("leaves the message timeline interactive when no agent detail is open", () => {
+    expect(renderTranscriptPaneMarkup({})).not.toContain("inert");
+  });
+  it("makes the pane inert, not aria-hidden, behind the terminal workspace tab", () => {
+    const markup = renderTranscriptPaneMarkup({ terminalWorkspaceTerminalTabActive: true });
+    expect(markup).toMatch(/^<div data-chat-transcript-pane="true" inert=""/);
+    expect(markup).not.toMatch(/^<div[^>]*aria-hidden/);
+  });
+  it("renders a stored thread error in flow above the transcript, never as an overlay", () => {
     const markup = renderTranscriptPaneMarkup({
-      contentInsetRightPx: 360,
-      scrollButtonVisible: true,
+      threadError: "Provider adapter request failed (grok): connect ETIMEDOUT",
+      onDismissThreadError: () => {},
     });
 
-    expect(markup).toContain('style="padding-right:360px"');
-    expect(markup).toContain("Scroll to bottom");
+    expect(markup).toContain("Provider adapter request failed (grok): connect ETIMEDOUT");
+    expect(markup).toContain('role="alert"');
+    expect(markup).not.toContain("pointer-events-none absolute inset-x-0 top-2");
+    expect(markup).not.toContain("Unblock thread");
   });
 });

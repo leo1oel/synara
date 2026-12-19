@@ -1,0 +1,44 @@
+import {
+  BotIcon,
+  BrainIcon,
+  BugIcon,
+  CanvasIcon,
+  ClockIcon,
+  ComputerUseIcon,
+  EraserIcon,
+  FastModeIcon,
+  GitForkIcon,
+  GoalIcon,
+  InfoIcon,
+  ListTodoIcon,
+  type LucideIcon,
+  McpIcon,
+  MessageCircleIcon,
+  Minimize2,
+  TemporaryThreadIcon,
+} from "./icons";
+
+export const SLASH_COMMAND_ICONS: Record<string, LucideIcon> = {
+  clear: EraserIcon,
+  compact: Minimize2,
+  model: BrainIcon,
+  fast: FastModeIcon,
+  plan: ListTodoIcon,
+  debug: BugIcon,
+  default: MessageCircleIcon,
+  review: BugIcon,
+  fork: GitForkIcon,
+  side: TemporaryThreadIcon,
+  status: InfoIcon,
+  subagents: BotIcon,
+  feedback: BugIcon,
+  automation: ClockIcon,
+  design: CanvasIcon,
+  goal: GoalIcon,
+  "computer-use": ComputerUseIcon,
+  mcp: McpIcon,
+};
+
+export function slashCommandIcon(command: string, fallback: LucideIcon): LucideIcon {
+  return SLASH_COMMAND_ICONS[command] ?? fallback;
+}

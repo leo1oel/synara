@@ -28,6 +28,7 @@ const REVERT_IN_PROGRESS_ERROR =
 function makeReadModel(input: {
   readonly session?: OrchestrationSession | null;
   readonly latestTurn?: OrchestrationLatestTurn | null;
+  readonly messages?: OrchestrationReadModel["threads"][number]["messages"];
 }): OrchestrationReadModel {
   return {
     snapshotSequence: 1,
@@ -51,7 +52,7 @@ function makeReadModel(input: {
         updatedAt: NOW,
         latestTurn: input.latestTurn ?? null,
         handoff: null,
-        messages: [],
+        messages: input.messages ?? [],
         session: input.session === undefined ? null : input.session,
         activities: [],
         proposedPlans: [],
@@ -420,6 +421,56 @@ describe("checkpoint revert decider", () => {
     });
   });
 
+  it("admits edit-and-resend after an answer-less turn is interrupted", async () => {
+    const messageId = MessageId.makeUnsafe("message-interrupted-before-answer");
+    const latestTurn = {
+      ...makeLatestTurn("interrupted"),
+      pendingMessageId: messageId,
+    };
+    const readModel = makeReadModel({
+      session: makeSession({ status: "interrupted" }),
+      latestTurn,
+      messages: [
+        {
+          id: messageId,
+          role: "user",
+          text: "original prompt",
+          turnId: null,
+          streaming: false,
+          source: "native",
+          createdAt: NOW,
+          updatedAt: NOW,
+        },
+      ],
+    });
+
+    const decided = await Effect.runPromise(
+      decideOrchestrationCommand({
+        command: {
+          type: "thread.message.edit-and-resend",
+          commandId: CommandId.makeUnsafe("cmd-edit-interrupted-before-answer"),
+          threadId: THREAD_ID,
+          messageId,
+          text: "edited prompt",
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "full-access",
+          createdAt: NOW,
+        },
+        readModel,
+      }),
+    );
+
+    const events = Array.isArray(decided) ? decided : [decided];
+    expect(
+      events.find((event) => event.type === "thread.message-edit-resend-requested"),
+    ).toMatchObject({
+      payload: {
+        rollbackTurnCount: 1,
+        removedTurnIds: [latestTurn.turnId],
+      },
+    });
+  });
+
   it("rejects thread deletion until checkpoint revert settlement is committed", async () => {
     const initialReadModel = makeReadModel({
       session: makeSession({ status: "ready" }),
@@ -466,14 +517,6 @@ describe("checkpoint revert decider", () => {
       latestTurn: null,
     },
     {
-      name: "running",
-      session: makeSession({
-        status: "running",
-        activeTurnId: TurnId.makeUnsafe("turn-active"),
-      }),
-      latestTurn: null,
-    },
-    {
       name: "interrupted with an active turn",
       session: makeSession({
         status: "interrupted",
@@ -504,11 +547,6 @@ describe("checkpoint revert decider", () => {
   });
 
   it.each([
-    {
-      name: "ready and idle",
-      session: makeSession({ status: "ready" }),
-      latestTurn: makeLatestTurn("completed"),
-    },
     {
       name: "interrupted with no active turn",
       session: makeSession({ status: "interrupted" }),

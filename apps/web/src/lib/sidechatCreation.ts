@@ -1,20 +1,23 @@
-// FILE: sidechatCreation.ts
-// Purpose: Own the sidechat fork/start/snapshot lifecycle independently of composer state.
-// Layer: Chat orchestration
-
+import { MAX_WEBSOCKET_MESSAGE_BYTES } from "@synara/contracts";
+import { buildThreadHandoffImportedMessages } from "./threadHandoff";
 import type {
+  ClientOrchestrationCommand,
   ModelSelection,
   NativeApi,
   OrchestrationShellSnapshot,
+  ProjectId,
+  RuntimeMode,
   ThreadId,
+  ThreadSidechatContext,
 } from "@synara/contracts";
 import { buildPromptThreadTitleFallback } from "@synara/shared/chatThreads";
+import { autoRuntimeModeSelectionIssue } from "@synara/shared/runtimeMode";
 
 import { newCommandId, newMessageId, newThreadId } from "./utils";
-import { buildThreadHandoffImportedMessages } from "./threadHandoff";
 import type { Project, Thread } from "../types";
 
 const SIDECHAT_MISSING_GRACE_MS = 15_000;
+const LEGACY_SIDECHAT_COMMAND_MAX_BYTES = MAX_WEBSOCKET_MESSAGE_BYTES - 1024;
 type SidechatPaneRetention = { kind: "syncing" } | { kind: "grace"; untilMs: number };
 const sidechatPaneRetentionByThreadId = new Map<ThreadId, SidechatPaneRetention>();
 const sidechatPaneRetentionListeners = new Set<() => void>();
@@ -56,8 +59,8 @@ export interface SidechatCreationFlight {
 }
 
 function scheduleSidechatFlightCleanup(
-  inFlightBySourceThreadId: Map<ThreadId, SidechatCreationFlight>,
-  sourceThreadId: ThreadId,
+  inFlightByKey: Map<string, SidechatCreationFlight>,
+  flightKey: string,
   flight: SidechatCreationFlight,
 ): void {
   const observedTail = flight.promptTail;
@@ -66,26 +69,26 @@ function scheduleSidechatFlightCleanup(
       if (
         flight.creationSettled &&
         flight.promptTail === observedTail &&
-        inFlightBySourceThreadId.get(sourceThreadId) === flight
+        inFlightByKey.get(flightKey) === flight
       ) {
-        inFlightBySourceThreadId.delete(sourceThreadId);
+        inFlightByKey.delete(flightKey);
       }
     },
     () => {
       if (
         flight.creationSettled &&
         flight.promptTail === observedTail &&
-        inFlightBySourceThreadId.get(sourceThreadId) === flight
+        inFlightByKey.get(flightKey) === flight
       ) {
-        inFlightBySourceThreadId.delete(sourceThreadId);
+        inFlightByKey.delete(flightKey);
       }
     },
   );
 }
 
 export function createOrJoinSidechat(input: {
-  inFlightBySourceThreadId: Map<ThreadId, SidechatCreationFlight>;
-  sourceThreadId: ThreadId;
+  inFlightByKey: Map<string, SidechatCreationFlight>;
+  flightKey: string;
   initialPrompt?: string | undefined;
   startCreation: (initialPrompt?: string) => Promise<SidechatCreationResult>;
   sendQueuedPrompt: (threadId: ThreadId, prompt: string) => Promise<void>;
@@ -93,7 +96,7 @@ export function createOrJoinSidechat(input: {
   onQueuedPromptError: (error: unknown) => void;
 }): Promise<true> {
   const prompt = input.initialPrompt?.trim() ?? "";
-  const existing = input.inFlightBySourceThreadId.get(input.sourceThreadId);
+  const existing = input.inFlightByKey.get(input.flightKey);
   if (existing) {
     if (prompt.length === 0) {
       return existing.completion;
@@ -111,7 +114,7 @@ export function createOrJoinSidechat(input: {
       }
     });
     if (existing.creationSettled) {
-      scheduleSidechatFlightCleanup(input.inFlightBySourceThreadId, input.sourceThreadId, existing);
+      scheduleSidechatFlightCleanup(input.inFlightByKey, input.flightKey, existing);
     }
     return existing.promptTail.then(() => true as const);
   }
@@ -128,22 +131,20 @@ export function createOrJoinSidechat(input: {
     promptTail: Promise.resolve(),
     creationSettled: false,
   };
-  input.inFlightBySourceThreadId.set(input.sourceThreadId, flight);
+  input.inFlightByKey.set(input.flightKey, flight);
   void flight.completion.then(
     () => {
       flight.creationSettled = true;
-      scheduleSidechatFlightCleanup(input.inFlightBySourceThreadId, input.sourceThreadId, flight);
+      scheduleSidechatFlightCleanup(input.inFlightByKey, input.flightKey, flight);
     },
     () => {
       flight.creationSettled = true;
-      scheduleSidechatFlightCleanup(input.inFlightBySourceThreadId, input.sourceThreadId, flight);
+      scheduleSidechatFlightCleanup(input.inFlightByKey, input.flightKey, flight);
     },
   );
   return flight.completion;
 }
 
-// Null means the successful fork is still synchronizing and must not be pruned.
-// Missing restored panes receive one bounded recheck window before removal.
 export function sidechatPaneRetentionRemainingMs(
   threadId: ThreadId,
   nowMs = Date.now(),
@@ -181,10 +182,21 @@ export function clearSidechatPaneRetention(threadId: ThreadId): void {
   }
 }
 
+export function resolveSidechatRuntimeMode(
+  runtimeMode: RuntimeMode,
+  modelSelection: ModelSelection,
+): RuntimeMode {
+  // Changing provider can lose Auto support; never turn that fallback into Full access.
+  return autoRuntimeModeSelectionIssue({ runtimeMode, modelSelection })
+    ? "approval-required"
+    : runtimeMode;
+}
+
 export async function sendSidechatPrompt(input: {
   api: NativeApi;
   threadId: ThreadId;
   selectedModelSelection: ModelSelection;
+  runtimeMode: RuntimeMode;
   prompt: string;
 }): Promise<void> {
   const prompt = input.prompt.trim();
@@ -202,7 +214,7 @@ export async function sendSidechatPrompt(input: {
       attachments: [],
     },
     modelSelection: input.selectedModelSelection,
-    runtimeMode: "approval-required",
+    runtimeMode: resolveSidechatRuntimeMode(input.runtimeMode, input.selectedModelSelection),
     interactionMode: "default",
     createdAt: new Date().toISOString(),
   });
@@ -213,6 +225,7 @@ export async function createSidechatThread(input: {
   project: Project;
   sourceThread: Thread;
   selectedModelSelection: ModelSelection;
+  runtimeMode?: RuntimeMode;
   initialPrompt?: string | undefined;
   openSidechat: (threadId: ThreadId) => void;
   syncServerShellSnapshot: (snapshot: OrchestrationShellSnapshot) => void;
@@ -220,12 +233,17 @@ export async function createSidechatThread(input: {
   const nextThreadId = newThreadId();
   const createdAt = new Date().toISOString();
   const initialPrompt = input.initialPrompt?.trim() ?? "";
+  const runtimeMode = resolveSidechatRuntimeMode(
+    input.runtimeMode ?? input.sourceThread.runtimeMode,
+    input.selectedModelSelection,
+  );
   const titleSeed =
     initialPrompt.length > 0
       ? buildPromptThreadTitleFallback(initialPrompt)
       : input.sourceThread.title;
 
-  await input.api.orchestration.dispatchCommand({
+  const copyOnHost = input.api.orchestration.supportsSidechatSourceTranscript?.();
+  const command: ClientOrchestrationCommand = {
     type: "thread.fork.create",
     commandId: newCommandId(),
     threadId: nextThreadId,
@@ -234,7 +252,7 @@ export async function createSidechatThread(input: {
     projectId: input.project.id,
     title: `Sidechat: ${titleSeed}`,
     modelSelection: input.selectedModelSelection,
-    runtimeMode: "approval-required",
+    runtimeMode,
     interactionMode: "default",
     envMode: input.sourceThread.envMode ?? (input.sourceThread.worktreePath ? "worktree" : "local"),
     branch: input.sourceThread.branch,
@@ -243,17 +261,46 @@ export async function createSidechatThread(input: {
     associatedWorktreePath: input.sourceThread.associatedWorktreePath ?? null,
     associatedWorktreeBranch: input.sourceThread.associatedWorktreeBranch ?? null,
     associatedWorktreeRef: input.sourceThread.associatedWorktreeRef ?? null,
-    importedMessages: [...buildThreadHandoffImportedMessages(input.sourceThread)],
+    importedMessages: copyOnHost
+      ? "source-thread"
+      : buildThreadHandoffImportedMessages(input.sourceThread),
     createdAt,
+  };
+  if (
+    !copyOnHost &&
+    new TextEncoder().encode(JSON.stringify(command)).byteLength >=
+      LEGACY_SIDECHAT_COMMAND_MAX_BYTES
+  ) {
+    throw new Error("Update the Synara host to create a Side chat with this much history.");
+  }
+  await input.api.orchestration.dispatchCommand(command);
+
+  return finishSidechatCreation({
+    api: input.api,
+    threadId: nextThreadId,
+    openSidechat: input.openSidechat,
+    syncServerShellSnapshot: input.syncServerShellSnapshot,
+    sendInitialPrompt: () =>
+      sendSidechatPrompt({
+        api: input.api,
+        threadId: nextThreadId,
+        selectedModelSelection: input.selectedModelSelection,
+        runtimeMode,
+        prompt: initialPrompt,
+      }),
   });
+}
 
-  // The fork now exists. Expose it immediately so a slow snapshot refresh cannot
-  // leave a successful creation invisible and tempt the user into creating duplicates.
-  markSidechatSyncing(nextThreadId);
-  input.openSidechat(nextThreadId);
+async function finishSidechatCreation(input: {
+  api: NativeApi;
+  threadId: ThreadId;
+  openSidechat: (threadId: ThreadId) => void;
+  syncServerShellSnapshot: (snapshot: OrchestrationShellSnapshot) => void;
+  sendInitialPrompt?: () => Promise<void>;
+}): Promise<SidechatCreationResult> {
+  markSidechatSyncing(input.threadId);
+  input.openSidechat(input.threadId);
 
-  // Start snapshot synchronization before an optional prompt. A slow/queued turn
-  // must never prevent the successful fork from reaching the shell projection.
   const snapshotPromise = (async (): Promise<unknown | null> => {
     try {
       const snapshot = await input.api.orchestration.getShellSnapshot();
@@ -266,12 +313,7 @@ export async function createSidechatThread(input: {
 
   const promptPromise = (async (): Promise<unknown | null> => {
     try {
-      await sendSidechatPrompt({
-        api: input.api,
-        threadId: nextThreadId,
-        selectedModelSelection: input.selectedModelSelection,
-        prompt: initialPrompt,
-      });
+      await input.sendInitialPrompt?.();
       return null;
     } catch (error) {
       return error;
@@ -280,10 +322,47 @@ export async function createSidechatThread(input: {
 
   const [snapshotError, promptError] = await Promise.all([snapshotPromise, promptPromise]);
   if (snapshotError) {
-    markSidechatSyncFailed(nextThreadId);
+    markSidechatSyncFailed(input.threadId);
   } else {
-    clearSidechatPaneRetention(nextThreadId);
+    clearSidechatPaneRetention(input.threadId);
   }
 
-  return { threadId: nextThreadId, promptError, snapshotError };
+  return { threadId: input.threadId, promptError, snapshotError };
+}
+
+export async function createStandaloneSidechat(input: {
+  api: NativeApi;
+  projectId: ProjectId;
+  context: ThreadSidechatContext;
+  itemTitle: string;
+  modelSelection: ModelSelection;
+  runtimeMode: RuntimeMode;
+  openSidechat: (threadId: ThreadId) => void;
+  syncServerShellSnapshot: (snapshot: OrchestrationShellSnapshot) => void;
+  dispatchCreate: (
+    command: Extract<ClientOrchestrationCommand, { type: "thread.create" }>,
+  ) => Promise<unknown>;
+}): Promise<SidechatCreationResult> {
+  const threadId = newThreadId();
+  await input.dispatchCreate({
+    type: "thread.create",
+    commandId: newCommandId(),
+    threadId,
+    projectId: input.projectId,
+    title: `Sidechat: ${input.itemTitle}`,
+    modelSelection: input.modelSelection,
+    runtimeMode: resolveSidechatRuntimeMode(input.runtimeMode, input.modelSelection),
+    interactionMode: "default",
+    envMode: "local",
+    branch: null,
+    worktreePath: null,
+    sidechatContext: input.context,
+    createdAt: new Date().toISOString(),
+  });
+  return finishSidechatCreation({
+    api: input.api,
+    threadId,
+    openSidechat: input.openSidechat,
+    syncServerShellSnapshot: input.syncServerShellSnapshot,
+  });
 }

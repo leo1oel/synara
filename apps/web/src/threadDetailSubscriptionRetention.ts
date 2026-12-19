@@ -1,36 +1,104 @@
-// FILE: threadDetailSubscriptionRetention.ts
-// Purpose: Keep recently used thread-detail subscriptions warm across route/sidebar switches.
-// Layer: Web subscription retention utility
-// Exports: retain/release helpers, the connection lease selector, and a React listener.
-
 import { WS_STREAM_LIMITS, type ThreadId } from "@synara/contracts";
+import { estimateJsonChars } from "@synara/shared/schemaJson";
 import { useSyncExternalStore } from "react";
+import { isSessionOrLatestTurnStartingOrRunning } from "./session-logic";
 import { useStore } from "./store";
-import { getThreadFromState } from "./threadDerivation";
+import type { AppState } from "./storeState";
 
-const THREAD_DETAIL_RETENTION_EVICTION_MS = 15 * 60 * 1000;
-// This is a client-side memory cache, not a stream budget: concurrent server
-// subscriptions stay capped at `WS_STREAM_LIMITS.threadPerClient` by
-// `resolveThreadDetailSubscriptionLeaseIds`, so a larger cache never widens
-// admission. It must exceed everything that retains at once (sidebar prewarm
-// window + split-view threads + a parent's live subagent children), otherwise the
-// map sits permanently over capacity and evicts warm detail on every store write.
-export const MAX_CACHED_THREAD_DETAIL_SUBSCRIPTIONS = 32;
+export const THREAD_DETAIL_RETENTION_EVICTION_MS = 5 * 60 * 1000;
+// Memory cache, not a stream budget: concurrent subscriptions stay capped by resolveThreadDetailSubscriptionLeaseIds.
+export const MAX_CACHED_THREAD_DETAIL_SUBSCRIPTIONS = 10;
+
+// Count cannot bound memory: a mounted 5,000-message thread measured ~1.09 KB per message; 48 MB is ~37,800 estimated messages.
+export const MAX_CACHED_THREAD_DETAIL_BYTES = 48 * 1024 * 1024;
+
+// Estimate measured 1.73x conservative on short ASCII and ~10% low on UTF-16-only text; attachments and rows are uncounted.
+const RETAINED_MESSAGE_OVERHEAD_BYTES = 640;
+const RETAINED_ACTIVITY_OVERHEAD_BYTES = 480;
+const RETAINED_PROPOSED_PLAN_OVERHEAD_BYTES = 480;
+const RETAINED_TURN_DIFF_OVERHEAD_BYTES = 320;
+const UTF16_BYTES_PER_CHARACTER = 2;
 
 type RetainedThreadEntry = {
   refCount: number;
+  speculativeOnly: boolean;
   lastAccessedAt: number;
+  lastAccessedSeq: number;
   evictionTimeout: ReturnType<typeof setTimeout> | null;
+  estimatedBytes: number;
 };
 
 const retainedThreadEntries = new Map<ThreadId, RetainedThreadEntry>();
 const listeners = new Set<() => void>();
 const evictionListeners = new Set<(threadId: ThreadId) => void>();
+const visibleThreadListeners = new Set<() => void>();
 let cachedSnapshot: readonly ThreadId[] = [];
 let visibleThreadIds: ReadonlySet<ThreadId> = new Set();
+let nextAccessSeq = 0;
+let retentionByteBudget = MAX_CACHED_THREAD_DETAIL_BYTES;
+
+function estimateThreadDetailBytes(state: AppState, threadId: ThreadId): number {
+  let bytes = 0;
+  const messages = state.messageByThreadId?.[threadId];
+  if (messages) {
+    for (const message of Object.values(messages)) {
+      bytes +=
+        RETAINED_MESSAGE_OVERHEAD_BYTES +
+        (message.id.length + message.text.length) * UTF16_BYTES_PER_CHARACTER;
+    }
+  }
+  const activities = state.activityByThreadId?.[threadId];
+  if (activities) {
+    for (const activity of Object.values(activities)) {
+      if (bytes > retentionByteBudget) return bytes;
+      const remainingChars = (retentionByteBudget - bytes) / UTF16_BYTES_PER_CHARACTER;
+      bytes +=
+        RETAINED_ACTIVITY_OVERHEAD_BYTES +
+        (activity.summary.length + estimateJsonChars(activity.payload, remainingChars)) *
+          UTF16_BYTES_PER_CHARACTER;
+    }
+  }
+  const proposedPlans = state.proposedPlanByThreadId?.[threadId];
+  if (proposedPlans) {
+    bytes += Object.keys(proposedPlans).length * RETAINED_PROPOSED_PLAN_OVERHEAD_BYTES;
+  }
+  const turnDiffs = state.turnDiffSummaryByThreadId?.[threadId];
+  if (turnDiffs) {
+    bytes += Object.keys(turnDiffs).length * RETAINED_TURN_DIFF_OVERHEAD_BYTES;
+  }
+  return bytes;
+}
+
+/** Sample at retention boundaries, never on each streaming update. */
+function refreshRetainedThreadBytes(threadId: ThreadId, entry: RetainedThreadEntry): void {
+  entry.estimatedBytes = estimateThreadDetailBytes(useStore.getState(), threadId);
+}
+
+function isThreadArchivedInStore(threadId: ThreadId): boolean {
+  const state = useStore.getState();
+  const sidebarThread = state.sidebarThreadSummaryById[threadId];
+  if (sidebarThread && sidebarThread.archivedAt != null) {
+    return true;
+  }
+  const threadShell = state.threadShellById?.[threadId];
+  return threadShell?.archivedAt != null;
+}
+
+export function isThreadDetailVisible(threadId: ThreadId): boolean {
+  return visibleThreadIds.has(threadId);
+}
+
+export function subscribeVisibleThreadDetailIds(listener: () => void): () => void {
+  visibleThreadListeners.add(listener);
+  return () => {
+    visibleThreadListeners.delete(listener);
+  };
+}
 
 function emitChange(): void {
-  cachedSnapshot = [...retainedThreadEntries.keys()];
+  cachedSnapshot = [...retainedThreadEntries.entries()]
+    .toSorted((left, right) => right[1].lastAccessedSeq - left[1].lastAccessedSeq)
+    .map(([threadId]) => threadId);
   for (const listener of listeners) {
     listener();
   }
@@ -46,11 +114,6 @@ function emitEviction(threadId: ThreadId): void {
   }
 }
 
-/**
- * Whether wiping this thread's detail would discard live or actionable state.
- * Visibility and active retain handles are checked separately; terminal hidden
- * children must remain evictable so completed subagents cannot leak forever.
- */
 function isThreadDetailEvictionUnsafe(threadId: ThreadId): boolean {
   const state = useStore.getState();
   const sidebarThread = state.sidebarThreadSummaryById[threadId];
@@ -60,48 +123,70 @@ function isThreadDetailEvictionUnsafe(threadId: ThreadId): boolean {
       sidebarThread.hasPendingApprovals ||
       sidebarThread.hasPendingUserInput ||
       sidebarThread.hasActionableProposedPlan ||
-      sidebarThread.hasLiveTailWork
+      sidebarThread.hasLiveTailWork ||
+      (sidebarThread.pendingBackgroundWorkCount ?? 0) > 0
     ) {
       return true;
     }
 
-    const orchestrationStatus = sidebarThread.session?.orchestrationStatus;
     if (
-      orchestrationStatus &&
-      orchestrationStatus !== "idle" &&
-      orchestrationStatus !== "stopped"
+      isSessionOrLatestTurnStartingOrRunning(
+        sidebarThread.session?.orchestrationStatus,
+        sidebarThread.latestTurn?.state,
+      )
     ) {
-      return true;
-    }
-
-    if (sidebarThread.latestTurn?.state === "running") {
       return true;
     }
   }
 
-  const thread = getThreadFromState(state, threadId);
-  if (!thread) {
-    // Claude subagent children can have detail without a shell/sidebar row.
-    // Their normalized lifecycle slices still tell us whether eviction would
-    // discard live work. Once terminal, the retain timeout and capacity limit
-    // must be allowed to reclaim them or every completed child leaks forever.
+  const threadShell = state.threadShellById?.[threadId];
+  if (!threadShell) {
+    // Claude subagent children can have detail without a shell row; once terminal they must be evictable or they leak forever.
     const hiddenSession = state.threadSessionById?.[threadId];
     const hiddenTurnState = state.threadTurnStateById?.[threadId];
     return (
-      hiddenSession?.orchestrationStatus === "starting" ||
-      hiddenSession?.orchestrationStatus === "running" ||
-      hiddenTurnState?.latestTurn?.state === "running" ||
-      hiddenTurnState?.pendingSourceProposedPlan !== undefined
+      isSessionOrLatestTurnStartingOrRunning(
+        hiddenSession?.orchestrationStatus,
+        hiddenTurnState?.latestTurn?.state,
+      ) || hiddenTurnState?.pendingSourceProposedPlan !== undefined
     );
   }
 
-  const orchestrationStatus = thread.session?.orchestrationStatus;
+  const session = state.threadSessionById?.[threadId];
+  const turnState = state.threadTurnStateById?.[threadId];
   return (
-    Boolean(
-      orchestrationStatus && orchestrationStatus !== "idle" && orchestrationStatus !== "stopped",
-    ) ||
-    thread.latestTurn?.state === "running" ||
-    thread.pendingSourceProposedPlan !== undefined
+    isSessionOrLatestTurnStartingOrRunning(
+      session?.orchestrationStatus,
+      turnState?.latestTurn?.state,
+    ) || turnState?.pendingSourceProposedPlan !== undefined
+  );
+}
+
+/** Work still producing events: a thread losing its lease keeps a frozen "In Background" status and never sees tasks end. */
+function isThreadWorkInFlight(threadId: ThreadId): boolean {
+  const state = useStore.getState();
+  const sidebarThread = state.sidebarThreadSummaryById[threadId];
+  if ((sidebarThread?.pendingBackgroundWorkCount ?? 0) > 0) {
+    return true;
+  }
+  const orchestrationStatus = state.threadSessionById?.[threadId]?.orchestrationStatus;
+  return (
+    orchestrationStatus === "starting" ||
+    orchestrationStatus === "running" ||
+    sidebarThread?.latestTurn?.state === "running" ||
+    state.threadTurnStateById?.[threadId]?.latestTurn?.state === "running"
+  );
+}
+
+export function shouldReconcileThreadDetailRetention(
+  current: AppState,
+  previous: AppState,
+): boolean {
+  return (
+    current.sidebarThreadSummaryById !== previous.sidebarThreadSummaryById ||
+    current.threadShellById !== previous.threadShellById ||
+    current.threadSessionById !== previous.threadSessionById ||
+    current.threadTurnStateById !== previous.threadTurnStateById
   );
 }
 
@@ -113,11 +198,7 @@ function shouldEvictEntry(threadId: ThreadId, entry: RetainedThreadEntry): boole
   );
 }
 
-/**
- * Threads the app is currently rendering. The store keeps a thread's shell row
- * when its detail is evicted, so evicting a visible thread renders it as an empty
- * conversation until a fresh snapshot lands — never evict one.
- */
+/** The store keeps the shell row on eviction, so evicting a visible thread renders it empty until a snapshot lands. */
 export function setVisibleThreadDetailIds(threadIds: readonly ThreadId[]): void {
   if (
     visibleThreadIds.size === threadIds.length &&
@@ -126,6 +207,13 @@ export function setVisibleThreadDetailIds(threadIds: readonly ThreadId[]): void 
     return;
   }
   visibleThreadIds = new Set(threadIds);
+  for (const listener of visibleThreadListeners) {
+    try {
+      listener();
+    } catch {
+      // Visibility listeners must not break retention bookkeeping.
+    }
+  }
   reconcileRetentionEntries();
 }
 
@@ -146,8 +234,6 @@ function evictEntry(
   if (!retainedThreadEntries.delete(threadId)) {
     return;
   }
-  // The store's detail-wipe transition also drops the thread's resume cursor,
-  // so a resubscribe after this eviction fetches a fresh snapshot.
   useStore.getState().evictThreadDetail(threadId);
   emitEviction(threadId);
   if (options?.notify !== false) {
@@ -165,38 +251,37 @@ function scheduleEviction(threadId: ThreadId, entry: RetainedThreadEntry): void 
     entry.lastAccessedAt + THREAD_DETAIL_RETENTION_EVICTION_MS - Date.now(),
   );
   entry.evictionTimeout = setTimeout(() => {
-    const currentEntry = retainedThreadEntries.get(threadId);
-    if (currentEntry) {
-      currentEntry.evictionTimeout = null;
-    }
-    if (!currentEntry || !shouldEvictEntry(threadId, currentEntry)) {
+    if (retainedThreadEntries.get(threadId) !== entry) {
       return;
     }
-    evictEntry(threadId, currentEntry);
+    entry.evictionTimeout = null;
+    if (shouldEvictEntry(threadId, entry)) evictEntry(threadId, entry);
   }, remainingMs);
 }
 
 function evictIdleEntriesToCapacity(): void {
-  if (retainedThreadEntries.size <= MAX_CACHED_THREAD_DETAIL_SUBSCRIPTIONS) {
-    return;
-  }
-
-  const idleEntries = [...retainedThreadEntries.entries()]
-    .filter((entry): entry is [ThreadId, RetainedThreadEntry] =>
-      shouldEvictEntry(entry[0], entry[1]),
-    )
-    .toSorted((left, right) => left[1].lastAccessedAt - right[1].lastAccessedAt);
-
   let changed = false;
-  for (const [threadId] of idleEntries) {
-    if (retainedThreadEntries.size <= MAX_CACHED_THREAD_DETAIL_SUBSCRIPTIONS) {
+  while (true) {
+    // Store writes and eviction notices can reconcile synchronously; re-read live estimates so a nested eviction is counted.
+    let bytes = 0;
+    for (const entry of retainedThreadEntries.values()) {
+      bytes += entry.estimatedBytes;
+    }
+    const overBytes = bytes > retentionByteBudget;
+    if (!overBytes && retainedThreadEntries.size <= MAX_CACHED_THREAD_DETAIL_SUBSCRIPTIONS) {
       break;
     }
-    const entry = retainedThreadEntries.get(threadId);
-    if (!entry || !shouldEvictEntry(threadId, entry)) {
-      continue;
-    }
-    evictEntry(threadId, entry, { notify: false });
+
+    const next = [...retainedThreadEntries.entries()]
+      .filter(([threadId, entry]) => shouldEvictEntry(threadId, entry))
+      .toSorted(
+        (left, right) =>
+          (overBytes ? right[1].estimatedBytes - left[1].estimatedBytes : 0) ||
+          left[1].lastAccessedAt - right[1].lastAccessedAt ||
+          left[1].lastAccessedSeq - right[1].lastAccessedSeq,
+      )[0];
+    if (!next) break;
+    evictEntry(next[0], next[1], { notify: false });
     changed = true;
   }
   if (changed) {
@@ -205,29 +290,55 @@ function evictIdleEntriesToCapacity(): void {
 }
 
 function reconcileRetentionEntries(): void {
-  for (const [threadId, entry] of retainedThreadEntries) {
+  let evictedAny = false;
+  for (const [threadId, entry] of [...retainedThreadEntries.entries()]) {
+    if (retainedThreadEntries.get(threadId) !== entry) continue;
     if (shouldEvictEntry(threadId, entry)) {
+      if (isThreadArchivedInStore(threadId)) {
+        evictEntry(threadId, entry, { notify: false });
+        evictedAny = true;
+        continue;
+      }
       if (entry.evictionTimeout === null) {
+        refreshRetainedThreadBytes(threadId, entry);
         scheduleEviction(threadId, entry);
       }
     } else {
       clearEvictionTimeout(entry);
     }
   }
+  if (evictedAny) {
+    emitChange();
+  }
   evictIdleEntriesToCapacity();
 }
 
-// This reconcile is re-entrant by design: it can evict, and eviction writes to the
-// store, which synchronously runs this subscriber again. It stays correct because
-// `evictEntry` deletes its entry before touching the store, and every step re-reads
-// the live map, so a nested pass can only evict entries the outer pass has not
-// claimed. The eviction notice is the one part that must not run inline — lease
-// owners answer it by queueing a stream refresh rather than writing state here.
-useStore.subscribe(() => {
-  reconcileRetentionEntries();
+// Re-entrant by design: evictEntry deletes its entry before touching the store, and eviction notices must not run inline.
+useStore.subscribe((current, previous) => {
+  let refreshedIdleDetail = false;
+  if (current.activityByThreadId !== previous.activityByThreadId) {
+    // A snapshot can arrive after release, while the original eviction timer is already armed.
+    for (const [threadId, entry] of retainedThreadEntries) {
+      if (
+        entry.evictionTimeout !== null &&
+        current.activityByThreadId?.[threadId] !== previous.activityByThreadId?.[threadId]
+      ) {
+        refreshRetainedThreadBytes(threadId, entry);
+        refreshedIdleDetail = true;
+      }
+    }
+  }
+  if (shouldReconcileThreadDetailRetention(current, previous)) {
+    reconcileRetentionEntries();
+  } else if (refreshedIdleDetail) {
+    evictIdleEntriesToCapacity();
+  }
 });
 
-export function retainThreadDetailSubscription(threadId: ThreadId): () => void {
+export function retainThreadDetailSubscription(
+  threadId: ThreadId,
+  options?: { readonly speculative?: boolean },
+): () => void {
   let released = false;
   const release = () => {
     if (released) return;
@@ -236,17 +347,29 @@ export function retainThreadDetailSubscription(threadId: ThreadId): () => void {
   };
   const existing = retainedThreadEntries.get(threadId);
   if (existing) {
+    const wasUnheld = existing.refCount === 0;
     clearEvictionTimeout(existing);
     existing.refCount += 1;
+    if (!options?.speculative) existing.speculativeOnly = false;
     existing.lastAccessedAt = Date.now();
+    existing.lastAccessedSeq = nextAccessSeq += 1;
+    if (wasUnheld) refreshRetainedThreadBytes(threadId, existing);
+    if (cachedSnapshot[0] !== threadId) {
+      emitChange();
+    }
+    if (wasUnheld) evictIdleEntriesToCapacity();
     return release;
   }
 
-  retainedThreadEntries.set(threadId, {
+  const entry: RetainedThreadEntry = {
     refCount: 1,
+    speculativeOnly: options?.speculative === true,
     lastAccessedAt: Date.now(),
+    lastAccessedSeq: (nextAccessSeq += 1),
     evictionTimeout: null,
-  });
+    estimatedBytes: estimateThreadDetailBytes(useStore.getState(), threadId),
+  };
+  retainedThreadEntries.set(threadId, entry);
   emitChange();
   evictIdleEntriesToCapacity();
 
@@ -261,10 +384,15 @@ export function releaseThreadDetailSubscription(threadId: ThreadId): void {
 
   entry.refCount = Math.max(0, entry.refCount - 1);
   entry.lastAccessedAt = Date.now();
-  if (entry.refCount > 0) {
+
+  if (entry.refCount > 0) return;
+
+  refreshRetainedThreadBytes(threadId, entry);
+
+  if (entry.speculativeOnly && shouldEvictEntry(threadId, entry)) {
+    evictEntry(threadId, entry);
     return;
   }
-
   scheduleEviction(threadId, entry);
   evictIdleEntriesToCapacity();
 }
@@ -276,11 +404,6 @@ export function subscribeRetainedThreadDetailIds(listener: () => void): () => vo
   };
 }
 
-/**
- * Fires after a thread's detail slices were evicted from the store. Subscription
- * owners use this to refresh threads whose stream lease is still active, since an
- * eviction wipes messages without triggering a new snapshot on its own.
- */
 export function subscribeThreadDetailEvictions(listener: (threadId: ThreadId) => void): () => void {
   evictionListeners.add(listener);
   return () => {
@@ -292,20 +415,17 @@ export function getRetainedThreadDetailIdsSnapshot(): readonly ThreadId[] {
   return cachedSnapshot;
 }
 
-/**
- * Whether retention still owns this thread's warm detail. Subscription owners
- * check this when a stream lease drops: detail that no retention entry owns and
- * no lease references would otherwise stay in the store for the session's
- * lifetime, because eviction only ever runs from a retention entry.
- */
+/** Eviction only runs from a retention entry, so detail owned by no entry or lease would stay in the store for the session. */
 export function isThreadDetailRetained(threadId: ThreadId): boolean {
   return retainedThreadEntries.has(threadId);
 }
 
+/** A running thread that loses its lease freezes cached detail mid-turn and reopening replays the whole gap, so it leases first. */
 export function resolveThreadDetailSubscriptionLeaseIds(input: {
   readonly visibleThreadIds: readonly ThreadId[];
   readonly retainedThreadIds: readonly ThreadId[];
   readonly serverThreadIds: ReadonlySet<ThreadId>;
+  readonly retentionExcludedThreadIds?: ReadonlySet<ThreadId>;
 }): ThreadId[] {
   const threadIds = new Set<ThreadId>();
   for (const threadId of input.visibleThreadIds) {
@@ -314,11 +434,17 @@ export function resolveThreadDetailSubscriptionLeaseIds(input: {
     // provider events cannot outrun promotion into the server snapshot.
     threadIds.add(threadId);
   }
-  for (const threadId of input.retainedThreadIds) {
+  const leasableRetainedThreadIds = input.retainedThreadIds.filter(
+    (threadId) =>
+      !input.retentionExcludedThreadIds?.has(threadId) && input.serverThreadIds.has(threadId),
+  );
+  for (const threadId of [
+    ...leasableRetainedThreadIds.filter((threadId) => isThreadWorkInFlight(threadId)),
+    ...leasableRetainedThreadIds.filter((threadId) => isThreadDetailEvictionUnsafe(threadId)),
+    ...leasableRetainedThreadIds,
+  ]) {
     if (threadIds.size >= WS_STREAM_LIMITS.threadPerClient) break;
-    if (input.serverThreadIds.has(threadId)) {
-      threadIds.add(threadId);
-    }
+    threadIds.add(threadId);
   }
   return [...threadIds];
 }
@@ -337,5 +463,11 @@ export function resetRetainedThreadDetailSubscriptionsForTests(): void {
   }
   retainedThreadEntries.clear();
   visibleThreadIds = new Set();
+  nextAccessSeq = 0;
+  retentionByteBudget = MAX_CACHED_THREAD_DETAIL_BYTES;
   emitChange();
+}
+
+export function setRetainedThreadDetailByteBudgetForTests(bytes: number | null): void {
+  retentionByteBudget = bytes ?? MAX_CACHED_THREAD_DETAIL_BYTES;
 }

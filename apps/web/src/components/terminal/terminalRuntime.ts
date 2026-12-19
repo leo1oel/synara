@@ -1,7 +1,3 @@
-// FILE: terminalRuntime.ts
-// Purpose: Own the long-lived xterm runtime lifecycle behind the terminal runtime registry.
-// Layer: Terminal runtime infrastructure
-
 import { ClipboardAddon } from "@xterm/addon-clipboard";
 import { FitAddon } from "@xterm/addon-fit";
 import { ImageAddon } from "@xterm/addon-image";
@@ -25,6 +21,8 @@ import { Terminal } from "@xterm/xterm";
 
 import { readNativeApi } from "~/nativeApi";
 import { suppressQueryResponses } from "~/lib/suppressQueryResponses";
+import { hasOpenDismissibleOverlay } from "~/lib/editableEventTarget";
+import { getNavigatorPlatform, isLinuxPlatform } from "~/lib/utils";
 
 import { openInPreferredEditor } from "../../editorPreferences";
 import { isTerminalClearShortcut, terminalNavigationShortcutData } from "../../keybindings";
@@ -42,6 +40,8 @@ import {
   getTerminalFontFamily,
   getTerminalFontSizePx,
   getTerminalFontWeight,
+  getTerminalMinimumContrastRatio,
+  isTerminalBackgroundTranslucent,
   terminalThemeFromApp,
   writeSystemMessage,
 } from "./terminalRuntimeAppearance";
@@ -57,10 +57,16 @@ import { observeTerminalWriteParsed } from "./terminalPerformance";
 const ENABLE_TERMINAL_WEBGL = true;
 const VISUAL_RESIZE_MIN_INTERVAL_MS = 64;
 const BACKEND_RESIZE_DEBOUNCE_MS = 120;
+const LINUX_VISUAL_RESIZE_MIN_INTERVAL_MS = 32;
+const LINUX_BACKEND_RESIZE_DEBOUNCE_MS = 60;
+const LINUX_LEADING_WRITE_BYTE_LIMIT = 4_096;
+const LINUX_LEADING_WRITE_COOLDOWN_MS = 16;
 const WRITE_BATCH_SIZE_LIMIT = 262_144;
 const WRITE_BATCH_MAX_LATENCY_MS = 50;
+const HIDDEN_OUTPUT_BUFFER_MAX_BYTES = 131_072;
 const LINK_MATCH_CACHE_LIMIT = 512;
 const OPEN_SNAPSHOT_RECONCILE_DELAY_MS = 250;
+const MAX_IMMEDIATE_SNAPSHOT_RECOVERY_RETRIES = 3;
 const TERMINAL_TEXT_ENCODER = new TextEncoder();
 const TERMINAL_PARKING_CONTAINER_ID = "synara-terminal-parking";
 
@@ -76,7 +82,6 @@ const TERMINAL_INACTIVE_CURSOR_STYLE: NonNullable<SynaraTerminalOptions["cursorI
   "bar";
 const TERMINAL_CURSOR_WIDTH = 1;
 
-// Once WebGL fails, skip it for subsequent terminals in this renderer process.
 let suggestedRendererType: "webgl" | "dom" | undefined;
 
 function terminalByteLength(data: string): number {
@@ -94,9 +99,7 @@ function acknowledgeParsedOutput(entry: TerminalRuntimeEntry, bytes: number): vo
     threadId: entry.threadId,
     terminalId: entry.terminalId,
     bytes,
-  }).catch(() => {
-    // Flow control is best-effort; reconnect/replay will recover from a missed ACK.
-  });
+  }).catch(() => {});
 }
 
 function setRuntimeStatus(
@@ -139,17 +142,92 @@ function scheduleFontSettleRefit(entry: TerminalRuntimeEntry): void {
   const fontSize = Number(entry.terminal.options.fontSize ?? 12);
   void waitForTerminalFontReady({ fontFamily, fontSize }).then(() => {
     if (entry.disposed) return;
-    // Rebuild the WebGL glyph atlas: the immediate refit may have cached glyphs in
-    // the fallback font while the requested font was still loading, and a plain
-    // refresh would keep redrawing those stale glyphs.
+    // Rebuild the WebGL glyph atlas: a refit during font loading may have cached fallback-font glyphs that refresh would keep.
     runTerminalResize(entry, { clearTextureAtlas: true, refresh: true });
   });
+}
+
+function isEntryActivelyVisible(entry: TerminalRuntimeEntry): boolean {
+  return entry.container !== null && entry.viewState.isVisible;
+}
+
+function setTerminalCursorBlink(entry: TerminalRuntimeEntry, blink: boolean): void {
+  if (entry.terminal.options.cursorBlink !== blink) {
+    entry.terminal.options.cursorBlink = blink;
+  }
+}
+
+function clearHiddenOutputBuffer(entry: TerminalRuntimeEntry): void {
+  entry.hiddenOutputChunks.length = 0;
+  entry.hiddenOutputBytes = 0;
+}
+
+function bufferHiddenOutput(entry: TerminalRuntimeEntry, data: string, byteLength: number): void {
+  // Always ACK immediately while hidden so PTY flow control never stalls a background command.
+  acknowledgeParsedOutput(entry, byteLength);
+  if (entry.needsSnapshotReconcileOnShow) {
+    return;
+  }
+  if (entry.hiddenOutputBytes + byteLength <= HIDDEN_OUTPUT_BUFFER_MAX_BYTES) {
+    entry.hiddenOutputChunks.push(data);
+    entry.hiddenOutputBytes += byteLength;
+    return;
+  }
+  clearHiddenOutputBuffer(entry);
+  entry.needsSnapshotReconcileOnShow = true;
+}
+
+function parkPendingWritesWhileHidden(entry: TerminalRuntimeEntry): void {
+  if (entry.writeRafHandle !== null) {
+    window.cancelAnimationFrame(entry.writeRafHandle);
+    entry.writeRafHandle = null;
+  }
+  if (entry.writeFlushTimeout !== null) {
+    window.clearTimeout(entry.writeFlushTimeout);
+    entry.writeFlushTimeout = null;
+  }
+  if (entry.pendingWrites.length === 0) {
+    entry.pendingWriteLength = 0;
+    entry.pendingWriteBytes = 0;
+    return;
+  }
+  const combined = entry.pendingWrites.map((write) => write.data).join("");
+  const byteLength = entry.pendingWriteBytes;
+  entry.pendingWrites.length = 0;
+  entry.pendingWriteLength = 0;
+  entry.pendingWriteBytes = 0;
+  bufferHiddenOutput(entry, combined, byteLength);
+}
+
+function wakeHiddenEntryForDisplay(entry: TerminalRuntimeEntry): void {
+  if (entry.disposed) return;
+  setTerminalCursorBlink(entry, true);
+  if (entry.pendingThemeSync) {
+    entry.pendingThemeSync = false;
+    syncTheme(entry);
+  }
+  if (entry.needsSnapshotReconcileOnShow) {
+    clearHiddenOutputBuffer(entry);
+    if (entry.opened && !entry.hasHandledExit) {
+      reconcileTerminalSnapshot(entry, { recoverHiddenGap: true });
+    } else {
+      entry.needsSnapshotReconcileOnShow = false;
+    }
+    return;
+  }
+  if (entry.hiddenOutputChunks.length > 0) {
+    const combined = entry.hiddenOutputChunks.join("");
+    clearHiddenOutputBuffer(entry);
+    entry.terminal.write(combined);
+  }
 }
 
 function resetForSnapshotReplay(entry: TerminalRuntimeEntry): void {
   entry.titleInputBuffer = "";
   entry.linkMatchCache.clear();
   clearPendingWrites(entry);
+  clearHiddenOutputBuffer(entry);
+  entry.needsSnapshotReconcileOnShow = false;
   entry.terminal.write("\u001bc");
 }
 
@@ -165,12 +243,7 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-// Fit xterm to its container, then clamp the result into the PTY contract bounds.
-// An ultrawide viewport at a small font can legitimately propose more than the
-// old 400-column cap, and a fit before fonts settle can momentarily report a
-// glitched (tiny char width -> huge column count) size. Forcing xterm back into
-// range keeps the open/resize payloads valid — so the terminal always opens —
-// and keeps the rendered grid consistent with what the backend PTY believes.
+// An ultrawide viewport or a fit before fonts settle can report cols outside PTY bounds; clamp so open/resize payloads stay valid.
 function fitTerminal(entry: TerminalRuntimeEntry): void {
   entry.fitAddon.fit();
   const cols = clamp(entry.terminal.cols, TERMINAL_MIN_COLS, TERMINAL_MAX_COLS);
@@ -187,6 +260,9 @@ function buildOpenInput(entry: TerminalRuntimeEntry) {
     cwd: entry.cwd,
     cols: entry.terminal.cols,
     rows: entry.terminal.rows,
+    ...(entry.providerAuthInstanceId
+      ? { providerAuthInstanceId: entry.providerAuthInstanceId }
+      : {}),
     ...(entry.runtimeEnv ? { env: entry.runtimeEnv } : {}),
   };
 }
@@ -250,6 +326,7 @@ function flushPendingWrites(entry: TerminalRuntimeEntry): void {
   entry.pendingWrites.length = 0;
   entry.pendingWriteLength = 0;
   entry.pendingWriteBytes = 0;
+  entry.lastWriteFlushAt = performance.now();
   entry.terminal.write(combined, () => {
     acknowledgeParsedOutput(entry, byteLength);
     observeTerminalWriteParsed({
@@ -260,11 +337,35 @@ function flushPendingWrites(entry: TerminalRuntimeEntry): void {
   });
 }
 
+function isLinuxTerminalHost(): boolean {
+  return isLinuxPlatform(getNavigatorPlatform());
+}
+
 function scheduleWrite(entry: TerminalRuntimeEntry, data: string, byteLength: number): void {
+  const now = performance.now();
+  if (
+    entry.pendingWrites.length === 0 &&
+    entry.writeRafHandle === null &&
+    byteLength <= LINUX_LEADING_WRITE_BYTE_LIMIT &&
+    now - entry.lastWriteFlushAt >= LINUX_LEADING_WRITE_COOLDOWN_MS &&
+    isLinuxTerminalHost()
+  ) {
+    entry.lastWriteFlushAt = now;
+    entry.terminal.write(data, () => {
+      acknowledgeParsedOutput(entry, byteLength);
+      observeTerminalWriteParsed({
+        runtimeKey: entry.runtimeKey,
+        bytes: byteLength,
+        queuedAt: now,
+      });
+    });
+    return;
+  }
+
   entry.pendingWrites.push({
     data,
     byteLength,
-    queuedAt: performance.now(),
+    queuedAt: now,
   });
   entry.pendingWriteLength += data.length;
   entry.pendingWriteBytes += byteLength;
@@ -321,10 +422,13 @@ function queueBackendResize(entry: TerminalRuntimeEntry, cols: number, rows: num
   }
   entry.pendingResize = { cols, rows };
   clearBackendResizeTimer(entry);
-  entry.resizeDispatchTimer = window.setTimeout(() => {
-    entry.resizeDispatchTimer = null;
-    flushPendingResize(entry);
-  }, BACKEND_RESIZE_DEBOUNCE_MS);
+  entry.resizeDispatchTimer = window.setTimeout(
+    () => {
+      entry.resizeDispatchTimer = null;
+      flushPendingResize(entry);
+    },
+    isLinuxTerminalHost() ? LINUX_BACKEND_RESIZE_DEBOUNCE_MS : BACKEND_RESIZE_DEBOUNCE_MS,
+  );
 }
 
 function runTerminalResize(
@@ -384,7 +488,10 @@ function scheduleVisualResize(entry: TerminalRuntimeEntry): void {
   }
 
   const now = Date.now();
-  const remaining = Math.max(0, VISUAL_RESIZE_MIN_INTERVAL_MS - (now - entry.lastVisualResizeAt));
+  const minIntervalMs = isLinuxTerminalHost()
+    ? LINUX_VISUAL_RESIZE_MIN_INTERVAL_MS
+    : VISUAL_RESIZE_MIN_INTERVAL_MS;
+  const remaining = Math.max(0, minIntervalMs - (now - entry.lastVisualResizeAt));
 
   const run = () => {
     entry.visualResizeTimer = null;
@@ -494,6 +601,7 @@ function syncTheme(entry: TerminalRuntimeEntry): void {
   const nextFontSize = getTerminalFontSizePx();
   const nextFontWeight = getTerminalFontWeight();
   const nextBoldFontWeight = getTerminalBoldFontWeight();
+  const nextMinimumContrastRatio = getTerminalMinimumContrastRatio();
   const nextFontKey = JSON.stringify({
     fontFamily: nextFontFamily,
     fontSize: nextFontSize,
@@ -508,6 +616,7 @@ function syncTheme(entry: TerminalRuntimeEntry): void {
     cursorStyle: TERMINAL_CURSOR_STYLE,
     cursorInactiveStyle: TERMINAL_INACTIVE_CURSOR_STYLE,
     cursorWidth: TERMINAL_CURSOR_WIDTH,
+    minimumContrastRatio: nextMinimumContrastRatio,
     theme: nextTheme,
   });
   const previousAppearanceKey = (entry.wrapper.dataset.themeKey ?? "") as string;
@@ -518,7 +627,9 @@ function syncTheme(entry: TerminalRuntimeEntry): void {
   entry.wrapper.dataset.themeKey = nextAppearanceKey;
   entry.wrapper.dataset.fontKey = nextFontKey;
   const terminalOptions = entry.terminal.options as SynaraTerminalOptions;
+  terminalOptions.allowTransparency = isTerminalBackgroundTranslucent(nextTheme);
   terminalOptions.theme = nextTheme;
+  terminalOptions.minimumContrastRatio = nextMinimumContrastRatio;
   terminalOptions.fontFamily = nextFontFamily;
   terminalOptions.fontSize = nextFontSize;
   terminalOptions.fontWeight = nextFontWeight;
@@ -529,10 +640,10 @@ function syncTheme(entry: TerminalRuntimeEntry): void {
   if (shouldClearTextureAtlas) {
     scheduleFontSettleRefit(entry);
   }
-  if (entry.viewState.isVisible) {
+  if (isEntryActivelyVisible(entry)) {
     runTerminalResize(entry, { clearTextureAtlas: shouldClearTextureAtlas, refresh: true });
   } else {
-    entry.terminal.refresh(0, Math.max(0, entry.terminal.rows - 1));
+    entry.pendingThemeSync = true;
   }
 }
 
@@ -682,11 +793,16 @@ async function sendTerminalInput(
   }
 }
 
-function reconcileTerminalSnapshot(entry: TerminalRuntimeEntry): void {
+function reconcileTerminalSnapshot(
+  entry: TerminalRuntimeEntry,
+  options?: { readonly recoverHiddenGap?: boolean; readonly attempt?: number },
+): void {
   if (entry.disposed || !entry.opened || entry.hasHandledExit) return;
   const api = readNativeApi();
   if (!api) return;
 
+  const recoverHiddenGap = options?.recoverHiddenGap === true;
+  const attempt = options?.attempt ?? 0;
   const outputEventVersionAtRequest = entry.outputEventVersion;
   const requestId = ++entry.snapshotReconcileRequestId;
   setRuntimeStatus(entry, "connecting");
@@ -694,6 +810,11 @@ function reconcileTerminalSnapshot(entry: TerminalRuntimeEntry): void {
   void api.terminal
     .open(buildOpenInput(entry))
     .then((snapshot) => {
+      if (entry.disposed && entry.providerAuthInstanceId) {
+        void api.terminal
+          .close({ threadId: entry.threadId, terminalId: entry.terminalId, deleteHistory: true })
+          .catch(() => undefined);
+      }
       if (
         entry.disposed ||
         !entry.opened ||
@@ -704,18 +825,52 @@ function reconcileTerminalSnapshot(entry: TerminalRuntimeEntry): void {
       }
 
       if (entry.outputEventVersion !== outputEventVersionAtRequest) {
+        // Replaying a superseded snapshot would erase live output received after it.
+        if (
+          recoverHiddenGap &&
+          entry.needsSnapshotReconcileOnShow &&
+          isEntryActivelyVisible(entry)
+        ) {
+          if (attempt < MAX_IMMEDIATE_SNAPSHOT_RECOVERY_RETRIES) {
+            reconcileTerminalSnapshot(entry, { recoverHiddenGap: true, attempt: attempt + 1 });
+          } else {
+            window.setTimeout(() => {
+              if (
+                entry.snapshotReconcileRequestId === requestId &&
+                entry.needsSnapshotReconcileOnShow &&
+                isEntryActivelyVisible(entry)
+              ) {
+                reconcileTerminalSnapshot(entry, { recoverHiddenGap: true, attempt });
+              }
+            }, OPEN_SNAPSHOT_RECONCILE_DELAY_MS);
+          }
+        }
+        return;
+      }
+      if (snapshot.status === "error" || snapshot.status === "exited") {
+        replaySnapshot(entry, snapshot, () => {
+          entry.needsSnapshotReconcileOnShow = false;
+          setRuntimeStatus(entry, snapshot.status === "error" ? "error" : "exited");
+        });
+        if (snapshot.status === "exited" && !entry.hasHandledExit) {
+          entry.hasHandledExit = true;
+          entry.callbacks.onSessionExited();
+        }
         return;
       }
 
-      if (snapshotHasReplayPayload(snapshot)) {
+      // A hidden clear can leave a valid empty snapshot that still must reset xterm.
+      if (recoverHiddenGap || snapshotHasReplayPayload(snapshot)) {
         replaySnapshot(entry, snapshot, () => {
           if (!entry.disposed && entry.snapshotReconcileRequestId === requestId) {
+            entry.needsSnapshotReconcileOnShow = false;
             setRuntimeStatus(entry, "ready");
           }
         });
         return;
       }
 
+      entry.needsSnapshotReconcileOnShow = false;
       setRuntimeStatus(entry, "ready");
     })
     .catch((error) => {
@@ -745,6 +900,8 @@ export function syncRuntimeConfig(
   } else {
     entry.runtimeEnv = config.runtimeEnv;
   }
+  if (config.providerAuthInstanceId === undefined) delete entry.providerAuthInstanceId;
+  else entry.providerAuthInstanceId = config.providerAuthInstanceId;
   entry.callbacks = config.callbacks;
 }
 
@@ -757,6 +914,7 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
   const imageAddon = new ImageAddon();
   const searchAddon = new SearchAddon();
   const unicode11Addon = new Unicode11Addon();
+  const theme = terminalThemeFromApp();
   const terminalOptions: SynaraTerminalOptions = {
     cursorBlink: true,
     fontSize: getTerminalFontSizePx(),
@@ -764,7 +922,8 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
     fontWeightBold: getTerminalBoldFontWeight(),
     scrollback: 5_000,
     fontFamily: getTerminalFontFamily(),
-    theme: terminalThemeFromApp(),
+    theme,
+    minimumContrastRatio: getTerminalMinimumContrastRatio(),
     allowProposedApi: true,
     customGlyphs: true,
     macOptionIsMeta: false,
@@ -772,7 +931,7 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
     cursorInactiveStyle: TERMINAL_INACTIVE_CURSOR_STYLE,
     cursorWidth: TERMINAL_CURSOR_WIDTH,
     screenReaderMode: false,
-    allowTransparency: false,
+    allowTransparency: isTerminalBackgroundTranslucent(theme),
     vtExtensions: { kittyKeyboard: true },
     scrollbar: { showScrollbar: false },
   };
@@ -785,9 +944,7 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
   terminal.unicode.activeVersion = "11";
   try {
     terminal.loadAddon(new LigaturesAddon());
-  } catch {
-    // Keep terminal startup resilient when the active font doesn't support ligatures.
-  }
+  } catch {}
   terminal.open(wrapper);
 
   const entry: TerminalRuntimeEntry = {
@@ -797,6 +954,9 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
     terminalLabel: config.terminalLabel,
     terminalCliKind: config.terminalCliKind ?? null,
     cwd: config.cwd,
+    ...(config.providerAuthInstanceId
+      ? { providerAuthInstanceId: config.providerAuthInstanceId }
+      : {}),
     callbacks: config.callbacks,
     wrapper,
     container: null,
@@ -821,6 +981,7 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
     pendingWrites: [],
     pendingWriteLength: 0,
     pendingWriteBytes: 0,
+    lastWriteFlushAt: 0,
     linkMatchCache: new Map(),
     outputEventVersion: 0,
     snapshotReconcileRequestId: 0,
@@ -837,6 +998,11 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
       isVisible: false,
     },
     unsubscribeTerminalEvents: null,
+    pendingThemeSync: false,
+    hiddenOutputChunks: [],
+    hiddenOutputBytes: 0,
+    needsSnapshotReconcileOnShow: false,
+    lastDetachedAt: null,
   };
   if (config.runtimeEnv !== undefined) {
     entry.runtimeEnv = config.runtimeEnv;
@@ -867,7 +1033,12 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
   const unsubscribeTransportState = addWsTransportStateListener((state) => {
     if (entry.disposed || !entry.opened || entry.hasHandledExit) return;
     if (state === "open") {
-      reconcileTerminalSnapshot(entry);
+      if (isEntryActivelyVisible(entry)) {
+        reconcileTerminalSnapshot(entry);
+      } else {
+        clearHiddenOutputBuffer(entry);
+        entry.needsSnapshotReconcileOnShow = true;
+      }
       return;
     }
     if (state === "connecting" || state === "closed") {
@@ -990,9 +1161,17 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
   );
 
   entry.themeObserver = new MutationObserver(() => {
+    if (!isEntryActivelyVisible(entry)) {
+      entry.pendingThemeSync = true;
+      return;
+    }
     if (entry.themeRefreshFrame !== 0) return;
     entry.themeRefreshFrame = window.requestAnimationFrame(() => {
       entry.themeRefreshFrame = 0;
+      if (!isEntryActivelyVisible(entry)) {
+        entry.pendingThemeSync = true;
+        return;
+      }
       syncTheme(entry);
     });
   });
@@ -1008,12 +1187,24 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
       if (event.type === "output") {
         setRuntimeStatus(entry, "ready");
         entry.outputEventVersion += 1;
-        scheduleWrite(entry, event.data, event.byteLength ?? terminalByteLength(event.data));
+        const byteLength = event.byteLength ?? terminalByteLength(event.data);
+        if (!isEntryActivelyVisible(entry)) {
+          bufferHiddenOutput(entry, event.data, byteLength);
+          return;
+        }
+        scheduleWrite(entry, event.data, byteLength);
         return;
       }
 
       if (event.type === "started" || event.type === "restarted") {
         entry.hasHandledExit = false;
+        if (!isEntryActivelyVisible(entry)) {
+          clearPendingWrites(entry);
+          clearHiddenOutputBuffer(entry);
+          entry.needsSnapshotReconcileOnShow = true;
+          setRuntimeStatus(entry, "ready");
+          return;
+        }
         const shouldReplaySnapshot =
           event.type === "restarted" || snapshotHasReplayPayload(event.snapshot);
         if (shouldReplaySnapshot) {
@@ -1028,6 +1219,11 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
         entry.titleInputBuffer = "";
         entry.linkMatchCache.clear();
         clearPendingWrites(entry);
+        clearHiddenOutputBuffer(entry);
+        if (!isEntryActivelyVisible(entry)) {
+          entry.needsSnapshotReconcileOnShow = true;
+          return;
+        }
         terminal.clear();
         terminal.write("\u001bc");
         return;
@@ -1076,7 +1272,7 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
         }
         entry.hasHandledExit = true;
         window.setTimeout(() => {
-          if (!entry.hasHandledExit) {
+          if (entry.disposed || !entry.hasHandledExit) {
             return;
           }
           entry.callbacks.onSessionExited();
@@ -1086,6 +1282,36 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
   );
 
   return entry;
+}
+
+function scheduleAutomaticTerminalFocus(
+  entry: TerminalRuntimeEntry,
+  focusOwner = document.activeElement,
+): void {
+  // Automatic activation must not bring a background window forward; recheck after the frame since focus may change.
+  if (!document.hasFocus() || hasOpenDismissibleOverlay(entry.container)) return;
+  window.requestAnimationFrame(() => {
+    if (
+      entry.disposed ||
+      !entry.viewState.autoFocus ||
+      !entry.viewState.isVisible ||
+      !entry.container?.isConnected ||
+      !document.hasFocus() ||
+      hasOpenDismissibleOverlay(entry.container)
+    ) {
+      return;
+    }
+    const activeElement = document.activeElement;
+    if (
+      activeElement !== focusOwner &&
+      activeElement !== document.body &&
+      activeElement !== document.documentElement &&
+      !entry.wrapper.contains(activeElement)
+    ) {
+      return;
+    }
+    entry.terminal.focus();
+  });
 }
 
 function openTerminal(entry: TerminalRuntimeEntry): void {
@@ -1098,11 +1324,29 @@ function openTerminal(entry: TerminalRuntimeEntry): void {
   setRuntimeStatus(entry, "connecting");
   const outputEventVersionAtOpen = entry.outputEventVersion;
   const openInput = buildOpenInput(entry);
+  const windowHadFocusAtOpen = document.hasFocus();
+  const focusOwnerAtOpen = document.activeElement;
 
   void api.terminal
     .open(openInput)
     .then((snapshot) => {
-      if (entry.disposed) return;
+      if (entry.disposed) {
+        if (entry.providerAuthInstanceId)
+          void api.terminal
+            .close({ threadId: entry.threadId, terminalId: entry.terminalId, deleteHistory: true })
+            .catch(() => undefined);
+        return;
+      }
+      if (snapshot.status === "error" || snapshot.status === "exited") {
+        replaySnapshot(entry, snapshot, () =>
+          setRuntimeStatus(entry, snapshot.status === "error" ? "error" : "exited"),
+        );
+        if (snapshot.status === "exited" && !entry.hasHandledExit) {
+          entry.hasHandledExit = true;
+          entry.callbacks.onSessionExited();
+        }
+        return;
+      }
       if (
         snapshotHasReplayPayload(snapshot) &&
         entry.outputEventVersion === outputEventVersionAtOpen
@@ -1130,15 +1374,11 @@ function openTerminal(entry: TerminalRuntimeEntry): void {
               }
               replaySnapshot(entry, nextSnapshot, () => setRuntimeStatus(entry, "ready"));
             })
-            .catch(() => {
-              // Best-effort recovery only; the original open already succeeded.
-            });
+            .catch(() => {});
         }, OPEN_SNAPSHOT_RECONCILE_DELAY_MS);
       }
-      if (entry.viewState.autoFocus) {
-        window.requestAnimationFrame(() => {
-          entry.terminal.focus();
-        });
+      if (entry.viewState.autoFocus && windowHadFocusAtOpen) {
+        scheduleAutomaticTerminalFocus(entry, focusOwnerAtOpen);
       }
     })
     .catch((error) => {
@@ -1157,10 +1397,16 @@ export function attachRuntimeToContainer(
   if (entry.container !== container) {
     detachRuntimeFromContainer(entry);
     entry.container = container;
+    entry.lastDetachedAt = null;
     container.append(entry.wrapper);
   }
 
   updateRuntimeViewState(entry, viewState);
+  if (viewState.isVisible) {
+    wakeHiddenEntryForDisplay(entry);
+  } else {
+    setTerminalCursorBlink(entry, false);
+  }
   maybeLoadWebglAddon(entry);
   ensureResizeObserver(entry);
   startVisibilityRecovery(entry);
@@ -1176,6 +1422,7 @@ export function updateRuntimeViewState(
 
   if (entry.container) {
     if (nextViewState.isVisible && !wasVisible) {
+      wakeHiddenEntryForDisplay(entry);
       maybeLoadWebglAddon(entry);
       applyInitialVisualResize(entry);
       ensureResizeObserver(entry);
@@ -1185,13 +1432,13 @@ export function updateRuntimeViewState(
       stopVisibilityRecovery(entry);
       disposeWebglAddon(entry);
       clearAttachDisposables(entry);
+      parkPendingWritesWhileHidden(entry);
+      setTerminalCursorBlink(entry, false);
     }
   }
 
   if (nextViewState.autoFocus) {
-    window.requestAnimationFrame(() => {
-      entry.terminal.focus();
-    });
+    scheduleAutomaticTerminalFocus(entry);
   }
 }
 
@@ -1201,9 +1448,12 @@ export function detachRuntimeFromContainer(entry: TerminalRuntimeEntry): void {
   disposeWebglAddon(entry);
   clearAttachDisposables(entry);
   clearBackendResizeTimer(entry);
+  parkPendingWritesWhileHidden(entry);
+  setTerminalCursorBlink(entry, false);
   entry.pendingResize = null;
   entry.lastSentResize = null;
   entry.lastVisualResizeAt = 0;
+  entry.lastDetachedAt = Date.now();
   getTerminalParkingContainer().append(entry.wrapper);
   entry.container = null;
 }
@@ -1211,9 +1461,10 @@ export function detachRuntimeFromContainer(entry: TerminalRuntimeEntry): void {
 export function disposeRuntimeEntry(entry: TerminalRuntimeEntry): void {
   detachRuntimeFromContainer(entry);
   entry.disposed = true;
-  // Closing a terminal should not synchronously paint queued output into a buffer
-  // that is about to be destroyed; acknowledge and drop it to keep close latency low.
   clearPendingWrites(entry);
+  clearHiddenOutputBuffer(entry);
+  entry.needsSnapshotReconcileOnShow = false;
+  entry.wrapper.remove();
   entry.unsubscribeTerminalEvents?.();
   entry.unsubscribeTerminalEvents = null;
   entry.querySuppressionDispose?.();

@@ -10,6 +10,7 @@ import {
 } from "../Services/ThreadDiagnosticsQuery.ts";
 
 const OPERATIONAL_DIAGNOSTIC_CAP = 10_000;
+const OPERATIONAL_DIAGNOSTIC_RETENTION_PRUNE_INTERVAL = 50;
 
 interface ActivityRow extends Omit<DiagnosticThreadActivity, "payload"> {
   readonly payloadJson: string;
@@ -90,6 +91,9 @@ const makeThreadDiagnosticsQuery = Effect.gen(function* () {
     );
   };
 
+  // Retention runs every Nth insert because two DELETEs cost a scan per write; the first insert per process still prunes.
+  let insertsSinceRetentionPrune = OPERATIONAL_DIAGNOSTIC_RETENTION_PRUNE_INTERVAL;
+
   const recordOperationalDiagnostic: ThreadDiagnosticsQueryShape["recordOperationalDiagnostic"] = (
     input,
   ) =>
@@ -104,6 +108,11 @@ const makeThreadDiagnosticsQuery = Effect.gen(function* () {
                 ${input.code ?? null}, ${JSON.stringify(input.detail)}, ${input.occurredAt}
               )
             `;
+          insertsSinceRetentionPrune += 1;
+          if (insertsSinceRetentionPrune < OPERATIONAL_DIAGNOSTIC_RETENTION_PRUNE_INTERVAL) {
+            return;
+          }
+          insertsSinceRetentionPrune = 0;
           yield* sql`
               DELETE FROM operational_diagnostics
               WHERE occurred_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-30 days')

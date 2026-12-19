@@ -1,8 +1,5 @@
-// FILE: storeTestFixtures.ts
-// Purpose: Shared builders for store facade, projection, and event reducer tests.
-// Exports: Minimal normalized-state and orchestration payload fixtures.
-
 import {
+  ProviderInstanceId,
   EventId,
   ProjectId,
   ThreadId,
@@ -16,6 +13,7 @@ import {
 import { getThreadsFromState } from "./threadDerivation";
 import type { AppState } from "./storeState";
 import { DEFAULT_INTERACTION_MODE, DEFAULT_RUNTIME_MODE, type Thread } from "./types";
+import { vi, type Mock } from "vitest";
 
 export function makeThread(overrides: Partial<Thread> = {}): Thread {
   return {
@@ -38,6 +36,7 @@ export function makeThread(overrides: Partial<Thread> = {}): Thread {
     createdAt: "2026-02-13T00:00:00.000Z",
     latestTurn: null,
     latestUserMessageAt: null,
+    latestHumanMessageAt: null,
     hasPendingApprovals: false,
     hasPendingUserInput: false,
     hasActionableProposedPlan: false,
@@ -91,6 +90,7 @@ export function makeActivity(overrides: {
   payload?: OrchestrationThreadActivity["payload"];
   turnId?: string;
   sequence?: number;
+  sequenceSource?: OrchestrationThreadActivity["sequenceSource"];
 }): OrchestrationThreadActivity {
   return {
     id: EventId.makeUnsafe(overrides.id ?? crypto.randomUUID()),
@@ -101,6 +101,7 @@ export function makeActivity(overrides: {
     payload: overrides.payload ?? {},
     turnId: overrides.turnId ? TurnId.makeUnsafe(overrides.turnId) : null,
     ...(overrides.sequence !== undefined ? { sequence: overrides.sequence } : {}),
+    ...(overrides.sequenceSource !== undefined ? { sequenceSource: overrides.sequenceSource } : {}),
   };
 }
 
@@ -271,3 +272,39 @@ export function makeReadModelProject(
 }
 
 export const threadsOf = getThreadsFromState;
+
+export function makeFakeWindow(storage: Map<string, string>): {
+  localStorage: {
+    getItem: (key: string) => string | null;
+    setItem: Mock<(key: string, value: string) => void>;
+  };
+  addEventListener: Mock<() => void>;
+} {
+  const setItem = vi.fn((key: string, value: string) => {
+    storage.set(key, value);
+  });
+  return {
+    localStorage: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem,
+    },
+    addEventListener: vi.fn(),
+  };
+}
+
+export function makeUsageLimitRecovery(
+  overrides: Partial<NonNullable<Thread["usageLimitRecovery"]>> = {},
+): NonNullable<Thread["usageLimitRecovery"]> {
+  return {
+    id: "usage-limit-episode-1",
+    turnId: TurnId.makeUnsafe("limited-turn"),
+    resetAt: "2026-11-01T12:00:00.000Z",
+    autoResume: true,
+    provider: "codex",
+    providerInstanceId: ProviderInstanceId.makeUnsafe("codex"),
+    model: "gpt-5.3-codex",
+    bindingKey: "test-binding",
+    policyEpoch: 1,
+    ...overrides,
+  };
+}

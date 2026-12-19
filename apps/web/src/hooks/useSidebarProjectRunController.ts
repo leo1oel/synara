@@ -1,8 +1,3 @@
-// FILE: useSidebarProjectRunController.ts
-// Purpose: Owns Sidebar project-run discovery, server attribution, dialog state, and lifecycle actions.
-// Layer: Web Sidebar controller hook
-// Exports: useSidebarProjectRunController
-
 import {
   type ProjectDiscoveredScriptTarget,
   type ProjectId,
@@ -24,8 +19,10 @@ import {
   selectPrimaryProjectRunCommand,
   upsertProjectRunCommandScripts,
 } from "../projectRunTargets";
-import { projectScriptRuntimeEnv } from "../projectScripts";
+import { projectScriptRuntimeEnv } from "@synara/shared/projectScripts";
 import type { Project } from "../types";
+import { useTranslation } from "~/i18n";
+import { settleAfter } from "~/lib/settle";
 
 export function firstLocalServerUrl(server: ServerLocalServerProcess): string | null {
   return server.addresses.find((address) => address.url)?.url ?? null;
@@ -46,7 +43,10 @@ export function useSidebarProjectRunController(input: {
   readonly projectById: ReadonlyMap<ProjectId, Project>;
   readonly homeDir: string | null;
   readonly chatWorkspaceRoot: string | null;
+  readonly deferDiscovery?: boolean;
 }) {
+  const { t } = useTranslation();
+
   const queryClient = useQueryClient();
   const projectRunsByProjectId = useProjectRunStore((state) => state.runsByProjectId);
   const storeUpsertProjectRun = useProjectRunStore((state) => state.upsertRun);
@@ -66,11 +66,12 @@ export function useSidebarProjectRunController(input: {
       ),
     [input.chatWorkspaceRoot, input.homeDir, input.projects],
   );
+  const discoveryEnabled = input.deferDiscovery !== true;
   const discoveryQueries = useQueries({
     queries: runnableProjects.map((project) =>
       projectDiscoverScriptsQueryOptions({
         cwd: project.cwd,
-        enabled: !project.scripts.some((script) => !script.runOnWorktreeCreate),
+        enabled: discoveryEnabled && !project.scripts.some((script) => !script.runOnWorktreeCreate),
       }),
     ),
   });
@@ -108,7 +109,7 @@ export function useSidebarProjectRunController(input: {
   const localServersQuery = useQuery(
     sidebarLocalServersQueryOptions({
       hasActiveProjectRun,
-      hasProjects: runnableProjects.length > 0,
+      hasProjects: (discoveryEnabled || hasActiveProjectRun) && runnableProjects.length > 0,
     }),
   );
   const serverByProjectId = useMemo(() => {
@@ -174,8 +175,9 @@ export function useSidebarProjectRunController(input: {
         storeRemoveProjectRun(projectId);
         toastManager.add({
           type: "error",
-          title: `Failed to run "${project.name}"`,
-          description: error instanceof Error ? error.message : "Unable to start the run command.",
+          title: t("workspace:failedToRun", { value0: project.name }),
+          description:
+            error instanceof Error ? error.message : t("workspace:unableToStartTheRunCommand"),
         });
       }
     },
@@ -185,6 +187,7 @@ export function useSidebarProjectRunController(input: {
       queryClient,
       storeRemoveProjectRun,
       storeUpsertProjectRun,
+      t,
     ],
   );
 
@@ -196,42 +199,50 @@ export function useSidebarProjectRunController(input: {
         return;
       }
       storeRemoveProjectRun(projectId);
-      try {
-        await api.projects.stopDevServer({ projectId });
-      } catch (error) {
-        try {
-          const { servers } = await api.projects.listDevServers();
-          useProjectRunStore.getState().replaceAll(servers);
-        } catch {
-          // The dev-server event stream remains the final reconciliation path.
-        }
-        toastManager.add({
-          type: "error",
-          title: "Failed to stop run",
-          description: error instanceof Error ? error.message : "Unable to stop the dev server.",
-        });
-      } finally {
-        void queryClient.invalidateQueries({ queryKey: serverQueryKeys.localServers() });
-      }
+      await settleAfter(
+        async () => {
+          try {
+            await api.projects.stopDevServer({ projectId });
+          } catch (error) {
+            try {
+              const { servers } = await api.projects.listDevServers();
+              useProjectRunStore.getState().replaceAll(servers);
+            } catch {}
+            toastManager.add({
+              type: "error",
+              title: t("workspace:toast_failedToStopRun"),
+              description:
+                error instanceof Error ? error.message : t("workspace:unableToStopTheDevServer"),
+            });
+          }
+        },
+        () => {
+          void queryClient.invalidateQueries({ queryKey: serverQueryKeys.localServers() });
+        },
+      );
     },
-    [queryClient, storeRemoveProjectRun],
+    [queryClient, storeRemoveProjectRun, t],
   );
 
-  const openProjectRunServer = useCallback(async (projectId: ProjectId) => {
-    const api = readNativeApi();
-    const server = serverByProjectIdRef.current.get(projectId);
-    const url = server ? firstLocalServerUrl(server) : null;
-    if (!api || !server || !url) return;
-    try {
-      await api.shell.openExternal(url);
-    } catch (error) {
-      toastManager.add({
-        type: "error",
-        title: `Unable to open ${localServerAddressLabel(server)}`,
-        description: error instanceof Error ? error.message : "Unable to open the local server.",
-      });
-    }
-  }, []);
+  const openProjectRunServer = useCallback(
+    async (projectId: ProjectId) => {
+      const api = readNativeApi();
+      const server = serverByProjectIdRef.current.get(projectId);
+      const url = server ? firstLocalServerUrl(server) : null;
+      if (!api || !server || !url) return;
+      try {
+        await api.shell.openExternal(url);
+      } catch (error) {
+        toastManager.add({
+          type: "error",
+          title: t("workspace:unableToOpen", { value0: localServerAddressLabel(server) }),
+          description:
+            error instanceof Error ? error.message : t("workspace:unableToOpenTheLocalServer"),
+        });
+      }
+    },
+    [t],
+  );
 
   const persistProjectRunCommand = useCallback(
     async (projectId: ProjectId, command: string) => {

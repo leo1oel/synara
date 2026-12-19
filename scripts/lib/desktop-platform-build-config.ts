@@ -1,10 +1,23 @@
-// FILE: desktop-platform-build-config.ts
-// Purpose: Builds platform-specific electron-builder config fragments for desktop artifacts.
-// Layer: Release/build helper
-// Depends on: Desktop packaging policy and electron-builder config shape.
+import { fileURLToPath } from "node:url";
+
+import { UI_LOCALES } from "@synara/contracts/uiLocale";
+import {
+  synaraDesktopIdentity,
+  type SynaraPackagedDesktopFlavor,
+} from "@synara/shared/desktopIdentity";
+
+import {
+  createDesktopBundleFilePatterns,
+  preserveDependencyDiagnostics,
+} from "./desktop-bundle-files.ts";
+import { MAC_ICON_ASSET_NAME, MAC_ICON_COMPOSER_DEPLOYMENT_TARGET } from "./mac-icon-catalog.ts";
 
 export const MICROPHONE_USAGE_DESCRIPTION =
-  "Synara needs microphone access so you can record voice notes and transcribe them into the chat composer.";
+  "Synara needs microphone access so you can record voice notes and transcribe them into the chat composer, and, if you turn it on, to move the chat message trail with your voice.";
+export const AUDIO_CAPTURE_USAGE_DESCRIPTION =
+  "Synara reads how loud your Mac's audio is to animate the chat message trail. The audio itself is never recorded.";
+export const MAC_MINIMUM_SYSTEM_VERSION = "13.0";
+export const MAC_MINIMUM_DARWIN_VERSION = "22.0.0";
 export const MAC_ENTITLEMENTS_PATH = "apps/desktop/resources/entitlements.mac.plist";
 export const MAC_INHERITED_ENTITLEMENTS_PATH =
   "apps/desktop/resources/entitlements.mac.inherit.plist";
@@ -12,14 +25,34 @@ export const MAC_APPSNAP_HELPER_STAGE_PATH =
   "apps/desktop/native/appsnap/build/synara-appsnap-helper";
 export const MAC_APPSNAP_HELPER_ASAR_EXCLUSION = "!apps/desktop/native/appsnap/build/**";
 export const MAC_APPSNAP_HELPER_BUNDLE_PATH = "Contents/Helpers/synara-appsnap-helper";
+export const MAC_WINDOW_MATERIAL_ADDON_STAGE_PATH =
+  "apps/desktop/native/window-material/build/synara-window-material.node";
+export const MAC_WINDOW_MATERIAL_ADDON_ASAR_EXCLUSION = "!apps/desktop/native/window-material/**";
+export const MAC_WINDOW_MATERIAL_ADDON_BUNDLE_PATH =
+  "Contents/Frameworks/synara-window-material.node";
+export const MAC_DEVICE_HELPER_STAGE_PATH = "apps/server/dist/device-helper";
+export const MAC_DEVICE_HELPER_RESOURCE_PATH = "Resources/device-helper";
+// electron-builder NSIS `guid` for Stable; the uninstall registry key is the raw GUID without braces.
 export const WINDOWS_INSTALLER_GUID = "368107a8-afe6-5db5-ab3b-d4f331684868";
+// Remote must install alongside Stable; the retired Beta's GUID a8e63b48-d4f3-4db5-9e12-368107afe65d stays reserved.
+const REMOTE_WINDOWS_INSTALLER_GUID = "7639a24e-c753-4f4c-b4e3-37b259bdc793";
+export { MAC_ICON_ASSET_NAME, MAC_ICON_COMPOSER_DEPLOYMENT_TARGET };
+export const MAC_ICON_ASSETS_CAR_STAGE_PATH = "apps/desktop/resources/Assets.car";
+export const MAC_ICON_ASSETS_CAR_BUNDLE_PATH = "Resources/Assets.car";
 const MAC_DMG_ICON_PATH = "icon.icns";
-export const NODE_PTY_ASAR_UNPACK_GLOBS = ["node_modules/node-pty/**"] as const;
+// Signing the 223 Chromium .pak files took 669 of ~724 codesign calls; the framework signature already seals their hash.
+export const MAC_SIGN_IGNORE_PATTERNS = ["\\.pak$"] as const;
+const NODE_PTY_ASAR_UNPACK_GLOBS = ["node_modules/node-pty/**"] as const;
 
 export interface DesktopPlatformBuildConfig {
+  readonly afterSign?: string;
+  readonly afterPack?: string;
+  readonly onNodeModuleFile?: string;
   readonly asarUnpack?: ReadonlyArray<string>;
   readonly dmg?: Record<string, unknown>;
+  readonly electronLanguages?: ReadonlyArray<string>;
   readonly extraFiles?: ReadonlyArray<Record<string, string>>;
+  readonly extraResources?: ReadonlyArray<Record<string, string>>;
   readonly files?: ReadonlyArray<string>;
   readonly linux?: Record<string, unknown>;
   readonly mac?: Record<string, unknown>;
@@ -27,11 +60,21 @@ export interface DesktopPlatformBuildConfig {
   readonly win?: Record<string, unknown>;
 }
 
+const ELECTRON_LOCALE_CODES: Readonly<Record<string, ReadonlyArray<string>>> = {
+  en: ["en-US", "en-GB", "en_GB"],
+};
+
+export function electronLanguagesForFlavor(): string[] {
+  return UI_LOCALES.flatMap((locale) => ELECTRON_LOCALE_CODES[locale] ?? [locale]);
+}
+
 export interface CreateDesktopPlatformBuildConfigInput {
   readonly platform: "linux" | "mac" | "win";
   readonly target: string;
   readonly signed?: boolean;
+  readonly adHocSign?: boolean;
   readonly windowsAzureSignOptions?: Record<string, string>;
+  readonly flavor?: SynaraPackagedDesktopFlavor | undefined;
 }
 
 export interface DesktopNativeBuildHostInput {
@@ -65,40 +108,103 @@ export function validateDesktopNativeBuildHost(input: DesktopNativeBuildHostInpu
 export function createDesktopPlatformBuildConfig(
   input: CreateDesktopPlatformBuildConfigInput,
 ): DesktopPlatformBuildConfig {
-  const nativePackaging = { asarUnpack: [...NODE_PTY_ASAR_UNPACK_GLOBS] };
+  const files = createDesktopBundleFilePatterns(input.platform, {
+    diagnostics: preserveDependencyDiagnostics(process.env),
+  });
+  const connectorResources = { from: "apps/desktop/resources/cloudflared", to: "cloudflared" };
+  const nativePackaging = {
+    asarUnpack: [...NODE_PTY_ASAR_UNPACK_GLOBS],
+    electronLanguages: electronLanguagesForFlavor(),
+    files,
+    extraResources: [connectorResources],
+    // TypeScript reads these declarations at runtime in the intelligence worker, but electron-builder removes dependency .d.ts files.
+    onNodeModuleFile: fileURLToPath(new URL("./desktop-runtime-files.cjs", import.meta.url)),
+  };
 
   if (input.platform === "mac") {
     const mac = {
-      target: input.target === "dmg" ? [input.target, "zip"] : [input.target],
+      // The finalizer creates the updater ZIP with ditto after notarization; a builder ZIP would compress twice and yield a discarded blockmap.
+      target: [input.target],
       icon: MAC_DMG_ICON_PATH,
       category: "public.app-category.developer-tools",
+      // The bundled Claude and Cua native executables require macOS 13, so launch metadata must match.
+      minimumSystemVersion: MAC_MINIMUM_SYSTEM_VERSION,
       hardenedRuntime: input.signed === true,
-      notarize: input.signed === true,
+      notarize: false,
+      // Use electron-builder's per-file signing with entitlements; the linker signature alone does not seal Info.plist or resources.
+      ...(input.adHocSign === true && input.signed !== true
+        ? { identity: "-", timestamp: "none" }
+        : {}),
       entitlements: MAC_ENTITLEMENTS_PATH,
       entitlementsInherit: MAC_INHERITED_ENTITLEMENTS_PATH,
-      binaries: [MAC_APPSNAP_HELPER_BUNDLE_PATH],
-      // The universal build stages the same pre-lipo'd helper in both app trees.
-      // @electron/universal needs this pattern to preserve that existing fat binary.
-      x64ArchFiles: MAC_APPSNAP_HELPER_BUNDLE_PATH,
+      signIgnore: [...MAC_SIGN_IGNORE_PATTERNS],
+      binaries: [
+        MAC_APPSNAP_HELPER_BUNDLE_PATH,
+        MAC_WINDOW_MATERIAL_ADDON_BUNDLE_PATH,
+        "Contents/Resources/cua-driver/cua-driver",
+        "Contents/Resources/cloudflared/cloudflared",
+      ],
+      // The universal build stages the same pre-lipo'd helper and addon in both trees; @electron/universal needs this pattern to keep them.
+      x64ArchFiles:
+        "Contents/{Helpers/synara-appsnap-helper,Frameworks/synara-window-material.node,Resources/cua-driver/cua-driver,Resources/cloudflared/cloudflared}",
       extendInfo: {
         NSMicrophoneUsageDescription: MICROPHONE_USAGE_DESCRIPTION,
+        NSAudioCaptureUsageDescription: AUDIO_CAPTURE_USAGE_DESCRIPTION,
+        NSScreenCaptureUsageDescription:
+          "Synara captures the windows you authorize for Computer use.",
+        NSAccessibilityUsageDescription:
+          "Synara controls the windows you authorize for Computer use.",
+        NSLocalNetworkUsageDescription:
+          "Synara connects to the browsers it drives on this Mac so agents can browse in the background.",
+        CFBundleIconName: MAC_ICON_ASSET_NAME,
       },
     } satisfies Record<string, unknown>;
 
     return {
       ...nativePackaging,
+      ...(input.signed === true
+        ? {
+            afterPack: fileURLToPath(new URL("./mac-after-pack.cjs", import.meta.url)),
+            afterSign: fileURLToPath(new URL("./mac-after-sign.cjs", import.meta.url)),
+          }
+        : {}),
       dmg: {
+        background: "apps/desktop/resources/dmgly/assets/dmg-background.png",
+        window: { width: 642, height: 406 },
+        iconSize: 128,
+        contents: [
+          { x: 172, y: 135, type: "file" },
+          { x: 514, y: 241, type: "link", path: "/Applications" },
+        ],
         sign: input.signed === true,
-        // The signed release flow notarizes and staples the DMG after electron-builder exits.
-        // Do not emit a blockmap/update entry whose hashes would describe the pre-stapled image;
-        // macOS auto-updates use the separately finalized ZIP artifact.
+        // The DMG is notarized and stapled after electron-builder exits, so a blockmap now would hash the pre-stapled image.
         writeUpdateInfo: false,
       },
-      files: ["**/*", MAC_APPSNAP_HELPER_ASAR_EXCLUSION],
+      files: [
+        ...files,
+        MAC_APPSNAP_HELPER_ASAR_EXCLUSION,
+        MAC_WINDOW_MATERIAL_ADDON_ASAR_EXCLUSION,
+        "!apps/desktop/resources/cua-driver/**",
+        "!apps/desktop/prod-resources/cua-driver/**",
+      ],
       extraFiles: [
+        { from: "apps/desktop/resources/cua-driver", to: "Resources/cua-driver" },
         {
           from: MAC_APPSNAP_HELPER_STAGE_PATH,
           to: "Helpers/synara-appsnap-helper",
+        },
+        {
+          from: MAC_WINDOW_MATERIAL_ADDON_STAGE_PATH,
+          to: "Frameworks/synara-window-material.node",
+        },
+        {
+          from: MAC_DEVICE_HELPER_STAGE_PATH,
+          to: MAC_DEVICE_HELPER_RESOURCE_PATH,
+        },
+        // electron-builder only places an ICNS, so the compiled asset catalog is copied into Contents/Resources by hand.
+        {
+          from: MAC_ICON_ASSETS_CAR_STAGE_PATH,
+          to: MAC_ICON_ASSETS_CAR_BUNDLE_PATH,
         },
       ],
       mac,
@@ -106,16 +212,27 @@ export function createDesktopPlatformBuildConfig(
   }
 
   if (input.platform === "linux") {
+    const linuxName = synaraDesktopIdentity(input.flavor ?? "production").userDataDirectoryName;
     return {
       ...nativePackaging,
+      // The driver is spawned by path and cannot run from inside app.asar, so keep the staged copy outside the archive.
+      files: [
+        ...files,
+        "!apps/desktop/resources/cua-driver/**",
+        "!apps/desktop/prod-resources/cua-driver/**",
+      ],
+      extraResources: [
+        connectorResources,
+        { from: "apps/desktop/resources/cua-driver", to: "cua-driver" },
+      ],
       linux: {
         target: [input.target],
-        executableName: "synara",
+        executableName: linuxName,
         icon: "icon.png",
         category: "Development",
         desktop: {
           entry: {
-            StartupWMClass: "synara",
+            StartupWMClass: linuxName,
           },
         },
       },
@@ -124,10 +241,8 @@ export function createDesktopPlatformBuildConfig(
 
   return {
     ...nativePackaging,
-    // Keep the Windows product registration stable while the public app ID changes.
-    // This lets NSIS updates replace the existing installation and own its uninstaller.
     nsis: {
-      guid: WINDOWS_INSTALLER_GUID,
+      guid: input.flavor === "remote" ? REMOTE_WINDOWS_INSTALLER_GUID : WINDOWS_INSTALLER_GUID,
     },
     win: {
       target: [input.target],

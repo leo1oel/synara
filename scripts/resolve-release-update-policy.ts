@@ -1,6 +1,3 @@
-// FILE: resolve-release-update-policy.ts
-// Purpose: Resolves release metadata for GitHub Actions from the checked-in lane policy.
-
 import { appendFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,6 +22,7 @@ const output = {
   release_lane: policy.lane,
   bridge_tag: policy.bridgeTag,
   update_channel: policy.channel,
+  desktop_flavor: policy.desktopFlavor,
 };
 
 const githubOutput = process.env.GITHUB_OUTPUT;

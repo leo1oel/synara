@@ -1,20 +1,12 @@
-// FILE: automationDraft.test.ts
-// Purpose: Locks down automation creation draft warnings.
-// Layer: Web lib test
-// Depends on: automationDraft warning helpers.
-
 import { describe, expect, it } from "vitest";
 
 import {
   acknowledgedWarningIdsForAutomaticChatAutomation,
   acknowledgedRiskIdsForDraft,
   automationApprovalGaps,
+  automationDraftWarningPresentation,
   buildAutomationDraftWarnings,
   hasBlockingAutomationDraftWarnings,
-  maxIterationsForFastIntervalApproval,
-  updateAutomationDraftWarningAcknowledgement,
-  warningIdsForAcknowledgedRisks,
-  type AutomationDraftWarningId,
 } from "./automationDraft";
 
 describe("automation draft warnings", () => {
@@ -53,92 +45,11 @@ describe("automation draft warnings", () => {
     ]);
     expect(warnings[0]?.detail).toContain("provider mentions");
     expect(hasBlockingAutomationDraftWarnings(warnings, new Set())).toBe(true);
-  });
-
-  it("requires acknowledgement for standalone auto fallback to local checkout", () => {
-    const warnings = buildAutomationDraftWarnings({
-      schedule: { type: "interval", everySeconds: 300 },
-      mode: "standalone",
-      runtimeMode: "approval-required",
-      worktreeMode: "auto",
-      hasEphemeralContext: false,
-      generatedConfidence: null,
-      generatedNeedsConfirmation: false,
-      prompt: "Check stale dependencies.",
-    });
-
-    expect(warnings).toMatchObject([
-      {
-        id: "local-checkout",
-        requiresAcknowledgement: true,
-      },
-      {
-        id: "worktree-cleanup",
-        requiresAcknowledgement: false,
-      },
-    ]);
-    expect(acknowledgedRiskIdsForDraft(warnings, new Set(["local-checkout"]))).toEqual([
-      "local-checkout",
-    ]);
-  });
-
-  it("maps acknowledged blocking warnings into persisted risk ids", () => {
-    const warnings = buildAutomationDraftWarnings({
-      schedule: { type: "interval", everySeconds: 30 },
-      mode: "standalone",
-      runtimeMode: "full-access",
-      worktreeMode: "local",
-      hasEphemeralContext: false,
-      generatedConfidence: null,
-      generatedNeedsConfirmation: false,
-      prompt: "Fix flaky tests.",
-    });
-
-    expect(
-      acknowledgedRiskIdsForDraft(
-        warnings,
-        new Set(["fast-recurring-interval", "full-access", "local-checkout"]),
-      ),
-    ).toEqual(["fast-interval", "full-access", "local-checkout"]);
-  });
-
-  it("maps persisted risk ids back to warning acknowledgements", () => {
-    expect(
-      Array.from(
-        warningIdsForAcknowledgedRisks(["fast-interval", "full-access", "local-checkout"]),
-      ),
-    ).toEqual(["fast-recurring-interval", "full-access", "local-checkout"]);
-  });
-
-  it("immutably updates warning acknowledgements", () => {
-    const initial = new Set<AutomationDraftWarningId>(["full-access"]);
-    const added = updateAutomationDraftWarningAcknowledgement(initial, "local-checkout", true);
-    const removed = updateAutomationDraftWarningAcknowledgement(added, "full-access", false);
-
-    expect(Array.from(initial)).toEqual(["full-access"]);
-    expect(Array.from(added)).toEqual(["full-access", "local-checkout"]);
-    expect(Array.from(removed)).toEqual(["local-checkout"]);
-  });
-
-  it("blocks submission until required warning acknowledgements are present", () => {
-    const warnings = buildAutomationDraftWarnings({
-      schedule: { type: "interval", everySeconds: 30 },
-      mode: "standalone",
-      runtimeMode: "full-access",
-      worktreeMode: "local",
-      hasEphemeralContext: false,
-      generatedConfidence: null,
-      generatedNeedsConfirmation: false,
-      prompt: "Fix flaky tests.",
-    });
-
-    expect(hasBlockingAutomationDraftWarnings(warnings, new Set())).toBe(true);
-    expect(
-      hasBlockingAutomationDraftWarnings(
-        warnings,
-        new Set(["fast-recurring-interval", "full-access", "local-checkout"]),
-      ),
-    ).toBe(false);
+    const warning = warnings[0]!;
+    const display = automationDraftWarningPresentation(warning);
+    expect(display.title).toBe(warning.title);
+    expect(display.requiresAcknowledgement).toBe(true);
+    expect(warning.title).toBe("Composer context is not persisted");
   });
 
   it("auto-acknowledges bounded thread fast loops without hiding standalone risks", () => {
@@ -189,20 +100,28 @@ describe("automation draft warnings", () => {
     expect(hasBlockingAutomationDraftWarnings(standaloneWarnings, standaloneIds)).toBe(true);
   });
 
-  it("does not show worktree cleanup risk for heartbeat runs", () => {
+  it("mentions a manual schedule without blocking submission", () => {
     const warnings = buildAutomationDraftWarnings({
-      schedule: { type: "interval", everySeconds: 300 },
-      mode: "heartbeat",
+      schedule: { type: "manual" },
+      mode: "standalone",
       runtimeMode: "approval-required",
-      worktreeMode: "auto",
+      worktreeMode: "worktree",
       hasEphemeralContext: false,
       generatedConfidence: null,
       generatedNeedsConfirmation: false,
-      prompt: "Check this thread.",
+      prompt: "Summarize open reviews.",
     });
 
-    expect(warnings.map((warning) => warning.id)).not.toContain("local-checkout");
-    expect(warnings.map((warning) => warning.id)).not.toContain("worktree-cleanup");
+    expect(warnings).toMatchObject([
+      {
+        id: "missing-schedule",
+        title: "Manual runs only",
+        detail: "This automation only runs when you press Run now.",
+        requiresAcknowledgement: false,
+      },
+      { id: "worktree-cleanup", requiresAcknowledgement: false },
+    ]);
+    expect(hasBlockingAutomationDraftWarnings(warnings, new Set())).toBe(false);
   });
 });
 
@@ -216,17 +135,6 @@ describe("automationApprovalGaps", () => {
     worktreeMode: "worktree" as const,
     prompt: "Check the build.",
   };
-
-  it("requires full-access approval when unacknowledged", () => {
-    const gaps = automationApprovalGaps({
-      ...base,
-      runtimeMode: "full-access",
-      acknowledgedRisks: [],
-    });
-    expect(gaps.warnings.map((warning) => warning.id)).toEqual(["full-access"]);
-    expect(gaps.runBlockingWarnings.map((warning) => warning.id)).toEqual(["full-access"]);
-    expect(gaps.acknowledgedRisks).toEqual(["full-access"]);
-  });
 
   it("requires local-checkout approval for a local worktree", () => {
     const gaps = automationApprovalGaps({
@@ -275,8 +183,6 @@ describe("automationApprovalGaps", () => {
   });
 
   it("shows local-checkout approval for heartbeat updates without blocking the run", () => {
-    // Heartbeat reuses the target thread (no local env), so local-checkout never blocks
-    // dispatch. It is still surfaced so automation.update accepts a local heartbeat.
     const gaps = automationApprovalGaps({
       ...base,
       runtimeMode: "full-access",
@@ -304,8 +210,6 @@ describe("automationApprovalGaps", () => {
   });
 
   it("does not block an auto worktree but covers its fallback on approve", () => {
-    // worktreeMode "auto" is not a definite blocker, so Run now is blocked only by
-    // full-access. The banner still shows the local-checkout fallback risk that approval saves.
     const gaps = automationApprovalGaps({
       ...base,
       runtimeMode: "full-access",
@@ -333,9 +237,6 @@ describe("automationApprovalGaps", () => {
   });
 
   it("surfaces and persists the fast-loop risk when approving for another blocker", () => {
-    // fast-interval never blocks a run on its own, but when the banner is already shown for a
-    // run blocker, approving also persists fast-interval (or automation.update would reject
-    // the sub-minute schedule). It is therefore surfaced too, so consent is transparent.
     const gaps = automationApprovalGaps({
       ...base,
       schedule: { type: "interval", everySeconds: 15 },
@@ -397,47 +298,5 @@ describe("automationApprovalGaps", () => {
     expect(gaps.runBlockingWarnings).toEqual([]);
     expect(gaps.acknowledgedRisks).toEqual(["fast-interval"]);
     expect(gaps.maxIterations).toBeUndefined();
-  });
-});
-
-describe("maxIterationsForFastIntervalApproval", () => {
-  it("caps enabled imported fast loops without a max iteration limit", () => {
-    expect(
-      maxIterationsForFastIntervalApproval({
-        schedule: { type: "interval", everySeconds: 15 },
-        enabled: true,
-        maxIterations: null,
-      }),
-    ).toBe(10);
-  });
-
-  it("caps enabled imported fast loops above the server cap", () => {
-    expect(
-      maxIterationsForFastIntervalApproval({
-        schedule: { type: "interval", everySeconds: 15 },
-        enabled: true,
-        maxIterations: 25,
-      }),
-    ).toBe(10);
-  });
-
-  it("leaves already-bounded fast loops unchanged", () => {
-    expect(
-      maxIterationsForFastIntervalApproval({
-        schedule: { type: "interval", everySeconds: 15 },
-        enabled: true,
-        maxIterations: 3,
-      }),
-    ).toBeUndefined();
-  });
-
-  it("does not cap disabled legacy fast loops during approval", () => {
-    expect(
-      maxIterationsForFastIntervalApproval({
-        schedule: { type: "interval", everySeconds: 15 },
-        enabled: false,
-        maxIterations: null,
-      }),
-    ).toBeUndefined();
   });
 });

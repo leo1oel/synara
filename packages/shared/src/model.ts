@@ -1,46 +1,57 @@
 import {
+  CLAUDE_CODE_EFFORT_OPTIONS,
   DEFAULT_MODEL_BY_PROVIDER,
   MODEL_CAPABILITIES_INDEX,
   MODEL_OPTIONS_BY_PROVIDER,
   MODEL_SLUG_ALIASES_BY_PROVIDER,
+  OMP_THINKING_LEVEL_OPTIONS,
   type AntigravityModelOptions,
   type ClaudeApiEffort,
   type ClaudeModelOptions,
   type ClaudeCodeEffort,
-  type CodexModelOptions,
+  type CursorModelOptions,
+  type EffortOption,
   type GrokModelOptions,
   type GrokReasoningEffort,
   type ModelCapabilities,
   type ModelSelection,
   type ModelSlug,
   type OpenCodeModelOptions,
+  type ProviderModelDescriptor,
+  type ProviderModelVariantDescriptor,
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
   type PiModelOptions,
   type PiThinkingLevel,
+  type OmpModelOptions,
+  type OmpThinkingLevel,
   type ProviderKind,
   type ProviderWithDefaultModel,
-  CodexReasoningEffort,
 } from "@synara/contracts";
+import { humanizeModelSlug } from "./modelName";
+
+export { humanizeModelSlug, normalizeModelDisplayName } from "./modelName";
 
 const MODEL_SLUG_SET_BY_PROVIDER: Record<ProviderKind, ReadonlySet<ModelSlug>> = {
   claudeAgent: new Set(MODEL_OPTIONS_BY_PROVIDER.claudeAgent.map((option) => option.slug)),
   codex: new Set(MODEL_OPTIONS_BY_PROVIDER.codex.map((option) => option.slug)),
   cursor: new Set(MODEL_OPTIONS_BY_PROVIDER.cursor.map((option) => option.slug)),
-  // Antigravity's built-in list is intentionally empty; its CLI supplies the live catalog.
   antigravity: new Set<ModelSlug>(),
   grok: new Set(MODEL_OPTIONS_BY_PROVIDER.grok.map((option) => option.slug)),
   droid: new Set(MODEL_OPTIONS_BY_PROVIDER.droid.map((option) => option.slug)),
-  kilo: new Set(MODEL_OPTIONS_BY_PROVIDER.kilo.map((option) => option.slug)),
   opencode: new Set(MODEL_OPTIONS_BY_PROVIDER.opencode.map((option) => option.slug)),
   pi: new Set<ModelSlug>(),
+  devin: new Set<ModelSlug>(),
+  omp: new Set<ModelSlug>(),
 };
 
 export interface SelectableModelOption {
   slug: string;
   name: string;
+  aliases?: ReadonlyArray<string> | undefined;
 }
 
+const CLAUDE_CODE_EFFORT_SET: ReadonlySet<string> = new Set(CLAUDE_CODE_EFFORT_OPTIONS);
 const PI_THINKING_LEVEL_SET = new Set<PiThinkingLevel>([
   "off",
   "minimal",
@@ -48,7 +59,9 @@ const PI_THINKING_LEVEL_SET = new Set<PiThinkingLevel>([
   "medium",
   "high",
   "xhigh",
+  "max",
 ]);
+const OMP_THINKING_LEVEL_SET = new Set<OmpThinkingLevel>(OMP_THINKING_LEVEL_OPTIONS);
 export const EMPTY_MODEL_CAPABILITIES: ModelCapabilities = {
   reasoningEffortLevels: [],
   supportsFastMode: false,
@@ -56,12 +69,17 @@ export const EMPTY_MODEL_CAPABILITIES: ModelCapabilities = {
   promptInjectedEffortLevels: [],
   contextWindowOptions: [],
 };
+
+export function isClaudeCodeEffort(value: string): value is ClaudeCodeEffort {
+  return CLAUDE_CODE_EFFORT_SET.has(value);
+}
+
 export function getModelOptions(provider: ProviderKind = "codex") {
   return MODEL_OPTIONS_BY_PROVIDER[provider];
 }
 
 function hasDefaultModel(provider: ProviderKind): provider is ProviderWithDefaultModel {
-  return provider !== "pi";
+  return provider !== "pi" && provider !== "omp";
 }
 
 export function getDefaultModel(provider: "pi"): null;
@@ -77,21 +95,6 @@ const MODEL_NAME_BY_SLUG = new Map(
     .map((option) => [option.slug.toLowerCase(), option.name] as const),
 );
 
-// Turns a raw model slug into a readable label when no built-in name exists.
-// GPT slugs keep their canonical "GPT-x" casing; provider-scoped custom ids
-// ("vendor/model") stay verbatim; everything else is title-cased on -/_ .
-export function humanizeModelSlug(slug: string): string {
-  if (slug.toLowerCase().startsWith("gpt-")) {
-    const [, version, ...rest] = slug.split("-");
-    if (rest.length === 0) return `GPT-${version}`;
-    return `GPT-${version} ${rest.map((s) => s.charAt(0).toUpperCase() + s.slice(1)).join(" ")}`;
-  }
-  if (slug.includes("/")) {
-    return slug;
-  }
-  return slug.replace(/[-_]+/g, " ").replace(/\b\w/g, (char) => char.toUpperCase());
-}
-
 export function formatModelDisplayName(model: string | null | undefined): string | undefined {
   const normalized = trimOrNull(model);
   if (!normalized) {
@@ -101,7 +104,34 @@ export function formatModelDisplayName(model: string | null | undefined): string
   return MODEL_NAME_BY_SLUG.get(normalized.toLowerCase()) ?? humanizeModelSlug(normalized);
 }
 
-// ── Effort helpers ────────────────────────────────────────────────────
+// Claude Code resolves each bare name to its current release, which can be newer than the alias table.
+const CLAUDE_FLOATING_MODEL_ALIASES: ReadonlySet<string> = new Set([
+  "fable",
+  "opus",
+  "sonnet",
+  "haiku",
+]);
+
+export function isClaudeFloatingModelAlias(model: string | null | undefined): boolean {
+  return typeof model === "string" && CLAUDE_FLOATING_MODEL_ALIASES.has(model.trim().toLowerCase());
+}
+
+/** A bare Claude alias stays an alias so it keeps naming the model Claude Code runs after a release the static table doesn't know. */
+export function normalizeStoredModelSlug(
+  model: string | null | undefined,
+  provider: ProviderKind,
+): ModelSlug | null {
+  if (provider === "claudeAgent" && isClaudeFloatingModelAlias(model)) {
+    return model!.trim().toLowerCase() as ModelSlug;
+  }
+  return normalizeModelSlug(model, provider);
+}
+
+export function storedModelDisplaySlug(model: string, provider: ProviderKind): string {
+  return provider === "claudeAgent" && isClaudeFloatingModelAlias(model)
+    ? (normalizeModelSlug(model, provider) ?? model)
+    : model;
+}
 
 export function parseCursorCliReasoningEffort(model: string): string | undefined {
   const tokens = model.trim().toLowerCase().split("-");
@@ -129,32 +159,126 @@ export function parseCursorCliReasoningEffort(model: string): string | undefined
   return undefined;
 }
 
-/** Check whether a capabilities object includes a given effort value. */
 export function hasEffortLevel(caps: ModelCapabilities, value: string): boolean {
   return caps.reasoningEffortLevels.some((l) => l.value === value);
 }
 
-/** Return the default effort value for a capabilities object, or null if none. */
 export function getDefaultEffort(caps: ModelCapabilities): string | null {
   return caps.reasoningEffortLevels.find((l) => l.isDefault)?.value ?? null;
 }
 
-/** Check whether a capabilities object includes a given context window value. */
 export function hasContextWindowOption(caps: ModelCapabilities, value: string): boolean {
   return caps.contextWindowOptions.some((option) => option.value === value);
 }
 
-/** Return the default context window value for a capabilities object, or null if none. */
 export function getDefaultContextWindow(caps: ModelCapabilities): string | null {
   return caps.contextWindowOptions.find((option) => option.isDefault)?.value ?? null;
 }
 
-/** Check whether a Claude auto-compaction budget is supported. */
+const DEVIN_STATIC_MODEL_VARIANTS: Readonly<
+  Record<string, ReadonlyArray<ProviderModelVariantDescriptor>>
+> = {
+  "swe-1-6": [
+    { model: "swe-1-6", fastMode: false },
+    { model: "swe-1-6-fast", fastMode: true },
+  ],
+  "swe-1-7": [
+    { model: "swe-1-7", fastMode: false },
+    { model: "swe-1-7-lightning", fastMode: true },
+  ],
+};
+
+export function getDevinStaticModelVariants(
+  model: string | null | undefined,
+): ReadonlyArray<ProviderModelVariantDescriptor> | undefined {
+  const normalizedModel = normalizeModelSlug(model, "devin");
+  return normalizedModel ? DEVIN_STATIC_MODEL_VARIANTS[normalizedModel] : undefined;
+}
+
+export function resolveDevinModelVariant(input: {
+  readonly model?: string | null | undefined;
+  readonly runtimeModel?: ProviderModelDescriptor | undefined;
+  readonly modelVariant?: string | null | undefined;
+  readonly reasoningEffort?: string | null | undefined;
+  readonly fastMode?: boolean | undefined;
+  readonly thinking?: boolean | null | undefined;
+  readonly contextWindow?: string | null | undefined;
+}): string | undefined {
+  const variants = input.runtimeModel?.modelVariants ?? getDevinStaticModelVariants(input.model);
+  const explicitVariant = trimOrNull(input.modelVariant) ?? undefined;
+  if (!variants?.length) {
+    return explicitVariant;
+  }
+
+  const reasoningEffort = trimOrNull(input.reasoningEffort);
+  const contextWindow = trimOrNull(input.contextWindow);
+  const mapsReasoningEffort =
+    reasoningEffort !== null && variants.some((variant) => variant.reasoningEffort !== undefined);
+  const mapsFastMode =
+    input.fastMode !== undefined && variants.some((variant) => variant.fastMode !== undefined);
+  const mapsThinking =
+    input.thinking !== null &&
+    input.thinking !== undefined &&
+    variants.some((variant) => variant.thinking !== undefined);
+  const mapsContextWindow =
+    contextWindow !== null && variants.some((variant) => variant.contextWindow !== undefined);
+  if (!mapsReasoningEffort && !mapsFastMode && !mapsThinking && !mapsContextWindow) {
+    return explicitVariant;
+  }
+
+  const effectiveReasoningEffort =
+    reasoningEffort ?? trimOrNull(input.runtimeModel?.defaultReasoningEffort);
+  const effectiveContextWindow =
+    contextWindow ?? trimOrNull(input.runtimeModel?.defaultContextWindow);
+  // Keep the persisted thinking option sparse but use the effective default when resolving non-default context windows to a variant.
+  const effectiveThinking =
+    input.thinking ?? (input.runtimeModel?.supportsThinkingToggle === true ? true : undefined);
+  const matches = (variant: ProviderModelVariantDescriptor): boolean => {
+    if (effectiveReasoningEffort && variant.reasoningEffort !== effectiveReasoningEffort) {
+      return false;
+    }
+    if (effectiveContextWindow && variant.contextWindow !== effectiveContextWindow) {
+      return false;
+    }
+    if (input.fastMode === true && variant.fastMode !== true) {
+      return false;
+    }
+    if (input.fastMode !== true && variant.fastMode === true) {
+      return false;
+    }
+    if (
+      effectiveThinking !== null &&
+      effectiveThinking !== undefined &&
+      variant.thinking !== undefined
+    ) {
+      return variant.thinking === effectiveThinking;
+    }
+    return true;
+  };
+
+  const preferred = variants.filter(matches);
+  const withDefaultContext =
+    !contextWindow && effectiveContextWindow
+      ? preferred.filter((variant) => variant.contextWindow === effectiveContextWindow)
+      : preferred;
+  return (withDefaultContext[0] ?? preferred[0])?.model;
+}
+
 export function hasAutoCompactWindowOption(caps: ModelCapabilities, value: string): boolean {
   return caps.autoCompactWindowOptions?.some((option) => option.value === value) ?? false;
 }
 
-/** Return the default Claude auto-compaction budget, or null if the model has no override. */
+const CLAUDE_CONTEXT_WINDOW_SUFFIX_PATTERN = /\[([^\]]+)\]$/u;
+
+export function getClaudeContextWindowSuffix(model: string | null | undefined): string | null {
+  if (typeof model !== "string") return null;
+  return CLAUDE_CONTEXT_WINDOW_SUFFIX_PATTERN.exec(model)?.[1]?.toLowerCase() ?? null;
+}
+
+export function stripClaudeContextWindowSuffix(model: string): string {
+  return model.replace(CLAUDE_CONTEXT_WINDOW_SUFFIX_PATTERN, "");
+}
+
 export function getDefaultAutoCompactWindow(caps: ModelCapabilities): string | null {
   return caps.autoCompactWindowOptions?.find((option) => option.isDefault)?.value ?? null;
 }
@@ -220,13 +344,6 @@ export function getProviderOptionBooleanSelectionValue(
   return typeof value === "boolean" ? value : undefined;
 }
 
-export function getModelSelectionOptionValue(
-  modelSelection: ModelSelection | null | undefined,
-  id: string,
-): string | boolean | undefined {
-  return providerOptionSelectionValue(modelSelection?.options as ProviderOptionSelectionsInput, id);
-}
-
 export function getModelSelectionStringOptionValue(
   modelSelection: ModelSelection | null | undefined,
   id: string,
@@ -281,10 +398,10 @@ function reasoningDescriptorId(provider: ProviderKind): string {
   if (provider === "claudeAgent") {
     return "effort";
   }
-  if (provider === "kilo" || provider === "opencode") {
+  if (provider === "opencode") {
     return "variant";
   }
-  if (provider === "pi") {
+  if (provider === "pi" || provider === "omp") {
     return "thinkingLevel";
   }
   return "reasoningEffort";
@@ -295,15 +412,13 @@ function legacyCapabilityDescriptors(
   caps: ModelCapabilities,
 ): ProviderOptionDescriptor[] {
   const primaryOptions =
-    provider === "kilo" || provider === "opencode"
-      ? (caps.variantOptions ?? [])
-      : caps.reasoningEffortLevels;
+    provider === "opencode" ? (caps.variantOptions ?? []) : caps.reasoningEffortLevels;
   const descriptors: ProviderOptionDescriptor[] = [];
   if (primaryOptions.length > 0) {
     const defaultPrimaryOption = primaryOptions.find((option) => option.isDefault);
     descriptors.push({
       id: reasoningDescriptorId(provider),
-      label: provider === "kilo" || provider === "opencode" ? "Variant" : "Reasoning",
+      label: provider === "opencode" ? "Variant" : "Reasoning",
       type: "select",
       options: primaryOptions.map((option) => ({
         id: option.value,
@@ -362,12 +477,26 @@ export function getProviderOptionDescriptors(input: {
   const descriptors =
     input.caps.optionDescriptors?.map(cloneProviderOptionDescriptor) ??
     legacyCapabilityDescriptors(input.provider, input.caps);
-  return descriptors.map((descriptor) =>
-    withProviderOptionCurrentValue(
-      descriptor,
+  return descriptors.map((descriptor) => {
+    let resolvedDescriptor = descriptor;
+    // Remove the synthetic default also from catalogs cached by the old Claude adapter.
+    if (
+      input.provider === "claudeAgent" &&
+      descriptor.type === "select" &&
+      descriptor.id === "effort"
+    ) {
+      const { currentValue, ...rest } = descriptor;
+      resolvedDescriptor = {
+        ...rest,
+        options: descriptor.options.filter((option) => option.id !== "default"),
+        ...(currentValue && currentValue !== "default" ? { currentValue } : {}),
+      };
+    }
+    return withProviderOptionCurrentValue(
+      resolvedDescriptor,
       providerOptionSelectionValue(input.selections, descriptor.id),
-    ),
-  );
+    );
+  });
 }
 
 export function getProviderOptionCurrentValue(
@@ -382,53 +511,241 @@ export function getProviderOptionCurrentValue(
   return descriptor.currentValue ?? descriptor.options.find((option) => option.isDefault)?.id;
 }
 
-export function getProviderOptionCurrentLabel(
-  descriptor: ProviderOptionDescriptor | null | undefined,
-): string | undefined {
-  const value = getProviderOptionCurrentValue(descriptor);
-  if (!descriptor) {
-    return undefined;
-  }
-  if (descriptor.type === "boolean") {
-    return typeof value === "boolean" ? (value ? "On" : "Off") : undefined;
-  }
-  return typeof value === "string"
-    ? descriptor.options.find((option) => option.id === value)?.label
-    : undefined;
-}
-
-export function buildProviderOptionSelectionsFromDescriptors(
-  descriptors: ReadonlyArray<ProviderOptionDescriptor> | null | undefined,
-): ProviderOptionSelection[] | undefined {
-  if (!descriptors || descriptors.length === 0) {
-    return undefined;
-  }
-  const selections = descriptors.flatMap((descriptor) => {
-    const value = getProviderOptionCurrentValue(descriptor);
-    return typeof value === "string" || typeof value === "boolean"
-      ? [{ id: descriptor.id, value }]
-      : [];
-  });
-  return selections.length > 0 ? selections : undefined;
-}
-
-// ── Data-driven capability resolver ───────────────────────────────────
-
 export function getModelCapabilities(
   provider: ProviderKind,
   model: string | null | undefined,
 ): ModelCapabilities {
-  const slug = normalizeModelSlug(model, provider);
+  const normalizedSlug = normalizeModelSlug(model, provider);
+  const slug =
+    provider === "claudeAgent" && normalizedSlug
+      ? stripClaudeContextWindowSuffix(normalizedSlug)
+      : normalizedSlug;
   if (slug && MODEL_CAPABILITIES_INDEX[provider]?.[slug]) {
     return MODEL_CAPABILITIES_INDEX[provider][slug];
   }
   if (provider === "grok" && slug) {
-    // Grok exposes reasoning effort as a provider-level CLI option, while its
-    // runtime model catalog contains only model ids. New models must inherit the
-    // provider ladder even before runtime discovery has returned their descriptor.
-    return MODEL_CAPABILITIES_INDEX.grok["grok-build"] ?? EMPTY_MODEL_CAPABILITIES;
+    // Grok effort is a CLI-level option while its runtime catalog has only model ids, so new models inherit the matching ladder.
+    return grokCapabilitiesForFamily(resolveGrokEffortFamily(slug));
+  }
+  if (provider === "claudeAgent" && slug) {
+    const newestKnown = resolveNewestKnownClaudeFamilyModel(slug);
+    if (newestKnown) {
+      return MODEL_CAPABILITIES_INDEX.claudeAgent[newestKnown] ?? EMPTY_MODEL_CAPABILITIES;
+    }
   }
   return EMPTY_MODEL_CAPABILITIES;
+}
+
+// Catalog entries win; only an id newer than every catalog model of its family borrows that family's newest capabilities.
+const CLAUDE_FAMILY_MODEL_PATTERN =
+  /^claude-(fable|opus|sonnet|haiku)-(\d{1,2})(?:-(\d{1,2}))?(?:-\d{8})?$/u;
+
+type ClaudeFamilyModelVersion = {
+  readonly family: string;
+  readonly major: number;
+  readonly minor: number;
+};
+
+function parseClaudeFamilyModelVersion(slug: string): ClaudeFamilyModelVersion | null {
+  const match = CLAUDE_FAMILY_MODEL_PATTERN.exec(slug.trim().toLowerCase());
+  if (!match?.[1] || !match[2]) {
+    return null;
+  }
+  return { family: match[1], major: Number(match[2]), minor: Number(match[3] ?? 0) };
+}
+
+function compareClaudeFamilyModelVersions(
+  left: ClaudeFamilyModelVersion,
+  right: ClaudeFamilyModelVersion,
+): number {
+  return left.major - right.major || left.minor - right.minor;
+}
+
+const NEWEST_CLAUDE_CATALOG_MODEL_BY_FAMILY = (() => {
+  const newest = new Map<string, { slug: ModelSlug; version: ClaudeFamilyModelVersion }>();
+  for (const model of MODEL_OPTIONS_BY_PROVIDER.claudeAgent) {
+    const version = parseClaudeFamilyModelVersion(model.slug);
+    const current = version ? newest.get(version.family) : undefined;
+    if (version && (!current || compareClaudeFamilyModelVersions(version, current.version) > 0)) {
+      newest.set(version.family, { slug: model.slug, version });
+    }
+  }
+  return newest;
+})();
+
+export function resolveNewestKnownClaudeFamilyModel(
+  model: string | null | undefined,
+): ModelSlug | null {
+  const normalized = normalizeModelSlug(model, "claudeAgent");
+  if (!normalized) {
+    return null;
+  }
+  const slug = stripClaudeContextWindowSuffix(normalized) as ModelSlug;
+  if (MODEL_SLUG_SET_BY_PROVIDER.claudeAgent.has(slug)) {
+    return null;
+  }
+  const version = parseClaudeFamilyModelVersion(slug);
+  const newest = version ? NEWEST_CLAUDE_CATALOG_MODEL_BY_FAMILY.get(version.family) : undefined;
+  return version && newest && compareClaudeFamilyModelVersions(version, newest.version) > 0
+    ? newest.slug
+    : null;
+}
+
+function parseVersionCore(version: string): readonly [number, number, number] | null {
+  const match = /(\d+)\.(\d+)\.(\d+)/u.exec(version);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+/** True only when both versions parse and `version` is below `minimum`. */
+export function isKnownVersionBelow(version: string | null | undefined, minimum: string): boolean {
+  if (!version) return false;
+  const installed = parseVersionCore(version);
+  const required = parseVersionCore(minimum);
+  if (!installed || !required) return false;
+  for (let index = 0; index < 3; index += 1) {
+    if (installed[index]! !== required[index]!) return installed[index]! < required[index]!;
+  }
+  return false;
+}
+
+// Synara lists its static Claude catalog whatever Claude Code is installed, but Claude
+// Code learns each new model in a release and an older one cannot run it. Anthropic's
+// Claude Code model docs name that release for each model: "Fable 5.2 requires Claude
+// Code v2.1.321 or later", "Sonnet 5.5 requires Claude Code v2.1.284 or later", "Use
+// v2.1.293 or later with Haiku 5.5". The picker, the bare-alias resolution and the
+// adapter's failed-turn message all read this one table.
+export const CLAUDE_MODEL_MINIMUM_CLI_VERSIONS: Readonly<Record<string, string>> = {
+  "claude-fable-5-2": "2.1.321",
+  "claude-sonnet-5-5": "2.1.284",
+  "claude-haiku-5-5": "2.1.293",
+};
+
+/**
+ * The Claude Code version `model` needs when the installed one is known to be older;
+ * null when it can run the model, the version is unknown, or no minimum applies.
+ */
+export function claudeCliVersionNeededForModel(
+  model: string,
+  installedVersion: string | null | undefined,
+): string | null {
+  const minimum = CLAUDE_MODEL_MINIMUM_CLI_VERSIONS[stripClaudeContextWindowSuffix(model.trim())];
+  return minimum !== undefined && isKnownVersionBelow(installedVersion, minimum) ? minimum : null;
+}
+
+/**
+ * `target` when the installed Claude Code can run it (or its version is unknown),
+ * else the newest older catalog model of the same Claude family that it can run,
+ * keeping a `[1m]` suffix. Falls back to `target` when no older model qualifies.
+ */
+function resolveRunnableClaudeFamilyModel(
+  target: ModelSlug,
+  installedVersion: string | null | undefined,
+): ModelSlug {
+  const base = stripClaudeContextWindowSuffix(target);
+  const targetVersion = parseClaudeFamilyModelVersion(base);
+  if (!targetVersion || claudeCliVersionNeededForModel(base, installedVersion) === null) {
+    return target;
+  }
+  let runnable: { readonly slug: ModelSlug; readonly version: ClaudeFamilyModelVersion } | null =
+    null;
+  for (const option of MODEL_OPTIONS_BY_PROVIDER.claudeAgent) {
+    const version = parseClaudeFamilyModelVersion(option.slug);
+    if (
+      version?.family === targetVersion.family &&
+      compareClaudeFamilyModelVersions(version, targetVersion) < 0 &&
+      claudeCliVersionNeededForModel(option.slug, installedVersion) === null &&
+      (runnable === null || compareClaudeFamilyModelVersions(version, runnable.version) > 0)
+    ) {
+      runnable = { slug: option.slug, version };
+    }
+  }
+  if (!runnable) return target;
+  return (
+    getClaudeContextWindowSuffix(target) === "1m" ? `${runnable.slug}[1m]` : runnable.slug
+  ) as ModelSlug;
+}
+
+/**
+ * Normalizes a Claude model like `normalizeModelSlug`, except that a bare family
+ * alias (`fable`, `opus`, `sonnet`, `haiku`) whose catalog target the installed
+ * Claude Code is too old for resolves to the newest catalog model of that family it
+ * can run (`fable` on Claude Code 2.1.300 is Fable 5.1, not Fable 5.2; `sonnet`
+ * below 2.1.284 is Sonnet 5; `haiku` below 2.1.293 is Haiku 4.5), as Claude Code's
+ * own alias does. A full model id is never moved: an explicit Fable 5.2 stays
+ * Fable 5.2 so the picker and the failed turn can say which Claude Code it needs. An
+ * unknown version keeps the catalog target.
+ */
+export function normalizeClaudeModelSlugForCliVersion(
+  model: string | null | undefined,
+  installedVersion: string | null | undefined,
+): ModelSlug | null {
+  const normalized = normalizeModelSlug(model, "claudeAgent");
+  if (!normalized || typeof model !== "string") return normalized;
+  const alias = stripClaudeContextWindowSuffix(model.trim()).toLowerCase();
+  if (parseClaudeFamilyModelVersion(stripClaudeContextWindowSuffix(normalized))?.family !== alias) {
+    return normalized;
+  }
+  return resolveRunnableClaudeFamilyModel(normalized, installedVersion);
+}
+
+/**
+ * The provider's default model, where Claude's default (Sonnet 5.5, which needs
+ * Claude Code 2.1.284) steps down to the newest model of its family the installed
+ * Claude Code can run (Sonnet 5 on an older one), so a chat that never picked a model
+ * does not start on one the CLI refuses. An unknown version keeps the catalog default;
+ * if that CLI turns out too old, the failed turn names the release it needs.
+ */
+export function getDefaultModelForClaudeCliVersion(
+  provider: ProviderKind,
+  claudeCliVersion: string | null | undefined,
+): ModelSlug | null {
+  const defaultModel = getDefaultModel(provider);
+  if (provider !== "claudeAgent" || defaultModel === null) return defaultModel;
+  return resolveRunnableClaudeFamilyModel(defaultModel, claudeCliVersion);
+}
+
+export function resolveGrokEffortFamily(model: string): "build" | "4.5" | "4.6" {
+  const slug = model.trim().toLowerCase();
+  const version = /grok-(\d+)\.(\d+)/u.exec(slug);
+  const major = version ? Number(version[1]) : null;
+  const minor = version ? Number(version[2]) : null;
+  // grok-4.7-build-fast is Grok 4.7's fast tier, not the retired grok-build; Grok 4.5+ ids keep their generation's ladder.
+  const versionedGeneration =
+    major !== null && minor !== null && (major > 4 || (major === 4 && minor >= 5));
+  if (
+    !versionedGeneration &&
+    (slug.includes("build") ||
+      slug.includes("code-fast") ||
+      slug === "grok-4" ||
+      slug === "grok-4.3" ||
+      slug.startsWith("grok-4.3-"))
+  ) {
+    return "build";
+  }
+
+  if (major === null || minor === null) {
+    // Preserve the legacy Grok Build ladder for unclassifiable aliases so persisted custom models don't silently change.
+    return "build";
+  }
+  if (major < 4 || (major === 4 && minor <= 3)) {
+    return "build";
+  }
+  if (major === 4 && minor === 5) {
+    return "4.5";
+  }
+  return "4.6";
+}
+
+function grokCapabilitiesForFamily(family: "build" | "4.5" | "4.6"): ModelCapabilities {
+  const grokCaps = MODEL_CAPABILITIES_INDEX.grok;
+  if (family === "build") {
+    return grokCaps["grok-build"] ?? EMPTY_MODEL_CAPABILITIES;
+  }
+  if (family === "4.5") {
+    return grokCaps["grok-4.5"] ?? grokCaps["grok-4.6"] ?? EMPTY_MODEL_CAPABILITIES;
+  }
+  return grokCaps["grok-4.6"] ?? EMPTY_MODEL_CAPABILITIES;
 }
 
 export function isClaudeUltrathinkPrompt(text: string | null | undefined): boolean {
@@ -449,12 +766,22 @@ export function normalizeModelSlug(
   }
 
   const providerScopedModel =
-    provider === "claudeAgent" ? trimmed.replace(/\[[^\]]+\]$/u, "") : trimmed;
+    provider === "claudeAgent"
+      ? stripClaudeContextWindowSuffix(trimmed)
+      : provider === "devin" && trimmed === trimmed.toLowerCase() && trimmed.endsWith("-medium")
+        ? trimmed.slice(0, -"-medium".length)
+        : trimmed;
   const aliases = MODEL_SLUG_ALIASES_BY_PROVIDER[provider] as Record<string, ModelSlug>;
-  const aliased = Object.prototype.hasOwnProperty.call(aliases, providerScopedModel)
-    ? aliases[providerScopedModel]
+  const aliasKey = providerScopedModel.toLowerCase();
+  const aliased = Object.prototype.hasOwnProperty.call(aliases, aliasKey)
+    ? aliases[aliasKey]
     : undefined;
-  return typeof aliased === "string" ? aliased : (providerScopedModel as ModelSlug);
+  const normalized = typeof aliased === "string" ? aliased : providerScopedModel;
+  return (
+    provider === "claudeAgent" && getClaudeContextWindowSuffix(trimmed) === "1m"
+      ? `${normalized}[1m]`
+      : normalized
+  ) as ModelSlug;
 }
 
 export function resolveSelectableModel(
@@ -476,6 +803,14 @@ export function resolveSelectableModel(
     return direct.slug;
   }
 
+  const aliasKey = trimmed.toLowerCase();
+  const byDiscoveredAlias = options.find((option) =>
+    option.aliases?.some((alias) => alias.trim().toLowerCase() === aliasKey),
+  );
+  if (byDiscoveredAlias) {
+    return byDiscoveredAlias.slug;
+  }
+
   const byName = options.find((option) => option.name.toLowerCase() === trimmed.toLowerCase());
   if (byName) {
     return byName.slug;
@@ -487,15 +822,34 @@ export function resolveSelectableModel(
   }
 
   const resolved = options.find((option) => option.slug === normalized);
-  return resolved ? resolved.slug : null;
+  if (resolved) {
+    return resolved.slug;
+  }
+
+  // Scoped providers list `<upstream>/<model>` while saved selections can hold the bare id; ambiguous matches resolve to nothing.
+  if (
+    (provider === "omp" || provider === "pi" || provider === "opencode") &&
+    !normalized.includes("/")
+  ) {
+    const scoped = options.filter((option) => option.slug.endsWith(`/${normalized}`));
+    if (scoped.length === 1) {
+      return scoped[0]!.slug;
+    }
+  }
+
+  return null;
 }
 
 export function resolveModelSlug(
   model: string | null | undefined,
   provider: ProviderKind = "codex",
 ): ModelSlug | null {
-  const normalized = normalizeModelSlug(model, provider);
-  if (provider === "pi") {
+  const normalizedModel = normalizeModelSlug(model, provider);
+  const normalized =
+    provider === "claudeAgent" && normalizedModel
+      ? (stripClaudeContextWindowSuffix(normalizedModel) as ModelSlug)
+      : normalizedModel;
+  if (provider === "devin" || provider === "pi" || provider === "omp") {
     return normalized;
   }
   if (!normalized) {
@@ -514,33 +868,18 @@ export function resolveModelSlugForProvider(
   return resolveModelSlug(model, provider);
 }
 
-/** Trim a string, returning null for empty/missing values. */
 export function trimOrNull<T extends string>(value: T | null | undefined): T | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim() as T;
   return trimmed || null;
 }
 
-export function normalizeCodexModelOptions(
-  model: string | null | undefined,
-  modelOptions: CodexModelOptions | null | undefined,
-): CodexModelOptions | undefined {
-  const caps = getModelCapabilities("codex", model);
-  const defaultReasoningEffort = getDefaultEffort(caps) as CodexReasoningEffort;
-  const reasoningEffort = trimOrNull(modelOptions?.reasoningEffort) ?? defaultReasoningEffort;
-  const fastModeEnabled = modelOptions?.fastMode === true;
-  const nextOptions: CodexModelOptions = {
-    ...(reasoningEffort !== defaultReasoningEffort ? { reasoningEffort } : {}),
-    ...(fastModeEnabled ? { fastMode: true } : {}),
-  };
-  return Object.keys(nextOptions).length > 0 ? nextOptions : undefined;
-}
-
+/** Leave the auto-compact window unset so Claude Code applies server tuning, settings.json and CLAUDE_CODE_AUTO_COMPACT_WINDOW. */
 export function normalizeClaudeModelOptions(
   model: string | null | undefined,
   modelOptions: ClaudeModelOptions | null | undefined,
+  caps: ModelCapabilities = getModelCapabilities("claudeAgent", model),
 ): ClaudeModelOptions | undefined {
-  const caps = getModelCapabilities("claudeAgent", model);
   const defaultReasoningEffort = getDefaultEffort(caps);
   const defaultAutoCompactWindow = getDefaultAutoCompactWindow(caps);
   const resolvedEffort = trimOrNull(modelOptions?.effort);
@@ -572,15 +911,24 @@ export function normalizeClaudeModelOptions(
   return Object.keys(nextOptions).length > 0 ? nextOptions : undefined;
 }
 
+// Windows above 200k need the extended-context id on 200k-base models (Opus/Sonnet 4.6); on native 1M models `[1m]` is a no-op.
+const CLAUDE_EXTENDED_CONTEXT_AUTO_COMPACT_WINDOWS: ReadonlySet<string> = new Set(["400k", "1m"]);
+
 export function resolveApiModelId(modelSelection: ModelSelection): string {
+  const autoCompactWindow =
+    modelSelection.provider === "claudeAgent"
+      ? normalizeClaudeModelOptions(modelSelection.model, modelSelection.options)?.autoCompactWindow
+      : undefined;
+  if (
+    autoCompactWindow !== undefined &&
+    CLAUDE_EXTENDED_CONTEXT_AUTO_COMPACT_WINDOWS.has(autoCompactWindow) &&
+    getClaudeContextWindowSuffix(modelSelection.model) === null
+  ) {
+    return `${modelSelection.model}[1m]`;
+  }
   return modelSelection.model;
 }
 
-/**
- * Map a requested Claude Code effort to the API effort passed at session spawn.
- * `ultrathink` is prompt-injected (no API effort); `ultracode` runs as xhigh plus
- * the `ultracode` session setting.
- */
 export function getEffectiveClaudeCodeEffort(
   effort: ClaudeCodeEffort | null | undefined,
 ): ClaudeApiEffort | null {
@@ -592,31 +940,22 @@ export function getEffectiveClaudeCodeEffort(
 
 interface ClaudeSpawnProfile {
   readonly maxEffort: boolean;
+  readonly autoCompactWindow: string | undefined;
 }
 
-// Mirrors the spawn-time option derivation in the Claude adapter's startSession:
-// only `max` effort is fixed at subprocess spawn (the query `effort` option;
-// the flag-settings `effortLevel` key caps at xhigh). Every other effort level
-// plus fastMode/ultracode are Settings keys applied live via the SDK's
-// flag-settings control, and model/context window switch via `setModel`.
+// Claude's live flag settings don't refresh the runtime auto-compaction window; keep this profile aligned with the adapter's spawn settings.
 function claudeSpawnProfile(selection: Extract<ModelSelection, { provider: "claudeAgent" }>) {
-  const caps = getModelCapabilities("claudeAgent", selection.model);
+  // Max is spawn-fixed even for models first discovered by a newer CLI; the static catalog must not hide a restart.
   const requestedEffort = trimOrNull(selection.options?.effort ?? null);
-  const effort = requestedEffort && hasEffortLevel(caps, requestedEffort) ? requestedEffort : null;
+  const effort = requestedEffort && isClaudeCodeEffort(requestedEffort) ? requestedEffort : null;
   return {
     maxEffort: getEffectiveClaudeCodeEffort(effort) === "max",
+    autoCompactWindow: normalizeClaudeModelOptions(selection.model, selection.options)
+      ?.autoCompactWindow,
   } satisfies ClaudeSpawnProfile;
 }
 
-/**
- * Whether switching from `previous` to `next` requires restarting the Claude
- * subprocess. Restarting resumes via `--resume`, which replays the whole
- * conversation as uncached input tokens, so it must only happen for options
- * fixed at spawn — currently only `max` effort, which has no live Settings
- * equivalent. Model changes use `setModel`; other effort levels, fast mode,
- * ultracode, the auto-compact budget, and the thinking toggle all use the
- * SDK's live flag-settings control.
- */
+/** Restart only for spawn-fixed settings; resume preserves identity, not guaranteed cache hits. */
 export function claudeSelectionRequiresRestart(
   previous: ModelSelection | undefined,
   next: ModelSelection,
@@ -625,19 +964,54 @@ export function claudeSelectionRequiresRestart(
     return false;
   }
   if (previous === undefined) {
-    // First observation in this process: the live session was started from the
-    // same selection source, so treat it as unchanged rather than replaying.
+    // First observation in this process: the live session came from the same selection source, so treat it as unchanged.
     return false;
   }
   if (previous.provider !== "claudeAgent") {
     return true;
   }
-  // Normalize against each model before deciding a model-only switch is live:
-  // a persisted `max` request may become spawn-fixed (or stop being so) as the
-  // selected model's capabilities change.
+  // Normalize per model: a persisted `max` may become spawn-fixed, or stop being so, as the model's capabilities change.
   const prev = claudeSpawnProfile(previous);
   const desired = claudeSpawnProfile(next);
-  return prev.maxEffort !== desired.maxEffort;
+  return (
+    prev.maxEffort !== desired.maxEffort || prev.autoCompactWindow !== desired.autoCompactWindow
+  );
+}
+
+export function normalizeCursorModelOptions(
+  model: string | null | undefined,
+  modelOptions: CursorModelOptions | null | undefined,
+  capabilities: ModelCapabilities = getModelCapabilities("cursor", model),
+): CursorModelOptions | undefined {
+  const defaultReasoningEffort = getDefaultEffort(capabilities);
+  const rawEffort = trimOrNull(modelOptions?.reasoningEffort);
+  // Cursor's fast variants use a different implicit default (Grok fast is low), so always send the UI-selected effort.
+  const reasoningEffort =
+    rawEffort && hasEffortLevel(capabilities, rawEffort)
+      ? rawEffort
+      : defaultReasoningEffort && hasEffortLevel(capabilities, defaultReasoningEffort)
+        ? defaultReasoningEffort
+        : undefined;
+  const rawContextWindow = trimOrNull(modelOptions?.contextWindow);
+  const defaultContextWindow = getDefaultContextWindow(capabilities);
+  const contextWindow =
+    rawContextWindow &&
+    hasContextWindowOption(capabilities, rawContextWindow) &&
+    rawContextWindow !== defaultContextWindow
+      ? rawContextWindow
+      : undefined;
+  const fastMode = capabilities.supportsFastMode ? modelOptions?.fastMode === true : undefined;
+  const thinking =
+    capabilities.supportsThinkingToggle && modelOptions?.thinking !== undefined
+      ? modelOptions.thinking
+      : undefined;
+  const nextOptions: CursorModelOptions = {
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(fastMode !== undefined ? { fastMode } : {}),
+    ...(thinking !== undefined ? { thinking } : {}),
+    ...(contextWindow ? { contextWindow } : {}),
+  };
+  return Object.keys(nextOptions).length > 0 ? nextOptions : undefined;
 }
 
 export function normalizeGrokModelOptions(
@@ -678,6 +1052,14 @@ export function normalizePiModelOptions(
     ? { thinkingLevel: thinkingLevel as PiThinkingLevel }
     : undefined;
 }
+export function normalizeOmpModelOptions(
+  modelOptions: OmpModelOptions | null | undefined,
+): OmpModelOptions | undefined {
+  const thinkingLevel = trimOrNull(modelOptions?.thinkingLevel);
+  return thinkingLevel && OMP_THINKING_LEVEL_SET.has(thinkingLevel as OmpThinkingLevel)
+    ? { thinkingLevel: thinkingLevel as OmpThinkingLevel }
+    : undefined;
+}
 
 export function normalizeOpenCodeModelOptions(
   modelOptions: OpenCodeModelOptions | null | undefined,
@@ -706,4 +1088,207 @@ export function applyClaudePromptEffortPrefix(
     return trimmed;
   }
   return `Ultrathink:\n${trimmed}`;
+}
+
+// ── Task model options ───────────────────────────────────────────────
+// Settings → Models picks a model for each task of its own (compile repair,
+// Git writing, proofreading). Those tasks also keep a reasoning effort and a
+// speed beside their model, in the selection's own `options`. These helpers
+// say which values the task's launch path can apply for the chosen model, and
+// drop the ones it cannot: a model without fast mode runs the task at its own
+// speed instead of failing it.
+
+export type TaskModelPath =
+  /** An ordinary agent thread (compile repair): every adapter applies effort and fast. */
+  | "agent-turn"
+  /** One provider CLI invocation with no tools (Git writing, proofreading). */
+  | "text-generation";
+
+// The text-generation layers that read the effort their model options carry.
+// Compile repair needs no list: an agent thread applies it for every driver.
+const TEXT_GENERATION_EFFORT_PROVIDERS: ReadonlySet<ProviderKind> = new Set<ProviderKind>([
+  "codex",
+  "claudeAgent",
+  "cursor",
+  "droid",
+  "pi",
+  "antigravity",
+]);
+// Only Codex's text generation passes a speed tier to its CLI.
+const TEXT_GENERATION_FAST_PROVIDERS: ReadonlySet<ProviderKind> = new Set<ProviderKind>(["codex"]);
+
+/** The provider option a task keeps its reasoning effort under. */
+export function taskModelEffortOptionId(provider: ProviderKind): string {
+  return reasoningDescriptorId(provider);
+}
+
+/**
+ * What a task can choose on its model. The static catalog answers by default;
+ * a provider whose models are discovered at runtime (Codex's model/list) passes
+ * the selected instance's discovered capabilities instead, since the static
+ * table does not know models the CLI ships after Synara was built.
+ */
+export type TaskModelCapabilities = Pick<
+  ModelCapabilities,
+  "reasoningEffortLevels" | "promptInjectedEffortLevels" | "supportsFastMode"
+> & {
+  /** Codex's own Ultrafast service tier, separate from Fast. */
+  readonly supportsUltrafastMode?: boolean;
+};
+
+/**
+ * Whether this provider's task options are checked against the selected
+ * instance's discovered catalog rather than the static table. Only there do
+ * the stored values survive a settings load untouched: the catalog may not be
+ * fetched yet, and the static table would drop what it does not know.
+ */
+export function taskModelOptionsUseDiscoveredCatalog(provider: ProviderKind): boolean {
+  return provider === "codex";
+}
+
+/** A task's speed beside its model's default: Fast, or Codex's Ultrafast tier. */
+export type TaskModelSpeed = "fast" | "ultrafast";
+
+function taskModelCapabilities(
+  provider: ProviderKind,
+  model: string | null | undefined,
+  capabilities: TaskModelCapabilities | undefined,
+): TaskModelCapabilities {
+  return capabilities ?? getModelCapabilities(provider, model);
+}
+
+/** The effort levels a task may use on this model; none when it has no choice. */
+export function taskModelEffortOptions(
+  provider: ProviderKind,
+  model: string | null | undefined,
+  path: TaskModelPath,
+  capabilities?: TaskModelCapabilities,
+): readonly EffortOption[] {
+  if (path === "text-generation" && !TEXT_GENERATION_EFFORT_PROVIDERS.has(provider)) {
+    return [];
+  }
+  const caps = taskModelCapabilities(provider, model, capabilities);
+  if (path === "agent-turn") {
+    return caps.reasoningEffortLevels;
+  }
+  // A level the layer injects as prompt text ("Ultrathink") never reaches a
+  // tool-free text run, which has no prompt prefix to spend on it.
+  const injected = new Set(caps.promptInjectedEffortLevels);
+  return caps.reasoningEffortLevels.filter((option) => !injected.has(option.value));
+}
+
+/** The speeds this task can run the model at, beside its default. */
+export function taskModelSpeedOptions(
+  provider: ProviderKind,
+  model: string | null | undefined,
+  path: TaskModelPath,
+  capabilities?: TaskModelCapabilities,
+): readonly TaskModelSpeed[] {
+  if (path === "text-generation" && !TEXT_GENERATION_FAST_PROVIDERS.has(provider)) {
+    return [];
+  }
+  const caps = taskModelCapabilities(provider, model, capabilities);
+  return [
+    ...(caps.supportsFastMode ? (["fast"] as const) : []),
+    // Only Codex's options carry a service tier, on both launch paths.
+    ...(provider === "codex" && caps.supportsUltrafastMode === true
+      ? (["ultrafast"] as const)
+      : []),
+  ];
+}
+
+/** Whether this task can run the model fast. */
+export function taskModelSupportsFast(
+  provider: ProviderKind,
+  model: string | null | undefined,
+  path: TaskModelPath,
+  capabilities?: TaskModelCapabilities,
+): boolean {
+  return taskModelSpeedOptions(provider, model, path, capabilities).includes("fast");
+}
+
+export type TaskModelOptionInput = {
+  readonly provider: ProviderKind;
+  readonly model: string | null | undefined;
+  readonly path: TaskModelPath;
+  readonly options: unknown;
+  readonly capabilities?: TaskModelCapabilities | undefined;
+};
+
+/** The effort a task asks for, when its model still offers it. */
+export function taskModelEffort(input: TaskModelOptionInput): string | undefined {
+  const value = providerOptionSelectionValue(
+    input.options as ProviderOptionSelectionsInput,
+    taskModelEffortOptionId(input.provider),
+  );
+  return typeof value === "string" &&
+    taskModelEffortOptions(input.provider, input.model, input.path, input.capabilities).some(
+      (option) => option.value === value,
+    )
+    ? value
+    : undefined;
+}
+
+/** The speed a task's options ask for, whether or not its model can run it. */
+export function requestedTaskModelSpeed(
+  provider: ProviderKind,
+  options: unknown,
+): TaskModelSpeed | undefined {
+  const selections = options as ProviderOptionSelectionsInput;
+  // Codex's Ultrafast tier wins over fastMode, as it does at launch.
+  if (
+    provider === "codex" &&
+    providerOptionSelectionValue(selections, "serviceTier") === "ultrafast"
+  ) {
+    return "ultrafast";
+  }
+  return providerOptionSelectionValue(selections, "fastMode") === true ? "fast" : undefined;
+}
+
+/** The speed a task asks for, when its model and path can run it. */
+export function taskModelSpeed(input: TaskModelOptionInput): TaskModelSpeed | undefined {
+  const speed = requestedTaskModelSpeed(input.provider, input.options);
+  return speed &&
+    taskModelSpeedOptions(input.provider, input.model, input.path, input.capabilities).includes(
+      speed,
+    )
+    ? speed
+    : undefined;
+}
+
+/** Whether a task asks for fast speed, when its model and path can run it. */
+export function taskModelFastMode(input: TaskModelOptionInput): boolean {
+  return taskModelSpeed(input) === "fast";
+}
+
+/** The provider options that ask for `speed`; none for the model's own. */
+export function taskModelSpeedOptionValues(
+  speed: TaskModelSpeed | null | undefined,
+): Record<string, unknown> {
+  if (speed === "ultrafast") return { serviceTier: "ultrafast" };
+  return speed === "fast" ? { fastMode: true } : {};
+}
+
+/**
+ * `options` with the effort and speed this model cannot take for this task
+ * removed, other provider options kept; undefined when nothing is left, which
+ * is the model's own defaults.
+ */
+export function sanitizeTaskModelOptions(
+  input: TaskModelOptionInput,
+): Record<string, unknown> | undefined {
+  const source = input.options;
+  const next: Record<string, unknown> =
+    source && typeof source === "object" && !Array.isArray(source)
+      ? { ...(source as Record<string, unknown>) }
+      : {};
+  delete next[taskModelEffortOptionId(input.provider)];
+  delete next.fastMode;
+  if (input.provider === "codex") delete next.serviceTier;
+  const effort = taskModelEffort(input);
+  if (effort) {
+    next[taskModelEffortOptionId(input.provider)] = effort;
+  }
+  Object.assign(next, taskModelSpeedOptionValues(taskModelSpeed(input)));
+  return Object.keys(next).length > 0 ? next : undefined;
 }

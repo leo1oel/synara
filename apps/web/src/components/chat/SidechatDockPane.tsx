@@ -1,0 +1,137 @@
+import type { ThreadId } from "@synara/contracts";
+import { useEffect, useSyncExternalStore } from "react";
+
+import type { DockPaneRuntimeMode } from "~/lib/dockPaneActivation";
+import { dockSidechatPaneScopeId } from "~/lib/chatPaneScope";
+import {
+  clearSidechatPaneRetention,
+  getSidechatPaneRetentionVersion,
+  sidechatPaneRetentionRemainingMs,
+  subscribeSidechatPaneRetention,
+} from "~/lib/sidechatCreation";
+import type { RightDockHostId } from "~/rightDockStore.logic";
+import {
+  findMissingSidechatPaneIds,
+  type RightDockPane,
+  type RightDockThreadState,
+} from "~/rightDockStore.logic";
+import {
+  DeferredChatView,
+  EMBEDDED_CHAT_PANEL_STATE,
+  noopChatSurfaceAction,
+} from "./ChatThreadSurfacePrimitives";
+import { PanelStateMessage } from "./PanelStateMessage";
+import { getRightDockPaneMeta } from "./rightDockPaneMeta";
+import { useTranslation } from "~/i18n";
+
+export function SidechatDockPane({
+  pane,
+  runtimeMode,
+  threadExists,
+  isFocusedPane = false,
+}: {
+  pane: RightDockPane;
+  runtimeMode: DockPaneRuntimeMode;
+  threadExists: boolean;
+  isFocusedPane?: boolean;
+}) {
+  const { t } = useTranslation();
+
+  if (!pane.threadId) {
+    return (
+      <PanelStateMessage>
+        {getRightDockPaneMeta("sidechat", t).label} {t("chat:panelIsComingSoon")}
+      </PanelStateMessage>
+    );
+  }
+  if (!threadExists) {
+    return <PanelStateMessage>{t("chat:loadingSideChat")}</PanelStateMessage>;
+  }
+  if (runtimeMode === "preview") {
+    return null;
+  }
+  return (
+    <DeferredChatView
+      threadId={pane.threadId}
+      hideHeader
+      paneScopeId={dockSidechatPaneScopeId(pane.id)}
+      deferMount={false}
+      surfaceMode="split"
+      isFocusedPane={isFocusedPane}
+      panelState={EMBEDDED_CHAT_PANEL_STATE}
+      onToggleDiff={noopChatSurfaceAction}
+      onToggleBrowser={noopChatSurfaceAction}
+      onOpenBrowserUrl={noopChatSurfaceAction}
+      onOpenTurnDiff={noopChatSurfaceAction}
+    />
+  );
+}
+
+export function useSidechatDockPanePruning(input: {
+  hostId: RightDockHostId;
+  dockState: RightDockThreadState;
+  existingThreadIds: ReadonlySet<ThreadId>;
+  threadsHydrated: boolean;
+  removePane: (hostId: RightDockHostId, paneId: string) => void;
+}) {
+  const { hostId, dockState, existingThreadIds, threadsHydrated, removePane } = input;
+  const sidechatPaneRetentionVersion = useSyncExternalStore(
+    subscribeSidechatPaneRetention,
+    getSidechatPaneRetentionVersion,
+    getSidechatPaneRetentionVersion,
+  );
+  useEffect(() => {
+    if (!threadsHydrated) {
+      return;
+    }
+    for (const pane of dockState.panes) {
+      if (pane.kind === "sidechat" && pane.threadId && existingThreadIds.has(pane.threadId)) {
+        clearSidechatPaneRetention(pane.threadId);
+      }
+    }
+    const missingPaneIds = findMissingSidechatPaneIds(dockState, existingThreadIds);
+    if (missingPaneIds.length === 0) {
+      return;
+    }
+
+    const panesById = new Map<string, (typeof dockState.panes)[number]>();
+    for (const candidate of dockState.panes) {
+      if (!panesById.has(candidate.id)) panesById.set(candidate.id, candidate);
+    }
+    const timerIds: number[] = [];
+    for (const paneId of missingPaneIds) {
+      const pane = panesById.get(paneId);
+      const remainingGraceMs = pane?.threadId ? sidechatPaneRetentionRemainingMs(pane.threadId) : 0;
+      if (remainingGraceMs === null) {
+        continue;
+      }
+      if (remainingGraceMs <= 0) {
+        if (pane?.threadId) {
+          clearSidechatPaneRetention(pane.threadId);
+        }
+        removePane(hostId, paneId);
+        continue;
+      }
+      timerIds.push(
+        window.setTimeout(() => {
+          if (pane?.threadId) {
+            clearSidechatPaneRetention(pane.threadId);
+          }
+          removePane(hostId, paneId);
+        }, remainingGraceMs),
+      );
+    }
+    return () => {
+      for (const timerId of timerIds) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [
+    removePane,
+    dockState,
+    existingThreadIds,
+    hostId,
+    sidechatPaneRetentionVersion,
+    threadsHydrated,
+  ]);
+}

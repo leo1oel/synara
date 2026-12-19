@@ -1,7 +1,4 @@
-// FILE: pinnedProjectsStore.ts
-// Purpose: Persists sidebar project pin ids with the shared pin ordering cap.
-// Layer: UI state store
-// Exports: usePinnedProjectsStore
+import { getExecutionStorage } from "./lib/hosts/executionStorage";
 
 import { MAX_PINNED_PROJECTS, type ProjectId } from "@synara/contracts";
 import { create } from "zustand";
@@ -60,7 +57,7 @@ export const usePinnedProjectsStore = create<PinnedProjectsStoreState>()(
     }),
     {
       name: PINNED_PROJECTS_STORAGE_KEY,
-      storage: createJSONStorage(() => localStorage),
+      storage: createJSONStorage(getExecutionStorage),
       partialize: (state) => ({
         pinnedProjectIds: normalizePinnedIds(state.pinnedProjectIds, PINNED_PROJECTS_OPTIONS),
       }),

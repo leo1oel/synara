@@ -1,11 +1,16 @@
 import {
+  PROVIDER_DISPLAY_NAMES,
+  THREAD_GOAL_MAX_CHARS,
+  type MessageId,
   type ModelSelection,
   type OrchestrationShellSnapshot,
+  type ProviderInstanceId,
   type ProviderInteractionMode,
   type ProviderKind,
   type ProviderNativeCommandDescriptor,
   type ProviderModelOptions,
   type RuntimeMode,
+  type ThreadGoalStartBehavior,
   type ThreadId,
 } from "@synara/contracts";
 import { deriveAssociatedWorktreeMetadata } from "@synara/shared/threadWorkspace";
@@ -16,6 +21,8 @@ import type { Project, Thread } from "../types";
 import type { ComposerTrigger } from "../composer-logic";
 import { extendReplacementRangeForTrailingSpace } from "../composerTriggerInsertion";
 import {
+  buildDesignSlashCommandPrompt,
+  buildGoalSlashCommandPrompt,
   buildSlashReviewComposerPrompt,
   buildSubagentsPrompt,
   getAvailableComposerSlashCommands,
@@ -23,25 +30,52 @@ import {
   parseComposerSlashInvocationForCommands,
   parseFastSlashCommandAction,
   parseForkSlashCommandArgs,
+  parseGoalSlashCommandArgs,
+  parseMcpSlashCommandArgs,
+  parseSideSlashCommandArgs,
   type ForkSlashCommandTarget,
+  type McpSlashCommandAction,
 } from "../composerSlashCommands";
-import { buildThreadHandoffImportedMessages } from "../lib/threadHandoff";
+import { resolveThreadHandoffModelSelection } from "../lib/threadHandoff";
 import { toastManager } from "../components/ui/toast";
+import { trackSlashCommand } from "../lib/productAnalytics";
+
+const SLASH_COMMANDS_COUNTED_ON_SEND = new Set<string>([
+  "model",
+  "goal",
+  "rename",
+  "automation",
+  "computer-use",
+  "design",
+]);
 import type { ComposerCommandItem } from "../components/chat/ComposerCommandMenu";
 import { buildNextProviderOptions } from "../providerModelOptions";
-import { resolveForkThreadEnvironment } from "../lib/threadEnvironment";
+import { dispatchThreadFork } from "../lib/threadFork";
 import { type SplitViewId } from "../splitViewStore";
 import { useRightDockStore } from "../rightDockStore";
 import { registerSidechatCreator } from "../lib/sidechatCreatorRegistry";
 import { downloadUrlAsBlob } from "../lib/browserDownload";
-import { resolveWsHttpUrl } from "../lib/wsHttpUrl";
+import { resolveExecutionResource } from "../lib/wsHttpUrl";
 import { useFeedbackDialogStore } from "../feedbackDialogStore";
+import { useComposerDraftStore } from "../composerDraftStore";
+import { openChatCanvasPane } from "../components/canvas/canvasPane";
+import type { StandaloneSlashCommandResult } from "../components/chat/chatSendTypes";
+import { useStore } from "../store";
+import { getThreadFromState } from "../threadDerivation";
+import { dispatchThreadGoal, dispatchThreadGoalPaused } from "../threadGoal";
+import {
+  buildDraftThreadRenameCreateInput,
+  dispatchThreadRename,
+  dispatchThreadTitleRegeneration,
+} from "../lib/threadRename";
 import {
   createOrJoinSidechat,
   createSidechatThread,
   sendSidechatPrompt,
   type SidechatCreationFlight,
 } from "../lib/sidechatCreation";
+import { isSidechatThread } from "@synara/shared/sidechatThread";
+import { useTranslation } from "~/i18n";
 
 type ComposerSnapshot = {
   value: string;
@@ -60,25 +94,30 @@ export function useComposerSlashCommands(input: {
   activeThread: Thread | undefined;
   activeRootBranch: string | null;
   isServerThread: boolean;
+  isLocalDraftThread: boolean;
   supportsFastSlashCommand: boolean;
   canOfferCompactCommand: boolean;
-  canOfferSideCommand: boolean;
+  canExecuteSideCommand: boolean;
+  sidechatTargetProviders: ReadonlyArray<ProviderKind>;
   canOfferExportCommand: boolean;
+  canOfferDesignCommand: boolean;
+  designCanvasLocked: boolean;
+  openDesignLibrary: () => void;
   supportsTextNativeReviewCommand: boolean;
   fastModeEnabled: boolean;
   providerNativeCommands: readonly ProviderNativeCommandDescriptor[];
   providerCommandDiscoveryCwd: string | null;
   selectedProvider: ProviderKind;
+  selectedProviderInstanceId: ProviderInstanceId | null;
   currentProviderModelOptions: ProviderModelOptions[ProviderKind] | undefined;
   selectedModelSelection: ModelSelection;
-  environmentMode: string | null;
   runtimeMode: RuntimeMode;
   interactionMode: ProviderInteractionMode;
   threadId: ThreadId;
   syncServerShellSnapshot: (snapshot: OrchestrationShellSnapshot) => void;
   navigateToThread: (threadId: ThreadId, options?: { splitViewId?: SplitViewId }) => Promise<void>;
   handleClearConversation: () => Promise<void> | void;
-  handleInteractionModeChange: (mode: "default" | "plan") => Promise<void> | void;
+  handleInteractionModeChange: (mode: ProviderInteractionMode) => Promise<void> | void;
   openForkTargetPicker: () => void;
   openReviewTargetPicker: () => void;
   setComposerDraftProviderModelOptions: (
@@ -104,25 +143,33 @@ export function useComposerSlashCommands(input: {
     setComposerHighlightedItemId: (id: string | null) => void;
   };
 }) {
+  const { t, formatLocale } = useTranslation();
+
   const [isSlashStatusDialogOpen, setIsSlashStatusDialogOpen] = useState(false);
-  const openGlobalFeedbackDialog = useFeedbackDialogStore((state) => state.openDialog);
+  const [isMcpDialogOpen, setIsMcpDialogOpen] = useState(false);
+  const openFeedbackDialog = useFeedbackDialogStore((state) => state.openDialog);
   const {
     activeProject,
     activeThread,
     activeRootBranch,
     isServerThread,
+    isLocalDraftThread,
     supportsFastSlashCommand,
     canOfferCompactCommand,
-    canOfferSideCommand,
+    canExecuteSideCommand,
+    sidechatTargetProviders,
     canOfferExportCommand,
+    canOfferDesignCommand,
+    designCanvasLocked,
+    openDesignLibrary,
     supportsTextNativeReviewCommand,
     fastModeEnabled,
     providerNativeCommands,
     providerCommandDiscoveryCwd,
     selectedProvider,
+    selectedProviderInstanceId,
     currentProviderModelOptions,
     selectedModelSelection,
-    environmentMode,
     runtimeMode,
     interactionMode,
     threadId,
@@ -144,6 +191,7 @@ export function useComposerSlashCommands(input: {
     canOfferForkCommand: true,
     canOfferSideCommand: true,
     canOfferExportCommand,
+    canOfferDesignCommand,
     providerNativeCommandNames,
   });
 
@@ -158,8 +206,8 @@ export function useComposerSlashCommands(input: {
     ) {
       toastManager.add({
         type: "warning",
-        title: "Compact is unavailable",
-        description: "Open an active supported server thread before compacting context.",
+        title: t("common:compactIsUnavailable"),
+        description: t("common:openAnActiveSupportedServerThreadBeforeCompactingContext"),
       });
       return false;
     }
@@ -172,24 +220,26 @@ export function useComposerSlashCommands(input: {
         .catch((error) => {
           toastManager.add({
             type: "error",
-            title: "Could not compact thread",
+            title: t("common:couldNotCompactThread"),
             description:
               error instanceof Error
                 ? error.message
-                : "An error occurred while compacting context.",
+                : t("common:anErrorOccurredWhileCompactingContext"),
           });
         });
       return true;
     } catch (error) {
       toastManager.add({
         type: "error",
-        title: "Could not compact thread",
+        title: t("common:couldNotCompactThread"),
         description:
-          error instanceof Error ? error.message : "An error occurred while compacting context.",
+          error instanceof Error
+            ? error.message
+            : t("common:anErrorOccurredWhileCompactingContext"),
       });
       return false;
     }
-  }, [activeThread, canOfferCompactCommand, isServerThread]);
+  }, [activeThread, canOfferCompactCommand, isServerThread, t]);
 
   const setFastModeFromSlashCommand = useCallback(
     (enabled: boolean) => {
@@ -216,23 +266,23 @@ export function useComposerSlashCommands(input: {
       if (!supportsFastSlashCommand) {
         toastManager.add({
           type: "warning",
-          title: "Fast mode is unavailable",
-          description: "The selected model does not support Fast mode.",
+          title: t("common:fastModeIsUnavailable"),
+          description: t("common:theSelectedModelDoesNotSupportFastMode"),
         });
         return true;
       }
       if (action === "invalid") {
         toastManager.add({
           type: "warning",
-          title: "Invalid /fast command",
-          description: "Use /fast, /fast on, /fast off, or /fast status.",
+          title: t("common:invalidFastCommand"),
+          description: t("common:useFastFastOnFastOffOrFastStatus"),
         });
         return true;
       }
       if (action === "status") {
         toastManager.add({
           type: "info",
-          title: `Fast mode is ${fastModeEnabled ? "on" : "off"}`,
+          title: fastModeEnabled ? t("common:fastModeIsOn") : t("common:fastModeIsOff"),
         });
         return true;
       }
@@ -240,55 +290,234 @@ export function useComposerSlashCommands(input: {
       setFastModeFromSlashCommand(nextEnabled);
       toastManager.add({
         type: "success",
-        title: `Fast mode ${nextEnabled ? "enabled" : "disabled"}`,
+        title: nextEnabled ? t("common:fastModeEnabled") : t("common:fastModeDisabled"),
       });
       return true;
     },
-    [fastModeEnabled, supportsFastSlashCommand, setFastModeFromSlashCommand],
+    [fastModeEnabled, supportsFastSlashCommand, setFastModeFromSlashCommand, t],
+  );
+
+  const persistThreadGoal = useCallback(
+    async (
+      goal: string,
+      options?: { readonly startBehavior?: ThreadGoalStartBehavior },
+    ): Promise<boolean> => {
+      if (!isServerThread && activeThread) {
+        const draftStore = useComposerDraftStore.getState();
+        if (draftStore.getDraftThread(activeThread.id)) {
+          draftStore.setDraftThreadContext(activeThread.id, { goal });
+          return true;
+        }
+      }
+      if (!isServerThread || !activeThread) {
+        toastManager.add({
+          type: "warning",
+          title: t("common:threadGoalIsUnavailable"),
+          description: t("common:openAThreadBeforeSettingAGoal"),
+        });
+        return false;
+      }
+
+      try {
+        await dispatchThreadGoal(activeThread.id, goal, options);
+        return true;
+      } catch (error) {
+        toastManager.add({
+          type: "error",
+          title: t("common:couldNotUpdateThreadGoal"),
+          description:
+            error instanceof Error
+              ? error.message
+              : t("common:anErrorOccurredWhileUpdatingTheGoal"),
+        });
+        return false;
+      }
+    },
+    [activeThread, isServerThread, t],
+  );
+
+  const clearThreadGoal = useCallback(async () => {
+    if (await persistThreadGoal("")) {
+      toastManager.add({ type: "success", title: t("common:threadGoalCleared") });
+    }
+  }, [persistThreadGoal, t]);
+
+  const setThreadGoalPaused = useCallback(
+    async (paused: boolean): Promise<boolean> => {
+      if (!isServerThread || !activeThread) {
+        return false;
+      }
+      try {
+        await dispatchThreadGoalPaused(activeThread.id, paused);
+        return true;
+      } catch (error) {
+        toastManager.add({
+          type: "error",
+          title: paused
+            ? t("common:couldNotPauseTheThreadGoal")
+            : t("common:couldNotResumeTheThreadGoal"),
+          description:
+            error instanceof Error
+              ? error.message
+              : t("common:anErrorOccurredWhileUpdatingTheGoal"),
+        });
+        return false;
+      }
+    },
+    [activeThread, isServerThread, t],
+  );
+
+  const runGoalSlashCommand = useCallback(
+    async (args: string) => {
+      const action = parseGoalSlashCommandArgs(args);
+      if (action.action === "show") {
+        const currentGoal = activeThread?.goal?.trim();
+        toastManager.add(
+          currentGoal
+            ? { type: "info", title: t("common:threadGoal"), description: currentGoal }
+            : { type: "info", title: t("common:noThreadGoalIsSet") },
+        );
+        return;
+      }
+      if (action.action === "too-long") {
+        toastManager.add({
+          type: "warning",
+          title: t("common:threadGoalIsTooLong"),
+          description: t("common:keepTheGoalWithinCharacters", {
+            value0: THREAD_GOAL_MAX_CHARS.toLocaleString(formatLocale),
+          }),
+        });
+        return;
+      }
+      if (action.action === "clear") {
+        await clearThreadGoal();
+        return;
+      }
+      if (action.action === "pause" || action.action === "resume") {
+        const paused = action.action === "pause";
+        if (await setThreadGoalPaused(paused)) {
+          toastManager.add({
+            type: "success",
+            title: paused ? t("common:threadGoalPaused") : t("common:threadGoalResumed"),
+          });
+        }
+        return;
+      }
+      if (action.action === "edit") {
+        const currentGoal = activeThread?.goal?.trim() ?? "";
+        editorActions.setComposerPromptValue(buildGoalSlashCommandPrompt(currentGoal));
+        editorActions.scheduleComposerFocus();
+        return;
+      }
+      if (await persistThreadGoal(action.goal)) {
+        toastManager.add({ type: "success", title: t("common:threadGoalUpdated") });
+      }
+    },
+    [
+      activeThread?.goal,
+      clearThreadGoal,
+      editorActions,
+      persistThreadGoal,
+      setThreadGoalPaused,
+      t,
+      formatLocale,
+    ],
+  );
+
+  const runRenameSlashCommand = useCallback(
+    async (args: string) => {
+      if (!activeThread) {
+        toastManager.add({
+          type: "warning",
+          title: t("common:renameIsUnavailable"),
+          description: t("common:openAThreadBeforeRenamingIt"),
+        });
+        return;
+      }
+      if (args.length > 0) {
+        if (!isServerThread && !isLocalDraftThread) {
+          toastManager.add({ type: "warning", title: t("common:renameIsUnavailable") });
+          return;
+        }
+        const outcome = await dispatchThreadRename({
+          threadId: activeThread.id,
+          newTitle: args,
+          unchangedTitles: [],
+          createIfMissing: isLocalDraftThread
+            ? buildDraftThreadRenameCreateInput(activeThread)
+            : undefined,
+        });
+        if (outcome === "renamed") {
+          toastManager.add({ type: "success", title: t("common:threadRenamed") });
+        } else if (outcome === "unavailable") {
+          toastManager.add({ type: "warning", title: t("common:renameIsUnavailable") });
+        } else {
+          toastManager.add({ type: "info", title: t("common:threadTitleIsUnchanged") });
+        }
+        return;
+      }
+
+      if (!isServerThread) {
+        toastManager.add({
+          type: "warning",
+          title: t("common:nothingToRenameYet"),
+          description: t("common:sendAMessageBeforeGeneratingAThreadTitle"),
+        });
+        return;
+      }
+
+      const outcome = await dispatchThreadTitleRegeneration(activeThread.id);
+      if (outcome.status === "renamed") {
+        toastManager.add({
+          type: "success",
+          title: t("common:threadRenamed"),
+          description: outcome.title,
+        });
+      } else if (outcome.status === "no-context") {
+        toastManager.add({
+          type: "warning",
+          title: t("common:nothingToRenameYet"),
+          description: t("common:sendAMessageBeforeGeneratingAThreadTitle"),
+        });
+      } else if (outcome.status === "stale") {
+        toastManager.add({
+          type: "info",
+          title: t("common:newerThreadTitleKept"),
+          description: t("common:theGeneratedTitleWasDiscardedBecauseTheTitleChanged"),
+        });
+      } else if (outcome.status === "unavailable") {
+        toastManager.add({ type: "warning", title: t("common:renameIsUnavailable") });
+      } else {
+        toastManager.add({ type: "info", title: t("common:threadTitleIsUnchanged") });
+      }
+    },
+    [activeThread, isLocalDraftThread, isServerThread, t],
   );
 
   const createForkThreadFromSlashCommand = useCallback(
-    async (inputOptions?: { target?: ForkSlashCommandTarget }) => {
+    async (inputOptions?: {
+      target?: ForkSlashCommandTarget;
+      throughMessageId?: MessageId | null;
+    }) => {
       const api = readNativeApi();
       if (!api || !activeProject || !activeThread || !isServerThread) {
         toastManager.add({
           type: "warning",
-          title: "Fork is unavailable",
-          description: "Only existing server-backed threads can be forked right now.",
+          title: t("common:forkIsUnavailable"),
+          description: t("common:onlyExistingServerBackedThreadsCanBeForkedRight"),
         });
         return true;
       }
 
-      const importedMessages = buildThreadHandoffImportedMessages(activeThread);
-
-      const nextThreadId = newThreadId();
-      const createdAt = new Date().toISOString();
-      // Fork first, then let the normal first-send worktree bootstrap create the cwd if needed.
-      const resolvedTarget = resolveForkThreadEnvironment({
-        target: inputOptions?.target ?? "local",
-        activeRootBranch,
+      const nextThreadId = await dispatchThreadFork({
+        api,
         sourceThread: activeThread,
-      });
-
-      await api.orchestration.dispatchCommand({
-        type: "thread.fork.create",
-        commandId: newCommandId(),
-        threadId: nextThreadId,
-        sourceThreadId: activeThread.id,
-        projectId: activeProject.id,
-        title: activeThread.title,
+        target: inputOptions?.target ?? "local",
+        rootBranch: activeRootBranch,
         modelSelection: selectedModelSelection,
         runtimeMode,
         interactionMode,
-        envMode: resolvedTarget.envMode,
-        branch: resolvedTarget.branch,
-        worktreePath: resolvedTarget.worktreePath,
-        workingDirectory: activeThread.workingDirectory ?? null,
-        associatedWorktreePath: resolvedTarget.associatedWorktreePath,
-        associatedWorktreeBranch: resolvedTarget.associatedWorktreeBranch,
-        associatedWorktreeRef: resolvedTarget.associatedWorktreeRef,
-        importedMessages: [...importedMessages],
-        createdAt,
+        throughMessageId: inputOptions?.throughMessageId ?? null,
       });
       const snapshot = await api.orchestration.getShellSnapshot();
       syncServerShellSnapshot(snapshot);
@@ -305,38 +534,52 @@ export function useComposerSlashCommands(input: {
       runtimeMode,
       selectedModelSelection,
       syncServerShellSnapshot,
+      t,
     ],
   );
 
-  const sidechatCreationBySourceThreadIdRef = useRef(new Map<ThreadId, SidechatCreationFlight>());
+  const sidechatCreationByKeyRef = useRef(new Map<string, SidechatCreationFlight>());
   const createSidechatFromSlashCommand = useCallback(
-    (inputOptions?: { initialPrompt?: string }): Promise<true> => {
+    (inputOptions?: { initialPrompt?: string; targetProvider?: ProviderKind }): Promise<true> => {
       const api = readNativeApi();
       if (
         !api ||
         !activeProject ||
         !activeThread ||
         !isServerThread ||
-        activeThread.sidechatSourceThreadId
+        isSidechatThread(activeThread)
       ) {
         toastManager.add({
           type: "warning",
-          title: "Side is unavailable",
-          description: "Open a server-backed main thread before starting Side.",
+          title: t("common:sideIsUnavailable"),
+          description: t("common:openAServerBackedMainThreadBeforeStartingSide"),
         });
         return Promise.resolve(true);
       }
 
+      const targetProvider = inputOptions?.targetProvider ?? null;
+      const sidechatModelSelection =
+        targetProvider && targetProvider !== selectedModelSelection.provider
+          ? resolveThreadHandoffModelSelection({
+              sourceThread: activeThread,
+              targetProvider,
+              projectDefaultModelSelection: activeProject.defaultModelSelection,
+              stickyModelSelectionByProvider:
+                useComposerDraftStore.getState().stickyModelSelectionByProvider,
+            })
+          : selectedModelSelection;
+
       return createOrJoinSidechat({
-        inFlightBySourceThreadId: sidechatCreationBySourceThreadIdRef.current,
-        sourceThreadId: activeThread.id,
+        inFlightByKey: sidechatCreationByKeyRef.current,
+        flightKey: `${activeThread.id}:${sidechatModelSelection.provider}`,
         initialPrompt: inputOptions?.initialPrompt,
         startCreation: (initialPrompt) =>
           createSidechatThread({
             api,
             project: activeProject,
             sourceThread: activeThread,
-            selectedModelSelection,
+            selectedModelSelection: sidechatModelSelection,
+            runtimeMode,
             initialPrompt,
             openSidechat: (sidechatThreadId) => {
               useRightDockStore.getState().openPane(activeThread.id, {
@@ -350,41 +593,51 @@ export function useComposerSlashCommands(input: {
           sendSidechatPrompt({
             api,
             threadId: sidechatThreadId,
-            selectedModelSelection,
+            selectedModelSelection: sidechatModelSelection,
+            runtimeMode:
+              useComposerDraftStore.getState().draftsByThreadId[sidechatThreadId]?.runtimeMode ??
+              getThreadFromState(useStore.getState(), sidechatThreadId)?.runtimeMode ??
+              runtimeMode,
             prompt,
           }),
         onCreationResult: (result) => {
           if (result.promptError) {
             toastManager.add({
               type: "warning",
-              title: "Side chat started without the prompt",
-              description: "The side chat is open. Send the prompt again when it finishes loading.",
+              title: t("common:sideChatStartedWithoutThePrompt"),
+              description: t("common:theSideChatIsOpenSendThePromptAgain"),
             });
           } else if (result.snapshotError) {
             toastManager.add({
               type: "warning",
-              title: "Side chat is still syncing",
-              description:
-                "The fork succeeded and will appear as soon as the thread list refreshes.",
+              title: t("git:sideChatIsStillSyncing"),
+              description: t("common:theForkSucceededAndWillAppearAsSoonAs"),
             });
           }
         },
         onQueuedPromptError: () => {
           toastManager.add({
             type: "warning",
-            title: "Side chat prompt was not sent",
-            description: "The side chat is open. Send the prompt again when it finishes loading.",
+            title: t("common:sideChatPromptWasNotSent"),
+            description: t("common:theSideChatIsOpenSendThePromptAgain"),
           });
         },
       });
     },
-    [activeProject, activeThread, isServerThread, selectedModelSelection, syncServerShellSnapshot],
+    [
+      activeProject,
+      activeThread,
+      isServerThread,
+      runtimeMode,
+      selectedModelSelection,
+      syncServerShellSnapshot,
+      t,
+    ],
   );
 
-  // Publish a stable host capability. Composer drafts, attachments, and modes only
-  // affect whether `/side` is offered; they must not make the dock action disappear.
+  // Composer drafts, attachments and modes only affect whether /side is offered; they must not make the dock action disappear.
   useEffect(() => {
-    if (!activeProject || !activeThread || !isServerThread || activeThread.sidechatSourceThreadId) {
+    if (!activeProject || !activeThread || !isServerThread || isSidechatThread(activeThread)) {
       return;
     }
     return registerSidechatCreator(threadId, createSidechatFromSlashCommand);
@@ -396,8 +649,8 @@ export function useComposerSlashCommands(input: {
       if (!api || !activeThread || !activeProject) {
         toastManager.add({
           type: "warning",
-          title: "Review is unavailable",
-          description: "Open a project thread before starting a native review.",
+          title: t("common:reviewIsUnavailable"),
+          description: t("common:openAProjectThreadBeforeStartingANativeReview"),
         });
         return false;
       }
@@ -405,8 +658,8 @@ export function useComposerSlashCommands(input: {
       if (target === "base-branch" && !activeRootBranch) {
         toastManager.add({
           type: "warning",
-          title: "Base branch unavailable",
-          description: "Select or detect a base branch before starting this review.",
+          title: t("common:baseBranchUnavailable"),
+          description: t("common:selectOrDetectABaseBranchBeforeStartingThis"),
         });
         return false;
       }
@@ -419,7 +672,9 @@ export function useComposerSlashCommands(input: {
       const nextThreadId = newThreadId();
       const createdAt = new Date().toISOString();
       const nextThreadTitle =
-        target === "base-branch" ? `${activeThread.title} Review` : `${activeThread.title} Review`;
+        target === "base-branch"
+          ? t("common:review", { value0: activeThread.title })
+          : t("common:review", { value0: activeThread.title });
       const associatedWorktree = deriveAssociatedWorktreeMetadata({
         branch: activeThread.branch,
         worktreePath: activeThread.worktreePath,
@@ -428,8 +683,7 @@ export function useComposerSlashCommands(input: {
         associatedWorktreeRef: activeThread.associatedWorktreeRef ?? null,
       });
 
-      // Hoisted out of the `try` below: React Compiler cannot lower `??`/`?:` inside a try block and
-      // would skip this whole hook, so the composer would lose its memoization on every keystroke.
+      // Hoisted out of the try: React Compiler cannot lower ??/?: inside a try block and would skip this whole hook.
       const nextEnvMode =
         activeThread.envMode ?? (activeThread.worktreePath ? "worktree" : "local");
       const nextWorkingDirectory = activeThread.workingDirectory ?? null;
@@ -481,9 +735,9 @@ export function useComposerSlashCommands(input: {
       } catch (error) {
         toastManager.add({
           type: "error",
-          title: "Could not start review",
+          title: t("common:couldNotStartReview"),
           description:
-            error instanceof Error ? error.message : "An error occurred while starting review.",
+            error instanceof Error ? error.message : t("common:anErrorOccurredWhileStartingReview"),
         });
         return false;
       }
@@ -496,6 +750,7 @@ export function useComposerSlashCommands(input: {
       runtimeMode,
       selectedModelSelection,
       syncServerShellSnapshot,
+      t,
     ],
   );
 
@@ -512,22 +767,39 @@ export function useComposerSlashCommands(input: {
     [editorActions, selectedProvider, runCodexReviewStart],
   );
 
-  const handleForkTargetSelection = useCallback(
-    async (target: ForkSlashCommandTarget) => {
+  const runForkThread = useCallback(
+    async (inputOptions: {
+      target: ForkSlashCommandTarget;
+      throughMessageId?: MessageId | null;
+    }) => {
       try {
-        await createForkThreadFromSlashCommand({ target });
+        await createForkThreadFromSlashCommand(inputOptions);
       } catch (error) {
         toastManager.add({
           type: "error",
-          title: "Could not fork thread",
+          title: t("workspace:couldNotForkThread"),
           description:
             error instanceof Error
               ? error.message
-              : "An error occurred while creating the forked thread.",
+              : t("workspace:anErrorOccurredWhileCreatingTheForkedThread"),
         });
       }
     },
-    [createForkThreadFromSlashCommand],
+    [createForkThreadFromSlashCommand, t],
+  );
+
+  const handleForkTargetSelection = useCallback(
+    async (target: ForkSlashCommandTarget) => {
+      await runForkThread({ target });
+    },
+    [runForkThread],
+  );
+
+  const handleForkFromMessage = useCallback(
+    (messageId: MessageId) => {
+      void runForkThread({ target: "local", throughMessageId: messageId });
+    },
+    [runForkThread],
   );
 
   const checkClaudeFastSlashCommandAvailability = useCallback(async (): Promise<boolean> => {
@@ -536,8 +808,8 @@ export function useComposerSlashCommands(input: {
       editorActions.clearComposerSlashDraft();
       toastManager.add({
         type: "warning",
-        title: "Fast mode could not be checked",
-        description: "Claude command discovery is unavailable right now.",
+        title: t("common:fastModeCouldNotBeChecked"),
+        description: t("common:claudeCommandDiscoveryIsUnavailableRightNow"),
       });
       return false;
     }
@@ -562,8 +834,8 @@ export function useComposerSlashCommands(input: {
       editorActions.clearComposerSlashDraft();
       toastManager.add({
         type: "warning",
-        title: "Fast mode could not be checked",
-        description: "Claude command discovery failed. Please try again.",
+        title: t("common:fastModeCouldNotBeChecked"),
+        description: t("common:claudeCommandDiscoveryFailedPleaseTryAgain"),
       });
       return false;
     }
@@ -571,67 +843,168 @@ export function useComposerSlashCommands(input: {
     editorActions.clearComposerSlashDraft();
     toastManager.add({
       type: "info",
-      title: "Fast mode is unavailable",
-      description: "Claude did not expose /fast for this account or environment.",
+      title: t("common:fastModeIsUnavailable"),
+      description: t("common:claudeDidNotExposeFastForThisAccountOr"),
     });
     return false;
-  }, [editorActions, providerCommandDiscoveryCwd, threadId]);
+  }, [editorActions, providerCommandDiscoveryCwd, threadId, t]);
 
   const runExportSlashCommand = useCallback(() => {
-    // Re-validate at call time (mirrors /compact): menu selections and stale
-    // highlights can outlive the availability computed at render time.
     if (!canOfferExportCommand) {
       toastManager.add({
         type: "warning",
-        title: "Export is unavailable",
-        description:
-          "Open a server-backed thread and wait for the current turn to finish before exporting.",
+        title: t("chat:proposedPlan_exportUnavailable"),
+        description: t("common:openAServerBackedThreadAndWaitForThe"),
       });
       return;
     }
-    const params = new URLSearchParams({ threadId: threadId });
     void downloadUrlAsBlob({
-      url: resolveWsHttpUrl(`/api/thread-export?${params.toString()}`),
+      url: resolveExecutionResource({ kind: "thread-export", threadId }),
       filename: `synara-thread-${threadId}.zip`,
     }).catch((error: unknown) => {
       toastManager.add({
         type: "error",
-        title: "Could not export thread",
+        title: t("common:couldNotExportThread"),
         description:
-          error instanceof Error ? error.message : "An error occurred while exporting the thread.",
+          error instanceof Error
+            ? error.message
+            : t("common:anErrorOccurredWhileExportingTheThread"),
       });
     });
-  }, [canOfferExportCommand, threadId]);
+  }, [canOfferExportCommand, threadId, t]);
 
-  const openFeedbackDialog = useCallback(() => {
-    openGlobalFeedbackDialog({
-      provider: selectedProvider,
-      model: selectedModelSelection.model,
-      projectKind: activeProject?.kind ?? null,
-      environmentMode,
-      runtimeMode,
-      interactionMode,
-      sessionStatus: activeThread?.session?.status ?? null,
-      latestTurnState: activeThread?.latestTurn?.state ?? null,
-      messageCount: activeThread?.messages.length ?? 0,
-      activityCount: activeThread?.activities.length ?? 0,
-      hasPendingApproval: activeThread?.hasPendingApprovals === true,
-      hasPendingUserInput: activeThread?.hasPendingUserInput === true,
-      hasThreadError: Boolean(activeThread?.error),
-    });
-  }, [
-    activeProject?.kind,
-    activeThread,
-    environmentMode,
-    interactionMode,
-    openGlobalFeedbackDialog,
-    runtimeMode,
-    selectedModelSelection.model,
-    selectedProvider,
-  ]);
+  // The app runs `/mcp reconnect|enable|disable` itself: Claude Code drops a
+  // slash command's arguments in a Synara session (it answers `"" isn't a
+  // recognized /mcp action`), and Codex has no `/mcp`. Without a server name
+  // the action applies to every server that offers it, as Claude Code's own
+  // `/mcp` does.
+  const runMcpSlashServerAction = useCallback(
+    async (action: Extract<McpSlashCommandAction, { kind: "server-action" }>) => {
+      const api = readNativeApi();
+      if (!api || !providerCommandDiscoveryCwd) {
+        setIsMcpDialogOpen(true);
+        return;
+      }
+      const target = {
+        provider: selectedProvider,
+        ...(selectedProviderInstanceId ? { instanceId: selectedProviderInstanceId } : {}),
+        cwd: providerCommandDiscoveryCwd,
+        threadId,
+      };
+      let failure: unknown = null;
+      let serverNames: string[] = action.serverName === null ? [] : [action.serverName];
+      if (action.serverName === null) {
+        try {
+          const listed = await api.provider.listMcpServers(target);
+          serverNames = listed.servers
+            .filter((server) => server.actions.includes(action.action))
+            .map((server) => server.name);
+        } catch (error) {
+          failure = error;
+        }
+      }
+      const count = serverNames.length;
+      // Codex reloads every server in one request.
+      const requests =
+        selectedProvider === "codex" && action.action === "reconnect"
+          ? serverNames.slice(0, 1)
+          : serverNames;
+      for (const serverName of requests) {
+        try {
+          await api.provider.runMcpServerAction({ ...target, serverName, action: action.action });
+        } catch (error) {
+          failure = error;
+        }
+      }
+      const server = action.serverName ?? "";
+      const doneTitle =
+        action.serverName === null
+          ? action.action === "reconnect"
+            ? t("lattice:reconnectedMCPServers", { count })
+            : action.action === "enable"
+              ? t("lattice:enabledMCPServers", { count })
+              : t("lattice:disabledMCPServers", { count })
+          : action.action === "reconnect"
+            ? t("lattice:reconnected", { server })
+            : action.action === "enable"
+              ? t("lattice:enabled", { server })
+              : t("lattice:disabled", { server });
+      if (failure !== null) {
+        toastManager.add({
+          type: "error",
+          title:
+            action.serverName === null
+              ? t("lattice:couldNotUpdateEveryMCPServer")
+              : t("settings:couldNotUpdate", { value0: server }),
+          description:
+            failure instanceof Error
+              ? failure.message
+              : t("lattice:theAgentDidNotAcceptTheRequest"),
+        });
+        return;
+      }
+      if (count === 0) {
+        toastManager.add({
+          type: "info",
+          title: t("lattice:noMCPServerToChange"),
+          description: t("lattice:sendMcpToSeeThisAgentS"),
+        });
+        return;
+      }
+      toastManager.add({ type: "success", title: doneTitle });
+    },
+    [providerCommandDiscoveryCwd, selectedProvider, selectedProviderInstanceId, t, threadId],
+  );
+
+  // `/design` without a brief: the design this chat last worked on, beside it.
+  const openChatDesign = useCallback(() => {
+    void openChatCanvasPane(threadId)
+      .then((opened) => {
+        if (opened) return;
+        toastManager.add({
+          type: "info",
+          title: t("common:addABriefAfterDesign"),
+          description: t("common:forExampleDesignAPricingPageForABikeShop"),
+        });
+        editorActions.scheduleComposerFocus();
+      })
+      .catch((error: unknown) => {
+        toastManager.add({
+          type: "error",
+          title: t("common:couldNotOpenDesign"),
+          description:
+            error instanceof Error
+              ? error.message
+              : t("common:anErrorOccurredWhileOpeningTheDesign"),
+        });
+      });
+  }, [editorActions, threadId, t]);
 
   const handleStandaloneSlashCommand = useCallback(
-    async (trimmed: string): Promise<boolean> => {
+    async (
+      trimmed: string,
+      options: { readonly promptOnly: boolean },
+    ): Promise<StandaloneSlashCommandResult> => {
+      const designInvocation = parseComposerSlashInvocationForCommands(
+        trimmed,
+        availableBuiltInSlashCommands,
+      );
+      if (designInvocation?.command === "design") {
+        trackSlashCommand("design");
+        if (designCanvasLocked) {
+          openDesignLibrary();
+          return true;
+        }
+        if (designInvocation.args) {
+          return { prompt: buildDesignSlashCommandPrompt(designInvocation.args) };
+        }
+        if (options.promptOnly) editorActions.clearComposerSlashDraft();
+        openChatDesign();
+        return true;
+      }
+      if (!options.promptOnly) {
+        return false;
+      }
       const fastSlashAction = parseFastSlashCommandAction(trimmed);
       if (selectedProvider === "claudeAgent" && fastSlashAction !== null) {
         if (await checkClaudeFastSlashCommandAvailability()) {
@@ -644,8 +1017,19 @@ export function useComposerSlashCommands(input: {
         trimmed,
         availableBuiltInSlashCommands,
       );
+      if (slashInvocation) trackSlashCommand(slashInvocation.command);
       if (!slashInvocation || slashInvocation.command === "model") {
         return false;
+      }
+      if (slashInvocation.command === "computer-use") {
+        if (slashInvocation.args) return false;
+        toastManager.add({
+          type: "info",
+          title: t("common:addATaskAfterComputerUse"),
+          description: t("common:forExampleComputerUseOpenCalculatorAndCalculate123"),
+        });
+        editorActions.scheduleComposerFocus();
+        return true;
       }
       if (slashInvocation.command === "clear") {
         editorActions.clearComposerSlashDraft();
@@ -657,14 +1041,70 @@ export function useComposerSlashCommands(input: {
         await compactProviderThread();
         return true;
       }
-      if (slashInvocation.command === "plan" || slashInvocation.command === "default") {
-        await handleInteractionModeChange(slashInvocation.command === "plan" ? "plan" : "default");
+      if (
+        slashInvocation.command === "plan" ||
+        slashInvocation.command === "debug" ||
+        slashInvocation.command === "default"
+      ) {
+        await handleInteractionModeChange(slashInvocation.command);
         editorActions.clearComposerSlashDraft();
         return true;
       }
       if (slashInvocation.command === "status") {
         editorActions.clearComposerSlashDraft();
         setIsSlashStatusDialogOpen(true);
+        return true;
+      }
+      if (slashInvocation.command === "mcp") {
+        const mcpAction = parseMcpSlashCommandArgs(slashInvocation.args);
+        if (mcpAction.kind === "invalid") {
+          // Keep the draft so the action can be corrected in place.
+          toastManager.add({
+            type: "warning",
+            title: t("lattice:unknownMcpAction"),
+            description: t("lattice:isNotAnMcpActionSendMcp", { action: mcpAction.action }),
+          });
+          return true;
+        }
+        editorActions.clearComposerSlashDraft();
+        if (mcpAction.kind === "view") {
+          setIsMcpDialogOpen(true);
+        } else {
+          await runMcpSlashServerAction(mcpAction);
+        }
+        return true;
+      }
+      if (slashInvocation.command === "goal") {
+        const goalAction = parseGoalSlashCommandArgs(slashInvocation.args);
+        if (
+          goalAction.action === "set" &&
+          isServerThread &&
+          !activeThread?.goal?.trim() &&
+          activeThread?.session?.activeTurnId == null &&
+          interactionMode !== "plan"
+        ) {
+          if (await persistThreadGoal(goalAction.goal, { startBehavior: "start-with-message" })) {
+            editorActions.clearComposerSlashDraft();
+            toastManager.add({ type: "success", title: t("common:threadGoalUpdated") });
+          }
+          return true;
+        }
+        editorActions.clearComposerSlashDraft();
+        await runGoalSlashCommand(slashInvocation.args);
+        return true;
+      }
+      if (slashInvocation.command === "rename") {
+        editorActions.clearComposerSlashDraft();
+        void runRenameSlashCommand(slashInvocation.args).catch((error) => {
+          toastManager.add({
+            type: "error",
+            title: t("common:couldNotRenameThread"),
+            description:
+              error instanceof Error
+                ? error.message
+                : t("common:anErrorOccurredWhileRenamingTheThread"),
+          });
+        });
         return true;
       }
       if (slashInvocation.command === "subagents") {
@@ -694,8 +1134,8 @@ export function useComposerSlashCommands(input: {
           if (!target) {
             toastManager.add({
               type: "warning",
-              title: "Invalid /review command",
-              description: "Use /review and then choose a review target.",
+              title: t("common:invalidReviewCommand"),
+              description: t("common:useReviewAndThenChooseAReviewTarget"),
             });
             return true;
           }
@@ -724,8 +1164,8 @@ export function useComposerSlashCommands(input: {
         if (invalid) {
           toastManager.add({
             type: "warning",
-            title: "Invalid /fork command",
-            description: "Use /fork and then choose Local or New Worktree.",
+            title: t("common:invalidForkCommand"),
+            description: t("common:useForkAndThenChooseLocalOrNewWorktree"),
           });
           return true;
         }
@@ -742,33 +1182,54 @@ export function useComposerSlashCommands(input: {
         } catch (error) {
           toastManager.add({
             type: "error",
-            title: "Could not fork thread",
+            title: t("workspace:couldNotForkThread"),
             description:
               error instanceof Error
                 ? error.message
-                : "An error occurred while creating the forked thread.",
+                : t("workspace:anErrorOccurredWhileCreatingTheForkedThread"),
           });
         }
         return true;
       }
       if (slashInvocation.command === "side") {
-        if (!canOfferSideCommand) {
+        if (!canExecuteSideCommand) {
           toastManager.add({
             type: "warning",
-            title: "Side is unavailable",
-            description: "Remove composer attachments or context before using /side.",
+            title: t("common:sideIsUnavailable"),
+            description: t("common:removeComposerAttachmentsOrContextBeforeUsingSide"),
           });
           return true;
         }
+        const { targetProvider, prompt, unavailableProvider } = parseSideSlashCommandArgs(
+          slashInvocation.args,
+          {
+            currentProvider: selectedModelSelection.provider,
+            availableTargetProviders: sidechatTargetProviders,
+          },
+        );
+        if (unavailableProvider) {
+          toastManager.add({
+            type: "warning",
+            title: t("common:isUnavailableForSide", {
+              value0: PROVIDER_DISPLAY_NAMES[unavailableProvider],
+            }),
+            description: t("common:enableAndSignInToThatProviderThenRun"),
+          });
+          return true;
+        }
+        // Hoisted out of the try: React Compiler cannot lower ?: inside a try block and would bail out of this whole hook.
+        const sidechatOptions = targetProvider
+          ? { initialPrompt: prompt, targetProvider }
+          : { initialPrompt: prompt };
         try {
           editorActions.clearComposerSlashDraft();
-          await createSidechatFromSlashCommand({ initialPrompt: slashInvocation.args });
+          await createSidechatFromSlashCommand(sidechatOptions);
         } catch (error) {
           toastManager.add({
             type: "error",
-            title: "Could not start Side",
+            title: t("common:couldNotStartSide"),
             description:
-              error instanceof Error ? error.message : "An error occurred while creating Side.",
+              error instanceof Error ? error.message : t("common:anErrorOccurredWhileCreatingSide"),
           });
         }
         return true;
@@ -776,23 +1237,36 @@ export function useComposerSlashCommands(input: {
       return false;
     },
     [
+      activeThread,
       availableBuiltInSlashCommands,
-      canOfferSideCommand,
+      canExecuteSideCommand,
       checkClaudeFastSlashCommandAvailability,
       compactProviderThread,
       createForkThreadFromSlashCommand,
       createSidechatFromSlashCommand,
+      designCanvasLocked,
       editorActions,
       handleClearConversation,
       handleInteractionModeChange,
+      interactionMode,
+      isServerThread,
+      openChatDesign,
+      openDesignLibrary,
       openForkTargetPicker,
       openFeedbackDialog,
       openReviewTargetPicker,
+      persistThreadGoal,
       selectedProvider,
+      selectedModelSelection.provider,
+      sidechatTargetProviders,
       supportsTextNativeReviewCommand,
       runCodexReviewStart,
       runExportSlashCommand,
       runFastSlashCommand,
+      runGoalSlashCommand,
+      runMcpSlashServerAction,
+      runRenameSlashCommand,
+      t,
     ],
   );
 
@@ -802,9 +1276,21 @@ export function useComposerSlashCommands(input: {
       if (!trigger) {
         return;
       }
+      const countedOnSend =
+        SLASH_COMMANDS_COUNTED_ON_SEND.has(item.command) ||
+        (item.command === "review" &&
+          selectedProvider !== "codex" &&
+          supportsTextNativeReviewCommand);
+      if (!countedOnSend) trackSlashCommand(item.command);
 
-      if (item.command === "model") {
-        const replacement = "/model ";
+      if (
+        item.command === "model" ||
+        item.command === "goal" ||
+        item.command === "rename" ||
+        item.command === "automation" ||
+        item.command === "design"
+      ) {
+        const replacement = `/${item.command} `;
         const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
           snapshot.value,
           trigger.rangeEnd,
@@ -818,26 +1304,9 @@ export function useComposerSlashCommands(input: {
         );
         if (wasPromptReplacementApplied(applied)) {
           editorActions.setComposerHighlightedItemId(null);
-        }
-        return;
-      }
-
-      if (item.command === "automation") {
-        const replacement = "/automation ";
-        const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
-          snapshot.value,
-          trigger.rangeEnd,
-          replacement,
-        );
-        const applied = editorActions.applyPromptReplacement(
-          trigger.rangeStart,
-          replacementRangeEnd,
-          replacement,
-          { expectedText: snapshot.value.slice(trigger.rangeStart, replacementRangeEnd) },
-        );
-        if (wasPromptReplacementApplied(applied)) {
-          editorActions.setComposerHighlightedItemId(null);
-          editorActions.scheduleComposerFocus();
+          if (item.command !== "model") {
+            editorActions.scheduleComposerFocus();
+          }
         }
         return;
       }
@@ -867,8 +1336,8 @@ export function useComposerSlashCommands(input: {
         return;
       }
 
-      if (item.command === "plan" || item.command === "default") {
-        void handleInteractionModeChange(item.command === "plan" ? "plan" : "default");
+      if (item.command === "plan" || item.command === "debug" || item.command === "default") {
+        void handleInteractionModeChange(item.command);
         const applied = clearSlashCommandFromComposer();
         if (wasPromptReplacementApplied(applied)) {
           editorActions.setComposerHighlightedItemId(null);
@@ -890,11 +1359,30 @@ export function useComposerSlashCommands(input: {
         return;
       }
 
-      if (item.command === "status") {
+      if (item.command === "computer-use") {
+        const replacement = "/computer-use ";
+        const applied = editorActions.applyPromptReplacement(
+          trigger.rangeStart,
+          trigger.rangeEnd,
+          replacement,
+          { expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd) },
+        );
+        if (wasPromptReplacementApplied(applied)) {
+          editorActions.setComposerHighlightedItemId(null);
+          editorActions.scheduleComposerFocus();
+        }
+        return;
+      }
+
+      if (item.command === "status" || item.command === "mcp") {
         const applied = clearSlashCommandFromComposer();
         if (wasPromptReplacementApplied(applied)) {
           editorActions.setComposerHighlightedItemId(null);
-          setIsSlashStatusDialogOpen(true);
+          if (item.command === "status") {
+            setIsSlashStatusDialogOpen(true);
+          } else {
+            setIsMcpDialogOpen(true);
+          }
           editorActions.scheduleComposerFocus();
         }
         return;
@@ -991,9 +1479,9 @@ export function useComposerSlashCommands(input: {
         void createSidechatFromSlashCommand().catch((error) => {
           toastManager.add({
             type: "error",
-            title: "Could not start Side",
+            title: t("common:couldNotStartSide"),
             description:
-              error instanceof Error ? error.message : "An error occurred while creating Side.",
+              error instanceof Error ? error.message : t("common:anErrorOccurredWhileCreatingSide"),
           });
         });
       }
@@ -1011,15 +1499,21 @@ export function useComposerSlashCommands(input: {
       supportsTextNativeReviewCommand,
       runExportSlashCommand,
       runFastSlashCommand,
+      t,
     ],
   );
 
   return {
+    handleForkFromMessage,
     handleForkTargetSelection,
     handleReviewTargetSelection,
     isSlashStatusDialogOpen,
     setIsSlashStatusDialogOpen,
+    isMcpDialogOpen,
+    setIsMcpDialogOpen,
     handleStandaloneSlashCommand,
     handleSlashCommandSelection,
+    clearThreadGoal,
+    setThreadGoalPaused,
   };
 }

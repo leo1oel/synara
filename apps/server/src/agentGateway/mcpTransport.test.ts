@@ -1,192 +1,115 @@
-import { assert, describe, it } from "@effect/vitest";
-import { ProjectId, ThreadId, TurnId, type OrchestrationThreadShell } from "@synara/contracts";
-import { Deferred, Effect, Fiber, Option } from "effect";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
-import type { ProjectionSnapshotQueryShape } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { assert, describe, it } from "@effect/vitest";
+import { DESIGN_CANVAS_PRO_REQUIRED_MESSAGE, ThreadId, TurnId } from "@synara/contracts";
+import {
+  SYNARA_DESKTOP_BUNDLE_ID_ENV,
+  SYNARA_PRODUCTION_BUNDLE_ID,
+} from "@synara/shared/desktopIdentity";
+import { Deferred, Effect, Fiber } from "effect";
+import { vi } from "vitest";
+
 import { makeAgentGatewayBrowserTools } from "./browserTools.ts";
 import { BrowserHostRpcError } from "../browserAutomation/browserHostRpcClient.ts";
-import { makeAgentGatewaySessionRegistry } from "./Layers/AgentGatewaySessionRegistry.ts";
-import type { AgentGatewayCredentialsShape } from "./Services/AgentGatewayCredentials.ts";
-import { makeAgentGatewayInFlightRequestRegistry } from "./inFlightRequestRegistry.ts";
-import { makeAgentGatewayMcpTransport } from "./mcpTransport.ts";
-import { acquireAgentGatewaySessionLease, type AgentGatewaySessionLease } from "./sessionLease.ts";
-import type { ToolEntry } from "./toolRuntime.ts";
+import {
+  makeThread,
+  makeTransport,
+  NOW,
+  post,
+  type McpTransportTestDenial,
+} from "./mcpTransportTestHarness.ts";
+import {
+  CALL_TOOL_TOOL_NAME,
+  FIND_TOOLS_TOOL_NAME,
+  TOOL_FALLBACK_DEFINITIONS,
+} from "./toolFallback.ts";
+import { FALLBACK_OBJECT_DESCRIPTION } from "./sanitizeToolInputSchema.ts";
+import { countSchemaKeyOccurrences, isJsonRecord } from "./schemaTestUtils.ts";
+import { GatewayToolError, type ToolEntry } from "./toolRuntime.ts";
+import { makeCanvasLibraryTools } from "./canvasLibraryTools.ts";
+import { DESIGN_CANVAS_OPT_IN_ENV } from "../designCanvasAccess.ts";
+import { registerProEntitlement } from "../proEntitlementRegistry.ts";
 
-const NOW = "2026-07-22T03:00:00.000Z";
-
-function makeThread(threadId: string): OrchestrationThreadShell {
-  return {
-    id: ThreadId.makeUnsafe(threadId),
-    projectId: ProjectId.makeUnsafe("project-mcp-cancellation"),
-    title: threadId,
-    modelSelection: { provider: "codex", model: "gpt-5.6-sol" },
-    runtimeMode: "full-access",
-    interactionMode: "default",
-    envMode: "local",
-    branch: null,
-    worktreePath: null,
-    associatedWorktreePath: null,
-    associatedWorktreeBranch: null,
-    associatedWorktreeRef: null,
-    createBranchFlowCompleted: false,
-    isPinned: false,
-    parentThreadId: null,
-    subagentAgentId: null,
-    subagentNickname: null,
-    subagentRole: null,
-    forkSourceThreadId: null,
-    sidechatSourceThreadId: null,
-    lastKnownPr: null,
-    latestTurn: {
-      turnId: TurnId.makeUnsafe(`turn-${threadId}`),
-      state: "running",
-      requestedAt: NOW,
-      startedAt: NOW,
-      completedAt: null,
-      assistantMessageId: null,
-    },
-    latestUserMessageAt: NOW,
-    createdAt: NOW,
-    updatedAt: NOW,
-    archivedAt: null,
-    handoff: null,
-    session: null,
-  };
-}
-
-function makeTransport(input: {
-  readonly tool: ToolEntry;
-  readonly threads: ReadonlyArray<OrchestrationThreadShell>;
-}) {
-  const threads = new Map(input.threads.map((thread) => [String(thread.id), thread]));
-  let nextSession = 0;
-  let nextRandomPartIsSession = true;
-  const sessionRegistry = makeAgentGatewaySessionRegistry({
-    randomId: () => {
-      if (nextRandomPartIsSession) {
-        nextSession += 1;
-        nextRandomPartIsSession = false;
-        return `session-${nextSession}`;
-      }
-      nextRandomPartIsSession = true;
-      return `token-${nextSession}`;
-    },
-  });
-  const inFlightRequests = makeAgentGatewayInFlightRequestRegistry();
-  const credentials = {
-    verifySession: sessionRegistry.verify,
-    bindWriteAuthority: sessionRegistry.bindWriteAuthority,
-    verifyWriteAuthority: sessionRegistry.verifyWriteAuthority,
-    registerInFlightRequest: inFlightRequests.register,
-    cancelInFlightRequests: inFlightRequests.cancel,
-    cancelSessionTurnRequests: (token: string, turnId: string) => {
-      const session = sessionRegistry.verify(token);
-      return session
-        ? inFlightRequests.cancelTurn(session.sessionKey, turnId).settled
-        : Promise.resolve();
-    },
-    retireSessionTurn: (token: string, turnId: string) => {
-      const session = sessionRegistry.verify(token);
-      if (!session) return Promise.resolve();
-      sessionRegistry.retireWriteAuthority(token, turnId);
-      return inFlightRequests.cancelTurn(session.sessionKey, turnId).settled;
-    },
-    revokeSessionToken: (token: string) => {
-      const session = sessionRegistry.verify(token);
-      sessionRegistry.revoke(token);
-      if (session) inFlightRequests.revokeSession(session.sessionKey);
-    },
-    connectionForThread: (threadId: ThreadId) => {
-      const issued = sessionRegistry.issue(threadId, "codex");
-      return {
-        url: "http://127.0.0.1:48123/mcp",
-        bearerToken: issued.token,
-      };
-    },
-  } as unknown as AgentGatewayCredentialsShape;
-  const tokenAliases = new Map<string, string>();
-  const sessionKeyAliases = new Map<string, string>();
-  const leases = new Map<string, AgentGatewaySessionLease>();
-  const startRuntime = (threadId: string, tokenAlias: string): AgentGatewaySessionLease => {
-    const lease = acquireAgentGatewaySessionLease(
-      credentials,
-      ThreadId.makeUnsafe(threadId),
-      "codex",
-    );
-    if (!lease) throw new Error("Expected gateway session lease");
-    tokenAliases.set(tokenAlias, lease.connection.bearerToken);
-    const session = sessionRegistry.verify(lease.connection.bearerToken);
-    if (!session) throw new Error("Expected registered gateway session");
-    sessionKeyAliases.set(`session-${leases.size + 1}`, session.sessionKey);
-    leases.set(threadId, lease);
-    return lease;
-  };
-  input.threads.forEach((thread, index) => {
-    startRuntime(String(thread.id), `token-${index + 1}`);
-  });
-  const snapshotQuery = {
-    getThreadShellById: (threadId: ThreadId) =>
-      Effect.succeed(Option.fromNullishOr(threads.get(String(threadId)))),
-  } as unknown as ProjectionSnapshotQueryShape;
-
-  const transport = makeAgentGatewayMcpTransport({
-    credentials,
-    snapshotQuery,
-    tools: [input.tool],
-    instructions: "test",
-    requireThreadShell: (threadId) => {
-      const thread = threads.get(threadId);
-      return thread ? Effect.succeed(thread) : Effect.fail(new Error("missing thread"));
-    },
-  });
-  return Object.assign(transport, {
-    resolveToken: (token: string) => tokenAliases.get(token) ?? token,
-    cancelTurn: (sessionKey: string, turnId: string) =>
-      inFlightRequests.cancelTurn(sessionKeyAliases.get(sessionKey) ?? sessionKey, turnId),
-    setThreadTurnState: (
-      threadId: string,
-      state: "running" | "completed" | "error" | "interrupted",
-    ) => {
-      const thread = threads.get(threadId);
-      if (!thread?.latestTurn) return;
-      threads.set(threadId, {
-        ...thread,
-        latestTurn: {
-          ...thread.latestTurn,
-          state,
-          completedAt: state === "running" ? null : NOW,
+describe("makeAgentGatewayMcpTransport capabilities", () => {
+  it.effect("omits tools from tools/list when the caller lacks their capability", () =>
+    Effect.gen(function* () {
+      let handlerCalls = 0;
+      const transport = makeTransport({
+        threads: [makeThread("thread-unentitled")],
+        deviceControlEnabled: false,
+        tool: {
+          definition: {
+            name: "device_open_url",
+            description: "Open a URL on a device.",
+            inputSchema: { type: "object" },
+          },
+          requiredCapability: "device:control",
+          requiresActiveTurn: true,
+          handler: () => {
+            handlerCalls += 1;
+            return Effect.succeed({ content: [{ type: "text" as const, text: "ok" }] });
+          },
         },
       });
-    },
-    completeTurnAndRestartRuntime: async (
-      threadId: string,
-      completedTurnId: string,
-      replacementTokenAlias: string,
-    ) => {
-      const outgoing = leases.get(threadId);
-      if (!outgoing) throw new Error("Expected outgoing gateway session lease");
-      await outgoing.retireTurn(completedTurnId);
-      outgoing.release();
-      startRuntime(threadId, replacementTokenAlias);
-    },
-    setThreadTurn: (threadId: string, turnId: string) => {
-      const thread = threads.get(threadId);
-      if (!thread?.latestTurn) return;
-      threads.set(threadId, {
-        ...thread,
-        latestTurn: {
-          ...thread.latestTurn,
-          turnId: TurnId.makeUnsafe(turnId),
-          state: "running",
-          completedAt: null,
+
+      const catalog = yield* post(transport, "token-1", {
+        jsonrpc: "2.0",
+        id: "list",
+        method: "tools/list",
+      });
+      assert.deepEqual(
+        (catalog.body as { result: { tools: ReadonlyArray<unknown> } }).result.tools,
+        [],
+      );
+
+      const call = yield* post(transport, "token-1", {
+        jsonrpc: "2.0",
+        id: "call",
+        method: "tools/call",
+        params: { name: "device_open_url", arguments: {} },
+      });
+      assert.include(JSON.stringify(call.body), "capability_denied");
+      assert.equal(handlerCalls, 0);
+    }),
+  );
+
+  it.effect("lists an entitled tool without weakening the active-turn gate", () =>
+    Effect.gen(function* () {
+      const transport = makeTransport({
+        threads: [makeThread("thread-entitled")],
+        deviceControlEnabled: true,
+        tool: {
+          definition: {
+            name: "device_list",
+            description: "List devices.",
+            inputSchema: { type: "object" },
+          },
+          requiredCapability: "device:control",
+          requiresActiveTurn: true,
+          handler: () => Effect.succeed({ content: [{ type: "text" as const, text: "listed" }] }),
         },
       });
-    },
-  });
-}
 
-const post = (transport: ReturnType<typeof makeTransport>, token: string, body: unknown) =>
-  transport({ authorizationHeader: `Bearer ${transport.resolveToken(token)}`, body });
+      const catalog = yield* post(transport, "token-1", {
+        jsonrpc: "2.0",
+        id: "list",
+        method: "tools/list",
+      });
+      assert.include(JSON.stringify(catalog.body), "device_list");
+
+      transport.setThreadTurnState("thread-entitled", "completed");
+      const call = yield* post(transport, "token-1", {
+        jsonrpc: "2.0",
+        id: "call",
+        method: "tools/call",
+        params: { name: "device_list", arguments: {} },
+      });
+      assert.include(JSON.stringify(call.body), "caller_turn_inactive");
+    }),
+  );
+});
 
 describe("makeAgentGatewayMcpTransport cancellation", () => {
   it.effect(
@@ -196,19 +119,21 @@ describe("makeAgentGatewayMcpTransport cancellation", () => {
         let handlerCalls = 0;
         const transport = makeTransport({
           threads: [makeThread("thread-rotated")],
-          tool: {
-            definition: {
-              name: "browser_click",
-              description: "test",
-              inputSchema: { type: "object" },
+          tools: [
+            {
+              definition: {
+                name: "browser_click",
+                description: "test",
+                inputSchema: { type: "object" },
+              },
+              requiredCapability: "browser:control",
+              requiresActiveTurn: true,
+              handler: () => {
+                handlerCalls += 1;
+                return Effect.succeed({ content: [{ type: "text" as const, text: "ok" }] });
+              },
             },
-            requiredCapability: "browser:control",
-            requiresActiveTurn: true,
-            handler: () => {
-              handlerCalls += 1;
-              return Effect.succeed({ content: [{ type: "text" as const, text: "ok" }] });
-            },
-          },
+          ],
         });
         yield* Effect.promise(() =>
           transport.completeTurnAndRestartRuntime(
@@ -240,7 +165,7 @@ describe("makeAgentGatewayMcpTransport cancellation", () => {
         const hostStarted = yield* Deferred.make<void>();
         const hostAbortObserved = yield* Deferred.make<void>();
         let hostCalls = 0;
-        const browserWait = makeAgentGatewayBrowserTools({
+        const browserRun = makeAgentGatewayBrowserTools({
           available: true,
           execute: () => {
             hostCalls += 1;
@@ -255,30 +180,28 @@ describe("makeAgentGatewayMcpTransport cancellation", () => {
                     },
                     { once: true },
                   );
-                  // Wake the Stop path before tryPromise returns, reproducing
-                  // the re-entrant window where a direct interrupt would miss
-                  // Effect's not-yet-installed AbortController finalizer.
+                  // Wake Stop before tryPromise returns, reproducing the re-entrant window before Effect installs its AbortController finalizer.
                   Deferred.doneUnsafe(hostStarted, Effect.void);
                 });
               },
               catch: (error) => new BrowserHostRpcError("transport", String(error)),
             });
           },
-        }).find((tool) => tool.definition.name === "browser_wait");
-        assert.isDefined(browserWait);
+        }).find((tool) => tool.definition.name === "browser_run");
+        assert.isDefined(browserRun);
         const transport = makeTransport({
           threads: [makeThread("thread-detached")],
-          tool: browserWait!,
+          tools: [browserRun!],
         });
         const body = {
           jsonrpc: "2.0",
           id: "detached-browser-wait",
           method: "tools/call",
           params: {
-            name: "browser_wait",
+            name: "browser_run",
             arguments: {
               tabId: "53756993-1de8-47a5-82c9-e00766199802",
-              conditions: [{ kind: "text", text: "STOP_SENTINEL_NEVER_APPEARS", state: "present" }],
+              code: 'await page.getByText("STOP_SENTINEL_NEVER_APPEARS").waitFor(); return true;',
               timeoutMs: 30_000,
             },
           },
@@ -293,8 +216,6 @@ describe("makeAgentGatewayMcpTransport cancellation", () => {
         yield* Deferred.await(hostAbortObserved);
         assert.deepEqual(yield* Fiber.join(request), { status: 202 });
 
-        // A detached cell can race and issue the request after Stop. The turn
-        // tombstone must reject it before the handler starts.
         assert.deepEqual(yield* post(transport, "token-1", { ...body, id: "late-request" }), {
           status: 202,
         });
@@ -312,15 +233,17 @@ describe("makeAgentGatewayMcpTransport cancellation", () => {
     Effect.gen(function* () {
       const transport = makeTransport({
         threads: [makeThread("thread-reuse")],
-        tool: {
-          definition: {
-            name: "unused",
-            description: "unused",
-            inputSchema: { type: "object" },
+        tools: [
+          {
+            definition: {
+              name: "unused",
+              description: "unused",
+              inputSchema: { type: "object" },
+            },
+            requiredCapability: "thread:read",
+            handler: () => Effect.never,
           },
-          requiredCapability: "thread:read",
-          handler: () => Effect.never,
-        },
+        ],
       });
       const ping = { jsonrpc: "2.0", id: "reusable", method: "ping" };
 
@@ -364,7 +287,7 @@ describe("makeAgentGatewayMcpTransport cancellation", () => {
           },
         };
         const transport = makeTransport({
-          tool,
+          tools: [tool],
           threads: [makeThread("thread-one"), makeThread("thread-two")],
         });
         const slowBody = {
@@ -419,20 +342,22 @@ describe("makeAgentGatewayMcpTransport cancellation", () => {
         const interrupted = yield* Deferred.make<void>();
         const transport = makeTransport({
           threads: [makeThread("thread-batch")],
-          tool: {
-            definition: {
-              name: "slow",
-              description: "Wait until cancelled",
-              inputSchema: { type: "object" },
-            },
-            requiredCapability: "thread:read",
-            handler: () =>
-              Effect.never.pipe(
-                Effect.onInterrupt(() =>
-                  Deferred.succeed(interrupted, undefined).pipe(Effect.asVoid),
+          tools: [
+            {
+              definition: {
+                name: "slow",
+                description: "Wait until cancelled",
+                inputSchema: { type: "object" },
+              },
+              requiredCapability: "thread:read",
+              handler: () =>
+                Effect.never.pipe(
+                  Effect.onInterrupt(() =>
+                    Deferred.succeed(interrupted, undefined).pipe(Effect.asVoid),
+                  ),
                 ),
-              ),
-          },
+            },
+          ],
         });
 
         const response = yield* post(transport, "token-1", [
@@ -454,5 +379,735 @@ describe("makeAgentGatewayMcpTransport cancellation", () => {
         assert.equal(response.status, 200);
         assert.deepEqual(response.body, [{ jsonrpc: "2.0", id: "fast-batch", result: {} }]);
       }).pipe(Effect.timeout("2 seconds")),
+  );
+});
+
+const findToolOrThrow = (tools: ReadonlyArray<unknown>, name: string): Record<string, unknown> => {
+  const found = tools.find((candidate) => isJsonRecord(candidate) && candidate.name === name);
+  if (!isJsonRecord(found)) {
+    throw new Error(`Expected tools/list to serve ${name}.`);
+  }
+  return found;
+};
+
+describe("makeAgentGatewayMcpTransport tools/list schema sanitization", () => {
+  it.effect("serves sanitized schemas while keeping stored definitions dirty", () =>
+    Effect.gen(function* () {
+      const recursiveTool: ToolEntry = {
+        definition: {
+          name: "synara_recursive",
+          description: "tool with a cyclic schema",
+          inputSchema: {
+            type: "object",
+            properties: { payload: { $ref: "#/$defs/JsonValue" } },
+            $defs: {
+              JsonValue: {
+                anyOf: [
+                  { type: "string" },
+                  { type: "array", items: { $ref: "#/$defs/JsonValue" } },
+                ],
+              },
+            },
+          },
+        },
+        requiredCapability: "thread:read",
+        handler: () => Effect.succeed({ content: [{ type: "text" as const, text: "ok" }] }),
+      };
+      const transport = makeTransport({
+        threads: [makeThread("thread-schema")],
+        tools: [recursiveTool],
+      });
+      const response = yield* post(transport, "token-1", {
+        jsonrpc: "2.0",
+        id: "list-schemas",
+        method: "tools/list",
+      });
+      assert.equal(response.status, 200);
+      if (!isJsonRecord(response.body) || !isJsonRecord(response.body.result)) {
+        throw new Error("Expected tools/list to answer with a result object.");
+      }
+      if (!Array.isArray(response.body.result.tools)) {
+        throw new Error("Expected tools/list to answer with a tools array.");
+      }
+      const listed = findToolOrThrow(response.body.result.tools, "synara_recursive");
+      assert.deepEqual(listed.inputSchema, {
+        type: "object",
+        properties: {
+          payload: {
+            type: "object",
+            description: FALLBACK_OBJECT_DESCRIPTION,
+          },
+        },
+      });
+      assert.isAbove(countSchemaKeyOccurrences(recursiveTool.definition.inputSchema, "$ref"), 0);
+    }),
+  );
+});
+
+function listedTools(body: unknown): ReadonlyArray<Record<string, unknown>> {
+  const result = (body as { result?: { tools?: ReadonlyArray<Record<string, unknown>> } }).result;
+  return result?.tools ?? [];
+}
+
+describe("makeAgentGatewayMcpTransport tools/list", () => {
+  const ok = () => Effect.succeed({ content: [{ type: "text" as const, text: "ok" }] });
+  const catalog: ReadonlyArray<ToolEntry> = [
+    {
+      definition: {
+        name: "synara_read_thread",
+        description: "Read a thread",
+        inputSchema: { type: "object" },
+      },
+      requiredCapability: "thread:read",
+      handler: ok,
+    },
+    {
+      definition: {
+        name: "computer_click",
+        description: "Click",
+        inputSchema: { type: "object" },
+        annotations: { title: "Click" },
+        _meta: { "anthropic/alwaysLoad": true },
+      },
+      requiredCapability: "computer:control",
+      handler: ok,
+    },
+  ];
+  const listBody = { jsonrpc: "2.0", id: "list", method: "tools/list" };
+
+  it.effect("omits tools the caller's session was never granted", () =>
+    Effect.gen(function* () {
+      const transport = makeTransport({ threads: [makeThread("thread-plain")], tools: catalog });
+      const response = yield* post(transport, "token-1", listBody);
+      assert.equal(response.status, 200);
+      assert.deepEqual(
+        listedTools(response.body).map((tool) => tool.name),
+        ["synara_read_thread"],
+      );
+    }),
+  );
+
+  it.effect("passes tool _meta through verbatim to a caller that holds the capability", () =>
+    Effect.gen(function* () {
+      const transport = makeTransport({
+        threads: [makeThread("thread-computer")],
+        tools: catalog,
+        leaseCapabilities: { enableComputerControl: true },
+      });
+      const response = yield* post(transport, "token-1", listBody);
+      assert.equal(response.status, 200);
+      const tools = listedTools(response.body);
+      assert.deepEqual(
+        tools.map((tool) => tool.name),
+        ["synara_read_thread", "computer_click"],
+      );
+      assert.deepEqual(tools[1], {
+        name: "computer_click",
+        description: "Click",
+        inputSchema: { type: "object" },
+        annotations: { title: "Click" },
+        _meta: { "anthropic/alwaysLoad": true },
+      });
+      assert.isFalse("_meta" in tools[0]!);
+    }),
+  );
+
+  it.effect("withholds discovery-only tools from the list but still dispatches them", () =>
+    Effect.gen(function* () {
+      const discoveryCatalog: ReadonlyArray<ToolEntry> = [
+        ...catalog,
+        {
+          definition: {
+            name: "computer_drag",
+            description: "Drag",
+            inputSchema: { type: "object" },
+          },
+          requiredCapability: "computer:control",
+          discoveryOnly: true,
+          handler: ok,
+        },
+      ];
+      const transport = makeTransport({
+        threads: [makeThread("thread-computer")],
+        tools: discoveryCatalog,
+        leaseCapabilities: { enableComputerControl: true },
+      });
+      const listResponse = yield* post(transport, "token-1", listBody);
+      assert.equal(listResponse.status, 200);
+      assert.deepEqual(
+        listedTools(listResponse.body).map((tool) => tool.name),
+        ["synara_read_thread", "computer_click"],
+      );
+      const callResponse = yield* post(transport, "token-1", toolCallBody("computer_drag"));
+      assert.equal(callResponse.status, 200);
+      assert.equal(
+        (callResponse.body as { result: { content: Array<{ text: string }> } }).result.content[0]
+          ?.text,
+        "ok",
+      );
+    }),
+  );
+});
+
+const toolCallBody = (name: string, args: Record<string, unknown> = {}) => ({
+  jsonrpc: "2.0",
+  id: `call-${name}`,
+  method: "tools/call",
+  params: { name, arguments: args },
+});
+
+const toolResultErrorOf = (response: { body?: unknown }): Record<string, unknown> => {
+  const body = response.body as { result: { content: Array<{ text: string }> } };
+  return JSON.parse(body.result.content[0]!.text) as Record<string, unknown>;
+};
+
+const rpcErrorOf = (response: { body?: unknown }): { code: number; message: string } =>
+  (response.body as { error: { code: number; message: string } }).error;
+
+const authorityDataOf = (response: { body?: unknown }): { code: string; retry: string } =>
+  (response.body as { data: { code: string; retry: string } }).data;
+
+describe("makeAgentGatewayMcpTransport capability truth", () => {
+  const computerClick: ToolEntry = {
+    definition: {
+      name: "computer_click",
+      description: "Click",
+      inputSchema: { type: "object" },
+    },
+    requiredCapability: "computer:control",
+    requiresActiveTurn: true,
+    handler: () => Effect.succeed({ content: [{ type: "text" as const, text: "clicked" }] }),
+  };
+
+  it.effect(
+    "checks turn authority before capability and keeps the denial hook silent on inactive turns",
+    () =>
+      Effect.gen(function* () {
+        let handlerCalls = 0;
+        const denials: Array<McpTransportTestDenial> = [];
+        const transport = makeTransport({
+          threads: [makeThread("thread-order")],
+          tools: [
+            {
+              ...computerClick,
+              handler: () => {
+                handlerCalls += 1;
+                return Effect.succeed({ content: [{ type: "text" as const, text: "clicked" }] });
+              },
+            },
+          ],
+          onCapabilityDenied: (denial) =>
+            Effect.sync(() => {
+              denials.push(denial);
+            }),
+        });
+        const denied = yield* post(transport, "token-1", toolCallBody("computer_click"));
+        assert.equal(denied.status, 200);
+        assert.equal(
+          (toolResultErrorOf(denied).error as { code: string }).code,
+          "capability_denied",
+        );
+        assert.equal(denials.length, 1);
+        assert.equal(handlerCalls, 0);
+        transport.setThreadTurnState("thread-order", "completed");
+        const inactive = yield* post(transport, "token-1", {
+          ...toolCallBody("computer_click"),
+          id: "call-computer_click-inactive",
+        });
+        assert.equal(inactive.status, 200);
+        assert.equal(
+          (toolResultErrorOf(inactive).error as { code: string }).code,
+          "caller_turn_inactive",
+        );
+        assert.equal(denials.length, 1);
+        assert.equal(handlerCalls, 0);
+      }),
+  );
+
+  it.effect("denies an in-catalog computer name with the hook and explicit capability", () =>
+    Effect.gen(function* () {
+      const denials: Array<McpTransportTestDenial> = [];
+      const transport = makeTransport({
+        threads: [makeThread("thread-denied")],
+        tools: [],
+        computerToolNames: ["computer_click"],
+        onCapabilityDenied: (denial) =>
+          Effect.sync(() => {
+            denials.push(denial);
+          }),
+      });
+      const response = yield* post(transport, "token-1", toolCallBody("computer_click"));
+      assert.equal(response.status, 200);
+      const error = toolResultErrorOf(response).error as {
+        code: string;
+        details: { requiredCapability: string };
+      };
+      assert.equal(error.code, "capability_denied");
+      assert.equal(error.details.requiredCapability, "computer:control");
+      assert.deepEqual(denials, [
+        {
+          toolName: "computer_click",
+          requiredCapability: "computer:control",
+          callerThreadId: "thread-denied",
+          callerTurnId: "turn-thread-denied",
+        },
+      ]);
+    }),
+  );
+
+  it.effect("keeps the denial hook silent for an unknown computer tool on an inactive turn", () =>
+    Effect.gen(function* () {
+      const denials: Array<McpTransportTestDenial> = [];
+      const transport = makeTransport({
+        threads: [makeThread("thread-quiet")],
+        tools: [],
+        computerToolNames: ["computer_click"],
+        onCapabilityDenied: (denial) =>
+          Effect.sync(() => {
+            denials.push(denial);
+          }),
+      });
+      transport.setThreadTurnState("thread-quiet", "completed");
+      const response = yield* post(transport, "token-1", toolCallBody("computer_click"));
+      assert.equal(response.status, 200);
+      assert.equal(
+        (toolResultErrorOf(response).error as { code: string }).code,
+        "caller_turn_inactive",
+      );
+      assert.deepEqual(denials, []);
+    }),
+  );
+
+  it.effect("reports structured authority codes with retry rules and never fires the hook", () =>
+    Effect.gen(function* () {
+      const denials: Array<McpTransportTestDenial> = [];
+      const transport = makeTransport({
+        threads: [
+          makeThread("thread-authority"),
+          {
+            ...makeThread("thread-mismatch"),
+            session: {
+              threadId: ThreadId.makeUnsafe("thread-mismatch"),
+              status: "running",
+              providerName: "claudeAgent",
+              runtimeMode: "full-access",
+              activeTurnId: TurnId.makeUnsafe("turn-thread-mismatch"),
+              lastError: null,
+              updatedAt: NOW,
+            },
+          },
+        ],
+        ghostThreads: ["thread-ghost"],
+        tools: [computerClick],
+        computerToolNames: ["computer_click"],
+        onCapabilityDenied: (denial) =>
+          Effect.sync(() => {
+            denials.push(denial);
+          }),
+      });
+      const listBody = { jsonrpc: "2.0", id: "list", method: "tools/list" };
+      const missing = yield* transport({ authorizationHeader: undefined, body: listBody });
+      assert.equal(missing.status, 401);
+      assert.deepEqual(authorityDataOf(missing), {
+        code: "revoked-token",
+        retry: "reauthenticate",
+      });
+      assert.include(rpcErrorOf(missing).message, "Do not retry with this token");
+      const invalid = yield* transport({ authorizationHeader: "Bearer nope", body: listBody });
+      assert.equal(invalid.status, 401);
+      assert.deepEqual(authorityDataOf(invalid), {
+        code: "revoked-token",
+        retry: "reauthenticate",
+      });
+      const gone = yield* post(transport, "token-ghost-1", listBody);
+      assert.equal(gone.status, 401);
+      assert.deepEqual(authorityDataOf(gone), { code: "thread-gone", retry: "do-not-retry" });
+      assert.include(rpcErrorOf(gone).message, "Do not retry");
+      const mismatch = yield* post(transport, "token-2", listBody);
+      assert.equal(mismatch.status, 401);
+      assert.deepEqual(authorityDataOf(mismatch), {
+        code: "provider-mismatch",
+        retry: "re-lease",
+      });
+      assert.include(rpcErrorOf(mismatch).message, "Do not retry with this token");
+      assert.deepEqual(denials, []);
+    }),
+  );
+});
+
+describe("makeAgentGatewayMcpTransport pre-warmed draft threads", () => {
+  // A panel pre-warms Claude for a draft chat before its first send creates the
+  // thread. Claude Code connects to the gateway at startup and marks a server
+  // that fails then as failed for the whole session, so the draft's session
+  // must be able to initialize and list tools before the thread exists.
+  const echoTool = (calls: { count: number }): ToolEntry => ({
+    definition: {
+      name: "cite",
+      description: "Insert a citation.",
+      inputSchema: { type: "object" },
+    },
+    requiredCapability: "thread:read",
+    handler: () => {
+      calls.count += 1;
+      return Effect.succeed({ content: [{ type: "text" as const, text: "cited" }] });
+    },
+  });
+
+  it.effect("serves initialize and tools/list to a pre-warmed draft's session", () =>
+    Effect.gen(function* () {
+      const calls = { count: 0 };
+      const transport = makeTransport({
+        threads: [],
+        draftThreads: ["thread-draft"],
+        tool: echoTool(calls),
+      });
+      const initialize = yield* post(transport, "token-draft-1", {
+        jsonrpc: "2.0",
+        id: "init",
+        method: "initialize",
+        params: { protocolVersion: "2025-06-18" },
+      });
+      assert.equal(initialize.status, 200);
+      const catalog = yield* post(transport, "token-draft-1", {
+        jsonrpc: "2.0",
+        id: "list",
+        method: "tools/list",
+      });
+      assert.equal(catalog.status, 200);
+      assert.deepEqual(
+        (catalog.body as { result: { tools: ReadonlyArray<{ name: string }> } }).result.tools.map(
+          (tool) => tool.name,
+        ),
+        ["cite"],
+      );
+    }),
+  );
+
+  it.effect("refuses tool calls until the first send creates the draft's thread", () =>
+    Effect.gen(function* () {
+      const calls = { count: 0 };
+      const transport = makeTransport({
+        threads: [],
+        draftThreads: ["thread-draft"],
+        tool: echoTool(calls),
+      });
+      const callBody = {
+        jsonrpc: "2.0",
+        id: "call",
+        method: "tools/call",
+        params: { name: "cite", arguments: {} },
+      };
+      const early = yield* post(transport, "token-draft-1", callBody);
+      assert.equal(early.status, 200);
+      assert.include(JSON.stringify(early.body), "caller_thread_pending");
+      assert.equal(calls.count, 0);
+
+      transport.createThread(makeThread("thread-draft"));
+      const created = yield* post(transport, "token-draft-1", callBody);
+      assert.include(JSON.stringify(created.body), "cited");
+      assert.equal(calls.count, 1);
+    }),
+  );
+
+  it.effect("keeps thread-gone for a missing thread that is not a pre-warmed draft", () =>
+    Effect.gen(function* () {
+      const calls = { count: 0 };
+      const transport = makeTransport({
+        threads: [],
+        draftThreads: ["thread-draft"],
+        ghostThreads: ["thread-ghost"],
+        tool: echoTool(calls),
+      });
+      const listBody = { jsonrpc: "2.0", id: "list", method: "tools/list" };
+      const gone = yield* post(transport, "token-ghost-1", listBody);
+      assert.equal(gone.status, 401);
+      assert.deepEqual(authorityDataOf(gone), { code: "thread-gone", retry: "do-not-retry" });
+
+      // A released draft (the panel moved on) is an ordinary missing thread.
+      transport.releaseDraftThread("thread-draft");
+      const released = yield* post(transport, "token-draft-1", listBody);
+      assert.equal(released.status, 401);
+      assert.deepEqual(authorityDataOf(released), {
+        code: "thread-gone",
+        retry: "do-not-retry",
+      });
+    }),
+  );
+});
+
+describe("makeAgentGatewayMcpTransport runtime availability", () => {
+  const ok = () => Effect.succeed({ content: [{ type: "text" as const, text: "ok" }] });
+
+  it.effect("withholds an unavailable tool from tools/list and refuses it by name", () =>
+    Effect.gen(function* () {
+      let available = false;
+      let handlerCalls = 0;
+      const transport = makeTransport({
+        threads: [makeThread("thread-availability")],
+        tools: [
+          {
+            definition: {
+              name: "synara_paid",
+              description: "paid",
+              inputSchema: { type: "object" },
+            },
+            requiredCapability: "thread:read",
+            unavailable: () =>
+              available ? null : new GatewayToolError("pro_required", "Requires a plan."),
+            handler: () => {
+              handlerCalls += 1;
+              return ok();
+            },
+          },
+        ],
+      });
+      const list = { jsonrpc: "2.0", id: "list", method: "tools/list" };
+      assert.deepEqual(listedTools((yield* post(transport, "token-1", list)).body), []);
+      const refused = yield* post(transport, "token-1", toolCallBody("synara_paid"));
+      assert.deepEqual(toolResultErrorOf(refused), {
+        error: { code: "pro_required", message: "Requires a plan." },
+      });
+      assert.equal(handlerCalls, 0);
+
+      available = true;
+      assert.deepEqual(
+        listedTools((yield* post(transport, "token-1", list)).body).map((tool) => tool.name),
+        ["synara_paid"],
+      );
+      yield* post(transport, "token-1", toolCallBody("synara_paid"));
+      assert.equal(handlerCalls, 1);
+    }),
+  );
+
+  it.effect("offers agents the canvas tools only with Synara Pro or the development opt-in", () =>
+    Effect.gen(function* () {
+      const stateDir = yield* Effect.promise(() =>
+        mkdtemp(path.join(tmpdir(), "synara-canvas-tools-")),
+      );
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(async () => {
+          vi.unstubAllEnvs();
+          registerProEntitlement(undefined);
+          await rm(stateDir, { recursive: true, force: true });
+        }),
+      );
+      const thread = makeThread("thread-canvas");
+      const tools = makeCanvasLibraryTools({
+        stateDir,
+        requireThreadShell: () => Effect.succeed(thread),
+        resolveWorkspaceRoot: () => Effect.succeed(null),
+      });
+      const canvasNames = tools.map((tool) => tool.definition.name);
+      assert.isAbove(canvasNames.length, 10);
+      const transport = makeTransport({ threads: [thread], tools });
+      const list = { jsonrpc: "2.0", id: "list", method: "tools/list" };
+
+      vi.stubEnv(DESIGN_CANVAS_OPT_IN_ENV, "");
+      assert.deepEqual(listedTools((yield* post(transport, "token-1", list)).body), []);
+      const refused = yield* post(transport, "token-1", toolCallBody("synara_list_canvases"));
+      assert.deepEqual(toolResultErrorOf(refused), {
+        error: { code: "pro_required", message: DESIGN_CANVAS_PRO_REQUIRED_MESSAGE },
+      });
+
+      vi.stubEnv(SYNARA_DESKTOP_BUNDLE_ID_ENV, SYNARA_PRODUCTION_BUNDLE_ID);
+      vi.stubEnv(DESIGN_CANVAS_OPT_IN_ENV, "1");
+      assert.deepEqual(listedTools((yield* post(transport, "token-1", list)).body), []);
+      registerProEntitlement({
+        current: () => ({ pro: true, reason: "pro", validUntil: null }),
+        refresh: async () => {},
+        signedOut: () => {},
+        observe: () => {},
+      });
+      assert.sameMembers(
+        listedTools((yield* post(transport, "token-1", list)).body).map((tool) => tool.name),
+        canvasNames,
+      );
+      const listed = yield* post(transport, "token-1", toolCallBody("synara_list_canvases"));
+      assert.notProperty(toolResultErrorOf(listed), "error");
+    }).pipe(Effect.scoped),
+  );
+});
+
+describe("makeAgentGatewayMcpTransport find-and-call fallback", () => {
+  const listBody = { jsonrpc: "2.0", id: "list", method: "tools/list" };
+  const handled: Array<Record<string, unknown>> = [];
+  const catalog: ReadonlyArray<ToolEntry> = [
+    {
+      definition: {
+        name: "synara_create_threads",
+        description: "Create an exact batch of Synara threads.",
+        inputSchema: { type: "object", properties: { threads: { type: "array" } } },
+      },
+      requiredCapability: "thread:read",
+      handler: (args) =>
+        Effect.sync(() => {
+          handled.push(args);
+          return { content: [{ type: "text" as const, text: "created" }] };
+        }),
+    },
+    {
+      definition: {
+        name: "synara_wait_for_threads",
+        description: "Wait for threads.",
+        inputSchema: { type: "object" },
+      },
+      requiredCapability: "thread:read",
+      handler: () => Effect.succeed({ content: [{ type: "text" as const, text: "waited" }] }),
+    },
+    {
+      definition: { name: "computer_click", description: "Click", inputSchema: { type: "object" } },
+      requiredCapability: "computer:control",
+      handler: () => Effect.succeed({ content: [{ type: "text" as const, text: "clicked" }] }),
+    },
+  ];
+  const textOf = (response: { body?: unknown }) =>
+    (response.body as { result: { content: Array<{ text: string }>; isError?: boolean } }).result;
+  const antigravity = (
+    onCapabilityDenied?: (denial: McpTransportTestDenial) => Effect.Effect<void>,
+  ) =>
+    makeTransport({
+      threads: [makeThread("thread-agy", "antigravity")],
+      tools: catalog,
+      provider: "antigravity",
+      ...(onCapabilityDenied ? { onCapabilityDenied } : {}),
+    });
+
+  it.effect("advertises the fallback only to tool-budget providers, with small definitions", () =>
+    Effect.gen(function* () {
+      const agyNames = listedTools((yield* post(antigravity(), "token-1", listBody)).body).map(
+        (tool) => tool.name,
+      );
+      assert.deepEqual(agyNames, [
+        "synara_create_threads",
+        "synara_wait_for_threads",
+        FIND_TOOLS_TOOL_NAME,
+        CALL_TOOL_TOOL_NAME,
+      ]);
+      const codex = makeTransport({ threads: [makeThread("thread-codex")], tools: catalog });
+      const codexNames = listedTools((yield* post(codex, "token-1", listBody)).body).map(
+        (tool) => tool.name,
+      );
+      assert.notInclude(codexNames, FIND_TOOLS_TOOL_NAME);
+      assert.notInclude(codexNames, CALL_TOOL_TOOL_NAME);
+      // Antigravity declares the smallest tools first until its budget is
+      // spent; live runs kept tools up to ~690 bytes alongside connectors.
+      for (const definition of TOOL_FALLBACK_DEFINITIONS) {
+        assert.isBelow(JSON.stringify(definition).length, 600, definition.name);
+      }
+    }),
+  );
+
+  it.effect("finds names and schemas the caller may use, never ungranted ones", () =>
+    Effect.gen(function* () {
+      const transport = antigravity();
+      const all = yield* post(transport, "token-1", toolCallBody(FIND_TOOLS_TOOL_NAME));
+      assert.deepEqual(JSON.parse(textOf(all).content[0]!.text), {
+        names: ["synara_create_threads", "synara_wait_for_threads"],
+      });
+      const exact = yield* post(
+        transport,
+        "token-1",
+        toolCallBody(FIND_TOOLS_TOOL_NAME, { query: "synara_create_threads" }),
+      );
+      const tools = JSON.parse(textOf(exact).content[0]!.text).tools as Array<{
+        name: string;
+        inputSchema: { properties?: Record<string, unknown> };
+      }>;
+      assert.deepEqual(
+        tools.map((tool) => tool.name),
+        ["synara_create_threads"],
+      );
+      assert.property(tools[0]!.inputSchema.properties, "threads");
+      const words = yield* post(
+        transport,
+        "token-1",
+        toolCallBody(FIND_TOOLS_TOOL_NAME, { query: "wait threads" }),
+      );
+      assert.deepEqual(
+        (JSON.parse(textOf(words).content[0]!.text).tools as Array<{ name: string }>).map(
+          (tool) => tool.name,
+        ),
+        ["synara_wait_for_threads"],
+      );
+      const hidden = yield* post(
+        transport,
+        "token-1",
+        toolCallBody(FIND_TOOLS_TOOL_NAME, { query: "computer_click" }),
+      );
+      assert.isTrue(textOf(hidden).isError);
+    }),
+  );
+
+  it.effect("dispatches by name through the ordinary gates", () =>
+    Effect.gen(function* () {
+      handled.length = 0;
+      const denials: Array<McpTransportTestDenial> = [];
+      const transport = antigravity((denial) =>
+        Effect.sync(() => {
+          denials.push(denial);
+        }),
+      );
+      const created = yield* post(
+        transport,
+        "token-1",
+        toolCallBody(CALL_TOOL_TOOL_NAME, {
+          name: "synara_create_threads",
+          arguments: { threads: [{ title: "one" }] },
+        }),
+      );
+      assert.equal(textOf(created).content[0]!.text, "created");
+      assert.deepEqual(handled, [{ threads: [{ title: "one" }] }]);
+
+      const denied = yield* post(
+        transport,
+        "token-1",
+        toolCallBody(CALL_TOOL_TOOL_NAME, { name: "computer_click" }),
+      );
+      assert.equal((toolResultErrorOf(denied).error as { code: string }).code, "capability_denied");
+      assert.deepEqual(
+        denials.map((denial) => denial.toolName),
+        ["computer_click"],
+      );
+
+      const unknown = yield* post(
+        transport,
+        "token-1",
+        toolCallBody(CALL_TOOL_TOOL_NAME, { name: "synara_nope" }),
+      );
+      assert.isTrue(textOf(unknown).isError);
+      assert.include(textOf(unknown).content[0]!.text, "Unknown tool");
+
+      for (const name of [CALL_TOOL_TOOL_NAME, FIND_TOOLS_TOOL_NAME]) {
+        const nested = yield* post(
+          transport,
+          "token-1",
+          toolCallBody(CALL_TOOL_TOOL_NAME, { name }),
+        );
+        assert.isTrue(textOf(nested).isError);
+      }
+      const missing = yield* post(transport, "token-1", toolCallBody(CALL_TOOL_TOOL_NAME));
+      assert.isTrue(textOf(missing).isError);
+      assert.equal(handled.length, 1);
+    }),
+  );
+
+  it.effect("rejects a fallback call from an inactive turn like a direct write", () =>
+    Effect.gen(function* () {
+      const transport = makeTransport({
+        threads: [makeThread("thread-agy-idle", "antigravity")],
+        provider: "antigravity",
+        tools: [{ ...catalog[0]!, requiresActiveTurn: true }],
+      });
+      transport.setThreadTurnState("thread-agy-idle", "completed");
+      const response = yield* post(
+        transport,
+        "token-1",
+        toolCallBody(CALL_TOOL_TOOL_NAME, { name: "synara_create_threads" }),
+      );
+      assert.equal(
+        (toolResultErrorOf(response).error as { code: string }).code,
+        "caller_turn_inactive",
+      );
+    }),
   );
 });

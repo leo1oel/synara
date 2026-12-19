@@ -1,8 +1,3 @@
-// FILE: conversationEdit.ts
-// Purpose: Shared policy for deciding whether a user message can be edited and replayed.
-// Layer: Shared orchestration utility
-// Exports: collectTailTurnIds, resolveTailUserMessageEditTarget, resolveLatestTailUserMessageEditTarget
-
 type TurnMessageLike<TTurnId extends string = string> = {
   readonly id: string;
   readonly turnId?: TTurnId | null | undefined;
@@ -11,6 +6,9 @@ type TurnMessageLike<TTurnId extends string = string> = {
 type EditableMessageLike = TurnMessageLike & {
   readonly role: string;
   readonly source?: string | undefined;
+  readonly asyncUserInput?:
+    | { readonly response?: { readonly messageId: string } | undefined }
+    | undefined;
 };
 
 export type TailUserMessageEditTarget =
@@ -28,10 +26,43 @@ export type TailUserMessageEditTarget =
         | "missing-message"
         | "not-user-message"
         | "non-native-message"
+        | "structured-answer"
         | "not-latest-native-user-message"
         | "missing-turn-metadata"
         | "spans-multiple-turns";
     };
+
+export type FailedTailTurnHint = {
+  readonly turnId: string;
+  readonly pendingMessageId: string;
+};
+
+// A turn failing before any assistant message leaves the user message's turnId null; derive the link from the settled turn.
+export function failedTailTurnHintFor(
+  turn:
+    | {
+        readonly turnId: string;
+        readonly state: string;
+        readonly assistantMessageId: string | null | undefined;
+        readonly pendingMessageId?: string | null | undefined;
+      }
+    | null
+    | undefined,
+): FailedTailTurnHint | null {
+  if (!turn) {
+    return null;
+  }
+  if (turn.state !== "error" && turn.state !== "interrupted") {
+    return null;
+  }
+  if (turn.assistantMessageId != null) {
+    return null;
+  }
+  if (turn.pendingMessageId == null) {
+    return null;
+  }
+  return { turnId: turn.turnId, pendingMessageId: turn.pendingMessageId };
+}
 
 function isNativeEditableSource(source: string | undefined): boolean {
   return source === undefined || source === "native";
@@ -54,21 +85,26 @@ export function collectTailTurnIds<TTurnId extends string>(input: {
   return collectUniqueTurnIds(input.messages.slice(messageIndex));
 }
 
-function findLatestNativeUserMessageIndex(messages: ReadonlyArray<EditableMessageLike>): number {
+function findLatestConversationUserMessageIndex(
+  messages: ReadonlyArray<EditableMessageLike>,
+): number {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
-    if (message?.role === "user" && isNativeEditableSource(message.source)) {
+    if (
+      message?.role === "user" &&
+      (isNativeEditableSource(message.source) || message.source === "async-user-input")
+    ) {
       return index;
     }
   }
   return -1;
 }
 
-// Edits are only safe at the tail: either replay the last concrete turn, or replace the active prompt.
 export function resolveTailUserMessageEditTarget(input: {
   readonly messages: ReadonlyArray<EditableMessageLike>;
   readonly messageId: string;
   readonly activeTurnId?: string | null | undefined;
+  readonly failedTailTurn?: FailedTailTurnHint | null | undefined;
 }): TailUserMessageEditTarget {
   const messageIndex = input.messages.findIndex((message) => message.id === input.messageId);
   if (messageIndex < 0) {
@@ -82,8 +118,11 @@ export function resolveTailUserMessageEditTarget(input: {
   if (!isNativeEditableSource(message.source)) {
     return { editable: false, reason: "non-native-message" };
   }
+  if (input.messages.some((entry) => entry.asyncUserInput?.response?.messageId === message.id)) {
+    return { editable: false, reason: "structured-answer" };
+  }
 
-  const latestNativeUserIndex = findLatestNativeUserMessageIndex(input.messages);
+  const latestNativeUserIndex = findLatestConversationUserMessageIndex(input.messages);
   if (messageIndex !== latestNativeUserIndex) {
     return { editable: false, reason: "not-latest-native-user-message" };
   }
@@ -118,14 +157,26 @@ export function resolveTailUserMessageEditTarget(input: {
     };
   }
 
+  if (input.failedTailTurn?.pendingMessageId === message.id) {
+    return {
+      editable: true,
+      messageId: message.id,
+      messageIndex,
+      mode: "rollback",
+      rollbackTurnCount: 1,
+      removedTurnIds: [input.failedTailTurn.turnId],
+    };
+  }
+
   return { editable: false, reason: "missing-turn-metadata" };
 }
 
 export function resolveLatestTailUserMessageEditTarget(input: {
   readonly messages: ReadonlyArray<EditableMessageLike>;
   readonly activeTurnId?: string | null | undefined;
+  readonly failedTailTurn?: FailedTailTurnHint | null | undefined;
 }): TailUserMessageEditTarget {
-  const latestNativeUserIndex = findLatestNativeUserMessageIndex(input.messages);
+  const latestNativeUserIndex = findLatestConversationUserMessageIndex(input.messages);
   const latestNativeUserMessage = input.messages[latestNativeUserIndex];
   if (!latestNativeUserMessage) {
     return { editable: false, reason: "missing-message" };
@@ -134,5 +185,6 @@ export function resolveLatestTailUserMessageEditTarget(input: {
     messages: input.messages,
     messageId: latestNativeUserMessage.id,
     activeTurnId: input.activeTurnId,
+    failedTailTurn: input.failedTailTurn,
   });
 }

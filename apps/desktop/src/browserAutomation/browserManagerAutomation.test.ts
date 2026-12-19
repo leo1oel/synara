@@ -1,8 +1,8 @@
 import { EventEmitter } from "node:events";
 
 import { ThreadId } from "@synara/contracts";
-import type { WebContents } from "electron";
-import { describe, expect, it, vi } from "vitest";
+import { nativeTheme, type WebContents } from "electron";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 const { browserSession, fromId, webContentsViewConstructor, willDownloadListener } = vi.hoisted(
   () => {
@@ -12,7 +12,7 @@ const { browserSession, fromId, webContentsViewConstructor, willDownloadListener
     return {
       browserSession: {
         setUserAgent: vi.fn(),
-        webRequest: { onBeforeSendHeaders: vi.fn() },
+        webRequest: { onBeforeSendHeaders: vi.fn(), onHeadersReceived: vi.fn() },
         protocol: { handle: vi.fn(), unhandle: vi.fn() },
         on: vi.fn((event: string, listener: typeof willDownloadListener.current) => {
           if (event === "will-download") willDownloadListener.current = listener;
@@ -25,7 +25,7 @@ const { browserSession, fromId, webContentsViewConstructor, willDownloadListener
     };
   },
 );
-vi.mock("electron", () => ({
+vi.mock("electron", async () => ({
   app: {
     getName: () => "Synara",
     getPreferredSystemLanguages: () => ["en-US"],
@@ -34,21 +34,25 @@ vi.mock("electron", () => ({
   BrowserWindow: class {},
   clipboard: { writeImage: vi.fn(), writeText: vi.fn() },
   nativeImage: { createFromBuffer: vi.fn() },
+  nativeTheme: Object.assign(new (await import("node:events")).EventEmitter(), {
+    shouldUseDarkColors: false,
+  }),
   session: {
     fromPartition: () => browserSession,
   },
   webContents: { fromId },
   WebContentsView: class {
-    constructor() {
-      return webContentsViewConstructor();
+    constructor(options: Electron.WebContentsViewConstructorOptions) {
+      return webContentsViewConstructor(options);
     }
   },
 }));
 
 import { DesktopBrowserManager } from "../browserManager";
-import { dispatchTrustedClick } from "./trustedInput";
 
 const THREAD_ID = ThreadId.makeUnsafe("thread-visible-runtime");
+
+afterEach(() => nativeTheme.removeAllListeners("updated"));
 
 class FakeWebContents extends EventEmitter {
   constructor(readonly id = 17) {
@@ -63,6 +67,7 @@ class FakeWebContents extends EventEmitter {
   windowOpenHandler:
     | ((details: { url: string; frameName: string; features: string; disposition: string }) => {
         action: "allow" | "deny";
+        createWindow?: (options: Electron.BrowserWindowConstructorOptions) => WebContents;
       })
     | undefined;
   setWindowOpenHandler = vi.fn((handler: NonNullable<FakeWebContents["windowOpenHandler"]>) => {
@@ -75,9 +80,1022 @@ class FakeWebContents extends EventEmitter {
   canGoForward = () => false;
   close = vi.fn();
   loadURL = vi.fn(() => Promise.resolve());
+  setZoomFactor = vi.fn();
+  getZoomFactor = () => 1;
 }
 
+describe("DesktopBrowserManager tab switching", () => {
+  afterEach(() => webContentsViewConstructor.mockReset());
+
+  function makeView(id: number, url = "") {
+    let currentUrl = url;
+    const contents = Object.assign(new FakeWebContents(id), {
+      getURL: () => currentUrl,
+      loadURL: vi.fn((next: string) => {
+        currentUrl = next;
+        return Promise.resolve();
+      }),
+    });
+    const view = {
+      webContents: contents,
+      setBounds: vi.fn(),
+      setVisible: vi.fn(),
+      setBorderRadius: vi.fn(),
+      setBackgroundColor: vi.fn(),
+    };
+    return { contents, view };
+  }
+
+  function makeManager() {
+    const manager = new DesktopBrowserManager();
+    const parent = { addChildView: vi.fn(), removeChildView: vi.fn() };
+    manager.setWindow({ isDestroyed: () => false, contentView: parent } as never);
+    return { manager, parent };
+  }
+
+  const bounds = { x: 0, y: 50, width: 800, height: 600 };
+
+  it("keeps three tabs live through quick and slow switches without reloading", async () => {
+    vi.useFakeTimers();
+    const pages = [1, 2, 3].map((index) => makeView(400 + index));
+    for (const page of pages) webContentsViewConstructor.mockReturnValueOnce(page.view);
+    const { manager } = makeManager();
+    try {
+      const first = manager.open({ threadId: THREAD_ID, initialUrl: "http://127.0.0.1:8801/" });
+      manager.setPanelBounds({ threadId: THREAD_ID, surface: "native", bounds });
+      const second = manager.newTab({ threadId: THREAD_ID, url: "http://127.0.0.1:8802/" });
+      const third = manager.newTab({ threadId: THREAD_ID, url: "http://127.0.0.1:8803/" });
+      await vi.advanceTimersByTimeAsync(0);
+      const tabIds = [first.activeTabId!, second.activeTabId!, third.activeTabId!];
+      const loadsAfterOpen = pages.map((page) => page.contents.loadURL.mock.calls.length);
+
+      for (const pauseMs of [50, 2_000, 30_000]) {
+        for (const tabId of [...tabIds, ...tabIds]) {
+          manager.selectTab({ threadId: THREAD_ID, tabId });
+          await vi.advanceTimersByTimeAsync(pauseMs);
+        }
+      }
+
+      for (const page of pages) expect(page.contents.close).not.toHaveBeenCalled();
+      expect(pages.map((page) => page.contents.loadURL.mock.calls.length)).toEqual(loadsAfterOpen);
+      expect(manager.getState({ threadId: THREAD_ID }).tabs.map((tab) => tab.status)).toEqual([
+        "live",
+        "live",
+        "live",
+      ]);
+    } finally {
+      manager.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([false, true])(
+    "restores tab URLs after replacing the window (closed first: %s)",
+    async (closedFirst) => {
+      const pages = [1, 2, 3, 4].map((index) => makeView(420 + index));
+      for (const page of pages) webContentsViewConstructor.mockReturnValueOnce(page.view);
+      const { manager } = makeManager();
+      try {
+        const first = manager.open({ threadId: THREAD_ID, initialUrl: "http://127.0.0.1:8801/" });
+        manager.setPanelBounds({ threadId: THREAD_ID, surface: "native", bounds });
+        const second = manager.newTab({ threadId: THREAD_ID, url: "http://127.0.0.1:8802/" });
+        await Promise.resolve();
+
+        if (closedFirst) manager.setWindow(null);
+        manager.setWindow({
+          isDestroyed: () => false,
+          contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+        } as never);
+        await Promise.resolve();
+        expect(pages[2]!.contents.getURL()).toBe("http://127.0.0.1:8802/");
+        manager.selectTab({ threadId: THREAD_ID, tabId: first.activeTabId! });
+        await Promise.resolve();
+        expect(pages[3]!.contents.getURL()).toBe("http://127.0.0.1:8801/");
+        expect(manager.getState({ threadId: THREAD_ID }).tabs.map((tab) => tab.id)).toEqual([
+          first.activeTabId,
+          second.activeTabId,
+        ]);
+      } finally {
+        manager.dispose();
+      }
+    },
+  );
+
+  it("reveals the incoming page before hiding the outgoing one", () => {
+    const pages = [1, 2].map((index) => makeView(410 + index));
+    for (const page of pages) webContentsViewConstructor.mockReturnValueOnce(page.view);
+    const { manager } = makeManager();
+    try {
+      const first = manager.open({ threadId: THREAD_ID, initialUrl: "http://127.0.0.1:8801/" });
+      manager.setPanelBounds({ threadId: THREAD_ID, surface: "native", bounds });
+      manager.newTab({ threadId: THREAD_ID, url: "http://127.0.0.1:8802/" });
+      const [outgoing, incoming] = pages.map((page) => page.view);
+
+      manager.selectTab({ threadId: THREAD_ID, tabId: first.activeTabId! });
+
+      const shown = outgoing!.setVisible.mock.invocationCallOrder.at(-1)!;
+      const hidden = incoming!.setVisible.mock.invocationCallOrder.at(-1)!;
+      expect(outgoing!.setVisible).toHaveBeenLastCalledWith(true);
+      expect(incoming!.setVisible).toHaveBeenLastCalledWith(false);
+      expect(shown).toBeLessThan(hidden);
+      expect(outgoing!.setBounds.mock.invocationCallOrder.at(-1)!).toBeLessThan(shown);
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it("bounds live pages across threads without evicting the shown page or an active tool", async () => {
+    vi.useFakeTimers();
+    const pages = Array.from({ length: 14 }, (_, index) => makeView(450 + index));
+    for (const page of pages) webContentsViewConstructor.mockReturnValueOnce(page.view);
+    const { manager } = makeManager();
+    const inputs: Array<{ threadId: ThreadId; tabId: string }> = [];
+    try {
+      for (let index = 0; index < 13; index++) {
+        const threadId = ThreadId.makeUnsafe(`thread-live-budget-${index}`);
+        const state = manager.open({ threadId, initialUrl: `https://example.test/${index}` });
+        manager.setPanelBounds({ threadId, surface: "native", bounds });
+        const input = { threadId, tabId: state.activeTabId! };
+        inputs.push(input);
+        if (index === 0) await manager.getAutomationRuntime(input);
+        await vi.advanceTimersByTimeAsync(10);
+      }
+
+      expect(pages[0]!.contents.close).not.toHaveBeenCalled();
+      expect(pages[1]!.contents.close).toHaveBeenCalledOnce();
+      expect(pages.slice(2, 13).every((page) => page.contents.close.mock.calls.length === 0)).toBe(
+        true,
+      );
+      expect(manager.getState(inputs[1]!).tabs[0]!.status).toBe("suspended");
+      expect(pages[12]!.view.setVisible).toHaveBeenLastCalledWith(true);
+
+      await vi.advanceTimersByTimeAsync(31_001);
+      manager.setPanelBounds({ threadId: inputs[1]!.threadId, surface: "native", bounds });
+      expect(pages[13]!.contents.loadURL).toHaveBeenCalledWith("https://example.test/1");
+      expect(pages[0]!.contents.close).toHaveBeenCalledOnce();
+      expect(manager.getState(inputs[1]!).tabs[0]!.status).toBe("live");
+      expect(pages[13]!.view.setVisible).toHaveBeenLastCalledWith(true);
+    } finally {
+      manager.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("loads an evicted agent tab when the user reopens it without a browser tool", async () => {
+    vi.useFakeTimers();
+    const agentPage = makeView(421);
+    const restoredAgentPage = makeView(422);
+    const userPages = Array.from({ length: 6 }, (_, index) => makeView(430 + index));
+    webContentsViewConstructor.mockReturnValueOnce(agentPage.view);
+    for (const page of userPages) webContentsViewConstructor.mockReturnValueOnce(page.view);
+    webContentsViewConstructor.mockReturnValueOnce(restoredAgentPage.view);
+    const { manager } = makeManager();
+    try {
+      const prepared = manager.prepareAutomationTab({
+        threadId: THREAD_ID,
+        reuse: true,
+        url: "http://127.0.0.1:8801/agent",
+      });
+      const agentTabId = prepared.activeTabId!;
+      manager.setPanelBounds({ threadId: THREAD_ID, surface: "native", bounds });
+      await manager.getAutomationRuntime({ threadId: THREAD_ID, tabId: agentTabId });
+      await vi.advanceTimersByTimeAsync(32_000);
+      for (const [index] of userPages.entries()) {
+        manager.newTab({ threadId: THREAD_ID, url: `http://127.0.0.1:8802/${index}` });
+        await vi.advanceTimersByTimeAsync(10);
+      }
+      expect(agentPage.contents.close).toHaveBeenCalledOnce();
+
+      manager.selectTab({ threadId: THREAD_ID, tabId: agentTabId });
+
+      expect(restoredAgentPage.contents.loadURL).toHaveBeenCalledWith(
+        "http://127.0.0.1:8801/agent",
+      );
+    } finally {
+      manager.dispose();
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("DesktopBrowserManager automation runtime boundary", () => {
+  it.each([false, true])(
+    "keeps opaque native-view backdrops current through theme changes and reuse (initial dark: %s)",
+    (initialDark) => {
+      const contents = new FakeWebContents(301);
+      const view = {
+        webContents: contents,
+        setBounds: vi.fn(),
+        setVisible: vi.fn(),
+        setBorderRadius: vi.fn(),
+        setBackgroundColor: vi.fn(),
+      };
+      webContentsViewConstructor.mockReturnValueOnce(view);
+      const theme = nativeTheme as unknown as EventEmitter & { shouldUseDarkColors: boolean };
+      theme.shouldUseDarkColors = initialDark;
+      const manager = new DesktopBrowserManager();
+      manager.setWindow({
+        isDestroyed: () => false,
+        contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+      } as never);
+      try {
+        const state = manager.open({ threadId: THREAD_ID, initialUrl: "https://example.test/" });
+        const bounds = { x: 0, y: 50, width: 900, height: 650 };
+        manager.setPanelBounds({ threadId: THREAD_ID, surface: "native", bounds });
+        expect(view.setBackgroundColor).toHaveBeenLastCalledWith(
+          initialDark ? "#181818" : "#ffffff",
+        );
+        theme.shouldUseDarkColors = !initialDark;
+        theme.emit("updated");
+        expect(view.setBackgroundColor).toHaveBeenLastCalledWith(
+          initialDark ? "#ffffff" : "#181818",
+        );
+        manager.setPanelBounds({
+          threadId: THREAD_ID,
+          surface: "native",
+          bounds: null,
+          occluded: true,
+        });
+        theme.shouldUseDarkColors = false;
+        theme.emit("updated");
+        expect(view.setBackgroundColor).toHaveBeenLastCalledWith("#ffffff");
+        manager.setPanelBounds({ threadId: THREAD_ID, surface: "native", bounds });
+        expect(
+          manager.getVisibleAutomationRuntime({ threadId: THREAD_ID, tabId: state.activeTabId! })
+            .webContents,
+        ).toBe(contents);
+        manager.dispose();
+        view.setBackgroundColor.mockClear();
+        theme.shouldUseDarkColors = true;
+        theme.emit("updated");
+        expect(view.setBackgroundColor).not.toHaveBeenCalled();
+      } finally {
+        manager.dispose();
+        theme.shouldUseDarkColors = false;
+      }
+    },
+  );
+  it.each([false, true])(
+    "captures a full-size page behind an overlay without reloading (automation-owned: %s)",
+    async (automationOwned) => {
+      const contents = new FakeWebContents(122);
+      const image = {
+        isEmpty: () => false,
+        getSize: () => ({ width: 1280, height: 800 }),
+        resize: vi.fn(),
+        toJPEG: vi.fn(() => Buffer.from("full-size page")),
+      };
+      const capturePage = vi.fn(async () => image);
+      Object.assign(contents, { capturePage });
+      const view = {
+        webContents: contents,
+        setBounds: vi.fn(),
+        setVisible: vi.fn(),
+        setBorderRadius: vi.fn(),
+        setBackgroundColor: vi.fn(),
+      };
+      webContentsViewConstructor.mockReturnValueOnce(view);
+      const manager = new DesktopBrowserManager();
+      const parent = { addChildView: vi.fn(), removeChildView: vi.fn() };
+      manager.setWindow({ isDestroyed: () => false, contentView: parent } as never);
+      try {
+        const state = manager.open({ threadId: THREAD_ID, initialUrl: "https://example.test/" });
+        const input = { threadId: THREAD_ID, tabId: state.activeTabId! };
+        const bounds = { x: 0, y: 50, width: 900, height: 650 };
+        manager.setPanelBounds({ threadId: THREAD_ID, surface: "native", bounds });
+        if (automationOwned) await manager.getAutomationRuntime(input, { restore: false });
+        const loads = contents.loadURL.mock.calls.length;
+        expect(await manager.capturePreview(input)).toBeNull();
+        manager.setPanelBounds({
+          threadId: THREAD_ID,
+          surface: "native",
+          bounds: null,
+          occluded: true,
+        });
+        if (automationOwned)
+          expect(view.setBounds).toHaveBeenLastCalledWith({ ...bounds, x: 0, y: 0 });
+        expect(await manager.capturePreview(input)).toBe(
+          `data:image/jpeg;base64,${Buffer.from("full-size page").toString("base64")}`,
+        );
+        expect(image.resize).not.toHaveBeenCalled();
+        expect(capturePage).toHaveBeenCalledWith(undefined, { stayHidden: true, stayAwake: true });
+        const pendingFrame = manager.capturePreview(input);
+        manager.setPanelBounds({ threadId: THREAD_ID, surface: "native", bounds });
+        expect(await pendingFrame).toBeNull();
+        expect(manager.getVisibleAutomationRuntime(input).webContents).toBe(contents);
+        expect(contents.loadURL).toHaveBeenCalledTimes(loads);
+        manager.setPanelBounds({
+          threadId: THREAD_ID,
+          surface: "native",
+          bounds: null,
+          occluded: true,
+        });
+        manager.hide({ threadId: THREAD_ID });
+        expect(await manager.capturePreview(input)).toBeNull();
+        if (automationOwned)
+          expect(view.setBounds).toHaveBeenLastCalledWith({ x: 0, y: 0, width: 1280, height: 800 });
+      } finally {
+        manager.dispose();
+      }
+    },
+  );
+  it("parks native previews outside hit testing, captures bounded frames and restores the same page", async () => {
+    const contents = new FakeWebContents(121);
+    const thumbnail = { toJPEG: vi.fn(() => Buffer.from("thumbnail")) };
+    const image = {
+      isEmpty: () => false,
+      getSize: () => ({ width: 1280, height: 800 }),
+      resize: vi.fn(() => thumbnail),
+    };
+    const capturePage = vi.fn(async () => image);
+    Object.assign(contents, { capturePage });
+    const view = {
+      webContents: contents,
+      setBounds: vi.fn(),
+      setVisible: vi.fn(),
+      setBorderRadius: vi.fn(),
+      setBackgroundColor: vi.fn(),
+    };
+    webContentsViewConstructor.mockReturnValueOnce(view);
+    const manager = new DesktopBrowserManager();
+    const parent = { addChildView: vi.fn(), removeChildView: vi.fn() };
+    manager.setWindow({ isDestroyed: () => false, contentView: parent } as never);
+    try {
+      const state = manager.open({ threadId: THREAD_ID, initialUrl: "https://example.test/" });
+      const input = { threadId: THREAD_ID, tabId: state.activeTabId! };
+      const bounds = { x: 300, y: 200, width: 320, height: 200 };
+      manager.setPanelBounds({ threadId: THREAD_ID, surface: "native", bounds, preview: true });
+      const loads = contents.loadURL.mock.calls.length;
+      expect(view.setBounds).toHaveBeenLastCalledWith({ ...bounds, x: 0, y: 0 });
+      expect(parent.addChildView).toHaveBeenLastCalledWith(view, 0);
+      expect(parent.removeChildView.mock.invocationCallOrder.at(-1)).toBeLessThan(
+        parent.addChildView.mock.invocationCallOrder.at(-1)!,
+      );
+      expect(await manager.capturePreview(input)).toBe(
+        `data:image/jpeg;base64,${Buffer.from("thumbnail").toString("base64")}`,
+      );
+      expect(image.resize).toHaveBeenCalledWith({ width: 640 });
+      expect(capturePage).toHaveBeenCalledWith(undefined, { stayHidden: true, stayAwake: true });
+      manager.setPanelBounds({ threadId: THREAD_ID, surface: "native", bounds });
+      expect(view.setBounds).toHaveBeenLastCalledWith(bounds);
+      expect(parent.addChildView).toHaveBeenLastCalledWith(view);
+      expect(manager.getVisibleAutomationRuntime(input).webContents).toBe(contents);
+      expect(contents.loadURL).toHaveBeenCalledTimes(loads);
+      expect(await manager.capturePreview(input)).toBeNull();
+      expect(contents.close).not.toHaveBeenCalled();
+    } finally {
+      manager.dispose();
+    }
+  });
+  it("does not suspend a native page behind a long-lived menu, but still suspends after panel hide", async () => {
+    vi.useFakeTimers();
+    const contents = new FakeWebContents(101);
+    const view = {
+      webContents: contents,
+      setBounds: vi.fn(),
+      setVisible: vi.fn(),
+      setBorderRadius: vi.fn(),
+      setBackgroundColor: vi.fn(),
+    };
+    webContentsViewConstructor.mockReturnValueOnce(view);
+    const manager = new DesktopBrowserManager();
+    const parent = { addChildView: vi.fn(), removeChildView: vi.fn() };
+    manager.setWindow({ isDestroyed: () => false, contentView: parent } as never);
+    try {
+      const state = manager.open({ threadId: THREAD_ID, initialUrl: "https://example.test/" });
+      const input = { threadId: THREAD_ID, tabId: state.activeTabId! };
+      const bounds = { x: 0, y: 50, width: 600, height: 600 };
+      manager.setPanelBounds({ threadId: THREAD_ID, surface: "native", bounds });
+      const runtime = manager.getVisibleAutomationRuntime(input);
+      const loads = contents.loadURL.mock.calls.length;
+      manager.setPanelBounds({
+        threadId: THREAD_ID,
+        surface: "native",
+        bounds: null,
+        occluded: true,
+      });
+      expect(parent.removeChildView).toHaveBeenCalledWith(view);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(contents.close).not.toHaveBeenCalled();
+      manager.setPanelBounds({ threadId: THREAD_ID, surface: "native", bounds });
+      expect(manager.getVisibleAutomationRuntime(input).webContents).toBe(runtime.webContents);
+      expect(contents.loadURL).toHaveBeenCalledTimes(loads);
+      manager.setPanelBounds({
+        threadId: THREAD_ID,
+        surface: "native",
+        bounds: null,
+        occluded: true,
+      });
+      manager.hide({ threadId: THREAD_ID });
+      await vi.advanceTimersByTimeAsync(5 * 60_000 + 1);
+      expect(contents.close).toHaveBeenCalledOnce();
+    } finally {
+      manager.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { nested: false, delayed: false },
+    { nested: false, delayed: true },
+    { nested: true, delayed: true },
+  ])("contains embedded popup downloads until human takeover: %j", async ({ nested, delayed }) => {
+    const source = new FakeWebContents(201);
+    const child = new FakeWebContents(202);
+    const grandchild = new FakeWebContents(203);
+    for (const webContents of [source, child, ...(nested ? [grandchild] : [])]) {
+      webContentsViewConstructor.mockReturnValueOnce({
+        webContents,
+        setBounds: vi.fn(),
+        setVisible: vi.fn(),
+        setBorderRadius: vi.fn(),
+        setBackgroundColor: vi.fn(),
+      });
+    }
+    const manager = new DesktopBrowserManager();
+    manager.setWindow({
+      isDestroyed: () => false,
+      contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+    } as never);
+    try {
+      const state = manager.open({ threadId: THREAD_ID });
+      manager.setPanelBounds({
+        threadId: THREAD_ID,
+        surface: "native",
+        bounds: { x: 0, y: 50, width: 600, height: 600 },
+      });
+      const release = manager.trackAutomationDownload(
+        { threadId: THREAD_ID, tabId: state.activeTabId! },
+        vi.fn(),
+      );
+      const openPopup = (opener: FakeWebContents, popup: FakeWebContents) => {
+        const decision = opener.windowOpenHandler!({
+          url: "https://example.test/popup",
+          frameName: "auth",
+          features: "width=480,height=640",
+          disposition: "new-window",
+        });
+        expect(decision.action).toBe("allow");
+        expect(decision.createWindow).toBeTypeOf("function");
+        expect(decision.createWindow!({ webContents: popup } as never)).toBe(popup);
+      };
+      openPopup(source, child);
+      if (delayed) release();
+      if (nested) openPopup(child, grandchild);
+      if (delayed) await new Promise<void>((resolve) => setImmediate(resolve));
+      const target = nested ? grandchild : child;
+      const download = { preventDefault: vi.fn() };
+      willDownloadListener.current!(download, {}, target);
+      expect(download.preventDefault).toHaveBeenCalledOnce();
+      release();
+
+      target.emit(
+        "before-mouse-event",
+        {},
+        {
+          type: "mouseDown",
+          button: "left",
+          x: 20,
+          y: 20,
+        },
+      );
+      const manualDownload = { preventDefault: vi.fn() };
+      willDownloadListener.current!(manualDownload, {}, target);
+      expect(manualDownload.preventDefault).not.toHaveBeenCalled();
+      if (!nested) {
+        webContentsViewConstructor.mockReturnValueOnce({
+          webContents: grandchild,
+          setBounds: vi.fn(),
+          setVisible: vi.fn(),
+          setBorderRadius: vi.fn(),
+          setBackgroundColor: vi.fn(),
+        });
+        openPopup(child, grandchild);
+        const manualChildDownload = { preventDefault: vi.fn() };
+        willDownloadListener.current!(manualChildDownload, {}, grandchild);
+        expect(manualChildDownload.preventDefault).not.toHaveBeenCalled();
+      }
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it("loads an adopted agent tab once and keeps its deferred downloads contained", async () => {
+    const source = new FakeWebContents(97);
+    const contents = new FakeWebContents(98);
+    let popupUrl = "";
+    contents.getURL = () => popupUrl;
+    contents.loadURL = vi.fn(async (url?: string) => {
+      popupUrl = url ?? "";
+    });
+    const view = (webContents: FakeWebContents) => ({
+      webContents,
+      setBounds: vi.fn(),
+      setVisible: vi.fn(),
+      setBorderRadius: vi.fn(),
+      setBackgroundColor: vi.fn(),
+    });
+    webContentsViewConstructor
+      .mockReturnValueOnce(view(source))
+      .mockReturnValueOnce(view(contents));
+    const manager = new DesktopBrowserManager();
+    manager.setWindow({
+      isDestroyed: () => false,
+      contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+    } as never);
+    const state = manager.open({ threadId: THREAD_ID });
+    const bounds = { x: 0, y: 50, width: 600, height: 600 };
+    manager.setPanelBounds({ threadId: THREAD_ID, surface: "native", bounds });
+    const input = { threadId: THREAD_ID, tabId: state.activeTabId! };
+    const stopDownloads = manager.trackAutomationDownload(input, vi.fn());
+    const stopTracking = manager.trackAutomationWindowOpen(input, vi.fn());
+    source.windowOpenHandler?.({
+      url: "https://opened.example/path",
+      frameName: "",
+      features: "",
+      disposition: "foreground-tab",
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    stopTracking();
+    stopDownloads();
+    await vi.waitFor(() =>
+      expect(contents.loadURL).toHaveBeenCalledWith("https://opened.example/path"),
+    );
+    const download = { preventDefault: vi.fn() };
+    willDownloadListener.current?.(download, {}, contents);
+    expect(download.preventDefault).toHaveBeenCalledOnce();
+    const loads = contents.loadURL.mock.calls.length;
+    manager.setPanelBounds({ threadId: THREAD_ID, surface: "native", bounds: null });
+    manager.setPanelBounds({ threadId: THREAD_ID, surface: "native", bounds });
+    expect(contents.loadURL).toHaveBeenCalledTimes(loads);
+    manager.dispose();
+  });
+
+  it("allows an owner import while the selected native tab is covered, without revealing or claiming it", async () => {
+    const contents = new FakeWebContents(99);
+    const view = {
+      webContents: contents,
+      setBounds: vi.fn(),
+      setVisible: vi.fn(),
+      setBorderRadius: vi.fn(),
+      setBackgroundColor: vi.fn(),
+    };
+    webContentsViewConstructor.mockReturnValueOnce(view);
+    const manager = new DesktopBrowserManager();
+    manager.setWindow({
+      isDestroyed: () => false,
+      contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+    } as never);
+    const state = manager.open({ threadId: THREAD_ID });
+    const input = { threadId: THREAD_ID, tabId: state.activeTabId! };
+    manager.setPanelBounds({
+      threadId: THREAD_ID,
+      surface: "native",
+      bounds: { x: 0, y: 50, width: 600, height: 600 },
+    });
+    manager.setPanelBounds({ threadId: THREAD_ID, surface: "native", bounds: null });
+    expect(() => manager.getVisibleAutomationRuntime(input)).toThrow("not currently visible");
+    view.setVisible.mockClear();
+    expect((await manager.getCookieImportRuntime(input)).webContents).toBe(contents);
+    expect(view.setVisible).not.toHaveBeenCalledWith(true);
+    await expect(
+      manager.getCookieImportRuntime({ ...input, threadId: ThreadId.makeUnsafe("another-thread") }),
+    ).rejects.toThrow();
+    await expect(
+      manager.getCookieImportRuntime({ ...input, tabId: "another-tab" }),
+    ).rejects.toThrow();
+    manager.dispose();
+  });
+  it("keeps a manually opened native page alive across expanded and floating presentations", async () => {
+    const contents = new FakeWebContents(100);
+    webContentsViewConstructor.mockReturnValueOnce({
+      webContents: contents,
+      setBounds: vi.fn(),
+      setVisible: vi.fn(),
+      setBorderRadius: vi.fn(),
+      setBackgroundColor: vi.fn(),
+    });
+    const manager = new DesktopBrowserManager();
+    manager.setWindow({
+      isDestroyed: () => false,
+      contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+    } as never);
+    const state = manager.open({ threadId: THREAD_ID });
+    expect(state.tabs[0]?.runtimeSurface).toBe("native");
+    manager.setPanelBounds({
+      threadId: THREAD_ID,
+      surface: "native",
+      bounds: { x: 700, y: 50, width: 600, height: 700 },
+      pageZoomFactor: 1,
+    });
+    const tabId = state.activeTabId!;
+    const before = await manager.getAutomationRuntime({ threadId: THREAD_ID, tabId });
+    const loads = contents.loadURL.mock.calls.length;
+    manager.hide({ threadId: THREAD_ID });
+    manager.setPanelBounds({
+      threadId: THREAD_ID,
+      surface: "native",
+      bounds: { x: 900, y: 500, width: 320, height: 200 },
+      pageZoomFactor: 0.25,
+    });
+    const floating = await manager.getAutomationRuntime({ threadId: THREAD_ID, tabId });
+    manager.setPanelBounds({
+      threadId: THREAD_ID,
+      surface: "native",
+      bounds: { x: 600, y: 50, width: 700, height: 700 },
+      pageZoomFactor: 1,
+    });
+    expect(floating.webContents).toBe(before.webContents);
+    expect(contents.loadURL).toHaveBeenCalledTimes(loads);
+    expect(contents.close).not.toHaveBeenCalled();
+    manager.dispose();
+  });
+
+  it("does not repaint a hidden panel's page at its old bounds", async () => {
+    const contents = new FakeWebContents(102);
+    Object.assign(contents, {
+      capturePage: vi.fn(async () => ({ toPNG: () => Buffer.from("page") })),
+    });
+    const view = {
+      webContents: contents,
+      setBounds: vi.fn(),
+      setVisible: vi.fn(),
+      setBorderRadius: vi.fn(),
+      setBackgroundColor: vi.fn(),
+    };
+    webContentsViewConstructor.mockReturnValueOnce(view);
+    const manager = new DesktopBrowserManager();
+    manager.setWindow({
+      isDestroyed: () => false,
+      contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+    } as never);
+    try {
+      const state = manager.open({ threadId: THREAD_ID, initialUrl: "https://example.test/" });
+      const input = { threadId: THREAD_ID, tabId: state.activeTabId! };
+      const panelBounds = { x: 700, y: 70, width: 560, height: 650 };
+      manager.setPanelBounds({ threadId: THREAD_ID, surface: "native", bounds: panelBounds });
+      expect(view.setBounds).toHaveBeenLastCalledWith(panelBounds);
+      manager.hide({ threadId: THREAD_ID });
+      view.setBounds.mockClear();
+      view.setVisible.mockClear();
+
+      await manager.captureScreenshot(input);
+      manager.open({ threadId: THREAD_ID });
+      manager.navigate({ ...input, url: "https://example.test/next" });
+
+      expect(view.setBounds).not.toHaveBeenCalledWith(panelBounds);
+      expect(view.setVisible).not.toHaveBeenCalledWith(true);
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it("applies explicit page zoom to native and renderer guests, then resets it on hide", () => {
+    const nativeWebContents = new FakeWebContents(101);
+    const nativeView = {
+      webContents: nativeWebContents,
+      setBounds: vi.fn(),
+      setVisible: vi.fn(),
+      setBorderRadius: vi.fn(),
+      setBackgroundColor: vi.fn(),
+    };
+    webContentsViewConstructor.mockReturnValueOnce(nativeView);
+
+    const nativeManager = new DesktopBrowserManager();
+    nativeManager.setWindow({
+      isDestroyed: () => false,
+      contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+    } as never);
+    nativeManager.open({ threadId: THREAD_ID });
+    nativeManager.setPanelBounds({
+      threadId: THREAD_ID,
+      surface: "native",
+      bounds: { x: 0, y: 0, width: 480, height: 340 },
+      pageZoomFactor: 0.375,
+    });
+    expect(nativeWebContents.setZoomFactor).toHaveBeenLastCalledWith(0.375);
+
+    nativeManager.setPanelBounds({
+      threadId: THREAD_ID,
+      surface: "native",
+      bounds: { x: 0, y: 0, width: 640, height: 340 },
+      pageZoomFactor: 0.5,
+    });
+    expect(nativeWebContents.setZoomFactor).toHaveBeenLastCalledWith(0.5);
+
+    nativeManager.hide({ threadId: THREAD_ID });
+    expect(nativeWebContents.setZoomFactor).toHaveBeenLastCalledWith(1);
+    nativeManager.dispose();
+
+    const rendererWebContents = Object.assign(new FakeWebContents(102), {
+      getType: () => "webview",
+      hostWebContents: { id: 41 },
+      session: browserSession,
+      debugger: { isAttached: () => false, detach: vi.fn() },
+    });
+    fromId.mockReturnValue(rendererWebContents);
+    const rendererManager = new DesktopBrowserManager();
+    const state = rendererManager.open({ threadId: THREAD_ID });
+    const tabId = state.activeTabId!;
+    rendererManager.attachWebview({ threadId: THREAD_ID, tabId, webContentsId: 102 }, 41);
+    rendererManager.setPanelBounds({
+      threadId: THREAD_ID,
+      surface: "renderer",
+      bounds: { x: 0, y: 0, width: 480, height: 340 },
+      pageZoomFactor: 0.375,
+    });
+    expect(rendererWebContents.setZoomFactor).toHaveBeenLastCalledWith(0.375);
+
+    rendererManager.setPanelBounds({
+      threadId: THREAD_ID,
+      surface: "renderer",
+      bounds: { x: 0, y: 0, width: 800, height: 600 },
+    });
+    expect(rendererWebContents.setZoomFactor).toHaveBeenLastCalledWith(1);
+    rendererManager.dispose();
+  });
+
+  it.each(["native", "renderer"] as const)(
+    "restores the %s viewport on panel resize but preserves it during panel movement",
+    (surface) => {
+      const contents = Object.assign(new FakeWebContents(103), {
+        getType: () => "webview",
+        hostWebContents: { id: 41 },
+        session: browserSession,
+        debugger: {
+          isAttached: () => true,
+          detach: vi.fn(),
+          sendCommand: vi.fn(async () => ({})),
+        },
+      });
+      const manager = new DesktopBrowserManager();
+      if (surface === "native") {
+        webContentsViewConstructor.mockReturnValueOnce({
+          webContents: contents,
+          setBounds: vi.fn(),
+          setVisible: vi.fn(),
+          setBorderRadius: vi.fn(),
+          setBackgroundColor: vi.fn(),
+        });
+        manager.setWindow({
+          isDestroyed: () => false,
+          contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+        } as never);
+      }
+      const state = manager.open({ threadId: THREAD_ID });
+      if (surface === "renderer") {
+        fromId.mockReturnValue(contents);
+        manager.attachWebview(
+          { threadId: THREAD_ID, tabId: state.activeTabId!, webContentsId: 103 },
+          41,
+        );
+      }
+      const input = { threadId: THREAD_ID, surface };
+      const bounds = { x: 0, y: 50, width: 800, height: 600 };
+      try {
+        manager.setPanelBounds({ ...input, bounds });
+        contents.debugger.sendCommand.mockClear();
+        manager.setPanelBounds({ ...input, bounds });
+        manager.setPanelBounds({ ...input, bounds: { ...bounds, x: 10 } });
+        expect(contents.debugger.sendCommand).not.toHaveBeenCalled();
+
+        manager.setPanelBounds({ ...input, bounds: { ...bounds, width: 700 } });
+        expect(contents.debugger.sendCommand).toHaveBeenCalledExactlyOnceWith(
+          "Emulation.clearDeviceMetricsOverride",
+        );
+        manager.setPanelBounds({ ...input, bounds, pageZoomFactor: 0.5 });
+        manager.setPanelBounds({ ...input, bounds, pageZoomFactor: 1 });
+        expect(contents.debugger.sendCommand).toHaveBeenCalledTimes(3);
+      } finally {
+        manager.dispose();
+      }
+    },
+  );
+
+  it("demotes a native runtime to renderer when the floating surface claims the tab", () => {
+    const nativeWebContents = new FakeWebContents(201);
+    const nativeView = {
+      webContents: nativeWebContents,
+      setBounds: vi.fn(),
+      setVisible: vi.fn(),
+      setBorderRadius: vi.fn(),
+      setBackgroundColor: vi.fn(),
+    };
+    webContentsViewConstructor.mockReturnValueOnce(nativeView);
+
+    const manager = new DesktopBrowserManager();
+    const hostWindow = {
+      isDestroyed: () => false,
+      webContents: Object.assign(new EventEmitter(), { id: 41, isDestroyed: () => false }),
+      contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+    };
+    manager.setWindow(hostWindow as never);
+    const opened = manager.open({ threadId: THREAD_ID });
+    manager.setPanelBounds({
+      threadId: THREAD_ID,
+      surface: "native",
+      bounds: { x: 20, y: 40, width: 800, height: 600 },
+    });
+    expect(nativeWebContents.close).not.toHaveBeenCalled();
+
+    manager.setPanelBounds({
+      threadId: THREAD_ID,
+      surface: "renderer",
+      bounds: { x: 40, y: 80, width: 320, height: 220 },
+    });
+    expect(nativeWebContents.close).not.toHaveBeenCalled();
+    expect(nativeView.setVisible).toHaveBeenCalledWith(false);
+    const next = manager.getState({ threadId: THREAD_ID });
+    expect(next.tabs.find((tab) => tab.id === opened.activeTabId)?.runtimeSurface).toBe("renderer");
+
+    const guest = Object.assign(new FakeWebContents(202), {
+      getType: () => "webview",
+      hostWebContents: hostWindow.webContents,
+      session: browserSession,
+    });
+    fromId.mockReturnValue(guest);
+    manager.attachWebview(
+      { threadId: THREAD_ID, tabId: opened.activeTabId!, webContentsId: 202 },
+      41,
+    );
+    expect(nativeWebContents.close).toHaveBeenCalled();
+    expect(
+      manager.getVisibleAutomationRuntime({ threadId: THREAD_ID, tabId: opened.activeTabId! })
+        .webContents,
+    ).toBe(guest);
+    manager.dispose();
+  });
+
+  it("adopts a renderer guest even when attach races ahead of bounds promotion", () => {
+    const nativeWebContents = new FakeWebContents(211);
+    const nativeView = {
+      webContents: nativeWebContents,
+      setBounds: vi.fn(),
+      setVisible: vi.fn(),
+      setBorderRadius: vi.fn(),
+      setBackgroundColor: vi.fn(),
+    };
+    webContentsViewConstructor.mockReturnValueOnce(nativeView);
+
+    const manager = new DesktopBrowserManager();
+    const hostWindow = {
+      isDestroyed: () => false,
+      webContents: Object.assign(new EventEmitter(), { id: 41, isDestroyed: () => false }),
+      contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+    };
+    manager.setWindow(hostWindow as never);
+    const opened = manager.open({ threadId: THREAD_ID });
+    manager.setPanelBounds({
+      threadId: THREAD_ID,
+      surface: "native",
+      bounds: { x: 20, y: 40, width: 800, height: 600 },
+    });
+
+    const guest = Object.assign(new FakeWebContents(212), {
+      getType: () => "webview",
+      hostWebContents: hostWindow.webContents,
+      session: browserSession,
+    });
+    fromId.mockReturnValue(guest);
+    const attached = manager.attachWebview(
+      { threadId: THREAD_ID, tabId: opened.activeTabId!, webContentsId: 212 },
+      41,
+    );
+    expect(attached.tabs.find((tab) => tab.id === opened.activeTabId)?.runtimeSurface).toBe(
+      "renderer",
+    );
+    expect(nativeWebContents.close).toHaveBeenCalled();
+    expect(
+      manager.getVisibleAutomationRuntime({ threadId: THREAD_ID, tabId: opened.activeTabId! })
+        .webContents,
+    ).toBe(guest);
+    manager.dispose();
+  });
+
+  it.each([true, false])(
+    "keeps an agent's native page when a stale guest attaches (bounds first: %s)",
+    async (boundsFirst) => {
+      const nativeWebContents = new FakeWebContents(213);
+      const nativeView = {
+        webContents: nativeWebContents,
+        setBounds: vi.fn(),
+        setVisible: vi.fn(),
+        setBorderRadius: vi.fn(),
+        setBackgroundColor: vi.fn(),
+      };
+      webContentsViewConstructor.mockReturnValueOnce(nativeView);
+      const manager = new DesktopBrowserManager();
+      const hostWindow = {
+        isDestroyed: () => false,
+        webContents: Object.assign(new EventEmitter(), { id: 41, isDestroyed: () => false }),
+        contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+      };
+      manager.setWindow(hostWindow as never);
+      try {
+        const opened = manager.prepareAutomationTab({
+          threadId: THREAD_ID,
+          url: "https://example.com",
+          reuse: true,
+        });
+        const target = { threadId: THREAD_ID, tabId: opened.activeTabId! };
+        const runtime = await manager.getAutomationRuntime(target, { restore: false });
+        const guest = Object.assign(new FakeWebContents(214), {
+          getType: () => "webview",
+          hostWebContents: hostWindow.webContents,
+          session: browserSession,
+        });
+        fromId.mockReturnValue(guest);
+        const staleBounds = () =>
+          manager.setPanelBounds({
+            threadId: THREAD_ID,
+            surface: "renderer",
+            bounds: { x: 20, y: 40, width: 800, height: 600 },
+          });
+        if (boundsFirst) staleBounds();
+        const attached = manager.attachWebview({ ...target, webContentsId: 214 }, 41);
+        if (!boundsFirst) staleBounds();
+        expect(attached.tabs.find((tab) => tab.id === target.tabId)?.runtimeSurface).toBe("native");
+        expect(nativeWebContents.close).not.toHaveBeenCalled();
+        expect((await manager.getAutomationRuntime(target, { restore: false })).webContents).toBe(
+          runtime.webContents,
+        );
+        expect(manager.getVisibleAutomationRuntime(target).webContents).toBe(nativeWebContents);
+        manager.detachWebview({ ...target, webContentsId: 214 });
+        expect(nativeWebContents.close).not.toHaveBeenCalled();
+      } finally {
+        manager.dispose();
+      }
+    },
+  );
+
+  it("creates a native background runtime after the renderer guest detaches", async () => {
+    const manager = new DesktopBrowserManager();
+    const hostWindow = {
+      isDestroyed: () => false,
+      webContents: Object.assign(new EventEmitter(), { id: 41, isDestroyed: () => false }),
+      contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+    };
+    manager.setWindow(hostWindow as never);
+    const opened = manager.open({ threadId: THREAD_ID });
+    const tabId = opened.activeTabId!;
+    const guest = Object.assign(new FakeWebContents(213), {
+      getType: () => "webview",
+      hostWebContents: hostWindow.webContents,
+      session: browserSession,
+    });
+    fromId.mockReturnValue(guest);
+    manager.attachWebview({ threadId: THREAD_ID, tabId, webContentsId: 213 }, 41);
+    manager.selectAutomationTab({ threadId: THREAD_ID, tabId });
+    manager.detachWebview({ threadId: THREAD_ID, tabId, webContentsId: 213 });
+
+    const backgroundWebContents = new FakeWebContents(214);
+    webContentsViewConstructor.mockReturnValueOnce({
+      webContents: backgroundWebContents,
+      setBackgroundColor: vi.fn(),
+      setBounds: vi.fn(),
+      setVisible: vi.fn(),
+    });
+    const runtime = await manager.getAutomationRuntime(
+      { threadId: THREAD_ID, tabId },
+      { restore: false },
+    );
+    expect(runtime.webContents).toBe(backgroundWebContents);
+    expect(manager.getState({ threadId: THREAD_ID }).tabs[0]?.runtimeSurface).toBe("native");
+    manager.dispose();
+  });
+
+  it("keeps the adopted renderer guest when agent tools claim the tab", async () => {
+    const manager = new DesktopBrowserManager();
+    const hostWindow = {
+      isDestroyed: () => false,
+      webContents: Object.assign(new EventEmitter(), { id: 41, isDestroyed: () => false }),
+      contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+    };
+    manager.setWindow(hostWindow as never);
+    const state = manager.open({ threadId: THREAD_ID });
+    const tabId = state.activeTabId!;
+    const guest = Object.assign(new FakeWebContents(203), {
+      getType: () => "webview",
+      hostWebContents: hostWindow.webContents,
+      session: browserSession,
+    });
+    fromId.mockReturnValue(guest);
+    manager.attachWebview({ threadId: THREAD_ID, tabId, webContentsId: 203 }, 41);
+    manager.setPanelBounds({
+      threadId: THREAD_ID,
+      surface: "renderer",
+      bounds: { x: 40, y: 80, width: 320, height: 220 },
+    });
+
+    manager.selectAutomationTab({ threadId: THREAD_ID, tabId });
+    const runtime = await manager.getAutomationRuntime({ threadId: THREAD_ID, tabId });
+
+    expect(runtime.webContents).toBe(guest);
+    expect(guest.close).not.toHaveBeenCalled();
+    expect(manager.getState({ threadId: THREAD_ID }).tabs[0]?.runtimeSurface).toBe("renderer");
+    manager.dispose();
+  });
+
   it("refuses a detached native fallback and returns an adopted renderer webview", () => {
     const manager = new DesktopBrowserManager();
     const state = manager.open({ threadId: THREAD_ID });
@@ -184,6 +1202,7 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
   it("routes automation only after the adopted renderer guest is the visible panel surface", () => {
     const manager = new DesktopBrowserManager();
     const hostWindow = {
+      isDestroyed: () => false,
       webContents: Object.assign(new EventEmitter(), { id: 41, isDestroyed: () => false }),
       contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
     };
@@ -212,8 +1231,8 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
     );
 
     manager.setPanelBounds({ threadId: THREAD_ID, surface: "renderer", bounds: null });
-    expect(() => manager.getVisibleAutomationRuntime({ threadId: THREAD_ID, tabId })).toThrow(
-      /not currently visible/i,
+    expect(manager.getVisibleAutomationRuntime({ threadId: THREAD_ID, tabId }).webContents).toBe(
+      guest,
     );
   });
 
@@ -365,8 +1384,6 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
     });
     expect(manager.getAutomationHumanControlEpoch(THREAD_ID)).toBe(0);
 
-    // Mounting BrowserPanel hydrates the state already projected by the agent;
-    // it is not a physical/manual browser action.
     manager.open({ threadId: THREAD_ID });
     expect(manager.getAutomationHumanControlEpoch(THREAD_ID)).toBe(0);
 
@@ -518,8 +1535,6 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
     expect(manager.getAutomationHumanControlEpoch(THREAD_ID)).toBe(0);
     releasePointer();
 
-    // A different key and a click outside the coordinate tolerance remain
-    // unambiguously human, even while another expected input is pending.
     const releaseUnmatched = visible.expectAgentInput!({
       kind: "key",
       key: "x",
@@ -623,7 +1638,6 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
     const delayedAgentEvent = { preventDefault: vi.fn() };
     willDownloadListener.current?.(delayedAgentEvent, {}, webContents);
     expect(delayedAgentEvent.preventDefault).toHaveBeenCalledOnce();
-    // The live host listener has ended, but containment provenance remains.
     expect(observed).toHaveBeenCalledOnce();
 
     webContents.emit(
@@ -657,71 +1671,86 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
     );
   });
 
-  it("does not classify a native mouseDown delivered after CDP acknowledges the click as human", async () => {
-    const manager = new DesktopBrowserManager();
-    const prepared = manager.prepareAutomationTab({ threadId: THREAD_ID, reuse: true });
-    const tabId = prepared.activeTabId!;
-    const webContents = new FakeWebContents();
-    const sendCommand = vi.fn(async (method: string, params: Record<string, unknown>) => {
-      if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
-        setImmediate(() => {
-          webContents.emit(
-            "before-mouse-event",
-            {},
-            {
-              type: "mouseDown",
-              button: params.button,
-              x: params.x,
-              y: params.y,
-            },
-          );
-        });
-      }
-      return {};
-    });
-    Object.assign(webContents, {
-      debugger: Object.assign(new EventEmitter(), {
-        isAttached: () => true,
-        detach: vi.fn(),
-        sendCommand,
-      }),
-    });
-    const runtime = {
-      key: `${THREAD_ID}:${tabId}`,
-      threadId: THREAD_ID,
-      tabId,
-      webContents: webContents as unknown as WebContents,
-      view: null,
-      ownsWebContents: false as const,
-      listenerDisposers: [] as Array<() => void>,
-    };
-    const access = manager as unknown as {
-      runtimes: Map<string, typeof runtime>;
-      configureRuntimeWebContents(value: typeof runtime): void;
-    };
-    access.runtimes.set(runtime.key, runtime);
-    access.configureRuntimeWebContents(runtime);
-    const visible = manager.getVisibleAutomationRuntime({ threadId: THREAD_ID, tabId });
+  it.each([0.5, 1, 1.25, 2])(
+    "correlates delayed CDP clicks with native coordinates at zoom %s",
+    async (zoom) => {
+      const manager = new DesktopBrowserManager();
+      const prepared = manager.prepareAutomationTab({ threadId: THREAD_ID, reuse: true });
+      const tabId = prepared.activeTabId!;
+      const webContents = new FakeWebContents();
+      webContents.getZoomFactor = () => zoom;
+      const sendCommand = vi.fn(async (method: string, params: Record<string, unknown>) => {
+        if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
+          setImmediate(() => {
+            webContents.emit(
+              "before-mouse-event",
+              {},
+              {
+                type: "mouseDown",
+                button: params.button,
+                x: Number(params.x) * zoom,
+                y: Number(params.y) * zoom,
+              },
+            );
+          });
+        }
+        return {};
+      });
+      Object.assign(webContents, {
+        debugger: Object.assign(new EventEmitter(), {
+          isAttached: () => true,
+          detach: vi.fn(),
+          sendCommand,
+        }),
+      });
+      const runtime = {
+        key: `${THREAD_ID}:${tabId}`,
+        threadId: THREAD_ID,
+        tabId,
+        webContents: webContents as unknown as WebContents,
+        view: null,
+        ownsWebContents: false as const,
+        listenerDisposers: [] as Array<() => void>,
+      };
+      const access = manager as unknown as {
+        runtimes: Map<string, typeof runtime>;
+        configureRuntimeWebContents(value: typeof runtime): void;
+      };
+      access.runtimes.set(runtime.key, runtime);
+      access.configureRuntimeWebContents(runtime);
+      const visible = manager.getVisibleAutomationRuntime({ threadId: THREAD_ID, tabId });
 
-    await dispatchTrustedClick(visible, { x: 320, y: 48 });
-    await new Promise((resolve) => setImmediate(resolve));
-
-    expect(manager.getAutomationHumanControlEpoch(THREAD_ID)).toBe(0);
-
-    // The expected native signal is one-shot. A second otherwise identical
-    // click is genuine human input and must still interrupt automation.
-    webContents.emit(
-      "before-mouse-event",
-      {},
-      {
+      const release = visible.expectAgentInput?.({
+        kind: "mouse",
         type: "mouseDown",
         button: "left",
         x: 320,
         y: 48,
-      },
-    );
-    expect(manager.getAutomationHumanControlEpoch(THREAD_ID)).toBe(1);
-  });
+      });
+      await visible.webContents.debugger.sendCommand("Input.dispatchMouseEvent", {
+        type: "mousePressed",
+        button: "left",
+        x: 320,
+        y: 48,
+      });
+      release?.();
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(manager.getAutomationHumanControlEpoch(THREAD_ID)).toBe(0);
+
+      webContents.emit(
+        "before-mouse-event",
+        {},
+        {
+          type: "mouseDown",
+          button: "left",
+          x: 320 * zoom,
+          y: 48 * zoom,
+        },
+      );
+      expect(manager.getAutomationHumanControlEpoch(THREAD_ID)).toBe(1);
+    },
+  );
 
   it("expires a released native-input correlation instead of masking a later matching click", () => {
     const dateNow = vi.spyOn(Date, "now");
@@ -813,8 +1842,6 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
         windowOpenEvents.push(event);
       },
     );
-    // CDP can acknowledge mouseReleased before Electron delivers its
-    // setWindowOpenHandler callback. The correlation lease must bridge that gap.
     releaseGesture();
 
     let windowOpenHandlerReturned = false;
@@ -836,7 +1863,6 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
     windowOpenHandlerReturned = true;
     expect(manager.getState({ threadId: THREAD_ID }).tabs).toHaveLength(1);
 
-    // Duplicate native callbacks from the same activation are coalesced.
     webContents.windowOpenHandler?.({
       url: "https://opened.example/path",
       frameName: "",
@@ -880,53 +1906,134 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
     expect(manager.getAutomationHumanControlEpoch(THREAD_ID)).toBe(1);
   });
 
-  it("reports an agent-opened OAuth popup without converting it into a tab", () => {
-    const manager = new DesktopBrowserManager();
-    const prepared = manager.prepareAutomationTab({ threadId: THREAD_ID, reuse: true });
-    const sourceTabId = prepared.activeTabId!;
-    const webContents = new FakeWebContents();
-    const runtime = {
-      key: `${THREAD_ID}:${sourceTabId}`,
-      threadId: THREAD_ID,
-      tabId: sourceTabId,
-      webContents: webContents as unknown as WebContents,
-      view: null,
-      ownsWebContents: false as const,
-      listenerDisposers: [] as Array<() => void>,
-    };
-    const access = manager as unknown as {
-      runtimes: Map<string, typeof runtime>;
-      configureRuntimeWebContents(value: typeof runtime): void;
-    };
-    access.runtimes.set(runtime.key, runtime);
-    access.configureRuntimeWebContents(runtime);
-    const observed = vi.fn();
-    const release = manager.trackAutomationWindowOpen(
-      { threadId: THREAD_ID, tabId: sourceTabId },
-      observed,
-    );
+  it.each(["script", "opener", "before-publish"])(
+    "embeds an OAuth popup and handles %s closure",
+    async (closure) => {
+      const manager = new DesktopBrowserManager();
+      const prepared = manager.prepareAutomationTab({ threadId: THREAD_ID, reuse: true });
+      const sourceTabId = prepared.activeTabId!;
+      const webContents = new FakeWebContents();
+      const runtime = {
+        key: `${THREAD_ID}:${sourceTabId}`,
+        threadId: THREAD_ID,
+        tabId: sourceTabId,
+        webContents: webContents as unknown as WebContents,
+        view: null,
+        ownsWebContents: false as const,
+        listenerDisposers: [] as Array<() => void>,
+      };
+      const access = manager as unknown as {
+        runtimes: Map<string, typeof runtime>;
+        configureRuntimeWebContents(value: typeof runtime): void;
+      };
+      access.runtimes.set(runtime.key, runtime);
+      access.configureRuntimeWebContents(runtime);
+      const observed = vi.fn();
+      const release = manager.trackAutomationWindowOpen(
+        { threadId: THREAD_ID, tabId: sourceTabId },
+        observed,
+      );
 
-    expect(
-      webContents.windowOpenHandler?.({
+      const response = webContents.windowOpenHandler?.({
         url: "https://accounts.google.com/o/oauth2/auth",
         frameName: "_blank",
         features: "width=480,height=640",
         disposition: "foreground-tab",
-      }),
-    ).toMatchObject({ action: "allow" });
-    expect(observed).toHaveBeenCalledOnce();
-    expect(observed).toHaveBeenCalledWith({
-      threadId: THREAD_ID,
-      sourceTabId,
-      kind: "popup",
-      openedTabId: null,
-    });
-    expect(manager.getState({ threadId: THREAD_ID }).tabs).toHaveLength(1);
-    expect(manager.getState({ threadId: THREAD_ID }).activeTabId).toBe(sourceTabId);
+      });
+      expect(response).toMatchObject({ action: "allow", createWindow: expect.any(Function) });
+      expect(observed).toHaveBeenCalledOnce();
+      expect(observed).toHaveBeenCalledWith({
+        threadId: THREAD_ID,
+        sourceTabId,
+        kind: "popup",
+        openedTabId: null,
+      });
+      expect(manager.getState({ threadId: THREAD_ID }).tabs).toHaveLength(1);
+      expect(manager.getState({ threadId: THREAD_ID }).activeTabId).toBe(sourceTabId);
 
-    release();
-    manager.dispose();
-  });
+      const child = new FakeWebContents(120);
+      const view = {
+        webContents: child,
+        setBounds: vi.fn(),
+        setVisible: vi.fn(),
+        setBorderRadius: vi.fn(),
+        setBackgroundColor: vi.fn(),
+      };
+      webContentsViewConstructor.mockReturnValueOnce(view);
+      const preferences = { contextIsolation: true, sandbox: true, nodeIntegration: false };
+      const popupOptions = {
+        webContents: child as unknown as WebContents,
+        webPreferences: preferences,
+      };
+      expect(response!.createWindow!(popupOptions)).toBe(child);
+      expect(webContentsViewConstructor).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          webContents: child,
+          webPreferences: expect.objectContaining(preferences),
+        }),
+      );
+      expect(manager.getState({ threadId: THREAD_ID }).activeTabId).toBe(sourceTabId);
+      if (closure === "before-publish") {
+        manager.closeAutomationTab({ threadId: THREAD_ID, tabId: sourceTabId });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(manager.getState({ threadId: THREAD_ID }).tabs).toHaveLength(0);
+        expect(child.close).toHaveBeenCalledOnce();
+        release();
+        manager.dispose();
+        return;
+      }
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const popupState = manager.getState({ threadId: THREAD_ID });
+      expect(popupState.tabs).toHaveLength(2);
+      expect(popupState.tabs.find((tab) => tab.id === popupState.activeTabId)).toMatchObject({
+        openerTabId: sourceTabId,
+        runtimeSurface: "native",
+        status: "live",
+      });
+      expect(child.loadURL).not.toHaveBeenCalled();
+      expect(child.windowOpenHandler).toBeTypeOf("function");
+      expect(
+        child.windowOpenHandler?.({
+          url: "file:///private/fixture",
+          frameName: "",
+          features: "",
+          disposition: "new-window",
+        }),
+      ).toEqual({ action: "deny" });
+
+      vi.useFakeTimers();
+      try {
+        manager.hide({ threadId: THREAD_ID });
+        await vi.advanceTimersByTimeAsync(60_001);
+        expect(child.close).not.toHaveBeenCalled();
+        expect(webContents.close).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+
+      if (closure === "opener") {
+        manager.closeAutomationTab({ threadId: THREAD_ID, tabId: sourceTabId });
+        expect(manager.getState({ threadId: THREAD_ID }).tabs).toHaveLength(0);
+        expect(child.close).toHaveBeenCalledOnce();
+        release();
+        manager.dispose();
+        return;
+      }
+
+      const humanEpoch = manager.getAutomationHumanControlEpoch(THREAD_ID);
+      const closeEvent = { preventDefault: vi.fn() };
+      child.emit("close", closeEvent);
+      expect(closeEvent.preventDefault).toHaveBeenCalledOnce();
+      expect(manager.getState({ threadId: THREAD_ID }).tabs).toHaveLength(1);
+      expect(manager.getState({ threadId: THREAD_ID }).activeTabId).toBe(sourceTabId);
+      expect(child.close).toHaveBeenCalledOnce();
+      expect(webContents.close).not.toHaveBeenCalled();
+      expect(manager.getAutomationHumanControlEpoch(THREAD_ID)).toBe(humanEpoch);
+
+      release();
+      manager.dispose();
+    },
+  );
 
   it("cancels a deferred window-open when its source tab or manager is torn down", async () => {
     for (const teardown of ["tab", "manager"] as const) {
@@ -992,11 +2099,17 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
     webContentsViewConstructor.mockClear();
     const nativeWebContents = new FakeWebContents();
     const setBounds = vi.fn();
-    webContentsViewConstructor.mockReturnValueOnce({
+    const view = {
       webContents: nativeWebContents,
       setBounds,
-    });
+      setVisible: vi.fn(),
+      setBorderRadius: vi.fn(),
+      setBackgroundColor: vi.fn(),
+    };
+    webContentsViewConstructor.mockReturnValueOnce(view);
     const manager = new DesktopBrowserManager();
+    const parent = { addChildView: vi.fn(), removeChildView: vi.fn() };
+    manager.setWindow({ isDestroyed: () => false, contentView: parent } as never);
     const blank = manager.prepareAutomationTab({ threadId: THREAD_ID, reuse: true });
     const tabId = blank.activeTabId!;
     manager.prepareAutomationNavigation({
@@ -1011,8 +2124,22 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
 
     expect(webContentsViewConstructor).toHaveBeenCalledOnce();
     expect(runtime.webContents).toBe(nativeWebContents);
-    expect(setBounds).toHaveBeenCalledWith({ x: -10_000, y: 0, width: 1_280, height: 800 });
+    expect(setBounds).toHaveBeenCalledWith({ x: 0, y: 0, width: 1_280, height: 800 });
+    expect(parent.addChildView).toHaveBeenLastCalledWith(view, 0);
+    expect(view.setVisible).toHaveBeenLastCalledWith(false);
     expect(manager.getState({ threadId: THREAD_ID }).tabs[0]?.runtimeSurface).toBe("native");
+    manager.setPanelBounds({
+      threadId: THREAD_ID,
+      surface: "native",
+      bounds: { x: 200, y: 50, width: 800, height: 600 },
+    });
+    expect(parent.addChildView).toHaveBeenLastCalledWith(view);
+    manager.hide({ threadId: THREAD_ID });
+    expect(parent.addChildView).toHaveBeenLastCalledWith(view, 0);
+    expect(setBounds).toHaveBeenLastCalledWith({ x: 0, y: 0, width: 1_280, height: 800 });
+    expect(parent.removeChildView.mock.invocationCallOrder.at(-1)).toBeLessThan(
+      parent.addChildView.mock.invocationCallOrder.at(-1)!,
+    );
     manager.dispose();
   });
 
@@ -1022,9 +2149,12 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
       webContents: nativeWebContents,
       setBounds: vi.fn(),
       setVisible: vi.fn(),
+      setBorderRadius: vi.fn(),
+      setBackgroundColor: vi.fn(),
     });
     const manager = new DesktopBrowserManager();
     manager.setWindow({
+      isDestroyed: () => false,
       contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
     } as never);
     const prepared = manager.prepareAutomationTab({ threadId: THREAD_ID, reuse: true });
@@ -1058,6 +2188,7 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
       webContentsViewConstructor.mockReturnValueOnce({
         webContents: nativeWebContents,
         setBounds: vi.fn(),
+        setBackgroundColor: vi.fn(),
       });
       const manager = new DesktopBrowserManager();
       const prepared = manager.prepareAutomationTab({ threadId: THREAD_ID, reuse: true });
@@ -1092,6 +2223,8 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
           webContents,
           setBounds: vi.fn(),
           setVisible: vi.fn(),
+          setBorderRadius: vi.fn(),
+          setBackgroundColor: vi.fn(),
         });
       }
 
@@ -1105,8 +2238,6 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
         await manager.getAutomationRuntime({ threadId, tabId }, { restore: false });
       }
 
-      // Active browser calls receive a full tool-deadline grace period. Once it
-      // expires, the least-recently-used hidden page is evicted to enforce the cap.
       expect(nativeWebContents.every((webContents) => !webContents.close.mock.calls.length)).toBe(
         true,
       );
@@ -1121,7 +2252,6 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
       const restored = await manager.getAutomationRuntime(tabs[0]!, { restore: false });
       expect(restored.webContents).toBe(nativeWebContents[5]);
       expect(manager.getState({ threadId: tabs[0]!.threadId }).tabs[0]?.status).toBe("live");
-      // Restoring the evicted tab keeps the total at four by evicting the next LRU page.
       expect(nativeWebContents[1]!.close).toHaveBeenCalledOnce();
       manager.dispose();
     } finally {

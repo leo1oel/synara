@@ -1,9 +1,4 @@
-// FILE: automationIntent.ts
-// Purpose: Detects when a normal chat prompt is actually asking Synara to create an automation.
-// Layer: Web composer helper
-// Exports: automation intent parsers, resolver, and cadence/name formatters.
-// Depends on: AutomationSchedule contract shared with the automation API.
-
+import { getFormatLocale, t } from "~/i18n";
 import type {
   AutomationCompletionPolicy,
   AutomationMode,
@@ -139,7 +134,6 @@ function normalizeSearchText(value: string): string {
     .toLowerCase();
 }
 
-// Plain composer text is intentionally conservative so questions keep reaching the model.
 function isLikelyPlainAutomationQuestion(value: string): boolean {
   const text = normalizeInlineText(value);
   if (!text) {
@@ -160,7 +154,6 @@ function isLikelyAutomationQuestionCandidate(value: string): boolean {
   );
 }
 
-// Allows natural requests like "could you remind me every day" without reopening broad questions.
 function stripPlainAutomationPoliteRequest(value: string): string | null {
   const normalized = normalizeInlineText(value);
   const match = PLAIN_INVOCATION_POLITE_REQUEST_PATTERN.exec(normalized);
@@ -176,7 +169,6 @@ function wordCount(value: string): number {
   return normalizeInlineText(value).split(/\s+/).filter(Boolean).length;
 }
 
-// Bare composer text must start like an automation task, not just contain a schedule phrase.
 function isLikelyPlainAutomationAction(value: string, politeRequest: boolean): boolean {
   const pattern = politeRequest
     ? PLAIN_INVOCATION_POLITE_ACTION_PREFIX_PATTERN
@@ -189,7 +181,6 @@ function isLikelyPlainAutomationAction(value: string, politeRequest: boolean): b
   );
 }
 
-// Clear creation phrasing may need AI fallback even when local schedule parsing is incomplete.
 export function extractPlainChatAutomationCreationInvocation(value: string): string | null {
   const normalizedInvocation = normalizeInlineText(value);
   if (!normalizedInvocation) {
@@ -207,9 +198,7 @@ export function extractPlainChatAutomationCreationInvocation(value: string): str
   return PLAIN_INVOCATION_AUTOMATION_CREATION_PREFIX_PATTERN.test(candidate) ? candidate : null;
 }
 
-// Keeps a clarification carry-forward parseable as an automation across turns. Explicit
-// /automation markers and cadence-only remainders lose their trigger once stripped, so we
-// re-seed a canonical creation scaffold when none survives; the parser strips it back out.
+// Explicit /automation markers and cadence-only remainders lose their trigger once stripped, so re-seed a scaffold the parser strips back.
 export function ensureAutomationConversationScaffold(message: string): string {
   const normalized = normalizeInlineText(message);
   if (!normalized) {
@@ -229,7 +218,6 @@ function removeMatchedText(value: string, match: RegExpExecArray): string {
     .replace(/^(?:and|then|to|e|poi|che|di|per)\s+/i, "");
 }
 
-// Composer automations are thread-bound by default; these phrases intentionally opt out.
 function extractExecutionScope(value: string): ParsedExecutionScope | null {
   const patterns: ReadonlyArray<{
     readonly executionScope: ChatAutomationExecutionScope;
@@ -316,7 +304,6 @@ function extractStopClause(value: string): ParsedStopClause | null {
   return null;
 }
 
-// Pulls bounded-loop language out of the saved prompt so the scheduler can stop itself.
 function extractIterationLimit(value: string): ParsedIterationLimit | null {
   const patterns: readonly RegExp[] = [
     /\bfor\s+(\d{1,4})\s+(?:times?|runs?|iterations?|turns?)(?:\s+(?:in\s+)?total)?\b/i,
@@ -417,38 +404,54 @@ function intervalUnitToSeconds(unit: string): number {
   return 86_400;
 }
 
-function intervalUnitLabel(unit: string): "s" | "m" | "h" | "d" {
+function intervalDurationLabel(amount: number, unit: string): string {
   const seconds = intervalUnitToSeconds(unit);
-  if (seconds === 1) return "s";
-  if (seconds === 60) return "m";
-  if (seconds === 3600) return "h";
-  return "d";
+  const key =
+    seconds === 1
+      ? "automation:intentSeconds"
+      : seconds === 60
+        ? "automation:intentMinutes"
+        : seconds === 3600
+          ? "automation:intentHours"
+          : "automation:intentDays";
+  return t(key, { count: amount });
 }
 
-export function formatAutomationIntentCadence(schedule: AutomationSchedule): string {
+function formatAutomationIntentCadence(schedule: AutomationSchedule): string {
   if (schedule.type === "interval") {
     const seconds = schedule.everySeconds;
-    if (seconds % 86_400 === 0) return `Every ${seconds / 86_400}d`;
-    if (seconds % 3_600 === 0) return `Every ${seconds / 3_600}h`;
-    if (seconds % 60 === 0) return `Every ${seconds / 60}m`;
-    return `Every ${seconds}s`;
+    if (seconds % 86_400 === 0)
+      return t("automation:intentEvery", {
+        duration: intervalDurationLabel(seconds / 86_400, "day"),
+      });
+    if (seconds % 3_600 === 0)
+      return t("automation:intentEvery", {
+        duration: intervalDurationLabel(seconds / 3_600, "hour"),
+      });
+    if (seconds % 60 === 0)
+      return t("automation:intentEvery", {
+        duration: intervalDurationLabel(seconds / 60, "minute"),
+      });
+    return t("automation:intentEvery", { duration: intervalDurationLabel(seconds, "second") });
   }
   if (schedule.type === "once") {
-    return `Once at ${new Date(schedule.runAt).toLocaleString()}`;
+    return t("automation:intentOnceAt", {
+      time: new Date(schedule.runAt).toLocaleString(getFormatLocale()),
+    });
   }
   if (schedule.type === "cron") {
     return `Cron ${schedule.expression}`;
   }
   if (schedule.type === "daily") {
-    return `Daily at ${schedule.timeOfDay}`;
+    return t("automation:intentDailyAt", { time: schedule.timeOfDay });
   }
   if (schedule.type === "weekdays") {
-    return `Weekdays at ${schedule.timeOfDay}`;
+    return t("automation:intentWeekdaysAt", { time: schedule.timeOfDay });
   }
   if (schedule.type === "weekly") {
-    return `Weekly at ${schedule.timeOfDay}`;
+    return t("automation:intentWeeklyAt", { time: schedule.timeOfDay });
   }
-  return "Manual";
+  return t("workspace:schedule_manual");
 }
 
 function parseIntervalSchedule(searchText: string): ParsedSchedule | null {
@@ -488,7 +491,7 @@ function parseIntervalSchedule(searchText: string): ParsedSchedule | null {
   } as const;
   return {
     schedule,
-    cadenceLabel: `Every ${amount}${intervalUnitLabel(unit)}`,
+    cadenceLabel: t("automation:intentEvery", { duration: intervalDurationLabel(amount, unit) }),
   };
 }
 
@@ -516,7 +519,7 @@ function parseOnceSchedule(searchText: string, nowIso: string): ParsedSchedule |
   const runAt = new Date(now.getTime() + delaySeconds * 1000).toISOString();
   return {
     schedule: { type: "once", runAt },
-    cadenceLabel: `In ${amount}${intervalUnitLabel(unit)}`,
+    cadenceLabel: t("automation:intentIn", { duration: intervalDurationLabel(amount, unit) }),
   };
 }
 
@@ -548,7 +551,7 @@ function parseDailySchedule(searchText: string): ParsedSchedule | null {
     return timeOfDay
       ? {
           schedule: { type: "daily", timeOfDay },
-          cadenceLabel: `Daily at ${timeOfDay}`,
+          cadenceLabel: t("automation:intentDailyAt", { time: timeOfDay }),
         }
       : null;
   }
@@ -570,7 +573,7 @@ function parseDailySchedule(searchText: string): ParsedSchedule | null {
   const timeOfDay = DEFAULT_DAILY_TIME;
   return {
     schedule: { type: "daily", timeOfDay },
-    cadenceLabel: `Daily at ${timeOfDay}`,
+    cadenceLabel: t("automation:intentDailyAt", { time: timeOfDay }),
   };
 }
 
@@ -589,7 +592,7 @@ function parseWeekdaysSchedule(searchText: string): ParsedSchedule | null {
     return timeOfDay
       ? {
           schedule: { type: "weekdays", timeOfDay },
-          cadenceLabel: `Weekdays at ${timeOfDay}`,
+          cadenceLabel: t("automation:intentWeekdaysAt", { time: timeOfDay }),
         }
       : null;
   }
@@ -611,7 +614,7 @@ function parseWeekdaysSchedule(searchText: string): ParsedSchedule | null {
   const timeOfDay = DEFAULT_DAILY_TIME;
   return {
     schedule: { type: "weekdays", timeOfDay },
-    cadenceLabel: `Weekdays at ${timeOfDay}`,
+    cadenceLabel: t("automation:intentWeekdaysAt", { time: timeOfDay }),
   };
 }
 
@@ -628,7 +631,7 @@ function parseWeeklySchedule(searchText: string): ParsedSchedule | null {
     return dayOfWeek !== undefined && timeOfDay
       ? {
           schedule: { type: "weekly", dayOfWeek, timeOfDay },
-          cadenceLabel: `Weekly at ${timeOfDay}`,
+          cadenceLabel: t("automation:intentWeeklyAt", { time: timeOfDay }),
         }
       : null;
   }
@@ -655,7 +658,7 @@ function parseWeeklySchedule(searchText: string): ParsedSchedule | null {
   const timeOfDay = DEFAULT_DAILY_TIME;
   return {
     schedule: { type: "weekly", dayOfWeek, timeOfDay },
-    cadenceLabel: `Weekly at ${timeOfDay}`,
+    cadenceLabel: t("automation:intentWeeklyAt", { time: timeOfDay }),
   };
 }
 
@@ -865,7 +868,6 @@ export function parseChatAutomationInvocation(
   };
 }
 
-// Parses unmarked composer text only when it looks like an instruction, not a question.
 export function parsePlainChatAutomationInvocation(
   invocation: string,
   options: { readonly nowIso?: string } = {},
@@ -889,7 +891,6 @@ export function parsePlainChatAutomationInvocation(
   return parseChatAutomationInvocation(candidate, options);
 }
 
-// Parses only explicit scheduled intents so regular automation questions keep going to the model.
 export function parseChatAutomationIntent(
   value: string,
   options: { readonly nowIso?: string } = {},
@@ -934,7 +935,6 @@ function stripGeneratedPromptScaffolding(value: string): string {
   );
 }
 
-// Prefer the model's structured run cap, but recover old/generated prompt scaffolding too.
 function maxIterationsFromGeneratedIntent(
   generatedIntent: ServerGenerateAutomationIntentResult,
 ): number | null {
@@ -1002,7 +1002,6 @@ function generatedAutomationIntentToChatIntent(
   };
 }
 
-// Generated mode can recover out-of-thread phrasing the deterministic regexes do not know.
 function executionScopeForGeneratedMode(
   mode: AutomationMode | null,
   fallback: ChatAutomationExecutionScope,
@@ -1010,16 +1009,12 @@ function executionScopeForGeneratedMode(
   if (mode === null) {
     return fallback;
   }
-  // Only heartbeat runs inside the thread the user is looking at; the other modes open a
-  // thread of their own, which is the same execution scope choice standalone always had.
   if (automationRequiresTargetThread(mode)) {
     return "thread";
   }
   return fallback === "worktree" ? "worktree" : "standalone";
 }
 
-// Outside the current thread, keep the generator's choice between one reused thread
-// (dedicated) and a fresh thread per run (standalone) instead of flattening both.
 function modeForExecutionScope(input: {
   readonly executionScope: ChatAutomationExecutionScope;
   readonly defaultMode: AutomationMode;
@@ -1042,8 +1037,6 @@ export function resolveChatAutomationIntent(input: {
       input.deterministicIntent.executionScope === "thread"
         ? executionScopeForGeneratedMode(input.generatedIntent?.mode ?? null, input.executionScope)
         : input.deterministicIntent.executionScope;
-    // A stop clause no longer forces heartbeat: completion policies apply to both modes,
-    // so the requested execution scope is honoured as asked.
     const mode = modeForExecutionScope({
       executionScope: resolvedExecutionScope,
       defaultMode: input.defaultMode,
@@ -1068,13 +1061,7 @@ export function resolveChatAutomationIntent(input: {
       intent,
       mode,
       source: "deterministic",
-      requiresReview:
-        // Any LLM-influenced draft requires human review before creating: when the prompt
-        // is terse the generator rewrites name/prompt/maxIterations even though the schedule
-        // parsed deterministically (enrichment !== null), so the confirmation must not be
-        // skipped. Purely local parses keep their finer gating, including the deliberate
-        // bounded-fast-loop auto-submit (which skips generation, so enrichment stays null).
-        enrichment !== null || resolvedExecutionScope !== "thread",
+      requiresReview: enrichment !== null || resolvedExecutionScope !== "thread",
       generatedConfidence: enrichment ? (input.generatedIntent?.confidence ?? null) : null,
       generatedNeedsConfirmation: enrichmentNeedsConfirmation,
       reason: enrichmentNeedsConfirmation ? (input.generatedIntent?.reason ?? null) : null,
@@ -1102,12 +1089,6 @@ export function resolveChatAutomationIntent(input: {
     intent: generatedIntent,
     mode,
     source: "generated",
-    // Generated (LLM-interpreted) intents always require a human confirmation step: a
-    // misread message must never silently create a recurring background automation, no
-    // matter how confident the model is. Deterministic explicit intents keep their
-    // finer-grained gating above, including the intentional bounded-fast-loop
-    // auto-submit, which never reaches this branch because generation is skipped for it
-    // in resolveComposerAutomationRequest.
     requiresReview: true,
     generatedConfidence: input.generatedIntent?.confidence ?? null,
     generatedNeedsConfirmation:

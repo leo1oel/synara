@@ -1,15 +1,12 @@
-// FILE: DiffPanel.tsx
-// Purpose: Coordinates diff-panel data sources, toolbar state, and patch body rendering.
-// Layer: Diff panel container
-
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useParams } from "@tanstack/react-router";
-import { ThreadId, type TurnId } from "@synara/contracts";
+import { ThreadId, type ResolvedKeybindingsConfig, type TurnId } from "@synara/contracts";
 import type { FileDiffMetadata } from "@pierre/diffs/react";
-import { Columns2Icon, CopyIcon, EllipsisIcon, FolderIcon, Rows3Icon, XIcon } from "~/lib/icons";
+import { Columns2Icon, CopyIcon, EllipsisIcon, FolderIcon, Rows3Icon } from "~/lib/icons";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   gitBranchesQueryOptions,
+  refreshGitAfterFileWrite,
   gitStatusQueryOptions,
   gitWorkingTreeDiffQueryOptions,
   gitWorkingTreeDiffStatsQueryOptions,
@@ -21,34 +18,57 @@ import {
 import { stripDiffSearchParams } from "../diffRouteSearch";
 import { useTheme } from "../hooks/useTheme";
 import { useDiffRouteSearch } from "../hooks/useDiffRouteSearch";
+import { useDiffPanelShortcuts } from "../hooks/useDiffPanelShortcuts";
+import { useVisibleDiffFilePath } from "../hooks/useVisibleDiffFilePath";
+import { serverConfigQueryOptions } from "../lib/serverReactQuery";
+import { shortcutLabelForCommand } from "../keybindings";
+import { useLocalStorage } from "../hooks/useLocalStorage";
+import {
+  DEFAULT_DIFF_RENDER_MODE,
+  DIFF_RENDER_MODE_STORAGE_KEY,
+  DiffRenderModeSchema,
+  type DiffRenderMode,
+} from "../diffRenderMode";
+import { useDiffRenderModeStore } from "../diffRenderModeStore";
 import {
   buildFileDiffRenderKey,
   getRenderablePatch,
   resolveDiffCopyText,
+  resolveFileDiffPath,
   sortFileDiffsByPath,
   summarizeRenderablePatchStats,
 } from "../lib/diffRendering";
+import { scrollDiffFileIntoView } from "../lib/diffScrollSurface";
 import {
   appendChatFileReference,
   appendComposerPromptText,
   buildDiffSelectionReference,
   buildWhyChangedPrompt,
+  normalizeSelectionSnippet,
 } from "../lib/chatReferences";
+import {
+  resolveDiffEditBaseRev,
+  resolveDiffFileEditMode,
+  type DiffFileEditRequest,
+} from "../lib/diffEditBaseRev";
 import { resolveDiffEnvironmentState } from "../lib/threadEnvironment";
 import { disclosureWidthClassName } from "../lib/disclosureMotion";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
-import { type RepoDiffScope, useRepoDiffScopeStore } from "../repoDiffScopeStore";
+import { type RepoDiffScope, useRepoDiffScope, useRepoDiffScopeStore } from "../repoDiffScopeStore";
 import { useStore } from "../store";
 import { createProjectSelector } from "../storeSelectors";
 import { inferCheckpointTurnCountByTurnId } from "../session-logic";
 import { type TimestampFormat, useAppSettings } from "../appSettings";
+import { useNewChatDefault } from "../hooks/useNewChatDefault";
+import { resolveDraftFallbackModelSelection } from "../lib/draftFallbackModelSelection";
 import { useComposerDraftStore } from "../composerDraftStore";
-import { DOCK_HEADER_ICON_BUTTON_CLASS, type DiffRenderMode } from "./chat/chatHeaderControls";
 import {
   areAllRenderableFilesCollapsed,
   DIFF_PANEL_PICKER_SCOPE_OPTIONS,
+  isDiffPanelRepoScopeOption,
   isStaleDiffTurnSelection,
   resolveConversationCacheScope,
+  resolveTurnDiffCacheScope,
   resolveDiffPanelGitStatusQueriesEnabled,
   resolveDiffPanelQueriesEnabled,
   resolveDiffPanelScopeCountQueriesEnabled,
@@ -57,20 +77,35 @@ import {
   resolveDiffPanelScopePickerValue,
   resolveDiffPanelThread,
   resolveDiffPanelViewSource,
+  resolveAdjacentDiffFilePath,
   resolveDiffSelectAllArmed,
   resolveDiffSelectAllWithinViewport,
   resolveInitialDiffViewKind,
   resolveSelectedTurnSummary,
+  resolveWatchedDiffFilePath,
+  type DiffChangeNavigationDirection,
+  type DiffPanelRepoScopeOption,
   type DiffPanelTurnScopeIntent,
   type DiffViewKind,
+  localizeDiffScopeLabel,
 } from "./DiffPanel.logic";
+import { DiffPanelChangeMarkers } from "./DiffPanelChangeMarkers";
+import {
+  DiffPanelChangeNavigationButtons,
+  type DiffPanelChangeNavigation,
+} from "./DiffPanelChangeNavigation";
+import { DiffLineBlamePopover, type DiffLineBlameTarget } from "./DiffLineBlamePopover";
+import { DiffPanelCompareRefMenuSection } from "./DiffPanelCompareRefMenuSection";
 import { DiffPanelPatchViewport } from "./DiffPanelPatchViewport";
-import { DiffPanelToolbar } from "./DiffPanelToolbar";
+import { DiffPanelCloseButton, DiffPanelToolbar } from "./DiffPanelToolbar";
+import { DiffTruncationWarning } from "./DiffTruncationWarning";
+import { DiffWordWrapButton, DiffWordWrapMenuItem } from "./DiffWordWrapControls";
 import { ReviewFileTreePanel } from "./ReviewFileTreePanel";
 import { ComposerPickerMenuPopup } from "./chat/ComposerPickerMenuPopup";
 import { closestThroughShadow } from "./chat/chatSelectionActions";
 import { TranscriptSelectionAction } from "./chat/TranscriptSelectionAction";
 import { useCodeSelectionAction } from "./chat/useCodeSelectionAction";
+import { useProjectFileChangeSubscription } from "../hooks/useProjectFileChangeSubscription";
 import {
   createDiffPanelRepoLiveRefreshSelector,
   createDiffPanelThreadCatalogSelector,
@@ -78,6 +113,7 @@ import {
   type DiffPanelThreadCatalog,
 } from "./diffPanelSelectors";
 import { DiffPanelLoadingState, DiffPanelShell, type DiffPanelMode } from "./DiffPanelShell";
+import { TOOLBAR_ICON_BUTTON_TONE_CLASS_NAME } from "./ui/button-group";
 import { IconButton } from "./ui/icon-button";
 import {
   Menu,
@@ -89,49 +125,51 @@ import {
   MenuRadioItem,
   MenuTrigger,
 } from "./ui/menu";
-import { REPO_DIFF_SCOPE_LABELS } from "../repoDiffScopeStore";
+import { REPO_DIFF_SCOPE_LABELS, resolveRepoDiffScopeLabel } from "../repoDiffScopeStore";
 import { PanelStateMessage } from "./chat/PanelStateMessage";
+import { CountBadge } from "./ui/count-badge";
 import { type SplitViewPanePanelState } from "../splitViewStore";
 import { formatShortTimestamp } from "../timestampFormat";
 import type { TurnDiffSummary } from "../types";
+import { useTranslation } from "~/i18n";
 
 const EDITOR_DIFF_OPTIONS_MENU_ICON_CLASS_NAME = "size-3.5 shrink-0 text-muted-foreground";
-
-function EditorDiffOptionsCountBadge(props: { count: number | undefined }) {
-  if (typeof props.count !== "number" || props.count <= 0) {
-    return null;
-  }
-  return (
-    <span className="ml-auto rounded-full bg-muted px-1.5 text-[10px] font-medium text-muted-foreground tabular-nums">
-      {props.count}
-    </span>
-  );
-}
+const EMPTY_KEYBINDINGS: ResolvedKeybindingsConfig = [];
+const EMPTY_TURN_DIFF_SUMMARIES: TurnDiffSummary[] = [];
 
 function EditorDiffOptionsMenu(props: {
   scopePickerValue: string | null;
   scopeFileCounts: Partial<Record<RepoDiffScope, number>>;
+  activeCwd: string | null;
+  compareRef: string | null;
+  scopeIsRef: boolean;
   selectedTurnId: TurnId | null;
   orderedTurnDiffSummaries: ReadonlyArray<TurnDiffSummary>;
   inferredCheckpointTurnCountByTurnId: Record<string, number>;
   timestampFormat: TimestampFormat;
   renderableFiles: ReadonlyArray<FileDiffMetadata>;
   diffWordWrap: boolean;
+  diffWordWrapShortcutLabel: string | null;
   diffIgnoreWhitespace: boolean;
   diffCopyText: string | null;
-  isDiffCopied: boolean;
+  diffCopyLabel: string;
   allFilesCollapsed: boolean;
+  changeMarkersEnabled: boolean;
   diffRenderMode: DiffRenderMode;
-  onSelectRepoScope: (scope: RepoDiffScope) => void;
+  onSelectRepoScope: (scope: DiffPanelRepoScopeOption) => void;
+  onSelectCompareRef: (ref: string) => void;
   onSelectAllTurns: () => void;
   onSelectLastTurn: () => void;
   onSelectTurn: (turnId: TurnId | null) => void;
   onDiffRenderModeChange: (mode: DiffRenderMode) => void;
   onDiffWordWrapChange: (enabled: boolean) => void;
   onDiffIgnoreWhitespaceChange: (enabled: boolean) => void;
+  onChangeMarkersEnabledChange: (enabled: boolean) => void;
   onCopyDiff: () => void;
   onToggleCollapseAll: () => void;
 }) {
+  const { t, formatLocale } = useTranslation();
+
   const [optionsOpen, setOptionsOpen] = useState(false);
 
   return (
@@ -141,9 +179,10 @@ function EditorDiffOptionsMenu(props: {
           <IconButton
             variant="ghost"
             size="icon-xs"
-            className="text-muted-foreground hover:text-foreground"
-            label="Diff options"
-            title="Diff options"
+            shape="capsule"
+            className={TOOLBAR_ICON_BUTTON_TONE_CLASS_NAME}
+            label={t("common:diffOptions")}
+            title={t("common:diffOptions")}
             onClick={() => {
               setOptionsOpen(true);
             }}
@@ -162,7 +201,7 @@ function EditorDiffOptionsMenu(props: {
       />
       <ComposerPickerMenuPopup align="end" side="bottom" sideOffset={6} className="w-64 min-w-64">
         <MenuGroup>
-          <MenuGroupLabel>Source</MenuGroupLabel>
+          <MenuGroupLabel>{t("common:workspaceFilePreviewHeader_source")}</MenuGroupLabel>
           <MenuRadioGroup
             value={props.scopePickerValue ?? ""}
             onValueChange={(value) => {
@@ -174,34 +213,40 @@ function EditorDiffOptionsMenu(props: {
                 props.onSelectLastTurn();
                 return;
               }
-              if (
-                value === "workingTree" ||
-                value === "unstaged" ||
-                value === "staged" ||
-                value === "branch"
-              ) {
+              if (isDiffPanelRepoScopeOption(value)) {
                 props.onSelectRepoScope(value);
               }
             }}
           >
             {DIFF_PANEL_PICKER_SCOPE_OPTIONS.map((scope) => (
               <MenuRadioItem key={scope} value={scope}>
-                <span className="min-w-0 flex-1 truncate">{REPO_DIFF_SCOPE_LABELS[scope]}</span>
-                <EditorDiffOptionsCountBadge count={props.scopeFileCounts[scope]} />
+                <span className="min-w-0 flex-1 truncate">
+                  {localizeDiffScopeLabel(REPO_DIFF_SCOPE_LABELS[scope])}
+                </span>
+                <CountBadge count={props.scopeFileCounts[scope]} className="ml-auto" />
               </MenuRadioItem>
             ))}
             <MenuRadioItem value="allTurns">
-              <span className="min-w-0 flex-1 truncate">All turns</span>
+              <span className="min-w-0 flex-1 truncate">{t("common:diff_allTurns")}</span>
             </MenuRadioItem>
             <MenuRadioItem value="lastTurn">
-              <span className="min-w-0 flex-1 truncate">Last turn</span>
+              <span className="min-w-0 flex-1 truncate">{t("common:diff_lastTurn")}</span>
             </MenuRadioItem>
           </MenuRadioGroup>
         </MenuGroup>
 
+        <DiffPanelCompareRefMenuSection
+          cwd={props.activeCwd}
+          open={optionsOpen}
+          compareRef={props.compareRef}
+          scopeIsRef={props.scopeIsRef}
+          iconClassName={EDITOR_DIFF_OPTIONS_MENU_ICON_CLASS_NAME}
+          onSelectCompareRef={props.onSelectCompareRef}
+        />
+
         {props.orderedTurnDiffSummaries.length > 0 ? (
           <MenuGroup>
-            <MenuGroupLabel>Turns</MenuGroupLabel>
+            <MenuGroupLabel>{t("common:diff_turns")}</MenuGroupLabel>
             <MenuRadioGroup
               value={props.selectedTurnId ?? "all-turns"}
               onValueChange={(value) => {
@@ -209,7 +254,7 @@ function EditorDiffOptionsMenu(props: {
               }}
             >
               <MenuRadioItem value="all-turns">
-                <span className="min-w-0 flex-1 truncate">All turns</span>
+                <span className="min-w-0 flex-1 truncate">{t("common:diff_allTurns")}</span>
               </MenuRadioItem>
               {props.orderedTurnDiffSummaries.map((summary) => {
                 const turnNumber =
@@ -218,9 +263,15 @@ function EditorDiffOptionsMenu(props: {
                   "?";
                 return (
                   <MenuRadioItem key={summary.turnId} value={summary.turnId}>
-                    <span className="min-w-0 flex-1 truncate">Turn {turnNumber}</span>
-                    <span className="shrink-0 text-[10px] text-muted-foreground tabular-nums">
-                      {formatShortTimestamp(summary.completedAt, props.timestampFormat)}
+                    <span className="min-w-0 flex-1 truncate">
+                      {t("common:diff_turn")} {turnNumber}
+                    </span>
+                    <span className="shrink-0 text-ui-xs text-muted-foreground tabular-nums">
+                      {formatShortTimestamp(
+                        summary.completedAt,
+                        props.timestampFormat,
+                        formatLocale,
+                      )}
                     </span>
                   </MenuRadioItem>
                 );
@@ -230,7 +281,7 @@ function EditorDiffOptionsMenu(props: {
         ) : null}
 
         <MenuGroup>
-          <MenuGroupLabel>View</MenuGroupLabel>
+          <MenuGroupLabel>{t("common:diff_view")}</MenuGroupLabel>
           <MenuRadioGroup
             value={props.diffRenderMode}
             onValueChange={(value) => {
@@ -241,11 +292,11 @@ function EditorDiffOptionsMenu(props: {
           >
             <MenuRadioItem value="stacked">
               <Rows3Icon className={EDITOR_DIFF_OPTIONS_MENU_ICON_CLASS_NAME} />
-              <span>Stacked diff</span>
+              <span>{t("common:stackedDiff")}</span>
             </MenuRadioItem>
             <MenuRadioItem value="split">
               <Columns2Icon className={EDITOR_DIFF_OPTIONS_MENU_ICON_CLASS_NAME} />
-              <span>Split diff</span>
+              <span>{t("common:splitDiff")}</span>
             </MenuRadioItem>
           </MenuRadioGroup>
           <MenuCheckboxItem
@@ -255,16 +306,21 @@ function EditorDiffOptionsMenu(props: {
               props.onDiffIgnoreWhitespaceChange(checked === true);
             }}
           >
-            Ignore whitespace-only changes
+            {t("common:ignoreWhitespaceOnlyChanges")}
           </MenuCheckboxItem>
+          <DiffWordWrapMenuItem
+            enabled={props.diffWordWrap}
+            shortcutLabel={props.diffWordWrapShortcutLabel}
+            onChange={props.onDiffWordWrapChange}
+          />
           <MenuCheckboxItem
-            checked={props.diffWordWrap}
+            checked={props.changeMarkersEnabled}
             variant="switch"
             onCheckedChange={(checked) => {
-              props.onDiffWordWrapChange(checked === true);
+              props.onChangeMarkersEnabledChange(checked === true);
             }}
           >
-            Wrap long lines
+            {t("common:changeMarkers")}
           </MenuCheckboxItem>
           {props.diffCopyText ? (
             <MenuItem
@@ -273,7 +329,7 @@ function EditorDiffOptionsMenu(props: {
               }}
             >
               <CopyIcon className={EDITOR_DIFF_OPTIONS_MENU_ICON_CLASS_NAME} />
-              <span>{props.isDiffCopied ? "Copied diff" : "Copy diff"}</span>
+              <span>{props.diffCopyLabel}</span>
             </MenuItem>
           ) : null}
           {props.renderableFiles.length > 0 ? (
@@ -283,7 +339,11 @@ function EditorDiffOptionsMenu(props: {
               }}
             >
               <FolderIcon className={EDITOR_DIFF_OPTIONS_MENU_ICON_CLASS_NAME} />
-              <span>{props.allFilesCollapsed ? "Expand all files" : "Collapse all files"}</span>
+              <span>
+                {props.allFilesCollapsed
+                  ? t("common:diff_expandAllFiles")
+                  : t("common:diff_collapseAllFiles")}
+              </span>
             </MenuItem>
           ) : null}
         </MenuGroup>
@@ -295,6 +355,9 @@ function EditorDiffOptionsMenu(props: {
 function EditorDiffControls(props: {
   scopePickerValue: string | null;
   scopeFileCounts: Partial<Record<RepoDiffScope, number>>;
+  activeCwd: string | null;
+  compareRef: string | null;
+  scopeIsRef: boolean;
   selectedTurnId: TurnId | null;
   orderedTurnDiffSummaries: ReadonlyArray<TurnDiffSummary>;
   inferredCheckpointTurnCountByTurnId: Record<string, number>;
@@ -302,43 +365,65 @@ function EditorDiffControls(props: {
   renderableFiles: ReadonlyArray<FileDiffMetadata>;
   diffRenderMode: DiffRenderMode;
   diffWordWrap: boolean;
+  diffWordWrapShortcutLabel: string | null;
   diffIgnoreWhitespace: boolean;
   diffCopyText: string | null;
-  isDiffCopied: boolean;
+  diffCopyLabel: string;
   allFilesCollapsed: boolean;
-  onSelectRepoScope: (scope: RepoDiffScope) => void;
+  changeMarkersEnabled: boolean;
+  changeNavigation: DiffPanelChangeNavigation;
+  onSelectRepoScope: (scope: DiffPanelRepoScopeOption) => void;
+  onSelectCompareRef: (ref: string) => void;
   onSelectAllTurns: () => void;
   onSelectLastTurn: () => void;
   onSelectTurn: (turnId: TurnId | null) => void;
   onDiffRenderModeChange: (mode: DiffRenderMode) => void;
   onDiffWordWrapChange: (enabled: boolean) => void;
   onDiffIgnoreWhitespaceChange: (enabled: boolean) => void;
+  onChangeMarkersEnabledChange: (enabled: boolean) => void;
   onCopyDiff: () => void;
   onToggleCollapseAll: () => void;
 }) {
   return (
     <div className="flex items-center gap-1">
+      <DiffPanelChangeNavigationButtons
+        navigation={props.changeNavigation}
+        className={TOOLBAR_ICON_BUTTON_TONE_CLASS_NAME}
+      />
+      <DiffWordWrapButton
+        enabled={props.diffWordWrap}
+        shortcutLabel={props.diffWordWrapShortcutLabel}
+        onChange={props.onDiffWordWrapChange}
+        className={TOOLBAR_ICON_BUTTON_TONE_CLASS_NAME}
+      />
       <EditorDiffOptionsMenu
         scopePickerValue={props.scopePickerValue}
         scopeFileCounts={props.scopeFileCounts}
+        activeCwd={props.activeCwd}
+        compareRef={props.compareRef}
+        scopeIsRef={props.scopeIsRef}
         selectedTurnId={props.selectedTurnId}
         orderedTurnDiffSummaries={props.orderedTurnDiffSummaries}
         inferredCheckpointTurnCountByTurnId={props.inferredCheckpointTurnCountByTurnId}
         timestampFormat={props.timestampFormat}
         renderableFiles={props.renderableFiles}
         diffWordWrap={props.diffWordWrap}
+        diffWordWrapShortcutLabel={props.diffWordWrapShortcutLabel}
         diffIgnoreWhitespace={props.diffIgnoreWhitespace}
         diffCopyText={props.diffCopyText}
-        isDiffCopied={props.isDiffCopied}
+        diffCopyLabel={props.diffCopyLabel}
         allFilesCollapsed={props.allFilesCollapsed}
+        changeMarkersEnabled={props.changeMarkersEnabled}
         diffRenderMode={props.diffRenderMode}
         onSelectRepoScope={props.onSelectRepoScope}
+        onSelectCompareRef={props.onSelectCompareRef}
         onSelectAllTurns={props.onSelectAllTurns}
         onSelectLastTurn={props.onSelectLastTurn}
         onSelectTurn={props.onSelectTurn}
         onDiffRenderModeChange={props.onDiffRenderModeChange}
         onDiffWordWrapChange={props.onDiffWordWrapChange}
         onDiffIgnoreWhitespaceChange={props.onDiffIgnoreWhitespaceChange}
+        onChangeMarkersEnabledChange={props.onChangeMarkersEnabledChange}
         onCopyDiff={props.onCopyDiff}
         onToggleCollapseAll={props.onToggleCollapseAll}
       />
@@ -355,11 +440,12 @@ interface DiffPanelProps {
   ) => void;
   onClosePanel?: () => void;
   liveRefreshEnabled?: boolean;
-  /** When false, skip git/diff fetches (e.g. right dock collapsed or pane hidden). */
   queriesEnabled?: boolean;
   hideHeader?: boolean;
   onRenderableFilesChange?: (files: ReadonlyArray<FileDiffMetadata>, isLoading: boolean) => void;
   onEditorDiffOptionsChange?: (control: ReactNode | null) => void;
+  onVisibleFileChange?: (filePath: string | null) => void;
+  onEditFile?: (request: DiffFileEditRequest) => void;
 }
 
 export { DiffWorkerPoolProvider } from "./DiffWorkerPoolProvider";
@@ -375,29 +461,47 @@ export default function DiffPanel({
   hideHeader: hideHeaderProp,
   onRenderableFilesChange,
   onEditorDiffOptionsChange,
+  onVisibleFileChange,
+  onEditFile,
 }: DiffPanelProps) {
+  const { t } = useTranslation();
+
+  const queryClient = useQueryClient();
   const mode = modeProp ?? "inline";
   const liveRefreshEnabled = liveRefreshEnabledProp ?? true;
   const queriesEnabled = queriesEnabledProp ?? true;
   const hideHeader = hideHeaderProp ?? false;
   const navigate = useNavigate();
   const { resolvedTheme } = useTheme();
-  const { settings } = useAppSettings();
-  const [diffRenderMode, setDiffRenderMode] = useState<DiffRenderMode>("split");
-  const [diffWordWrap, setDiffWordWrap] = useState(settings.diffWordWrap);
+  const { settings, updateSettings } = useAppSettings();
+  const newChatDefault = useNewChatDefault(settings);
+  const [defaultDiffRenderMode, setDefaultDiffRenderMode] = useLocalStorage(
+    DIFF_RENDER_MODE_STORAGE_KEY,
+    DEFAULT_DIFF_RENDER_MODE,
+    DiffRenderModeSchema,
+  );
+  // Word wrap is one persisted preference shared by every diff surface, like
+  // VS Code's editor.wordWrap: the toolbar button, the options menu, ⌥Z and
+  // Settings all read and write it.
+  const diffWordWrap = settings.diffWordWrap;
+  const setDiffWordWrap = useCallback(
+    (enabled: boolean) => updateSettings({ diffWordWrap: enabled }),
+    [updateSettings],
+  );
+  const toggleDiffWordWrap = useCallback(
+    () => setDiffWordWrap(!diffWordWrap),
+    [diffWordWrap, setDiffWordWrap],
+  );
   const [diffIgnoreWhitespace, setDiffIgnoreWhitespace] = useState(true);
+  const [changeMarkersEnabled, setChangeMarkersEnabled] = useState(true);
   const [scopePickerOpen, setScopePickerOpen] = useState(false);
   const handleScopePickerOpenChange = useCallback((open: boolean) => {
     setScopePickerOpen((previous) => (previous === open ? previous : open));
   }, []);
-  const repoDiffScope = useRepoDiffScopeStore((store) => store.scope);
   const setRepoDiffScope = useRepoDiffScopeStore((store) => store.setScope);
+  const setRepoDiffCompareRef = useRepoDiffScopeStore((store) => store.setCompareRef);
   const [collapsedFiles, setCollapsedFiles] = useState<Set<string>>(() => new Set());
   const [fileTreeOpen, setFileTreeOpen] = useState(false);
-  // Lazy-mount the review file tree on first open so a closed diff panel never
-  // pays to filter/build/render the side tree (the common case). Keep it mounted
-  // afterward so the open/close animation plays and the filter + expand state
-  // persist across toggles.
   const [fileTreeMounted, setFileTreeMounted] = useState(false);
   const toggleFileTree = useCallback(() => {
     setFileTreeOpen((previous) => !previous);
@@ -408,9 +512,7 @@ export default function DiffPanel({
   }, []);
   const patchViewportRef = useRef<HTMLDivElement>(null);
   const diffSelectAllArmedRef = useRef(false);
-  // Cmd/Ctrl+A keydown targets document.activeElement; clicks on non-focusable diff
-  // chrome leave focus outside the viewport. Remember the last pointer hit so a
-  // subsequent select-all still counts as "inside the diff".
+  // Cmd/Ctrl+A targets document.activeElement and clicks on non-focusable chrome leave focus outside, so remember the last pointer hit.
   const lastPointerInDiffViewportRef = useRef(false);
   const previousDiffOpenRef = useRef(false);
   const routeThreadId = useParams({
@@ -436,6 +538,17 @@ export default function DiffPanel({
     [diffQueriesEnabled, scopePickerOpen],
   );
   const activeThreadId = controlledThreadId ?? routeThreadId;
+  const diffRenderMode = useDiffRenderModeStore((store) =>
+    store.getModeForThread(activeThreadId, defaultDiffRenderMode),
+  );
+  const setModeForThread = useDiffRenderModeStore((store) => store.setModeForThread);
+  const setDiffRenderMode = useCallback(
+    (nextMode: DiffRenderMode) => {
+      if (activeThreadId) setModeForThread(activeThreadId, nextMode);
+      else setDefaultDiffRenderMode(nextMode);
+    },
+    [activeThreadId, setDefaultDiffRenderMode, setModeForThread],
+  );
   const serverThreadCatalog = useStore(
     useMemo(() => createDiffPanelThreadCatalogSelector(activeThreadId), [activeThreadId]),
   );
@@ -449,7 +562,6 @@ export default function DiffPanel({
   const fallbackDraftProject = useStore(
     useMemo(() => createProjectSelector(fallbackDraftProjectId), [fallbackDraftProjectId]),
   );
-  // Keep draft-backed thread context available before the first server turn exists.
   const activeThreadContext = useMemo((): DiffPanelThreadCatalog | undefined => {
     if (serverThreadCatalog) {
       return serverThreadCatalog;
@@ -458,7 +570,10 @@ export default function DiffPanel({
       threadId: activeThreadId,
       serverThread: undefined,
       draftThread,
-      fallbackModelSelection: fallbackDraftProject?.defaultModelSelection ?? null,
+      fallbackModelSelection: resolveDraftFallbackModelSelection({
+        projectDefault: fallbackDraftProject?.defaultModelSelection,
+        newChatDefault,
+      }),
     });
     return draftBackedThread ? toDiffPanelThreadCatalog(draftBackedThread) : undefined;
   }, [
@@ -466,6 +581,7 @@ export default function DiffPanel({
     draftThread,
     fallbackDraftProject?.defaultModelSelection,
     serverThreadCatalog,
+    newChatDefault,
   ]);
   const activeProjectId = activeThreadContext?.projectId ?? draftThread?.projectId ?? null;
   const activeProject = useStore(
@@ -485,6 +601,9 @@ export default function DiffPanel({
   });
   const diffEnvironmentPending = diffEnvironmentState.pending;
   const activeCwd = diffEnvironmentState.cwd;
+  const { scope: repoDiffScope, compareRef: repoDiffCompareRef } = useRepoDiffScope(
+    activeCwd ?? null,
+  );
   const selectedTurnId = panelState
     ? (panelState.diffTurnId ?? null)
     : (diffSearch.diffTurnId ?? null);
@@ -519,7 +638,7 @@ export default function DiffPanel({
         ? "Failed to check git repository."
         : null;
   const isGitRepo = gitRepoStatus === true;
-  const turnDiffSummaries = activeThreadContext?.turnDiffSummaries ?? [];
+  const turnDiffSummaries = activeThreadContext?.turnDiffSummaries ?? EMPTY_TURN_DIFF_SUMMARIES;
   const inferredCheckpointTurnCountByTurnId = useMemo(
     () => inferCheckpointTurnCountByTurnId(turnDiffSummaries),
     [turnDiffSummaries],
@@ -610,7 +729,10 @@ export default function DiffPanel({
       fromTurnCount: activeCheckpointRange?.fromTurnCount ?? null,
       toTurnCount: activeCheckpointRange?.toTurnCount ?? null,
       ignoreWhitespace: diffIgnoreWhitespace,
-      cacheScope: selectedTurn ? `turn:${selectedTurn.turnId}` : conversationCacheScope,
+      cacheScope: selectedTurn ? resolveTurnDiffCacheScope(selectedTurn) : conversationCacheScope,
+      liveSnapshot:
+        selectedTurn?.status === "missing" &&
+        selectedTurn.checkpointRef?.startsWith("provider-diff:") === true,
       enabled:
         diffQueriesEnabled && isGitRepo && !diffEnvironmentPending && diffViewKind === "turn",
     }),
@@ -633,9 +755,7 @@ export default function DiffPanel({
   const selectedPatch = selectedTurn ? selectedTurnCheckpointDiff : conversationCheckpointDiff;
   const hasResolvedPatch = typeof selectedPatch === "string";
   const hasNoNetChanges = hasResolvedPatch && selectedPatch.trim().length === 0;
-  // The scope picker shows a file count per scope. Counts come from the stats endpoint rather
-  // than four full patches: only the selected scope's patch is ever rendered, so fetching the
-  // other three in full moved megabytes per refresh on a large working tree for four integers.
+  // Counts come from the stats endpoint: fetching three unused full patches moved megabytes per refresh on a large tree.
   const unstagedDiffStatsQuery = useQuery(
     gitWorkingTreeDiffStatsQueryOptions({
       cwd: activeCwd ?? null,
@@ -657,10 +777,19 @@ export default function DiffPanel({
       enabled: scopeCountQueriesEnabled && !diffEnvironmentPending,
     }),
   );
+  const refDiffStatsQuery = useQuery(
+    gitWorkingTreeDiffStatsQueryOptions({
+      cwd: activeCwd ?? null,
+      scope: "ref",
+      compareRef: repoDiffCompareRef,
+      enabled: scopeCountQueriesEnabled && !diffEnvironmentPending,
+    }),
+  );
   const repoDiffQuery = useQuery(
     gitWorkingTreeDiffQueryOptions({
       cwd: activeCwd ?? null,
       scope: repoDiffScope,
+      compareRef: repoDiffCompareRef,
       enabled: diffQueriesEnabled && !diffEnvironmentPending && diffViewKind === "repo",
       refetchInterval: repoDiffLiveRefreshIntervalMs,
     }),
@@ -707,29 +836,55 @@ export default function DiffPanel({
     [diffViewKind, repoDiffScope, selectedTurnId],
   );
   const activeReviewPatch = diffViewKind === "repo" ? repoPatch : selectedPatch;
+  const activeReviewTruncated = diffViewKind === "repo" && repoDiffQuery.data?.truncated === true;
   const activeReviewError = diffViewKind === "repo" ? repoDiffError : checkpointDiffError;
   const activeReviewIsLoading =
     diffViewKind === "repo" ? repoDiffQuery.isLoading : isLoadingCheckpointDiff;
+  const activeDiffIsFetching =
+    diffViewKind === "repo" ? repoDiffQuery.isFetching : activeCheckpointDiffQuery.isFetching;
+  const handleDiffReload = useCallback(() => {
+    void (diffViewKind === "repo" ? repoDiffQuery.refetch() : activeCheckpointDiffQuery.refetch());
+  }, [activeCheckpointDiffQuery, diffViewKind, repoDiffQuery]);
   const activeReviewHasNoChanges = diffViewKind === "repo" ? hasNoRepoChanges : hasNoNetChanges;
   const { copyToClipboard: copyDiffToClipboard, isCopied: isDiffCopied } = useCopyToClipboard();
-  // The parsed patch is structural and theme-agnostic — theming is applied
-  // separately via the themed row key and buildDiffPanelUnsafeCSS (cached per
-  // theme). Keeping `resolvedTheme` out of the parse cache scope and these deps
-  // avoids re-parsing the whole patch on every light/dark toggle.
+  // Keep resolvedTheme out of the parse cache scope and deps to avoid re-parsing the patch on every light/dark toggle.
   const renderablePatch = useMemo(() => getRenderablePatch(activeReviewPatch), [activeReviewPatch]);
-  const diffCopyText = useMemo(() => resolveDiffCopyText(activeReviewPatch), [activeReviewPatch]);
+  const diffCopyText = useMemo(
+    () => resolveDiffCopyText(activeReviewPatch, activeReviewTruncated),
+    [activeReviewPatch, activeReviewTruncated],
+  );
+  const diffCopyLabel = isDiffCopied
+    ? activeReviewTruncated
+      ? t("common:copiedPartialDiff")
+      : t("common:diff_copiedDiff")
+    : activeReviewTruncated
+      ? t("common:copyPartialDiff")
+      : t("common:diff_copyDiff");
   const renderableFiles = useMemo(() => {
     if (!renderablePatch || renderablePatch.kind !== "files") {
       return [];
     }
     return sortFileDiffsByPath(renderablePatch.files);
   }, [renderablePatch]);
+  const watchedRepoFilePath =
+    diffViewKind === "repo" ? resolveWatchedDiffFilePath(selectedFilePath, renderableFiles) : null;
+  const handleWatchedRepoFileChange = useCallback(() => {
+    if (!activeCwd) {
+      return;
+    }
+    void refreshGitAfterFileWrite(queryClient, activeCwd);
+  }, [activeCwd, queryClient]);
+  useProjectFileChangeSubscription({
+    cwd: activeCwd,
+    relativePath: watchedRepoFilePath,
+    enabled: diffQueriesEnabled && liveRefreshEnabled && watchedRepoFilePath !== null,
+    onChange: handleWatchedRepoFileChange,
+  });
   useEffect(() => {
     onRenderableFilesChange?.(renderableFiles, activeReviewIsLoading);
   }, [activeReviewIsLoading, onRenderableFilesChange, renderableFiles]);
 
-  // Virtualized shadow-DOM diffs only mount ~150 rows. Arm on Cmd/Ctrl+A inside
-  // the viewport, then hijack the document `copy` event to write the full raw patch.
+  // Virtualized shadow-DOM diffs mount only ~150 rows; arm on Cmd/Ctrl+A in the viewport and hijack copy to write the full patch.
   useEffect(() => {
     const isEventWithinDiffViewport = (event: Event) => {
       const viewport = patchViewportRef.current;
@@ -809,13 +964,16 @@ export default function DiffPanel({
     const unstagedCount = unstagedDiffStatsQuery.data?.fileCount;
     const stagedCount = stagedDiffStatsQuery.data?.fileCount;
     const branchCount = branchDiffStatsQuery.data?.fileCount;
+    const refCount = refDiffStatsQuery.data?.fileCount;
     if (typeof workingTreeCount === "number") counts.workingTree = workingTreeCount;
     if (typeof unstagedCount === "number") counts.unstaged = unstagedCount;
     if (typeof stagedCount === "number") counts.staged = stagedCount;
     if (typeof branchCount === "number") counts.branch = branchCount;
+    if (typeof refCount === "number") counts.ref = refCount;
     return counts;
   }, [
     branchDiffStatsQuery.data?.fileCount,
+    refDiffStatsQuery.data?.fileCount,
     stagedDiffStatsQuery.data?.fileCount,
     unstagedDiffStatsQuery.data?.fileCount,
     workingTreeDiffStatsQuery.data?.fileCount,
@@ -834,9 +992,7 @@ export default function DiffPanel({
     () => areAllRenderableFilesCollapsed(renderableFiles, collapsedFiles),
     [collapsedFiles, renderableFiles],
   );
-  // Timeout-0 keeps these two sync writes asynchronous (no wasted pre-paint
-  // render), which also keeps this component eligible for React Compiler; the
-  // panel opens behind a 300ms slide, so one tick is invisible.
+  // Timeout-0 keeps these sync writes asynchronous and the component React Compiler eligible; the panel opens behind a 300ms slide.
   useEffect(() => {
     const wasOpen = previousDiffOpenRef.current;
     previousDiffOpenRef.current = diffOpen;
@@ -844,11 +1000,10 @@ export default function DiffPanel({
       return;
     }
     const timeoutId = window.setTimeout(() => {
-      setDiffWordWrap(settings.diffWordWrap);
       setDiffViewKind(resolveInitialDiffViewKind(selectedTurnId));
     }, 0);
     return () => window.clearTimeout(timeoutId);
-  }, [diffOpen, selectedTurnId, settings.diffWordWrap]);
+  }, [diffOpen, selectedTurnId]);
 
   useEffect(() => {
     if (selectedTurnId === null) {
@@ -861,14 +1016,62 @@ export default function DiffPanel({
   }, [selectedTurnId]);
 
   useEffect(() => {
-    if (!selectedFilePath || !patchViewportRef.current) {
+    if (!selectedFilePath) {
       return;
     }
-    const target = Array.from(
-      patchViewportRef.current.querySelectorAll<HTMLElement>("[data-diff-file-path]"),
-    ).find((element) => element.dataset.diffFilePath === selectedFilePath);
-    target?.scrollIntoView({ block: "nearest" });
+    scrollDiffFileIntoView(patchViewportRef.current, selectedFilePath, "nearest");
   }, [selectedFilePath, renderableFiles]);
+
+  const diffFilePaths = useMemo(
+    () => renderableFiles.map((fileDiff) => resolveFileDiffPath(fileDiff)),
+    [renderableFiles],
+  );
+  const visibleFilePath = useVisibleDiffFilePath(patchViewportRef, renderableFiles);
+  const activeFilePath = visibleFilePath ?? selectedFilePath;
+  useEffect(() => {
+    onVisibleFileChange?.(visibleFilePath);
+  }, [onVisibleFileChange, visibleFilePath]);
+  const scrollToDiffFilePath = useCallback((filePath: string) => {
+    scrollDiffFileIntoView(patchViewportRef.current, filePath, "start");
+  }, []);
+  const goToAdjacentChange = useCallback(
+    (direction: DiffChangeNavigationDirection) => {
+      const targetPath = resolveAdjacentDiffFilePath(diffFilePaths, activeFilePath, direction);
+      if (!targetPath) {
+        return;
+      }
+      scrollToDiffFilePath(targetPath);
+    },
+    [activeFilePath, diffFilePaths, scrollToDiffFilePath],
+  );
+  const goToPreviousChange = useCallback(() => {
+    goToAdjacentChange("previous");
+  }, [goToAdjacentChange]);
+  const goToNextChange = useCallback(() => {
+    goToAdjacentChange("next");
+  }, [goToAdjacentChange]);
+  const serverConfigQuery = useQuery(serverConfigQueryOptions());
+  const keybindings = serverConfigQuery.data?.keybindings ?? EMPTY_KEYBINDINGS;
+  useDiffPanelShortcuts({
+    keybindings,
+    enabled: diffQueriesEnabled && diffFilePaths.length > 0,
+    surfaceRef: patchViewportRef,
+    onNavigate: goToAdjacentChange,
+    onToggleWordWrap: toggleDiffWordWrap,
+  });
+  const diffWordWrapShortcutLabel = shortcutLabelForCommand(keybindings, "diff.wordWrap.toggle");
+  const changeNavigation = useMemo(
+    (): DiffPanelChangeNavigation => ({
+      canGoToPrevious:
+        resolveAdjacentDiffFilePath(diffFilePaths, activeFilePath, "previous") !== null,
+      canGoToNext: resolveAdjacentDiffFilePath(diffFilePaths, activeFilePath, "next") !== null,
+      previousShortcutLabel: shortcutLabelForCommand(keybindings, "diff.change.previous"),
+      nextShortcutLabel: shortcutLabelForCommand(keybindings, "diff.change.next"),
+      onGoToPrevious: goToPreviousChange,
+      onGoToNext: goToNextChange,
+    }),
+    [activeFilePath, diffFilePaths, goToNextChange, goToPreviousChange, keybindings],
+  );
 
   const toggleFileCollapsed = useCallback((fileKey: string) => {
     setCollapsedFiles((prev) => {
@@ -879,7 +1082,21 @@ export default function DiffPanel({
     });
   }, []);
 
-  // Per-file header actions that talk to the active thread's composer draft.
+  const openFileInEditor = useMemo(
+    () =>
+      onEditFile
+        ? (filePath: string, options?: { basePath?: string | null }) => {
+            onEditFile({
+              filePath,
+              ...(options?.basePath ? { basePath: options.basePath } : {}),
+              mode: resolveDiffFileEditMode(diffViewKind, repoDiffScope),
+              baseRev: resolveDiffEditBaseRev(repoDiffScope, repoDiffCompareRef),
+            });
+          }
+        : undefined,
+    [diffViewKind, onEditFile, repoDiffCompareRef, repoDiffScope],
+  );
+
   const diffFileChatActions = useMemo(
     () =>
       activeThreadId
@@ -890,14 +1107,39 @@ export default function DiffPanel({
             onAskWhyChanged: (filePath: string) => {
               appendComposerPromptText(activeThreadId, buildWhyChangedPrompt(filePath));
             },
+            ...(openFileInEditor ? { onEditFile: openFileInEditor } : {}),
+          }
+        : undefined,
+    [activeThreadId, openFileInEditor],
+  );
+
+  const [blameTarget, setBlameTarget] = useState<DiffLineBlameTarget | null>(null);
+  const showLineBlame = useCallback((target: DiffLineBlameTarget) => {
+    setBlameTarget(target);
+  }, []);
+  const closeLineBlame = useCallback(() => {
+    setBlameTarget(null);
+  }, []);
+  // Blame reads the working tree or HEAD, so offer it only where line numbers describe those trees (not turn checkpoints or index scopes).
+  const blameEnabled =
+    diffViewKind === "repo" && repoDiffScope !== "staged" && repoDiffScope !== "unstaged";
+  if (!blameEnabled && blameTarget !== null) {
+    setBlameTarget(null);
+  }
+  const referenceBlameLineInChat = useMemo(
+    () =>
+      activeThreadId
+        ? (target: DiffLineBlameTarget) => {
+            appendChatFileReference(activeThreadId, {
+              path: target.filePath,
+              startLine: target.line,
+            });
           }
         : undefined,
     [activeThreadId],
   );
 
-  // Highlight diff code -> floating "Add to chat" -> mention + quoted snippet.
-  // The diff body renders inside the @pierre/diffs shadow root, so selection
-  // ancestors are resolved through shadow boundaries.
+  // The diff renders inside the @pierre/diffs shadow root, so selection ancestors are resolved through shadow boundaries.
   const readDiffSelection = useCallback((container: HTMLElement) => {
     const selection = window.getSelection();
     if (!selection || selection.rangeCount === 0 || selection.isCollapsed) {
@@ -909,12 +1151,9 @@ export default function DiffPanel({
       return null;
     }
     const filePath = anchorRow.getAttribute("data-diff-file-path") ?? "";
-    const text = selection
-      .toString()
-      .replace(/\r\n/g, "\n")
-      .replace(/^\n+|\n+$/g, "")
-      .trim();
-    if (filePath.length === 0 || text.length === 0) {
+    // Read text from the selection, not its range: ranges are retargeted at the shadow host, so range.toString() is empty.
+    const text = normalizeSelectionSnippet(selection.toString());
+    if (filePath.length === 0 || text === null) {
       return null;
     }
     return { filePath, text };
@@ -988,7 +1227,7 @@ export default function DiffPanel({
     [updateDiffSelection],
   );
   const selectRepoScope = useCallback(
-    (scope: typeof repoDiffScope) => {
+    (scope: DiffPanelRepoScopeOption) => {
       setDiffViewKind("repo");
       setRepoDiffScope(scope);
       if (selectedTurnId !== null) {
@@ -996,6 +1235,21 @@ export default function DiffPanel({
       }
     },
     [selectedTurnId, setRepoDiffScope, updateDiffSelection],
+  );
+  const selectCompareRef = useCallback(
+    (ref: string) => {
+      const trimmed = ref.trim();
+      if (trimmed.length === 0 || !activeCwd) {
+        return;
+      }
+      setDiffViewKind("repo");
+      setRepoDiffCompareRef(activeCwd, trimmed);
+      setRepoDiffScope("ref");
+      if (selectedTurnId !== null) {
+        updateDiffSelection({ turnId: null, filePath: null });
+      }
+    },
+    [activeCwd, selectedTurnId, setRepoDiffCompareRef, setRepoDiffScope, updateDiffSelection],
   );
   const selectAllTurns = useCallback(() => {
     setTurnScopeIntent("all");
@@ -1040,8 +1294,9 @@ export default function DiffPanel({
         viewSource,
         latestTurnId,
         turnScopeIntent,
+        compareRef: repoDiffCompareRef,
       }),
-    [latestTurnId, turnScopeIntent, viewSource],
+    [latestTurnId, repoDiffCompareRef, turnScopeIntent, viewSource],
   );
   const editorDiffOptionsControl = useMemo(
     () =>
@@ -1049,6 +1304,9 @@ export default function DiffPanel({
         <EditorDiffControls
           scopePickerValue={scopePickerValue}
           scopeFileCounts={scopeFileCounts}
+          activeCwd={activeCwd}
+          compareRef={repoDiffCompareRef}
+          scopeIsRef={viewSource.kind === "repo" && viewSource.scope === "ref"}
           selectedTurnId={selectedTurnId}
           orderedTurnDiffSummaries={orderedTurnDiffSummaries}
           inferredCheckpointTurnCountByTurnId={inferredCheckpointTurnCountByTurnId}
@@ -1056,42 +1314,56 @@ export default function DiffPanel({
           renderableFiles={renderableFiles}
           diffRenderMode={diffRenderMode}
           diffWordWrap={diffWordWrap}
+          diffWordWrapShortcutLabel={diffWordWrapShortcutLabel}
           diffIgnoreWhitespace={diffIgnoreWhitespace}
           diffCopyText={diffCopyText}
-          isDiffCopied={isDiffCopied}
+          diffCopyLabel={diffCopyLabel}
           allFilesCollapsed={allFilesCollapsed}
+          changeMarkersEnabled={changeMarkersEnabled}
+          changeNavigation={changeNavigation}
           onSelectRepoScope={selectRepoScope}
+          onSelectCompareRef={selectCompareRef}
           onSelectAllTurns={selectAllTurns}
           onSelectLastTurn={selectLastTurn}
           onSelectTurn={selectTurn}
           onDiffRenderModeChange={setDiffRenderMode}
           onDiffWordWrapChange={setDiffWordWrap}
           onDiffIgnoreWhitespaceChange={setDiffIgnoreWhitespace}
+          onChangeMarkersEnabledChange={setChangeMarkersEnabled}
           onCopyDiff={copyDiff}
           onToggleCollapseAll={toggleCollapseAll}
         />
       ) : null,
     [
+      activeCwd,
       allFilesCollapsed,
+      changeMarkersEnabled,
+      changeNavigation,
       copyDiff,
       diffCopyText,
+      diffCopyLabel,
       diffIgnoreWhitespace,
       diffRenderMode,
       diffWordWrap,
+      diffWordWrapShortcutLabel,
       hideHeader,
       inferredCheckpointTurnCountByTurnId,
-      isDiffCopied,
       orderedTurnDiffSummaries,
       renderableFiles,
+      repoDiffCompareRef,
       scopeFileCounts,
       scopePickerValue,
       selectAllTurns,
+      selectCompareRef,
       selectLastTurn,
       selectRepoScope,
       selectTurn,
       selectedTurnId,
+      setDiffRenderMode,
+      setDiffWordWrap,
       settings.timestampFormat,
       toggleCollapseAll,
+      viewSource,
     ],
   );
   useEffect(() => {
@@ -1108,14 +1380,13 @@ export default function DiffPanel({
     () =>
       hideHeader ? null : showDiffToolbar ? (
         <DiffPanelToolbar
-          // Remount per thread so per-thread view state (e.g. the expanded
-          // turn-list page size) does not leak across thread navigations.
           key={activeThreadId ?? "no-thread"}
           activeCwd={activeCwd}
           activeThreadId={activeThreadId}
           viewSource={viewSource}
           turnScopeIntent={turnScopeIntent}
           scopeFileCounts={scopeFileCounts}
+          compareRef={repoDiffCompareRef}
           activeStats={
             activePatchStat
               ? {
@@ -1129,16 +1400,21 @@ export default function DiffPanel({
           selectedTurnId={selectedTurnId}
           timestampFormat={settings.timestampFormat}
           renderableFiles={renderableFiles}
-          selectedFilePath={selectedFilePath}
+          selectedFilePath={activeFilePath}
           fileTreeOpen={fileTreeOpen}
           resolvedTheme={resolvedTheme}
           diffRenderMode={diffRenderMode}
           diffWordWrap={diffWordWrap}
+          diffWordWrapShortcutLabel={diffWordWrapShortcutLabel}
           diffIgnoreWhitespace={diffIgnoreWhitespace}
           diffCopyText={diffCopyText}
-          isDiffCopied={isDiffCopied}
+          diffCopyLabel={diffCopyLabel}
+          reloading={activeDiffIsFetching}
           allFilesCollapsed={allFilesCollapsed}
+          changeMarkersEnabled={changeMarkersEnabled}
+          changeNavigation={changeNavigation}
           onSelectRepoScope={selectRepoScope}
+          onSelectCompareRef={selectCompareRef}
           onSelectAllTurns={selectAllTurns}
           onSelectLastTurn={selectLastTurn}
           onSelectTurn={selectTurn}
@@ -1147,7 +1423,9 @@ export default function DiffPanel({
           onDiffRenderModeChange={setDiffRenderMode}
           onDiffWordWrapChange={setDiffWordWrap}
           onDiffIgnoreWhitespaceChange={setDiffIgnoreWhitespace}
+          onChangeMarkersEnabledChange={setChangeMarkersEnabled}
           onCopyDiff={copyDiff}
+          onReload={handleDiffReload}
           onToggleCollapseAll={toggleCollapseAll}
           scopePickerOpen={scopePickerOpen}
           onScopePickerOpenChange={handleScopePickerOpenChange}
@@ -1155,48 +1433,46 @@ export default function DiffPanel({
         />
       ) : onClosePanel ? (
         <div className="flex h-full w-full items-center justify-end px-3 [-webkit-app-region:no-drag]">
-          <IconButton
-            variant="chrome"
-            size="icon-xs"
-            label="Close file view"
-            className={DOCK_HEADER_ICON_BUTTON_CLASS}
-            onClick={(event) => {
-              event.stopPropagation();
-              onClosePanel();
-            }}
-          >
-            <XIcon className="size-3.5" />
-          </IconButton>
+          <DiffPanelCloseButton onClose={onClosePanel} />
         </div>
       ) : null,
     [
       activeCwd,
+      activeDiffIsFetching,
       activePatchStat,
       activeThreadId,
       allFilesCollapsed,
+      changeMarkersEnabled,
+      changeNavigation,
       copyDiff,
       diffCopyText,
+      diffCopyLabel,
       diffIgnoreWhitespace,
       diffRenderMode,
       diffWordWrap,
+      diffWordWrapShortcutLabel,
       fileTreeOpen,
       hideHeader,
       inferredCheckpointTurnCountByTurnId,
-      isDiffCopied,
       handleScopePickerOpenChange,
+      handleDiffReload,
       onClosePanel,
       orderedTurnDiffSummaries,
+      repoDiffCompareRef,
       scopePickerOpen,
       renderableFiles,
       resolvedTheme,
       scopeFileCounts,
       selectAllTurns,
+      selectCompareRef,
       selectFile,
       selectLastTurn,
       selectRepoScope,
       selectTurn,
-      selectedFilePath,
+      activeFilePath,
       selectedTurnId,
+      setDiffRenderMode,
+      setDiffWordWrap,
       settings.timestampFormat,
       showDiffToolbar,
       toggleCollapseAll,
@@ -1210,30 +1486,31 @@ export default function DiffPanel({
     <DiffPanelShell mode={mode} header={shellHeader}>
       {!activeThreadContext ? (
         <PanelStateMessage density="compact" fill="flex">
-          Select a thread to inspect turn diffs.
+          {t("common:selectAThreadToInspectTurnDiffs")}
         </PanelStateMessage>
       ) : gitRepoStatus === false ? (
         <PanelStateMessage density="compact" fill="flex">
-          Turn diffs are unavailable because this project is not a git repository.
+          {t("common:turnDiffsAreUnavailableBecauseThisProjectIsNot")}
         </PanelStateMessage>
       ) : gitRepoStatusError ? (
         <PanelStateMessage density="compact" fill="flex">
           {gitRepoStatusError}
         </PanelStateMessage>
       ) : gitRepoStatus === undefined && diffQueriesEnabled && activeCwd ? (
-        <DiffPanelLoadingState label="Checking git repository..." />
+        <DiffPanelLoadingState label={t("common:diff_checkingGitRepo")} />
       ) : diffEnvironmentPending ? (
         <PanelStateMessage density="compact" fill="flex">
-          This chat environment is still being prepared. Diffs will be available once the worktree
-          is ready.
+          {t("common:thisChatEnvironmentIsStillBeingPreparedDiffsWill")}
         </PanelStateMessage>
       ) : (
         <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
           <div
             ref={patchViewportRef}
-            className="diff-panel-viewport flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+            role="presentation"
+            className="diff-panel-viewport relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
             onMouseUp={diffSelectionAction.onContainerMouseUp}
           >
+            {activeReviewTruncated ? <DiffTruncationWarning className="m-2 mb-0" /> : null}
             <DiffPanelPatchViewport
               renderablePatch={renderablePatch}
               renderableFiles={renderableFiles}
@@ -1244,14 +1521,22 @@ export default function DiffPanel({
               collapsedFiles={collapsedFiles}
               onToggleFileCollapsed={toggleFileCollapsed}
               chatActions={diffFileChatActions}
+              onBlameLine={blameEnabled ? showLineBlame : undefined}
               isLoading={activeReviewIsLoading}
               hasNoChanges={activeReviewHasNoChanges}
               error={activeReviewError}
+              refreshStatus={diffViewKind === "turn" ? checkpointDiffDisplay.refreshStatus : null}
               viewKind={diffViewKind}
               loadingLabel={
-                diffViewKind === "repo"
-                  ? `Loading ${REPO_DIFF_SCOPE_LABELS[repoDiffScope].toLowerCase()} diff...`
-                  : "Loading checkpoint diff..."
+                diffViewKind !== "repo"
+                  ? t("common:diff_loadingCheckpointDiff")
+                  : repoDiffScope === "ref"
+                    ? t("common:loadingDiff", {
+                        value0: resolveRepoDiffScopeLabel(repoDiffScope, repoDiffCompareRef),
+                      })
+                    : t("common:loadingDiff2", {
+                        value0: REPO_DIFF_SCOPE_LABELS[repoDiffScope].toLowerCase(),
+                      })
               }
               emptyLabel={
                 diffViewKind === "repo"
@@ -1262,6 +1547,23 @@ export default function DiffPanel({
               }
               unavailableLabel="No repo diff is available right now."
             />
+            {changeMarkersEnabled ? (
+              <DiffPanelChangeMarkers
+                viewportRef={patchViewportRef}
+                renderableFiles={renderableFiles}
+                onSelectFilePath={scrollToDiffFilePath}
+              />
+            ) : null}
+            {blameTarget ? (
+              <DiffLineBlamePopover
+                target={blameTarget}
+                cwd={activeCwd ?? null}
+                base={resolveDiffEditBaseRev(repoDiffScope, repoDiffCompareRef)}
+                timestampFormat={settings.timestampFormat}
+                onReferenceInChat={referenceBlameLineInChat}
+                onClose={closeLineBlame}
+              />
+            ) : null}
             {diffSelectionAction.pendingAction ? (
               <TranscriptSelectionAction
                 left={diffSelectionAction.pendingAction.left}
@@ -1277,13 +1579,10 @@ export default function DiffPanel({
               aria-hidden={!fileTreeOpen}
               inert={!fileTreeOpen}
             >
-              {/* Empty until first open: the wrapper stays mounted (free) so the
-                  width reveal animates, but the tree only filters/builds once the
-                  user actually opens it. */}
               {fileTreeMounted ? (
                 <ReviewFileTreePanel
                   files={renderableFiles}
-                  selectedFilePath={selectedFilePath}
+                  selectedFilePath={activeFilePath}
                   resolvedTheme={resolvedTheme}
                   isLoading={activeReviewIsLoading}
                   onSelectFile={selectFile}

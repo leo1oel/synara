@@ -1,11 +1,6 @@
-// FILE: useTheme.ts
-// Purpose: Persists the Codex-style theme store and projects the active pack into DOM CSS variables.
-// Layer: Web appearance state hook
-// Exports: useTheme for mode, resolved variant, theme-pack import/export, and active theme metadata.
-
 import { useEffect, useSyncExternalStore } from "react";
-import { isElectron } from "../env";
-import { isMacPlatform } from "../lib/utils";
+import { applyEmbedTheme, readEmbedMode } from "../embedMode";
+import { readDesktopWindowTranslucency } from "../lib/desktopWindowTranslucency";
 import {
   DEFAULT_THEME_STATE,
   type ChromeTheme,
@@ -14,17 +9,22 @@ import {
   type ThemePack,
   type ThemeState,
   type ThemeVariant,
+  type WindowMaterial,
+  type WindowTranslucency,
   areThemePacksEqual,
+  areWindowTranslucenciesEqual,
   buildThemeCssVariables,
   canParseThemeShareString,
   createThemeShareString,
   parseStoredThemeState,
   resetThemeVariant as resetThemeVariantState,
   resolveThemePack,
+  resolveProfileThemeAccent,
   resolveThemeVariant,
   serializeThemeState,
   setThemeCodeThemeId,
   setThemeFonts,
+  setWindowTranslucency as setWindowTranslucencyState,
   updateChromeTheme,
   updateThemePackFromShareString,
 } from "../theme/theme.logic";
@@ -32,19 +32,21 @@ import {
 type ThemeSnapshot = {
   state: ThemeState;
   systemDark: boolean;
+  desktopBlurUnavailable: boolean;
 };
 
 const STORAGE_KEY = "synara:theme";
 const MEDIA_QUERY = "(prefers-color-scheme: dark)";
 
 let listeners: Array<() => void> = [];
-let lastSnapshot: ThemeSnapshot | null = null;
-let lastSnapshotKey = "";
+// Refreshed only when the store changes so getSnapshot is a plain read; parsing localStorage per render was measurable while streaming.
+let currentSnapshot: ThemeSnapshot | null = null;
 let lastDesktopTheme: ThemeMode | null = null;
-
-// ─── Store wiring ─────────────────────────────────────────────────────────
+let lastDesktopWindowMaterial: string | null = null;
+let desktopBlurUnavailable = false;
 
 function emitChange() {
+  refreshSnapshot();
   for (const listener of listeners) {
     listener();
   }
@@ -78,18 +80,28 @@ function writeStoredThemeState(state: ThemeState) {
   localStorage.setItem(STORAGE_KEY, serializeThemeState(state));
 }
 
-function getSnapshot(): ThemeSnapshot {
+function computeSnapshot(): ThemeSnapshot {
   const state = readStoredThemeState();
   const systemDark = state.mode === "system" ? getSystemDark() : false;
-  const snapshotKey = `${serializeThemeState(state)}|${systemDark ? "dark" : "light"}`;
+  return { state, systemDark, desktopBlurUnavailable };
+}
 
-  if (lastSnapshot && lastSnapshotKey === snapshotKey) {
-    return lastSnapshot;
+function refreshSnapshot(): ThemeSnapshot {
+  const next = computeSnapshot();
+  if (
+    currentSnapshot &&
+    currentSnapshot.systemDark === next.systemDark &&
+    currentSnapshot.desktopBlurUnavailable === next.desktopBlurUnavailable &&
+    serializeThemeState(currentSnapshot.state) === serializeThemeState(next.state)
+  ) {
+    return currentSnapshot;
   }
+  currentSnapshot = next;
+  return next;
+}
 
-  lastSnapshotKey = snapshotKey;
-  lastSnapshot = { state, systemDark };
-  return lastSnapshot;
+function getSnapshot(): ThemeSnapshot {
+  return currentSnapshot ?? refreshSnapshot();
 }
 
 function updateStoredThemeState(update: (state: ThemeState) => ThemeState) {
@@ -132,15 +144,12 @@ function subscribe(listener: () => void): () => void {
   };
 }
 
-// ─── DOM projection ───────────────────────────────────────────────────────
-
 function applyThemeState(state: ThemeState, suppressTransitions = false) {
   if (typeof document === "undefined" || typeof window === "undefined") {
     return;
   }
 
   const root = document.documentElement;
-  // Some server-rendered tests stub only the tiny DOM surface they need.
   if (
     typeof root.classList?.toggle !== "function" ||
     typeof root.style?.setProperty !== "function" ||
@@ -155,10 +164,11 @@ function applyThemeState(state: ThemeState, suppressTransitions = false) {
 
   const variant = resolveThemeVariant(state.mode, getSystemDark());
   const activeTheme = resolveThemePack(state, variant);
+  const translucency = state.translucency[variant];
   const cssVariableBuild = buildThemeCssVariables(activeTheme, variant, {
-    electron: isElectron,
-    isMac: isMacPlatform(typeof navigator === "undefined" ? "" : navigator.platform),
+    windowTranslucency: readDesktopWindowTranslucency(),
     systemUiFont: state.systemUiFont,
+    translucency,
   });
 
   root.classList.toggle("dark", variant === "dark");
@@ -166,6 +176,7 @@ function applyThemeState(state: ThemeState, suppressTransitions = false) {
   root.setAttribute("data-theme-mode", state.mode);
   root.setAttribute("data-theme-variant", variant);
   root.setAttribute("data-window-material", cssVariableBuild.material);
+  root.setAttribute("data-window-translucency", cssVariableBuild.translucencyScope);
 
   for (const [name, value] of Object.entries(cssVariableBuild.variables)) {
     if (value.trim().length === 0) {
@@ -174,8 +185,11 @@ function applyThemeState(state: ThemeState, suppressTransitions = false) {
     }
     root.style.setProperty(name, value);
   }
+  const embedMode = readEmbedMode();
+  if (embedMode) applyEmbedTheme(embedMode);
 
   syncDesktopTheme(state.mode);
+  syncDesktopWindowMaterial(cssVariableBuild.material, translucency.blur);
 
   if (suppressTransitions) {
     // Force a reflow so the no-transitions class takes effect before removal.
@@ -205,12 +219,39 @@ function syncDesktopTheme(theme: ThemeMode) {
   });
 }
 
-// Apply immediately on module load to minimize flash before React mounts.
+// Only the macOS desktop implements this; Hyprland's compositor blurs by its own settings, so there is nothing to send.
+function syncDesktopWindowMaterial(cssMaterial: WindowMaterial, blur: number | null) {
+  const setWindowMaterial =
+    readDesktopWindowTranslucency() === "native"
+      ? window.desktopBridge?.setWindowMaterial
+      : undefined;
+  const material: WindowMaterial =
+    cssMaterial === "translucent" && blur !== null ? "translucent" : "opaque";
+  const blurRadius = material === "translucent" && blur !== null ? blur : 0;
+  const key = `${material}:${blurRadius}`;
+  if (!setWindowMaterial || lastDesktopWindowMaterial === key) {
+    return;
+  }
+
+  lastDesktopWindowMaterial = key;
+  void setWindowMaterial({ material, blurRadius }).then(
+    (applied) => {
+      const unavailable = material === "translucent" && !applied;
+      if (lastDesktopWindowMaterial !== key || desktopBlurUnavailable === unavailable) return;
+      desktopBlurUnavailable = unavailable;
+      emitChange();
+    },
+    () => {
+      if (lastDesktopWindowMaterial === key) {
+        lastDesktopWindowMaterial = null;
+      }
+    },
+  );
+}
+
 if (typeof document !== "undefined") {
   applyThemeState(readStoredThemeState());
 }
-
-// ─── Public hook ──────────────────────────────────────────────────────────
 
 function setTheme(nextTheme: ThemeMode) {
   updateStoredThemeState((state) => ({
@@ -242,22 +283,38 @@ function updateThemeFonts(variant: ThemeVariant, patch: Partial<ThemeFonts>) {
   updateStoredThemeState((state) => setThemeFonts(state, variant, patch));
 }
 
+function setWindowTranslucency(variant: ThemeVariant, patch: Partial<WindowTranslucency>) {
+  updateStoredThemeState((state) => setWindowTranslucencyState(state, variant, patch));
+}
+
 function setCodeThemeId(variant: ThemeVariant, codeThemeId: string) {
   updateStoredThemeState((state) => setThemeCodeThemeId(state, variant, codeThemeId));
+}
+
+export function readProfileThemeAccent() {
+  return resolveProfileThemeAccent(readStoredThemeState());
 }
 
 export function useTheme() {
   const snapshot = useSyncExternalStore(subscribe, getSnapshot, () => ({
     state: DEFAULT_THEME_STATE,
     systemDark: false,
+    desktopBlurUnavailable: false,
   }));
   const theme = snapshot.state.mode;
-  const resolvedTheme = resolveThemeVariant(theme, snapshot.systemDark);
+  // Code/diff renderers and sidechat content must agree with the DOM palette
+  // projected by applyEmbedTheme, without changing standalone theme storage.
+  const resolvedTheme = readEmbedMode()?.theme ?? resolveThemeVariant(theme, snapshot.systemDark);
   const activeTheme = resolveThemePack(snapshot.state, resolvedTheme);
   const darkTheme = resolveThemePack(snapshot.state, "dark");
   const lightTheme = resolveThemePack(snapshot.state, "light");
   const defaultActiveTheme = resolveThemePack(DEFAULT_THEME_STATE, resolvedTheme);
-  const isDefaultActiveTheme = areThemePacksEqual(activeTheme, defaultActiveTheme);
+  const isDefaultActiveTheme =
+    areThemePacksEqual(activeTheme, defaultActiveTheme) &&
+    areWindowTranslucenciesEqual(
+      snapshot.state.translucency[resolvedTheme],
+      DEFAULT_THEME_STATE.translucency[resolvedTheme],
+    );
 
   const canImportThemeString = (value: string, variant: ThemeVariant = resolvedTheme) =>
     canParseThemeShareString(value, variant);
@@ -277,9 +334,12 @@ export function useTheme() {
     areThemePacksEqual(
       resolveThemePack(snapshot.state, variant),
       resolveThemePack(DEFAULT_THEME_STATE, variant),
+    ) &&
+    areWindowTranslucenciesEqual(
+      snapshot.state.translucency[variant],
+      DEFAULT_THEME_STATE.translucency[variant],
     );
 
-  // Keep the DOM synced if something bypassed the immediate module-load apply.
   useEffect(() => {
     applyThemeState(snapshot.state);
   }, [snapshot.state]);
@@ -291,6 +351,7 @@ export function useTheme() {
     setSystemUiFont,
     darkTheme,
     defaultActiveTheme,
+    desktopBlurUnavailable: snapshot.desktopBlurUnavailable,
     exportThemeString,
     importThemeString,
     isDefaultActiveTheme,
@@ -302,11 +363,21 @@ export function useTheme() {
     resolvedTheme,
     setCodeThemeId,
     setTheme,
+    setWindowTranslucency,
     theme,
     themeState: snapshot.state,
+    translucency: snapshot.state.translucency,
     updateThemeFonts,
     updateThemePack,
   } as const;
 }
 
-export type { ChromeTheme, ThemeFonts, ThemeMode, ThemePack, ThemeState, ThemeVariant };
+export type {
+  ChromeTheme,
+  ThemeFonts,
+  ThemeMode,
+  ThemePack,
+  ThemeState,
+  ThemeVariant,
+  WindowTranslucency,
+};

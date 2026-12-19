@@ -1,9 +1,5 @@
 import { Schema, SchemaIssue } from "effect";
 
-// ===============================
-// Core Persistence Errors
-// ===============================
-
 export class PersistenceSqlError extends Schema.TaggedErrorClass<PersistenceSqlError>()(
   "PersistenceSqlError",
   {
@@ -62,7 +58,7 @@ export function toPersistenceDecodeError(operation: string) {
 
 export function toPersistenceSqlOrDecodeError(
   sqlOperation: string,
-  decodeOperation: string,
+  decodeOperation = sqlOperation,
 ): (cause: unknown) => PersistenceSqlError | PersistenceDecodeError {
   return (cause) =>
     Schema.isSchemaError(cause)
@@ -79,8 +75,28 @@ export function toPersistenceDecodeCauseError(operation: string) {
     });
 }
 
+/** Reachable only through an interrupted projection rebuild; the fence is unknowable, so name the missing cursors and point at recovery. */
+export class ProjectionStateIncompleteError extends Schema.TaggedErrorClass<ProjectionStateIncompleteError>()(
+  "ProjectionStateIncompleteError",
+  {
+    missingProjectors: Schema.Array(Schema.String),
+    knownProjectors: Schema.Array(Schema.String),
+  },
+) {
+  override get message(): string {
+    return (
+      `Projection state is incomplete: missing cursor rows for ${this.missingProjectors.join(", ")} ` +
+      `(present: ${this.knownProjectors.join(", ") || "none"}). ` +
+      "The snapshot sequence cannot be derived; restart the server so the projection " +
+      "bootstrap can rebuild the missing cursors, or run repair local state."
+    );
+  }
+}
+
 export const isPersistenceError = (u: unknown) =>
-  Schema.is(PersistenceSqlError)(u) || Schema.is(PersistenceDecodeError)(u);
+  Schema.is(PersistenceSqlError)(u) ||
+  Schema.is(PersistenceDecodeError)(u) ||
+  Schema.is(ProjectionStateIncompleteError)(u);
 
 export class MigrationLineageError extends Schema.TaggedErrorClass<MigrationLineageError>()(
   "MigrationLineageError",
@@ -114,10 +130,6 @@ export class MigrationSchemaTooNewError extends Schema.TaggedErrorClass<Migratio
     );
   }
 }
-
-// ===============================
-// Provider Session Repository Errors
-// ===============================
 
 export class ProviderSessionRepositoryValidationError extends Schema.TaggedErrorClass<ProviderSessionRepositoryValidationError>()(
   "ProviderSessionRepositoryValidationError",
@@ -157,10 +169,15 @@ export type OrchestrationCommandReceiptRepositoryError =
 
 export type ProviderSessionRuntimeRepositoryError = PersistenceSqlError | PersistenceDecodeError;
 
-export type ProjectionRepositoryError = PersistenceSqlError | PersistenceDecodeError;
+export type ProjectionRepositoryError =
+  | PersistenceSqlError
+  | PersistenceDecodeError
+  | ProjectionStateIncompleteError;
 
 export type AuthPairingLinkRepositoryError = PersistenceSqlError | PersistenceDecodeError;
 
 export type AuthSessionRepositoryError = PersistenceSqlError | PersistenceDecodeError;
 
 export type AutomationRepositoryError = PersistenceSqlError | PersistenceDecodeError;
+
+export type TodoRepositoryError = PersistenceSqlError | PersistenceDecodeError;

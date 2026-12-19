@@ -1,0 +1,104 @@
+import { PROVIDER_DISPLAY_NAMES, type ModelSelection, type ProviderKind } from "@synara/contracts";
+import { getDefaultModel } from "@synara/shared/model";
+import { createElement, useMemo, useState } from "react";
+
+import { useAppSettings } from "~/appSettings";
+import { ProviderIcon } from "~/components/ProviderIcon";
+import { useProviderModelCatalog } from "~/hooks/useProviderModelCatalog";
+import { useProviderStatusesForLocalConfig } from "~/hooks/useProviderStatusesForLocalConfig";
+import { useTranslation } from "~/i18n";
+import { buildModelSelection } from "~/providerModelOptions";
+
+import { availableMateProviders } from "../editor/newMate.logic";
+import type { MenuEntry } from "../kit/Menu";
+
+const providerName = (provider: ProviderKind) => PROVIDER_DISPLAY_NAMES[provider] ?? provider;
+
+export function engineLabel(selection: ModelSelection): string {
+  return `${providerName(selection.provider)} · ${selection.model}`;
+}
+
+export function useEngineMenu({
+  selection,
+  onChange,
+  withProviderIcons = false,
+}: {
+  readonly selection: ModelSelection;
+  readonly onChange: (next: ModelSelection) => void;
+  readonly withProviderIcons?: boolean;
+}) {
+  const { t } = useTranslation();
+  const { settings } = useAppSettings();
+  const statuses = useProviderStatusesForLocalConfig();
+  const [open, setOpen] = useState(false);
+  const modelHintByProvider = useMemo(
+    () => ({ [selection.provider]: selection.model }),
+    [selection.model, selection.provider],
+  );
+  const catalog = useProviderModelCatalog({
+    selectedProvider: selection.provider,
+    discoveryEnabled: open,
+    modelHintByProvider,
+    prefetchProviders: [selection.provider],
+  });
+  const providers = useMemo(
+    () =>
+      availableMateProviders({
+        statuses,
+        hiddenProviders: settings.hiddenProviders,
+        providerOrder: settings.providerOrder as ProviderKind[],
+        include: selection.provider,
+      }),
+    [selection.provider, settings.hiddenProviders, settings.providerOrder, statuses],
+  );
+  const models = catalog.modelOptionsByProvider[selection.provider] ?? [];
+  const current = models.find((model) => model.slug === selection.model);
+
+  const items: MenuEntry[] = [
+    { section: t("mates:engineSection") },
+    ...providers.map((provider) => ({
+      id: `engine:${provider}`,
+      label: providerName(provider),
+      ...(withProviderIcons
+        ? { glyph: createElement(ProviderIcon, { provider, className: "size-4" }) }
+        : {}),
+      checked: provider === selection.provider,
+      onSelect: () => {
+        if (provider === selection.provider) return;
+        const model =
+          getDefaultModel(provider) ?? catalog.modelOptionsByProvider[provider]?.[0]?.slug;
+        if (!model) return;
+        onChange(buildModelSelection(provider, model));
+      },
+    })),
+    { section: t("mates:modelSection") },
+    ...models.map((model) => ({
+      id: `model:${model.slug}`,
+      label: model.name,
+      checked: model.slug === selection.model,
+      onSelect: () => {
+        if (model.slug === selection.model) return;
+        onChange(
+          buildModelSelection(selection.provider, model.slug, undefined, {
+            instanceId: selection.instanceId ?? null,
+          }),
+        );
+      },
+    })),
+    ...(current || models.length > 0
+      ? []
+      : [
+          {
+            id: `model:${selection.model}`,
+            label: selection.model,
+            checked: true,
+            onSelect: () => undefined,
+          },
+        ]),
+  ];
+  return {
+    items,
+    setOpen,
+    modelName: current?.name ?? selection.model,
+  };
+}

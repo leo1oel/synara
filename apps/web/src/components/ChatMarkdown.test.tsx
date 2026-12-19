@@ -1,7 +1,12 @@
-import { readFileSync } from "node:fs";
-import { MessageId, ThreadMarkerId, type ThreadMarker } from "@synara/contracts";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
+import ChatMarkdown, {
+  getSharedParseCacheSizeForTests,
+  streamingCodeHighlightIntervalMs,
+} from "./ChatMarkdown";
+import { splitStreamingMarkdownBlocks } from "./chat/streamingMarkdownBlocks";
 
 vi.mock("@pierre/diffs", () => ({
   getFiletypeFromFileName: (fileName: string) => (fileName.endsWith(".ts") ? "ts" : "text"),
@@ -17,51 +22,214 @@ vi.mock("../hooks/useTheme", () => ({
   useTheme: () => ({ resolvedTheme: "light" }),
 }));
 
-async function renderMarkdown(
-  text: string,
-  cwd = "C:\\Users\\LENOVO\\synara",
-  markers?: readonly ThreadMarker[],
-) {
-  const { default: ChatMarkdown } = await import("./ChatMarkdown");
+function renderWithQueryClient(ui: ReactElement) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return renderToStaticMarkup(<QueryClientProvider client={client}>{ui}</QueryClientProvider>);
+}
 
-  return renderToStaticMarkup(
-    <ChatMarkdown text={text} cwd={cwd} isStreaming={false} markers={markers} />,
+type MarkdownProps = Partial<React.ComponentProps<typeof ChatMarkdown>>;
+
+function renderMarkdown(text: string, props: MarkdownProps = { cwd: "C:\\Users\\LENOVO\\synara" }) {
+  return renderWithQueryClient(
+    <ChatMarkdown text={text} cwd={undefined} isStreaming={false} {...props} />,
   );
 }
 
-async function renderUserMarkdown(text: string) {
-  const { default: ChatMarkdown } = await import("./ChatMarkdown");
-
-  return renderToStaticMarkup(
-    <ChatMarkdown text={text} cwd={undefined} isStreaming={false} variant="user" />,
-  );
-}
+describe("streamingCodeHighlightIntervalMs", () => {
+  it("keeps the base cadence for small blocks and stretches it with block size", () => {
+    expect(streamingCodeHighlightIntervalMs(0)).toBe(160);
+    expect(streamingCodeHighlightIntervalMs(8_000)).toBe(160);
+    expect(streamingCodeHighlightIntervalMs(44_000)).toBe(580);
+    expect(streamingCodeHighlightIntervalMs(80_000)).toBe(1_000);
+    expect(streamingCodeHighlightIntervalMs(500_000)).toBe(1_000);
+  });
+});
 
 describe("ChatMarkdown", () => {
-  it("uses the theme foreground token for markdown text", async () => {
-    const markup = await renderMarkdown("Theme-aware text");
+  it("gives a block its direction from its dominant script, not its first word", () => {
+    const persian = renderMarkdown(
+      "netkeep وقتی یک rule از نوع `*.github.com` را ارزیابی می‌کند، یک رشته را با نام آن جریان مقایسه می‌کند.",
+      { directionMode: "auto-blocks" },
+    );
 
-    expect(markup).toContain("text-foreground");
-    expect(markup).not.toContain("text-neutral-900");
+    expect(persian).toContain('data-direction-mode="auto-blocks"');
+    expect(persian).toContain('dir="rtl"');
+    expect(persian).toContain('<p dir="rtl">');
+    expect(persian).toContain('<code dir="ltr">*.github.com</code>');
+
+    const english = renderMarkdown("Run `bun run test` before you push.", {
+      directionMode: "auto-blocks",
+    });
+    expect(english).toContain('<p dir="ltr">');
   });
 
-  it("renders inline math with KaTeX", async () => {
-    const markup = await renderMarkdown("Euler wrote $e^{i\\\\pi} + 1 = 0$.");
+  it("keeps Persian and English paragraphs in one message on their own sides", () => {
+    const markup = renderMarkdown(
+      "این پاراگراف فارسی است و باید راست‌چین بماند.\n\nThis paragraph is English and should stay left aligned.",
+      { directionMode: "auto-blocks" },
+    );
 
-    expect(markup).toContain('class="katex"');
-    expect(markup).not.toContain("katex-display");
-    expect(markup).not.toContain("$e^{i\\\\pi} + 1 = 0$");
+    expect(markup).toContain('<p dir="rtl">');
+    expect(markup).toContain('<p dir="ltr">');
   });
 
-  it("renders display math with KaTeX block output", async () => {
-    const markup = await renderMarkdown("$$\n\\\\int_0^1 x^2 \\, dx\n$$");
+  it("keeps Latin-first list items and bold labels inside a Persian message RTL", () => {
+    const markup = renderMarkdown(
+      "- **Stripe، Linear، GitHub:** حالت خالی معمولاً یک جمله و یک دکمه است.\n- **Airbnb و Material Design:** حالت خالی باید کوتاه و عملی باشد.",
+      { directionMode: "auto-blocks" },
+    );
 
-    expect(markup).toContain("katex-display");
-    expect(markup).not.toContain("$$");
+    expect(markup).toContain('<ul dir="rtl">');
+    expect(markup).toContain('<li dir="rtl">');
   });
 
-  it("keeps links and code intact when math is present", async () => {
-    const markup = await renderMarkdown(
+  it("keeps table columns in source order while cells resolve their own direction", () => {
+    const markup = renderMarkdown(
+      "این یک پیام فارسی است.\n\n| بررسی | نتیجه |\n| --- | --- |\n| `cargo test` | پاک |",
+      { directionMode: "auto-blocks" },
+    );
+
+    expect(markup).toMatch(/<table[^>]*dir="ltr"/);
+    expect(markup).toMatch(/<th[^>]*dir="rtl"/);
+    expect(markup).toMatch(/<td[^>]*dir=/);
+  });
+
+  it("leaves direction untouched for consumers that do not opt in", () => {
+    const markup = renderMarkdown("سلام دنیا");
+
+    expect(markup).not.toContain("data-direction-mode");
+    expect(markup).not.toContain('dir="rtl"');
+    expect(markup).not.toContain('dir="ltr"');
+  });
+
+  it("renders GitHub alert blockquotes with a title and strips the marker", () => {
+    const markup = renderMarkdown("> [!NOTE]\n> **Medium Risk**\n> Details");
+
+    expect(markup).toContain('data-github-alert="note"');
+    expect(markup).toContain('class="markdown-alert-title"');
+    expect(markup).toContain(">Note</p>");
+    expect(markup).not.toContain("[!NOTE]");
+    expect(markup).toContain("<strong>Medium Risk</strong>");
+  });
+
+  it("renders <br> tags as line breaks instead of literal text", () => {
+    const markup = renderMarkdown(
+      "One<br>two<BR/>three\n\n| a |\n| - |\n| x<br />y |\n\nDone.\n\n<br>",
+    );
+
+    expect(markup).not.toContain("&lt;br");
+    expect(markup).toContain("One<br/>\ntwo<br/>\nthree");
+    expect(markup).toContain("x<br/>\ny");
+    expect(markup).toMatch(/<p>Done\.<\/p><\/div>$/);
+  });
+
+  it("keeps raw HTML escaped unless an authored preview opts in", () => {
+    const escaped = renderMarkdown("<details><summary>More</summary>text</details>");
+    expect(escaped).toContain("&lt;details&gt;");
+    expect(renderMarkdown("<details>user HTML</details>", { variant: "user" })).toContain(
+      "&lt;details&gt;",
+    );
+
+    const rendered = renderWithQueryClient(
+      <ChatMarkdown
+        text="<details><summary>More</summary>text</details>"
+        cwd={undefined}
+        isStreaming={false}
+        parseHtml
+      />,
+    );
+    expect(rendered).toContain("<details>");
+    expect(rendered).toContain("<summary>More</summary>");
+    expect(rendered).not.toContain("&lt;details&gt;");
+  });
+
+  it("sanitizes dangerous HTML in authored previews", () => {
+    const rendered = renderWithQueryClient(
+      <ChatMarkdown
+        text={
+          '<script>alert("xss")</script><a href="javascript:alert(1)" onclick="alert(2)">safe label</a><img src="data:text/html,evil" onerror="alert(3)"><iframe src="https://example.com"></iframe><form><input name="location"></form>'
+        }
+        cwd={undefined}
+        isStreaming={false}
+        parseHtml
+      />,
+    );
+    expect(rendered).not.toContain("<script");
+    expect(rendered).not.toContain('alert("xss")');
+    expect(rendered).not.toContain("javascript:");
+    expect(rendered).toContain("safe label");
+    expect(rendered).not.toContain("onclick");
+    expect(rendered).not.toContain("onerror");
+    expect(rendered).not.toContain("data:text/html");
+    expect(rendered).not.toContain("<iframe");
+    expect(rendered).not.toContain("<form");
+    expect(rendered).not.toContain('name="location"');
+  });
+
+  it("preserves Markdown features in authored HTML previews", () => {
+    const text = [
+      "Euler $x^2$.",
+      "$$\n x^2 \n$$",
+      "> [!NOTE]\n> Searchable alert",
+      "[local notes](file:///tmp/notes.md)",
+      "[thread link](thread://thread-abc) and [Synara link](synara://thread/thread-def)",
+      "- [ ] Task",
+    ].join("\n\n");
+    const rendered = renderWithQueryClient(
+      <ChatMarkdown
+        text={text}
+        cwd="/tmp"
+        parseHtml
+        findQuery="Searchable"
+        onOpenThread={() => {}}
+      />,
+    );
+    expect(rendered).toContain('class="katex"');
+    expect(rendered).toContain("katex-display");
+    expect(rendered).toContain('data-github-alert="note"');
+    expect(rendered).toContain('data-chat-find-match="true"');
+    expect(rendered).toContain("/tmp/notes.md");
+    expect(rendered).toContain('title="/tmp/notes.md"');
+    expect(rendered).toContain('href="/tmp/notes.md"');
+    expect(rendered).toContain('type="checkbox"');
+    expect(rendered).not.toContain("thread://");
+    expect(rendered).not.toContain("synara://");
+    expect(rendered).toContain("<button");
+  });
+
+  it("leaves blockquotes with inline text after the marker as plain quotes", () => {
+    const markup = renderMarkdown("> [!NOTE] not an alert");
+
+    expect(markup).not.toContain("data-github-alert");
+    expect(markup).toContain("[!NOTE] not an alert");
+  });
+
+  it("renders synara://thread links as thread buttons, accepting encoded titles", () => {
+    const markup = renderMarkdown(
+      "Finished [Mars public opinion research](synara://thread/Mars%20public%20opinion%20research) and [raw id](synara://thread/thread-abc-123).",
+      { onOpenThread: () => {} },
+    );
+
+    expect(markup).toContain("<button");
+    expect(markup).toContain("Mars public opinion research");
+    expect(markup).toContain("raw id");
+    expect(markup).not.toContain("synara://thread/");
+  });
+
+  it("renders thread:// links as thread buttons", () => {
+    const markup = renderMarkdown("Finished [Mars research](thread://thread-abc-123).", {
+      onOpenThread: () => {},
+    });
+
+    expect(markup).toContain("<button");
+    expect(markup).toContain("Mars research");
+    expect(markup).not.toContain("thread://thread-abc-123");
+  });
+
+  it("keeps links and code intact when math is present", () => {
+    const markup = renderMarkdown(
       [
         "Read [local notes](./notes.md) and [external docs](https://example.com).",
         "",
@@ -85,8 +253,445 @@ describe("ChatMarkdown", () => {
     expect(markup.match(/class="katex"/g) ?? []).toHaveLength(1);
   });
 
-  it("renders external assistant links with the shared favicon icon slot", async () => {
-    const markup = await renderMarkdown(
+  it("keeps KaTeX trust-gated commands inert", () => {
+    const markup = renderMarkdown(
+      String.raw`Math $\href{javascript:alert(1)}{x}$ and $\htmlClass{evil}{y}$.`,
+    );
+
+    expect(markup).not.toContain('href="javascript:');
+    expect(markup).not.toContain('class="evil"');
+    expect(markup).not.toContain("<a ");
+  });
+
+  it("keeps bracketed display formulas intact without swallowing subsequent prose and tables", () => {
+    const markup = renderMarkdown(String.raw`- **Decay gate**:
+
+$$
+\alpha_t
+=
+\exp\left[-\exp(A)\operatorname{softplus}(W_\alpha x_t+b_\alpha)\right],
+$$
+
+正常正文 **仍然加粗**。
+
+$$
+o_t
+=
+W_o\left[\sigma(W_zx_t)\odot\operatorname{RMSNorm}(y_t)\right].
+$$
+
+| Operation | FLOPs |
+|---|---:|
+| Read | $d_kd_v$ |
+
+[route](/src/_chat.$threadId.tsx)`);
+
+    expect(markup.match(/class="katex-display"/g) ?? []).toHaveLength(2);
+    expect(markup).not.toContain("katex-error");
+    expect(markup).not.toMatch(/<h[12][ >]/);
+    expect(markup).toContain("<strong>仍然加粗</strong>");
+    expect(markup).toContain("<table>");
+    expect(markup).toContain('href="/src/_chat.$threadId.tsx"');
+  });
+
+  it("preserves brackets inside inline math and ordinary prose beside links", () => {
+    const markup = renderMarkdown(
+      String.raw`[note] $x[0]+y[1]$ and $\left[f(x)\right]$; [route](/src/$id.tsx). Price $5.`,
+    );
+
+    expect(markup.match(/class="katex"/g) ?? []).toHaveLength(2);
+    expect(markup).not.toContain("katex-error");
+    expect(markup).toContain("[note]");
+    expect(markup).toContain('href="/src/$id.tsx"');
+    expect(markup).toContain("Price $5.");
+  });
+
+  it("keeps dollar signs in markdown file links from becoming math", () => {
+    const source =
+      "Files touched:\n\n- [_chat.$threadId.tsx](/Users/julius/project/apps/web/src/routes/_chat.$threadId.tsx:1192)";
+    const markup = renderMarkdown(source, { cwd: "/Users/julius/project" });
+
+    expect(markup).toContain(
+      'href="/Users/julius/project/apps/web/src/routes/_chat.$threadId.tsx:1192"',
+    );
+    expect(markup).toContain("_chat.$threadId.tsx");
+    expect(markup).not.toContain('class="katex"');
+    expect(markup).not.toContain("CHATMARKDOWNLITERALDOLLARPLACEHOLDER");
+  });
+
+  it.each([["Price $5/month; [plan](/pricing/$tier).", "Price $5/month;", "/pricing/$tier"]])(
+    "keeps literal dollars before Markdown links: %s",
+    (text, literal, href) => {
+      const markup = renderMarkdown(text);
+
+      expect(markup).toContain(literal);
+      expect(markup).toContain(`href="${href}"`);
+      expect(markup).not.toContain('class="katex"');
+    },
+  );
+
+  it("keeps literal dollars before Markdown images without consuming their URLs", () => {
+    const markup = renderMarkdown(
+      "Use $ASSET for ![preview](https://example.com/assets/$variant.png).",
+    );
+
+    expect(markup).toContain("Use $ASSET for");
+    expect(markup).toContain('src="https://example.com/assets/$variant.png"');
+    expect(markup).not.toContain('class="katex"');
+  });
+
+  it("previews the resolved local video target without decoding its filename twice", () => {
+    const markup = renderMarkdown("File: [synara-210.mp4](/tmp/film%2520final.MP4)", {
+      cwd: "/repo",
+      previewVideoLinks: true,
+    });
+    expect(markup).toContain("<video");
+    expect(markup).toContain("path=%2Ftmp%2Ffilm%2520final.MP4");
+    expect(markup).toContain('aria-label="synara-210.mp4"');
+  });
+
+  it("previews a video file chip resolved from an inline code span", () => {
+    const markup = renderMarkdown("`/tmp/film.mp4`", { previewVideoLinks: true });
+    expect(markup).toContain("<video");
+    expect(markup).toContain("path=%2Ftmp%2Ffilm.mp4");
+  });
+
+  it("keeps ordinary video links passive outside assistant replies", () => {
+    const text = "[film](/tmp/film.mp4)";
+    expect(renderMarkdown(text)).not.toContain("<video");
+    expect(renderMarkdown(text, { previewVideoLinks: true, variant: "user" })).not.toContain(
+      "<video",
+    );
+  });
+
+  it("leaves remote URLs, linked images and non-video links alone", () => {
+    const markup = renderMarkdown(
+      "[remote](https://example.com/film.mp4) [cdn](//example.com/film.mp4) [![poster](/tmp/poster.png)](/tmp/film.mp4) [notes](/tmp/film.md)",
+      { previewVideoLinks: true },
+    );
+    expect(markup).not.toContain("<video");
+  });
+
+  it("puts images that share a paragraph with prose on their own row", () => {
+    const markup = renderMarkdown(
+      "Retry:\n![a](https://example.com/a.png)\n![b](https://example.com/b.png)  \nAfter.\n\n" +
+        "![solo](https://example.com/solo.png) ![pair](https://example.com/pair.png)",
+    );
+
+    expect(markup).toContain(
+      '<p>Retry:\n<span class="chat-markdown-image-row"><img src="https://example.com/a.png" alt="a" loading="lazy"/>\n<img src="https://example.com/b.png" alt="b" loading="lazy"/></span>After.</p>',
+    );
+    expect(markup).toContain(
+      '<p><img src="https://example.com/solo.png" alt="solo" loading="lazy"/> <img src="https://example.com/pair.png" alt="pair" loading="lazy"/></p>',
+    );
+  });
+
+  it("keeps the image row class in sanitized authored previews", () => {
+    const rendered = renderWithQueryClient(
+      <ChatMarkdown
+        text={'Shot: ![a](https://example.com/a.png)\n\n<span class="evil">x</span>'}
+        cwd={undefined}
+        isStreaming={false}
+        parseHtml
+      />,
+    );
+
+    expect(rendered).toContain('<span class="chat-markdown-image-row"><img');
+    expect(rendered).not.toContain('class="evil"');
+  });
+
+  it.each([
+    ["$x[0]+y[", "$x[0]+y[1]$"],
+    ["$$\n\\left[x[0]", "$$\n\\left[x[0]\\right]\n$$"],
+  ])("renders partial and completed bracketed formulas beside links: %s", (partial, complete) => {
+    const prefix = "Use $PATH and [route](/src/$id.tsx).\n\n";
+    const partialMarkup = renderMarkdown(prefix + partial);
+    const completeMarkup = renderMarkdown(prefix + complete + "\n\n**Still prose.**");
+
+    expect(partialMarkup).not.toContain('class="katex"');
+    expect(completeMarkup.match(/class="katex"/g) ?? []).toHaveLength(1);
+    expect(completeMarkup).toContain("<strong>Still prose.</strong>");
+    for (const markup of [partialMarkup, completeMarkup]) {
+      expect(markup).toContain("Use $PATH and");
+      expect(markup).toContain('href="/src/$id.tsx"');
+      expect(markup).not.toContain("katex-error");
+    }
+  });
+
+  it.each([
+    [
+      "It costs $5 to $10 per seat. Escape \\$E=mc^2\\$ when you want literal TeX.",
+      ["$5 to $10", "$E=mc^2$"],
+    ],
+    ["Use $USD$ for price and $PATH$ for shell lookup.", ["$USD$", "$PATH$"]],
+  ])("keeps ordinary and all-caps dollar text literal instead of math: %s", (text, literals) => {
+    const markup = renderMarkdown(text);
+
+    for (const literal of literals) expect(markup).toContain(literal);
+    expect(markup).not.toContain('class="katex"');
+  });
+
+  it("renders numeric coefficients in every table row", () => {
+    const markup = renderMarkdown(String.raw`| Operation | FLOPs |
+|---|---:|
+| Decay | $d_kd_v$ |
+| Read | $2d_kd_v$ |
+| Write | $2d_kd_v$ |
+| Output | $2d_kd_v$ |`);
+    expect(markup.match(/class="katex"/g) ?? []).toHaveLength(4);
+    expect(markup).not.toContain("katex-error");
+    expect(markup).not.toContain("$2d_kd_v$");
+  });
+
+  it("renders a table whose delimiter row is missing cells", () => {
+    const markup = renderMarkdown(
+      [
+        "Studio vs. normal mode:",
+        "",
+        "| | Normal mode | Studio |",
+        "|---|---|",
+        "| Purpose | Focused, interactive work | Long-running, agent-led work |",
+      ].join("\n"),
+    );
+
+    expect(markup).toContain("<table>");
+    expect(markup).toContain('<th data-table-column="text">Studio</th>');
+    expect(markup).toContain('<td data-table-column="short">Purpose</td>');
+    expect(markup).not.toContain("|---|");
+  });
+
+  it("marks table columns by content and offers a copy button", () => {
+    const markup = renderMarkdown(
+      [
+        "| | Peak memory | Time | Cost |",
+        "|---|---|---|---|",
+        "| Reading the transcript for the prediction (largest seeded thread) | 290 MB | 3.1–4.9 s | $12.50 |",
+        "| Opening a chat | – | 0.7 s | $123,456.789–$234,567.890 |",
+      ].join("\n"),
+    );
+
+    expect(markup).toContain('aria-label="Copy table"');
+    expect(markup).toContain('<th data-table-column="numeric">Time</th>');
+    expect(markup).toContain('<td data-table-column="numeric">3.1–4.9\u00A0s</td>');
+    expect(markup).toContain('<td data-table-cell="empty" data-table-column="numeric">–</td>');
+    expect(markup).toContain('<td data-table-column="numeric">$12.50</td>');
+    expect(markup).toContain('<td data-table-column="numeric">$123,456.789–$234,567.890</td>');
+    expect(markup).toMatch(/<td data-table-column="text">Reading the transcript/);
+  });
+
+  it("keeps pipe-and-dash lines inside code fences out of table repair", () => {
+    const markup = renderMarkdown(["```", "| a | b |", "|---|", "```"].join("\n"));
+
+    expect(markup).not.toContain("<table>");
+    expect(markup).toContain("|---|");
+  });
+
+  it("wraps in-thread find matches and records source offsets", () => {
+    const markup = renderToStaticMarkup(
+      <ChatMarkdown
+        text="Error in src/app.ts and another error here."
+        cwd={undefined}
+        isStreaming={false}
+        findQuery="error"
+        findActiveRange={{ startOffset: 32, endOffset: 37 }}
+      />,
+    );
+    expect(markup).toContain('data-chat-find-match="true"');
+    expect(markup).toContain('data-chat-find-match="active"');
+    expect(markup).toContain("chat-find-match-active");
+    expect(markup).toContain('data-chat-find-start="0"');
+    expect(markup).toContain('data-chat-find-start="32"');
+  });
+
+  it("keeps fenced-code find matches after the highlighter replaces children", () => {
+    const markup = renderToStaticMarkup(
+      <ChatMarkdown
+        text={["```", "Error: command failed", "```"].join("\n")}
+        cwd={undefined}
+        isStreaming={false}
+        findQuery="error"
+      />,
+    );
+    expect(markup).toContain("chat-find-match");
+    expect(markup).toContain("Error");
+  });
+
+  it("keeps active find offsets aligned inside inline file chips", () => {
+    const text = "See `/tmp/error.ts` for details.";
+    const startOffset = text.indexOf("error");
+    const markup = renderToStaticMarkup(
+      <ChatMarkdown
+        text={text}
+        cwd={undefined}
+        isStreaming={false}
+        findQuery="error"
+        findActiveRange={{ startOffset, endOffset: startOffset + "error".length }}
+      />,
+    );
+
+    expect(markup).toContain('data-chat-find-match="active"');
+    expect(markup).toContain(`data-chat-find-start="${String(startOffset)}"`);
+    expect(markup).toContain(">error</span>");
+  });
+
+  it.each([
+    ["scripts/delete_uploadthing.py", "scripts/delete_uploadthing.py"],
+    ["SKILL.md:1", "SKILL.md"],
+  ])("joins relative chip %s onto a directory declared in the same message", (chip, file) => {
+    const markup = renderMarkdown(
+      ["**Dir:** `/Users/tester/.agents/skills/annotate-pr`", "", `- \`${chip}\``].join("\n"),
+      { cwd: "/Users/tester/Documents/Synara/thread" },
+    );
+
+    expect(markup).toContain(`title="/Users/tester/.agents/skills/annotate-pr/${file}"`);
+    expect(markup).not.toContain(`href="/Users/tester/Documents/Synara/thread/${file}"`);
+  });
+});
+
+// Behaviours of the Lattice fork that upstream does not test.
+describe("ChatMarkdown Lattice fork behaviours", () => {
+  it("uses the theme foreground token for markdown text", () => {
+    const markup = renderMarkdown("Theme-aware text");
+
+    expect(markup).toContain("text-foreground");
+    expect(markup).not.toContain("text-neutral-900");
+  });
+
+  it("chips absolute inline-code paths and authored file URLs", () => {
+    const absolutePath = "/Users/tester/.agents/skills/annotate-pr/references/uploadthing.md";
+    const markup = renderMarkdown(
+      [`See \`${absolutePath}\`.`, "", `[uploadthing.md](file://${absolutePath})`].join("\n"),
+      { cwd: "/Users/tester/chat-workspace" },
+    );
+
+    expect(markup).toContain(`title="${absolutePath}"`);
+    expect(markup).toContain(`href="${absolutePath}"`);
+    expect(markup).not.toContain(`<code>${absolutePath}</code>`);
+  });
+
+  it("chips an absolute directory path that has no file extension", () => {
+    const absoluteDir = "/Users/tester/.agents/skills/annotate-pr";
+    const markup = renderMarkdown(`Dir: \`${absoluteDir}\``, {
+      cwd: "/Users/tester/chat-workspace",
+    });
+
+    expect(markup).toContain(`title="${absoluteDir}"`);
+    expect(markup).not.toContain(`<code>${absoluteDir}</code>`);
+  });
+
+  it("keeps LaTeX-style delimiters literal in code and markdown links", () => {
+    const markup = renderMarkdown(
+      [
+        "Link [\\(literal\\)](./notes.md).",
+        "",
+        "Inline code `\\(x^2\\)`.",
+        "",
+        "```md",
+        "\\[",
+        "x^2",
+        "\\]",
+        "```",
+      ].join("\n"),
+    );
+
+    expect(markup).toContain('href="./notes.md"');
+    expect(markup).toContain("<code>\\(x^2\\)</code>");
+    expect(markup).toContain("\\[");
+    expect(markup).not.toContain('class="katex"');
+  });
+
+  it("keeps currency literal without swallowing later inline math", () => {
+    const markup = renderMarkdown("Price $5. Formula $x$ still renders.");
+
+    expect(markup).toContain("$5. Formula");
+    expect(markup).toContain('class="katex"');
+    expect(markup).not.toContain("$x$");
+  });
+
+  it("keeps relative inline-code as code until a real file is known", () => {
+    const markup = renderMarkdown("See `src/index.ts`.", { cwd: "/Users/tester/project" });
+
+    expect(markup).toContain("<code>src/index.ts</code>");
+    expect(markup).not.toContain('href="/Users/tester/project/src/index.ts"');
+  });
+
+  it("prefers a unique same-turn absolute path over the workspace cwd join", () => {
+    const absolutePath = "/Users/tester/.agents/skills/annotate-pr/references/uploadthing.md";
+    const markup = renderWithQueryClient(
+      <ChatMarkdown
+        text="See `references/uploadthing.md`."
+        cwd="/Users/tester/chat-workspace"
+        isStreaming={false}
+        knownAbsoluteFilePaths={[absolutePath]}
+      />,
+    );
+
+    expect(markup).toContain(`title="${absolutePath}"`);
+    expect(markup).not.toContain('href="/Users/tester/chat-workspace/references/uploadthing.md"');
+  });
+
+  it("renders Codex file citations as readable local file links", () => {
+    const markup = renderMarkdown(
+      '英文稿：:codex-file-citation{path="/Users/leonardo/Documents/research/Native VLM/main.pdf" purpose="output"}',
+      { cwd: "/Users/leonardo/Documents/research/Native VLM" },
+    );
+
+    expect(markup).toContain('href="main.pdf"');
+    expect(markup).toContain(">main.pdf</span>");
+    expect(markup).not.toContain("codex-file-citation");
+  });
+
+  it("renders LaTeX-style inline and display delimiters with KaTeX", () => {
+    const markup = renderMarkdown(
+      ["Euler wrote \\(e^{i\\pi} + 1 = 0\\).", "", "\\[\\sum_{i=1}^{n} i\\]"].join("\n"),
+    );
+
+    expect(markup.match(/class="katex"/g) ?? []).toHaveLength(2);
+    expect(markup).toContain("katex-display");
+    expect(markup).not.toContain("\\(e^{i\\pi} + 1 = 0\\)");
+    expect(markup).not.toContain("\\[\\sum_{i=1}^{n} i\\]");
+    expect(markup).not.toContain("\uE003");
+    expect(markup).not.toContain("\uE005");
+  });
+
+  it("renders all-caps subscript expressions as inline math", () => {
+    const markup = renderMarkdown("Attention uses $W_K$ and $W_O$ projections.");
+
+    expect(markup.match(/class="katex"/g) ?? []).toHaveLength(2);
+    expect(markup).not.toContain("$W_K$");
+    expect(markup).not.toContain("$W_O$");
+  });
+
+  it("renders assistant HTML break tags without enabling arbitrary HTML", () => {
+    const markup = renderMarkdown(
+      "4. 开源社区原生模型探测 (Slide 3)<br>(sheet_probe 第 9 行)\n\n`literal <br>`\n\n<span>inert</span>",
+    );
+
+    expect(markup).toContain("(Slide 3)<br/>\n(sheet_probe 第 9 行)");
+    expect(markup).toContain("<code>literal &lt;br&gt;</code>");
+    expect(markup).not.toContain("<span>inert</span>");
+  });
+
+  it("renders decimal assistant math without mistaking ordinary currency for a formula", () => {
+    const markup = renderMarkdown(
+      "区间 $0.58 \\sim 0.70$，中位数 $0.59$。It costs $5 to $10 per seat.",
+    );
+
+    expect(markup.match(/class="katex"/g) ?? []).toHaveLength(2);
+    expect(markup).not.toContain("$0.58 \\sim 0.70$");
+    expect(markup).not.toContain("$0.59$");
+    expect(markup).toContain("$5 to $10");
+  });
+
+  it("renders display math with KaTeX block output", () => {
+    const markup = renderMarkdown("$$\n\\\\int_0^1 x^2 \\, dx\n$$");
+
+    expect(markup).toContain("katex-display");
+    expect(markup).not.toContain("$$");
+  });
+
+  it("renders external assistant links with the shared favicon icon slot", () => {
+    const markup = renderMarkdown(
       "Closest source: [OpenAI benchmark](https://openai.com/research).",
     );
 
@@ -97,231 +702,357 @@ describe("ChatMarkdown", () => {
     expect(markup).toContain("OpenAI benchmark");
   });
 
-  it("keeps dollar signs in markdown file links from becoming math", async () => {
-    const source =
-      "Files touched:\n\n- [_chat.$threadId.tsx](/Users/julius/project/apps/web/src/routes/_chat.$threadId.tsx:1192)";
-    const markup = await renderMarkdown(source, "/Users/julius/project");
-
-    expect(markup).toContain(
-      'href="/Users/julius/project/apps/web/src/routes/_chat.$threadId.tsx:1192"',
-    );
-    expect(markup).toContain("_chat.$threadId.tsx");
-    expect(markup).not.toContain('class="katex"');
-    expect(markup).not.toContain("CHATMARKDOWNLITERALDOLLARPLACEHOLDER");
-  });
-
-  it("does not turn ordinary dollar text or escaped dollars into math", async () => {
-    const markup = await renderMarkdown(
-      "It costs $5 to $10 per seat. Escape \\$E=mc^2\\$ when you want literal TeX.",
+  it("renders fenced code with the shared code block chrome", () => {
+    const markup = renderMarkdown(
+      ["look at this:", "", "```ts", "const value = 1;", "```"].join("\n"),
+      {
+        variant: "user",
+      },
     );
 
-    expect(markup).toContain("$5 to $10");
-    expect(markup).toContain("$E=mc^2$");
-    expect(markup).not.toContain('class="katex"');
+    expect(markup).toContain("chat-markdown-codeblock");
+    expect(markup).toContain("const value = 1;");
   });
 
-  it("keeps currency literal without swallowing later inline math", async () => {
-    const markup = await renderMarkdown("Price $5. Formula $x$ still renders.");
+  it("renders inline math with KaTeX", () => {
+    const markup = renderMarkdown("Euler wrote $e^{i\\\\pi} + 1 = 0$.");
 
-    expect(markup).toContain("$5. Formula");
     expect(markup).toContain('class="katex"');
-    expect(markup).not.toContain("$x$");
+    expect(markup).not.toContain("katex-display");
+    expect(markup).not.toContain("$e^{i\\\\pi} + 1 = 0$");
   });
 
-  it("keeps all-caps dollar identifiers literal", async () => {
-    const markup = await renderMarkdown("Use $USD$ for price and $PATH$ for shell lookup.");
-
-    expect(markup).toContain("$USD$");
-    expect(markup).toContain("$PATH$");
-    expect(markup).not.toContain('class="katex"');
-  });
-
-  it("renders exact thread marker ranges without changing markdown structure", async () => {
-    const marker: ThreadMarker = {
-      id: ThreadMarkerId.makeUnsafe("marker-1"),
-      messageId: MessageId.makeUnsafe("assistant-1"),
-      startOffset: 7,
-      endOffset: 21,
-      selectedText: "important text",
-      style: "highlight",
-      color: "yellow",
-      label: null,
-      done: false,
-      createdAt: "2026-06-06T00:00:00.000Z",
-      updatedAt: "2026-06-06T00:00:00.000Z",
-    };
-    const markup = await renderMarkdown("Read **important text** today.", undefined, [marker]);
-
-    expect(markup).toContain('data-thread-marker-id="marker-1"');
-    expect(markup).toContain("thread-marker-highlight");
-    expect(markup).toContain("<strong>");
-    expect(markup).toContain("important text");
-  });
-
-  it("renders marker ranges resolved from visual text across markdown delimiters", async () => {
-    const text = "**Ho letto tutto il progetto.**\n\n**L'app è bella e curata:** UI dark coerente.";
-    const startOffset = text.indexOf("Ho letto");
-    const endOffset = text.indexOf(":** UI") + 1;
-    const marker: ThreadMarker = {
-      id: ThreadMarkerId.makeUnsafe("marker-markdown-range"),
-      messageId: MessageId.makeUnsafe("assistant-1"),
-      startOffset,
-      endOffset,
-      selectedText: text.slice(startOffset, endOffset),
-      style: "highlight",
-      color: "yellow",
-      label: null,
-      done: false,
-      createdAt: "2026-06-06T00:00:00.000Z",
-      updatedAt: "2026-06-06T00:00:00.000Z",
-    };
-    const markup = await renderMarkdown(text, undefined, [marker]);
-
-    expect(markup.match(/data-thread-marker-id="marker-markdown-range"/g) ?? []).toHaveLength(2);
-    expect(markup).toContain("thread-marker-continues-after");
-    expect(markup).toContain("thread-marker-continues-before");
-    expect(markup).toContain("Ho letto tutto il progetto.");
-    expect(markup).toContain("L&#x27;app è bella e curata:");
-  });
-
-  it("keeps marker offsets stable after literal dollar protection", async () => {
-    const text = "Price $5. Highlight this phrase.";
-    const startOffset = text.indexOf("Highlight");
-    const marker: ThreadMarker = {
-      id: ThreadMarkerId.makeUnsafe("marker-dollar"),
-      messageId: MessageId.makeUnsafe("assistant-1"),
-      startOffset,
-      endOffset: startOffset + "Highlight this phrase".length,
-      selectedText: "Highlight this phrase",
-      style: "underline",
-      color: "blue",
-      label: null,
-      done: false,
-      createdAt: "2026-06-06T00:00:00.000Z",
-      updatedAt: "2026-06-06T00:00:00.000Z",
-    };
-    const markup = await renderMarkdown(text, undefined, [marker]);
-
-    expect(markup).toContain('data-thread-marker-id="marker-dollar"');
-    expect(markup).toContain("thread-marker-underline");
-    expect(markup).toContain("Price $5.");
-  });
-
-  it("keeps marker offsets aligned when an escaped dollar precedes the marker", async () => {
-    // `\$` is two raw characters that render as one `$`; the dollar-protection transform must stay
-    // length-preserving or every offset after it shifts and the marker wraps the wrong substring.
-    const text = "Cost is \\$5 here. Highlight this phrase.";
-    const startOffset = text.indexOf("Highlight");
-    const selectedText = "Highlight this phrase";
-    const marker: ThreadMarker = {
-      id: ThreadMarkerId.makeUnsafe("marker-escaped-dollar"),
-      messageId: MessageId.makeUnsafe("assistant-1"),
-      startOffset,
-      endOffset: startOffset + selectedText.length,
-      selectedText,
-      style: "underline",
-      color: "blue",
-      label: null,
-      done: false,
-      createdAt: "2026-06-06T00:00:00.000Z",
-      updatedAt: "2026-06-06T00:00:00.000Z",
-    };
-    const markup = await renderMarkdown(text, undefined, [marker]);
-
-    expect(markup).toContain('data-thread-marker-id="marker-escaped-dollar"');
-    expect(markup).toContain(">Highlight this phrase</span>");
-    expect(markup).toContain("Cost is $5 here.");
-    expect(markup).not.toContain('class="katex"');
-  });
-
-  it("keeps plan, diff, and transcript surfaces routed through the shared renderer", () => {
-    const planSidebarSource = readFileSync(new URL("./PlanSidebar.tsx", import.meta.url), "utf8");
-    const proposedPlanCardSource = readFileSync(
-      new URL("./chat/ProposedPlanCard.tsx", import.meta.url),
-      "utf8",
-    );
-    const messagesTimelineSource = readFileSync(
-      new URL("./chat/MessagesTimeline.tsx", import.meta.url),
-      "utf8",
+  it("renders multiline LaTeX display math across blank lines", () => {
+    const markup = renderMarkdown(
+      "\\[\n\n\\begin{aligned} x[i] &= 1 \\\\ y[i] &= 2 \\end{aligned}\n\\]",
     );
 
-    expect(planSidebarSource).toContain('import ChatMarkdown from "./ChatMarkdown"');
-    expect(planSidebarSource).toContain("<ChatMarkdown");
-    expect(proposedPlanCardSource).toContain('import ChatMarkdown from "../ChatMarkdown"');
-    expect(proposedPlanCardSource).toContain("<ChatMarkdown");
-    expect(messagesTimelineSource).toContain('import ChatMarkdown from "../ChatMarkdown"');
-    expect(messagesTimelineSource).toContain("<ChatMarkdown");
+    expect(markup).toContain("katex-display");
+    expect(markup).not.toContain("\uE005");
+    expect(markup).not.toContain("\uE006");
   });
 });
 
 describe("ChatMarkdown user variant", () => {
-  it("renders inline markdown formatting", async () => {
-    const markup = await renderUserMarkdown("use `bun run test` and **bold** text");
-
-    expect(markup).toContain("chat-markdown--user");
-    expect(markup).toContain("<code>bun run test</code>");
-    expect(markup).toContain("<strong>bold</strong>");
-  });
-
-  it("keeps single newlines as hard breaks", async () => {
-    const markup = await renderUserMarkdown("first line\nsecond line");
+  it("keeps single newlines as hard breaks", () => {
+    const markup = renderMarkdown("first line\nsecond line", { variant: "user" });
 
     expect(markup).toContain("first line<br/>\nsecond line");
   });
 
-  it("keeps dollars literal instead of parsing math", async () => {
-    const markup = await renderUserMarkdown("It costs $5 and $x^2$ stays literal.");
+  it("keeps dollars literal instead of parsing math", () => {
+    const markup = renderMarkdown("It costs $5 and $x^2$ stays literal.", { variant: "user" });
 
     expect(markup).toContain("$5");
     expect(markup).toContain("$x^2$");
     expect(markup).not.toContain('class="katex"');
   });
 
-  it("renders composer skill tokens as chips", async () => {
-    const markup = await renderUserMarkdown("run $deep-research on this");
+  it("renders composer skill tokens as chips", () => {
+    const markup = renderMarkdown("run $deep-research on this", { variant: "user" });
 
     expect(markup).toContain("Deep Research");
     expect(markup).not.toContain("$deep-research");
   });
 
-  it("keeps composer tokens literal inside inline code", async () => {
-    const markup = await renderUserMarkdown("literal `$deep-research` here");
+  it("keeps composer tokens literal inside inline code", () => {
+    const markup = renderMarkdown("literal `$deep-research` here", { variant: "user" });
 
     expect(markup).toContain("<code>$deep-research</code>");
     expect(markup).not.toContain("Deep Research");
   });
 
-  it("keeps Object.prototype member names as literal inline code", async () => {
-    // `inlineCodeFilePath` strips wrapping quotes, so the quoted forms reach the icon
-    // tables as the bare keys `constructor` / `__proto__`.
+  it("keeps Object.prototype member names as literal inline code", () => {
     for (const token of ["constructor", "__proto__", '"constructor"', '"__proto__"']) {
-      const markup = await renderUserMarkdown(`what if a key is \`${token}\``);
+      const markup = renderMarkdown(`what if a key is \`${token}\``, { variant: "user" });
 
       expect(markup).toContain("<code>");
       expect(markup).not.toContain('data-slot="central-icon"');
     }
   });
 
-  it("renders @-mention tokens as mention chips", async () => {
-    const markup = await renderUserMarkdown("check @src/utils/model.ts please");
+  it("renders @-mention tokens as mention chips", () => {
+    const markup = renderMarkdown("check @src/utils/model.ts please", { variant: "user" });
 
     expect(markup).toContain('title="src/utils/model.ts"');
     expect(markup).not.toContain("@src/utils/model.ts");
   });
 
-  it("renders pasted URLs as interactive link chips", async () => {
-    const markup = await renderUserMarkdown("see https://example.com/docs now");
+  it("renders pasted URLs as interactive link chips", () => {
+    const markup = renderMarkdown("see https://example.com/docs now", { variant: "user" });
 
     expect(markup).toContain('title="https://example.com/docs"');
     expect(markup).toContain("<button");
   });
+});
 
-  it("renders fenced code with the shared code block chrome", async () => {
-    const markup = await renderUserMarkdown(
-      ["look at this:", "", "```ts", "const value = 1;", "```"].join("\n"),
+it("opens Obsidian aliases relative to the vault and leaves code unchanged", () => {
+  const markup = renderWithQueryClient(
+    <ChatMarkdown
+      text={
+        "Read [[03-Resources/papers/Qwen-3.8-Flash-Next.pdf|论文]] and [[My note]]. Code `[[literal|text]]`."
+      }
+      cwd="/vault/02-Areas/Career"
+      wikiLinkRoot="/vault"
+    />,
+  );
+  expect(markup).toContain('href="/vault/03-Resources/papers/Qwen-3.8-Flash-Next.pdf"');
+  expect(markup).toContain("论文");
+  expect(markup).toContain('href="/vault/My%20note.md"');
+  expect(markup).toContain("<code>[[literal|text]]</code>");
+  expect(markup).not.toContain("[[03-Resources");
+});
+
+it("shares a settled parse only between opted-in renders with the same parse inputs", () => {
+  const text = "Shared parse: see [[My note]] and **bold**.";
+  const render = (props: { wikiLinkRoot: string; variant?: "user" }) =>
+    renderWithQueryClient(<ChatMarkdown text={text} cwd="/vault/notes" shareParse {...props} />);
+  const first = render({ wikiLinkRoot: "/vault" });
+  const again = render({ wikiLinkRoot: "/vault" });
+  const otherRoot = render({ wikiLinkRoot: "/other" });
+  const user = render({ wikiLinkRoot: "/vault", variant: "user" });
+
+  expect(again).toBe(first);
+  expect(first).toContain('href="/vault/My%20note.md"');
+  expect(otherRoot).toContain('href="/other/My%20note.md"');
+  expect(otherRoot).not.toContain("/vault/");
+  expect(user).not.toContain('href="/vault/My%20note.md"');
+});
+
+it("keeps previews, huge messages and streaming text out of the shared parse cache", () => {
+  const before = getSharedParseCacheSizeForTests();
+  renderWithQueryClient(<ChatMarkdown text={"# Preview\n\nbody v1"} cwd="/repo" parseHtml />);
+  renderWithQueryClient(<ChatMarkdown text={"# Preview\n\nbody v2"} cwd="/repo" />);
+  renderWithQueryClient(
+    <ChatMarkdown text={`huge ${"word ".repeat(40_000)}`} cwd="/repo" shareParse />,
+  );
+  renderWithQueryClient(<ChatMarkdown text="streaming reply" cwd="/repo" shareParse isStreaming />);
+  expect(getSharedParseCacheSizeForTests()).toBe(before);
+
+  renderWithQueryClient(<ChatMarkdown text="settled transcript reply" cwd="/repo" shareParse />);
+  expect(getSharedParseCacheSizeForTests()).toBe(before + 1);
+});
+
+it.each(["\n", "\r\n"])("keeps wiki links on the first line of a GitHub alert (%j)", (eol) => {
+  const markup = renderWithQueryClient(
+    <ChatMarkdown
+      text={`> [!NOTE]${eol}> See [[My note]] now`}
+      cwd="/vault"
+      wikiLinkRoot="/vault"
+    />,
+  );
+  expect(markup).toContain('data-github-alert="note"');
+  expect(markup).toContain('href="/vault/My%20note.md"');
+  expect(markup).not.toContain("[[My note]]");
+});
+
+describe("workspace Wiki links", () => {
+  it.each([
+    ["/vault/root #1", "/vault/root%20%231/My%20%2520%20note.md", "/vault/root #1/My %20 note.md"],
+    [
+      "C:\\Users\\me\\vault",
+      "C:/Users/me/vault/My%20%2520%20note.md",
+      "C:/Users/me/vault/My %20 note.md",
+    ],
+    [
+      "\\\\server\\share\\vault",
+      "//server/share/vault/My%20%2520%20note.md",
+      "//server/share/vault/My %20 note.md",
+    ],
+  ])("opens encoded file paths under %s", (root, href, target) => {
+    const markup = renderWithQueryClient(
+      <ChatMarkdown text="[[My %20 note|Read note]]" cwd={root} wikiLinkRoot={root} />,
     );
+    expect(markup).toContain(`href="${href}"`);
+    expect(markup).toContain(`title="${target}"`);
+    expect(markup).not.toContain('target="_blank"');
+  });
 
-    expect(markup).toContain("chat-markdown-codeblock");
-    expect(markup).toContain("const value = 1;");
+  it.each([
+    "Before [[note|Alias]] after",
+    "Escaped \\* and &amp; Before [[note]] after",
+    "First line\r\nBefore [[note]] after",
+    "> First line\r\n> [[note]] after",
+    "> [!TIP]\r\n>   Before [[note]] after",
+    "- First line\n  [[note]] after",
+    "[[note]] &amp; \\* after",
+    "Cost \\$5 [[note]] after",
+  ])("keeps find source offsets in %s", (text) => {
+    const startOffset = text.indexOf("after");
+    const markup = renderWithQueryClient(
+      <ChatMarkdown
+        text={text}
+        cwd="/vault"
+        findQuery="after"
+        findActiveRange={{ startOffset, endOffset: startOffset + 5 }}
+      />,
+    );
+    expect(markup).toContain(`data-chat-find-start="${startOffset}"`);
+    expect(markup).toContain('data-chat-find-match="active"');
+  });
+
+  it("leaves escaped syntax, embeds, and unsupported headings literal", () => {
+    const markup = renderMarkdown(
+      "\\[\\[escaped]] ![[embed]] [[note#Heading]] [[#Heading]] `[[code]]`",
+      { cwd: "/vault" },
+    );
+    expect(markup).toContain("[[escaped]]");
+    expect(markup).toContain("![[embed]]");
+    expect(markup).toContain("[[note#Heading]]");
+    expect(markup).not.toContain("href=");
+  });
+});
+
+it.each(["> First line\n> [[note|Read note]] after", "- First line\n  [[note|Read note]] after"])(
+  "opens Wiki links on Markdown continuation lines: %s",
+  (text) => {
+    const markup = renderMarkdown(text, { cwd: "/vault" });
+    expect(markup).toContain('href="/vault/note.md"');
+    expect(markup).toContain("Read note");
+  },
+);
+
+describe("ChatMarkdown streaming block split", () => {
+  const PARITY_CORPUS: Readonly<Record<string, string>> = {
+    prose: [
+      "# Plan",
+      "",
+      "Read `/tmp/project/src/app.ts` and [docs](https://example.com) first.",
+      "",
+      "## Steps",
+      "",
+      "Costs $5 and $10, with $x^2$ inline math.",
+      "",
+      "---",
+      "",
+      "Closing [[notes/todo]] link.",
+    ].join("\n"),
+    fences: [
+      "Intro.",
+      "",
+      "```ts",
+      "const a = 1;",
+      "",
+      "# not a heading",
+      "```",
+      "After the fence.",
+      "",
+      "~~~",
+      "raw",
+      "~~~",
+      "",
+      "## Done",
+    ].join("\n"),
+    lists: [
+      "- one",
+      "- two",
+      "",
+      "  continued",
+      "",
+      "1. Step",
+      "",
+      "   ```bash",
+      "   npm i",
+      "",
+      "   npm test",
+      "   ```",
+      "",
+      "2. Next",
+      "",
+      "## Tasks",
+      "",
+      "- [ ] open task",
+      "- [x] done task",
+      "",
+      "## End",
+    ].join("\n"),
+    tables: [
+      "## Table",
+      "",
+      "| a | b | c |",
+      "|---|---|",
+      "| 1 | 2 | 3 |",
+      "",
+      "## Next",
+      "",
+      "Text.",
+    ].join("\n"),
+    quotes: [
+      "> [!WARNING]",
+      "> Careful here.",
+      "",
+      "# Heading",
+      "",
+      "> quote",
+      ">",
+      "> # quoted heading",
+      "",
+      "***",
+      "",
+      "End.",
+    ].join("\n"),
+    math: ["Before.", "", "$$", "a = b", "", "c = d", "$$", "", "## After", "", "$$x$$"].join("\n"),
+    html: ["<details>", "", "## Inside", "", "</details>", "", "## After", ""].join("\n"),
+    htmlComment: ["## Before", "", "<!--", "", "# hidden", "", "-->", "", "## After"].join("\n"),
+    references:
+      "See [the docs][docs].\n\n## Section\n\nMore[^1].\n\n[docs]: https://example.com\n\n[^1]: A note.",
+  };
+
+  function renderStreamingAndComplete(text: string, props: MarkdownProps = {}) {
+    const render = (isStreaming: boolean) =>
+      renderWithQueryClient(
+        <ChatMarkdown text={text} cwd="/tmp/project" isStreaming={isStreaming} {...props} />,
+      );
+    return { streaming: render(true), complete: render(false) };
+  }
+
+  it.each(Object.entries(PARITY_CORPUS))(
+    "renders %s identically while streaming and when complete",
+    (_name, text) => {
+      const { streaming, complete } = renderStreamingAndComplete(text);
+      expect(streaming).toBe(complete);
+      const found = renderStreamingAndComplete(text, { findQuery: "e" });
+      expect(found.streaming).toBe(found.complete);
+      expect(found.streaming).toContain("data-chat-find-start");
+    },
+  );
+
+  it("splits the streaming samples into several blocks", () => {
+    for (const [name, text] of Object.entries(PARITY_CORPUS)) {
+      const blockCount = splitStreamingMarkdownBlocks(text).blocks.length;
+      if (name === "references" || name === "htmlComment") expect(blockCount, name).toBe(1);
+      else expect(blockCount, name).toBeGreaterThan(1);
+    }
+  });
+
+  it("keeps find offsets and bidi blocks aligned in later blocks", () => {
+    const text = PARITY_CORPUS.fences! + "\n\nAn error appears here, and `/tmp/error.ts` too.";
+    const startOffset = text.lastIndexOf("error");
+    const { streaming, complete } = renderStreamingAndComplete(text, {
+      findQuery: "error",
+      findActiveRange: { startOffset, endOffset: startOffset + "error".length },
+      directionMode: "auto-blocks",
+    });
+    expect(streaming).toBe(complete);
+    expect(streaming).toContain(`data-chat-find-start="${String(startOffset)}"`);
+    expect(streaming).toContain('data-chat-find-match="active"');
+    expect(streaming).toContain('<h2 dir="ltr">');
+  });
+});
+
+describe("defaultWrapCode", () => {
+  it("defaults fenced code blocks to unwrapped and wraps when defaultWrapCode is true", async () => {
+    const { default: ChatMarkdown } = await import("./ChatMarkdown");
+    const sample = "```ts\nconst longUrl = 'https://example.com/' + 'a'.repeat(120);\n```";
+
+    const unwrapped = renderWithQueryClient(
+      <ChatMarkdown text={sample} cwd={undefined} isStreaming={false} />,
+    );
+    expect(unwrapped).toContain('data-wrap="false"');
+
+    const wrapped = renderWithQueryClient(
+      <ChatMarkdown text={sample} cwd={undefined} isStreaming={false} defaultWrapCode />,
+    );
+    expect(wrapped).toContain('data-wrap="true"');
   });
 });

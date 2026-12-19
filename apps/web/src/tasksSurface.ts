@@ -1,0 +1,31 @@
+import { TASKS_UNAVAILABLE_ERROR_CODE } from "@synara/contracts";
+import { create } from "zustand";
+
+import { isBetaFeatureOn } from "./betaFeatures";
+
+export const TASKS_OFFERED_BY_BUILD = isBetaFeatureOn("tasks");
+
+const useTasksRefusalStore = create<{ refused: boolean }>(() => ({ refused: false }));
+
+export function isTasksRefusal(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    error.code === TASKS_UNAVAILABLE_ERROR_CODE
+  );
+}
+
+export function noteTasksRefusal(error: unknown): boolean {
+  if (!isTasksRefusal(error)) return false;
+  useTasksRefusalStore.setState({ refused: true });
+  return true;
+}
+
+export function isTasksSurfaceEnabled(): boolean {
+  return TASKS_OFFERED_BY_BUILD && !useTasksRefusalStore.getState().refused;
+}
+
+export function useTasksSurfaceEnabled(): boolean {
+  return useTasksRefusalStore((state) => TASKS_OFFERED_BY_BUILD && !state.refused);
+}

@@ -2,29 +2,27 @@ import { SchemaIssue, Schema } from "effect";
 
 import type { ProjectionRepositoryError } from "../persistence/Errors.ts";
 
-export class OrchestrationCommandJsonParseError extends Schema.TaggedErrorClass<OrchestrationCommandJsonParseError>()(
-  "OrchestrationCommandJsonParseError",
-  {
-    detail: Schema.String,
-    cause: Schema.optional(Schema.Defect),
-  },
-) {
-  override get message(): string {
-    return `Invalid orchestration command JSON: ${this.detail}`;
-  }
-}
+export const NATIVE_REVIEW_ATTACHMENTS_UNSUPPORTED =
+  "Native code reviews do not support attachments. Send the files as a normal message.";
 
-export class OrchestrationCommandDecodeError extends Schema.TaggedErrorClass<OrchestrationCommandDecodeError>()(
-  "OrchestrationCommandDecodeError",
-  {
-    issue: Schema.String,
-    cause: Schema.optional(Schema.Defect),
-  },
-) {
-  override get message(): string {
-    return `Invalid orchestration command payload: ${this.issue}`;
-  }
-}
+// A steer named the turn it meant to join and that turn is no longer the one running.
+// Nothing was accepted; clients match this detail to send the message as a follow-up.
+export const STEER_TARGET_TURN_NOT_RUNNING =
+  "The turn this message was steering is no longer running.";
+
+// The decider found nothing to change, e.g. a repeated idempotent command. Callers that
+// treat such a repeat as success match this detail.
+export const COMMAND_PRODUCED_NO_EVENTS = "Command produced no events.";
+
+export const threadModelSelectionChangedDetail = (threadId: string): string =>
+  `Thread '${threadId}' model selection changed before the conditional update.`;
+
+// Obsolete provider output is an expected race with rollback. It must not
+// produce a rejection receipt or poison the provider journal on replay.
+export class OrchestrationTurnRemovedError extends Schema.TaggedErrorClass<OrchestrationTurnRemovedError>()(
+  "OrchestrationTurnRemovedError",
+  { threadId: Schema.String, turnId: Schema.String },
+) {}
 
 export class OrchestrationCommandInvariantError extends Schema.TaggedErrorClass<OrchestrationCommandInvariantError>()(
   "OrchestrationCommandInvariantError",
@@ -122,41 +120,27 @@ export class OrchestrationProjectorDecodeError extends Schema.TaggedErrorClass<O
   }
 }
 
-export class OrchestrationListenerCallbackError extends Schema.TaggedErrorClass<OrchestrationListenerCallbackError>()(
-  "OrchestrationListenerCallbackError",
-  {
-    listener: Schema.Literals(["read-model", "domain-event"]),
-    detail: Schema.String,
-    cause: Schema.optional(Schema.Defect),
-  },
+export class ProviderDeliveryRecoveryError extends Schema.TaggedErrorClass<ProviderDeliveryRecoveryError>()(
+  "ProviderDeliveryRecoveryError",
+  { reason: Schema.Literals(["stop-required", "stop-unconfirmed"]) },
 ) {
   override get message(): string {
-    return `Orchestration ${this.listener} listener failed: ${this.detail}`;
+    return this.reason === "stop-required"
+      ? "Stop this run, wait for it to finish stopping, then try Unblock thread again."
+      : "The host has not confirmed that this run stopped. Retry Stop, then try Unblock thread again.";
   }
 }
 
 export type OrchestrationDispatchError =
   | ProjectionRepositoryError
+  | OrchestrationTurnRemovedError
   | OrchestrationCommandAdmissionError
   | OrchestrationCommandInvariantError
   | OrchestrationCommandInternalError
   | OrchestrationCommandIdentityCollisionError
   | OrchestrationCommandPreviouslyRejectedError
   | OrchestrationCommandTimeoutError
-  | OrchestrationProjectorDecodeError
-  | OrchestrationListenerCallbackError;
-
-export type OrchestrationEngineError =
-  | OrchestrationDispatchError
-  | OrchestrationCommandJsonParseError
-  | OrchestrationCommandDecodeError;
-
-export function toOrchestrationCommandDecodeError(error: Schema.SchemaError) {
-  return new OrchestrationCommandDecodeError({
-    issue: SchemaIssue.makeFormatterDefault()(error.issue),
-    cause: error,
-  });
-}
+  | OrchestrationProjectorDecodeError;
 
 export function toProjectorDecodeError(eventType: string) {
   return (error: Schema.SchemaError): OrchestrationProjectorDecodeError =>
@@ -164,21 +148,5 @@ export function toProjectorDecodeError(eventType: string) {
       eventType,
       issue: SchemaIssue.makeFormatterDefault()(error.issue),
       cause: error,
-    });
-}
-
-export function toOrchestrationJsonParseError(cause: unknown) {
-  return new OrchestrationCommandJsonParseError({
-    detail: `Failed to parse orchestration command JSON`,
-    cause,
-  });
-}
-
-export function toListenerCallbackError(listener: "read-model" | "domain-event") {
-  return (cause: unknown): OrchestrationListenerCallbackError =>
-    new OrchestrationListenerCallbackError({
-      listener,
-      detail: `Failed to invoke orchestration ${listener} listener`,
-      cause,
     });
 }

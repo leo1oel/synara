@@ -1,15 +1,11 @@
-// FILE: SettingControls.tsx
-// Purpose: Reusable settings row controls (reset button, select, segmented control).
-// Layer: Settings UI components
-// Exports: SettingResetButton, SettingsSelectControl, SettingsSegmentedControl,
-//          useSettingsRestoreSignal
-
 import { type ReactNode, useEffect, useEffectEvent, useRef } from "react";
+import { useTranslation } from "~/i18n";
 import { cn } from "~/lib/utils";
 import { Button } from "~/components/ui/button";
 import { Select, SelectTrigger, SelectValue } from "~/components/ui/select";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
-import { Undo2Icon } from "~/lib/icons";
+import { useRadioGroupKeyboardNav } from "~/hooks/useRadioGroupKeyboardNav";
+import { ResetIcon } from "~/lib/icons";
 import { SETTINGS_CONTROL_RADIUS_CLASS_NAME } from "~/settingsPanelStyles";
 import { SettingsSelectPopup } from "./SettingsPanelPrimitives";
 
@@ -25,6 +21,7 @@ export function useSettingsRestoreSignal(epoch: number, onRestore: () => void): 
 }
 
 export function SettingResetButton({ label, onClick }: { label: string; onClick: () => void }) {
+  const { t } = useTranslation();
   return (
     <Tooltip>
       <TooltipTrigger
@@ -32,31 +29,33 @@ export function SettingResetButton({ label, onClick }: { label: string; onClick:
           <Button
             size="icon-xs"
             variant="ghost"
-            aria-label={`Reset ${label} to default`}
+            aria-label={t("settings:resetToDefault", { setting: label })}
             className="size-5 rounded-lg p-0 text-muted-foreground hover:text-foreground"
             onClick={(event) => {
               event.stopPropagation();
               onClick();
             }}
           >
-            <Undo2Icon className="size-3" />
+            <ResetIcon className="size-3" />
           </Button>
         }
       />
-      <TooltipPopup side="top">Reset to default</TooltipPopup>
+      <TooltipPopup side="top">{t("common:theme_resetToDefault")}</TooltipPopup>
     </Tooltip>
   );
 }
 
 export function SettingsSelectControl({
   value,
+  disabled,
   onValueChange,
   ariaLabel,
   triggerClassName: triggerClassNameProp,
   valueContent,
   children,
 }: {
-  value: string;
+  value: string | null;
+  disabled?: boolean;
   onValueChange: (value: string) => void;
   ariaLabel: string;
   triggerClassName?: string;
@@ -67,6 +66,7 @@ export function SettingsSelectControl({
   return (
     <Select
       value={value}
+      disabled={disabled}
       onValueChange={(next) => {
         if (next !== null) onValueChange(next);
       }}
@@ -85,27 +85,32 @@ export function SettingsSelectControl({
 export type SettingsSegmentedOption<T extends string> = {
   value: T;
   label: string;
-  icon?: ReactNode;
 };
 
-/** Inline row of toggle buttons used in place of a select when there are only a
- *  handful of mutually exclusive options (e.g. theme: Light / Dark / System).
- *  The active option reads as a filled pill; the rest stay quiet until hovered. */
 export function SettingsSegmentedControl<T extends string>({
   value,
   onValueChange,
   options,
   ariaLabel,
+  disabled,
 }: {
   value: T;
   onValueChange: (value: T) => void;
   options: readonly SettingsSegmentedOption<T>[];
   ariaLabel: string;
+  disabled?: boolean;
 }) {
+  const { t } = useTranslation();
+  const radioItemProps = useRadioGroupKeyboardNav({
+    values: options.map((option) => option.value),
+    value,
+    onValueChange,
+  });
   return (
     <div
       role="radiogroup"
       aria-label={ariaLabel}
+      aria-disabled={disabled || undefined}
       className="inline-flex w-full items-center gap-1 sm:w-auto"
     >
       {options.map((option) => {
@@ -122,10 +127,11 @@ export function SettingsSegmentedControl<T extends string>({
               "flex-1 sm:flex-none",
               !isActive && "text-muted-foreground",
             )}
+            disabled={disabled}
             onClick={() => onValueChange(option.value)}
+            {...radioItemProps(option.value)}
           >
-            {option.icon}
-            {option.label}
+            {t(option.label)}
           </Button>
         );
       })}

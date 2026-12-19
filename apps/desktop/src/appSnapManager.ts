@@ -1,7 +1,4 @@
-// FILE: appSnapManager.ts
-// Purpose: Owns the macOS AppSnap helper lifecycle, permission state, and pending captures.
-// Layer: Desktop main-process service
-// Depends on: A signed Swift helper plus narrow filesystem/process adapters.
+import { stopNativeHelper } from "./stopNativeHelper";
 
 import * as ChildProcess from "node:child_process";
 import * as Crypto from "node:crypto";
@@ -16,11 +13,15 @@ import {
   type DesktopAppSnapCapture,
   type DesktopAppSnapErrorEvent,
   type DesktopAppSnapPermission,
+  type DesktopAppSnapPermissionGuideState,
+  type DesktopAppSnapPermissionKind,
   type DesktopAppSnapPlatform,
+  type DesktopAppSnapSettingsPane,
   type DesktopAppSnapShortcut,
   type DesktopAppSnapShortcutAvailability,
   type DesktopAppSnapShortcutUpdateResult,
   type DesktopAppSnapState,
+  type DesktopAppSnapWindowEntry,
 } from "@synara/contracts";
 import {
   DEFAULT_APP_SNAP_SHORTCUT,
@@ -38,9 +39,26 @@ const PENDING_CAPTURE_FILE_PATTERN = /^pending-([a-f0-9]{64})\.json$/;
 const PENDING_CAPTURE_IMAGE_PATTERN = /^pending-([a-f0-9]{64})\.png$/;
 const HELPER_CAPTURE_IMAGE_PATTERN =
   /^appsnap-([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\.png$/;
+const ORPHANED_PICKER_IMAGE_PATTERN =
+  /^appsnap-picker-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.png$/;
+const LIST_WINDOWS_TIMEOUT_MS = 5_000;
+const CAPTURE_WINDOW_TIMEOUT_MS = 20_000;
+const PERMISSION_COMMAND_TIMEOUT_MS = 10_000;
+const GUIDE_GRANT_WATCH_MAX_MS = 10 * 60 * 1000;
+const MAX_MACOS_WINDOW_ID = 0xffff_ffff;
+/** Thread ids are short opaque tokens; anything longer is not one the host sent. */
+const MAX_ISLAND_THREAD_ID_LENGTH = 256;
+/** A reply typed in the island; far below what a turn accepts. */
+const MAX_ISLAND_CHAT_TEXT_LENGTH = 20_000;
+// Late helper answers to timed-out or interrupted picker requests are dropped
+// instead of being consumed as unsolicited hotkey captures.
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 type AppSnapHelperProcess = ChildProcess.ChildProcessByStdio<Writable | null, Readable, Readable>;
+type AppSnapPermissionCommand =
+  | "--check-permissions"
+  | "--request-permissions"
+  | "--prepare-permission-setup";
 
 interface PendingAppSnapCaptureRecord {
   capture: DesktopAppSnapCapture;
@@ -61,14 +79,29 @@ interface StoredPendingAppSnapCapture {
   sourceWindowTitle: string | null;
 }
 
-type AppSnapHelperMessage =
+export type AppSnapHelperMessage =
   | {
       type: "permissions";
-      inputMonitoring: "granted" | "denied";
-      screenRecording: "granted" | "denied";
+      accessibility?: "granted" | "denied";
+      inputMonitoring?: "granted" | "denied";
+      screenRecording?: "granted" | "denied";
     }
   | { type: "ready" }
   | { type: "triggered"; id: string; capturedAt?: string }
+  | { type: "escape"; capturedAt?: string }
+  | {
+      type: "physical-input";
+      kind: "keyboard" | "pointer";
+      pid?: number;
+      windowId?: number;
+      eventType?: number;
+      sourcePid?: number;
+      sourceStateId?: number;
+      sourceTagged?: boolean;
+      modifierKey?: boolean;
+      capturedAt?: string;
+    }
+  | { type: "escape-monitor-state"; armed: boolean; capturedAt?: string }
   | {
       type: "captured";
       id: string;
@@ -80,24 +113,59 @@ type AppSnapHelperMessage =
       sourceAppIconDataUrl?: string | null;
       sourceWindowTitle?: string | null;
     }
+  | { type: "windows"; requestId: string; windows: DesktopAppSnapWindowEntry[] }
+  | { type: "permission-guide"; state: DesktopAppSnapPermissionGuideState }
+  | { type: "island-placement"; kind: "notch" | "pill"; notchWidth: number; notchHeight: number }
+  | { type: "island-open-thread"; threadId: string }
+  | { type: "island-open-app" }
+  | { type: "island-chat-open"; threadId: string }
+  | { type: "island-chat-close" }
+  | { type: "island-chat-send"; threadId: string; text: string }
+  | {
+      type: "island-chat-approval";
+      threadId: string;
+      requestId: string;
+      decision: "accept" | "decline";
+    }
+  | { type: "island-chat-stop"; threadId: string }
+  | { type: "island-chat-popout"; threadId: string }
+  | { type: "island-chat-toggle"; threadId: string; itemId: string; open: boolean }
+  | {
+      type: "release-held-input";
+      released?: boolean;
+      reason?: string;
+      details?: string[];
+    }
   | {
       type: "error";
       id?: string;
       code: string;
       message: string;
       capturedAt?: string;
+      requestId?: string;
     };
+
+interface PendingAppSnapRequest<T> {
+  resolve: (value: T) => void;
+  reject: (error: Error) => void;
+  timer: NodeJS.Timeout;
+}
 
 export interface DesktopAppSnapManagerOptions {
   platform: NodeJS.Platform;
   helperPath: string;
   captureDirectory: string;
   excludedBundleId: string;
+  appDisplayName?: string;
+  appBundlePath?: string;
   onState: (state: DesktopAppSnapState) => void;
   onCaptured: (capture: DesktopAppSnapCapture) => void;
   onError: (error: DesktopAppSnapErrorEvent, focusApp: boolean) => void;
+  onPermissionGuideState?: (state: DesktopAppSnapPermissionGuideState) => void;
   now?: () => Date;
   spawn?: typeof ChildProcess.spawn;
+  openSettingsPane?: (pane: DesktopAppSnapSettingsPane) => void;
+  closeSettingsApp?: () => void;
   shortcutRegistry?: {
     register: (accelerator: string, callback: () => void) => boolean;
     unregister: (accelerator: string) => void;
@@ -252,22 +320,77 @@ export function parseAppSnapHelperMessage(line: string): AppSnapHelperMessage | 
   if (!parsed || typeof parsed !== "object") return null;
   const value = parsed as Record<string, unknown>;
 
-  if (
-    value.type === "permissions" &&
-    isPermission(value.inputMonitoring) &&
-    isPermission(value.screenRecording)
-  ) {
-    return {
+  if (value.type === "permissions") {
+    const permissions: Extract<AppSnapHelperMessage, { type: "permissions" }> = {
       type: "permissions",
-      inputMonitoring: value.inputMonitoring,
-      screenRecording: value.screenRecording,
+      ...(isPermission(value.accessibility) ? { accessibility: value.accessibility } : {}),
+      ...(isPermission(value.inputMonitoring) ? { inputMonitoring: value.inputMonitoring } : {}),
+      ...(isPermission(value.screenRecording) ? { screenRecording: value.screenRecording } : {}),
     };
+    if (
+      permissions.accessibility !== undefined ||
+      permissions.inputMonitoring !== undefined ||
+      permissions.screenRecording !== undefined
+    ) {
+      return permissions;
+    }
+    return null;
   }
   if (value.type === "ready") return { type: "ready" };
   if (value.type === "triggered" && typeof value.id === "string" && value.id.length > 0) {
     return {
       type: "triggered",
       id: value.id,
+      ...(typeof value.capturedAt === "string" ? { capturedAt: value.capturedAt } : {}),
+    };
+  }
+  if (value.type === "escape") {
+    return {
+      type: "escape",
+      ...(typeof value.capturedAt === "string" ? { capturedAt: value.capturedAt } : {}),
+    };
+  }
+  if (value.type === "escape-monitor-state" && typeof value.armed === "boolean") {
+    return {
+      type: "escape-monitor-state",
+      armed: value.armed,
+      ...(typeof value.capturedAt === "string" ? { capturedAt: value.capturedAt } : {}),
+    };
+  }
+  if (value.type === "physical-input" && (value.kind === "keyboard" || value.kind === "pointer")) {
+    const eventType =
+      typeof value.eventType === "number" && [1, 3, 10, 12, 22, 25].includes(value.eventType)
+        ? value.eventType
+        : undefined;
+    return {
+      type: "physical-input",
+      kind: value.kind,
+      ...(typeof value.pid === "number" &&
+      Number.isSafeInteger(value.pid) &&
+      value.pid > 0 &&
+      value.pid <= 0x7fffffff
+        ? { pid: value.pid }
+        : {}),
+      ...(typeof value.windowId === "number" &&
+      Number.isSafeInteger(value.windowId) &&
+      value.windowId > 0 &&
+      value.windowId <= 0xffffffff
+        ? { windowId: value.windowId }
+        : {}),
+      ...(eventType !== undefined ? { eventType } : {}),
+      ...(typeof value.sourcePid === "number" &&
+      Number.isSafeInteger(value.sourcePid) &&
+      value.sourcePid >= 0 &&
+      value.sourcePid <= 0x7fffffff
+        ? { sourcePid: value.sourcePid }
+        : {}),
+      ...(typeof value.sourceStateId === "number" && [-1, 0, 1].includes(value.sourceStateId)
+        ? { sourceStateId: value.sourceStateId }
+        : {}),
+      ...(typeof value.sourceTagged === "boolean" ? { sourceTagged: value.sourceTagged } : {}),
+      ...(eventType === 12 && typeof value.modifierKey === "boolean"
+        ? { modifierKey: value.modifierKey }
+        : {}),
       ...(typeof value.capturedAt === "string" ? { capturedAt: value.capturedAt } : {}),
     };
   }
@@ -312,7 +435,116 @@ export function parseAppSnapHelperMessage(line: string): AppSnapHelperMessage | 
       message: value.message,
       ...(typeof value.id === "string" && value.id.length > 0 ? { id: value.id } : {}),
       ...(typeof value.capturedAt === "string" ? { capturedAt: value.capturedAt } : {}),
+      ...(typeof value.requestId === "string" && value.requestId.length > 0
+        ? { requestId: value.requestId }
+        : {}),
     };
+  }
+  if (
+    value.type === "windows" &&
+    typeof value.requestId === "string" &&
+    Array.isArray(value.windows)
+  ) {
+    const windows: DesktopAppSnapWindowEntry[] = [];
+    for (const candidate of value.windows) {
+      if (!candidate || typeof candidate !== "object") continue;
+      const entry = candidate as Record<string, unknown>;
+      if (
+        typeof entry.windowId !== "number" ||
+        !Number.isInteger(entry.windowId) ||
+        entry.windowId <= 0 ||
+        entry.windowId > MAX_MACOS_WINDOW_ID
+      ) {
+        continue;
+      }
+      windows.push({
+        windowId: entry.windowId,
+        appName: normalizeOptionalText(entry.appName),
+        bundleIdentifier: normalizeOptionalText(entry.bundleIdentifier),
+        windowTitle: normalizeOptionalText(entry.windowTitle),
+        appIconDataUrl: normalizeAppIconDataUrl(entry.appIconDataUrl),
+      });
+    }
+    return { type: "windows", requestId: value.requestId, windows };
+  }
+  if (
+    value.type === "permission-guide" &&
+    (value.state === "closed" || value.state === "granted")
+  ) {
+    return { type: "permission-guide", state: value.state };
+  }
+  if (
+    value.type === "island-placement" &&
+    (value.kind === "notch" || value.kind === "pill") &&
+    typeof value.notchWidth === "number" &&
+    Number.isFinite(value.notchWidth) &&
+    typeof value.notchHeight === "number" &&
+    Number.isFinite(value.notchHeight)
+  ) {
+    return {
+      type: "island-placement",
+      kind: value.kind,
+      notchWidth: value.notchWidth,
+      notchHeight: value.notchHeight,
+    };
+  }
+  if (
+    value.type === "island-open-thread" &&
+    typeof value.threadId === "string" &&
+    value.threadId.length > 0 &&
+    value.threadId.length <= MAX_ISLAND_THREAD_ID_LENGTH
+  ) {
+    return { type: "island-open-thread", threadId: value.threadId };
+  }
+  if (value.type === "island-open-app") return { type: "island-open-app" };
+  if (value.type === "island-chat-close") return { type: "island-chat-close" };
+  if (
+    (value.type === "island-chat-open" ||
+      value.type === "island-chat-send" ||
+      value.type === "island-chat-approval" ||
+      value.type === "island-chat-stop" ||
+      value.type === "island-chat-toggle" ||
+      value.type === "island-chat-popout") &&
+    typeof value.threadId === "string" &&
+    value.threadId.length > 0 &&
+    value.threadId.length <= MAX_ISLAND_THREAD_ID_LENGTH
+  ) {
+    const threadId = value.threadId;
+    if (
+      value.type === "island-chat-open" ||
+      value.type === "island-chat-stop" ||
+      value.type === "island-chat-popout"
+    ) {
+      return { type: value.type, threadId };
+    }
+    if (value.type === "island-chat-toggle") {
+      const { itemId, open } = value;
+      return typeof itemId === "string" &&
+        itemId.length > 0 &&
+        itemId.length <= MAX_ISLAND_THREAD_ID_LENGTH &&
+        typeof open === "boolean"
+        ? { type: "island-chat-toggle", threadId, itemId, open }
+        : null;
+    }
+    if (value.type === "island-chat-send") {
+      const text = typeof value.text === "string" ? value.text.trim() : "";
+      if (text.length === 0 || text.length > MAX_ISLAND_CHAT_TEXT_LENGTH) return null;
+      return { type: "island-chat-send", threadId, text };
+    }
+    if (
+      typeof value.requestId === "string" &&
+      value.requestId.length > 0 &&
+      value.requestId.length <= MAX_ISLAND_THREAD_ID_LENGTH &&
+      (value.decision === "accept" || value.decision === "decline")
+    ) {
+      return {
+        type: "island-chat-approval",
+        threadId,
+        requestId: value.requestId,
+        decision: value.decision,
+      };
+    }
+    return null;
   }
   return null;
 }
@@ -322,15 +554,55 @@ export function isPathInsideDirectory(directory: string, candidate: string): boo
   return relative.length > 0 && !relative.startsWith(`..${Path.sep}`) && relative !== "..";
 }
 
-function permissionRequiredMessage(
-  inputMonitoring: DesktopAppSnapPermission,
-  screenRecording: DesktopAppSnapPermission,
-): string {
+function permissionRequiredMessage(permissions: {
+  accessibility?: DesktopAppSnapPermission | undefined;
+  inputMonitoring: DesktopAppSnapPermission;
+  screenRecording: DesktopAppSnapPermission;
+}): string {
   const missing: string[] = [];
-  if (inputMonitoring !== "granted") missing.push("Input Monitoring");
-  if (screenRecording !== "granted") missing.push("Screen Recording");
+  if (permissions.accessibility !== undefined && permissions.accessibility !== "granted") {
+    missing.push("Accessibility");
+  }
+  if (permissions.inputMonitoring !== "granted") missing.push("Input Monitoring");
+  if (permissions.screenRecording !== "granted") missing.push("Screen Recording");
   return `Allow ${missing.join(" and ")} in macOS System Settings, then try again.`;
 }
+
+const APP_SNAP_PERMISSION_KIND_GUIDE_PANES: Record<
+  DesktopAppSnapPermissionKind,
+  DesktopAppSnapSettingsPane
+> = {
+  accessibility: "accessibility",
+  inputMonitoring: "input-monitoring",
+  screenRecording: "screen-recording",
+};
+
+const APP_SNAP_PERMISSION_SETUP_ORDER: readonly DesktopAppSnapPermissionKind[] = [
+  "accessibility",
+  "inputMonitoring",
+  "screenRecording",
+];
+
+const APP_SNAP_LEGACY_PERMISSION_KINDS: readonly DesktopAppSnapPermissionKind[] = [
+  "inputMonitoring",
+  "screenRecording",
+];
+
+function isLegacyPermissionSet(permissions: readonly DesktopAppSnapPermissionKind[]): boolean {
+  return (
+    permissions.length === APP_SNAP_LEGACY_PERMISSION_KINDS.length &&
+    APP_SNAP_LEGACY_PERMISSION_KINDS.every((kind) => permissions.includes(kind))
+  );
+}
+
+const APP_SNAP_GUIDE_PANE_PERMISSION_KINDS: Record<
+  DesktopAppSnapSettingsPane,
+  DesktopAppSnapPermissionKind
+> = {
+  accessibility: "accessibility",
+  "input-monitoring": "inputMonitoring",
+  "screen-recording": "screenRecording",
+};
 
 function isPermissionErrorCode(code: string): boolean {
   return (
@@ -346,9 +618,17 @@ function isBenignCaptureErrorCode(code: string): boolean {
 
 export class DesktopAppSnapManager {
   readonly #options: Required<Pick<DesktopAppSnapManagerOptions, "now" | "spawn">> &
-    Omit<DesktopAppSnapManagerOptions, "now" | "spawn">;
+    Omit<
+      DesktopAppSnapManagerOptions,
+      "now" | "spawn" | "appDisplayName" | "appBundlePath" | "onPermissionGuideState"
+    > & {
+      appDisplayName: string;
+      appBundlePath: string;
+      onPermissionGuideState: (state: DesktopAppSnapPermissionGuideState) => void;
+    };
   readonly #platform: DesktopAppSnapPlatform;
   #enabled = false;
+  #accessibilityPermission: DesktopAppSnapPermission | undefined = undefined;
   #inputMonitoringPermission: DesktopAppSnapPermission = "unknown";
   #screenRecordingPermission: DesktopAppSnapPermission = "unknown";
   #status: DesktopAppSnapState["status"];
@@ -359,17 +639,47 @@ export class DesktopAppSnapManager {
   #watchReconcileRequested = false;
   #permissionProcess: AppSnapHelperProcess | null = null;
   #permissionCommandQueue: Promise<void> = Promise.resolve();
+  readonly #permissionCheckCache = new Map<DesktopAppSnapPermissionKind, number>();
+  readonly #permissionChecks = new Map<string, Promise<boolean>>();
+  #permissionSetupFailure: {
+    code: NonNullable<DesktopAppSnapState["permissionSetupErrorCode"]>;
+    message: string;
+  } | null = null;
   #disposed = false;
+  #requestedCapture: { id: string; cancel: () => void } | null = null;
   #intentionalWatchStop = false;
   #pendingCaptures: PendingAppSnapCaptureRecord[] = [];
   #pendingCapturesLoadPromise: Promise<void> | null = null;
   #captureReadQueue: Promise<void> = Promise.resolve();
   #shortcut: DesktopAppSnapShortcut = DEFAULT_APP_SNAP_SHORTCUT;
   #registeredAccelerator: string | null = null;
+  #pendingWindowRequests = new Map<string, PendingAppSnapRequest<DesktopAppSnapWindowEntry[]>>();
+  #pendingCaptureRequests = new Map<string, PendingAppSnapRequest<DesktopAppSnapCapture>>();
+  #timedOutCaptureRequestIds = new Set<string>();
+  #guideProcess: AppSnapHelperProcess | null = null;
+  #guideOutputLines: Readline.Interface | null = null;
+  #lastGuideState: DesktopAppSnapPermissionGuideState | null = null;
+  // macOS never lets a running process see a fresh Accessibility grant, so the manager re-checks via a newly spawned helper.
+  #activeGuidePane: DesktopAppSnapSettingsPane | null = null;
+  #guideGrantWatch: {
+    child: AppSnapHelperProcess;
+    timer: NodeJS.Timeout;
+    startedAt: number;
+    pending: boolean;
+  } | null = null;
+  #guidePaneQueue: DesktopAppSnapSettingsPane[] = [];
+  #guideSessionKinds: readonly DesktopAppSnapPermissionKind[] = [];
+  #guideSessionGeneration = 0;
+  #lastEmittedStateJson: string | null = null;
+  #guideSessionOpensSettings = false;
+  #guideSessionOpenedSettings = false;
 
   constructor(options: DesktopAppSnapManagerOptions) {
     this.#options = {
       ...options,
+      appDisplayName: options.appDisplayName ?? "",
+      appBundlePath: options.appBundlePath ?? "",
+      onPermissionGuideState: options.onPermissionGuideState ?? (() => undefined),
       now: options.now ?? (() => new Date()),
       spawn: options.spawn ?? ChildProcess.spawn,
     };
@@ -384,17 +694,29 @@ export class DesktopAppSnapManager {
       platform: this.#platform,
       supported: this.#platform === "macos",
       enabled: this.#enabled,
-      status: this.#status,
+      status: this.#permissionSetupFailure ? "error" : this.#status,
       shortcut: this.#platform === "macos" ? this.#shortcut : null,
       inputMonitoringPermission: this.#inputMonitoringPermission,
       screenRecordingPermission: this.#screenRecordingPermission,
-      message: this.#message,
+      ...(this.#accessibilityPermission !== undefined
+        ? { accessibilityPermission: this.#accessibilityPermission }
+        : {}),
+      message: this.#permissionSetupFailure?.message ?? this.#message,
+      ...(this.#permissionSetupFailure
+        ? { permissionSetupErrorCode: this.#permissionSetupFailure.code }
+        : {}),
+      appDisplayName: this.#options.appDisplayName,
     };
   }
 
-  async refreshState(): Promise<DesktopAppSnapState> {
+  async refreshState(
+    permissions?: readonly DesktopAppSnapPermissionKind[],
+    options: { readonly force?: boolean } = {},
+  ): Promise<DesktopAppSnapState> {
     if (this.#platform !== "macos" || this.#disposed) return this.getState();
-    if (!(await this.#runPermissionCommand("--check-permissions"))) return this.getState();
+    if (!(await this.#runPermissionCommand("--check-permissions", permissions, !options.force))) {
+      return this.getState();
+    }
     await this.#reconcileWatchProcess();
     return this.getState();
   }
@@ -453,11 +775,6 @@ export class DesktopAppSnapManager {
     }
   }
 
-  /**
-   * Adopts any well-formed shortcut, even one the availability probe rejects:
-   * a persisted chord that another app grabbed since last launch must surface
-   * as an error state from reconciliation, not silently keep the old chord.
-   */
   async setShortcut(shortcut: unknown): Promise<DesktopAppSnapShortcutUpdateResult> {
     const availability = this.checkShortcut(shortcut);
     if (
@@ -476,11 +793,59 @@ export class DesktopAppSnapManager {
     return { state: this.getState(), availability };
   }
 
-  async requestPermissions(): Promise<DesktopAppSnapState> {
+  async requestPermissions(
+    permissions?: readonly DesktopAppSnapPermissionKind[],
+  ): Promise<DesktopAppSnapState> {
     if (this.#platform !== "macos" || this.#disposed) return this.getState();
-    if (!(await this.#runPermissionCommand("--request-permissions"))) return this.getState();
+    this.#permissionSetupFailure = null;
+    this.#permissionCheckCache.clear();
+    if (!(await this.#runPermissionCommand("--request-permissions", permissions))) {
+      return this.getState();
+    }
     await this.#reconcileWatchProcess();
     return this.getState();
+  }
+
+  /** The OS prompt adds the app with its switch off and cannot be re-raised once denied, so the guide never raises one. */
+  async startPermissionSetup(
+    permissions: readonly DesktopAppSnapPermissionKind[],
+    options: { readonly throwOnFailure?: boolean } = {},
+  ): Promise<DesktopAppSnapState> {
+    if (this.#platform !== "macos" || this.#disposed) return this.getState();
+    if (permissions.length === 0) return this.getState();
+    this.hidePermissionGuide();
+    const generation = this.#guideSessionGeneration;
+    this.#permissionSetupFailure = null;
+    this.#permissionCheckCache.clear();
+    const prepared = await this.#runPermissionCommand(
+      "--prepare-permission-setup",
+      permissions,
+      false,
+      generation,
+    );
+    if (prepared && !this.#disposed && generation === this.#guideSessionGeneration) {
+      this.#guidePaneQueue = [...new Set(permissions)]
+        .sort(
+          (left, right) =>
+            APP_SNAP_PERMISSION_SETUP_ORDER.indexOf(left) -
+            APP_SNAP_PERMISSION_SETUP_ORDER.indexOf(right),
+        )
+        .map((kind) => APP_SNAP_PERMISSION_KIND_GUIDE_PANES[kind]);
+      this.#guideSessionKinds = [...permissions];
+      this.#guideSessionOpensSettings = true;
+      this.#guideSessionOpenedSettings = false;
+      this.#advancePermissionGuide();
+      await this.#reconcileWatchProcess();
+    }
+    const state = this.getState();
+    if (
+      options.throwOnFailure &&
+      state.status === "error" &&
+      (state.permissionSetupErrorCode || (!prepared && generation === this.#guideSessionGeneration))
+    ) {
+      throw new Error(state.message ?? "The native helper could not verify macOS permissions.");
+    }
+    return state;
   }
 
   async listPendingCaptures(): Promise<DesktopAppSnapCapture[]> {
@@ -501,13 +866,511 @@ export class DesktopAppSnapManager {
     this.#pendingCaptures = this.#pendingCaptures.filter(({ capture }) => capture.id !== captureId);
   }
 
+  async listWindows(): Promise<DesktopAppSnapWindowEntry[]> {
+    const child = this.#requireWatchProcess();
+    const requestId = Crypto.randomUUID();
+    return await new Promise<DesktopAppSnapWindowEntry[]>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.#pendingWindowRequests.delete(requestId);
+        reject(new Error("Timed out while listing capturable windows."));
+      }, LIST_WINDOWS_TIMEOUT_MS);
+      this.#pendingWindowRequests.set(requestId, { resolve, reject, timer });
+      try {
+        child.stdin?.write(`list-windows ${requestId}\n`);
+      } catch {
+        this.#settleWindowRequest(requestId, null, new Error("AppSnap is not listening."));
+      }
+    });
+  }
+
+  async captureWindow(windowId: number): Promise<DesktopAppSnapCapture> {
+    if (!Number.isInteger(windowId) || windowId <= 0 || windowId > MAX_MACOS_WINDOW_ID) {
+      throw new Error("captureWindow requires a valid macOS window id.");
+    }
+    const child = this.#requireWatchProcess();
+    const requestId = `picker-${Crypto.randomUUID()}`;
+    return await new Promise<DesktopAppSnapCapture>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.#pendingCaptureRequests.delete(requestId);
+        this.#tombstoneCaptureRequest(requestId);
+        reject(new Error("Timed out while capturing the requested window."));
+      }, CAPTURE_WINDOW_TIMEOUT_MS);
+      this.#pendingCaptureRequests.set(requestId, { resolve, reject, timer });
+      try {
+        child.stdin?.write(`capture-window ${requestId} ${windowId}\n`);
+      } catch {
+        this.#settleCaptureRequest(requestId, null, new Error("AppSnap is not listening."));
+      }
+    });
+  }
+
+  showPermissionGuide(pane: DesktopAppSnapSettingsPane): void {
+    this.#finishGuideSession(false);
+    this.#permissionSetupFailure = null;
+    this.#spawnPermissionGuide(pane);
+  }
+
+  #finishGuideSession(success: boolean): void {
+    this.#guideSessionGeneration += 1;
+    const shouldCloseSettings = success && this.#guideSessionOpenedSettings;
+    this.#guidePaneQueue = [];
+    this.#guideSessionKinds = [];
+    this.#guideSessionOpensSettings = false;
+    this.#guideSessionOpenedSettings = false;
+    if (shouldCloseSettings) {
+      try {
+        this.#options.closeSettingsApp?.();
+      } catch {}
+    }
+  }
+
+  #spawnPermissionGuide(pane: DesktopAppSnapSettingsPane): void {
+    if (this.#platform !== "macos" || this.#disposed) return;
+    if (!FS.existsSync(this.#options.helperPath)) return;
+    this.#stopGuideProcess();
+    try {
+      const child = this.#options.spawn(
+        this.#options.helperPath,
+        [
+          "--permission-guide",
+          "--pane",
+          pane,
+          "--app-path",
+          this.#options.appBundlePath,
+          "--app-name",
+          this.#options.appDisplayName,
+        ],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+      // A helper that dies mid-write must not surface as an unhandled stream error.
+      child.stdin?.on("error", () => undefined);
+      this.#guideProcess = child;
+      this.#activeGuidePane = pane;
+      this.#lastGuideState = null;
+      this.#startGuideGrantWatch(child);
+      child.once("error", () => {
+        if (this.#guideProcess !== child) return;
+        this.#guideProcess = null;
+        this.#activeGuidePane = null;
+        this.#stopGuideGrantWatch(child);
+        this.#guideOutputLines?.close();
+        this.#guideOutputLines = null;
+        this.#lastGuideState = "closed";
+        this.#options.onPermissionGuideState("closed");
+        this.#finishGuideSession(false);
+      });
+      this.#guideOutputLines = this.#wireHelperOutput(child, (message) =>
+        this.#handleGuideMessage(child, message),
+      );
+      child.once("exit", () => {
+        this.#stopGuideGrantWatch(child);
+      });
+      child.once("close", () => {
+        if (this.#guideProcess !== child) return;
+        this.#guideProcess = null;
+        this.#activeGuidePane = null;
+        this.#stopGuideGrantWatch(child);
+        this.#guideOutputLines?.close();
+        this.#guideOutputLines = null;
+        const finalState = this.#lastGuideState;
+        if (finalState !== "closed" && finalState !== "granted") {
+          this.#lastGuideState = "closed";
+          this.#options.onPermissionGuideState("closed");
+        }
+        if (this.#guidePaneQueue.length === 0) return;
+        if (finalState !== "granted") {
+          this.#finishGuideSession(false);
+          return;
+        }
+        const sessionKinds = this.#guideSessionKinds;
+        const generation = this.#guideSessionGeneration;
+        void this.#runPermissionCommand("--check-permissions", sessionKinds)
+          .then((ok) => {
+            if (generation !== this.#guideSessionGeneration || this.#disposed) return;
+            if (ok) {
+              this.#advancePermissionGuide();
+              return;
+            }
+            this.#finishGuideSession(false);
+          })
+          .catch(() => {
+            if (generation === this.#guideSessionGeneration) this.#finishGuideSession(false);
+          });
+      });
+    } catch {}
+  }
+
+  #panePermission(pane: DesktopAppSnapSettingsPane): DesktopAppSnapPermission | undefined {
+    switch (pane) {
+      case "accessibility":
+        return this.#accessibilityPermission;
+      case "input-monitoring":
+        return this.#inputMonitoringPermission;
+      case "screen-recording":
+        return this.#screenRecordingPermission;
+    }
+  }
+
+  #advancePermissionGuide(): void {
+    while (
+      this.#guidePaneQueue.length > 0 &&
+      this.#panePermission(this.#guidePaneQueue[0]!) === "granted"
+    ) {
+      this.#guidePaneQueue.shift();
+    }
+    const pane = this.#guidePaneQueue[0];
+    if (!pane) {
+      this.#finishGuideSession(true);
+      return;
+    }
+    if (this.#guideSessionOpensSettings && this.#options.openSettingsPane) {
+      try {
+        this.#options.openSettingsPane(pane);
+      } catch {}
+      this.#guideSessionOpenedSettings = true;
+    }
+    this.#spawnPermissionGuide(pane);
+  }
+
+  hidePermissionGuide(): void {
+    this.#finishGuideSession(false);
+    this.#stopGuideProcess();
+  }
+
+  #stopGuideProcess(): void {
+    const child = this.#guideProcess;
+    if (!child) return;
+    this.#guideProcess = null;
+    this.#activeGuidePane = null;
+    this.#stopGuideGrantWatch(child);
+    this.#guideOutputLines?.close();
+    this.#guideOutputLines = null;
+    try {
+      child.stdin?.write("close\n");
+    } catch {}
+    setTimeout(() => {
+      child.kill("SIGTERM");
+    }, 500).unref();
+  }
+
+  #startGuideGrantWatch(child: AppSnapHelperProcess): void {
+    this.#stopGuideGrantWatch();
+    const timer = setInterval(() => {
+      const watch = this.#guideGrantWatch;
+      if (this.#guideProcess !== child || !watch || watch.child !== child) {
+        this.#stopGuideGrantWatch(child);
+        return;
+      }
+      if (Date.now() - watch.startedAt >= GUIDE_GRANT_WATCH_MAX_MS) {
+        this.#stopGuideGrantWatch(child);
+        this.#lastGuideState = "closed";
+        this.#options.onPermissionGuideState("closed");
+        this.#finishGuideSession(false);
+        this.#emitState();
+        this.#stopGuideProcess();
+        return;
+      }
+      if (watch.pending) return;
+      const pane = this.#activeGuidePane;
+      if (!pane) return;
+      const kinds =
+        this.#guideSessionKinds.length > 0
+          ? this.#guideSessionKinds
+          : [APP_SNAP_GUIDE_PANE_PERMISSION_KINDS[pane]];
+      watch.pending = true;
+      void this.#runPermissionCommand("--check-permissions", kinds)
+        .then((ok) => {
+          if (!ok || this.#guideProcess !== child || this.#activeGuidePane !== pane) return;
+          if (this.#panePermission(pane) !== "granted") return;
+          this.#onGuidePaneGranted(child);
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          const latest = this.#guideGrantWatch;
+          if (latest && latest.child === child) latest.pending = false;
+        });
+    }, 800);
+    timer.unref();
+    this.#guideGrantWatch = { child, timer, startedAt: Date.now(), pending: false };
+  }
+
+  #stopGuideGrantWatch(child?: AppSnapHelperProcess): void {
+    const watch = this.#guideGrantWatch;
+    if (!watch) return;
+    if (child && watch.child !== child) return;
+    clearInterval(watch.timer);
+    this.#guideGrantWatch = null;
+  }
+
+  /** `#stopGuideProcess` nulls `#guideProcess` before the child exits, so the exit handler will not advance the session; this does. */
+  #onGuidePaneGranted(child: AppSnapHelperProcess): void {
+    if (this.#guideProcess !== child) return;
+    this.#stopGuideGrantWatch(child);
+    this.#lastGuideState = "granted";
+    this.#options.onPermissionGuideState("granted");
+    this.#stopGuideProcess();
+    if (this.#guidePaneQueue.length === 0) return;
+    const sessionKinds = this.#guideSessionKinds;
+    const generation = this.#guideSessionGeneration;
+    void this.#runPermissionCommand("--check-permissions", sessionKinds)
+      .then((ok) => {
+        if (generation !== this.#guideSessionGeneration || this.#disposed) return;
+        if (ok) {
+          this.#advancePermissionGuide();
+          return;
+        }
+        this.#finishGuideSession(false);
+      })
+      .catch(() => {
+        if (generation === this.#guideSessionGeneration) this.#finishGuideSession(false);
+      });
+  }
+
+  #handleGuideMessage(child: AppSnapHelperProcess, message: AppSnapHelperMessage): void {
+    if (this.#guideProcess !== child) return;
+    if (message.type === "error") {
+      this.#recordPermissionSetupFailure(message);
+      return;
+    }
+    if (message.type !== "permission-guide") return;
+    this.#lastGuideState = message.state;
+    this.#options.onPermissionGuideState(message.state);
+  }
+
+  #recordPermissionSetupFailure(message: Extract<AppSnapHelperMessage, { type: "error" }>): void {
+    const code = message.code;
+    if (
+      code !== "permission_setup_bundle_unavailable" &&
+      code !== "permission_setup_registration_unresolved" &&
+      code !== "permission_setup_identity_mismatch"
+    )
+      return;
+    this.#permissionSetupFailure = { code, message: message.message };
+    this.#permissionCheckCache.clear();
+    this.#finishGuideSession(false);
+    this.#stopGuideProcess();
+    this.#lastGuideState = "closed";
+    this.#options.onPermissionGuideState("closed");
+    this.#setState("error", message.message);
+    this.#options.onError(
+      {
+        code: message.code,
+        message: message.message,
+        capturedAt: this.#options.now().toISOString(),
+      },
+      true,
+    );
+  }
+
+  #requireWatchProcess(): AppSnapHelperProcess {
+    const child = this.#watchProcess;
+    if (!child || this.#disposed || !this.#enabled) {
+      throw new Error("AppSnap is not listening.");
+    }
+    return child;
+  }
+
+  #settleWindowRequest(
+    requestId: string,
+    windows: DesktopAppSnapWindowEntry[] | null,
+    error?: Error,
+  ): void {
+    const request = this.#pendingWindowRequests.get(requestId);
+    if (!request) return;
+    this.#pendingWindowRequests.delete(requestId);
+    clearTimeout(request.timer);
+    if (error) {
+      request.reject(error);
+    } else {
+      request.resolve(windows ?? []);
+    }
+  }
+
+  #settleCaptureRequest(
+    requestId: string,
+    capture: DesktopAppSnapCapture | null,
+    error?: Error,
+  ): boolean {
+    const request = this.#pendingCaptureRequests.get(requestId);
+    if (!request) return false;
+    this.#pendingCaptureRequests.delete(requestId);
+    clearTimeout(request.timer);
+    if (error) {
+      request.reject(error);
+    } else if (capture) {
+      request.resolve(capture);
+    } else {
+      request.reject(new Error("The AppSnap helper returned no capture."));
+    }
+    return true;
+  }
+  #tombstoneCaptureRequest(requestId: string): void {
+    this.#timedOutCaptureRequestIds.add(requestId);
+  }
+
+  async #dropLateRequestCapture(
+    message: Extract<AppSnapHelperMessage, { type: "captured" }>,
+  ): Promise<void> {
+    const capturePath = Path.resolve(message.path);
+    if (!isPathInsideDirectory(this.#options.captureDirectory, capturePath)) {
+      return;
+    }
+    await FS.promises.unlink(capturePath).catch(() => undefined);
+  }
+
+  #rejectPendingRequests(message: string): void {
+    const windowRequests = [...this.#pendingWindowRequests.values()];
+    const captureRequests = [...this.#pendingCaptureRequests.entries()];
+    this.#pendingWindowRequests.clear();
+    this.#pendingCaptureRequests.clear();
+    for (const request of windowRequests) {
+      clearTimeout(request.timer);
+      request.reject(new Error(message));
+    }
+    for (const [requestId, request] of captureRequests) {
+      clearTimeout(request.timer);
+      this.#tombstoneCaptureRequest(requestId);
+      request.reject(new Error(message));
+    }
+  }
+
+  async captureCurrentApp(requestId: string): Promise<DesktopAppSnapCapture> {
+    if (this.#disposed || this.#platform !== "macos") throw new Error("AppSnap is unavailable.");
+    if (this.#requestedCapture) throw new Error("An AppSnap request is already in progress.");
+    let cancelled = false;
+    let cancelChild: (() => void) | undefined;
+    const request = {
+      id: requestId,
+      cancel: () => {
+        cancelled = true;
+        cancelChild?.();
+      },
+    };
+    this.#requestedCapture = request;
+    let directory: string | undefined;
+    let capture: DesktopAppSnapCapture;
+    const processState: { child: AppSnapHelperProcess | undefined; exited: boolean } = {
+      child: undefined,
+      exited: false,
+    };
+    const cleanup = async () => {
+      try {
+        if (directory) await FS.promises.rm(directory, { recursive: true, force: true });
+      } finally {
+        if (this.#requestedCapture === request) this.#requestedCapture = null;
+      }
+    };
+    try {
+      await FS.promises.mkdir(this.#options.captureDirectory, { recursive: true, mode: 0o700 });
+      directory = await FS.promises.mkdtemp(
+        Path.join(this.#options.captureDirectory, "requested-"),
+      );
+      if (cancelled) throw new Error("AppSnap request cancelled.");
+      const outputDirectory = directory;
+      capture = await new Promise<DesktopAppSnapCapture>((resolve, reject) => {
+        const child = this.#options.spawn(
+          this.#options.helperPath,
+          [
+            "--watch",
+            "--external-trigger",
+            "--output-dir",
+            outputDirectory,
+            "--excluded-bundle-id",
+            this.#options.excludedBundleId,
+          ],
+          { stdio: ["pipe", "pipe", "pipe"] },
+        );
+        processState.child = child;
+        child.once("exit", () => {
+          processState.exited = true;
+        });
+        child.once("close", () => {
+          processState.exited = true;
+        });
+        let settled = false;
+        let reading = false;
+        const finish = (error?: Error, capture?: DesktopAppSnapCapture) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeout);
+          lines.close();
+          if (error) reject(error);
+          else if (capture) resolve(capture);
+        };
+        const timeout = setTimeout(() => finish(new Error("AppSnap capture timed out.")), 10_000);
+        const lines = this.#wireHelperOutput(child, (message) => {
+          if (settled) return;
+          if (message.type === "ready") child.stdin?.write("trigger\n");
+          if (message.type === "error") finish(new Error(message.message));
+          if (message.type !== "captured" || reading) return;
+          reading = true;
+          void (async () => {
+            const capturePath = Path.resolve(message.path);
+            if (!isPathInsideDirectory(outputDirectory, capturePath))
+              throw new Error("Invalid AppSnap capture path.");
+            const bytes = await readValidatedPendingPng(capturePath);
+            finish(undefined, {
+              id: message.id,
+              capturedAt: normalizeDate(message.capturedAt, this.#options.now()),
+              name: message.name,
+              mimeType: "image/png",
+              sizeBytes: bytes.byteLength,
+              bytes,
+              sourceAppName: normalizeOptionalText(message.sourceAppName),
+              sourceBundleIdentifier: normalizeOptionalText(message.sourceBundleIdentifier),
+              sourceAppIconDataUrl: null,
+              sourceWindowTitle: normalizeOptionalText(message.sourceWindowTitle),
+            });
+          })().catch((error: unknown) =>
+            finish(error instanceof Error ? error : new Error(String(error))),
+          );
+        });
+        child.stdin?.on("error", () => finish(new Error("AppSnap helper disconnected.")));
+        child.once("error", (error) => finish(error));
+        child.once("exit", () => {
+          if (!reading) finish(new Error("AppSnap helper stopped before capture."));
+        });
+        cancelChild = () => finish(new Error("AppSnap request cancelled."));
+        if (cancelled) cancelChild();
+      });
+    } finally {
+      try {
+        if (processState.child)
+          await stopNativeHelper(processState.child, () => processState.exited);
+      } finally {
+        if (!processState.child || processState.exited) await cleanup();
+        else {
+          const recover = () => {
+            processState.child?.removeListener("exit", recover);
+            processState.child?.removeListener("close", recover);
+            void cleanup().catch((error: unknown) =>
+              console.warn("[desktop-appsnap] Request cleanup failed", error),
+            );
+          };
+          processState.child.once("exit", recover);
+          processState.child.once("close", recover);
+        }
+      }
+    }
+    if (cancelled) throw new Error("AppSnap request cancelled.");
+    return capture;
+  }
+
+  cancelCapture(requestId: string): void {
+    if (this.#requestedCapture?.id === requestId) this.#requestedCapture.cancel();
+  }
+
   dispose(): void {
     this.#disposed = true;
+    this.#requestedCapture?.cancel();
     this.#stopWatchProcess();
+    this.#stopGuideProcess();
+    this.#finishGuideSession(false);
     this.#releaseShortcutReservation();
     this.#permissionProcess?.kill("SIGTERM");
     this.#permissionProcess = null;
     this.#pendingCaptures = [];
+    this.#timedOutCaptureRequestIds.clear();
   }
 
   async #ensurePendingCapturesLoaded(): Promise<void> {
@@ -537,6 +1400,13 @@ export class DesktopAppSnapManager {
     for (const entry of entries) {
       const imageStorageKey = PENDING_CAPTURE_IMAGE_PATTERN.exec(entry)?.[1];
       if (!imageStorageKey || metadataStorageKeys.has(imageStorageKey)) continue;
+      await FS.promises
+        .unlink(Path.join(this.#options.captureDirectory, entry))
+        .catch(() => undefined);
+    }
+
+    for (const entry of entries) {
+      if (!ORPHANED_PICKER_IMAGE_PATTERN.test(entry)) continue;
       await FS.promises
         .unlink(Path.join(this.#options.captureDirectory, entry))
         .catch(() => undefined);
@@ -583,8 +1453,6 @@ export class DesktopAppSnapManager {
       }
     }
 
-    // The helper writes its PNG before Electron can durably create the
-    // pending pair. Recover that original after a crash in the narrow gap.
     for (const entry of entries) {
       const captureId = HELPER_CAPTURE_IMAGE_PATTERN.exec(entry)?.[1];
       if (!captureId) continue;
@@ -622,7 +1490,6 @@ export class DesktopAppSnapManager {
         records.push(await this.#persistPendingCapture(capture));
         await FS.promises.unlink(helperImagePath).catch(() => undefined);
       } catch (error) {
-        // Keep the helper image as the recovery source for the next startup.
         console.warn(
           `[desktop-appsnap] Could not recover helper capture ${entry}: ${error instanceof Error ? error.message : String(error)}`,
         );
@@ -670,8 +1537,33 @@ export class DesktopAppSnapManager {
     });
   }
 
+  async #recordPendingCapture(pendingRecord: PendingAppSnapCaptureRecord): Promise<void> {
+    const nextPendingCaptures = [
+      ...this.#pendingCaptures.filter((entry) => entry.capture.id !== pendingRecord.capture.id),
+      pendingRecord,
+    ];
+    const discardedRecord =
+      nextPendingCaptures.length > MAX_PENDING_CAPTURES ? nextPendingCaptures[0] : null;
+    this.#pendingCaptures = nextPendingCaptures.slice(-MAX_PENDING_CAPTURES);
+    if (discardedRecord) {
+      await this.#deletePendingCaptureFiles(discardedRecord).catch((error) =>
+        console.warn("[desktop-appsnap] Could not delete an overflow pending capture", error),
+      );
+      this.#emitCaptureError(
+        "pending-capture-overflow",
+        `Synara could retain only the latest ${MAX_PENDING_CAPTURES} AppSnaps while the composer was unavailable. The oldest capture was discarded.`,
+        discardedRecord.capture.capturedAt,
+        false,
+      );
+    }
+  }
+
   #emitState(): void {
-    this.#options.onState(this.getState());
+    const state = this.getState();
+    const json = JSON.stringify(state);
+    if (json === this.#lastEmittedStateJson) return;
+    this.#lastEmittedStateJson = json;
+    this.#options.onState(state);
   }
 
   #setState(status: DesktopAppSnapState["status"], message: string | null): void {
@@ -725,7 +1617,10 @@ export class DesktopAppSnapManager {
       this.#releaseShortcutReservation();
       this.#setState(
         "permission-required",
-        permissionRequiredMessage(this.#inputMonitoringPermission, this.#screenRecordingPermission),
+        permissionRequiredMessage({
+          inputMonitoring: this.#inputMonitoringPermission,
+          screenRecording: this.#screenRecordingPermission,
+        }),
       );
       return;
     }
@@ -768,8 +1663,6 @@ export class DesktopAppSnapManager {
   #startWatchProcess(): void {
     this.#intentionalWatchStop = false;
     this.#setState("starting", null);
-    // Key chords are detected by Electron's reserved accelerator; the helper
-    // only captures on demand, driven by "trigger" lines on its stdin.
     const shortcutArguments = this.#shortcut.kind === "key-chord" ? ["--external-trigger"] : [];
     const child = this.#options.spawn(
       this.#options.helperPath,
@@ -794,6 +1687,7 @@ export class DesktopAppSnapManager {
       this.#watchProcess = null;
       this.#watchOutputLines?.close();
       this.#watchOutputLines = null;
+      this.#rejectPendingRequests("AppSnap stopped listening while a request was in flight.");
       this.#releaseShortcutReservation();
       const message = `Could not start AppSnap: ${error.message}`;
       this.#setState("error", message);
@@ -804,6 +1698,7 @@ export class DesktopAppSnapManager {
       this.#watchProcess = null;
       this.#watchOutputLines?.close();
       this.#watchOutputLines = null;
+      this.#rejectPendingRequests("AppSnap stopped listening while a request was in flight.");
       if (this.#disposed || this.#intentionalWatchStop || !this.#enabled) return;
       this.#releaseShortcutReservation();
       const message = `The AppSnap helper stopped unexpectedly (${signal ?? `exit ${code ?? "unknown"}`}).`;
@@ -817,6 +1712,7 @@ export class DesktopAppSnapManager {
     this.#watchProcess = null;
     this.#watchOutputLines?.close();
     this.#watchOutputLines = null;
+    this.#rejectPendingRequests("AppSnap stopped listening while a request was in flight.");
     if (!child) return;
     this.#intentionalWatchStop = true;
     child.kill("SIGTERM");
@@ -840,9 +1736,7 @@ export class DesktopAppSnapManager {
     if (this.#disposed || !this.#enabled) return;
     try {
       this.#watchProcess?.stdin?.write("trigger\n");
-    } catch {
-      // The helper exit handler owns recovery; a lost trigger is acceptable.
-    }
+    } catch {}
   }
 
   #releaseShortcutReservation(): void {
@@ -881,9 +1775,179 @@ export class DesktopAppSnapManager {
   }
 
   async #runPermissionCommand(
-    command: "--check-permissions" | "--request-permissions",
+    command: AppSnapPermissionCommand,
+    permissions?: readonly DesktopAppSnapPermissionKind[],
+    allowCached = false,
+    setupGeneration?: number,
   ): Promise<boolean> {
-    const run = this.#permissionCommandQueue.then(() => this.#executePermissionCommand(command));
+    const kinds = permissions ?? APP_SNAP_LEGACY_PERMISSION_KINDS;
+    const key = `${allowCached ? "cached" : "fresh"}:${[...new Set(kinds)].toSorted().join(",")}`;
+    if (command === "--check-permissions") {
+      const pending = this.#permissionChecks.get(key);
+      if (pending) return pending;
+    }
+    const run = this.#permissionCommandQueue.then(() => {
+      if (setupGeneration !== undefined && setupGeneration !== this.#guideSessionGeneration)
+        return false;
+      if (
+        allowCached &&
+        kinds.every((kind) => {
+          const at = this.#permissionCheckCache.get(kind);
+          return (
+            at !== undefined &&
+            Date.now() - at < 5_000 &&
+            this.#panePermission(APP_SNAP_PERMISSION_KIND_GUIDE_PANES[kind]) === "granted"
+          );
+        })
+      )
+        return true;
+      return this.#executePermissionCommand(command, permissions, setupGeneration);
+    });
+    this.#permissionCommandQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    if (command === "--check-permissions") this.#permissionChecks.set(key, run);
+    try {
+      return await run;
+    } finally {
+      if (this.#permissionChecks.get(key) === run) this.#permissionChecks.delete(key);
+    }
+  }
+
+  #applyPermissionReport(message: Extract<AppSnapHelperMessage, { type: "permissions" }>): void {
+    for (const kind of APP_SNAP_PERMISSION_SETUP_ORDER) {
+      if (message[kind] === "denied") this.#permissionCheckCache.delete(kind);
+    }
+    if (message.accessibility !== undefined) {
+      this.#accessibilityPermission = message.accessibility;
+    }
+    if (message.inputMonitoring !== undefined) {
+      this.#inputMonitoringPermission = message.inputMonitoring;
+    }
+    if (message.screenRecording !== undefined) {
+      this.#screenRecordingPermission = message.screenRecording;
+    }
+    this.#emitState();
+  }
+
+  #permissionCheckFailed(kinds: readonly DesktopAppSnapPermissionKind[], message: string): void {
+    for (const kind of kinds) {
+      this.#permissionCheckCache.delete(kind);
+      if (kind === "accessibility") this.#accessibilityPermission = "unknown";
+      else if (kind === "inputMonitoring") this.#inputMonitoringPermission = "unknown";
+      else this.#screenRecordingPermission = "unknown";
+    }
+    if (kinds.includes("inputMonitoring") || kinds.includes("screenRecording")) {
+      this.#stopWatchProcess();
+      this.#releaseShortcutReservation();
+    }
+    this.#setState("error", message);
+  }
+
+  async #executePermissionCommand(
+    command: AppSnapPermissionCommand,
+    permissions?: readonly DesktopAppSnapPermissionKind[],
+    setupGeneration?: number,
+  ): Promise<boolean> {
+    if (this.#disposed || this.#platform !== "macos") return false;
+    const kinds = permissions ?? APP_SNAP_LEGACY_PERMISSION_KINDS;
+    if (!FS.existsSync(this.#options.helperPath)) {
+      this.#permissionCheckFailed(
+        kinds,
+        "The AppSnap native helper is missing from this desktop build.",
+      );
+      return false;
+    }
+    const permissionArguments = isLegacyPermissionSet(kinds)
+      ? []
+      : [...new Set(kinds)].flatMap((kind) => ["--permission", kind]);
+
+    return await new Promise<boolean>((resolve) => {
+      let child: AppSnapHelperProcess;
+      try {
+        child = this.#options.spawn(
+          this.#options.helperPath,
+          [
+            command,
+            ...permissionArguments,
+            ...(command === "--check-permissions"
+              ? []
+              : ["--app-path", this.#options.appBundlePath]),
+          ],
+          { stdio: ["ignore", "pipe", "pipe"] },
+        );
+      } catch (error) {
+        this.#permissionCheckFailed(
+          kinds,
+          `Could not inspect AppSnap permissions: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        resolve(false);
+        return;
+      }
+      this.#permissionProcess = child;
+      let settled = false;
+      const current = () =>
+        setupGeneration === undefined || setupGeneration === this.#guideSessionGeneration;
+      let report: Extract<AppSnapHelperMessage, { type: "permissions" }> | undefined;
+      let reportedError: Extract<AppSnapHelperMessage, { type: "error" }> | undefined;
+      const finish = (ok: boolean, message?: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        outputLines.close();
+        if (this.#permissionProcess === child) this.#permissionProcess = null;
+        if (this.#disposed || !current()) {
+          resolve(false);
+          return;
+        }
+        if (reportedError) this.#recordPermissionSetupFailure(reportedError);
+        if (ok && report) {
+          const now = Date.now();
+          for (const kind of kinds) {
+            if (report[kind] === "granted") this.#permissionCheckCache.set(kind, now);
+          }
+          this.#applyPermissionReport(report);
+        } else {
+          this.#permissionCheckFailed(
+            kinds,
+            message ?? "The AppSnap helper did not report its permission state.",
+          );
+        }
+        resolve(ok);
+      };
+      const timeout = setTimeout(() => {
+        finish(false, "Checking macOS permissions timed out. Try Set up again.");
+        child.kill();
+      }, PERMISSION_COMMAND_TIMEOUT_MS);
+      const outputLines = this.#wireHelperOutput(child, (message) => {
+        if (settled || !current()) return;
+        if (message.type === "permissions") {
+          report = { ...report, ...message };
+        } else if (message.type === "error") {
+          reportedError = message;
+        }
+      });
+      child.once("error", (error) => {
+        finish(false, `Could not inspect AppSnap permissions: ${error.message}`);
+      });
+      child.once("close", (code: number | null) => {
+        const completedReport = report;
+        const complete =
+          completedReport !== undefined &&
+          kinds.every((kind) => completedReport[kind] !== undefined);
+        finish(
+          code === 0 && complete && reportedError === undefined,
+          reportedError?.message ??
+            (complete ? "The AppSnap permission check did not finish successfully." : undefined),
+        );
+      });
+    });
+  }
+
+  /** Releases synthetic input a dead driver may have left held; a leaked button makes real clicks feel dead until reboot. */
+  async releaseHeldInput(): Promise<boolean> {
+    const run = this.#permissionCommandQueue.then(() => this.#executeReleaseHeldInput());
     this.#permissionCommandQueue = run.then(
       () => undefined,
       () => undefined,
@@ -891,62 +1955,39 @@ export class DesktopAppSnapManager {
     return await run;
   }
 
-  async #executePermissionCommand(
-    command: "--check-permissions" | "--request-permissions",
-  ): Promise<boolean> {
-    if (this.#disposed || this.#platform !== "macos") return false;
+  #executeReleaseHeldInput(): Promise<boolean> {
+    if (this.#disposed || this.#platform !== "macos") return Promise.resolve(false);
     if (!FS.existsSync(this.#options.helperPath)) {
       this.#setState("error", "The AppSnap native helper is missing from this desktop build.");
-      return false;
+      return Promise.resolve(false);
     }
-
-    return await new Promise<boolean>((resolve) => {
+    return new Promise<boolean>((resolve) => {
       let child: AppSnapHelperProcess;
       try {
-        child = this.#options.spawn(this.#options.helperPath, [command], {
+        child = this.#options.spawn(this.#options.helperPath, ["--release-held-input"], {
           stdio: ["ignore", "pipe", "pipe"],
         });
-      } catch (error) {
-        this.#setState(
-          "error",
-          `Could not inspect AppSnap permissions: ${error instanceof Error ? error.message : String(error)}`,
-        );
+      } catch {
         resolve(false);
         return;
       }
-      this.#permissionProcess = child;
-      let receivedPermissions = false;
-      let reportedError: string | null = null;
-      let spawnFailed = false;
+      let released = false;
+      const timeout = setTimeout(() => {
+        child.kill();
+        resolve(false);
+      }, PERMISSION_COMMAND_TIMEOUT_MS);
       this.#wireHelperOutput(child, (message) => {
-        if (message.type === "permissions") {
-          receivedPermissions = true;
-          this.#inputMonitoringPermission = message.inputMonitoring;
-          this.#screenRecordingPermission = message.screenRecording;
-          this.#emitState();
-        } else if (message.type === "error") {
-          reportedError = message.message;
+        if (message.type === "release-held-input" && message.released === true) {
+          released = true;
         }
       });
-      child.once("error", (error) => {
-        spawnFailed = true;
-        if (this.#permissionProcess === child) this.#permissionProcess = null;
-        this.#setState("error", `Could not inspect AppSnap permissions: ${error.message}`);
+      child.once("error", () => {
+        clearTimeout(timeout);
         resolve(false);
       });
       child.once("close", () => {
-        if (this.#permissionProcess === child) this.#permissionProcess = null;
-        if (this.#disposed) {
-          resolve(false);
-          return;
-        }
-        if (!receivedPermissions && !spawnFailed) {
-          this.#setState(
-            "error",
-            reportedError ?? "The AppSnap helper did not report its permission state.",
-          );
-        }
-        resolve(receivedPermissions);
+        clearTimeout(timeout);
+        resolve(released);
       });
     });
   }
@@ -954,23 +1995,45 @@ export class DesktopAppSnapManager {
   #handleWatchMessage(child: AppSnapHelperProcess, message: AppSnapHelperMessage): void {
     if (this.#disposed || this.#watchProcess !== child) return;
     if (message.type === "ready") {
-      // `ready` only proves the event tap installed, i.e. Input Monitoring.
-      // Screen Recording state is owned by permission checks and capture errors.
       this.#inputMonitoringPermission = "granted";
       this.#setState("ready", null);
       return;
     }
     if (message.type === "permissions") {
-      this.#inputMonitoringPermission = message.inputMonitoring;
-      this.#screenRecordingPermission = message.screenRecording;
-      this.#emitState();
+      this.#applyPermissionReport(message);
+      void this.#reconcileWatchProcess();
       return;
     }
     if (message.type === "triggered") {
-      console.info(`[desktop-appsnap] Option chord triggered (${message.id}).`);
+      if (!this.#pendingCaptureRequests.has(message.id)) {
+        console.info(`[desktop-appsnap] Option chord triggered (${message.id}).`);
+      }
+      return;
+    }
+    if (message.type === "windows") {
+      this.#settleWindowRequest(message.requestId, message.windows);
       return;
     }
     if (message.type === "captured") {
+      if (this.#pendingCaptureRequests.has(message.id)) {
+        this.#captureReadQueue = this.#captureReadQueue
+          .then(() => this.#consumeRequestCapture(message))
+          .catch((error) => {
+            this.#settleCaptureRequest(
+              message.id,
+              null,
+              error instanceof Error ? error : new Error(String(error)),
+            );
+            void this.#dropLateRequestCapture(message);
+          });
+        return;
+      }
+      if (this.#timedOutCaptureRequestIds.has(message.id)) {
+        this.#captureReadQueue = this.#captureReadQueue
+          .then(() => this.#dropLateRequestCapture(message))
+          .catch(() => undefined);
+        return;
+      }
       this.#captureReadQueue = this.#captureReadQueue
         .then(() => this.#consumeCapture(message))
         .catch((error) => {
@@ -983,6 +2046,37 @@ export class DesktopAppSnapManager {
         });
       return;
     }
+
+    if (message.type === "error" && message.requestId !== undefined) {
+      this.#settleWindowRequest(
+        message.requestId,
+        null,
+        new Error(`${message.message} (${message.code})`),
+      );
+      return;
+    }
+    if (
+      message.type === "error" &&
+      message.id !== undefined &&
+      this.#timedOutCaptureRequestIds.has(message.id)
+    ) {
+      return;
+    }
+
+    if (
+      message.type === "error" &&
+      message.id !== undefined &&
+      this.#pendingCaptureRequests.has(message.id)
+    ) {
+      this.#settleCaptureRequest(
+        message.id,
+        null,
+        new Error(`${message.message} (${message.code})`),
+      );
+      return;
+    }
+
+    if (message.type !== "error") return;
 
     if (message.code === "event_tap_disabled" || message.code === "event-tap-disabled") {
       console.warn(`[desktop-appsnap] ${message.message}`);
@@ -1002,11 +2096,12 @@ export class DesktopAppSnapManager {
       this.#releaseShortcutReservation();
       this.#setState(
         "permission-required",
-        permissionRequiredMessage(this.#inputMonitoringPermission, this.#screenRecordingPermission),
+        permissionRequiredMessage({
+          inputMonitoring: this.#inputMonitoringPermission,
+          screenRecording: this.#screenRecordingPermission,
+        }),
       );
     }
-    // Benign overlap errors surface as a toast without yanking Synara to the
-    // foreground while the user is still working in the captured app.
     this.#emitCaptureError(
       message.code,
       message.message,
@@ -1015,15 +2110,14 @@ export class DesktopAppSnapManager {
     );
   }
 
-  async #consumeCapture(
+  async #readCaptureFromHelperMessage(
     message: Extract<AppSnapHelperMessage, { type: "captured" }>,
-  ): Promise<void> {
+  ): Promise<{ capture: DesktopAppSnapCapture; capturePath: string }> {
     const capturePath = Path.resolve(message.path);
     if (!isPathInsideDirectory(this.#options.captureDirectory, capturePath)) {
       throw new Error("The AppSnap helper returned a capture outside its private directory.");
     }
 
-    await this.#ensurePendingCapturesLoaded();
     const bytes = await readValidatedPendingPng(capturePath);
     const now = this.#options.now();
     const capture: DesktopAppSnapCapture = {
@@ -1040,30 +2134,48 @@ export class DesktopAppSnapManager {
       sourceAppIconDataUrl: normalizeAppIconDataUrl(message.sourceAppIconDataUrl),
       sourceWindowTitle: normalizeOptionalText(message.sourceWindowTitle),
     };
+    return { capture, capturePath };
+  }
+
+  async #consumeCapture(
+    message: Extract<AppSnapHelperMessage, { type: "captured" }>,
+  ): Promise<void> {
+    const { capture, capturePath } = await this.#readCaptureFromHelperMessage(message);
+    await this.#ensurePendingCapturesLoaded();
     const pendingRecord = await this.#persistPendingCapture(capture);
-    // Only delete the helper's temporary file once the pending copy durably
-    // owns the capture; deleting it earlier would destroy the only on-disk
-    // copy when persistence fails transiently.
     await FS.promises.unlink(capturePath).catch(() => undefined);
-    const nextPendingCaptures = [
-      ...this.#pendingCaptures.filter((entry) => entry.capture.id !== capture.id),
-      pendingRecord,
-    ];
-    const discardedRecord =
-      nextPendingCaptures.length > MAX_PENDING_CAPTURES ? nextPendingCaptures[0] : null;
-    this.#pendingCaptures = nextPendingCaptures.slice(-MAX_PENDING_CAPTURES);
-    if (discardedRecord) {
-      await this.#deletePendingCaptureFiles(discardedRecord).catch((error) =>
-        console.warn("[desktop-appsnap] Could not delete an overflow pending capture", error),
-      );
-      this.#emitCaptureError(
-        "pending-capture-overflow",
-        `Synara could retain only the latest ${MAX_PENDING_CAPTURES} AppSnaps while the composer was unavailable. The oldest capture was discarded.`,
-        discardedRecord.capture.capturedAt,
-        false,
-      );
-    }
+    await this.#recordPendingCapture(pendingRecord);
     this.#options.onCaptured(capture);
+  }
+
+  async #consumeRequestCapture(
+    message: Extract<AppSnapHelperMessage, { type: "captured" }>,
+  ): Promise<void> {
+    const { capture, capturePath } = await this.#readCaptureFromHelperMessage(message);
+    await this.#ensurePendingCapturesLoaded();
+    if (!this.#pendingCaptureRequests.has(capture.id)) {
+      await FS.promises.unlink(capturePath).catch(() => undefined);
+      return;
+    }
+    const pendingRecord = await this.#persistPendingCapture(capture);
+    if (!this.#pendingCaptureRequests.has(capture.id)) {
+      await Promise.all([
+        FS.promises.unlink(capturePath).catch(() => undefined),
+        this.#deletePendingCaptureFiles(pendingRecord).catch(() => undefined),
+      ]);
+      return;
+    }
+
+    const recordPromise = this.#recordPendingCapture(pendingRecord);
+    await FS.promises.unlink(capturePath).catch(() => undefined);
+    const settled = this.#settleCaptureRequest(capture.id, capture);
+    await recordPromise;
+    if (!settled) {
+      this.#pendingCaptures = this.#pendingCaptures.filter(
+        ({ capture: pendingCapture }) => pendingCapture.id !== capture.id,
+      );
+      await this.#deletePendingCaptureFiles(pendingRecord).catch(() => undefined);
+    }
   }
 
   #emitCaptureError(

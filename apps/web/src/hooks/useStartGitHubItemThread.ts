@@ -1,0 +1,96 @@
+import type { ProjectId } from "@synara/contracts";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useRef, useState } from "react";
+
+import { useAppSettings } from "~/appSettings";
+import { toastManager } from "~/components/ui/toast";
+import { addChatPullRequestContext } from "~/lib/chatReferences";
+import { gitPreparePullRequestThreadMutationOptions } from "~/lib/gitReactQuery";
+import type { PullRequestContextDraft } from "~/lib/pullRequestContext";
+import { useStore } from "~/store";
+import { useProjectEnvironmentStore } from "~/projectEnvironmentStore";
+import { useHandleNewThread } from "./useHandleNewThread";
+import { useTranslation } from "~/i18n";
+
+export type GitHubItemThreadAction = "send" | "findings" | "conflicts";
+
+export interface StartGitHubItemThreadRequest {
+  action: GitHubItemThreadAction;
+  projectId: ProjectId;
+  pullRequestUrl?: string;
+  card: (environment: { checkedOut: boolean }) => PullRequestContextDraft;
+  errorTitle: string;
+}
+
+export function useStartGitHubItemThread(input: { workspaceRoot: string | null }) {
+  const { t } = useTranslation();
+
+  const queryClient = useQueryClient();
+  const { settings } = useAppSettings();
+  const { handleNewThread } = useHandleNewThread();
+  const [pendingAction, setPendingAction] = useState<GitHubItemThreadAction | null>(null);
+  const inFlight = useRef(false);
+  const prepareThreadMutation = useMutation(
+    gitPreparePullRequestThreadMutationOptions({ cwd: input.workspaceRoot, queryClient }),
+  );
+
+  const start = (request: StartGitHubItemThreadRequest) => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setPendingAction(request.action);
+    const mode =
+      useProjectEnvironmentStore.getState().envModeByProjectId[request.projectId] ??
+      settings.defaultThreadEnvMode;
+    const pullRequestUrl = request.pullRequestUrl;
+    const toastId = toastManager.add({
+      type: "loading",
+      title: pullRequestUrl
+        ? mode === "worktree"
+          ? t("git:preparingPullRequestWorktree")
+          : t("git:checkingOutPullRequestBranch")
+        : t("git:openingChat"),
+      timeout: 0,
+    });
+    const targetCwd =
+      useStore.getState().projects.find((project) => project.id === request.projectId)?.cwd ??
+      undefined;
+    const createThread =
+      pullRequestUrl === undefined
+        ? Promise.resolve(handleNewThread(request.projectId, { envMode: mode, fresh: true })).then(
+            (threadId) => ({ threadId, checkedOut: false }),
+          )
+        : prepareThreadMutation
+            .mutateAsync({ reference: pullRequestUrl, mode, cwd: targetCwd })
+            .then((prepared) => {
+              toastManager.update(toastId, { title: t("git:openingChat") });
+              return handleNewThread(request.projectId, {
+                branch: prepared.branch,
+                worktreePath: prepared.worktreePath,
+                envMode: prepared.worktreePath ? "worktree" : "local",
+                // Reusing the project's existing draft can leave the user on this route with the card in a hidden composer, making the button look inert.
+                fresh: true,
+              });
+            })
+            .then((threadId) => ({ threadId, checkedOut: true }));
+    void createThread
+      .then(({ threadId, checkedOut }) => {
+        if (!threadId) throw new Error(t("git:couldNotCreateADraftThreadForThisItem"));
+        addChatPullRequestContext(threadId, request.card({ checkedOut }));
+      })
+      .catch((error: unknown) => {
+        toastManager.add({
+          type: "error",
+          title: request.errorTitle,
+          description:
+            error instanceof Error ? error.message : t("git:theThreadCouldNotBePrepared"),
+        });
+      })
+      .finally(() => {
+        toastManager.close(toastId);
+        inFlight.current = false;
+        setPendingAction(null);
+      });
+  };
+
+  return { start, pendingAction };
+}

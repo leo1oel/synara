@@ -3,6 +3,7 @@ import {
   CommandId,
   NonNegativeInt,
   PositiveInt,
+  ProjectId,
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas";
@@ -10,8 +11,6 @@ import { DEFAULT_GIT_TEXT_GENERATION_MODEL } from "./model";
 import { ModelSelection, ProviderStartOptions } from "./orchestration";
 
 const TrimmedNonEmptyStringSchema = TrimmedNonEmptyString;
-
-// Domain Types
 
 export const GitStackedAction = Schema.Literals([
   "commit",
@@ -47,7 +46,7 @@ const GitPushStepStatus = Schema.Literals([
 ]);
 const GitBranchStepStatus = Schema.Literals(["created", "skipped_not_requested"]);
 const GitPrStepStatus = Schema.Literals(["created", "opened_existing", "skipped_not_requested"]);
-const GitStatusPrState = Schema.Literals(["open", "closed", "merged"]);
+const GitBranchPullRequestState = Schema.Literals(["open", "closed", "merged"]);
 const GitPullRequestReference = TrimmedNonEmptyStringSchema;
 const GitPullRequestState = Schema.Literals(["open", "closed", "merged"]);
 // GitHub's mergeability is eventually consistent: "unknown" is a real transient state
@@ -67,6 +66,16 @@ export const GitBranch = Schema.Struct({
 });
 export type GitBranch = typeof GitBranch.Type;
 
+export const GitRecentCommit = Schema.Struct({
+  sha: TrimmedNonEmptyStringSchema,
+  shortSha: TrimmedNonEmptyStringSchema,
+  subject: Schema.String,
+  committedAt: Schema.String,
+  // Optional so an older server's rows still decode.
+  authorName: Schema.optional(Schema.String),
+});
+export type GitRecentCommit = typeof GitRecentCommit.Type;
+
 const GitWorktree = Schema.Struct({
   path: TrimmedNonEmptyStringSchema,
   branch: TrimmedNonEmptyStringSchema,
@@ -85,15 +94,13 @@ const GitResolvedPullRequest = Schema.Struct({
   state: GitPullRequestState,
   isDraft: Schema.Boolean,
   mergeability: GitPullRequestMergeability,
-  // Null when `gh` did not report diff sizes, so the UI can hide the stat instead of
-  // rendering a misleading "+0 −0".
+  // Null when gh did not report diff sizes, so the UI hides the stat instead of rendering a misleading "+0 -0".
   additions: Schema.NullOr(NonNegativeInt),
   deletions: Schema.NullOr(NonNegativeInt),
   changedFiles: Schema.NullOr(NonNegativeInt),
 });
 export type GitResolvedPullRequest = typeof GitResolvedPullRequest.Type;
 
-// Normalized CI check state combining GitHub CheckRun conclusions and commit status states.
 export const GitPullRequestCheckStatus = Schema.Literals([
   "pending",
   "success",
@@ -111,7 +118,6 @@ export const GitPullRequestCheck = Schema.Struct({
 });
 export type GitPullRequestCheck = typeof GitPullRequestCheck.Type;
 
-// Root comment of an unresolved review thread (resolved threads and replies are excluded).
 export const GitPullRequestComment = Schema.Struct({
   id: TrimmedNonEmptyStringSchema,
   author: Schema.NullOr(TrimmedNonEmptyStringSchema),
@@ -119,33 +125,97 @@ export const GitPullRequestComment = Schema.Struct({
   path: Schema.NullOr(TrimmedNonEmptyStringSchema),
   url: Schema.NullOr(Schema.String),
   createdAt: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  line: Schema.optional(Schema.NullOr(Schema.Number)),
 });
 export type GitPullRequestComment = typeof GitPullRequestComment.Type;
-
-// RPC Inputs
 
 export const GitStatusInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
 });
 export type GitStatusInput = typeof GitStatusInput.Type;
 
+export const GitBranchPullRequestInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+});
+export type GitBranchPullRequestInput = typeof GitBranchPullRequestInput.Type;
+
 export const GitHubRepositoryInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
 });
 export type GitHubRepositoryInput = typeof GitHubRepositoryInput.Type;
 
+const GIT_REV_MAX_LENGTH = 256;
+
+// Option-like values are rejected so client-supplied revisions cannot be parsed as git options.
+const GitRevisionArgumentSchema = TrimmedNonEmptyStringSchema.check(
+  Schema.isMaxLength(GIT_REV_MAX_LENGTH),
+  Schema.isPattern(/^[^-]/),
+);
+
 export const GitReadWorkingTreeDiffInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
-  scope: Schema.optional(Schema.Literals(["workingTree", "unstaged", "staged", "branch"])).pipe(
-    Schema.withConstructorDefault(() => Option.some("workingTree" as const)),
-  ),
+  scope: Schema.optional(
+    Schema.Literals(["workingTree", "unstaged", "staged", "branch", "ref"]),
+  ).pipe(Schema.withConstructorDefault(() => Option.some("workingTree" as const))),
+  compareRef: Schema.optional(GitRevisionArgumentSchema),
+  /** Limit a workingTree, staged or unstaged patch to one exact workspace-relative file. */
+  filePath: Schema.optional(TrimmedNonEmptyStringSchema),
 });
 export type GitReadWorkingTreeDiffInput = typeof GitReadWorkingTreeDiffInput.Type;
+
+export const GitBlameLineInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  filePath: TrimmedNonEmptyStringSchema,
+  line: PositiveInt,
+  rev: Schema.optional(GitRevisionArgumentSchema),
+  base: Schema.optional(Schema.Literal("branch")),
+});
+export type GitBlameLineInput = typeof GitBlameLineInput.Type;
 
 export const GitPullInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
 });
 export type GitPullInput = typeof GitPullInput.Type;
+
+export const GIT_READ_FILE_AT_REV_MAX_BYTES = 1_000_000;
+const GIT_READ_FILE_AT_REV_PATH_MAX_LENGTH = 2048;
+
+export const GitReadFileAtRevInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  filePath: TrimmedNonEmptyStringSchema.check(
+    Schema.isMaxLength(GIT_READ_FILE_AT_REV_PATH_MAX_LENGTH),
+  ),
+  rev: Schema.optional(GitRevisionArgumentSchema),
+  base: Schema.optional(Schema.Literals(["branch", "index"])),
+  maxBytes: Schema.optional(
+    PositiveInt.check(Schema.isLessThanOrEqualTo(GIT_READ_FILE_AT_REV_MAX_BYTES)),
+  ),
+});
+export type GitReadFileAtRevInput = typeof GitReadFileAtRevInput.Type;
+
+export const GitReadFileAtRevResult = Schema.Struct({
+  contents: Schema.String,
+  resolvedRev: Schema.String,
+  missing: Schema.Boolean,
+  truncated: Schema.Boolean,
+});
+export type GitReadFileAtRevResult = typeof GitReadFileAtRevResult.Type;
+
+// Drafts a commit message for what Commit would include, without committing or touching the
+// index: `filePaths` are the files the commit would take (every change when omitted).
+export const GitGenerateCommitMessageInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  filePaths: Schema.optional(
+    Schema.Array(TrimmedNonEmptyStringSchema).check(Schema.isMinLength(1)),
+  ),
+  codexHomePath: Schema.optional(TrimmedNonEmptyStringSchema),
+  providerOptions: Schema.optional(ProviderStartOptions),
+  textGenerationModel: Schema.optional(TrimmedNonEmptyStringSchema).pipe(
+    Schema.withConstructorDefault(() => Option.some(DEFAULT_GIT_TEXT_GENERATION_MODEL)),
+  ),
+  textGenerationModelSelection: Schema.optional(ModelSelection),
+});
+export type GitGenerateCommitMessageInput = typeof GitGenerateCommitMessageInput.Type;
 
 // Read-only diff summary requests reuse the shared git text-generation model settings.
 export const GitSummarizeDiffInput = Schema.Struct({
@@ -164,10 +234,18 @@ export type GitSummarizeDiffInput = typeof GitSummarizeDiffInput.Type;
 
 export const GitRunStackedActionInput = Schema.Struct({
   actionId: TrimmedNonEmptyStringSchema,
+  recoverable: Schema.optional(Schema.Boolean),
+  // Reattach only: never start a missing action after a lost acknowledgement.
+  resume: Schema.optional(Schema.Boolean),
   cwd: TrimmedNonEmptyStringSchema,
   action: GitStackedAction,
+  threadId: Schema.optional(ThreadId),
   commitMessage: Schema.optional(TrimmedNonEmptyStringSchema.check(Schema.isMaxLength(10_000))),
   featureBranch: Schema.optional(Schema.Boolean),
+  prTitle: Schema.optional(TrimmedNonEmptyStringSchema.check(Schema.isMaxLength(300))),
+  prBody: Schema.optional(TrimmedNonEmptyStringSchema.check(Schema.isMaxLength(60_000))),
+  prDraft: Schema.optional(Schema.Boolean),
+  allowDirtyWorkingTree: Schema.optional(Schema.Boolean),
   filePaths: Schema.optional(
     Schema.Array(TrimmedNonEmptyStringSchema).check(Schema.isMinLength(1)),
   ),
@@ -185,6 +263,18 @@ export const GitListBranchesInput = Schema.Struct({
 });
 export type GitListBranchesInput = typeof GitListBranchesInput.Type;
 
+export const DEFAULT_GIT_RECENT_COMMIT_LIMIT = 20;
+// A hard ceiling keeps an untrusted client from asking git log for an unbounded history.
+export const MAX_GIT_RECENT_COMMIT_LIMIT = 50;
+
+export const GitListRecentCommitsInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  limit: Schema.optional(
+    PositiveInt.check(Schema.isLessThanOrEqualTo(MAX_GIT_RECENT_COMMIT_LIMIT)),
+  ).pipe(Schema.withConstructorDefault(() => Option.some(DEFAULT_GIT_RECENT_COMMIT_LIMIT))),
+});
+export type GitListRecentCommitsInput = typeof GitListRecentCommitsInput.Type;
+
 export const GitCreateWorktreeInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
   branch: TrimmedNonEmptyStringSchema,
@@ -198,6 +288,12 @@ export const GitCreateDetachedWorktreeInput = Schema.Struct({
   ref: TrimmedNonEmptyStringSchema,
   path: Schema.NullOr(TrimmedNonEmptyStringSchema),
   copyChangesFrom: Schema.optional(TrimmedNonEmptyStringSchema),
+  newBranch: Schema.optional(TrimmedNonEmptyStringSchema),
+  progressId: Schema.optional(TrimmedNonEmptyStringSchema),
+  seedDependencies: Schema.optional(Schema.Boolean),
+  // Fetch the base branch first and start from its upstream when the local
+  // branch is only behind it. The local branch itself never moves.
+  startFromUpstream: Schema.optional(Schema.Boolean),
 });
 export type GitCreateDetachedWorktreeInput = typeof GitCreateDetachedWorktreeInput.Type;
 
@@ -240,8 +336,23 @@ export const GitRemoveWorktreeInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
   path: TrimmedNonEmptyStringSchema,
   force: Schema.optional(Schema.Boolean),
+  // Automatic archive cleanup must revalidate the exact archived event on the server before removing a checkout.
+  archiveCleanup: Schema.optional(
+    Schema.Struct({
+      threadId: ThreadId,
+      archiveSequence: NonNegativeInt,
+    }),
+  ),
+  // User-named branches are never touched; handoff flows leave this unset because they re-home the branch into the root checkout.
+  reclaimTemporaryBranch: Schema.optional(Schema.Boolean),
 });
 export type GitRemoveWorktreeInput = typeof GitRemoveWorktreeInput.Type;
+
+export const GitRunWorktreeSetupInput = Schema.Struct({
+  projectId: ProjectId,
+  worktreePath: TrimmedNonEmptyStringSchema,
+});
+export type GitRunWorktreeSetupInput = typeof GitRunWorktreeSetupInput.Type;
 
 export const GitCreateBranchInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
@@ -283,6 +394,20 @@ export const GitInitInput = Schema.Struct({
 });
 export type GitInitInput = typeof GitInitInput.Type;
 
+export const GitConnectGitHubRemoteInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  url: TrimmedNonEmptyStringSchema,
+});
+export type GitConnectGitHubRemoteInput = typeof GitConnectGitHubRemoteInput.Type;
+
+export const GitCreateGitHubRepositoryInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  name: TrimmedNonEmptyStringSchema,
+  description: Schema.optional(Schema.String),
+  visibility: Schema.Literals(["private", "public"]),
+});
+export type GitCreateGitHubRepositoryInput = typeof GitCreateGitHubRepositoryInput.Type;
+
 export const GitStageFilesInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
   paths: Schema.Array(TrimmedNonEmptyStringSchema).check(Schema.isMinLength(1)),
@@ -297,20 +422,23 @@ export type GitUnstageFilesInput = typeof GitUnstageFilesInput.Type;
 
 // RPC Results
 
-const GitStatusPr = Schema.Struct({
+const GitBranchPullRequest = Schema.Struct({
   number: PositiveInt,
   title: TrimmedNonEmptyStringSchema,
   url: Schema.String,
   baseBranch: TrimmedNonEmptyStringSchema,
   headBranch: TrimmedNonEmptyStringSchema,
-  state: GitStatusPrState,
+  state: GitBranchPullRequestState,
   isDraft: Schema.Boolean,
   mergeability: GitPullRequestMergeability,
   additions: Schema.NullOr(NonNegativeInt),
   deletions: Schema.NullOr(NonNegativeInt),
   changedFiles: Schema.NullOr(NonNegativeInt),
 });
+export type GitBranchPullRequest = typeof GitBranchPullRequest.Type;
 
+// Local repository state only. The current branch's pull request needs GitHub round trips,
+// so it is served separately by `git.branchPullRequest` and never delays status.
 export const GitStatusResult = Schema.Struct({
   branch: TrimmedNonEmptyStringSchema.pipe(Schema.NullOr),
   hasWorkingTreeChanges: Schema.Boolean,
@@ -327,11 +455,21 @@ export const GitStatusResult = Schema.Struct({
   }),
   hasUpstream: Schema.Boolean,
   upstreamBranch: TrimmedNonEmptyStringSchema.pipe(Schema.NullOr),
+  configuredPrBaseBranch: Schema.optional(TrimmedNonEmptyStringSchema.pipe(Schema.NullOr)),
   aheadCount: NonNegativeInt,
   behindCount: NonNegativeInt,
-  pr: Schema.NullOr(GitStatusPr),
 });
 export type GitStatusResult = typeof GitStatusResult.Type;
+
+export const GitBranchPullRequestResult = Schema.Struct({
+  // Checkout identity, which may differ from the remote PR head on imported PR branches.
+  branch: GitStatusResult.fields.branch,
+  pr: Schema.NullOr(GitBranchPullRequest),
+});
+export type GitBranchPullRequestResult = typeof GitBranchPullRequestResult.Type;
+
+/** Client-side join of `git.status` with `git.branchPullRequest` for surfaces that need both. */
+export type GitStatusWithPullRequest = GitStatusResult & GitBranchPullRequestResult;
 
 export const GitStatusLocalResult = Schema.Struct({
   branch: TrimmedNonEmptyStringSchema.pipe(Schema.NullOr),
@@ -343,9 +481,9 @@ export type GitStatusLocalResult = typeof GitStatusLocalResult.Type;
 export const GitStatusRemoteResult = Schema.Struct({
   hasUpstream: Schema.Boolean,
   upstreamBranch: GitStatusResult.fields.upstreamBranch,
+  configuredPrBaseBranch: GitStatusResult.fields.configuredPrBaseBranch,
   aheadCount: NonNegativeInt,
   behindCount: NonNegativeInt,
-  pr: Schema.NullOr(GitStatusPr),
 });
 export type GitStatusRemoteResult = typeof GitStatusRemoteResult.Type;
 
@@ -379,19 +517,43 @@ export const GitStatusStreamEvent = Schema.Union([
 ]);
 export type GitStatusStreamEvent = typeof GitStatusStreamEvent.Type;
 
+// Paths exactly as Git stores them: read from `-z` output, so never C-quoted and never trimmed.
+const GitChangedFilePath = Schema.String.check(Schema.isNonEmpty());
+
+/** One file of a staged or unstaged scope, listed whether or not its patch fits the response. */
+export const GitChangedFile = Schema.Struct({
+  path: GitChangedFilePath,
+  /** The rename source, which must travel with `path` when the pair is staged or committed. */
+  previousPath: Schema.optional(GitChangedFilePath),
+  status: Schema.Literals(["added", "modified", "deleted", "renamed"]),
+  insertions: NonNegativeInt,
+  deletions: NonNegativeInt,
+});
+export type GitChangedFile = typeof GitChangedFile.Type;
+
 export const GitReadWorkingTreeDiffResult = Schema.Struct({
   patch: Schema.String,
+  truncated: Schema.Boolean,
+  /**
+   * Every file in a staged or unstaged scope. The patch is capped and can stop partway, so this
+   * list, not the files parsed from the patch, says what changed.
+   */
+  files: Schema.optional(Schema.Array(GitChangedFile)),
 });
 export type GitReadWorkingTreeDiffResult = typeof GitReadWorkingTreeDiffResult.Type;
 
-/**
- * Line counts for a scope's patch, without the patch itself.
- *
- * The `+N/-M` badge surfaces only ever needed these three numbers, and a working tree with a
- * large diff makes the patch text megabytes — sending it so the renderer can re-derive them
- * costs bandwidth and main-thread parse time proportional to the diff. `null` totals mean the
- * scope is clean.
- */
+export const GitBlameLineResult = Schema.Struct({
+  sha: Schema.String,
+  shortSha: Schema.String,
+  author: Schema.String,
+  authorEmail: Schema.String,
+  authorTime: Schema.String,
+  summary: Schema.String,
+  uncommitted: Schema.Boolean,
+});
+export type GitBlameLineResult = typeof GitBlameLineResult.Type;
+
+/** A large diff makes megabytes of patch text; sending it only to re-derive three numbers costs bandwidth and main-thread parse time. */
 export const GitWorkingTreeDiffStatsResult = Schema.Struct({
   additions: NonNegativeInt,
   deletions: NonNegativeInt,
@@ -399,7 +561,6 @@ export const GitWorkingTreeDiffStatsResult = Schema.Struct({
 });
 export type GitWorkingTreeDiffStatsResult = typeof GitWorkingTreeDiffStatsResult.Type;
 
-// Stage/unstage are fire-and-forget index mutations; callers refetch status/diff.
 export const GitStageFilesResult = Schema.Struct({
   ok: Schema.Boolean,
 });
@@ -408,12 +569,27 @@ export type GitStageFilesResult = typeof GitStageFilesResult.Type;
 export const GitUnstageFilesResult = GitStageFilesResult;
 export type GitUnstageFilesResult = GitStageFilesResult;
 
+export const GitConnectGitHubRemoteResult = Schema.Struct({
+  remoteName: TrimmedNonEmptyStringSchema,
+  repository: TrimmedNonEmptyStringSchema,
+  url: TrimmedNonEmptyStringSchema,
+});
+export type GitConnectGitHubRemoteResult = typeof GitConnectGitHubRemoteResult.Type;
+
+export const GitCreateGitHubRepositoryResult = GitConnectGitHubRemoteResult;
+export type GitCreateGitHubRepositoryResult = GitConnectGitHubRemoteResult;
+
 export const GitListBranchesResult = Schema.Struct({
   branches: Schema.Array(GitBranch),
   isRepo: Schema.Boolean,
   hasOriginRemote: Schema.Boolean,
 });
 export type GitListBranchesResult = typeof GitListBranchesResult.Type;
+
+export const GitListRecentCommitsResult = Schema.Struct({
+  commits: Schema.Array(GitRecentCommit),
+});
+export type GitListRecentCommitsResult = typeof GitListRecentCommitsResult.Type;
 
 export const GitCreateWorktreeResult = Schema.Struct({
   worktree: GitWorktree,
@@ -424,6 +600,43 @@ export const GitCreateDetachedWorktreeResult = Schema.Struct({
   worktree: GitDetachedWorktree,
 });
 export type GitCreateDetachedWorktreeResult = typeof GitCreateDetachedWorktreeResult.Type;
+
+export const GitRunWorktreeSetupResult = Schema.Struct({
+  // Null when the project has no setup action.
+  scriptName: Schema.NullOr(Schema.String),
+  // Why the action failed; a failure does not make the worktree unusable.
+  error: Schema.NullOr(Schema.String),
+});
+export type GitRunWorktreeSetupResult = typeof GitRunWorktreeSetupResult.Type;
+
+export const GitWorktreeSetupPhase = Schema.Literals([
+  "branch",
+  "worktree",
+  "copy-changes",
+  "dependencies",
+]);
+export type GitWorktreeSetupPhase = typeof GitWorktreeSetupPhase.Type;
+
+const GitWorktreeSetupProgressBase = Schema.Struct({
+  progressId: Schema.NullOr(TrimmedNonEmptyStringSchema),
+});
+
+const GitWorktreeSetupPhaseStartedEvent = Schema.Struct({
+  ...GitWorktreeSetupProgressBase.fields,
+  kind: Schema.Literal("phase_started"),
+  phase: GitWorktreeSetupPhase,
+});
+const GitWorktreeSetupCompletedEvent = Schema.Struct({
+  ...GitWorktreeSetupProgressBase.fields,
+  kind: Schema.Literal("completed"),
+  result: GitCreateDetachedWorktreeResult,
+});
+
+export const GitWorktreeSetupProgressEvent = Schema.Union([
+  GitWorktreeSetupPhaseStartedEvent,
+  GitWorktreeSetupCompletedEvent,
+]);
+export type GitWorktreeSetupProgressEvent = typeof GitWorktreeSetupProgressEvent.Type;
 
 export const GitStashInfoResult = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
@@ -439,7 +652,6 @@ export const GitResolvePullRequestResult = Schema.Struct({
 });
 export type GitResolvePullRequestResult = typeof GitResolvePullRequestResult.Type;
 
-// Live CI + review-comment snapshot for one PR (drives the Environment panel PR section).
 export const GitPullRequestSnapshotResult = Schema.Struct({
   pullRequest: GitResolvedPullRequest,
   checks: Schema.Array(GitPullRequestCheck),
@@ -493,6 +705,7 @@ export const GitRunStackedActionResult = Schema.Struct({
     baseBranch: Schema.optional(TrimmedNonEmptyStringSchema),
     headBranch: Schema.optional(TrimmedNonEmptyStringSchema),
     title: Schema.optional(TrimmedNonEmptyStringSchema),
+    isDraft: Schema.optional(Schema.Boolean),
   }),
 });
 export type GitRunStackedActionResult = typeof GitRunStackedActionResult.Type;
@@ -503,6 +716,12 @@ export const GitPullResult = Schema.Struct({
   upstreamBranch: TrimmedNonEmptyStringSchema.pipe(Schema.NullOr),
 });
 export type GitPullResult = typeof GitPullResult.Type;
+
+export const GitGenerateCommitMessageResult = Schema.Struct({
+  subject: TrimmedNonEmptyStringSchema,
+  body: Schema.String,
+});
+export type GitGenerateCommitMessageResult = typeof GitGenerateCommitMessageResult.Type;
 
 export const GitSummarizeDiffResult = Schema.Struct({
   summary: TrimmedNonEmptyStringSchema,

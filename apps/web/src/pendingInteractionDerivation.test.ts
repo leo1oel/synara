@@ -1,5 +1,6 @@
 import {
   ApprovalRequestId,
+  CommandId,
   ThreadId,
   TurnId,
   type OrchestrationPendingInteraction,
@@ -7,12 +8,23 @@ import {
 } from "@synara/contracts";
 import { describe, expect, it } from "vitest";
 
-import { derivePendingApprovals, derivePendingUserInputs } from "./pendingInteractionDerivation";
+import {
+  deriveAnsweredApprovals,
+  derivePendingApprovals,
+  derivePendingUserInputs,
+} from "./pendingInteractionDerivation";
+import {
+  buildPendingUserInputAnswers,
+  setPendingUserInputCustomAnswer,
+  togglePendingUserInputOptionSelection,
+} from "./pendingUserInput";
 import { makeActivity } from "./storeTestFixtures";
+import { deriveWorkLogEntries } from "./workLog";
 
 function makePendingInteraction(
   interactionKind: OrchestrationPendingInteraction["interactionKind"],
   status: OrchestrationPendingInteraction["status"],
+  overrides: Partial<OrchestrationPendingInteraction> = {},
 ): OrchestrationPendingInteraction {
   return {
     interactionKind,
@@ -26,10 +38,47 @@ function makePendingInteraction(
     responseRequestedAt: null,
     createdAt: "2026-02-23T00:00:01.000Z",
     resolvedAt: null,
+    ...overrides,
   };
 }
 
 describe("derivePendingApprovals", () => {
+  it("preserves the task consent scope of a gateway Computer approval", () => {
+    const approvals = derivePendingApprovals([
+      makeActivity({
+        kind: "approval.requested",
+        summary: "Allow Computer for this task",
+        tone: "approval",
+        payload: {
+          requestId: "computer:task",
+          requestKind: "tool",
+          approvalScope: "computer-task",
+          sessionApprovalAvailable: false,
+        },
+      }),
+    ]);
+    expect(approvals).toHaveLength(1);
+    expect(approvals[0]).toMatchObject({
+      approvalScope: "computer-task",
+      sessionApprovalAvailable: false,
+    });
+  });
+  it("preserves the visible-use scope of a gateway Computer approval", () => {
+    const approvals = derivePendingApprovals([
+      makeActivity({
+        kind: "approval.requested",
+        summary: "Show Computer on screen for this task",
+        tone: "approval",
+        payload: {
+          requestId: "computer:foreground",
+          requestKind: "tool",
+          approvalScope: "computer-foreground",
+          sessionApprovalAvailable: false,
+        },
+      }),
+    ]);
+    expect(approvals[0]).toMatchObject({ approvalScope: "computer-foreground" });
+  });
   it("shows only actionable durable approval settlements", () => {
     const activities: OrchestrationThreadActivity[] = [
       makeActivity({
@@ -52,9 +101,16 @@ describe("derivePendingApprovals", () => {
     expect(
       derivePendingApprovals(activities, [makePendingInteraction("approval", "uncertain")]),
     ).toEqual([]);
-    expect(
-      derivePendingApprovals(activities, [makePendingInteraction("approval", "retryable")]),
-    ).toHaveLength(1);
+    const retryable = derivePendingApprovals(activities, [
+      makePendingInteraction("approval", "retryable", {
+        responseCommandId: CommandId.makeUnsafe("approval-response-attempt-1"),
+        responseRequestedAt: "2026-02-23T00:00:02.000Z",
+      }),
+    ]);
+    expect(retryable).toHaveLength(1);
+    expect(retryable[0]?.responseAttemptKey).toBe(
+      JSON.stringify(["approval-response-attempt-1", "2026-02-23T00:00:02.000Z"]),
+    );
     expect(
       derivePendingApprovals(activities, [makePendingInteraction("approval", "pending")], {
         authoritativeHasPending: false,
@@ -242,6 +298,36 @@ describe("derivePendingApprovals", () => {
     ]);
   });
 
+  it("preserves MCP tool approval display data", () => {
+    const activities: OrchestrationThreadActivity[] = [
+      makeActivity({
+        id: "tool-approval-open",
+        createdAt: "2026-02-23T00:00:01.000Z",
+        kind: "approval.requested",
+        summary: "Tool approval requested",
+        tone: "approval",
+        payload: {
+          requestId: "tool-request-1",
+          requestKind: "tool",
+          detail: "Allow Synara to launch the calculator?",
+          toolName: "computer_launch_app",
+          toolParamsDisplay: [{ name: "app", value: "kcalc", display_name: "app" }],
+        },
+      }),
+    ];
+
+    expect(derivePendingApprovals(activities)).toEqual([
+      {
+        requestId: "tool-request-1",
+        requestKind: "tool",
+        createdAt: "2026-02-23T00:00:01.000Z",
+        detail: "Allow Synara to launch the calculator?",
+        toolName: "computer_launch_app",
+        toolParamsDisplay: [{ name: "app", value: "kcalc", displayName: "app" }],
+      },
+    ]);
+  });
+
   it("clears stale pending approvals when provider reports unknown pending request", () => {
     const activities: OrchestrationThreadActivity[] = [
       makeActivity({
@@ -271,10 +357,11 @@ describe("derivePendingApprovals", () => {
     expect(derivePendingApprovals(activities)).toEqual([]);
   });
 
-  it("clears stale pending approvals when the backend marks them stale after restart", () => {
+  it("clears restart-stale approvals even when the request has a higher runtime sequence", () => {
     const activities: OrchestrationThreadActivity[] = [
       makeActivity({
         id: "approval-open-stale-restart",
+        sequence: 1_000,
         createdAt: "2026-02-23T00:00:01.000Z",
         kind: "approval.requested",
         summary: "Command approval requested",
@@ -286,6 +373,7 @@ describe("derivePendingApprovals", () => {
       }),
       makeActivity({
         id: "approval-failed-stale-restart",
+        sequence: 100,
         createdAt: "2026-02-23T00:00:02.000Z",
         kind: "provider.approval.respond.failed",
         summary: "Provider approval response failed",
@@ -351,7 +439,195 @@ describe("derivePendingApprovals", () => {
   });
 });
 
+describe("deriveAnsweredApprovals", () => {
+  const asked = (requestId: string, createdAt: string, generation?: string) =>
+    makeActivity({
+      kind: "approval.requested",
+      tone: "approval",
+      createdAt,
+      payload: {
+        requestId,
+        requestKind: "command",
+        detail: "/bin/zsh -lc 'git status'",
+        ...(generation ? { lifecycleGeneration: generation } : {}),
+      },
+    });
+  const resolved = (requestId: string, createdAt: string, decision?: string, generation?: string) =>
+    makeActivity({
+      kind: "approval.resolved",
+      tone: "approval",
+      createdAt,
+      payload: {
+        requestId,
+        ...(decision ? { decision } : {}),
+        ...(generation ? { lifecycleGeneration: generation } : {}),
+      },
+    });
+
+  it("pairs each answered request with its decision, oldest first", () => {
+    const answered = deriveAnsweredApprovals([
+      resolved("b", "2026-02-23T00:00:04.000Z", "decline"),
+      asked("a", "2026-02-23T00:00:01.000Z"),
+      resolved("a", "2026-02-23T00:00:02.000Z", "accept"),
+      asked("b", "2026-02-23T00:00:03.000Z"),
+    ]);
+    expect(answered.map((entry) => [entry.approval.requestId, entry.decision])).toEqual([
+      ["a", "accept"],
+      ["b", "decline"],
+    ]);
+    expect(answered[0]).toMatchObject({
+      answeredAt: "2026-02-23T00:00:02.000Z",
+      approval: { requestKind: "command", detail: "/bin/zsh -lc 'git status'" },
+    });
+  });
+
+  it("leaves out a request that is still open, expired without a decision, or of another lifecycle", () => {
+    expect(
+      deriveAnsweredApprovals([
+        asked("open", "2026-02-23T00:00:01.000Z"),
+        asked("expired", "2026-02-23T00:00:02.000Z"),
+        resolved("expired", "2026-02-23T00:00:03.000Z"),
+        asked("old", "2026-02-23T00:00:04.000Z", "g1"),
+        resolved("old", "2026-02-23T00:00:05.000Z", "accept", "g2"),
+        resolved("orphan", "2026-02-23T00:00:06.000Z", "accept"),
+      ]),
+    ).toEqual([]);
+  });
+});
+
 describe("derivePendingUserInputs", () => {
+  it.each([
+    { typedText: null, answers: { q1: "2" }, label: "Pear" },
+    { typedText: "2", answers: { q1_other: "2" }, label: "2" },
+  ])(
+    "keeps the selected ID and free-form response distinct ($label)",
+    ({ typedText, answers, label }) => {
+      const request = makeActivity({
+        id: "question",
+        sequence: 1,
+        kind: "user-input.requested",
+        payload: {
+          requestId: "req-antigravity",
+          questions: [
+            {
+              id: "q1",
+              header: "Fruit",
+              question: "Which fruit?",
+              options: [{ value: "2", label: "Pear", description: "Pear" }],
+              customAnswerId: "q1_other",
+            },
+          ],
+        },
+      });
+      const [pending] = derivePendingUserInputs([request]);
+      expect(pending).toBeDefined();
+      const question = pending!.questions[0]!;
+      const pear = question.options[0]!;
+      const draft =
+        typedText === null
+          ? togglePendingUserInputOptionSelection(question, undefined, pear.value ?? pear.label)
+          : setPendingUserInputCustomAnswer(undefined, typedText);
+      const submitted = buildPendingUserInputAnswers(pending!.questions, { q1: draft });
+      expect(submitted).toEqual(answers);
+
+      const resolved = makeActivity({
+        id: "answer",
+        sequence: 2,
+        kind: "user-input.resolved",
+        payload: { requestId: "req-antigravity", answers: submitted },
+      });
+      expect(deriveWorkLogEntries([request, resolved], undefined)).toMatchObject([
+        { id: "answer", userInputExchange: [{ id: "q1", answer: label }] },
+      ]);
+    },
+  );
+
+  it.each([
+    {
+      name: "current generation stale failure",
+      generation: "generation-settlement",
+      failedAt: "2026-02-23T00:00:02.000Z",
+      detail: "Stale pending user-input request: req-settlement.",
+      expected: 0,
+    },
+    {
+      name: "old generation stale failure",
+      generation: "generation-old",
+      failedAt: "2026-02-23T00:00:02.000Z",
+      detail: "Stale pending user-input request: req-settlement.",
+      expected: 1,
+    },
+    {
+      name: "legacy stale failure before request-ID reuse",
+      generation: undefined,
+      failedAt: "2026-02-22T00:00:02.000Z",
+      detail: "Stale pending user-input request: req-settlement.",
+      expected: 1,
+    },
+    {
+      name: "legacy stale failure after this request",
+      generation: undefined,
+      failedAt: "2026-02-23T00:00:02.000Z",
+      detail: "Stale pending user-input request: req-settlement.",
+      expected: 0,
+    },
+    {
+      name: "ambiguous transport failure with a live callback",
+      generation: "generation-settlement",
+      failedAt: "2026-02-23T00:00:02.000Z",
+      detail: "Transport timeout; response outcome unknown.",
+      expected: 1,
+    },
+  ])(
+    "handles $name independently of mixed activity sequence counters",
+    ({ generation, failedAt, detail, expected }) => {
+      const activities = [
+        makeActivity({
+          id: "input-request-high-sequence",
+          sequence: 1_000,
+          createdAt: "2026-02-23T00:00:01.000Z",
+          kind: "user-input.requested",
+          summary: "Question",
+          tone: "info",
+          payload: {
+            requestId: "req-settlement",
+            lifecycleGeneration: "generation-settlement",
+            questions: [
+              {
+                id: "continue",
+                header: "Continue",
+                question: "Continue?",
+                options: [{ label: "Yes", description: "Continue" }],
+              },
+            ],
+          },
+        }),
+        makeActivity({
+          id: "input-response-low-sequence",
+          sequence: 100,
+          createdAt: failedAt,
+          kind: "provider.user-input.respond.failed",
+          summary: "Response failed",
+          tone: "error",
+          payload: {
+            requestId: "req-settlement",
+            ...(generation === undefined ? {} : { lifecycleGeneration: generation }),
+            detail,
+          },
+        }),
+      ];
+      for (const ordered of [activities, activities.toReversed()]) {
+        expect(
+          derivePendingUserInputs(ordered, [makePendingInteraction("userInput", "uncertain")], {
+            authoritativeHasPending: false,
+            latestTurnId: undefined,
+            responseClaimReferenceAt: "2026-02-23T00:01:00.000Z",
+          }),
+        ).toHaveLength(expected);
+      }
+    },
+  );
+
   it("shows only actionable durable user-input settlements", () => {
     const activities: OrchestrationThreadActivity[] = [
       makeActivity({
@@ -389,6 +665,65 @@ describe("derivePendingUserInputs", () => {
         authoritativeHasPending: false,
         latestTurnId: undefined,
       }),
+    ).toHaveLength(1);
+  });
+
+  it("restores retry access after rehydrating uncertain and orphaned user-input responses", () => {
+    const activities: OrchestrationThreadActivity[] = [
+      makeActivity({
+        id: "user-input-retry-recovery",
+        createdAt: "2026-02-23T00:00:01.000Z",
+        kind: "user-input.requested",
+        summary: "User input requested",
+        tone: "info",
+        payload: {
+          requestId: "req-settlement",
+          lifecycleGeneration: "generation-settlement",
+          questions: [
+            {
+              id: "continue",
+              header: "Continue",
+              question: "Continue after context recovery?",
+              options: [{ label: "Yes", description: "Retry the response" }],
+            },
+          ],
+        },
+      }),
+    ];
+    const options = {
+      authoritativeHasPending: false,
+      latestTurnId: undefined,
+      responseClaimReferenceAt: "2026-02-23T00:01:00.000Z",
+    };
+
+    expect(
+      derivePendingUserInputs(
+        activities,
+        [makePendingInteraction("userInput", "uncertain")],
+        options,
+      ),
+    ).toHaveLength(1);
+    expect(
+      derivePendingUserInputs(
+        activities,
+        [
+          makePendingInteraction("userInput", "responding", {
+            responseRequestedAt: "2026-02-23T00:00:45.000Z",
+          }),
+        ],
+        options,
+      ),
+    ).toHaveLength(0);
+    expect(
+      derivePendingUserInputs(
+        activities,
+        [
+          makePendingInteraction("userInput", "responding", {
+            responseRequestedAt: "2026-02-23T00:00:30.000Z",
+          }),
+        ],
+        options,
+      ),
     ).toHaveLength(1);
   });
 
