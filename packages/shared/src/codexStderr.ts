@@ -87,6 +87,16 @@ function readLog(line: string): { level: string; target: string; message: string
   }
 }
 
+const CODE_MODE_UNAVAILABLE_PREFIX = /^code mode is unavailable because\s+/i;
+
+/** The reason in Codex's "Code Mode is unavailable because …" warning, so the UI can show it whole in the user's language. */
+export function readCodexCodeModeUnavailableReason(message: string): string | undefined {
+  const normalized = normalizeCodexUserVisibleErrorMessage(message);
+  return CODE_MODE_UNAVAILABLE_PREFIX.test(normalized)
+    ? normalized.replace(CODE_MODE_UNAVAILABLE_PREFIX, "")
+    : undefined;
+}
+
 export function normalizeCodexUserVisibleErrorMessage(rawMessage: string): string {
   const line = normalizeCodexProcessLine(rawMessage);
   const message = line.startsWith("{") ? (readLog(line)?.message ?? line) : line;

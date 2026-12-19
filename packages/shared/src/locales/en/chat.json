@@ -423,6 +423,7 @@
   "loadingSkills": "Loading skills...",
   "composerPendingUserInputPanel_previousQuestion": "Previous question",
   "providerRetrying": "Provider retrying",
+  "codeModeUnavailable": "Code Mode is unavailable because {{reason}}",
   "recordVoiceNote": "Record voice note",
   "removeAttachment": "Remove attachment",
   "resetToDefaults": "Reset to defaults",

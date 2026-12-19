@@ -13,6 +13,7 @@ import {
 } from "./workLog";
 import type { ChatMessage } from "./types";
 import { makeActivity } from "./storeTestFixtures";
+import { setLanguagePreference } from "~/i18n";
 import { isComputerToolName } from "./lib/computerToolPresentation";
 import { isPlainRuntimeNoticeWorkEntry } from "./components/chat/agentActivity.logic";
 
@@ -8058,5 +8059,36 @@ describe("Mates reports in the work log", () => {
       undefined,
     );
     expect(entries.map((entry) => entry.matesNotice?.kind)).toEqual(["mates.delegation"]);
+  });
+});
+
+describe("Codex Code Mode unavailable warning", () => {
+  // Codex 0.179.0 when codex-code-mode-host is missing next to a lone codex file.
+  const reason =
+    "failed to spawn code-mode host /opt/homebrew/bin/codex-code-mode-host: host executable was not found. Code mode will fail closed.";
+  const codexWarning = (id: string) => warning(id, `Code Mode is unavailable because ${reason}`);
+
+  it("shows the whole reason, once, with no truncated repeat summary", () => {
+    const entries = deriveWorkLogEntries([codexWarning("w1"), codexWarning("w2")], undefined);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      label: `Code Mode is unavailable because ${reason}`,
+      fullNotice: true,
+    });
+  });
+
+  it("is translated into Chinese around the unchanged reason", () => {
+    try {
+      setLanguagePreference("zh-CN");
+      const [entry] = deriveWorkLogEntries([codexWarning("w1")], undefined);
+      expect(entry?.label).toBe(`Code Mode 不可用，原因：${reason}`);
+    } finally {
+      setLanguagePreference("en");
+    }
+  });
+
+  it("leaves other runtime warnings as clipped rows", () => {
+    const [entry] = deriveWorkLogEntries([warning("w1", "Something else happened")], undefined);
+    expect(entry?.fullNotice).toBeUndefined();
   });
 });

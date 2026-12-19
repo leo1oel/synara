@@ -20,7 +20,7 @@ const LATEST_VERSION_CACHE_TTL_MS = 60 * 60 * 1_000;
 const LATEST_VERSION_TIMEOUT_MS = 4_000;
 const PROVIDER_UPDATE_ACTION_MESSAGE = "Install the update now or review provider settings.";
 
-type ProviderInstallSource = "npm" | "bun" | "pnpm" | "homebrew" | "native" | "unknown";
+export type ProviderInstallSource = "npm" | "bun" | "pnpm" | "homebrew" | "native" | "unknown";
 
 export interface ProviderLatestVersionSource {
   readonly kind: "npm" | "homebrew";
@@ -369,6 +369,10 @@ function detectInstallSource(
   if (definition.nativeUpdate?.isCommandPath?.(commandPath)) {
     return "native";
   }
+  return detectPackageManagerInstallSource(commandPath);
+}
+
+export function detectPackageManagerInstallSource(commandPath: string): ProviderInstallSource {
   if (isBunGlobalCommandPath(commandPath)) {
     return "bun";
   }

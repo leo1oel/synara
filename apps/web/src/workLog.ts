@@ -3,6 +3,7 @@ import {
   classifyCodexStderr,
   CODEX_STDERR_NATIVE_EVENT_TYPE,
   normalizeCodexUserVisibleErrorMessage,
+  readCodexCodeModeUnavailableReason,
 } from "@synara/shared/codexStderr";
 import {
   CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND,
@@ -166,6 +167,8 @@ export interface WorkLogEntry {
   sequence?: number;
   turnId?: TurnId | null;
   label: string;
+  /** The label is a complete message, to wrap in full instead of clipping to one line. */
+  fullNotice?: true;
   detail?: string;
   command?: string;
   rawCommand?: string;
@@ -2290,6 +2293,14 @@ function toDerivedWorkLogEntry(activity: OrchestrationThreadActivity): DerivedWo
     if (payload?.willRetry === true || asRecord(payload?.data)?.willRetry === true) {
       entry.label = "Provider retrying";
       entry.labelTranslation = { message: "chat:providerRetrying" };
+    }
+    const codeModeUnavailableReason = readCodexCodeModeUnavailableReason(runtimeWarningMessage);
+    if (codeModeUnavailableReason) {
+      entry.fullNotice = true;
+      entry.labelTranslation = {
+        message: "chat:codeModeUnavailable",
+        values: { reason: codeModeUnavailableReason },
+      };
     }
   }
   if (activity.kind === "runtime.warning" && nativeEventType === "monitor_event") {

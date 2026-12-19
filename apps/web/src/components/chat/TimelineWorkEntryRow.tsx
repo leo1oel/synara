@@ -613,6 +613,14 @@ export function workEntryDisplayParts(
       commandLiteral: commandDisplay.literal ? commandDisplay.object : null,
     };
   }
+  if (workEntry.fullNotice) {
+    return {
+      heading: workEntry.label,
+      preview: null,
+      displayText: workEntry.label,
+      commandLiteral: null,
+    };
+  }
   const webFetchUrl = extractWebFetchUrl(workEntry);
   const heading = toolWorkEntryHeading(workEntry, translate);
   const rawPreview = workEntryPreview(workEntry);
@@ -1049,7 +1057,7 @@ export const TimelineWorkEntryRow = memo(function TimelineWorkEntryRow(props: {
               <div className="min-w-0 overflow-hidden">
                 <p
                   className={cn(
-                    "truncate",
+                    workEntry.fullNotice ? "whitespace-normal break-words" : "truncate",
                     compact ? "leading-5" : "leading-6",
                     WORK_ROW_MUTED_HOVER_TONE["tool-row"],
                   )}
