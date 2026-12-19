@@ -189,7 +189,14 @@ const fixture = (
           if (command.type === "thread.usage-limit.cancel") {
             model = {
               ...model,
-              threads: [{ ...model.threads[0]!, usageLimitRecovery: null }],
+              threads: [
+                {
+                  ...model.threads[0]!,
+                  usageLimitRecovery: null,
+                  // The real decider marks the turn as stopped when it cancels an armed wait.
+                  usageLimitRecoveryCancelledTurnId: refusedTurn,
+                },
+              ],
             };
           }
           return { sequence: model.snapshotSequence };
