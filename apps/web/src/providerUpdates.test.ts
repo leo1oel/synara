@@ -52,6 +52,7 @@ function serverSettings(overrides: Partial<ServerSettings["providers"]> = {}): S
 
   return {
     autoResumeAfterUsageLimits: false,
+    autoSwitchAccountOnUsageLimit: false,
     usageLimitRecoveryEpoch: 0,
     backgroundCompactionEnabled: false,
     enableAssistantStreaming: false,

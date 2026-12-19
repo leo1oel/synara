@@ -130,8 +130,11 @@ Set **CODEX_HOME path** instead to keep everything about the account separate.
 - A shadow auth home must be a real directory with real credential files;
   symlinked shadow homes or `auth.json` files are rejected so accounts can
   never alias each other's credentials.
-- A thread stays on the account it started with. In a started thread the other
-  accounts' tabs are closed; start a new thread to use another account.
+- A thread keeps its account until you hand it off. Choose another account in the
+  model picker to continue the same thread there from a summary of the
+  conversation. With **Settings → Agent → Switch account when a usage limit is
+  hit** on, Synara does this itself when the account refuses a turn for lack of
+  allowance (see Usage-limit recovery in `docs/providers.md`).
 - Accounts created before the account list existed keep their name and homes
   in their original settings entry. They are edited in the same list, but have
   no environment variables of their own.

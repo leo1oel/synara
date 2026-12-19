@@ -36,7 +36,9 @@ import { ProviderRuntimeIngestionLive } from "./orchestration/Layers/ProviderRun
 import { RuntimeReceiptBusLive } from "./orchestration/Layers/RuntimeReceiptBus";
 import { SidechatExpiryReactorLive } from "./orchestration/Layers/SidechatExpiryReactor";
 import { ThreadSnoozeReactorLive } from "./orchestration/Layers/ThreadSnoozeReactor";
+import { UsageLimitAccountSwitchReactorLive } from "./orchestration/Layers/UsageLimitAccountSwitchReactor";
 import { UsageLimitRecoveryReactorLive } from "./orchestration/Layers/UsageLimitRecoveryReactor";
+import { UsageLimitRefusalFeedLive } from "./orchestration/Layers/UsageLimitRefusalFeed";
 import { ThreadDeletionReactorLive } from "./orchestration/Layers/ThreadDeletionReactor";
 import { TurnCheckpointCoordinatorLive } from "./orchestration/Layers/TurnCheckpointCoordinator";
 import { OrchestrationLayerLive } from "./orchestration/runtimeLayer";
@@ -153,6 +155,7 @@ export function makeServerRuntimeServicesLayer(
     ThreadSearchQueryLive,
     OrchestrationLayerLive,
     RuntimeReceiptBusLive,
+    UsageLimitRefusalFeedLive,
     TurnCheckpointCoordinatorLive,
     AutomationRepositoryLive,
     ProjectionTurnRepositoryLive,
@@ -231,6 +234,7 @@ export function makeServerRuntimeServicesLayer(
   return Layer.mergeAll(
     OrchestrationReactorLive,
     UsageLimitRecoveryReactorLive,
+    UsageLimitAccountSwitchReactorLive,
     AutomationSchedulerLive,
   ).pipe(Layer.provideMerge(tier4));
 }

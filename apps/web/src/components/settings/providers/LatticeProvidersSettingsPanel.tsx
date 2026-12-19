@@ -85,6 +85,7 @@ import { ProviderAccountEditor } from "../accounts/ProviderAccountEditor";
 import { ProviderAccountsList } from "../accounts/ProviderAccountsList";
 import { SettingResetButton, useSettingsRestoreSignal } from "../SettingControls";
 import { SettingsListRow, SettingsRow, SettingsSection } from "../SettingsPanelPrimitives";
+import { UsageLimitAccountSwitchSetting } from "../UsageLimitAccountSwitchSetting";
 import { UsageLimitRecoverySetting } from "../UsageLimitRecoverySetting";
 import { ProviderDocsLinks } from "./ProviderDocsLinks";
 import { ProviderInstallFieldControl } from "./ProviderInstallFieldControl";
@@ -729,6 +730,7 @@ export function LatticeProvidersSettingsPanel({
       <div className={SETTINGS_PANEL_SECTION_GAP_CLASS_NAME}>
         <SettingsSection title={t("settings:performance")}>
           <UsageLimitRecoverySetting />
+          <UsageLimitAccountSwitchSetting />
           <TurnIdleTimeoutRow
             id="setting-turn-idle-timeout"
             value={settings.turnIdleTimeout}
