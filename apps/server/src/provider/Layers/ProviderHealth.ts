@@ -87,6 +87,11 @@ import {
   claudeAuthStatusFromSessionAccount,
   type ClaudeSessionAccount,
 } from "../claudeAuthStatus";
+import {
+  codexCodeModeHostMissingMessage,
+  codexCodeModeHostNeeded,
+  inspectCodexCodeModeHost,
+} from "../codexCodeModeHost.ts";
 import { codexAccountIdentityFromAuthRecord } from "../codexAccountIdentity";
 import { buildClaudeProcessEnv } from "../claudeProcessEnv";
 import { withClaudeProbeSession } from "../claudeProbeSession.ts";
@@ -1087,6 +1092,21 @@ const hasCustomModelProviderForEnv = (env: NodeJS.ProcessEnv) =>
     (provider) => provider !== undefined && !OPENAI_AUTH_PROVIDERS.has(provider),
   );
 
+// Codex fails closed on every code-mode-only model without its host, so a missing host is a warning even when chat and login work.
+const withCodexCodeModeHostNotice = Effect.fn("withCodexCodeModeHostNotice")(function* <
+  Status extends ServerProviderStatus,
+>(status: Status, executable: string, env: NodeJS.ProcessEnv | undefined) {
+  if (!env || !status.available || !codexCodeModeHostNeeded(status.version)) return status;
+  const inspection = yield* inspectCodexCodeModeHost({ executable, env });
+  if (inspection.kind !== "missing") return status;
+  const notice = codexCodeModeHostMissingMessage(inspection);
+  return {
+    ...status,
+    status: status.status === "ready" ? ("warning" as const) : status.status,
+    message: status.message ? `${status.message} ${notice}` : notice,
+  };
+});
+
 export const makeCheckCodexProviderStatus = (
   binaryPath?: string,
   homePath?: string,
@@ -1099,6 +1119,7 @@ export const makeCheckCodexProviderStatus = (
   ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
 > => {
   const executable = nonEmptyTrimmed(binaryPath) ?? "codex";
+  let probeEnvUsed: NodeJS.ProcessEnv | undefined;
   return Effect.gen(function* () {
     const checkedAt = new Date().toISOString();
     const probeEnvResult = yield* Effect.tryPromise({
@@ -1119,6 +1140,7 @@ export const makeCheckCodexProviderStatus = (
       } satisfies ServerProviderStatus;
     }
     const probeEnv = probeEnvResult.success;
+    probeEnvUsed = probeEnv;
 
     const versionProbe = yield* probeProviderCliVersion(
       runCodexCommand(["--version"], executable, probeEnv),
@@ -1297,10 +1319,11 @@ export const makeCheckCodexProviderStatus = (
       ...(parsed.message ? { message: parsed.message } : {}),
     } satisfies ServerProviderStatus;
   }).pipe(
-    Effect.map((status) => ({
-      ...status,
-      autoRuntimeModeBinaryPath: executable,
-    })),
+    Effect.flatMap((status) =>
+      withCodexCodeModeHostNotice(status, executable, probeEnvUsed).pipe(
+        Effect.map((noticed) => ({ ...noticed, autoRuntimeModeBinaryPath: executable })),
+      ),
+    ),
   );
 };
 

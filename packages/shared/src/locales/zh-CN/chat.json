@@ -544,6 +544,7 @@
   "inspected_command": "已检查",
   "loadingSkills": "正在加载技能…",
   "providerRetrying": "提供商正在重试",
+  "codeModeUnavailable": "Code Mode 不可用，原因：{{reason}}",
   "resetToDefaults": "恢复默认设置",
   "reviewing_command": "正在审查",
   "searching_command": "正在搜索",

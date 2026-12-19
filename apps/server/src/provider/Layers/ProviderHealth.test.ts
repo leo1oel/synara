@@ -1671,6 +1671,45 @@ it.layer(NodeServices.layer)("ProviderHealth", (it) => {
       ),
     );
 
+    it.effect("warns that Codex cannot run commands when its code-mode host is missing", () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* withTempCodexHome();
+        const binDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "synara-test-bin-" });
+        const codexPath = path.join(binDir, "codex");
+        yield* fileSystem.writeFile(codexPath, Uint8Array.from([0xcf, 0xfa, 0xed, 0xfe]));
+        yield* fileSystem.chmod(codexPath, 0o755);
+
+        const lone = yield* makeCheckCodexProviderStatus(codexPath);
+        assert.strictEqual(lone.status, "warning");
+        assert.strictEqual(lone.available, true);
+        assert.include(
+          lone.message,
+          `codex-code-mode-host was not found at ${path.join(binDir, "codex-code-mode-host")}`,
+        );
+        assert.include(lone.message, "`npm install -g @openai/codex`");
+
+        yield* fileSystem.writeFile(
+          path.join(binDir, "codex-code-mode-host"),
+          Uint8Array.from([0xcf, 0xfa, 0xed, 0xfe]),
+        );
+        const withHost = yield* makeCheckCodexProviderStatus(codexPath);
+        assert.strictEqual(withHost.status, "ready");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          mockSpawnerLayer((args) => {
+            const joined = args.join(" ");
+            if (joined === "--version") return { stdout: "codex 0.179.0\n", stderr: "", code: 0 };
+            if (joined === "-c mcp_servers={} login status")
+              return { stdout: "Logged in\n", stderr: "", code: 0 };
+            throw new Error(`Unexpected args: ${joined}`);
+          }),
+        ),
+      ),
+    );
+
     it.effect.each([
       {
         store: "file",
