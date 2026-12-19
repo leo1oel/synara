@@ -62,8 +62,8 @@ vi.mock("~/hooks/useProviderStatusRefresh", () => ({
   useRefreshProviderStatusesNow: () => harness.refresh,
 }));
 
-vi.mock("../ProviderUsageSettingsPanel", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../ProviderUsageSettingsPanel")>()),
+vi.mock("~/components/settings/ProviderUsageSettingsPanel", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/components/settings/ProviderUsageSettingsPanel")>()),
   ProviderUsageCard: (props: { accountLabel: string | null }) => (
     <div data-testid="account-usage-card">{props.accountLabel}</div>
   ),
