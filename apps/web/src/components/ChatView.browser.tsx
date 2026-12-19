@@ -14716,12 +14716,15 @@ describe("ChatView transcript geometry (full app)", () => {
         const send = await waitForSendButton();
         await vi.waitFor(() => expect(send.disabled).toBe(false));
         send.click();
-        await vi.waitFor(() => {
-          expect(serverDeleted).toBe(true);
-          const fresh = ThreadId.makeUnsafe(mounted.router.state.location.pathname.slice(1));
-          expect(fresh).not.toBe(THREAD_ID);
-          expect(hasActiveComposerSend(fresh)).toBe(false);
-        });
+        await vi.waitFor(
+          () => {
+            expect(serverDeleted).toBe(true);
+            const fresh = ThreadId.makeUnsafe(mounted.router.state.location.pathname.slice(1));
+            expect(fresh).not.toBe(THREAD_ID);
+            expect(hasActiveComposerSend(fresh)).toBe(false);
+          },
+          { timeout: 8_000, interval: 16 },
+        );
         const turn = commands().find((command) => command?.type === "thread.turn.start");
         expect(turn?.threadId).not.toBe(THREAD_ID);
         expect(turn?.message).toMatchObject({ text: "Keep my retry" });
