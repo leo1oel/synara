@@ -261,6 +261,7 @@ import { OrchestrationCommandReceiptRepository } from "./persistence/Services/Or
 import { sanitizeOrchestrationEventProviderOptions } from "./orchestration/providerOptionsSecurity";
 import { prepareQuitResume } from "./orchestration/quitResume";
 import { makeImportThreadHandler } from "./orchestration/importThreadRoute";
+import { makeRefreshThreadFromProviderHandler } from "./orchestration/refreshThreadFromProviderRoute";
 import { makeProjectImportHandlers } from "./orchestration/projectImportRoute";
 import { makeFolderSessionHandlers } from "./orchestration/folderSessionsRoute";
 import { makeProjectImportRepository } from "./persistence/projectImportRepository";
@@ -1226,6 +1227,14 @@ const makeWsRpcHandlersLayer = () =>
         serverSettings,
       });
       const projectImportRepository = yield* makeProjectImportRepository;
+      const refreshThreadFromProvider = makeRefreshThreadFromProviderHandler({
+        orchestrationEngine,
+        projectionSnapshotQuery: projectionReadModelQuery,
+        providerAdapterRegistry,
+        providerService,
+        repository: projectImportRepository,
+        serverSettings,
+      });
       const projectImports = makeProjectImportHandlers({
         repository: projectImportRepository,
         orchestrationEngine,
@@ -1911,6 +1920,8 @@ const makeWsRpcHandlersLayer = () =>
           ),
         [ORCHESTRATION_WS_METHODS.importThread]: (input) =>
           rpcEffect(importThread(input), "Failed to import thread"),
+        [ORCHESTRATION_WS_METHODS.refreshThreadFromProvider]: (input) =>
+          rpcEffect(refreshThreadFromProvider(input), "Failed to refresh the chat"),
         [ORCHESTRATION_WS_METHODS.listProjectImports]: (input) =>
           rpcEffect(projectImports.listProjectImports(input), "Failed to find local projects"),
         [ORCHESTRATION_WS_METHODS.listProjectImportThreads]: (input) =>

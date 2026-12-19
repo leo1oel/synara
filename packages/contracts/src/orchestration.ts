@@ -72,6 +72,7 @@ export const ORCHESTRATION_WS_METHODS = {
   dispatchCommand: "orchestration.dispatchCommand",
   settleTurnDispatch: "orchestration.settleTurnDispatch",
   importThread: "orchestration.importThread",
+  refreshThreadFromProvider: "orchestration.refreshThreadFromProvider",
   listProjectImports: "orchestration.listProjectImports",
   listProjectImportThreads: "orchestration.listProjectImportThreads",
   findProjectImportSessions: "orchestration.findProjectImportSessions",
@@ -3224,6 +3225,20 @@ export const OrchestrationImportThreadResult = Schema.Struct({
 });
 export type OrchestrationImportThreadResult = typeof OrchestrationImportThreadResult.Type;
 
+/** Append to a chat the turns its provider conversation gained outside Synara (Antigravity only). */
+export const OrchestrationRefreshThreadFromProviderInput = Schema.Struct({
+  threadId: ThreadId,
+});
+export type OrchestrationRefreshThreadFromProviderInput =
+  typeof OrchestrationRefreshThreadFromProviderInput.Type;
+
+export const OrchestrationRefreshThreadFromProviderResult = Schema.Struct({
+  status: Schema.Literals(["updated", "up-to-date"]),
+  addedMessageCount: NonNegativeInt,
+});
+export type OrchestrationRefreshThreadFromProviderResult =
+  typeof OrchestrationRefreshThreadFromProviderResult.Type;
+
 export const OrchestrationRegenerateThreadTitleInput = Schema.Struct({
   threadId: ThreadId,
 });
@@ -3302,6 +3317,10 @@ export const OrchestrationRpcSchemas = {
   importThread: {
     input: OrchestrationImportThreadInput,
     output: OrchestrationImportThreadResult,
+  },
+  refreshThreadFromProvider: {
+    input: OrchestrationRefreshThreadFromProviderInput,
+    output: OrchestrationRefreshThreadFromProviderResult,
   },
   listProjectImports: { input: ListProjectImportsInput, output: ListProjectImportsWireResult },
   listProjectImportThreads: {

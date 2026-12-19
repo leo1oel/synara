@@ -120,7 +120,8 @@ const decodeReadModel = Schema.decodeUnknownEffect(OrchestrationReadModel);
 const decodeModelSelection = Schema.decodeUnknownExit(ModelSelection);
 const decodeUnknownJson = Schema.decodeUnknownExit(Schema.fromJsonString(Schema.Unknown));
 const ModelSelectionJsonRaw = Schema.String;
-const MAX_THREAD_MESSAGES = 2_000;
+/** A thread detail holds at most this many of the thread's newest messages. */
+export const MAX_THREAD_MESSAGES = 2_000;
 const MAX_SNAPSHOT_THREAD_ACTIVITIES = 500;
 // A single opened thread keeps a deeper window: providers emit hundreds of activity rows per turn.
 const MAX_THREAD_DETAIL_ACTIVITIES = 2_000;
