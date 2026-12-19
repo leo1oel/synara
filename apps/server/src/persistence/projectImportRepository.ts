@@ -141,8 +141,13 @@ export const makeProjectImportRepository = Effect.gen(function* () {
     FROM provider_session_runtime r JOIN projection_threads t ON t.thread_id = r.thread_id
   `;
   const findNativeBinding = (threadId: ThreadId) =>
-    sql<{ readonly provider: string; readonly providerInstanceId: string | null }>`
-    SELECT provider_name AS provider, provider_instance_id AS "providerInstanceId"
+    sql<{
+      readonly provider: string;
+      readonly providerInstanceId: string | null;
+      readonly cursor: string | null;
+    }>`
+    SELECT provider_name AS provider, provider_instance_id AS "providerInstanceId",
+      resume_cursor_json AS cursor
     FROM provider_session_runtime WHERE thread_id = ${threadId}
   `.pipe(Effect.map((rows) => rows[0]));
   return {

@@ -1,6 +1,6 @@
 import { ChatComputerLabel } from "../hosts/ComputerPicker";
 
-import { t, useTranslation } from "~/i18n";
+import { useTranslation } from "~/i18n";
 import {
   type EditorId,
   type ProjectId,
@@ -44,6 +44,7 @@ import { IconButton } from "../ui/icon-button";
 import { Menu, MenuGroup, MenuGroupLabel, MenuItem, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { ComposerPickerMenuPopup } from "./ComposerPickerMenuPopup";
 import { ContinueInTerminalMenuItem } from "./ContinueInTerminalMenuItem";
+import { RefreshFromProviderMenuItem } from "./RefreshFromProviderMenuItem";
 import { FolderSessionsMenuGroup } from "./FolderSessionsMenuGroup";
 import { OpenInPicker } from "./OpenInPicker";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -53,6 +54,7 @@ import { Toggle } from "../ui/toggle";
 import { useAppSettings } from "../../appSettings";
 import { useStore } from "../../store";
 import { createSidebarDisplayThreadsSelector } from "../../storeSelectors";
+import { isSessionOrLatestTurnStartingOrRunning } from "../../session-logic";
 import { sortThreadsForSidebar } from "../Sidebar.logic";
 import {
   useOpenThreadTabs,
@@ -209,6 +211,7 @@ function EditorChatHistoryMenu(props: {
     settings.sidebarThreadSortOrder,
     { attentionFirst: settings.sidebarThreadAttentionFirst },
   ).slice(0, EDITOR_CHAT_HISTORY_LIMIT);
+  const activeThread = displayThreads.find((thread) => thread.id === props.activeThreadId);
   const [open, setOpen] = useState(false);
 
   return (
@@ -313,6 +316,17 @@ function EditorChatHistoryMenu(props: {
           ))
         )}
         <ContinueInTerminalMenuItem threadId={props.activeThreadId} open={open} />
+        {activeThread &&
+        (activeThread.session?.provider ?? activeThread.modelSelection.provider) ===
+          "antigravity" ? (
+          <RefreshFromProviderMenuItem
+            threadId={activeThread.id}
+            turnRunning={isSessionOrLatestTurnStartingOrRunning(
+              activeThread.session?.orchestrationStatus,
+              activeThread.latestTurn?.state,
+            )}
+          />
+        ) : null}
         <FolderSessionsMenuGroup
           projectId={props.projectId}
           open={open}

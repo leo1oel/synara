@@ -484,6 +484,8 @@ import type {
   OrchestrationGetThreadDetailSnapshotResult,
   OrchestrationImportThreadInput,
   OrchestrationImportThreadResult,
+  OrchestrationRefreshThreadFromProviderInput,
+  OrchestrationRefreshThreadFromProviderResult,
   OrchestrationRegenerateThreadTitleInput,
   OrchestrationRegenerateThreadTitleResult,
   OrchestrationShowPanelThreadInput,
@@ -1760,6 +1762,9 @@ export interface NativeApi {
     importThread: (
       input: OrchestrationImportThreadInput,
     ) => Promise<OrchestrationImportThreadResult>;
+    refreshThreadFromProvider: (
+      input: OrchestrationRefreshThreadFromProviderInput,
+    ) => Promise<OrchestrationRefreshThreadFromProviderResult>;
     listProjectImports: (input: ListProjectImportsInput) => Promise<ListProjectImportsResult>;
     listProjectImportThreads: (
       input: ListProjectImportThreadsInput,

@@ -964,6 +964,8 @@ export function createWsNativeApi(): NativeApi {
       settleTurnDispatch: (input) =>
         executionRequest(ORCHESTRATION_WS_METHODS.settleTurnDispatch, input),
       importThread: (input) => executionRequest(ORCHESTRATION_WS_METHODS.importThread, input),
+      refreshThreadFromProvider: (input) =>
+        executionRequest(ORCHESTRATION_WS_METHODS.refreshThreadFromProvider, input),
       listProjectImports: (input) =>
         executionRequest<ListProjectImportsWireResult>(
           ORCHESTRATION_WS_METHODS.listProjectImports,
