@@ -85,4 +85,18 @@ describe("ProviderHandoffDivider", () => {
       }
     });
   }
+
+  it("says the switch happened because the account hit its usage limit", async () => {
+    await page.viewport(600, 600);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(serverQueryKeys.settings(), DEFAULT_SERVER_SETTINGS_VIEW);
+    const screen = await render(
+      <QueryClientProvider client={client}>
+        <ProviderHandoffDivider info={{ ...INFO, switchedForUsageLimit: true }} />
+      </QueryClientProvider>,
+    );
+    unmount = () => screen.unmount();
+    await expect.element(page.getByText("因用量限额，已切换账户")).toBeVisible();
+    expect(document.body.textContent).not.toContain("上下文移交");
+  });
 });

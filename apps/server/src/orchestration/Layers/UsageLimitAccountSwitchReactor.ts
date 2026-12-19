@@ -26,6 +26,7 @@ import {
   UsageLimitAccountSwitchReactor,
   type UsageLimitAccountSwitchReactorShape,
 } from "../Services/UsageLimitAccountSwitchReactor.ts";
+import { PROVIDER_COMMAND_EVENT_TIMEOUT } from "./ProviderCommandReactor.ts";
 import {
   UsageLimitRefusalFeed,
   type UsageLimitRefusal,
@@ -33,7 +34,9 @@ import {
 
 // Reading usage can reach the network and the keychain; an unreadable snapshot counts as usable.
 const USAGE_READ_TIMEOUT = Duration.seconds(8);
-const HANDOFF_OUTCOME_TIMEOUT = Duration.seconds(90);
+// The handoff gives up at 0.9x the provider command timeout, then restores the source account and
+// records its outcome outside that deadline; waiting less would abandon a handoff that still lands.
+const HANDOFF_OUTCOME_TIMEOUT = Duration.sum(PROVIDER_COMMAND_EVENT_TIMEOUT, Duration.seconds(30));
 
 type ReadUsage = (
   provider: string,
@@ -149,6 +152,7 @@ export const makeUsageLimitAccountSwitchReactorLive = (
               modelSelection: targetSelection,
               expectedModelSelection: thread.modelSelection,
               providerHandoff: true,
+              providerHandoffReason: "usage-limit",
             });
             const successId = `provider-handoff:${handoffCommandId}`;
             const failureId = `provider-handoff-failed:${handoffCommandId}`;
@@ -172,7 +176,7 @@ export const makeUsageLimitAccountSwitchReactorLive = (
             );
           }),
         );
-        // A failed handoff restored the refusing account, so its wait-for-reset recovery stays armed.
+        // A failed handoff restores the refusing account, so its wait-for-reset recovery stays armed.
         if (outcome !== "switched") return;
 
         const moved = yield* findThread(thread.id);

@@ -13,7 +13,8 @@ import {
 } from "@synara/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { Effect, Layer, PubSub, Stream } from "effect";
+import { TestClock } from "effect/testing";
+import { Duration, Effect, Layer, PubSub, Stream } from "effect";
 
 import { ServerConfig } from "../../config.ts";
 import { ProviderHealth } from "../../provider/Services/ProviderHealth.ts";
@@ -115,6 +116,7 @@ const fixture = (
   options: {
     readonly settings?: Partial<ServerSettings>;
     readonly handoff?: "succeeds" | "fails";
+    readonly handoffDelay?: Duration.Duration;
     readonly usedUp?: ReadonlyArray<string>;
     readonly deliveryBlocked?: boolean;
   } = {},
@@ -170,11 +172,19 @@ const fixture = (
                 threads: [{ ...model.threads[0]!, modelSelection: command.modelSelection! }],
               };
             }
-            yield* publishActivity(
+            const publishOutcome = publishActivity(
               options.handoff === "fails"
                 ? `provider-handoff-failed:${command.commandId}`
                 : `provider-handoff:${command.commandId}`,
             );
+            if (options.handoffDelay) {
+              yield* Effect.sleep(options.handoffDelay).pipe(
+                Effect.andThen(publishOutcome),
+                Effect.forkDetach,
+              );
+            } else {
+              yield* publishOutcome;
+            }
           }
           if (command.type === "thread.usage-limit.cancel") {
             model = {
@@ -247,6 +257,7 @@ it.effect("hands the chat to the next account, then sends one guarded continuati
       assert.strictEqual(handoff?.type, "thread.meta.update");
       if (handoff?.type !== "thread.meta.update") return;
       assert.isTrue(handoff.providerHandoff);
+      assert.strictEqual(handoff.providerHandoffReason, "usage-limit");
       assert.strictEqual(handoff.modelSelection?.instanceId, "codex_work");
       assert.strictEqual(handoff.modelSelection?.model, "gpt-5-codex");
       assert.strictEqual(turn?.type, "thread.turn.start");
@@ -400,6 +411,23 @@ it.effect("sends no continuation and keeps the armed wait when the handoff fails
         ["thread.meta.update"],
       );
       assert.isNotNull(state.read().usageLimitRecovery);
+    }).pipe(Effect.provide(state.layer), Effect.scoped);
+  }),
+);
+
+// The handoff may take most of the provider command timeout (120 s) to start the target.
+it.effect("still continues when the handoff lands after 100 seconds", () =>
+  Effect.gen(function* () {
+    const state = yield* fixture(limitedThread(), { handoffDelay: Duration.seconds(100) });
+    yield* Effect.gen(function* () {
+      yield* (yield* UsageLimitAccountSwitchReactor).start();
+      yield* refuse();
+      yield* TestClock.adjust(Duration.seconds(101));
+      yield* drain;
+      assert.deepStrictEqual(
+        state.commands.map((command) => command.type),
+        ["thread.meta.update", "thread.turn.start"],
+      );
     }).pipe(Effect.provide(state.layer), Effect.scoped);
   }),
 );

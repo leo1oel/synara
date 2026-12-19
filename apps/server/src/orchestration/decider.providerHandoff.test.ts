@@ -63,6 +63,27 @@ const decideHandoff = (modelSelection: ModelSelection, readModel = makeReadModel
   );
 
 describe("decider same-thread provider handoff", () => {
+  // Intent: LATT-744 - the divider says an automatic switch happened because of a usage limit.
+  it("carries a usage-limit reason onto the recorded handoff", async () => {
+    const event = await Effect.runPromise(
+      decideOrchestrationCommand({
+        command: {
+          type: "thread.meta.update",
+          commandId: CommandId.makeUnsafe("cmd-provider-handoff-reason"),
+          threadId: THREAD_ID,
+          modelSelection: { provider: "claudeAgent", model: "claude-sonnet-4-6" },
+          providerHandoff: true,
+          providerHandoffReason: "usage-limit",
+        },
+        readModel: makeReadModel(),
+      }),
+    );
+    const single = Array.isArray(event) ? event[0] : event;
+    expect(single?.payload).toMatchObject({
+      providerHandoff: { sourceModelSelection: SOURCE, reason: "usage-limit" },
+    });
+  });
+
   it("records the source selection alongside the target selection", async () => {
     const event = await decideHandoff({ provider: "claudeAgent", model: "claude-sonnet-4-6" });
     const single = Array.isArray(event) ? event[0] : event;

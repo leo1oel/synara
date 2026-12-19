@@ -29,7 +29,9 @@ in the account's accent color when it has one. Hovering a tab shows the
 account's signed-in email, and the account entries inside the picker list it
 beside the account name. An account other than the
 default is also named on the composer's model button. A thread stays on the account it
-started with; start a new thread to use another account.
+started with unless you hand it to another account, or Settings → Agent → Switch account when a
+usage limit is hit moves it after that account's allowance runs out (see
+[Usage-limit recovery](../providers.md#usage-limit-recovery)).
 
 ## How isolation works
 
