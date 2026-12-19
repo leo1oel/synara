@@ -580,6 +580,40 @@ describe("AcpSessionRuntime", () => {
     );
   });
 
+  // lattice-writer/lattice#1899: only session/load replays a conversation, so reading the
+  // turns made in the agent's CLI needs it even from an agent that also offers resume.
+  it.effect("reopens with session/load over session/resume when asked to", () => {
+    const requestEvents: Array<AcpSessionRequestLogEvent> = [];
+    return Effect.gen(function* () {
+      const runtime = yield* AcpSessionRuntime;
+      const started = yield* runtime.start();
+      expect(started.sessionSetupMethod).toBe("load");
+      expect(requestEvents.some((event) => event.method === "session/load")).toBe(true);
+      expect(requestEvents.some((event) => event.method === "session/resume")).toBe(false);
+    }).pipe(
+      Effect.provide(
+        AcpSessionRuntime.layer({
+          spawn: {
+            command: bunExe,
+            args: [mockAgentPath],
+            env: { VITEST: "true", SYNARA_ACP_SUPPORT_SESSION_RESUME: "1" },
+          },
+          cwd: process.cwd(),
+          resumeSessionId: "mock-session-1",
+          preferSessionLoad: true,
+          clientInfo: { name: "synara-test", version: "0.0.0" },
+          authMethodId: "test",
+          requestLogger: (event) =>
+            Effect.sync(() => {
+              requestEvents.push(event);
+            }),
+        }),
+      ),
+      Effect.scoped,
+      Effect.provide(NodeServices.layer),
+    );
+  });
+
   it.effect("does not call session/load when the agent does not advertise it", () => {
     const requestEvents: Array<AcpSessionRequestLogEvent> = [];
     return Effect.gen(function* () {

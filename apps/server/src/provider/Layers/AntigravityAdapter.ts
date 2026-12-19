@@ -14,7 +14,7 @@ import {
   type ProviderSession,
   type ProviderUserInputAnswers,
   RuntimeRequestId,
-  type ThreadId,
+  ThreadId,
   TurnId,
   type UserInputQuestion,
 } from "@synara/contracts";
@@ -100,6 +100,7 @@ import {
   makeAcpSessionEvents,
   stampAcpRuntimeEventLifecycleGeneration,
 } from "../acp/AcpCoreRuntimeEvents.ts";
+import { acpReplayTurns, collectAcpReplayMessages } from "../acp/AcpConversationReplay.ts";
 import { makeAcpNativeLoggers } from "../acp/AcpNativeLogging.ts";
 import {
   type AcpPlanUpdate,
@@ -335,7 +336,7 @@ export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependenc
       yield* Effect.serviceOption(AgentGatewayCredentials),
     );
     const prepareAccountEnvironment = (
-      method: "session/start" | "model/list",
+      method: "session/start" | "session/load" | "model/list",
       instanceId?: string,
       environment?: Readonly<Record<string, string>>,
     ) => {
@@ -2029,6 +2030,99 @@ export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependenc
         })),
       );
 
+    /**
+     * The conversation as agy keeps it, turns made in the agy CLI included. A short-lived
+     * agy reopens it with `session/load`, which replays every message; a live session's
+     * `session/resume` replays nothing, so the chat's own process cannot answer this.
+     */
+    const readExternalThread: NonNullable<AntigravityAdapterShape["readExternalThread"]> = (
+      input,
+    ) =>
+      Effect.gen(function* () {
+        const conversationId = input.externalThreadId.trim();
+        const threadId = ThreadId.makeUnsafe(conversationId);
+        const providerOptions = input.providerOptions?.antigravity;
+        const baseEnvironment = yield* prepareAccountEnvironment(
+          "session/load",
+          input.providerInstanceId,
+          providerOptions?.environment,
+        );
+        const loadError = (cause: Parameters<typeof mapAcpToAdapterError>[3]) =>
+          mapAcpToAdapterError(PROVIDER, threadId, "session/load", cause);
+        const messages = yield* Effect.gen(function* () {
+          const cwd =
+            input.cwd ??
+            (yield* Effect.acquireRelease(
+              Effect.tryPromise({
+                try: () => mkdtemp(join(tmpdir(), "synara-agy-history-")),
+                catch: (cause) =>
+                  new ProviderAdapterRequestError({
+                    provider: PROVIDER,
+                    method: "session/load",
+                    detail: "Failed to create a folder for reading the Antigravity conversation.",
+                    cause,
+                  }),
+              }),
+              (directory) =>
+                Effect.promise(() =>
+                  rm(directory, { recursive: true, force: true }).catch(() => undefined),
+                ),
+            ));
+          const acp = yield* makeRuntime({
+            cwd,
+            childProcessSpawner,
+            resumeSessionId: conversationId,
+            preferSessionLoad: true,
+            antigravitySettings: {
+              ...(providerOptions?.binaryPath ? { binaryPath: providerOptions.binaryPath } : {}),
+              baseEnvironment: {
+                ...baseEnvironment,
+                AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+                NO_BROWSER: "true",
+              },
+            },
+            clientInfo: { name: ACTIVE_AGENT_HOST_PROFILE.displayName, version: "0.0.0" },
+          }).pipe(Effect.mapError(loadError));
+          const notifications: Array<Acp.SessionNotification> = [];
+          yield* acp.handleSessionUpdate((notification) =>
+            Effect.sync(() => {
+              if (notification.sessionId === conversationId) notifications.push(notification);
+            }),
+          );
+          yield* acp.handleRequestPermission(() =>
+            Effect.succeed({ outcome: { outcome: "cancelled" as const } }),
+          );
+          const started = yield* acp.start().pipe(
+            Effect.mapError(loadError),
+            Effect.timeoutOption(ANTIGRAVITY_ACP_REQUEST_TIMEOUT_MS),
+            Effect.flatMap(
+              Option.match({
+                onNone: () => Effect.fail(antigravityAcpTimeoutError("session/load")),
+                onSome: Effect.succeed,
+              }),
+            ),
+          );
+          if (started.sessionSetupMethod !== "load") {
+            return yield* new ProviderAdapterRequestError({
+              provider: PROVIDER,
+              method: "session/load",
+              detail:
+                "This version of Antigravity cannot replay a conversation (it does not offer session/load).",
+            });
+          }
+          // The runtime holds the replay back until its events have a reader, then opens once the
+          // updates go quiet; that point is the end of the replay this handler collected.
+          yield* Stream.runDrain(acp.getEvents()).pipe(Effect.forkScoped);
+          yield* acp.awaitLoadReplayReady.pipe(Effect.mapError(loadError));
+          return collectAcpReplayMessages(notifications);
+        }).pipe(Effect.scoped);
+        return {
+          threadId,
+          ...(input.cwd ? { cwd: input.cwd } : {}),
+          turns: acpReplayTurns(messages),
+        };
+      });
+
     const rollbackThread: AntigravityAdapterShape["rollbackThread"] = (threadId) =>
       Effect.gen(function* () {
         yield* requireSession(threadId);
@@ -2214,6 +2308,7 @@ export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependenc
           return ctx !== undefined && !ctx.stopped;
         }),
       readThread,
+      readExternalThread,
       rollbackThread,
       stopAll,
       listModels,

@@ -345,6 +345,13 @@ export interface AcpSessionRuntimeOptions {
   readonly spawn: AcpSpawnInput;
   readonly cwd: string;
   readonly resumeSessionId?: string;
+  /**
+   * Reopen `resumeSessionId` with `session/load` even when the agent also offers
+   * `session/resume`. Only `session/load` replays the conversation, so a caller that
+   * reads the agent's history needs it; a live chat keeps `session/resume`, which
+   * starts faster and sends nothing it would have to suppress.
+   */
+  readonly preferSessionLoad?: boolean;
   readonly clientCapabilities?: Acp.InitializeRequest["clientCapabilities"];
   readonly clientInfo: {
     readonly name: string;
@@ -1815,6 +1822,7 @@ const makeAcpSessionRuntime = (
             const supportsResume =
               initializeResult.agentCapabilities?.sessionCapabilities?.resume != null;
             const supportsLoad = initializeResult.agentCapabilities?.loadSession === true;
+            const useResume = supportsResume && !(options.preferSessionLoad && supportsLoad);
             if (!supportsResume && !supportsLoad) {
               return yield* new AcpErrors.AcpRequestError({
                 code: -32601,
@@ -1822,7 +1830,7 @@ const makeAcpSessionRuntime = (
                   "ACP agent cannot reopen the requested session because it advertises neither session/resume nor session/load.",
               });
             }
-            const resumed = yield* supportsResume
+            const resumed = yield* useResume
               ? withStartupTimeout(
                   "session/resume",
                   startupTimeouts.sessionSetupMs,
@@ -1852,7 +1860,7 @@ const makeAcpSessionRuntime = (
             sessionId = options.resumeSessionId;
             sessionSetupResult = resumed;
             resumedExistingSession = true;
-            sessionSetupMethod = supportsResume ? "resume" : "load";
+            sessionSetupMethod = useResume ? "resume" : "load";
           } else {
             // Do not accept updates until session/new returns an id, so a discarded probe session's notifications are not taken for the final one.
             yield* Ref.set(acceptingSessionUpdatesRef, false);
