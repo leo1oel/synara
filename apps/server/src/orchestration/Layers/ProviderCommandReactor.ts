@@ -788,7 +788,7 @@ const PROVIDER_COMMAND_SAFE_RETRY_DELAY = Duration.millis(50);
 /** Intents share one process-wide delivery lock, so a hung call back-pressures the event PubSub; deadlines turn hangs into failures. */
 const PROVIDER_COMMAND_INTERRUPT_TIMEOUT = Duration.seconds(10);
 const PROVIDER_COMMAND_STOP_TIMEOUT = Duration.seconds(15);
-const PROVIDER_COMMAND_EVENT_TIMEOUT = Duration.seconds(120);
+export const PROVIDER_COMMAND_EVENT_TIMEOUT = Duration.seconds(120);
 /** The thread checkpoint lease can be held by captures parked on slow git; bound acquisition so the command is retryable. */
 const PROVIDER_COMMAND_LEASE_ACQUIRE_TIMEOUT = Duration.seconds(30);
 const PRE_TURN_BASELINE_TIMEOUT = Duration.seconds(5);
@@ -8772,6 +8772,7 @@ const make = Effect.gen(function* () {
           sourceModelSelection: event.payload.providerHandoff.sourceModelSelection,
           targetModelSelection: event.payload.modelSelection,
           stopBackgroundTasks: event.payload.providerHandoff.stopBackgroundTasks === true,
+          reason: event.payload.providerHandoff.reason,
         }
       : undefined;
 
@@ -8806,6 +8807,7 @@ const make = Effect.gen(function* () {
     targetModel: input.targetModelSelection.model,
     sourceModelSelection: modelSelectionJson(input.sourceModelSelection),
     targetModelSelection: modelSelectionJson(input.targetModelSelection),
+    ...(input.reason !== undefined ? { reason: input.reason } : {}),
   });
 
   const persistHandoffOutcome = (command: Parameters<typeof orchestrationEngine.dispatch>[0]) =>

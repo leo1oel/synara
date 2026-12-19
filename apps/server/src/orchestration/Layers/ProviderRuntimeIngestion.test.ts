@@ -456,10 +456,17 @@ describe("ProviderRuntimeIngestion", () => {
       Layer.provideMerge(persistence),
     );
     const refusals: UsageLimitRefusal[] = [];
+    // The feed's subscribers read the thread, so each publish records the session they would see.
+    const sessionStatusAtPublish: Array<string | undefined> = [];
+    let readSessionStatus: () => Promise<string | undefined> = async () => undefined;
     const layer = ProviderRuntimeIngestionLive.pipe(
       Layer.provideMerge(
         Layer.succeed(UsageLimitRefusalFeed, {
-          publish: (refusal) => Effect.sync(() => void refusals.push(refusal)),
+          publish: (refusal) =>
+            Effect.promise(async () => {
+              refusals.push(refusal);
+              sessionStatusAtPublish.push(await readSessionStatus());
+            }),
           subscribe: Effect.succeed(Stream.empty),
         }),
       ),
@@ -590,6 +597,8 @@ describe("ProviderRuntimeIngestion", () => {
     ): Promise<OrchestrationThread | undefined> =>
       Option.getOrUndefined(await runtime!.runPromise(snapshotQuery.getThreadDetailById(threadId)));
 
+    readSessionStatus = async () => (await readProjectedThread())?.session?.status;
+
     return {
       layer,
       workspaceRoot,
@@ -604,6 +613,7 @@ describe("ProviderRuntimeIngestion", () => {
       serverSettings,
       readProjectedThread,
       refusals,
+      sessionStatusAtPublish,
     };
   }
 
@@ -849,6 +859,7 @@ describe("ProviderRuntimeIngestion", () => {
       expect(harness.refusals).toEqual([
         { threadId, turnId: limited, provider: "codex", providerInstanceId: "codex" },
       ]);
+      expect(harness.sessionStatusAtPublish).toEqual(["error"]);
 
       const plain = await startLimitTurn(harness, "feed-plain");
       harness.emit({

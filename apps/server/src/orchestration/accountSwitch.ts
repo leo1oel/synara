@@ -86,7 +86,6 @@ export function accountSwitchChain(
   return chain;
 }
 
-/** The same model when the target account has not refused it, else the provider's default. */
 export function accountSwitchModelSelection(
   current: ModelSelection,
   targetInstanceId: string,

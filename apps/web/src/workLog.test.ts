@@ -2184,6 +2184,35 @@ describe("deriveWorkLogEntries", () => {
     expect(entry?.providerContextLifecycle?.recapPreview?.length).toBeLessThanOrEqual(600);
   });
 
+  it("marks a handoff the server made after a usage limit", () => {
+    const payload = {
+      sourceProvider: "codex",
+      sourceModel: "gpt-5-codex",
+      targetProvider: "codex",
+      targetModel: "gpt-5-codex",
+    };
+    const [switched, manual] = deriveWorkLogEntries(
+      [
+        makeActivity({
+          id: "switched",
+          kind: "provider.handoff",
+          createdAt: "2026-10-10T00:00:01.000Z",
+          payload: { ...payload, reason: "usage-limit" },
+        }),
+        makeActivity({
+          id: "manual",
+          kind: "provider.handoff",
+          createdAt: "2026-10-10T00:00:02.000Z",
+          payload,
+        }),
+      ],
+      TurnId.makeUnsafe("turn-visible"),
+      { visibleTurnIds: new Set([TurnId.makeUnsafe("turn-visible")]) },
+    );
+    expect(switched?.providerHandoff?.switchedForUsageLimit).toBe(true);
+    expect(manual?.providerHandoff?.switchedForUsageLimit).toBeUndefined();
+  });
+
   it("marks each side of a handoff with the fast mode state its own session reported", () => {
     const handoffPayload = {
       sourceProvider: "claudeAgent",

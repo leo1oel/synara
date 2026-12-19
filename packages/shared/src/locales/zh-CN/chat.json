@@ -479,6 +479,7 @@
   "checked_command": "已检查",
   "compactContext": "压缩上下文",
   "contextHandoff": "上下文移交",
+  "accountSwitchedUsageLimit": "因用量限额，已切换账户",
   "copying_command": "正在复制",
   "finding_command": "正在查找",
   "hide2": "隐藏 {{value0}}",

@@ -363,6 +363,7 @@
   "compactContext": "Compact Context",
   "composerExtras_extras": "Composer extras",
   "contextHandoff": "Context handoff",
+  "accountSwitchedUsageLimit": "Switched account after usage limit",
   "timeline_editAndResend": "Edit and resend",
   "generatedImage_generatedImage": "Generated image",
   "handOffThread": "Hand off thread",

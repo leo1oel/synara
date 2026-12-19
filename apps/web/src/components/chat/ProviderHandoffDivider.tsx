@@ -81,7 +81,11 @@ export const ProviderHandoffDivider = memo(function ProviderHandoffDivider({
             ) : (
               <HandoffIcon className="size-3.5 shrink-0" aria-hidden />
             )}
-            {failed ? t("chat:handoffFailed") : t("chat:contextHandoff")}
+            {failed
+              ? t("chat:handoffFailed")
+              : info.switchedForUsageLimit
+                ? t("chat:accountSwitchedUsageLimit")
+                : t("chat:contextHandoff")}
           </span>
           <HandoffEndpoint
             selection={source}
