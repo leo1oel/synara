@@ -44,22 +44,22 @@ vi.mock("~/nativeApi", async (importOriginal) => ({
     server: { listProviderUsage: async () => [] },
   }),
 }));
-vi.mock("../RouteInsetSurface", () => ({
+vi.mock("~/components/RouteInsetSurface", () => ({
   RouteInsetSurface: ({ children }: { children: ReactNode }) => (
     <div className="flex h-[700px] w-[1100px]">{children}</div>
   ),
 }));
-vi.mock("../RouteSurface", async (importOriginal) => ({
+vi.mock("~/components/RouteSurface", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../RouteSurface")>()),
   RouteSurfaceHeader: () => null,
 }));
-vi.mock("../tasks/useTodos", async (importOriginal) => ({
+vi.mock("~/components/tasks/useTodos", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../tasks/useTodos")>()),
   useTodoList: () => ({ todos: fixture.rows.map((row) => row.todo) }),
   useTaskRows: () => fixture.rows,
   useTodoMutations: () => fixture,
 }));
-vi.mock("../tasks/TaskCard", () => ({
+vi.mock("~/components/tasks/TaskCard", () => ({
   TaskCard: ({ className, onClose }: { className: string; onClose: () => void }) => (
     <section aria-label="Task details" className={className}>
       <button onClick={onClose}>Close task</button>
