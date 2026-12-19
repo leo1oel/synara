@@ -180,6 +180,8 @@ export const makeUsageLimitAccountSwitchReactorLive = (
         if (outcome !== "switched") return;
 
         const moved = yield* findThread(thread.id);
+        // Cancelling the armed wait marks the turn as stopped, so a stop is only readable before it.
+        if (moved && threadTurnWasStopped(moved, refusal.turnId)) return;
         if (moved?.usageLimitRecovery?.turnId === refusal.turnId) {
           yield* engine
             .dispatch({
@@ -199,7 +201,6 @@ export const makeUsageLimitAccountSwitchReactorLive = (
           current.deletedAt != null ||
           current.archivedAt != null ||
           current.latestTurn?.turnId !== refusal.turnId ||
-          threadTurnWasStopped(current, refusal.turnId) ||
           threadHasInFlightTurn(current) ||
           current.hasPendingApprovals ||
           current.hasPendingUserInput ||
