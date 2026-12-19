@@ -117,6 +117,7 @@ const fixture = (
     readonly settings?: Partial<ServerSettings>;
     readonly handoff?: "succeeds" | "fails";
     readonly handoffDelay?: Duration.Duration;
+    readonly stopDuringHandoff?: boolean;
     readonly usedUp?: ReadonlyArray<string>;
     readonly deliveryBlocked?: boolean;
   } = {},
@@ -157,8 +158,11 @@ const fixture = (
           },
         },
       } as OrchestrationEvent);
+    const stops: number[] = [];
     const engine = {
       getReadModel: () => Effect.sync(() => model),
+      hasThreadStopAfter: (_threadId: string, sequence: number) =>
+        Effect.succeed(stops.some((stop) => stop > sequence)),
       subscribeDomainEvents: Effect.map(PubSub.subscribe(events), (subscription) =>
         Stream.fromEffectRepeat(PubSub.take(subscription)),
       ),
@@ -173,12 +177,16 @@ const fixture = (
                   {
                     ...model.threads[0]!,
                     modelSelection: command.modelSelection!,
-                    // The wait-for-reset recovery cancels itself on any selection change, marking the turn stopped.
-                    usageLimitRecoveryCancelledTurnId: refusedTurn,
+                    // The decider marks the turn cancelled on a selection change only when a wait or its source exists.
+                    ...(model.threads[0]!.usageLimitRecovery ||
+                    model.threads[0]!.usageLimitRecoverySource
+                      ? { usageLimitRecoveryCancelledTurnId: refusedTurn }
+                      : {}),
                   },
                 ],
               };
             }
+            if (options.stopDuringHandoff) stops.push(model.snapshotSequence + 1000);
             const publishOutcome = publishActivity(
               options.handoff === "fails"
                 ? `provider-handoff-failed:${command.commandId}`
@@ -425,6 +433,21 @@ it.effect("sends no continuation and keeps the armed wait when the handoff fails
         ["thread.meta.update"],
       );
       assert.isNotNull(state.read().usageLimitRecovery);
+    }).pipe(Effect.provide(state.layer), Effect.scoped);
+  }),
+);
+
+// Intent: LATT-744 - a Stop pressed while the target account starts must keep the continuation back.
+it.effect("sends no continuation when the person presses Stop while the target starts", () =>
+  Effect.gen(function* () {
+    const state = yield* fixture(limitedThread(), { stopDuringHandoff: true });
+    yield* Effect.gen(function* () {
+      yield* (yield* UsageLimitAccountSwitchReactor).start();
+      yield* refuse();
+      assert.deepStrictEqual(
+        state.commands.map((command) => command.type),
+        ["thread.meta.update"],
+      );
     }).pipe(Effect.provide(state.layer), Effect.scoped);
   }),
 );

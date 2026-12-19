@@ -114,8 +114,10 @@ export const makeUsageLimitAccountSwitchReactorLive = (
           !ACCOUNT_SWITCH_PROVIDERS.has(refusal.provider)
         )
           return;
-        const thread = yield* findThread(refusal.threadId);
+        const model = yield* engine.getReadModel();
+        const thread = model.threads.find((entry) => entry.id === refusal.threadId);
         if (blockedReason(thread, refusal) !== null || !thread) return;
+        const checkedAtSequence = model.snapshotSequence;
         if (yield* hasUncertainDelivery(thread.id)) return;
 
         const refused = accountSwitchChain(thread, refusal.providerInstanceId);
@@ -192,8 +194,16 @@ export const makeUsageLimitAccountSwitchReactorLive = (
             .pipe(Effect.catch(() => Effect.void));
         }
 
-        // Stop is judged before the handoff only: the handoff's own selection change makes the wait-for-reset
-        // recovery mark this turn as cancelled, which reads the same as a person pressing Stop.
+        // The thread's cancelled-turn marker cannot tell a Stop from the recovery cancelling itself on the
+        // handoff's selection change, so Stop is read from the event log instead.
+        const stoppedDuringHandoff =
+          engine.hasThreadStopAfter === undefined
+            ? false
+            : yield* engine
+                .hasThreadStopAfter(thread.id, checkedAtSequence, refusal.turnId)
+                .pipe(Effect.catch(() => Effect.succeed(true)));
+        if (stoppedDuringHandoff) return;
+
         // The person may have answered or switched again while the target started.
         const current = yield* findThread(thread.id);
         if (
