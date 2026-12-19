@@ -114,6 +114,7 @@ export interface ProviderHandoffInfo {
   contextText: string | null;
   failureDetail: string | null;
   blockedByBackgroundTasks?: boolean;
+  switchedForUsageLimit?: boolean;
   sourceFastModeNotice?: FastModeNotice | null;
   targetFastModeNotice?: FastModeNotice | null;
 }
@@ -1964,6 +1965,7 @@ export function extractProviderHandoffInfo(
     ...(status === "failed" && payload?.reason === PROVIDER_HANDOFF_BACKGROUND_TASKS_REASON
       ? { blockedByBackgroundTasks: true }
       : {}),
+    ...(payload?.reason === "usage-limit" ? { switchedForUsageLimit: true } : {}),
   };
 }
 

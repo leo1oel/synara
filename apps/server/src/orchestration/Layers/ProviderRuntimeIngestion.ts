@@ -62,6 +62,7 @@ import {
 import { copyAndAttributeStudioGeneratedImage } from "../../studioGeneratedImages.ts";
 import { stageAssistantImageAttachments } from "../../assistantImageAttachments.ts";
 import { ServerConfig } from "../../config.ts";
+import { UsageLimitRefusalFeed } from "../Services/UsageLimitRefusalFeed.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { providerUsageRecoveryBindingKey } from "../../providerUsage/index.ts";
 import { ManagedAttachmentRepository } from "../../persistence/Services/ManagedAttachments.ts";
@@ -778,6 +779,7 @@ const make = Effect.gen(function* () {
   const computerService = yield* Effect.serviceOption(ComputerService);
   const deviceService = yield* Effect.serviceOption(DeviceService);
   const recoverySettings = yield* Effect.serviceOption(ServerSettingsService);
+  const usageLimitRefusals = yield* Effect.serviceOption(UsageLimitRefusalFeed);
   const recoveryLiveAfter = new Date().toISOString();
   const projectionTurnRepository = yield* ProjectionTurnRepository;
   const projectionThreadActivityRepository = yield* ProjectionThreadActivityRepository;
@@ -2939,6 +2941,26 @@ const make = Effect.gen(function* () {
             },
             createdAt: now,
           });
+
+          // Published after the failed session is recorded, so a switch reads the settled thread.
+          if (
+            event.type === "turn.completed" &&
+            event.payload.state === "failed" &&
+            event.payload.usageLimit &&
+            eventTurnId &&
+            Option.isSome(usageLimitRefusals)
+          ) {
+            yield* usageLimitRefusals.value.publish({
+              threadId: thread.id,
+              turnId: eventTurnId,
+              provider: event.provider,
+              providerInstanceId:
+                event.providerInstanceId ??
+                thread.session?.providerInstanceId ??
+                readModelSelectionProviderInstanceId(thread.modelSelection) ??
+                event.provider,
+            });
+          }
 
           if (event.type === "turn.started" && eventTurnId && Option.isSome(recoverySettings)) {
             const settings = yield* recoverySettings.value.getSettings;

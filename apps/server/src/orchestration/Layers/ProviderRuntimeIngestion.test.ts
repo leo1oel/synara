@@ -87,6 +87,10 @@ import type { ToolContext } from "../../agentGateway/toolRuntime.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
+import {
+  UsageLimitRefusalFeed,
+  type UsageLimitRefusal,
+} from "../Services/UsageLimitRefusalFeed.ts";
 import { runProviderRuntimeEventPump } from "../../provider/providerRuntimeEventPump.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -451,7 +455,21 @@ describe("ProviderRuntimeIngestion", () => {
     const runtimeEventRepositoryLayer = ProviderRuntimeEventRepositoryLive.pipe(
       Layer.provideMerge(persistence),
     );
+    const refusals: UsageLimitRefusal[] = [];
+    // The feed's subscribers read the thread, so each publish records the session they would see.
+    const sessionStatusAtPublish: Array<string | undefined> = [];
+    let readSessionStatus: () => Promise<string | undefined> = async () => undefined;
     const layer = ProviderRuntimeIngestionLive.pipe(
+      Layer.provideMerge(
+        Layer.succeed(UsageLimitRefusalFeed, {
+          publish: (refusal) =>
+            Effect.promise(async () => {
+              refusals.push(refusal);
+              sessionStatusAtPublish.push(await readSessionStatus());
+            }),
+          subscribe: Effect.succeed(Stream.empty),
+        }),
+      ),
       Layer.provideMerge(GitCoreLive),
       Layer.provideMerge(
         options?.deviceManager
@@ -579,6 +597,8 @@ describe("ProviderRuntimeIngestion", () => {
     ): Promise<OrchestrationThread | undefined> =>
       Option.getOrUndefined(await runtime!.runPromise(snapshotQuery.getThreadDetailById(threadId)));
 
+    readSessionStatus = async () => (await readProjectedThread())?.session?.status;
+
     return {
       layer,
       workspaceRoot,
@@ -592,6 +612,8 @@ describe("ProviderRuntimeIngestion", () => {
       runtimeEventRepository,
       serverSettings,
       readProjectedThread,
+      refusals,
+      sessionStatusAtPublish,
     };
   }
 
@@ -818,6 +840,38 @@ describe("ProviderRuntimeIngestion", () => {
         state: "waiting",
         bindingKey,
       });
+    });
+
+    // Intent: LATT-744's approved plan - only a provider-classified quota refusal may start an account switch.
+    it("publishes a quota refusal after the failed session is recorded, and nothing for other failures", async () => {
+      const harness = await createHarness();
+      const limited = await startLimitTurn(harness, "feed-limited");
+      harness.emit({
+        ...refusal(limited, "feed-limited"),
+        payload: {
+          state: "failed",
+          errorMessage: "Provider usage limit reached",
+          usageLimit: { resetAt: null },
+        },
+      });
+      await waitForThread(harness.engine, (thread) => thread.session?.status === "error");
+      await harness.drain();
+      expect(harness.refusals).toEqual([
+        { threadId, turnId: limited, provider: "codex", providerInstanceId: "codex" },
+      ]);
+      expect(harness.sessionStatusAtPublish).toEqual(["error"]);
+
+      const plain = await startLimitTurn(harness, "feed-plain");
+      harness.emit({
+        ...refusal(plain, "feed-plain"),
+        payload: { state: "failed", errorMessage: "Server overloaded" },
+      });
+      await waitForThread(
+        harness.engine,
+        (thread) => thread.latestTurn?.turnId === plain && thread.session?.status === "error",
+      );
+      await harness.drain();
+      expect(harness.refusals).toHaveLength(1);
     });
 
     it("enabling after a turn began does not retroactively grant it auto-resume", async () => {
@@ -1557,7 +1611,10 @@ describe("ProviderRuntimeIngestion", () => {
     };
     const deltas = Array.from(
       { length: 120 },
-      (_, index): ProviderRuntimeEvent => ({ ...base, eventId: asEventId(`measure-${index}`) }),
+      (_, index): ProviderRuntimeEvent => ({
+        ...base,
+        eventId: asEventId(`measure-${index}`),
+      }),
     );
     const terminal: ProviderRuntimeEvent = {
       ...base,

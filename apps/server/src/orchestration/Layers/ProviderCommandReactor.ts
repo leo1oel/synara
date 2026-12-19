@@ -97,6 +97,7 @@ import {
   formatProviderDeliveryBlockDetail,
   PROVIDER_DELIVERY_BLOCK_SUMMARY,
 } from "@synara/shared/providerDeliveryBlock";
+import { USAGE_LIMIT_CONTINUATION_TEXT } from "../accountSwitch.ts";
 import { buildStalePendingRequestFailureDetail } from "@synara/shared/threadSummary";
 import {
   QUIT_RESUME_INTERRUPT_COMMAND_PREFIX,
@@ -787,7 +788,7 @@ const PROVIDER_COMMAND_SAFE_RETRY_DELAY = Duration.millis(50);
 /** Intents share one process-wide delivery lock, so a hung call back-pressures the event PubSub; deadlines turn hangs into failures. */
 const PROVIDER_COMMAND_INTERRUPT_TIMEOUT = Duration.seconds(10);
 const PROVIDER_COMMAND_STOP_TIMEOUT = Duration.seconds(15);
-const PROVIDER_COMMAND_EVENT_TIMEOUT = Duration.seconds(120);
+export const PROVIDER_COMMAND_EVENT_TIMEOUT = Duration.seconds(120);
 /** The thread checkpoint lease can be held by captures parked on slow git; bound acquisition so the command is retryable. */
 const PROVIDER_COMMAND_LEASE_ACQUIRE_TIMEOUT = Duration.seconds(30);
 const PRE_TURN_BASELINE_TIMEOUT = Duration.seconds(5);
@@ -6963,9 +6964,7 @@ const make = Effect.gen(function* () {
       threadId: thread.id,
       sourceEventSequence: event.sequence,
       messageId: MessageId.makeUnsafe(`usage-limit:${recovery.id}`),
-      messageText:
-        "I hit my usage limit while you were working, but it has reset now. Please continue from where you left off. " +
-        "Check the conversation and current workspace state, verify whether pending operations already completed before repeating them, and preserve pending approvals and user decisions.",
+      messageText: USAGE_LIMIT_CONTINUATION_TEXT,
       dispatchOrigin: "automation",
       runtimeMode: thread.runtimeMode,
       interactionMode: thread.interactionMode,
@@ -8773,6 +8772,7 @@ const make = Effect.gen(function* () {
           sourceModelSelection: event.payload.providerHandoff.sourceModelSelection,
           targetModelSelection: event.payload.modelSelection,
           stopBackgroundTasks: event.payload.providerHandoff.stopBackgroundTasks === true,
+          reason: event.payload.providerHandoff.reason,
         }
       : undefined;
 
@@ -8807,6 +8807,7 @@ const make = Effect.gen(function* () {
     targetModel: input.targetModelSelection.model,
     sourceModelSelection: modelSelectionJson(input.sourceModelSelection),
     targetModelSelection: modelSelectionJson(input.targetModelSelection),
+    ...(input.reason !== undefined ? { reason: input.reason } : {}),
   });
 
   const persistHandoffOutcome = (command: Parameters<typeof orchestrationEngine.dispatch>[0]) =>

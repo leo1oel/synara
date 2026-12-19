@@ -1,73 +1,12 @@
 import { WS_USAGE_LIMIT_RECOVERY_CAPABILITY } from "@synara/contracts";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useRef, useState, useSyncExternalStore } from "react";
-import { useTranslation } from "~/i18n";
-import { serverQueryKeys, serverSettingsQueryOptions } from "~/lib/serverReactQuery";
-import {
-  ensureNativeApi,
-  onNativeApiServerCapabilitiesChange,
-  readNativeApiServerCapability,
-} from "~/nativeApi";
-import { toastManager } from "~/components/ui/toast";
-import { settleAfter } from "~/lib/settle";
+import { type ServerBooleanSettingState, useServerBooleanSetting } from "./useServerBooleanSetting";
 
-const subscribe = (listener: () => void) => onNativeApiServerCapabilitiesChange(listener);
-const readCapability = () => readNativeApiServerCapability(WS_USAGE_LIMIT_RECOVERY_CAPABILITY);
-const unavailable = () => false;
-
-export interface UsageLimitRecoverySettingState {
-  readonly supported: boolean;
-  readonly enabled: boolean;
-  readonly ready: boolean;
-  readonly setEnabled: (enabled: boolean) => Promise<boolean>;
-}
+export type UsageLimitRecoverySettingState = ServerBooleanSettingState;
 
 export function useUsageLimitRecoverySetting(): UsageLimitRecoverySettingState {
-  const { t } = useTranslation();
-  const supported = useSyncExternalStore(subscribe, readCapability, unavailable);
-  const queryClient = useQueryClient();
-  const settings = useQuery(serverSettingsQueryOptions());
-  const mutationInFlight = useRef(false);
-  const [pending, setPending] = useState(false);
-
-  const setEnabled = useCallback(
-    async (enabled: boolean) => {
-      if (mutationInFlight.current) return false;
-      mutationInFlight.current = true;
-      setPending(true);
-      return settleAfter(
-        async () => {
-          try {
-            const next = await ensureNativeApi().server.updateSettings({
-              autoResumeAfterUsageLimits: enabled,
-            });
-            queryClient.setQueryData(serverQueryKeys.settings(), next);
-            return true;
-          } catch (error) {
-            toastManager.add({
-              type: "error",
-              title: t("settings:couldNotUpdateUsageLimitRecovery"),
-              description: error instanceof Error ? error.message : undefined,
-            });
-            await queryClient
-              .invalidateQueries({ queryKey: serverQueryKeys.settings() })
-              .catch(() => undefined);
-            return false;
-          }
-        },
-        () => {
-          mutationInFlight.current = false;
-          setPending(false);
-        },
-      );
-    },
-    [queryClient, t],
-  );
-
-  return {
-    supported,
-    enabled: settings.data?.autoResumeAfterUsageLimits === true,
-    ready: settings.data !== undefined && !pending,
-    setEnabled,
-  };
+  return useServerBooleanSetting({
+    key: "autoResumeAfterUsageLimits",
+    capability: WS_USAGE_LIMIT_RECOVERY_CAPABILITY,
+    errorTitleKey: "settings:couldNotUpdateUsageLimitRecovery",
+  });
 }

@@ -517,6 +517,12 @@ export const GENERATED_SETTINGS_SEARCH_ROWS: readonly GeneratedSettingsSearchRow
     description: "settings:resumeAfterUsageLimitsDescription",
   },
   {
+    target: "setting-switch-account-on-usage-limits",
+    section: "usage",
+    title: "settings:switchAccountOnUsageLimits",
+    description: "settings:switchAccountOnUsageLimitsDescription",
+  },
+  {
     target: "setting-source-control-writing-style",
     section: "providers",
     title: "settings:sourceControlWritingStyle",

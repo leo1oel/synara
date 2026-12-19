@@ -522,6 +522,7 @@ describe("wsNativeApi", () => {
     const payload = {
       settings: {
         autoResumeAfterUsageLimits: false,
+        autoSwitchAccountOnUsageLimit: false,
         usageLimitRecoveryEpoch: 0,
         backgroundCompactionEnabled: false,
         enableAssistantStreaming: true,

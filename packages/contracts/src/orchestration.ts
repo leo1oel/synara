@@ -899,6 +899,9 @@ export const PROVIDER_HANDOFF_ACTIVITY_KIND = "provider.handoff";
 export const PROVIDER_HANDOFF_FAILED_ACTIVITY_KIND = "provider.handoff.failed";
 export const PROVIDER_HANDOFF_BACKGROUND_TASKS_REASON = "background-tasks";
 
+export const ProviderHandoffReason = Schema.Literal("usage-limit");
+export type ProviderHandoffReason = typeof ProviderHandoffReason.Type;
+
 export const OrchestrationThreadActivity = Schema.Struct({
   id: EventId,
   tone: OrchestrationThreadActivityTone,
@@ -1527,6 +1530,7 @@ const ThreadMetaUpdateCommand = Schema.Struct({
   goalAchieved: Schema.optional(Schema.Boolean),
   providerHandoff: Schema.optional(Schema.Boolean),
   providerHandoffStopsBackgroundTasks: Schema.optional(Schema.Boolean),
+  providerHandoffReason: Schema.optional(ProviderHandoffReason),
 });
 
 const ThreadPullRequestLinkCommand = Schema.Struct({
@@ -2411,6 +2415,7 @@ export const ThreadUnarchivedPayload = Schema.Struct({
 export const ThreadProviderHandoff = Schema.Struct({
   sourceModelSelection: ModelSelection,
   stopBackgroundTasks: Schema.optional(Schema.Boolean),
+  reason: Schema.optional(ProviderHandoffReason),
 });
 export type ThreadProviderHandoff = typeof ThreadProviderHandoff.Type;
 

@@ -63,6 +63,7 @@ import { ProviderCommandReactor } from "./orchestration/Services/ProviderCommand
 import { ProjectionPendingInteractionRepository } from "./persistence/Services/ProjectionPendingInteractions";
 import { ThreadDeletionReactor } from "./orchestration/Services/ThreadDeletionReactor";
 import { ThreadSnoozeReactor } from "./orchestration/Services/ThreadSnoozeReactor";
+import { UsageLimitAccountSwitchReactor } from "./orchestration/Services/UsageLimitAccountSwitchReactor";
 import { UsageLimitRecoveryReactor } from "./orchestration/Services/UsageLimitRecoveryReactor";
 import {
   claimQuitResumeRecordAtStartup,
@@ -129,6 +130,7 @@ export interface ServerShape {
     | ThreadDeletionReactor
     | ThreadSnoozeReactor
     | UsageLimitRecoveryReactor
+    | UsageLimitAccountSwitchReactor
     | SqlClient.SqlClient
   >;
   readonly stopSignal: Effect.Effect<void, never>;
@@ -256,6 +258,7 @@ export const createEffectServer = Effect.fn(function* (
   const threadDeletionReactor = yield* ThreadDeletionReactor;
   const threadSnoozeReactor = yield* ThreadSnoozeReactor;
   const usageLimitRecoveryReactor = yield* UsageLimitRecoveryReactor;
+  const usageLimitAccountSwitchReactor = yield* UsageLimitAccountSwitchReactor;
   const readiness = yield* makeServerReadiness;
 
   yield* Effect.all(
@@ -386,6 +389,7 @@ export const createEffectServer = Effect.fn(function* (
       threadDeletionReactor,
       threadSnoozeReactor,
       usageLimitRecoveryReactor,
+      usageLimitAccountSwitchReactor,
       providerSessionReaper,
       providerRuntimeReconciler,
       { start: () => keepAwake.start },
