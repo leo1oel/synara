@@ -75,6 +75,10 @@ export const SETTINGS_ROW_SOURCES: ReadonlyArray<{
     owners: { UsageLimitRecoverySetting: "usage" },
   },
   {
+    file: "src/components/settings/UsageLimitAccountSwitchSetting.tsx",
+    owners: { UsageLimitAccountSwitchSetting: "usage" },
+  },
+  {
     file: "src/components/settings/ModelsSettingsPanel.tsx",
     // Models are folded into the Agent page (Lattice renders them above it).
     owners: { ModelsSettingsPanel: "providers" },

@@ -97,6 +97,7 @@ import {
   formatProviderDeliveryBlockDetail,
   PROVIDER_DELIVERY_BLOCK_SUMMARY,
 } from "@synara/shared/providerDeliveryBlock";
+import { USAGE_LIMIT_CONTINUATION_TEXT } from "../accountSwitch.ts";
 import { buildStalePendingRequestFailureDetail } from "@synara/shared/threadSummary";
 import {
   QUIT_RESUME_INTERRUPT_COMMAND_PREFIX,
@@ -6963,9 +6964,7 @@ const make = Effect.gen(function* () {
       threadId: thread.id,
       sourceEventSequence: event.sequence,
       messageId: MessageId.makeUnsafe(`usage-limit:${recovery.id}`),
-      messageText:
-        "I hit my usage limit while you were working, but it has reset now. Please continue from where you left off. " +
-        "Check the conversation and current workspace state, verify whether pending operations already completed before repeating them, and preserve pending approvals and user decisions.",
+      messageText: USAGE_LIMIT_CONTINUATION_TEXT,
       dispatchOrigin: "automation",
       runtimeMode: thread.runtimeMode,
       interactionMode: thread.interactionMode,
