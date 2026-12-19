@@ -401,12 +401,14 @@ const THREAD_DETAIL_SNAPSHOT_BOOTSTRAP_TIMEOUT_MS = 5_000;
 const THREAD_DETAIL_SNAPSHOT_BOOTSTRAP_INITIAL_POLL_MS = 100;
 const THREAD_DETAIL_SNAPSHOT_BOOTSTRAP_MAX_POLL_MS = 1_000;
 
-const AdmittedWsFeatureRpcGroup = WsFeatureRpcGroup.merge(WsDeviceRpcGroup)
+// Handlers are typed against the group without its middleware: with the middleware applied, computing each handler's services across this many methods exceeds the compiler's instantiation limit (TS2589). The middleware adds no handler services, only an error type, so the handler types are unchanged.
+const WsFeatureHandlerRpcGroup = WsFeatureRpcGroup.merge(WsDeviceRpcGroup)
   .merge(WsComputerRpcGroup)
   .merge(WsProjectAgentRpcGroup)
   .merge(WsMatesRpcGroup)
-  .merge(WsInboxRecapsRpcGroup)
-  .middleware(WsRequestAdmissionMiddleware);
+  .merge(WsInboxRecapsRpcGroup);
+
+const AdmittedWsFeatureRpcGroup = WsFeatureHandlerRpcGroup.middleware(WsRequestAdmissionMiddleware);
 
 const CHAT_WORKSPACE_SUBDIRECTORIES = ["work", "outputs"] as const;
 
@@ -662,7 +664,7 @@ function isShellRelevantEvent(event: OrchestrationEvent): boolean {
 }
 
 const makeWsRpcHandlersLayer = () =>
-  AdmittedWsFeatureRpcGroup.toLayer(
+  WsFeatureHandlerRpcGroup.toLayer(
     Effect.gen(function* () {
       const checkpointDiffQuery = yield* CheckpointDiffQuery;
       const automationService = yield* AutomationService;
@@ -1795,7 +1797,7 @@ const makeWsRpcHandlersLayer = () =>
         toRpcError: toWsRpcError,
       });
 
-      return AdmittedWsFeatureRpcGroup.of({
+      return WsFeatureHandlerRpcGroup.of({
         [WS_METHODS.remoteThreadHandoff]: (request) =>
           rpcEffect(threadHandoff.handoff(request), "Conversation handoff failed."),
         [WS_METHODS.remoteThreadHandoffExport]: (request) =>
