@@ -43,12 +43,12 @@ vi.mock("~/tasksSurface", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/tasksSurface")>()),
   useTasksSurfaceEnabled: () => isBetaFeatureEnabled("tasks", "production"),
 }));
-vi.mock("../RouteInsetSurface", () => ({
+vi.mock("~/components/RouteInsetSurface", () => ({
   RouteInsetSurface: ({ children }: { children: import("react").ReactNode }) => (
     <div>{children}</div>
   ),
 }));
-vi.mock("../RouteSurface", async (importOriginal) => ({
+vi.mock("~/components/RouteSurface", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../RouteSurface")>()),
   RouteSurfaceHeader: () => null,
 }));
