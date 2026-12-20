@@ -119,6 +119,24 @@ describe("Antigravity ACP support", () => {
     expect(synara.rawInput).toEqual({ _toolName: "mcp__synara__computer_click" });
   });
 
+  it("gives a title-less read_file tool_call the title ACP requires, so the SDK does not reject it with -32602", () => {
+    for (const title of [undefined, null, ""]) {
+      const update = updateOf(
+        normalizeAntigravityToolCallUpdate(
+          toolUpdate({
+            sessionUpdate: "tool_call",
+            toolCallId: "call-6",
+            name: "read_file",
+            status: "in_progress",
+            kind: "read",
+            ...(title !== undefined ? { title } : {}),
+          }),
+        ),
+      );
+      expect(update.title).toBe("read_file");
+    }
+  });
+
   it("exposes run_command lines and preserves the required initial title on located calls", () => {
     const command = updateOf(
       normalizeAntigravityToolCallUpdate(
