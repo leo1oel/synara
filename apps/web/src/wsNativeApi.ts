@@ -878,9 +878,6 @@ export function createWsNativeApi(): NativeApi {
       installProviderRuntime: (input) =>
         executionRequest(WS_METHODS.serverInstallProviderRuntime, input),
       listWorktrees: () => executionRequest(WS_METHODS.serverListWorktrees),
-      getStorageUsage: (input) => executionRequest(WS_METHODS.serverGetStorageUsage, input),
-      getWorktreeFolders: (input) => executionRequest(WS_METHODS.serverGetWorktreeFolders, input),
-      cleanStorage: (input) => executionRequest(WS_METHODS.serverCleanStorage, input),
       listLocalServers: () => executionRequest(WS_METHODS.serverListLocalServers),
       stopLocalServer: (input) => executionRequest(WS_METHODS.serverStopLocalServer, input),
       getProviderUsageSnapshot: (input) =>

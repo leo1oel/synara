@@ -27,6 +27,7 @@ interface StdioConnection {
   readonly connectorId: string | null;
 }
 interface StdioUpstream {
+  readonly key: string;
   readonly connectorId: string;
   readonly configKey: string;
   readonly sessions: Set<string>;
@@ -115,6 +116,8 @@ export class StdioConnectorSessions {
       configKey: string,
     ) => Promise<void>,
     private readonly isCurrent: (id: string, key: string) => boolean = () => true,
+    // Lattice keeps one process per session so a crashing connector cannot take down other chats.
+    private readonly shareProcesses = true,
   ) {}
 
   async probe(config: StdioConfig, connectorId: string | null = null): Promise<boolean> {
@@ -314,7 +317,7 @@ export class StdioConnectorSessions {
       this.retired.has(connectorId) ||
       this.disposed ||
       upstream.stopping ||
-      this.upstreams.get(connectorId) !== upstream
+      this.upstreams.get(upstream.key) !== upstream
     ) {
       if (upstream.sessions.size === 0 && upstream.waiters === 0) {
         await this.closeUpstream(upstream);
@@ -385,13 +388,14 @@ export class StdioConnectorSessions {
       !this.retired.has(connectorId) &&
       this.isCurrent(connectorId, configKey)
     ) {
-      let upstream = this.upstreams.get(connectorId);
+      let upstream = this.shareProcesses ? this.upstreams.get(connectorId) : undefined;
       if (upstream && (upstream.stopping || upstream.configKey !== configKey)) {
         await this.detachUpstream(upstream);
         continue;
       }
       if (!upstream) {
         upstream = {
+          key: this.shareProcesses ? connectorId : `${connectorId}\u0000${randomUUID()}`,
           connectorId,
           configKey,
           sessions: new Set(),
@@ -400,7 +404,7 @@ export class StdioConnectorSessions {
           stopping: false,
           closed: false,
         };
-        this.upstreams.set(connectorId, upstream);
+        this.upstreams.set(upstream.key, upstream);
         upstream.connectPromise = this.openUpstream(upstream, config, McpClient);
       }
       upstream.waiters += 1;
@@ -420,8 +424,8 @@ export class StdioConnectorSessions {
     } catch (error) {
       upstream.stopping = true;
       upstream.closed = !upstream.connection;
-      const isCurrent = this.upstreams.get(upstream.connectorId) === upstream;
-      if (isCurrent && upstream.closed) this.upstreams.delete(upstream.connectorId);
+      const isCurrent = this.upstreams.get(upstream.key) === upstream;
+      if (isCurrent && upstream.closed) this.upstreams.delete(upstream.key);
       if (
         error instanceof StdioUnavailable &&
         isCurrent &&
@@ -491,8 +495,7 @@ export class StdioConnectorSessions {
       }
     }
     upstream.closed = true;
-    if (this.upstreams.get(upstream.connectorId) === upstream)
-      this.upstreams.delete(upstream.connectorId);
+    if (this.upstreams.get(upstream.key) === upstream) this.upstreams.delete(upstream.key);
   }
 
   private detachUpstream(upstream: StdioUpstream): Promise<void> {
@@ -502,26 +505,29 @@ export class StdioConnectorSessions {
     return Promise.all(closes).then(() => undefined);
   }
 
+  private upstreamsFor(connectorId: string): StdioUpstream[] {
+    return [...this.upstreams.values()].filter((upstream) => upstream.connectorId === connectorId);
+  }
+
   async invalidateIfConfigChanged(connectorId: string, config: StdioConfig): Promise<void> {
-    const upstream = this.upstreams.get(connectorId);
-    if (
-      !upstream ||
-      upstream.configKey === stdioConfigKey(config) ||
-      !this.isCurrent(connectorId, stdioConfigKey(config))
-    )
-      return;
-    await this.detachUpstream(upstream);
+    const configKey = stdioConfigKey(config);
+    if (!this.isCurrent(connectorId, configKey)) return;
+    await Promise.all(
+      this.upstreamsFor(connectorId)
+        .filter((upstream) => upstream.configKey !== configKey)
+        .map((upstream) => this.detachUpstream(upstream)),
+    );
   }
 
   async disconnect(connectorId: string): Promise<void> {
     this.retired.add(connectorId);
     await Promise.allSettled([...(this.starting.get(connectorId) ?? [])]);
-    const upstream = this.upstreams.get(connectorId);
+    const upstreams = this.upstreamsFor(connectorId);
     const sessionCloses = [...this.sessions]
       .filter(([, session]) => session.connectorId === connectorId)
       .map(([id]) => this.close(id));
     await Promise.all(sessionCloses);
-    if (upstream) await this.closeUpstream(upstream);
+    await Promise.all(upstreams.map((upstream) => this.closeUpstream(upstream)));
     await Promise.all(
       [...this.owned]
         .filter((connection) => connection.connectorId === connectorId)

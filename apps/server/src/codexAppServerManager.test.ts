@@ -6404,6 +6404,57 @@ describe("collab child conversation routing", () => {
     expect(context.session).toMatchObject({ status: "ready", activeTurnId: undefined });
   });
 
+  // Approved plan for the v2.5.0 merge: Stop interrupts only the running turn. Bounded check over
+  // every sequence of up to three start, abort or completion notifications for another turn.
+  const otherTurnNotifications = {
+    started: {
+      method: "turn/started",
+      params: { threadId: "provider_parent", turn: { id: "turn_other" } },
+    },
+    aborted: {
+      method: "turn/aborted",
+      params: { threadId: "provider_parent", turnId: "turn_other" },
+    },
+    completed: {
+      method: "turn/completed",
+      params: { threadId: "provider_parent", turn: { id: "turn_other", status: "completed" } },
+    },
+  } as const;
+  type OtherTurnNotification = keyof typeof otherTurnNotifications;
+  const otherTurnSequences = (length: number): OtherTurnNotification[][] =>
+    length === 0
+      ? [[]]
+      : otherTurnSequences(length - 1).flatMap((prefix) =>
+          (Object.keys(otherTurnNotifications) as OtherTurnNotification[]).map((kind) => [
+            ...prefix,
+            kind,
+          ]),
+        );
+  it.each(
+    [1, 2, 3]
+      .flatMap((length) => otherTurnSequences(length))
+      .map((sequence) => [sequence.join(", "), sequence]),
+  )("stops the running turn after another turn's %s", async (_label, sequence) => {
+    const { manager, context, updateSession } = createCollabNotificationHarness();
+    updateSession.mockRestore();
+    for (const kind of sequence) {
+      handleServerNotificationForTest(manager, context, otherTurnNotifications[kind]);
+      expect(context.session).toMatchObject({ status: "running", activeTurnId: "turn_parent" });
+    }
+    const sendRequest = vi
+      .spyOn(
+        manager as unknown as { sendRequest: (...args: unknown[]) => Promise<unknown> },
+        "sendRequest",
+      )
+      .mockResolvedValue({});
+
+    await manager.interruptTurn(asThreadId("thread_1"));
+
+    expect(sendRequest.mock.calls.filter(([, method]) => method === "turn/interrupt")).toEqual([
+      [context, "turn/interrupt", { threadId: "provider_parent", turnId: "turn_parent" }],
+    ]);
+  });
+
   it("drops a repeated start and a replayed completion for a parent turn", () => {
     const { manager, context, emitEvent, updateSession } = createCollabNotificationHarness();
     const started = {

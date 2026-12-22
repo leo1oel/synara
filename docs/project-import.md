@@ -23,9 +23,12 @@ Claude Code's `CLAUDE_CONFIG_DIR`, are respected. Cloud-only conversations are n
 - A Codex conversation with paginated history (the Codex desktop app's format) continues from the
   conversation it was forked from instead of copying it. Synara therefore also keeps a private
   snapshot of the source, and of any conversation that source was forked from, next to the copy.
-  Importing it again after it grew replaces that snapshot with the longer one.
+  A later import that makes a new copy reading the same conversation, such as another fork of it,
+  replaces that snapshot with the longer one. A snapshot only grows; if Codex rewrote the history
+  instead, the new import is refused.
 - Imported copies start in approval-required mode.
-- Imports are idempotent. Importing the same conversation again returns the existing Synara chat.
+- Imports are idempotent. Importing the same conversation again returns the existing Synara chat
+  without copying anything, so its snapshot stays as it was.
 
 Codex and Claude conversations from the same canonical folder are grouped into one Synara project.
 Existing Synara projects keep their names, settings, and conversations. Equal names or Git remotes

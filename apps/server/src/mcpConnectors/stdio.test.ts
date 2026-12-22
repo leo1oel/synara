@@ -350,6 +350,46 @@ describe("StdioConnectorSessions", () => {
     await sessions.dispose();
   });
 
+  // Lattice keeps per-session connector processes (approved scope for the v2.5.0 sync).
+  it("gives each session its own process when sharing is off, so one crash leaves other chats running", async () => {
+    const statusEvents: boolean[] = [];
+    const sessions = new StdioConnectorSessions(
+      () => true,
+      async (_id, available) => {
+        statusEvents.push(available);
+      },
+      () => true,
+      false,
+    );
+    const sessionA = await openSession(sessions, "owner-a");
+    const sessionB = await openSession(sessions, "owner-b");
+    expect(fakes.state.connectCalls).toBe(2);
+
+    fakes.state.clients[0]?.onclose?.();
+
+    const afterCrashA = await sessions.forward("connector-1", config, {
+      ownerToken: "owner-a",
+      method: "POST",
+      sessionId: sessionA,
+      body: { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+    });
+    expect(afterCrashA.body).toMatchObject({
+      kind: "json",
+      value: { id: 2, error: { message: expect.stringContaining("session expired") } },
+    });
+    const afterCrashB = await sessions.forward("connector-1", config, {
+      ownerToken: "owner-b",
+      method: "POST",
+      sessionId: sessionB,
+      body: { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+    });
+    expect(afterCrashB.body).toMatchObject({ kind: "json", value: { result: { clientIndex: 1 } } });
+
+    await sessions.disconnect("connector-1");
+    expect(fakes.state.transportCloses).toBe(2);
+    expect(fakes.state.clientCloses).toBe(2);
+  });
+
   it("waits for an in-flight teardown during dispose without double-closing", async () => {
     fakes.state.releaseTransportClose = () => undefined;
     const sessions = new StdioConnectorSessions(

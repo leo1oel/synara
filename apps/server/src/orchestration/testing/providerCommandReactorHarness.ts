@@ -441,6 +441,7 @@ export function useProviderCommandReactorHarness(options?: {
     const { stateDir } = deriveServerPathsSync(baseDir, undefined);
     createdStateDirs.add(stateDir);
     const runtimeEventPubSub = Effect.runSync(PubSub.unbounded<ProviderRuntimeEvent>());
+    let runtimeEventSubscriptions = 0;
     let nextSessionIndex = 1;
     const runtimeSessions: Array<ProviderSession> = [];
     const persistedResumeCursors = new Map<ThreadId, unknown>();
@@ -844,7 +845,16 @@ export function useProviderCommandReactorHarness(options?: {
         ? { cancelClaudeCompactionDiscovery: input.cancelClaudeCompactionDiscovery }
         : {}),
       closeRuntimeEvents: Effect.void,
-      streamEvents: Stream.fromPubSub(runtimeEventPubSub),
+      streamEvents: Stream.unwrap(
+        PubSub.subscribe(runtimeEventPubSub).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              runtimeEventSubscriptions += 1;
+            }),
+          ),
+          Effect.map(Stream.fromSubscription),
+        ),
+      ),
     };
 
     const projectAgentLayer = Layer.succeed(ProjectAgentService, {
@@ -1067,7 +1077,13 @@ export function useProviderCommandReactorHarness(options?: {
       const fresh = ServiceMap.get(services, ProviderCommandReactor);
       return {
         reactor: fresh,
-        start: () => Effect.runPromise(fresh.start.pipe(Scope.provide(freshScope))),
+        start: async () => {
+          const subscriptionsBeforeStart = runtimeEventSubscriptions;
+          await Effect.runPromise(fresh.start.pipe(Scope.provide(freshScope)));
+          // The reactor subscribes from a forked fiber; a runtime event published before then is lost.
+          if (!input?.providerServiceLayer)
+            await waitFor(() => runtimeEventSubscriptions > subscriptionsBeforeStart);
+        },
       };
     };
 

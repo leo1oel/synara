@@ -5,6 +5,7 @@ import * as Http from "node:http";
 import { describe, expect, it } from "vitest";
 import { McpConnectorRuntime } from "./runtime.ts";
 import { normalizeConnectorInput } from "./config.ts";
+import { ACTIVE_AGENT_HOST_PROFILE } from "../agentGateway/hostProfile.ts";
 
 const initialize = {
   jsonrpc: "2.0",
@@ -170,7 +171,13 @@ describe("local connector approval and execution", () => {
     }
   }, 30_000);
 
-  it("multiplexes multiple bearers over one stdio subprocess with isolated sessions, cancellation and teardown", async () => {
+  it("multiplexes multiple bearers over one stdio subprocess with isolated sessions, cancellation and teardown", async ({
+    skip,
+  }) => {
+    skip(
+      ACTIVE_AGENT_HOST_PROFILE.id === "lattice",
+      "Lattice keeps one stdio process per session, so bearers never share a subprocess.",
+    );
     const dir = await mkdtemp(Path.join(tmpdir(), "synara-mcp-shared-"));
     const fixture = Path.join(dir, "server.mjs");
     const marker = Path.join(dir, "events.jsonl");

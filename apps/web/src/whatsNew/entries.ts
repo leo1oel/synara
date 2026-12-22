@@ -1,9 +1,23 @@
 import { archivedFeature, archivedRelease } from "@synara/shared/releaseHistory";
 import type { WhatsNewEntry } from "./logic";
 
+// This build keeps the Worktrees page instead of upstream's Storage page, so these upstream notes describe a page users cannot open.
+const UPSTREAM_STORAGE_FEATURE_IDS: ReadonlySet<string> = new Set([
+  "see-where-your-disk-space-goes",
+  "clean-up-one-project-at-a-time",
+  "switch-between-the-graph-and-a-list",
+]);
+
+function withoutUpstreamStorageNotes(entry: WhatsNewEntry): WhatsNewEntry {
+  return {
+    ...entry,
+    features: entry.features.filter((feature) => !UPSTREAM_STORAGE_FEATURE_IDS.has(feature.id)),
+  };
+}
+
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   archivedRelease("2.5.0"),
-  archivedRelease("2.4.2"),
+  withoutUpstreamStorageNotes(archivedRelease("2.4.2")),
   archivedRelease("2.4.1"),
   archivedRelease("2.4.0"),
   archivedRelease("2.3.0"),

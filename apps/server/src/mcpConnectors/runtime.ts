@@ -29,6 +29,7 @@ import {
 } from "@synara/shared/mcpConnectors";
 
 import type { AgentGatewayConnectorRegistration } from "../agentGateway/Services/AgentGatewayCredentials.ts";
+import { ACTIVE_AGENT_HOST_PROFILE } from "../agentGateway/hostProfile.ts";
 import { normalizeConnectorInput } from "./config.ts";
 import { StdioConnectorSessions, stdioConfigKey } from "./stdio.ts";
 import {
@@ -356,6 +357,7 @@ export class McpConnectorRuntime {
         this.document.stdio.some(
           (entry) => entry.connectorId === id && stdioConfigKey(entry) === key,
         ),
+      ACTIVE_AGENT_HOST_PROFILE.id !== "lattice",
     );
   }
 

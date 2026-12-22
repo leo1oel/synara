@@ -1889,13 +1889,14 @@ function EventRouter() {
       ) {
         return false;
       }
-      const reconcileIds = behindStore
+      const replacesServerBaseline = state.awaitingNewServerSnapshot === true;
+      const reconcileIds = replacesServerBaseline
         ? threadStates.subscribedThreadIds()
         : collectSubscribedDraftsInShell(snapshot.threads);
       awaitingShellFence = false;
       shellSnapshotSequence = snapshot.snapshotSequence;
       syncServerShellSnapshot(snapshot);
-      if (behindStore) {
+      if (replacesServerBaseline) {
         for (const threadId of reconcileIds) beginThreadSubscription(threadId);
       }
       reconcilePromotedDraftsFromShellThreads(snapshot.threads);

@@ -1285,11 +1285,12 @@ export function syncServerShellSnapshot(
   state: AppState,
   snapshot: OrchestrationShellSnapshot,
 ): AppState {
-  if (isStaleSnapshot(state, snapshot.snapshotSequence)) {
-    if (!state.awaitingNewServerSnapshot) return state;
-    // A restored journal can predate cached detail and tombstones even for IDs still present.
+  if (state.awaitingNewServerSnapshot) {
+    // A new server's journal can be restored to any sequence, so the old projection's tombstones and detail no longer apply.
     resetThreadDetailResumeCursors();
     state = { ...state, ...initialState, projects: state.projects };
+  } else if (isStaleSnapshot(state, snapshot.snapshotSequence)) {
+    return state;
   }
   rememberProjectState(state.projects);
   const deletedProjectIdsById = state.deletedProjectIdsById ?? {};

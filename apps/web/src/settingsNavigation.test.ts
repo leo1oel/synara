@@ -2,6 +2,7 @@ import { isBetaFeatureEnabled, MCP_CONNECTORS_BETA_FEATURE } from "@synara/share
 import { describe, expect, it } from "vitest";
 
 import {
+  isHostSettingsSection,
   isSettingsSectionAvailable,
   normalizeSettingsSection,
   resolveSettingsTarget,
@@ -9,6 +10,7 @@ import {
   SETTINGS_SECTION_IDS,
   SETTINGS_TARGETS,
 } from "./settingsNavigation";
+import { rankSettingsSearchEntries } from "./settingsSearchIndex";
 
 describe("settings sections", () => {
   it("hides Connectors where its Beta feature is off", () => {
@@ -38,6 +40,19 @@ describe("settings sections", () => {
   it("falls back to General for unknown sections", () => {
     expect(normalizeSettingsSection("nope")).toBe("general");
     expect(normalizeSettingsSection(undefined)).toBe("general");
+  });
+});
+
+// Review of the v2.5.0 merge: this build keeps the Worktrees page that upstream folded into Storage.
+describe("Worktrees page", () => {
+  it("keeps its old links and search results and offers no Storage page", () => {
+    expect(normalizeSettingsSection("worktrees")).toBe("worktrees");
+    expect(isHostSettingsSection("worktrees")).toBe(true);
+    expect(normalizeSettingsSection("storage")).toBe("general");
+    expect(SETTINGS_NAV_ITEMS.map((item) => item.id)).not.toContain("storage");
+    expect(rankSettingsSearchEntries("worktree", 20).map((entry) => entry.section)).toContain(
+      "worktrees",
+    );
   });
 });
 

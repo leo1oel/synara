@@ -553,13 +553,6 @@ import {
   StatsGetUsageAnalyticsResult,
 } from "./stats";
 import {
-  ServerCleanStorageInput,
-  ServerGetStorageUsageInput,
-  ServerGetWorktreeFoldersInput,
-  ServerStorageUsage,
-  ServerWorktreeFolders,
-} from "./storage";
-import {
   HostsEnrollmentResult,
   HostsHostInput,
   HostsRevokeDeviceInput,
@@ -1823,24 +1816,6 @@ export const WsServerListWorktreesRpc = Rpc.make(WS_METHODS.serverListWorktrees,
   error: WsRpcError,
 });
 
-export const WsServerGetStorageUsageRpc = Rpc.make(WS_METHODS.serverGetStorageUsage, {
-  payload: ServerGetStorageUsageInput,
-  success: ServerStorageUsage,
-  error: WsRpcError,
-});
-
-export const WsServerGetWorktreeFoldersRpc = Rpc.make(WS_METHODS.serverGetWorktreeFolders, {
-  payload: ServerGetWorktreeFoldersInput,
-  success: ServerWorktreeFolders,
-  error: WsRpcError,
-});
-
-export const WsServerCleanStorageRpc = Rpc.make(WS_METHODS.serverCleanStorage, {
-  payload: ServerCleanStorageInput,
-  success: ServerStorageUsage,
-  error: WsRpcError,
-});
-
 export const WsServerPreviewWebsiteRpc = Rpc.make(WS_METHODS.serverPreviewWebsite, {
   payload: ServerPreviewWebsiteInput,
   success: ServerPreviewWebsiteResult,
@@ -2928,9 +2903,6 @@ export type WsFeatureRpc =
   | typeof WsServerDisconnectMcpConnectorRpc
   | typeof WsServerGetMcpConnectorSetupRpc
   | typeof WsServerListWorktreesRpc
-  | typeof WsServerGetStorageUsageRpc
-  | typeof WsServerGetWorktreeFoldersRpc
-  | typeof WsServerCleanStorageRpc
   | typeof WsServerPreviewWebsiteRpc
   | typeof WsServerListLocalServersRpc
   | typeof WsServerStopLocalServerRpc
@@ -3204,9 +3176,6 @@ const wsApplicationRpcGroup = RpcGroup.make(
   WsServerDisconnectMcpConnectorRpc,
   WsServerGetMcpConnectorSetupRpc,
   WsServerListWorktreesRpc,
-  WsServerGetStorageUsageRpc,
-  WsServerGetWorktreeFoldersRpc,
-  WsServerCleanStorageRpc,
   WsServerPreviewWebsiteRpc,
   WsServerListLocalServersRpc,
   WsServerStopLocalServerRpc,

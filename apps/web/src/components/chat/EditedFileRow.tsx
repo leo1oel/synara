@@ -83,7 +83,7 @@ export function EditedFileRow(props: EditedFileRowProps) {
             <DiffStatLabel additions={props.additions} deletions={props.deletions} />
           </span>
         ) : null}
-        <div className="col-start-1 row-start-1 -mr-1.5 opacity-0 transition-opacity group-hover/edited-file-row:opacity-100 focus-within:opacity-100 pointer-coarse:pointer-events-none [&:has([data-popup-open])]:opacity-100">
+        <div className="col-start-1 row-start-1 -mr-1.5 opacity-0 transition-opacity group-hover/edited-file-row:opacity-100 focus-within:opacity-100 pointer-coarse:col-start-2 pointer-coarse:opacity-100 [&:has([data-popup-open])]:opacity-100">
           <OpenInPicker
             variant="compact"
             {...(props.keybindings ? { keybindings: props.keybindings } : {})}
