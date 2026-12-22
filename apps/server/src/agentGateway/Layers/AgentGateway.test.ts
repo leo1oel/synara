@@ -140,7 +140,6 @@ import { LatticeInterfaceBrokerLive } from "./LatticeInterfaceBroker.ts";
 import { LatticePresentationBrokerLive } from "./LatticePresentationBroker.ts";
 import { recordCreatedWorktreeInPlan } from "../operationPlan.ts";
 import { makeAgentGatewayInFlightRequestRegistry } from "../inFlightRequestRegistry.ts";
-import { ACTIVE_AGENT_HOST_PROFILE } from "../hostProfile.ts";
 
 const NOW = "2026-03-01T10:00:00.000Z";
 const PROJECT_ID = ProjectId.makeUnsafe("project-1");
@@ -1783,6 +1782,24 @@ function interruptWhilePaused<A, E, R>(
   });
 }
 
+// The host profile is read once at import, so a Lattice gateway needs its own module graph.
+const withLatticeGateway = <A, E, R>(
+  use: (gatewayLive: typeof AgentGatewayLive) => Effect.Effect<A, E, R>,
+) =>
+  Effect.gen(function* () {
+    vi.stubEnv("AGENT_HOST_PROFILE", "lattice");
+    vi.resetModules();
+    const lattice = yield* Effect.promise(() => import("./AgentGateway.ts"));
+    return yield* use(lattice.AgentGatewayLive);
+  }).pipe(
+    Effect.ensuring(
+      Effect.sync(() => {
+        vi.unstubAllEnvs();
+        vi.resetModules();
+      }),
+    ),
+  );
+
 describe("AgentGateway", () => {
   const baseThreads = [
     makeThreadShell("thread-parent"),
@@ -2059,31 +2076,32 @@ describe("AgentGateway", () => {
     }).pipe(Effect.provide(gatewayLayer));
   });
 
-  it.effect("serves Lattice no Synara-named or remote discovery tool", () => {
-    // Run under AGENT_HOST_PROFILE=lattice. Lattice has no Remote connections, so
-    // even a remote-capable environment adds no synara_list_connections.
-    if (ACTIVE_AGENT_HOST_PROFILE.id !== "lattice") return Effect.void;
-    const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads, [], {
-      remoteEnvironment: true,
-      remoteConnections: new HostConnectionRegistry(),
-    });
-    return Effect.gen(function* () {
-      const harness = yield* makeHarness;
-      const response = yield* harness.postRaw({
-        authorizationHeader: "Bearer token-parent",
-        body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+  it.effect("serves Lattice no Synara-named or remote discovery tool", () =>
+    withLatticeGateway((gatewayLive) => {
+      // Lattice has no Remote connections, so a remote-capable environment adds no listing tool.
+      const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads, [], {
+        gatewayLive,
+        remoteEnvironment: true,
+        remoteConnections: new HostConnectionRegistry(),
       });
-      assert.equal(response.status, 200);
-      const tools =
-        (response.body as { result?: { tools?: Array<{ name: string; description?: string }> } })
-          ?.result?.tools ?? [];
-      assert.isAbove(tools.length, 0);
-      assert.deepEqual(
-        tools.filter((tool) => /synara/i.test(`${tool.name} ${tool.description ?? ""}`)),
-        [],
-      );
-    }).pipe(Effect.provide(gatewayLayer));
-  });
+      return Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        const response = yield* harness.postRaw({
+          authorizationHeader: "Bearer token-parent",
+          body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+        });
+        assert.equal(response.status, 200);
+        const tools =
+          (response.body as { result?: { tools?: Array<{ name: string; description?: string }> } })
+            ?.result?.tools ?? [];
+        assert.isAbove(tools.length, 0);
+        assert.deepEqual(
+          tools.filter((tool) => /synara/i.test(`${tool.name} ${tool.description ?? ""}`)),
+          [],
+        );
+      }).pipe(Effect.provide(gatewayLayer));
+    }),
+  );
 
   it.effect("covers every served tool under the auto-approve matcher", () => {
     const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads);
@@ -2638,44 +2656,47 @@ describe("AgentGateway", () => {
     }).pipe(Effect.provide(gatewayLayer));
   });
 
-  it.effect("publishes the complete adapted Lattice catalog without upstream identity", () => {
-    if (ACTIVE_AGENT_HOST_PROFILE.id !== "lattice") return Effect.void;
+  it.effect("publishes the complete adapted Lattice catalog without upstream identity", () =>
+    withLatticeGateway((gatewayLive) => {
+      const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads, [], { gatewayLive });
+      return Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        const response = yield* harness.postRaw({
+          authorizationHeader: "Bearer token-parent",
+          body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+        });
+        const tools = (response.body as { result: { tools: ReadonlyArray<{ name: string }> } })
+          .result.tools;
 
-    const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads);
-    return Effect.gen(function* () {
-      const harness = yield* makeHarness;
-      const response = yield* harness.postRaw({
-        authorizationHeader: "Bearer token-parent",
-        body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
-      });
-      const tools = (response.body as { result: { tools: ReadonlyArray<{ name: string }> } }).result
-        .tools;
-      const names = tools.map((tool) => tool.name);
-
-      assert.includeMembers(names, [
-        "context",
-        "agent_capabilities",
-        "list_tasks",
-        "create_tasks",
-        "set_task_goal",
-        "create_automation",
-        "list_automations",
-        "view_automation",
-        "update_automation",
-        "cancel_automation",
-        "update_automation_memory",
-        "report_automation_result",
-        "search_literature",
-        "cite",
-        "list_canvas_shapes",
-        "create_canvas_shapes",
-        "spreadsheet_read",
-        "spreadsheet_batch_update",
-      ]);
-      assert.notInclude(names, "browser_open");
-      assert.notMatch(JSON.stringify(tools), /synara/i);
-    }).pipe(Effect.provide(gatewayLayer));
-  });
+        assert.sameMembers(
+          tools.map((tool) => tool.name),
+          [
+            "context",
+            "set_task_goal",
+            "show_visual",
+            "search_literature",
+            "list_papers",
+            "search_library",
+            "fetch_paper",
+            "cite",
+            "upgrade_bibliography",
+            "list_canvas_shapes",
+            "create_canvas_shapes",
+            "update_canvas_shapes",
+            "delete_canvas_shapes",
+            "spreadsheet_read",
+            "spreadsheet_batch_update",
+            "create_project_document",
+            "read_editor_comments",
+            "preview_presentation_page",
+            "preview_latex_figure",
+            "request_folder_access",
+          ],
+        );
+        assert.notMatch(JSON.stringify(tools), /synara/i);
+      }).pipe(Effect.provide(gatewayLayer));
+    }),
+  );
 
   it.effect("lists only ordinary projects, excluding system-managed containers", () => {
     const homeDir = realpathSync(homedir());
@@ -7037,10 +7058,7 @@ describe("AgentGateway", () => {
   it.effect(
     "keeps Lattice goal and automation writes inside the caller project and permission",
     () =>
-      Effect.gen(function* () {
-        vi.stubEnv("AGENT_HOST_PROFILE", "lattice");
-        vi.resetModules();
-        const lattice = yield* Effect.promise(() => import("./AgentGateway.ts"));
+      withLatticeGateway((gatewayLive) => {
         const { gatewayLayer, makeHarness } = makeHarnessLayer(
           [
             ...baseThreads,
@@ -7050,9 +7068,9 @@ describe("AgentGateway", () => {
             makeThreadShell("thread-full-access", { runtimeMode: "full-access" }),
           ],
           [],
-          { gatewayLive: lattice.AgentGatewayLive },
+          { gatewayLive },
         );
-        yield* Effect.gen(function* () {
+        return Effect.gen(function* () {
           const harness = yield* makeHarness;
           const setGoal = (threadId: string) =>
             harness.callTool({
@@ -7106,14 +7124,7 @@ describe("AgentGateway", () => {
             goal: "Finish the related work section",
           });
         }).pipe(Effect.provide(gatewayLayer));
-      }).pipe(
-        Effect.ensuring(
-          Effect.sync(() => {
-            vi.unstubAllEnvs();
-            vi.resetModules();
-          }),
-        ),
-      ),
+      }),
   );
 
   it.effect("associates a resolved pull request with the calling thread", () => {
