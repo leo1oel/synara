@@ -43,7 +43,8 @@ describe("settings sections", () => {
   });
 });
 
-// Review of the v2.5.0 merge: this build keeps the Worktrees page that upstream folded into Storage.
+// Approved plan for the v2.5.0 merge: keep the Worktrees page that upstream folded into Storage,
+// and give the embedding host no Storage, pairing (Connections, Advanced) or desktop (About) pages.
 describe("Worktrees page", () => {
   it("keeps its old links and search results and offers no Storage page", () => {
     expect(normalizeSettingsSection("worktrees")).toBe("worktrees");
@@ -53,6 +54,19 @@ describe("Worktrees page", () => {
     expect(rankSettingsSearchEntries("worktree", 20).map((entry) => entry.section)).toContain(
       "worktrees",
     );
+  });
+
+  it("shows the embedding host only its own settings pages", () => {
+    expect(SETTINGS_SECTION_IDS.filter(isHostSettingsSection)).toEqual([
+      "accounts",
+      "worktrees",
+      "archived",
+      "providers",
+      "skills",
+      "usage",
+      "connectors",
+      "integrations",
+    ]);
   });
 });
 
