@@ -833,6 +833,74 @@ function useChatThreadActions(
   return { deletePlaceholderTerminalThread, handleClearConversation, handleNewThread };
 }
 
+// Outside ChatView because its callbacks share one render scope, which would keep replaced transcripts alive.
+function useEmbedChatActions({
+  projectId,
+  activeThreadId,
+  isEmbed,
+  handleNewThread,
+  t,
+}: {
+  projectId: ProjectId | null;
+  activeThreadId: ThreadId | null;
+  isEmbed: boolean;
+  handleNewThread: ReturnType<typeof useHandleNewThread>["handleNewThread"];
+  t: ReturnType<typeof useTranslation>["t"];
+}) {
+  const clearTemporaryThread = useTemporaryThreadStore((store) => store.clearTemporaryThread);
+  const onNewEmbedChat = useCallback(() => {
+    if (!projectId) return;
+    void handleNewThread(
+      projectId,
+      { fresh: true },
+      {
+        search: (previous) => stripDiffSearchParams(previous),
+      },
+    );
+  }, [projectId, handleNewThread]);
+  const removeThreadFromSplitViews = useSplitViewStore((store) => store.removeThreadFromSplitViews);
+  const onDeleteEmbedChat = useCallback(
+    async (targetThreadId: ThreadId, targetThreadTitle: string) => {
+      if (!isEmbed) return;
+      const api = readNativeApi();
+      if (!api) return;
+      const confirmed = await api.dialogs.confirm(
+        [
+          t("automation:delete", { value0: targetThreadTitle }),
+          t("lattice:thisPermanentlyClearsThisConversationHistory"),
+          t("chat:checkpoint_revertConfirmWarning"),
+        ].join("\n"),
+      );
+      if (!confirmed) return;
+      try {
+        await deleteActiveThreadFromClient({
+          threadId: targetThreadId,
+          onDeleted: ({ thread }) => {
+            const draftStore = useComposerDraftStore.getState();
+            draftStore.clearDraftThread(thread.id);
+            draftStore.clearProjectDraftThreadById(thread.projectId, thread.id);
+            useTerminalStateStore.getState().clearTerminalState(thread.id);
+            removeThreadFromSplitViews(thread.id);
+            clearTemporaryThread(thread.id);
+            if (thread.id === activeThreadId) onNewEmbedChat();
+          },
+          removeWorktree: (worktree) => api.git.removeWorktree(worktree),
+          unknownWorktreeErrorMessage: t("common:unknownError"),
+        });
+      } catch (error) {
+        toastManager.add({
+          type: "error",
+          title: t("settings:archived_couldNotDelete"),
+          description:
+            error instanceof Error ? error.message : t("lattice:theConversationCouldNotBeDeleted"),
+        });
+      }
+    },
+    [activeThreadId, clearTemporaryThread, t, isEmbed, onNewEmbedChat, removeThreadFromSplitViews],
+  );
+  return { onNewEmbedChat, onDeleteEmbedChat };
+}
+
 // V8 shares a render scope across callbacks. Keeping focus callbacks here prevents them from chaining old ChatView transcripts.
 function useComposerFocus(
   composerEditorRef: ChatComposerDraftController["composerEditorRef"],
@@ -6040,63 +6108,13 @@ export default function ChatView({
       search: (previous) => ({ ...stripDiffSearchParams(previous), view: "editor" }),
     });
   }, [activeProjectIdForNewChat, handleNewThread]);
-  const onNewEmbedChat = useCallback(() => {
-    if (!activeProjectIdForNewChat) return;
-    void handleNewThread(
-      activeProjectIdForNewChat,
-      { fresh: true },
-      {
-        search: (previous) => stripDiffSearchParams(previous),
-      },
-    );
-  }, [activeProjectIdForNewChat, handleNewThread]);
-  const removeThreadFromSplitViews = useSplitViewStore((store) => store.removeThreadFromSplitViews);
-  const onDeleteEmbedChat = useCallback(
-    async (targetThreadId: ThreadId, targetThreadTitle: string) => {
-      if (!isEmbed) return;
-      const api = readNativeApi();
-      if (!api) return;
-      const confirmed = await api.dialogs.confirm(
-        [
-          t("automation:delete", { value0: targetThreadTitle }),
-          t("lattice:thisPermanentlyClearsThisConversationHistory"),
-          t("chat:checkpoint_revertConfirmWarning"),
-        ].join("\n"),
-      );
-      if (!confirmed) return;
-      try {
-        await deleteActiveThreadFromClient({
-          threadId: targetThreadId,
-          onDeleted: ({ thread }) => {
-            const draftStore = useComposerDraftStore.getState();
-            draftStore.clearDraftThread(thread.id);
-            draftStore.clearProjectDraftThreadById(thread.projectId, thread.id);
-            useTerminalStateStore.getState().clearTerminalState(thread.id);
-            removeThreadFromSplitViews(thread.id);
-            clearTemporaryThread(thread.id);
-            if (thread.id === activeThread?.id) onNewEmbedChat();
-          },
-          removeWorktree: (worktree) => api.git.removeWorktree(worktree),
-          unknownWorktreeErrorMessage: t("common:unknownError"),
-        });
-      } catch (error) {
-        toastManager.add({
-          type: "error",
-          title: t("settings:archived_couldNotDelete"),
-          description:
-            error instanceof Error ? error.message : t("lattice:theConversationCouldNotBeDeleted"),
-        });
-      }
-    },
-    [
-      activeThread?.id,
-      clearTemporaryThread,
-      t,
-      isEmbed,
-      onNewEmbedChat,
-      removeThreadFromSplitViews,
-    ],
-  );
+  const { onNewEmbedChat, onDeleteEmbedChat } = useEmbedChatActions({
+    projectId: activeProjectIdForNewChat,
+    activeThreadId: activeThread?.id ?? null,
+    isEmbed,
+    handleNewThread,
+    t,
+  });
   const onOpenEditorChat = useCallback(
     (nextThreadId: ThreadId) => {
       storeOpenChatThreadPage(nextThreadId);
