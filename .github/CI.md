@@ -134,8 +134,9 @@ Every consumer restores. A pull request that changes install inputs installs
 fresh on each run; a missed Electron download costs about 1.7 s and a missed
 Chromium shell 2–3 s per job, so neither is keyed more finely.
 `pr-cache-cleanup.yml` deletes a closed pull request's `refs/pull/<n>/merge`
-caches; it runs on `pull_request_target` with only `actions: write`, no
-checkout, and passes the number through the environment.
+caches; it runs on `pull_request` with only `actions: write`, no checkout, and
+passes the number through the environment. It skips pull requests from forks,
+whose token cannot delete.
 `ci-contracts.test.mjs` fails when a writer lacks the `main` condition, another
 workflow sets `save-modules`, or the cleanup gains a checkout, permission or
 trigger.
@@ -217,6 +218,12 @@ without `SYNARA_WEB_TRANSFORM_CACHE_DIR` always compile. Mac mini: 22.6 s cold,
 | `editor-integration-check.yml` | PRs touching editor paths                  | Native editor acceptance on macOS; installs fresh, never saves |
 | `device-helper-matrix.yml`     | Weekly, dispatch                           | Xcode drift tripwire for the device helper                     |
 | `pr-cache-cleanup.yml`         | Pull request closed                        | Deletes that pull request's caches                             |
+
+GitHub blocks `pull_request_target` on public repositories unless an Actions
+policy allows it, and a blocked run ends in `startup_failure`. In
+`leo1oel/synara`, PR Size, PR Vouch, and PR Area and Provider Labels are
+therefore disabled in the repository's Actions settings, so pull requests there
+get no `size:*`, `vouch:*`, `area:*` or `provider:*` labels.
 
 ## Release pipeline (`release.yml`)
 

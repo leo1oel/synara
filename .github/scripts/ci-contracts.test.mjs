@@ -460,11 +460,12 @@ test("only pushes to main write the large shared archives", () => {
 });
 test("a closed pull request's caches are deleted without running its code", () => {
   const cleanup = yaml.parse(read("../workflows/pr-cache-cleanup.yml"));
-  assert.deepEqual(cleanup.on, { pull_request_target: { types: ["closed"] } });
+  assert.deepEqual(cleanup.on, { pull_request: { types: ["closed"] } });
   assert.deepEqual(cleanup.permissions, { actions: "write" });
   const [job, ...others] = Object.values(cleanup.jobs);
   assert.equal(others.length, 0);
   assert.equal(job.permissions, undefined);
+  assert.equal(job.if, "github.event.pull_request.head.repo.full_name == github.repository");
   assert.equal(job.steps.length, 1);
   const [step] = job.steps;
   assert.equal(step.uses, undefined);
