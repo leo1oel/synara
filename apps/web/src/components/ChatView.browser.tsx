@@ -35,6 +35,7 @@ import {
   type WsWelcomePayload,
   WS_METHODS,
   OrchestrationSessionStatus,
+  type EditorIntelligenceInput,
 } from "@synara/contracts";
 import {
   ATTACHMENT_CANCEL_ROUTE_PATH,
@@ -1447,6 +1448,11 @@ function resolveWsRpc(body: WsRequestEnvelope["body"]): unknown {
   if (tag === WS_METHODS.providerListModels) {
     // A generic `{}` fallback makes real discovery retry malformed responses, leaking retry pressure across mounts.
     return { models: [], source: "unsupported", cached: false };
+  }
+  if (tag === WS_METHODS.editorIntelligence) {
+    const input = body as unknown as EditorIntelligenceInput;
+    const document = input.documents.find((entry) => entry.relativePath === input.relativePath);
+    return { version: document?.version ?? 0 };
   }
   if (tag === WS_METHODS.projectsListDevServers) {
     return { servers: [] };
