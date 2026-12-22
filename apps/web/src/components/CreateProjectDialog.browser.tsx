@@ -67,6 +67,11 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+// The dialog focuses the name field a frame after opening; input sent before then loses focus to it.
+async function waitForDialogFocus() {
+  await expect.element(page.getByRole("textbox", { name: "Project name" })).toHaveFocus();
+}
+
 describe("CreateProjectDialog GitHub source", () => {
   it("browses local folders after leaving a remote chat and preserves an explicit name", async () => {
     appHistory.replace("/local-thread?environment=remote-computer&path=%2Fremote-thread");
@@ -82,6 +87,7 @@ describe("CreateProjectDialog GitHub source", () => {
         onSubmit={onSubmit}
       />,
     );
+    await waitForDialogFocus();
     expect(
       (
         page
@@ -128,6 +134,7 @@ describe("CreateProjectDialog GitHub source", () => {
         onSubmit={onSubmit}
       />,
     );
+    await waitForDialogFocus();
     await page.getByRole("button", { name: "Source folder", exact: true }).click();
     await page.getByRole("button", { name: "Photos", exact: true }).click();
     await page.getByRole("button", { name: "Use folder" }).click();
@@ -160,6 +167,7 @@ describe("CreateProjectDialog GitHub source", () => {
         onSubmit={vi.fn()}
       />,
     );
+    await waitForDialogFocus();
     const path = page.getByLabelText("Project folder path");
     await path.fill("~/pro");
     await expect
@@ -184,6 +192,7 @@ describe("CreateProjectDialog GitHub source", () => {
         onSubmit={vi.fn()}
       />,
     );
+    await waitForDialogFocus();
 
     expect(
       (page.getByRole("radio", { name: "GitHub" }).element() as HTMLButtonElement).disabled,
@@ -205,6 +214,7 @@ describe("CreateProjectDialog GitHub source", () => {
         onSubmit={onSubmit}
       />,
     );
+    await waitForDialogFocus();
 
     await page.getByRole("radio", { name: "GitHub" }).click();
     expect(document.body.textContent).toContain("What you need");
@@ -241,6 +251,7 @@ describe("CreateProjectDialog GitHub source", () => {
         onSubmit={onSubmit}
       />,
     );
+    await waitForDialogFocus();
 
     await page.getByRole("radio", { name: "GitHub" }).click();
     await page.getByLabelText("Repository").fill("openai/codex");
@@ -281,6 +292,7 @@ describe("CreateProjectDialog GitHub source", () => {
       );
     }
     await render(<Harness />);
+    await waitForDialogFocus();
 
     await page.getByRole("radio", { name: "GitHub" }).click();
     await page.getByLabelText("Repository").fill("openai/codex");
@@ -346,6 +358,7 @@ async function renderRemote(
     );
   }
   await render(<Harness />);
+  await waitForDialogFocus();
   return onSubmit;
 }
 
@@ -418,6 +431,7 @@ describe("CreateProjectDialog connected-computer cloning", () => {
       await expect.poll(() => clone.mock.calls.length).toBe(1);
       await page.getByRole("button", { name: "Cancel clone" }).click();
       await page.getByRole("button", { name: "Reopen project dialog" }).click();
+      await waitForDialogFocus();
       await page.getByRole("radio", { name: "GitHub" }).click();
       await page.getByLabelText("Repository").fill("owner/second");
       settle();
@@ -490,6 +504,7 @@ async function renderLocalDialog(onSubmit = vi.fn().mockResolvedValue(undefined)
       onSubmit={onSubmit}
     />,
   );
+  await waitForDialogFocus();
   return onSubmit;
 }
 
@@ -504,7 +519,6 @@ describe("CreateProjectDialog multi-folder projects", () => {
     onTestFinished(() => page.viewport(innerWidth, innerHeight));
     await page.viewport(960, 1100);
     const onSubmit = await renderLocalDialog();
-    await expect.element(page.getByRole("textbox", { name: "Project name" })).toHaveFocus();
     nativeApi.browse.mockRejectedValue(new Error("Folder suggestions unavailable"));
     await page.getByLabelText("Project folder path").fill("/repos/web");
     await expect.element(page.getByText("Folder suggestions unavailable")).toBeVisible();

@@ -162,6 +162,8 @@ async function mountPicker(
   });
   const screen = await render(<Harness {...harnessProps} />);
   await page.getByRole("button", { name: "Change model and reasoning" }).click();
+  // The picker focuses search a frame after opening; focus moved before then is taken back.
+  await expect.element(page.getByRole("searchbox", { name: "Search models" })).toHaveFocus();
   return screen;
 }
 
