@@ -189,6 +189,31 @@ it.each(["pointer", "touch", "both"] as const)(
   },
 );
 
+it.each(["at the end", "during growth"] as const)(
+  "resumes follow after a press in the list is released over another field (%s)",
+  async (kind) => {
+    const { list, distanceFromEnd, grow } = await mountTranscript();
+    await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
+    const field = document.body.appendChild(document.createElement("input"));
+    try {
+      if (kind === "at the end") {
+        await userEvent.dragAndDrop(list, field);
+      } else {
+        list.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 1 }));
+        const top = list.scrollTop;
+        await grow(296);
+        expect(list.scrollTop).toBeCloseTo(top, 0);
+        field.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 1 }));
+      }
+      await expect.poll(followState).toBe("following");
+      await grow(400);
+      await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
+    } finally {
+      field.remove();
+    }
+  },
+);
+
 it.each(["scroll", "drag back", "selection", "cancel", "button"] as const)(
   "preserves detachment during growth after a press with %s",
   async (kind) => {

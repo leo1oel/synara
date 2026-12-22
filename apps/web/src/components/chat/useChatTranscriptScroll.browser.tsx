@@ -315,7 +315,8 @@ describe("transcript detach on reader gestures", () => {
     }
   });
 
-  it("holds a press detached until the reader moves or lets go, in every order of five events", async () => {
+  // The list here is a stand-in that scrolls by the hook's state; MessagesTimeline.inlineVisual.browser.tsx checks the real list's viewport.
+  it("keeps the detached state through a press until the reader moves or lets go, in every order of five events", async () => {
     const threadId = ThreadId.makeUnsafe("press-orders");
     let scrollHeight = 0;
     let scrollTop = 0;
@@ -326,6 +327,7 @@ describe("transcript detach on reader gestures", () => {
       scrollHeight: { get: () => scrollHeight },
       scrollTop: { get: () => scrollTop },
     });
+    document.body.append(node);
     const isAtEnd = () => scrollHeight - 200 - scrollTop <= 1;
     const scrollTo = (top: number) => {
       if (top !== scrollTop) scrollReportPending = true;
@@ -351,6 +353,10 @@ describe("transcript detach on reader gestures", () => {
       });
       return null;
     }
+    node.addEventListener("pointerdown", (event) => controls!.onMessagesPointerDownBase(event));
+    node.addEventListener("pointerup", () => controls!.onMessagesPointerUpBase());
+    const pointer = (target: HTMLElement, type: string) =>
+      target.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 1 }));
     const events = {
       grow: () => {
         scrollHeight += 100;
@@ -362,8 +368,9 @@ describe("transcript detach on reader gestures", () => {
         controls!.onMessagesScrollBase();
         controls!.onIsAtEndChange(isAtEnd());
       },
-      press: () => controls!.onMessagesPointerDownBase(),
-      release: () => controls!.onMessagesPointerUpBase(),
+      press: () => pointer(node, "pointerdown"),
+      release: () => pointer(node, "pointerup"),
+      releaseOutside: () => pointer(document.body, "pointerup"),
       leaveEnd: () => scrollTo(scrollTop - 50),
       returnToEnd: () => void scrollToEnd(),
     };
@@ -386,9 +393,10 @@ describe("transcript detach on reader gestures", () => {
         for (const [step, name] of sequence.entries()) {
           const top = scrollTop;
           const reported = name === "report" && scrollReportPending;
-          const releasedAtEnd = name === "release" && held && isAtEnd();
-          flushSync(events[name]);
-          held = name === "press" || (held && name !== "release" && scrollTop === top);
+          const released = name === "release" || name === "releaseOutside";
+          const releasedAtEnd = released && held && isAtEnd();
+          flushSync(() => void events[name]());
+          held = name === "press" || (held && !released && scrollTop === top);
           const returned = reported && awayReported && isAtEnd();
           awayReported = name !== "press" && (awayReported || (reported && !isAtEnd()));
           const detached = controls!.isUserScrollDetached;
@@ -400,6 +408,7 @@ describe("transcript detach on reader gestures", () => {
       expect([...new Set(broken)]).toEqual([]);
     } finally {
       await screen.unmount();
+      node.remove();
     }
   });
 

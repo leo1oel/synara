@@ -95,7 +95,8 @@ export function useChatTranscriptScroll({
     [detachedStore],
   );
   // The list's own end-scroll reports the end after the gesture that detached: only a moved viewport or the gesture's release may resume.
-  const detachOriginRef = useRef<{ container: HTMLElement; scrollTop: number } | null>(null);
+  const detachedAtScrollTopRef = useRef<number | null>(null);
+  const pressPointerIdRef = useRef<number | null>(null);
   const pendingScrollGestureRef = useRef<{
     container: HTMLElement;
     scrollTop: number;
@@ -151,7 +152,7 @@ export function useChatTranscriptScroll({
     tailAnchorScrollInFlightRef.current = false;
     const container = getScrollContainer(legendListRef);
     const detached = container !== null && container.scrollHeight > container.clientHeight + 1;
-    detachOriginRef.current = detached ? { container, scrollTop: container.scrollTop } : null;
+    detachedAtScrollTopRef.current = detached ? container.scrollTop : null;
     if (detached !== isUserScrollDetachedRef.current) {
       setTranscriptScrollDetached(detached);
     }
@@ -201,7 +202,7 @@ export function useChatTranscriptScroll({
         isAtEnd &&
         container &&
         isUserScrollDetachedRef.current &&
-        detachOriginRef.current?.container === container
+        detachedAtScrollTopRef.current === container.scrollTop
       )
         return;
       if (!isAtEnd && !isUserScrollDetachedRef.current) {
@@ -311,7 +312,8 @@ export function useChatTranscriptScroll({
     [ownerWindow, legendListRef, cancelPendingInteractionAnchorAdjustment],
   );
   const beginPress = useCallback(
-    (event?: { type: string; target: EventTarget }) => {
+    (event?: { type: string; target: EventTarget; pointerId?: number }) => {
+      if (event?.pointerId !== undefined) pressPointerIdRef.current = event.pointerId;
       const container = getScrollContainer(legendListRef);
       // A single tap can dispatch both pointerdown and touchstart.
       if (event?.type === "touchstart" && pendingPressRef.current?.container === container) return;
@@ -338,7 +340,7 @@ export function useChatTranscriptScroll({
     [legendListRef, ownerWindow, clearTranscriptAutoFollow],
   );
   const releaseTranscriptScrollGesture = useCallback(() => {
-    detachOriginRef.current = null;
+    detachedAtScrollTopRef.current = null;
     const state = legendListRef.current?.getState();
     if (state) onIsAtEndChange(state.isAtEnd);
   }, [legendListRef, onIsAtEndChange]);
@@ -367,12 +369,32 @@ export function useChatTranscriptScroll({
     pendingPressRef.current = null;
     releaseTranscriptScrollGesture();
   }, [releaseTranscriptScrollGesture]);
+  // A mouse released outside the list never reaches the list's own handlers.
+  useEffect(() => {
+    const endPressOutsideList = (event: globalThis.PointerEvent) => {
+      if (event.pointerId !== pressPointerIdRef.current) return;
+      pressPointerIdRef.current = null;
+      if (
+        event.target instanceof ownerWindow.Node &&
+        getScrollContainer(legendListRef)?.contains(event.target)
+      )
+        return;
+      if (event.type === "pointercancel") onMessagesPointerCancelBase();
+      else endPress();
+    };
+    ownerWindow.addEventListener("pointerup", endPressOutsideList, true);
+    ownerWindow.addEventListener("pointercancel", endPressOutsideList, true);
+    return () => {
+      ownerWindow.removeEventListener("pointerup", endPressOutsideList, true);
+      ownerWindow.removeEventListener("pointercancel", endPressOutsideList, true);
+    };
+  }, [ownerWindow, legendListRef, endPress, onMessagesPointerCancelBase]);
   const onMessagesScrollBase = useCallback(() => {
-    for (const originRef of [pendingPressRef, detachOriginRef]) {
-      const origin = originRef.current;
-      if (origin && origin.container.scrollTop !== origin.scrollTop) originRef.current = null;
-    }
-  }, []);
+    const press = pendingPressRef.current;
+    if (press && press.container.scrollTop !== press.scrollTop) pendingPressRef.current = null;
+    if (getScrollContainer(legendListRef)?.scrollTop !== detachedAtScrollTopRef.current)
+      detachedAtScrollTopRef.current = null;
+  }, [legendListRef]);
   // A gesture starting over a viewport above the end is reading and must not snap back; layout can move a follower without a gesture.
   const isFollowingFromViewport = useCallback(
     (container: HTMLElement) =>
