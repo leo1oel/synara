@@ -108,11 +108,13 @@ are resolved against the proposing chat's workspace, or the home directory in Se
 
 An unavailable local connector stays saved as **Not running** and is omitted from new provider
 sessions. HTTP health is checked in the background; unavailable stdio servers are retried.
-Stdio commands run through the shared platform process boundary with a single shared upstream
-subprocess per connector (restarted if command, arguments, working directory, or environment
-change) and separate logical MCP sessions per provider bearer, with isolated request IDs,
-bounded initialization, per-request cancellation, and owned process-tree cleanup once the last
-logical session closes or the connector is removed.
+Stdio commands run through the shared platform process boundary. Standalone Synara runs a single
+shared upstream subprocess per connector (restarted if command, arguments, working directory, or
+environment change) with separate logical MCP sessions per provider bearer. Under the Lattice host
+profile, every MCP session has its own subprocess, so a crashing connector ends only that session.
+Both keep isolated request IDs, bounded initialization, per-request cancellation, and owned
+process-tree cleanup once the last logical session on a subprocess closes or the connector is
+removed.
 Ambient Synara credentials and provider API keys are stripped; explicitly configured environment
 values reach only the local MCP subprocess. Removal closes its processes before reporting success.
 
