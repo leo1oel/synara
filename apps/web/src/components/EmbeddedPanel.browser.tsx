@@ -49,6 +49,24 @@ function fileRows(panel: EmbeddedPanel): HTMLElement[] {
   return [...panel.host.querySelectorAll<HTMLElement>('[data-edited-file-row="true"]')];
 }
 
+function messageElement(panel: EmbeddedPanel, index: number) {
+  return panel.host.querySelector<HTMLElement>(`[data-message-id="message-${index}"]`);
+}
+
+function restartServer(changes: Partial<typeof panelServer>) {
+  Object.assign(panelServer, { instanceId: "restarted", threadSubscriptions: 0, ...changes });
+  dropPanelConnections();
+}
+
+function sidebarTitle() {
+  return useStore.getState().sidebarThreadSummaryById[ALPHA_THREAD_ID]?.title;
+}
+
+/** Longer than the timeline's delayed scrolls to the end. */
+function settleScroll() {
+  return new Promise((resolve) => setTimeout(resolve, 400));
+}
+
 describe("changed files in the embedded panel", () => {
   const FILES = [
     "sections/experiments/ablation-studies/attention-kernel-ablation-results.tex",
@@ -163,9 +181,9 @@ describe("settings in the embedding host", () => {
 });
 
 describe("an approval waiting in the embedded panel", () => {
-  const REQUEST_ID = ApprovalRequestId.makeUnsafe("approval-waiting");
+  const requestIdOf = (command: string) => ApprovalRequestId.makeUnsafe(`approval-${command}`);
 
-  function snapshotAwaitingApproval(snapshotSequence: number, title: string) {
+  function snapshotAwaitingApproval(snapshotSequence: number, title: string, command: string) {
     const base = thread(ALPHA_THREAD_ID, ALPHA_PROJECT_ID, title);
     return {
       ...buildSnapshot([
@@ -183,7 +201,7 @@ describe("an approval waiting in the embedded panel", () => {
           session: { ...base.session!, status: "running" as const, activeTurnId: TURN_ID },
           activities: [
             {
-              id: EventId.makeUnsafe("approval-waiting-request"),
+              id: EventId.makeUnsafe(`requested-${command}`),
               createdAt: NOW_ISO,
               kind: "approval.requested",
               summary: "Command approval requested",
@@ -191,16 +209,16 @@ describe("an approval waiting in the embedded panel", () => {
               turnId: TURN_ID,
               sequence: 1,
               payload: {
-                requestId: REQUEST_ID,
+                requestId: requestIdOf(command),
                 requestKind: "command",
-                detail: "Command: git status",
+                detail: `Command: ${command}`,
               },
             },
           ],
           pendingInteractions: [
             {
               interactionKind: "approval" as const,
-              requestId: REQUEST_ID,
+              requestId: requestIdOf(command),
               threadId: ALPHA_THREAD_ID,
               turnId: TURN_ID,
               lifecycleGeneration: null,
@@ -221,45 +239,63 @@ describe("an approval waiting in the embedded panel", () => {
   const approve = () => page.getByRole("button", { name: /Approve once/ });
 
   it.each([
-    { server: "the same server", instanceId: "browser-test-server", snapshotSequence: 5 },
-    { server: "a server restored at the same point", instanceId: "restored", snapshotSequence: 5 },
-    { server: "a server restored further on", instanceId: "restored", snapshotSequence: 9 },
+    {
+      server: "the same server",
+      instanceId: "browser-test-server",
+      snapshotSequence: 5,
+      command: "git status",
+    },
+    {
+      server: "the same server, which has moved on to another approval",
+      instanceId: "browser-test-server",
+      snapshotSequence: 7,
+      command: "git diff",
+    },
+    {
+      server: "a server restored at the same point",
+      instanceId: "restored",
+      snapshotSequence: 5,
+      command: "git status",
+    },
+    {
+      server: "a server restored further on, at another approval",
+      instanceId: "restored",
+      snapshotSequence: 9,
+      command: "git diff",
+    },
   ])(
     "stays answerable after the panel closes and reconnects to $server",
-    async ({ instanceId, snapshotSequence }) => {
-      panelServer.snapshot = snapshotAwaitingApproval(5, "Check the repository");
+    async ({ instanceId, snapshotSequence, command }) => {
+      panelServer.snapshot = snapshotAwaitingApproval(5, "Check the repository", "git status");
       const panel = await mountEmbeddedPanel(`/${ALPHA_THREAD_ID}`);
       try {
         await expect.element(approve(), WAIT).toBeVisible();
         sendFromHost({ type: LATTICE_AGENT_PANEL_VISIBILITY, visible: true });
 
         sendFromHost({ type: LATTICE_AGENT_PANEL_VISIBILITY, visible: false });
-        Object.assign(panelServer, {
+        restartServer({
           instanceId,
-          snapshot: snapshotAwaitingApproval(snapshotSequence, "Check the repository again"),
+          snapshot: snapshotAwaitingApproval(
+            snapshotSequence,
+            "Check the repository again",
+            command,
+          ),
           holdShellSnapshot: true,
-          threadSubscriptions: 0,
         });
-        dropPanelConnections();
         // The conversation's detail lands before the sidebar snapshot that replaces the old server's.
         await vi.waitFor(() => expect(panelServer.threadSubscriptions).toBeGreaterThan(0), WAIT);
         panelServer.sendShellSnapshot();
-        await vi.waitFor(
-          () =>
-            expect(useStore.getState().sidebarThreadSummaryById[ALPHA_THREAD_ID]?.title).toBe(
-              "Check the repository again",
-            ),
-          WAIT,
-        );
+        await vi.waitFor(() => expect(sidebarTitle()).toBe("Check the repository again"), WAIT);
         sendFromHost({ type: LATTICE_AGENT_PANEL_VISIBILITY, visible: true });
 
         // The page rereads a running conversation about every 4.5 s, which would hide a lost approval.
+        await expect.element(page.getByText(command).first(), { timeout: 3_000 }).toBeVisible();
         await approve().click({ timeout: 3_000 });
         await vi.waitFor(() => expect(panelServer.commands).toHaveLength(1), WAIT);
         expect(panelServer.commands[0]).toMatchObject({
           type: "thread.approval.respond",
           threadId: ALPHA_THREAD_ID,
-          requestId: REQUEST_ID,
+          requestId: requestIdOf(command),
           decision: "accept",
         });
       } finally {
@@ -269,8 +305,13 @@ describe("an approval waiting in the embedded panel", () => {
   );
 });
 
-describe("reading back through a conversation in the embedded panel", () => {
-  function snapshotWithMessages(snapshotSequence: number, title: string, count: number) {
+describe("an open conversation in the embedded panel", () => {
+  function snapshotWithMessages(
+    snapshotSequence: number,
+    title: string,
+    count: number,
+    streamingIndex?: number,
+  ) {
     const base = thread(ALPHA_THREAD_ID, ALPHA_PROJECT_ID, title);
     const prompt = base.messages[0]!;
     return {
@@ -282,6 +323,7 @@ describe("reading back through a conversation in the embedded panel", () => {
             id: MessageId.makeUnsafe(`message-${index}`),
             role: index % 2 === 0 ? ("user" as const) : ("assistant" as const),
             text: `Message ${index}. ${"The ablation keeps every kernel but the last. ".repeat(4)}`,
+            streaming: index === streamingIndex,
           })),
         },
       ]),
@@ -293,30 +335,25 @@ describe("reading back through a conversation in the embedded panel", () => {
   it.each([
     { point: "at the same point", snapshotSequence: 5 },
     { point: "further on", snapshotSequence: 9 },
-  ])("keeps the text and the place when the server restarts $point", async (restarted) => {
+  ])("keeps a reader's text and place when the server restarts $point", async (restarted) => {
     await page.viewport(420, 800);
     panelServer.snapshot = snapshotWithMessages(5, "Explain the ablation", 20);
     const panel = await mountEmbeddedPanel(`/${ALPHA_THREAD_ID}`);
     try {
-      const message = (index: number) =>
-        panel.host.querySelector<HTMLElement>(`[data-message-id="message-${index}"]`);
-      const placeOf = (index: number) => message(index)?.getBoundingClientRect().top ?? Number.NaN;
-      await vi.waitFor(() => expect(message(19)).not.toBeNull(), WAIT);
+      const readPlace = () => messageElement(panel, 10)?.getBoundingClientRect().top ?? Number.NaN;
+      await vi.waitFor(() => expect(messageElement(panel, 19)).not.toBeNull(), WAIT);
       const transcript = panel.host.querySelector<HTMLElement>(
         '[data-chat-scroll-container="true"]',
       )!;
       await vi.waitFor(async () => {
         await userEvent.wheel(transcript, { delta: { y: -300 } });
-        expect(placeOf(10)).toBeGreaterThan(transcript.getBoundingClientRect().top);
+        expect(readPlace()).toBeGreaterThan(transcript.getBoundingClientRect().top);
       }, WAIT);
-      // Longer than the timeline's delayed scrolls to the end.
-      const settle = () => new Promise((resolve) => setTimeout(resolve, 400));
-      await settle();
-      const place = placeOf(10);
+      await settleScroll();
+      const place = readPlace();
       expect(place).toBeLessThan(transcript.getBoundingClientRect().bottom);
 
-      Object.assign(panelServer, {
-        instanceId: "restarted",
+      restartServer({
         snapshot: snapshotWithMessages(
           restarted.snapshotSequence,
           "Explain the ablation again",
@@ -324,16 +361,9 @@ describe("reading back through a conversation in the embedded panel", () => {
         ),
         holdThreadDetail: true,
       });
-      dropPanelConnections();
-      await vi.waitFor(
-        () =>
-          expect(useStore.getState().sidebarThreadSummaryById[ALPHA_THREAD_ID]?.title).toBe(
-            "Explain the ablation again",
-          ),
-        WAIT,
-      );
-      await settle();
-      expect(placeOf(10), "before the conversation is read again").toBeCloseTo(place, 0);
+      await vi.waitFor(() => expect(sidebarTitle()).toBe("Explain the ablation again"), WAIT);
+      await settleScroll();
+      expect(readPlace(), "before the conversation is read again").toBeCloseTo(place, 0);
 
       panelServer.sendThreadDetail();
       await vi.waitFor(
@@ -343,8 +373,31 @@ describe("reading back through a conversation in the embedded panel", () => {
           ),
         WAIT,
       );
-      await settle();
-      expect(placeOf(10), "after the conversation is read again").toBeCloseTo(place, 0);
+      await settleScroll();
+      expect(readPlace(), "after the conversation is read again").toBeCloseTo(place, 0);
+    } finally {
+      await panel.cleanup();
+    }
+  });
+
+  it("drops a half-written reply that the server restored from a backup never had", async () => {
+    panelServer.snapshot = snapshotWithMessages(5, "Explain the ablation", 4, 3);
+    const panel = await mountEmbeddedPanel(`/${ALPHA_THREAD_ID}`);
+    try {
+      await vi.waitFor(() => expect(messageElement(panel, 3)).not.toBeNull(), WAIT);
+      restartServer({
+        snapshot: snapshotWithMessages(9, "Explain the ablation again", 3),
+        holdShellSnapshot: true,
+      });
+      // The conversation's detail lands before the sidebar snapshot that replaces the old server's.
+      await vi.waitFor(() => expect(panelServer.threadSubscriptions).toBeGreaterThan(0), WAIT);
+      panelServer.sendShellSnapshot();
+      await vi.waitFor(() => expect(sidebarTitle()).toBe("Explain the ablation again"), WAIT);
+      await vi.waitFor(() => expect(messageElement(panel, 3)).toBeNull(), {
+        timeout: 3_000,
+        interval: 16,
+      });
+      expect(messageElement(panel, 2)).not.toBeNull();
     } finally {
       await panel.cleanup();
     }

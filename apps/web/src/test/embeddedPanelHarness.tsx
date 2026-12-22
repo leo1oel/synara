@@ -204,7 +204,7 @@ function replyWithThreadDetail(reply: () => void) {
 function threadDetail(threadId: unknown) {
   const { snapshotSequence, threads } = panelServer.snapshot;
   const detail = threads.find((entry) => entry.id === threadId);
-  return detail ? { snapshotSequence, thread: detail } : null;
+  return detail ? { snapshotSequence, thread: detail, historyRevisionSequence: 0 } : null;
 }
 
 function resolveWsRpc(tag: string): unknown {

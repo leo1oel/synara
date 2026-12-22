@@ -2286,6 +2286,7 @@ describe("deletion tombstone retirement", () => {
             reviewId: "cache-review-1",
             messageId: MessageId.makeUnsafe("held-message"),
             sourceEventSequence: 299,
+            createdAt: at(1),
             assessment: { observedAt: at(1), state: "likely-expired", source: "session-start" },
             status: "pending",
           },
