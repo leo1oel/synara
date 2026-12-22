@@ -197,7 +197,11 @@ it.each(["at the end", "during growth"] as const)(
     const field = document.body.appendChild(document.createElement("input"));
     try {
       if (kind === "at the end") {
-        await userEvent.dragAndDrop(list, field);
+        const reached: (EventTarget | null)[] = [];
+        list.addEventListener("pointerdown", () => reached.push(list), { once: true });
+        field.addEventListener("pointerup", () => reached.push(field), { once: true });
+        await userEvent.dragAndDrop(list, field, { sourcePosition: { x: 40, y: 40 } });
+        expect(reached).toEqual([list, field]);
       } else {
         list.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 1 }));
         const top = list.scrollTop;
