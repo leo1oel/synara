@@ -1,4 +1,5 @@
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, it, vi } from "@effect/vitest";
+import { onTestFinished } from "vitest";
 
 import {
   configHasTomlTableHeader,
@@ -277,10 +278,18 @@ describe("connector injection", () => {
     });
   });
 
-  it("keeps Lattice's Claude on its own MCP server unless the user opts in", () => {
+  it("keeps Lattice's Claude on its own MCP server unless the user opts in", async () => {
+    // The server name is fixed at import, so the Lattice name needs its own module graph.
+    vi.stubEnv("AGENT_HOST_PROFILE", "lattice");
+    vi.resetModules();
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    });
+    const lattice = await import("./mcpInjection.ts");
     const hostOnly = {
       mcpServers: {
-        synara: {
+        lattice: {
           type: "http" as const,
           url: connection.url,
           headers: { Authorization: authorization },
@@ -289,7 +298,7 @@ describe("connector injection", () => {
       strictMcpConfig: true as const,
     };
     assert.deepEqual(
-      resolveClaudeMcpLaunchOptions({
+      lattice.resolveClaudeMcpLaunchOptions({
         connection: withConnectors,
         hostProfileId: "lattice",
         loadUserMcpServers: false,
@@ -299,16 +308,16 @@ describe("connector injection", () => {
     // Opting in restores the previous launch: connectors plus the user's own
     // MCP config, which Claude Code loads when strictMcpConfig is absent.
     assert.deepEqual(
-      resolveClaudeMcpLaunchOptions({
+      lattice.resolveClaudeMcpLaunchOptions({
         connection: withConnectors,
         hostProfileId: "lattice",
         loadUserMcpServers: true,
       }),
-      { mcpServers: buildClaudeMcpServers(withConnectors) },
+      { mcpServers: lattice.buildClaudeMcpServers(withConnectors) },
     );
     // Strict also applies when no gateway is attached, so no user MCP loads.
     assert.deepEqual(
-      resolveClaudeMcpLaunchOptions({
+      lattice.resolveClaudeMcpLaunchOptions({
         connection: undefined,
         hostProfileId: "lattice",
         loadUserMcpServers: false,
