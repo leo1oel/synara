@@ -3,13 +3,13 @@
 # closes. Delete them then instead of letting them push main's archives out of
 # the repository's 10 GB cache quota (.github/CI.md, "December 11 cache audit").
 #
-# pull_request_target gives fork pull requests a token that can delete caches.
-# This job never checks out or runs pull request code: it only passes the
-# event's pull request number to the GitHub API.
+# GitHub blocks pull_request_target on public repositories by default, so this
+# uses pull_request. A fork's pull request gets a read-only token there and is
+# skipped; its caches are left to GitHub's eviction.
 name: PR cache cleanup
 
 on:
-  pull_request_target:
+  pull_request:
     types:
       - closed
 
@@ -23,6 +23,7 @@ concurrency:
 jobs:
   cleanup:
     name: Delete the closed pull request's caches
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
