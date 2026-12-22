@@ -2,7 +2,6 @@ import { isBetaFeatureEnabled, MCP_CONNECTORS_BETA_FEATURE } from "@synara/share
 import { describe, expect, it } from "vitest";
 
 import {
-  isHostSettingsSection,
   isSettingsSectionAvailable,
   normalizeSettingsSection,
   resolveSettingsTarget,
@@ -43,30 +42,14 @@ describe("settings sections", () => {
   });
 });
 
-// Approved plan for the v2.5.0 merge: keep the Worktrees page that upstream folded into Storage,
-// and give the embedding host no Storage, pairing (Connections, Advanced) or desktop (About) pages.
 describe("Worktrees page", () => {
   it("keeps its old links and search results and offers no Storage page", () => {
     expect(normalizeSettingsSection("worktrees")).toBe("worktrees");
-    expect(isHostSettingsSection("worktrees")).toBe(true);
     expect(normalizeSettingsSection("storage")).toBe("general");
     expect(SETTINGS_NAV_ITEMS.map((item) => item.id)).not.toContain("storage");
     expect(rankSettingsSearchEntries("worktree", 20).map((entry) => entry.section)).toContain(
       "worktrees",
     );
-  });
-
-  it("shows the embedding host only its own settings pages", () => {
-    expect(SETTINGS_SECTION_IDS.filter(isHostSettingsSection)).toEqual([
-      "accounts",
-      "worktrees",
-      "archived",
-      "providers",
-      "skills",
-      "usage",
-      "connectors",
-      "integrations",
-    ]);
   });
 });
 

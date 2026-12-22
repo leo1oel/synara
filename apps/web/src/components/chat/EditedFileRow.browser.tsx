@@ -255,7 +255,6 @@ describe("EditedFileRow", () => {
     }
   });
 
-  // Review of the v2.5.0 merge: without hover, Open and the options menu must stay visible and tappable.
   it("keeps Open and the options menu visible beside the stat and tappable on a touch screen", async () => {
     const protocol = cdp() as {
       send(

@@ -2029,7 +2029,6 @@ function makeEmptyShellSnapshot(snapshotSequence: number) {
   };
 }
 
-// Review of the v2.5.0 merge: reconnecting, to the same server or a restored one, keeps a waiting approval answerable.
 describe("pending approval across a reconnect", () => {
   const threadId = ThreadId.makeUnsafe("thread-1");
   const projectId = ProjectId.makeUnsafe("project-1");
@@ -2226,7 +2225,6 @@ describe("deletion tombstone retirement", () => {
     expect(hasThreadDetailResumeCursor(deletedThreadId)).toBe(false);
   });
 
-  // Review of the v2.5.0 merge: a restored journal at an equal or higher sequence must not stay filtered by the old server's tombstones.
   it.each([4, 5, 6])(
     "discards old tombstones when a new server's first snapshot is at sequence %i",
     (restoredSequence) => {

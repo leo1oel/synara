@@ -27,6 +27,7 @@ export type EffectRpcReadResult =
 export function readEffectRpcClientMessage(
   client: EffectRpcWebSocketClient,
   data: string,
+  serverInstanceId = "browser-test-server",
 ): EffectRpcReadResult {
   let message: unknown;
   try {
@@ -56,7 +57,7 @@ export function readEffectRpcClientMessage(
         protocolEpoch: WS_PROTOCOL_EPOCH,
         negotiatedRevision: WS_PROTOCOL_MAX_REVISION,
         serverBuild: "browser-test",
-        serverInstanceId: "browser-test-server",
+        serverInstanceId,
         capabilities: [...WS_SERVER_CAPABILITIES],
       });
       return { kind: "handled" };

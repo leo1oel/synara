@@ -167,7 +167,6 @@ describe("MessagesTimeline changed files", () => {
     }
   });
 
-  // Approved plan for the v2.5.0 merge: the new card must work in Lattice's narrow side panel.
   it("fits three rows and the header actions inside a narrow side panel", async () => {
     const longPath = "apps/web/src/components/settings/providers/LatticeProvidersSettingsPanel.tsx";
     const host = createTimelineHost(360);
