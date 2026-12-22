@@ -32,19 +32,20 @@ const GROWING_PAGE = `<div id="box" style="height:200px;background:var(--series-
   addEventListener("load", () => parent.postMessage({ probe: "visual-ready" }, "*"));
 </script>`;
 
-const baseEntries: TimelineEntry[] = [
-  {
-    id: "entry-reply",
-    kind: "message",
+const reply = (text: string): TimelineEntry => ({
+  id: "entry-reply",
+  kind: "message",
+  createdAt: NOW,
+  message: {
+    id: MessageId.makeUnsafe("reply"),
+    role: "assistant",
+    text,
     createdAt: NOW,
-    message: {
-      id: MessageId.makeUnsafe("reply"),
-      role: "assistant",
-      text: "Measured every package.\n\n".repeat(40),
-      createdAt: NOW,
-      streaming: false,
-    },
+    streaming: false,
   },
+});
+const baseEntries: TimelineEntry[] = [
+  reply("Measured every package.\n\n".repeat(40)),
   {
     id: "entry-visual",
     kind: "work",
@@ -82,7 +83,7 @@ function Transcript({ turn = { timelineEntries: baseEntries } }: { turn?: TurnSt
       data-follow={scroll.isUserScrollDetached ? "detached" : "following"}
     >
       <MessagesTimeline
-        hasMessages
+        hasMessages={turn.timelineEntries.length > 0}
         isWorking={working}
         activeTurnInProgress={working}
         activeTurnStartedAt={turn.activeTurnStartedAt ?? null}
@@ -135,11 +136,13 @@ async function mountTranscript() {
   };
   window.addEventListener("message", onReady);
   const client = new QueryClient();
-  const screen = await render(
+  const view = (timelineEntries: TimelineEntry[]) => (
     <QueryClientProvider client={client}>
-      <Transcript />
-    </QueryClientProvider>,
+      <Transcript turn={{ timelineEntries }} />
+    </QueryClientProvider>
   );
+  const screen = await render(view(baseEntries));
+  const show = (timelineEntries: TimelineEntry[]) => screen.rerender(view(timelineEntries));
   cleanup = async () => {
     window.removeEventListener("message", onReady);
     await screen.unmount();
@@ -157,7 +160,7 @@ async function mountTranscript() {
       requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 50))),
     );
   };
-  return { list, frame, distanceFromEnd, grow, followState };
+  return { list, frame, distanceFromEnd, grow, show, followState };
 }
 
 const followState = () =>
@@ -217,6 +220,29 @@ it.each(["at the end", "during growth"] as const)(
     }
   },
 );
+
+it("follows a transcript that is cleared and refilled while a press holds the old list at the same offset", async () => {
+  const { list, distanceFromEnd, show } = await mountTranscript();
+  await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
+  await userEvent.wheel(list, { delta: { y: -20_000 } });
+  await expect.poll(() => list.scrollTop).toBe(0);
+  await expect.poll(followState).toBe("detached");
+  list.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 1 }));
+
+  const container = () => document.querySelector<HTMLElement>("[data-chat-scroll-container]");
+  await show([]);
+  await expect.poll(container).toBeNull();
+  await show([reply("Measured every package.")]);
+  const refilled = container()!;
+  expect(refilled.scrollTop).toBe(0);
+  await expect.poll(followState).toBe("following");
+
+  await show([reply("Measured every package.\n\n".repeat(40))]);
+  await expect.poll(() => refilled.scrollTop).toBeGreaterThan(0);
+  await expect
+    .poll(() => refilled.scrollHeight - refilled.clientHeight - refilled.scrollTop)
+    .toBeLessThanOrEqual(1);
+});
 
 it.each(["scroll", "drag back", "selection", "cancel", "button"] as const)(
   "preserves detachment during growth after a press with %s",

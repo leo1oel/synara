@@ -94,8 +94,16 @@ export function useChatTranscriptScroll({
     },
     [detachedStore],
   );
-  // The list's own end-scroll reports the end after the gesture that detached: only a moved viewport or the gesture's release may resume.
-  const detachedAtScrollTopRef = useRef<number | null>(null);
+  // The list's own end-scroll reports the end after the gesture that detached: only a moved viewport, the gesture's release or a new list may resume. Held weakly so a replaced list can be freed.
+  const detachedAtRef = useRef<{ container: WeakRef<HTMLElement>; scrollTop: number } | null>(null);
+  const isStillWhereDetached = useCallback((container: HTMLElement | null) => {
+    const detachedAt = detachedAtRef.current;
+    return (
+      container !== null &&
+      detachedAt?.container.deref() === container &&
+      detachedAt.scrollTop === container.scrollTop
+    );
+  }, []);
   const pressPointerIdRef = useRef<number | null>(null);
   const pendingScrollGestureRef = useRef<{
     container: HTMLElement;
@@ -152,7 +160,9 @@ export function useChatTranscriptScroll({
     tailAnchorScrollInFlightRef.current = false;
     const container = getScrollContainer(legendListRef);
     const detached = container !== null && container.scrollHeight > container.clientHeight + 1;
-    detachedAtScrollTopRef.current = detached ? container.scrollTop : null;
+    detachedAtRef.current = detached
+      ? { container: new WeakRef(container), scrollTop: container.scrollTop }
+      : null;
     if (detached !== isUserScrollDetachedRef.current) {
       setTranscriptScrollDetached(detached);
     }
@@ -198,13 +208,7 @@ export function useChatTranscriptScroll({
           return;
         pendingScrollGestureRef.current = null;
       }
-      if (
-        isAtEnd &&
-        container &&
-        isUserScrollDetachedRef.current &&
-        detachedAtScrollTopRef.current === container.scrollTop
-      )
-        return;
+      if (isAtEnd && isUserScrollDetachedRef.current && isStillWhereDetached(container)) return;
       if (!isAtEnd && !isUserScrollDetachedRef.current) {
         if (
           hasStreamingAssistantText &&
@@ -269,7 +273,13 @@ export function useChatTranscriptScroll({
       }
       isAtEndRef.current = atEnd;
     },
-    [legendListRef, hasStreamingAssistantText, scrollToEnd, setTranscriptScrollDetached],
+    [
+      legendListRef,
+      hasStreamingAssistantText,
+      scrollToEnd,
+      setTranscriptScrollDetached,
+      isStillWhereDetached,
+    ],
   );
   const cancelPendingInteractionAnchorAdjustment = useCallback(() => {
     const pendingFrame = pendingInteractionAnchorFrameRef.current;
@@ -340,7 +350,7 @@ export function useChatTranscriptScroll({
     [legendListRef, ownerWindow, clearTranscriptAutoFollow],
   );
   const releaseTranscriptScrollGesture = useCallback(() => {
-    detachedAtScrollTopRef.current = null;
+    detachedAtRef.current = null;
     const state = legendListRef.current?.getState();
     if (state) onIsAtEndChange(state.isAtEnd);
   }, [legendListRef, onIsAtEndChange]);
@@ -392,9 +402,8 @@ export function useChatTranscriptScroll({
   const onMessagesScrollBase = useCallback(() => {
     const press = pendingPressRef.current;
     if (press && press.container.scrollTop !== press.scrollTop) pendingPressRef.current = null;
-    if (getScrollContainer(legendListRef)?.scrollTop !== detachedAtScrollTopRef.current)
-      detachedAtScrollTopRef.current = null;
-  }, [legendListRef]);
+    if (!isStillWhereDetached(getScrollContainer(legendListRef))) detachedAtRef.current = null;
+  }, [legendListRef, isStillWhereDetached]);
   // A gesture starting over a viewport above the end is reading and must not snap back; layout can move a follower without a gesture.
   const isFollowingFromViewport = useCallback(
     (container: HTMLElement) =>
