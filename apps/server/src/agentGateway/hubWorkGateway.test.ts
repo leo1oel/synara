@@ -1,4 +1,4 @@
-import { assert, it } from "@effect/vitest";
+import { assert, describe, it } from "@effect/vitest";
 import {
   MessageId,
   ProjectId,
@@ -8,7 +8,7 @@ import {
   type RuntimeMode,
   type SynaraCreateThreadsInput,
 } from "@synara/contracts";
-import { Deferred, Effect, Layer, Option } from "effect";
+import { Deferred, Effect, Layer, Option, type Scope } from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import {
@@ -25,11 +25,16 @@ import { makeHubWorkGateway } from "./hubWorkGateway";
 import { mcpToolResultError, mcpToolResultJson } from "./protocol";
 import type { ToolContext } from "./toolRuntime";
 
-const tests = it.layer(
-  Layer.mergeAll(HubWorkRepositoryLive, ProjectAgentRepositoryLive).pipe(
-    Layer.provideMerge(SqlitePersistenceMemory),
-  ),
+const persistence = Layer.mergeAll(HubWorkRepositoryLive, ProjectAgentRepositoryLive).pipe(
+  Layer.provideMerge(SqlitePersistenceMemory),
 );
+// The gateway's tick starts queued work for every Hub in the database, so tests cannot share one.
+const isolatedIt = {
+  effect: <E>(
+    name: string,
+    test: () => Effect.Effect<void, E, Layer.Success<typeof persistence> | Scope.Scope>,
+  ) => it.effect(name, () => test().pipe(Effect.scoped, Effect.provide(persistence))),
+};
 const now = "2026-10-02T10:00:00.000Z";
 const turn = TurnId.makeUnsafe("human-turn");
 const toolText = (result: { readonly content: readonly { readonly type: string }[] }) =>
@@ -182,7 +187,7 @@ function harness(
           if (failCreation) return mcpToolResultError("Provider preflight failed");
           if (creationContext.kind !== "hub-work")
             throw new Error("Expected durable Hub authority");
-          if (options?.onCreateThreadStart && creationContext.callerThreadId === coordinator) {
+          if (options?.onCreateThreadStart) {
             yield* options.onCreateThreadStart();
           }
           yield* creationContext.recordWorker(ThreadId.makeUnsafe(`worker-${name}-${workerIndex}`));
@@ -233,7 +238,8 @@ function harness(
   });
 }
 
-tests("Hub work gateway integration", (it) => {
+describe("Hub work gateway integration", () => {
+  const it = isolatedIt;
   it.effect("pauses Mate work during an Alto lapse and lets ordinary Hubs continue", () =>
     Effect.gen(function* () {
       let pro = false;
@@ -327,11 +333,6 @@ tests("Hub work gateway integration", (it) => {
       assert.equal(asked.length, 1);
       const hub = yield* harness("owner-note-hub", { ownerNote: () => Effect.succeed("never") });
       assert.notMatch(toolText((yield* hub.gateway.submit(hub.input, hub.context))!), /"note"/);
-      for (const h of [mate, hub]) {
-        for (const record of yield* h.repository.list(h.projectId)) {
-          yield* h.gateway.service.cancel({ workItemId: record.id }, { kind: "user" });
-        }
-      }
     }),
   );
 

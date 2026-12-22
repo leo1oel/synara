@@ -1,5 +1,5 @@
-import { it } from "@effect/vitest";
-import { Effect, Layer, Option } from "effect";
+import { describe, it } from "@effect/vitest";
+import { Effect, Layer, Option, type Scope } from "effect";
 import { expect } from "vitest";
 import { ThreadId, type OrchestrationCommand } from "@synara/contracts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -16,9 +16,16 @@ import type { OrchestrationEngineShape } from "../orchestration/Services/Orchest
 
 const now = "2026-09-20T10:00:00.000Z";
 const settled = "2026-09-20T12:00:00.000Z";
-const layer = it.layer(
-  AgentGatewayOperationRepositoryLive.pipe(Layer.provideMerge(SqlitePersistenceMemory)),
+const persistence = AgentGatewayOperationRepositoryLive.pipe(
+  Layer.provideMerge(SqlitePersistenceMemory),
 );
+// Pending results and wakes are read database-wide, so tests cannot share one.
+const isolatedIt = {
+  effect: <E>(
+    name: string,
+    test: () => Effect.Effect<void, E, Layer.Success<typeof persistence> | Scope.Scope>,
+  ) => it.effect(name, () => test().pipe(Effect.scoped, Effect.provide(persistence))),
+};
 const reserve = (id: string, notify = true) =>
   Effect.gen(function* () {
     const repository = yield* AgentGatewayOperationRepository;
@@ -132,7 +139,8 @@ const wakeDependencies = (input: {
   };
 };
 
-layer("gateway completion outbox", (it) => {
+describe("gateway completion outbox", () => {
+  const it = isolatedIt;
   it.effect(
     "creates only opt-in routes, bound to the creator and initial message, idempotently",
     () =>
