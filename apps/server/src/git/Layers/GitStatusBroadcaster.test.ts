@@ -6,7 +6,7 @@ import type {
 import { Deferred, Effect, Fiber, Layer, Scope, Stream } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { GitHubCliError, type GitManagerServiceError } from "../Errors";
+import { GitCommandError, GitHubCliError, type GitManagerServiceError } from "../Errors";
 import { GitCore, type GitBranchContext, type GitCoreShape } from "../Services/GitCore";
 import { GitManager, type GitManagerShape } from "../Services/GitManager";
 import { GitStatusBroadcaster } from "../Services/GitStatusBroadcaster";
@@ -516,6 +516,131 @@ describe("GitStatusBroadcasterLive", () => {
         expect(after.branch).toBe("new");
         expect(after.aheadCount).toBe(3);
         expect(state.statusCalls).toBe(3 + count);
+      }),
+    );
+  });
+
+  it("commits an overlapping refresh when a newer refresh fails, and skips it when the newer refresh succeeds", async () => {
+    for (const newerSucceeds of [false, true]) {
+      const firstStarted = Effect.runSync(Deferred.make<void>());
+      const firstGate = Effect.runSync(Deferred.make<void>());
+      const firstStatus: GitStatusResult = { ...baseStatus, branch: "old", aheadCount: 0 };
+      const secondStatus: GitStatusResult = { ...baseStatus, branch: "new", aheadCount: 3 };
+      let statusCall = 0;
+      const state = makeState({
+        statusImpl: () => {
+          statusCall += 1;
+          if (statusCall === 1) return Effect.succeed(baseStatus);
+          if (statusCall === 2) {
+            return Deferred.succeed(firstStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(firstGate)),
+              Effect.as(firstStatus),
+            );
+          }
+          if (statusCall === 3) {
+            return newerSucceeds
+              ? Effect.succeed(secondStatus)
+              : Effect.fail(
+                  new GitCommandError({
+                    operation: "GitManager.status",
+                    command: "git status",
+                    cwd: "/repo",
+                    detail: "transient failure",
+                  }),
+                );
+          }
+          return Effect.succeed(newerSucceeds ? secondStatus : firstStatus);
+        },
+      });
+
+      await runBroadcasterTest(
+        state,
+        Effect.gen(function* () {
+          const broadcaster = yield* GitStatusBroadcaster;
+          const subscribed = yield* Deferred.make<void>();
+          const updated = yield* Deferred.make<GitStatusStreamEvent>();
+          yield* Stream.runForEach(broadcaster.streamStatus({ cwd: "/repo" }), (event) => {
+            if (event._tag === "snapshot") {
+              return Deferred.succeed(subscribed, undefined).pipe(Effect.ignore);
+            }
+            if (event._tag === "localUpdated") {
+              return Deferred.succeed(updated, event).pipe(Effect.ignore);
+            }
+            return Effect.void;
+          }).pipe(Effect.forkScoped);
+          yield* Deferred.await(subscribed);
+
+          const olderRefresh = yield* broadcaster.refreshStatus("/repo").pipe(Effect.forkScoped);
+          yield* Deferred.await(firstStarted);
+          const newerRefresh = yield* Effect.result(broadcaster.refreshStatus("/repo"));
+          expect(newerRefresh._tag).toBe(newerSucceeds ? "Success" : "Failure");
+
+          yield* Deferred.succeed(firstGate, undefined);
+          expect((yield* Fiber.join(olderRefresh)).branch).toBe("old");
+
+          const event = yield* Deferred.await(updated).pipe(Effect.timeoutOption("1 second"));
+          expect(
+            event._tag === "Some" &&
+              event.value._tag === "localUpdated" &&
+              event.value.local.branch,
+          ).toBe(newerSucceeds ? "new" : "old");
+          const after = yield* broadcaster.getStatus({ cwd: "/repo" });
+          expect(after.branch).toBe(newerSucceeds ? "new" : "old");
+          expect(after.aheadCount).toBe(newerSucceeds ? 3 : 0);
+        }),
+      );
+    }
+  });
+
+  it("commits an in-flight refresh after 256 other repositories refresh", async () => {
+    const started = Effect.runSync(Deferred.make<void>());
+    const gate = Effect.runSync(Deferred.make<void>());
+    const refreshedStatus: GitStatusResult = { ...baseStatus, branch: "refreshed", aheadCount: 2 };
+    let statusCall = 0;
+    const state = makeState({
+      statusImpl: () => {
+        statusCall += 1;
+        if (statusCall === 1) return Effect.succeed(baseStatus);
+        if (statusCall === 2) {
+          return Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Deferred.await(gate)),
+            Effect.as(refreshedStatus),
+          );
+        }
+        return Effect.succeed(baseStatus);
+      },
+    });
+
+    await runBroadcasterTest(
+      state,
+      Effect.gen(function* () {
+        const broadcaster = yield* GitStatusBroadcaster;
+        const subscribed = yield* Deferred.make<void>();
+        const updated = yield* Deferred.make<GitStatusStreamEvent>();
+        yield* Stream.runForEach(broadcaster.streamStatus({ cwd: "/repo" }), (event) => {
+          if (event._tag === "snapshot") {
+            return Deferred.succeed(subscribed, undefined).pipe(Effect.ignore);
+          }
+          if (event._tag === "localUpdated") {
+            return Deferred.succeed(updated, event).pipe(Effect.ignore);
+          }
+          return Effect.void;
+        }).pipe(Effect.forkScoped);
+        yield* Deferred.await(subscribed);
+
+        const refresh = yield* broadcaster.refreshStatus("/repo").pipe(Effect.forkScoped);
+        yield* Deferred.await(started);
+        for (let index = 0; index < 256; index += 1) {
+          yield* broadcaster.refreshStatus(`/other-${index}`);
+        }
+
+        yield* Deferred.succeed(gate, undefined);
+        expect((yield* Fiber.join(refresh)).branch).toBe("refreshed");
+
+        const event = yield* Deferred.await(updated).pipe(Effect.timeoutOption("1 second"));
+        expect(
+          event._tag === "Some" && event.value._tag === "localUpdated" && event.value.local.branch,
+        ).toBe("refreshed");
       }),
     );
   });

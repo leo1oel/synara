@@ -2,7 +2,7 @@ import "../../index.css";
 
 import type { EditorId, NativeApi } from "@synara/contracts";
 import type { PropsWithChildren } from "react";
-import { page, userEvent } from "vitest/browser";
+import { cdp, page, userEvent } from "vitest/browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
@@ -83,9 +83,7 @@ function editedFileRow(props: {
         workspaceRoot={props.workspaceRoot}
         keybindings={[]}
         availableEditors={AVAILABLE_EDITORS}
-        resolvedTheme="light"
         fontSize={13}
-        withFirstReset
         onReview={props.onReview ?? vi.fn()}
       />
     </TestProviders>
@@ -254,6 +252,46 @@ describe("EditedFileRow", () => {
     } finally {
       await screen.unmount();
       host.remove();
+    }
+  });
+
+  it("keeps Open and the options menu visible beside the stat and tappable on a touch screen", async () => {
+    const protocol = cdp() as {
+      send(
+        method: "Emulation.setTouchEmulationEnabled",
+        params: { enabled: boolean; maxTouchPoints?: number },
+      ): Promise<void>;
+    };
+    await protocol.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+    const openInEditor = mockOpenInEditor();
+    const screen = await render(
+      editedFileRow({ openFile: () => true, workspaceRoot: WORKSPACE_ROOT }),
+    );
+    try {
+      expect(window.matchMedia("(pointer: coarse)").matches).toBe(true);
+      const openButton = page.getByRole("button", { name: "Open", exact: true }).element();
+      const stat = screen.container.querySelector<HTMLElement>("[data-edited-file-stat='true']")!;
+      const actions = stat.parentElement!.lastElementChild as HTMLElement;
+      expect(actions.contains(openButton)).toBe(true);
+
+      await expect.poll(() => getComputedStyle(actions).opacity).toBe("1");
+      expect(getComputedStyle(actions).pointerEvents).not.toBe("none");
+      expect(openButton.getBoundingClientRect().left).toBeGreaterThanOrEqual(
+        stat.getBoundingClientRect().right,
+      );
+
+      await page.getByRole("button", { name: "Open", exact: true }).click();
+      expect(openInEditor).toHaveBeenCalledExactlyOnceWith(
+        "/workspace/synara/apps/web/src/components/chat/EditedFileRow.tsx",
+        "cursor",
+      );
+      await page.getByRole("button", { name: `Open ${FILE_PATH} options`, exact: true }).click();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Copy relative path" }))
+        .toBeInTheDocument();
+    } finally {
+      await protocol.send("Emulation.setTouchEmulationEnabled", { enabled: false });
+      await screen.unmount();
     }
   });
 });

@@ -237,6 +237,7 @@ import { isGroupContainerProject } from "../lib/groupProjects";
 import { appendComposerPromptText } from "../lib/chatReferences";
 import { deleteActiveThreadFromClient } from "../lib/activeThreadDelete";
 import { isForeignEmbeddedThread } from "../lib/embedThreadScope";
+import { resolveEmbeddedProjectModelPreference } from "../lib/embeddedModelDefaults";
 import { getLiveLatticeHostContext, setLiveLatticeHostContext } from "../lib/latticeHostContext";
 import { createPastedTextDraft } from "../lib/composerPastedText";
 import {
@@ -364,7 +365,6 @@ import {
   resolveComposerHighlightedItemId,
   resolveEnvironmentPanelPreferenceUpdate,
   resolveEnvironmentPanelVisible,
-  resolveEmbeddedProjectModelPreference,
   resolveGitRepoUiState,
   resolveMateFollowUpMode,
   resolveSettledThreadBranchMismatch,
@@ -575,7 +575,10 @@ import { createThreadFindHighlightStore, type ThreadFindMatch } from "./chat/thr
 import { useChatAutomationCreation } from "./chat/useChatAutomationCreation";
 import { useChatAutomationSetup } from "./chat/useChatAutomationSetup";
 import { useChatComposerCommands } from "./chat/useChatComposerCommands";
-import { useChatComposerDraft } from "./chat/useChatComposerDraft";
+import {
+  type ChatComposerDraftController,
+  useChatComposerDraft,
+} from "./chat/useChatComposerDraft";
 import { useChatComposerEditing } from "./chat/useChatComposerEditing";
 import { useChatKeyboardShortcuts } from "./chat/useChatKeyboardShortcuts";
 import { useComposerEffortCycle } from "./chat/useComposerEffortCycle";
@@ -828,6 +831,139 @@ function useChatThreadActions(
     await handleNewThread(projectId, { entryPoint: "chat" });
   }, [projectId, handleNewThread, t]);
   return { deletePlaceholderTerminalThread, handleClearConversation, handleNewThread };
+}
+
+// Outside ChatView because its callbacks share one render scope, which would keep replaced transcripts alive.
+function useEmbedChatActions({
+  projectId,
+  activeThreadId,
+  isEmbed,
+  handleNewThread,
+  t,
+}: {
+  projectId: ProjectId | null;
+  activeThreadId: ThreadId | null;
+  isEmbed: boolean;
+  handleNewThread: ReturnType<typeof useHandleNewThread>["handleNewThread"];
+  t: ReturnType<typeof useTranslation>["t"];
+}) {
+  const clearTemporaryThread = useTemporaryThreadStore((store) => store.clearTemporaryThread);
+  const onNewEmbedChat = useCallback(() => {
+    if (!projectId) return;
+    void handleNewThread(
+      projectId,
+      { fresh: true },
+      {
+        search: (previous) => stripDiffSearchParams(previous),
+      },
+    );
+  }, [projectId, handleNewThread]);
+  const removeThreadFromSplitViews = useSplitViewStore((store) => store.removeThreadFromSplitViews);
+  const onDeleteEmbedChat = useCallback(
+    async (targetThreadId: ThreadId, targetThreadTitle: string) => {
+      if (!isEmbed) return;
+      const api = readNativeApi();
+      if (!api) return;
+      const confirmed = await api.dialogs.confirm(
+        [
+          t("automation:delete", { value0: targetThreadTitle }),
+          t("lattice:thisPermanentlyClearsThisConversationHistory"),
+          t("chat:checkpoint_revertConfirmWarning"),
+        ].join("\n"),
+      );
+      if (!confirmed) return;
+      try {
+        await deleteActiveThreadFromClient({
+          threadId: targetThreadId,
+          onDeleted: ({ thread }) => {
+            const draftStore = useComposerDraftStore.getState();
+            draftStore.clearDraftThread(thread.id);
+            draftStore.clearProjectDraftThreadById(thread.projectId, thread.id);
+            useTerminalStateStore.getState().clearTerminalState(thread.id);
+            removeThreadFromSplitViews(thread.id);
+            clearTemporaryThread(thread.id);
+            if (thread.id === activeThreadId) onNewEmbedChat();
+          },
+          removeWorktree: (worktree) => api.git.removeWorktree(worktree),
+          unknownWorktreeErrorMessage: t("common:unknownError"),
+        });
+      } catch (error) {
+        toastManager.add({
+          type: "error",
+          title: t("settings:archived_couldNotDelete"),
+          description:
+            error instanceof Error ? error.message : t("lattice:theConversationCouldNotBeDeleted"),
+        });
+      }
+    },
+    [activeThreadId, clearTemporaryThread, t, isEmbed, onNewEmbedChat, removeThreadFromSplitViews],
+  );
+  return { onNewEmbedChat, onDeleteEmbedChat };
+}
+
+// V8 shares a render scope across callbacks. Keeping focus callbacks here prevents them from chaining old ChatView transcripts.
+function useComposerFocus(
+  composerEditorRef: ChatComposerDraftController["composerEditorRef"],
+  isComposerEditorDisabled: boolean,
+) {
+  const pendingComposerFocusRef = useRef(false);
+  const resolveComposerFocusTarget = useCallback(() => {
+    const focused = document.activeElement;
+    if (
+      focused instanceof HTMLElement &&
+      focused.closest('[role="menu"], [role="listbox"], [role="dialog"], [aria-expanded="true"]')
+    ) {
+      return "owned-elsewhere" as const;
+    }
+    // Never ask the renderer to focus while another app owns the desktop; on macOS that can activate Synara and switch Spaces.
+    const editor = composerEditorRef.current;
+    if (
+      !editor ||
+      !canApplyComposerFocus({
+        windowHasFocus: document.hasFocus(),
+        editorAvailable: true,
+        editorDisabled: isComposerEditorDisabled,
+      })
+    ) {
+      return null;
+    }
+    return editor;
+  }, [composerEditorRef, isComposerEditorDisabled]);
+  const focusComposer = useCallback(() => {
+    const target = resolveComposerFocusTarget();
+    if (target === "owned-elsewhere") {
+      pendingComposerFocusRef.current = false;
+      return;
+    }
+    if (!target) {
+      pendingComposerFocusRef.current = true;
+      return;
+    }
+    pendingComposerFocusRef.current = false;
+    target.focusAtEnd();
+  }, [pendingComposerFocusRef, resolveComposerFocusTarget]);
+  const toggleComposerFocus = useCallback(() => {
+    const editor = composerEditorRef.current;
+    if (editor?.isFocused()) {
+      pendingComposerFocusRef.current = false;
+      editor.blur();
+      return;
+    }
+    focusComposer();
+  }, [composerEditorRef, pendingComposerFocusRef, focusComposer]);
+  const scheduleComposerFocus = useCallback(() => {
+    pendingComposerFocusRef.current = true;
+    window.requestAnimationFrame(() => {
+      focusComposer();
+    });
+  }, [pendingComposerFocusRef, focusComposer]);
+  return {
+    pendingComposerFocusRef,
+    resolveComposerFocusTarget,
+    focusComposer,
+    toggleComposerFocus,
+    scheduleComposerFocus,
+  };
 }
 
 export default function ChatView({
@@ -1146,7 +1282,6 @@ export default function ChatView({
     },
     [commitAndPushTriggerRef],
   );
-  const pendingComposerFocusRef = useRef(false);
 
   const composerFormHeightRef = useRef(0);
 
@@ -3253,56 +3388,13 @@ export default function ChatView({
     onError: setComposerImagePreparationError,
   });
 
-  const resolveComposerFocusTarget = useCallback(() => {
-    const focused = document.activeElement;
-    if (
-      focused instanceof HTMLElement &&
-      focused.closest('[role="menu"], [role="listbox"], [role="dialog"], [aria-expanded="true"]')
-    ) {
-      return "owned-elsewhere" as const;
-    }
-    // Never ask the renderer to focus while another app owns the desktop; on macOS that can activate Synara and switch Spaces.
-    const editor = composerEditorRef.current;
-    if (
-      !editor ||
-      !canApplyComposerFocus({
-        windowHasFocus: document.hasFocus(),
-        editorAvailable: true,
-        editorDisabled: isComposerEditorDisabled,
-      })
-    ) {
-      return null;
-    }
-    return editor;
-  }, [composerEditorRef, isComposerEditorDisabled]);
-  const focusComposer = useCallback(() => {
-    const target = resolveComposerFocusTarget();
-    if (target === "owned-elsewhere") {
-      pendingComposerFocusRef.current = false;
-      return;
-    }
-    if (!target) {
-      pendingComposerFocusRef.current = true;
-      return;
-    }
-    pendingComposerFocusRef.current = false;
-    target.focusAtEnd();
-  }, [pendingComposerFocusRef, resolveComposerFocusTarget]);
-  const toggleComposerFocus = useCallback(() => {
-    const editor = composerEditorRef.current;
-    if (editor?.isFocused()) {
-      pendingComposerFocusRef.current = false;
-      editor.blur();
-      return;
-    }
-    focusComposer();
-  }, [composerEditorRef, pendingComposerFocusRef, focusComposer]);
-  const scheduleComposerFocus = useCallback(() => {
-    pendingComposerFocusRef.current = true;
-    window.requestAnimationFrame(() => {
-      focusComposer();
-    });
-  }, [pendingComposerFocusRef, focusComposer]);
+  const {
+    pendingComposerFocusRef,
+    resolveComposerFocusTarget,
+    focusComposer,
+    toggleComposerFocus,
+    scheduleComposerFocus,
+  } = useComposerFocus(composerEditorRef, isComposerEditorDisabled);
   const { change: handleComputerControlModeChange, sequence: computerControlChangeSequence } =
     useComputerControlModeChange({
       threadId,
@@ -6016,63 +6108,13 @@ export default function ChatView({
       search: (previous) => ({ ...stripDiffSearchParams(previous), view: "editor" }),
     });
   }, [activeProjectIdForNewChat, handleNewThread]);
-  const onNewEmbedChat = useCallback(() => {
-    if (!activeProjectIdForNewChat) return;
-    void handleNewThread(
-      activeProjectIdForNewChat,
-      { fresh: true },
-      {
-        search: (previous) => stripDiffSearchParams(previous),
-      },
-    );
-  }, [activeProjectIdForNewChat, handleNewThread]);
-  const removeThreadFromSplitViews = useSplitViewStore((store) => store.removeThreadFromSplitViews);
-  const onDeleteEmbedChat = useCallback(
-    async (targetThreadId: ThreadId, targetThreadTitle: string) => {
-      if (!isEmbed) return;
-      const api = readNativeApi();
-      if (!api) return;
-      const confirmed = await api.dialogs.confirm(
-        [
-          t("automation:delete", { value0: targetThreadTitle }),
-          t("lattice:thisPermanentlyClearsThisConversationHistory"),
-          t("chat:checkpoint_revertConfirmWarning"),
-        ].join("\n"),
-      );
-      if (!confirmed) return;
-      try {
-        await deleteActiveThreadFromClient({
-          threadId: targetThreadId,
-          onDeleted: ({ thread }) => {
-            const draftStore = useComposerDraftStore.getState();
-            draftStore.clearDraftThread(thread.id);
-            draftStore.clearProjectDraftThreadById(thread.projectId, thread.id);
-            useTerminalStateStore.getState().clearTerminalState(thread.id);
-            removeThreadFromSplitViews(thread.id);
-            clearTemporaryThread(thread.id);
-            if (thread.id === activeThread?.id) onNewEmbedChat();
-          },
-          removeWorktree: (worktree) => api.git.removeWorktree(worktree),
-          unknownWorktreeErrorMessage: t("common:unknownError"),
-        });
-      } catch (error) {
-        toastManager.add({
-          type: "error",
-          title: t("settings:archived_couldNotDelete"),
-          description:
-            error instanceof Error ? error.message : t("lattice:theConversationCouldNotBeDeleted"),
-        });
-      }
-    },
-    [
-      activeThread?.id,
-      clearTemporaryThread,
-      t,
-      isEmbed,
-      onNewEmbedChat,
-      removeThreadFromSplitViews,
-    ],
-  );
+  const { onNewEmbedChat, onDeleteEmbedChat } = useEmbedChatActions({
+    projectId: activeProjectIdForNewChat,
+    activeThreadId: activeThread?.id ?? null,
+    isEmbed,
+    handleNewThread,
+    t,
+  });
   const onOpenEditorChat = useCallback(
     (nextThreadId: ThreadId) => {
       storeOpenChatThreadPage(nextThreadId);
@@ -6264,6 +6306,10 @@ export default function ChatView({
     [activeProject?.defaultModelSelection, newChatDefault],
   );
 
+  const toggleComposerExtras = useStableCallback(() => {
+    setIsComposerExtrasPanelOpen((open) => !open);
+    scheduleComposerFocus();
+  });
   const handlePromptChange = useStableCallback(onPromptChange);
   const handleComposerCommandKey = useStableCallback(onComposerCommandKey);
   const handleComposerPaste = useStableCallback(onComposerPaste);
@@ -6412,10 +6458,7 @@ export default function ChatView({
     <ComposerExtrasTrigger
       open={isComposerExtrasPanelOpen}
       panelId={COMPOSER_EXTRAS_PANEL_ID}
-      onToggle={() => {
-        setIsComposerExtrasPanelOpen((open) => !open);
-        scheduleComposerFocus();
-      }}
+      onToggle={toggleComposerExtras}
     />
   );
   const composerContextMeter =

@@ -439,6 +439,7 @@ function makeHarnessLayer(
   threads: ReadonlyArray<OrchestrationThreadShell>,
   automationDefinitions: ReadonlyArray<AutomationDefinition> = [],
   options: {
+    readonly gatewayLive?: typeof AgentGatewayLive;
     readonly remoteEnvironment?: boolean;
     readonly remoteConnections?: HostConnectionRegistry;
     readonly threadPrincipal?: "unmanaged" | "group-member" | "worker" | "coordinator";
@@ -1474,7 +1475,7 @@ function makeHarnessLayer(
     options.projectionTurns ?? (mockProjectionTurns as unknown as ProjectionTurnRepositoryShape),
   );
 
-  const gatewayLayer = AgentGatewayLive.pipe(
+  const gatewayLayer = (options.gatewayLive ?? AgentGatewayLive).pipe(
     Layer.provide(
       options.remoteEnvironment
         ? Layer.succeed(ServerEnvironment, {
@@ -7033,42 +7034,87 @@ describe("AgentGateway", () => {
     }).pipe(Effect.provide(gatewayLayer));
   });
 
-  it.effect("keeps Lattice goal and automation writes inside the caller project", () => {
-    // Synara intentionally supports cross-project coordination. This case is
-    // also run explicitly under AGENT_HOST_PROFILE=lattice so the production
-    // Lattice aliases and shared drive-thread guard execute end to end.
-    if (ACTIVE_AGENT_HOST_PROFILE.id !== "lattice") return Effect.void;
+  it.effect(
+    "keeps Lattice goal and automation writes inside the caller project and permission",
+    () =>
+      Effect.gen(function* () {
+        vi.stubEnv("AGENT_HOST_PROFILE", "lattice");
+        vi.resetModules();
+        const lattice = yield* Effect.promise(() => import("./AgentGateway.ts"));
+        const { gatewayLayer, makeHarness } = makeHarnessLayer(
+          [
+            ...baseThreads,
+            makeThreadShell("thread-other-project", {
+              projectId: ProjectId.makeUnsafe("project-other"),
+            }),
+            makeThreadShell("thread-full-access", { runtimeMode: "full-access" }),
+          ],
+          [],
+          { gatewayLive: lattice.AgentGatewayLive },
+        );
+        yield* Effect.gen(function* () {
+          const harness = yield* makeHarness;
+          const setGoal = (threadId: string) =>
+            harness.callTool({
+              token: "token-parent",
+              name: "set_task_goal",
+              args: { threadId, goal: "Finish the related work section" },
+            });
 
-    const otherProjectId = ProjectId.makeUnsafe("project-other");
-    const { gatewayLayer, makeHarness } = makeHarnessLayer([
-      ...baseThreads,
-      makeThreadShell("thread-other-project", { projectId: otherProjectId }),
-    ]);
-    return Effect.gen(function* () {
-      const harness = yield* makeHarness;
-      const goal = yield* harness.callTool({
-        token: "token-parent",
-        name: "set_task_goal",
-        args: { threadId: "thread-other-project", goal: "Mutate another project" },
-      });
-      const automation = yield* harness.callTool({
-        token: "token-parent",
-        name: "create_automation",
-        args: {
-          name: "Cross-project monitor",
-          prompt: "Drive the other project.",
-          targetThreadId: "thread-other-project",
-        },
-      });
+          const otherProject = yield* setGoal("thread-other-project");
+          assert.isTrue(isToolError(otherProject.result));
+          assert.include(toolErrorText(otherProject.result), "different Lattice project");
+          const higherPermission = yield* setGoal("thread-full-access");
+          assert.isTrue(isToolError(higherPermission.result));
+          assert.include(toolErrorText(higherPermission.result), "higher-privileged threads");
 
-      assert.isTrue(isToolError(goal.result));
-      assert.include(toolErrorText(goal.result), "different Lattice project");
-      assert.isTrue(isToolError(automation.result));
-      assert.include(toolErrorText(automation.result), "different Lattice project");
-      assert.equal(harness.dispatched.length, 0);
-      assert.equal(harness.automationCreates.length, 0);
-    }).pipe(Effect.provide(gatewayLayer));
-  });
+          const calls = [
+            {
+              name: "create_task",
+              args: { requestId: "escalate", prompt: "Escalate.", runtimeMode: "full-access" },
+            },
+            {
+              name: "create_automation",
+              args: {
+                name: "Cross-project monitor",
+                prompt: "Drive the other project.",
+                targetThreadId: "thread-other-project",
+              },
+            },
+          ];
+          for (const { name, args } of calls) {
+            const response = yield* harness.postRaw({
+              authorizationHeader: "Bearer token-parent",
+              body: {
+                jsonrpc: "2.0",
+                id: 1,
+                method: "tools/call",
+                params: { name, arguments: args },
+              },
+            });
+            assert.nestedPropertyVal(response.body, "error.message", `Unknown tool "${name}".`);
+          }
+          assert.equal(harness.dispatched.length, 0);
+          assert.equal(harness.automationCreates.length, 0);
+
+          const sibling = yield* setGoal("thread-child");
+          assert.isFalse(isToolError(sibling.result), toolErrorText(sibling.result));
+          assert.equal(harness.dispatched.length, 1);
+          assert.deepInclude(harness.dispatched[0], {
+            type: "thread.meta.update",
+            threadId: ThreadId.makeUnsafe("thread-child"),
+            goal: "Finish the related work section",
+          });
+        }).pipe(Effect.provide(gatewayLayer));
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            vi.unstubAllEnvs();
+            vi.resetModules();
+          }),
+        ),
+      ),
+  );
 
   it.effect("associates a resolved pull request with the calling thread", () => {
     const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads);

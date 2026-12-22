@@ -1,6 +1,7 @@
 import type { LegendListRef } from "@legendapp/list/react";
 import { ThreadId } from "@synara/contracts";
 import { useLayoutEffect } from "react";
+import { flushSync } from "react-dom";
 import { describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 import { useChatTranscriptScroll } from "./useChatTranscriptScroll";
@@ -254,6 +255,162 @@ describe("transcript detach on reader gestures", () => {
     } finally {
       await screen.unmount();
       frame?.remove();
+    }
+  });
+
+  // The browser delivers an end-scroll's event a frame later, so a gesture can land before it.
+  it("stays detached when the list's own end-scroll is reported after a wheel up", async () => {
+    const node = document.createElement("div");
+    node.style.cssText = "height: 200px; overflow: auto";
+    const content = document.createElement("div");
+    content.style.height = "1000px";
+    node.append(content);
+    document.body.append(node);
+    const isAtEnd = () => node.scrollHeight - node.clientHeight - node.scrollTop <= 1;
+    const listRef = {
+      current: {
+        scrollToEnd: async () => {
+          node.scrollTop = node.scrollHeight;
+        },
+        getScrollableNode: () => node,
+        getState: () => ({ isAtEnd: isAtEnd() }),
+      } as unknown as LegendListRef,
+    };
+    let controls: ReturnType<typeof useChatTranscriptScroll> | undefined;
+    function Harness() {
+      controls = useChatTranscriptScroll({
+        activeThreadId: ThreadId.makeUnsafe("late-end-scroll"),
+        legendListRef: listRef,
+        timelineEntries: EMPTY_TIMELINE,
+        hasStreamingAssistantText: true,
+        composerTranscriptInsetPx: 0,
+        isInactiveSplitPane: false,
+      });
+      return null;
+    }
+    const screen = await render(<Harness />);
+    node.addEventListener("scroll", () => {
+      controls!.onMessagesScrollBase();
+      controls!.onIsAtEndChange(isAtEnd());
+    });
+    try {
+      await waitForFrames();
+      content.style.height = "1100px";
+      node.scrollTop = node.scrollHeight;
+      const endScrollReported = new Promise((resolve) =>
+        node.addEventListener("scroll", resolve, { once: true }),
+      );
+      controls!.onMessagesWheelBase({ ctrlKey: false, deltaY: -120 } as never);
+      await endScrollReported;
+      node.scrollTop -= 120;
+      await waitForFrames();
+      expect(controls!.isUserScrollDetached).toBe(true);
+
+      node.scrollTop = node.scrollHeight;
+      await waitForFrames();
+      expect(controls!.isUserScrollDetached).toBe(false);
+    } finally {
+      await screen.unmount();
+      node.remove();
+    }
+  });
+
+  // The list here is a stand-in that scrolls by the hook's state, and no event is a wheel; MessagesTimeline.inlineVisual.browser.tsx checks the real list's viewport.
+  it("keeps the detached state through a press until the reader moves or lets go, in every order of five events", async () => {
+    const threadId = ThreadId.makeUnsafe("press-orders");
+    let scrollHeight = 0;
+    let scrollTop = 0;
+    let scrollReportPending = false;
+    const node = document.createElement("div");
+    Object.defineProperties(node, {
+      clientHeight: { value: 200 },
+      scrollHeight: { get: () => scrollHeight },
+      scrollTop: { get: () => scrollTop },
+    });
+    document.body.append(node);
+    const isAtEnd = () => scrollHeight - 200 - scrollTop <= 1;
+    const scrollTo = (top: number) => {
+      if (top !== scrollTop) scrollReportPending = true;
+      scrollTop = top;
+    };
+    const scrollToEnd = async () => scrollTo(scrollHeight - 200);
+    const listRef = {
+      current: {
+        scrollToEnd,
+        getScrollableNode: () => node,
+        getState: () => ({ isAtEnd: isAtEnd() }),
+      } as unknown as LegendListRef,
+    };
+    let controls: ReturnType<typeof useChatTranscriptScroll> | undefined;
+    function Harness() {
+      controls = useChatTranscriptScroll({
+        activeThreadId: threadId,
+        legendListRef: listRef,
+        timelineEntries: EMPTY_TIMELINE,
+        hasStreamingAssistantText: false,
+        composerTranscriptInsetPx: 0,
+        isInactiveSplitPane: false,
+      });
+      return null;
+    }
+    node.addEventListener("pointerdown", ({ type, pointerId }) =>
+      controls!.onMessagesPointerDownBase({ type, target: node, pointerId }),
+    );
+    node.addEventListener("pointerup", () => controls!.onMessagesPointerUpBase());
+    const pointer = (target: HTMLElement, type: string) =>
+      target.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 1 }));
+    const events = {
+      grow: () => {
+        scrollHeight += 100;
+        if (!controls!.isUserScrollDetached) void scrollToEnd();
+      },
+      report: () => {
+        if (!scrollReportPending) return;
+        scrollReportPending = false;
+        controls!.onMessagesScrollBase();
+        controls!.onIsAtEndChange(isAtEnd());
+      },
+      press: () => pointer(node, "pointerdown"),
+      release: () => pointer(node, "pointerup"),
+      releaseOutside: () => pointer(document.body, "pointerup"),
+      leaveEnd: () => scrollTo(scrollTop - 50),
+      returnToEnd: () => void scrollToEnd(),
+    };
+    const names = Object.keys(events) as (keyof typeof events)[];
+    const screen = await render(<Harness />);
+    try {
+      await waitForFrames();
+      const broken: string[] = [];
+      for (let order = 0; order < names.length ** 5; order += 1) {
+        const sequence = Array.from(
+          { length: 5 },
+          (_, step) => names[Math.floor(order / names.length ** step) % names.length]!,
+        );
+        scrollHeight = 1_000;
+        scrollTop = 800;
+        scrollReportPending = false;
+        flushSync(() => controls!.armTranscriptAutoFollow(threadId));
+        let held = false;
+        let awayReported = false;
+        for (const [step, name] of sequence.entries()) {
+          const top = scrollTop;
+          const reported = name === "report" && scrollReportPending;
+          const released = name === "release" || name === "releaseOutside";
+          const releasedAtEnd = released && held && isAtEnd();
+          flushSync(() => void events[name]());
+          held = name === "press" || (held && !released && scrollTop === top);
+          const returned = reported && awayReported && isAtEnd();
+          awayReported = name !== "press" && (awayReported || (reported && !isAtEnd()));
+          const detached = controls!.isUserScrollDetached;
+          if (detached ? releasedAtEnd || returned : held) {
+            broken.push(sequence.slice(0, step + 1).join(" > "));
+          }
+        }
+      }
+      expect([...new Set(broken)]).toEqual([]);
+    } finally {
+      await screen.unmount();
+      node.remove();
     }
   });
 

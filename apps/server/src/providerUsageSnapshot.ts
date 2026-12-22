@@ -41,6 +41,7 @@ const CLAUDE_USAGE_CACHE_BUDGET: ClaudeUsageCacheBudget = {
   samples: MAX_CACHED_CLAUDE_USAGE_SAMPLES,
   packedSamples: MAX_PACKED_CLAUDE_USAGE_SAMPLES,
 };
+const CLAUDE_TRANSCRIPT_CACHE_IDLE_TTL_MS = 5 * 60_000;
 
 type UsageSnapshot = Exclude<ServerGetProviderUsageSnapshotResult, null>;
 
@@ -104,7 +105,36 @@ export interface ClaudeUsageCacheBudget {
 const usageSnapshotCache = new Map<string, CachedUsageSnapshot>();
 const claudeTranscriptCache = new Map<string, ClaudeTranscriptCacheEntry>();
 const packedClaudeTranscripts = new Map<string, PackedClaudeTranscript>();
+let claudeTranscriptCacheIdleTimer: ReturnType<typeof setTimeout> | null = null;
 const EMPTY_KEYS: ReadonlySet<string> = new Set();
+
+export function clearIdleProviderUsageCaches(): void {
+  if (claudeTranscriptCacheIdleTimer !== null) {
+    clearTimeout(claudeTranscriptCacheIdleTimer);
+    claudeTranscriptCacheIdleTimer = null;
+  }
+  claudeTranscriptCache.clear();
+  packedClaudeTranscripts.clear();
+  const now = Date.now();
+  for (const [key, entry] of usageSnapshotCache) {
+    if (entry.pending === null && entry.expiresAtMs <= now) {
+      usageSnapshotCache.delete(key);
+    }
+  }
+}
+
+function scheduleClaudeTranscriptCacheEviction(): void {
+  if (claudeTranscriptCacheIdleTimer !== null) {
+    claudeTranscriptCacheIdleTimer.refresh();
+    return;
+  }
+  claudeTranscriptCacheIdleTimer = setTimeout(() => {
+    claudeTranscriptCacheIdleTimer = null;
+    claudeTranscriptCache.clear();
+    packedClaudeTranscripts.clear();
+  }, CLAUDE_TRANSCRIPT_CACHE_IDLE_TTL_MS);
+  claudeTranscriptCacheIdleTimer.unref();
+}
 // Archive reads outlive their request; a first snapshot on a heavy machine takes seconds and kept a quitting backend alive.
 let usageScanController = new AbortController();
 
@@ -953,6 +983,7 @@ async function readCachedClaudeUsageSamples(
     };
     if (scan.complete) {
       claudeTranscriptCache.set(file.path, entry);
+      scheduleClaudeTranscriptCacheEviction();
     } else {
       claudeTranscriptCache.delete(file.path);
     }
@@ -1016,6 +1047,7 @@ export async function readRecentClaudeUsageSamples(
   signal?: AbortSignal,
   budget: ClaudeUsageCacheBudget = CLAUDE_USAGE_CACHE_BUDGET,
 ): Promise<ReadonlyArray<ClaudeUsageSample>> {
+  claudeTranscriptCacheIdleTimer?.refresh();
   const transcriptFiles = await listRecentClaudeTranscriptFiles(projectsRoot, nowMs, signal);
   const samplesByFile = await mapWithConcurrency(
     transcriptFiles,

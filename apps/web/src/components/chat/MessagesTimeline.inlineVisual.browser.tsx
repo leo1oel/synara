@@ -32,19 +32,20 @@ const GROWING_PAGE = `<div id="box" style="height:200px;background:var(--series-
   addEventListener("load", () => parent.postMessage({ probe: "visual-ready" }, "*"));
 </script>`;
 
-const baseEntries: TimelineEntry[] = [
-  {
-    id: "entry-reply",
-    kind: "message",
+const reply = (text: string): TimelineEntry => ({
+  id: "entry-reply",
+  kind: "message",
+  createdAt: NOW,
+  message: {
+    id: MessageId.makeUnsafe("reply"),
+    role: "assistant",
+    text,
     createdAt: NOW,
-    message: {
-      id: MessageId.makeUnsafe("reply"),
-      role: "assistant",
-      text: "Measured every package.\n\n".repeat(40),
-      createdAt: NOW,
-      streaming: false,
-    },
+    streaming: false,
   },
+});
+const baseEntries: TimelineEntry[] = [
+  reply("Measured every package.\n\n".repeat(40)),
   {
     id: "entry-visual",
     kind: "work",
@@ -82,7 +83,7 @@ function Transcript({ turn = { timelineEntries: baseEntries } }: { turn?: TurnSt
       data-follow={scroll.isUserScrollDetached ? "detached" : "following"}
     >
       <MessagesTimeline
-        hasMessages
+        hasMessages={turn.timelineEntries.length > 0}
         isWorking={working}
         activeTurnInProgress={working}
         activeTurnStartedAt={turn.activeTurnStartedAt ?? null}
@@ -95,6 +96,9 @@ function Transcript({ turn = { timelineEntries: baseEntries } }: { turn?: TurnSt
         onMessagesWheel={scroll.onMessagesWheelBase}
         onMessagesPointerDown={scroll.onMessagesPointerDownBase}
         onMessagesPointerUp={scroll.onMessagesPointerUpBase}
+        onMessagesPointerCancel={scroll.onMessagesPointerCancelBase}
+        onMessagesTouchStart={scroll.onMessagesTouchStartBase}
+        onMessagesTouchEnd={scroll.onMessagesTouchEndBase}
         onEmbeddedScrollIntent={scroll.onEmbeddedScrollIntent}
         timelineEntries={turn.timelineEntries}
         turnDiffSummaryByAssistantMessageId={new Map()}
@@ -132,11 +136,13 @@ async function mountTranscript() {
   };
   window.addEventListener("message", onReady);
   const client = new QueryClient();
-  const screen = await render(
+  const view = (timelineEntries: TimelineEntry[]) => (
     <QueryClientProvider client={client}>
-      <Transcript />
-    </QueryClientProvider>,
+      <Transcript turn={{ timelineEntries }} />
+    </QueryClientProvider>
   );
+  const screen = await render(view(baseEntries));
+  const show = (timelineEntries: TimelineEntry[]) => screen.rerender(view(timelineEntries));
   cleanup = async () => {
     window.removeEventListener("message", onReady);
     await screen.unmount();
@@ -154,7 +160,7 @@ async function mountTranscript() {
       requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 50))),
     );
   };
-  return { list, frame, distanceFromEnd, grow, followState };
+  return { list, frame, distanceFromEnd, grow, show, followState };
 }
 
 const followState = () =>
@@ -168,6 +174,113 @@ it("keeps a reader at the end while a visual grows", async () => {
 
   await expect.poll(distanceFromEnd).toBeLessThanOrEqual(4);
 });
+
+it.each(["pointer", "touch", "both"] as const)(
+  "resumes follow after a stationary press during growth (%s)",
+  async (kind) => {
+    const { list, distanceFromEnd, grow } = await mountTranscript();
+    await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
+    if (kind !== "touch") list.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    if (kind !== "pointer") list.dispatchEvent(new Event("touchstart", { bubbles: true }));
+    await expect.poll(followState).toBe("detached");
+    await grow(kind === "pointer" ? 202 : 296);
+    expect(distanceFromEnd()).toBeGreaterThan(1);
+    if (kind !== "touch") list.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+    if (kind !== "pointer") list.dispatchEvent(new Event("touchend", { bubbles: true }));
+    await expect.poll(followState).toBe("following");
+    await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
+  },
+);
+
+it.each(["at the end", "during growth"] as const)(
+  "resumes follow after a press in the list is released over another field (%s)",
+  async (kind) => {
+    const { list, distanceFromEnd, grow } = await mountTranscript();
+    await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
+    const field = document.body.appendChild(document.createElement("input"));
+    try {
+      if (kind === "at the end") {
+        const reached: (EventTarget | null)[] = [];
+        list.addEventListener("pointerdown", () => reached.push(list), { once: true });
+        field.addEventListener("pointerup", () => reached.push(field), { once: true });
+        await userEvent.dragAndDrop(list, field, { sourcePosition: { x: 40, y: 40 } });
+        expect(reached).toEqual([list, field]);
+      } else {
+        list.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 1 }));
+        const top = list.scrollTop;
+        await grow(296);
+        expect(list.scrollTop).toBeCloseTo(top, 0);
+        field.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 1 }));
+      }
+      await expect.poll(followState).toBe("following");
+      await grow(400);
+      await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
+    } finally {
+      field.remove();
+    }
+  },
+);
+
+it("follows a transcript that is cleared and refilled while a press holds the old list at the same offset", async () => {
+  const { list, distanceFromEnd, show } = await mountTranscript();
+  await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
+  await userEvent.wheel(list, { delta: { y: -20_000 } });
+  await expect.poll(() => list.scrollTop).toBe(0);
+  await expect.poll(followState).toBe("detached");
+  list.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 1 }));
+
+  const container = () => document.querySelector<HTMLElement>("[data-chat-scroll-container]");
+  await show([]);
+  await expect.poll(container).toBeNull();
+  await show([reply("Measured every package.")]);
+  const refilled = container()!;
+  expect(refilled.scrollTop).toBe(0);
+  await expect.poll(followState).toBe("following");
+
+  await show([reply("Measured every package.\n\n".repeat(40))]);
+  await expect.poll(() => refilled.scrollTop).toBeGreaterThan(0);
+  await expect
+    .poll(() => refilled.scrollHeight - refilled.clientHeight - refilled.scrollTop)
+    .toBeLessThanOrEqual(1);
+});
+
+it.each(["scroll", "drag back", "selection", "cancel", "button"] as const)(
+  "preserves detachment during growth after a press with %s",
+  async (kind) => {
+    const { list, distanceFromEnd, grow } = await mountTranscript();
+    await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
+    const target = kind === "button" ? list.appendChild(document.createElement("button")) : list;
+    if (kind === "button") target.style.position = "absolute";
+    const selection = window.getSelection()!;
+    try {
+      target.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      await expect.poll(followState).toBe("detached");
+      if (kind === "scroll") list.scrollTop -= 12;
+      const top = list.scrollTop;
+      await grow(296);
+      if (kind === "drag back") {
+        const scrolled = new Promise<void>((resolve) =>
+          list.addEventListener("scroll", () => requestAnimationFrame(() => resolve()), {
+            once: true,
+          }),
+        );
+        list.scrollTop -= 12;
+        await scrolled;
+        list.scrollTop = top;
+      }
+      if (kind === "selection") selection.selectAllChildren(list.querySelector("p")!);
+      if (kind === "cancel")
+        target.dispatchEvent(new PointerEvent("pointercancel", { bubbles: true }));
+      target.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+      await grow(400);
+      expect(followState()).toBe("detached");
+      expect(list.scrollTop).toBeCloseTo(top, 0);
+    } finally {
+      if (kind === "selection") selection.removeAllRanges();
+      if (target !== list) target.remove();
+    }
+  },
+);
 
 it("leaves a reader who scrolled up in place while a visual grows", async () => {
   const { list, distanceFromEnd, grow } = await mountTranscript();

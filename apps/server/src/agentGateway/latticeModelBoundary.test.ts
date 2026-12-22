@@ -36,6 +36,17 @@ describe("Lattice model boundary", () => {
     },
   );
 
+  it.each([true, false])(
+    "leaves out the Mermaid hint that standalone Synara gives (gateway: %s)",
+    async (gatewayControlAvailable) => {
+      vi.stubEnv("AGENT_HOST_PROFILE", "lattice");
+      const { renderSynaraHarnessPolicy } = await import("./harnessPolicy.ts");
+      const policy = renderSynaraHarnessPolicy({ gatewayControlAvailable });
+      expect(policy).toContain("Lattice owns the manuscript's preview build");
+      expect(policy).not.toMatch(/mermaid/i);
+    },
+  );
+
   it("sends reads beyond what the user named through request_folder_access when the session has it", async () => {
     vi.stubEnv("AGENT_HOST_PROFILE", "lattice");
     const { renderSynaraHarnessPolicy } = await import("./harnessPolicy.ts");

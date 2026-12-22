@@ -1,4 +1,5 @@
 import {
+  ApprovalRequestId,
   EventId,
   MessageId,
   ProjectId,
@@ -13,6 +14,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   applyShellEvent,
+  applyShellEvents,
   applyThreadUpdate,
   clearThreadDetailSyncFailureInClientState,
   evictThreadDetailFromClientState,
@@ -21,6 +23,7 @@ import {
   removeDeletedThreadFromClientState,
   syncServerShellSnapshot,
   syncServerReadModel,
+  syncServerThreadDetail,
   syncServerThreadDetailHotPath,
 } from "./storeProjection";
 import {
@@ -232,6 +235,30 @@ describe("store projection", () => {
     const evicted = evictThreadDetailFromClientState(backgrounded, ThreadId.makeUnsafe("thread-1"));
 
     expect(evicted.sidebarThreadSummaryById["thread-1"]?.pendingBackgroundWorkCount).toBe(0);
+  });
+
+  it("matches ordered shell updates, removals and re-adds without changing published records", () => {
+    const first = makeUpsertedShellThread();
+    const second = makeUpsertedShellThread({ id: ThreadId.makeUnsafe("thread-2") });
+    const initial = syncServerShellSnapshot(makeState(makeThread()), {
+      ...makeShellSnapshot(first),
+      threads: [first, second],
+    });
+    const snapshot = structuredClone(initial);
+    const events: OrchestrationShellStreamEvent[] = [
+      { kind: "thread-upserted", sequence: 3, thread: { ...first, title: "Updated" } },
+      { kind: "thread-upserted", sequence: 4, thread: { ...second, archivedAt: at(1) } },
+      { kind: "thread-upserted", sequence: 5, thread: { ...first, title: "Final" } },
+      { kind: "thread-removed", sequence: 6, threadId: second.id },
+      { kind: "thread-upserted", sequence: 7, thread: { ...second, title: "Restored" } },
+    ];
+    const expected = events.reduce(applyShellEvent, initial);
+    const result = applyShellEvents(initial, events);
+    expect(result).toEqual(expected);
+    expect(initial).toEqual(snapshot);
+    expect(result.sidebarThreadSummaryById[first.id]?.title).toBe("Final");
+    expect(result.sidebarThreadSummaryById[second.id]?.title).toBe("Restored");
+    expect(applyShellEvents(result, [])).toBe(result);
   });
 
   it("projects recovery admission and cancellation into sidebar summaries", () => {
@@ -2002,6 +2029,76 @@ function makeEmptyShellSnapshot(snapshotSequence: number) {
   };
 }
 
+describe("pending approval across a reconnect", () => {
+  const threadId = ThreadId.makeUnsafe("thread-1");
+  const projectId = ProjectId.makeUnsafe("project-1");
+  const pendingApproval = {
+    interactionKind: "approval" as const,
+    requestId: ApprovalRequestId.makeUnsafe("approval-before-reconnect"),
+    threadId,
+    turnId: TurnId.makeUnsafe("turn-waiting"),
+    lifecycleGeneration: null,
+    status: "pending" as const,
+    decision: null,
+    responseCommandId: null,
+    responseRequestedAt: null,
+    createdAt: "2026-02-27T00:00:20.000Z",
+    resolvedAt: null,
+  };
+  const detailWithPendingApproval = makeReadModelThread({
+    id: threadId,
+    projectId,
+    hasPendingApprovals: true,
+    pendingInteractions: [pendingApproval],
+  });
+
+  it.each([
+    { server: "the same server", awaitingNewServerSnapshot: false, sequence: 6 },
+    {
+      server: "a restored server at the same sequence",
+      awaitingNewServerSnapshot: true,
+      sequence: 5,
+    },
+  ])("keeps the approval answerable after reconnecting to $server", (reconnect) => {
+    const beforeDrop = syncServerReadModel(makeState(makeThread({ id: threadId, projectId })), {
+      ...makeReadModel(detailWithPendingApproval),
+      snapshotSequence: 5,
+    });
+    const shell = syncServerShellSnapshot(
+      { ...beforeDrop, awaitingNewServerSnapshot: reconnect.awaitingNewServerSnapshot },
+      {
+        ...makeShellSnapshot({
+          id: threadId,
+          projectId,
+          title: "Thread",
+          modelSelection: { provider: "codex", model: "gpt-5.3-codex" },
+          runtimeMode: DEFAULT_RUNTIME_MODE,
+          interactionMode: DEFAULT_INTERACTION_MODE,
+          envMode: "local",
+          branch: null,
+          worktreePath: null,
+          forkSourceThreadId: null,
+          sidechatSourceThreadId: null,
+          latestTurn: null,
+          createdAt: "2026-02-27T00:00:00.000Z",
+          updatedAt: "2026-02-27T00:00:30.000Z",
+          hasPendingApprovals: true,
+          handoff: null,
+          session: null,
+        }),
+        snapshotSequence: reconnect.sequence,
+      },
+    );
+    expect(shell.sidebarThreadSummaryById[threadId]?.hasPendingApprovals).toBe(true);
+
+    const resubscribed = syncServerThreadDetail(shell, detailWithPendingApproval);
+    expect(getThreadFromState(resubscribed, threadId)?.pendingInteractions).toEqual([
+      pendingApproval,
+    ]);
+    expect(resubscribed.sidebarThreadSummaryById[threadId]?.hasPendingApprovals).toBe(true);
+  });
+});
+
 describe("deletion tombstone retirement", () => {
   const projectId = ProjectId.makeUnsafe("project-1");
   const deletedThreadId = ThreadId.makeUnsafe("thread-1");
@@ -2113,6 +2210,138 @@ describe("deletion tombstone retirement", () => {
     const next = syncServerShellSnapshot(afterNewSnapshot, makeEmptyShellSnapshot(10));
 
     expect(next.deletedThreadIdsById?.[deletedThreadId]).toBe(1);
+  });
+
+  it("drops cached detail and resume cursors when the restored journal reuses a thread ID", () => {
+    const thread = makeReadModelThread({ id: deletedThreadId, projectId });
+    const cached = syncServerReadModel(makeState(makeThread()), makeReadModel(thread));
+    setThreadDetailResumeCursor(deletedThreadId, 5);
+    const restored = syncServerShellSnapshot(
+      { ...cached, shellSnapshotSequence: 5, awaitingNewServerSnapshot: true },
+      makeShellSnapshotListingDeletedThread(4, "Restored"),
+    );
+    expect(restored.threadIds).toEqual([deletedThreadId]);
+    expect(restored.threadDetailSyncById?.[deletedThreadId]).toBeUndefined();
+    expect(hasThreadDetailResumeCursor(deletedThreadId)).toBe(false);
+  });
+
+  it.each([5, 6])(
+    "keeps the conversation until a new server at sequence %i sends its own copy",
+    (restartedSequence) => {
+      const [kept, lost] = ["kept", "still-streaming"].map((id) => ({
+        id: MessageId.makeUnsafe(id),
+        turnId: TurnId.makeUnsafe("turn-1"),
+        role: "assistant" as const,
+        text: id,
+        streaming: id === "still-streaming",
+        source: "native" as const,
+        createdAt: at(1),
+        updatedAt: at(1),
+      }));
+      const thread = makeReadModelThread({
+        id: deletedThreadId,
+        projectId,
+        messages: [kept!, lost!],
+      });
+      const messageIds = (state: AppState) =>
+        getThreadFromState(state, deletedThreadId)?.messages.map((message) => message.id);
+      const cached = syncServerThreadDetailHotPath(
+        makeState(makeThread({ id: deletedThreadId, projectId })),
+        thread,
+        5,
+        0,
+      );
+      setThreadDetailResumeCursor(deletedThreadId, 5);
+
+      const restarted = syncServerShellSnapshot(
+        { ...cached, shellSnapshotSequence: 5, awaitingNewServerSnapshot: true },
+        makeShellSnapshotListingDeletedThread(restartedSequence, "Restarted"),
+      );
+      expect(messageIds(restarted)).toEqual([kept!.id, lost!.id]);
+      expect(hasThreadDetailResumeCursor(deletedThreadId)).toBe(false);
+
+      const reread = syncServerThreadDetailHotPath(
+        restarted,
+        { ...thread, messages: [kept!] },
+        restartedSequence,
+        0,
+      );
+      expect(messageIds(reread)).toEqual([kept!.id]);
+    },
+  );
+
+  it("believes a new server over later changes the old one had sent", () => {
+    const thread = makeReadModelThread({ id: deletedThreadId, projectId });
+    const shell = makeShellSnapshot(thread).threads[0]!;
+    const changed = applyShellEvent(
+      syncServerShellSnapshot(makeState(makeThread()), makeShellSnapshot(thread)),
+      {
+        kind: "thread-upserted",
+        sequence: 300,
+        thread: {
+          ...shell,
+          snoozedUntil: at(9),
+          usageLimitRecovery: makeUsageLimitRecovery(),
+          claudeCacheReview: {
+            reviewId: "cache-review-1",
+            messageId: MessageId.makeUnsafe("held-message"),
+            sourceEventSequence: 299,
+            createdAt: at(1),
+            assessment: { observedAt: at(1), state: "likely-expired", source: "session-start" },
+            status: "pending",
+          },
+        },
+      },
+    );
+    expect(changed.sidebarThreadSummaryById[deletedThreadId]).toMatchObject({
+      snoozedUntil: at(9),
+      hasUsageLimitRecovery: true,
+      hasClaudeCacheReview: true,
+    });
+
+    const restored = syncServerShellSnapshot(
+      { ...changed, awaitingNewServerSnapshot: true },
+      { ...makeShellSnapshot(thread), snapshotSequence: 100 },
+    );
+    expect(restored.sidebarThreadSummaryById[deletedThreadId]).toMatchObject({
+      snoozedUntil: null,
+      hasUsageLimitRecovery: false,
+      hasClaudeCacheReview: false,
+    });
+  });
+
+  it.each([4, 5, 6])(
+    "discards old tombstones when a new server's first snapshot is at sequence %i",
+    (restoredSequence) => {
+      const deleted = {
+        ...makeDeletedThreadState(5),
+        shellSnapshotSequence: 5,
+        awaitingNewServerSnapshot: true,
+      };
+      const next = syncServerShellSnapshot(
+        deleted,
+        makeShellSnapshotListingDeletedThread(restoredSequence, "Restored"),
+      );
+      expect(next.threadIds).toEqual([deletedThreadId]);
+      expect(next.deletedThreadIdsById?.[deletedThreadId]).toBeUndefined();
+      expect(next.shellSnapshotSequence).toBe(restoredSequence);
+      expect(next.awaitingNewServerSnapshot).toBe(false);
+      expect(syncServerShellSnapshot(next, makeEmptyShellSnapshot(restoredSequence - 1))).toBe(
+        next,
+      );
+    },
+  );
+
+  it("keeps tombstones when the same server sends an equal or newer snapshot", () => {
+    const deleted = { ...makeDeletedThreadState(5), shellSnapshotSequence: 5 };
+    for (const sequence of [5, 6]) {
+      const next = syncServerShellSnapshot(
+        deleted,
+        makeShellSnapshotListingDeletedThread(sequence, "Still listed"),
+      );
+      expect(next.threadIds).toEqual([]);
+      expect(next.deletedThreadIdsById?.[deletedThreadId]).toBe(5);
+    }
   });
 
   it("does not let a stale shell snapshot resurrect a thread whose tombstone was already retired", () => {

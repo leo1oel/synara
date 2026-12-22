@@ -9,6 +9,7 @@ import {
   SETTINGS_SECTION_IDS,
   SETTINGS_TARGETS,
 } from "./settingsNavigation";
+import { rankSettingsSearchEntries } from "./settingsSearchIndex";
 
 describe("settings sections", () => {
   it("hides Connectors where its Beta feature is off", () => {
@@ -38,6 +39,17 @@ describe("settings sections", () => {
   it("falls back to General for unknown sections", () => {
     expect(normalizeSettingsSection("nope")).toBe("general");
     expect(normalizeSettingsSection(undefined)).toBe("general");
+  });
+});
+
+describe("Worktrees page", () => {
+  it("keeps its old links and search results and offers no Storage page", () => {
+    expect(normalizeSettingsSection("worktrees")).toBe("worktrees");
+    expect(normalizeSettingsSection("storage")).toBe("general");
+    expect(SETTINGS_NAV_ITEMS.map((item) => item.id)).not.toContain("storage");
+    expect(rankSettingsSearchEntries("worktree", 20).map((entry) => entry.section)).toContain(
+      "worktrees",
+    );
   });
 });
 

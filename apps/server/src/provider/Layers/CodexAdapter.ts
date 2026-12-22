@@ -1502,6 +1502,9 @@ function mapToRuntimeEvents(
         turnId,
         type: "turn.started",
         payload: {
+          ...(event.reviewContinuationOf
+            ? { reviewContinuationOf: event.reviewContinuationOf }
+            : {}),
           ...(asString(turn?.model) ? { model: asString(turn?.model) } : {}),
           ...(asString(turn?.effort) ? { effort: asString(turn?.effort) } : {}),
         },

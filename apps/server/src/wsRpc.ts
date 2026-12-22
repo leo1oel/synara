@@ -664,6 +664,9 @@ function isShellRelevantEvent(event: OrchestrationEvent): boolean {
   );
 }
 
+// Just under the client's 60-second request deadline: deleting a large node_modules outlasts Git's default limit.
+const MANUAL_WORKTREE_REMOVAL_TIMEOUT_MS = 55_000;
+
 const makeWsRpcHandlersLayer = () =>
   WsFeatureHandlerRpcGroup.toLayer(
     Effect.gen(function* () {
@@ -711,8 +714,14 @@ const makeWsRpcHandlersLayer = () =>
       };
       const worktreeSetupRuns = makeWorktreeSetupRuns();
       yield* Effect.addFinalizer(() => Effect.promise(() => worktreeSetupRuns.stopAll()));
-      const editorDebug = new EditorDebugService(config.stateDir);
-      yield* Effect.addFinalizer(() => Effect.promise(() => editorDebug.dispose()));
+      let editorDebugInstance: EditorDebugService | null = null;
+      const getEditorDebug = (): EditorDebugService => {
+        editorDebugInstance ??= new EditorDebugService(config.stateDir);
+        return editorDebugInstance;
+      };
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(() => editorDebugInstance?.dispose() ?? Promise.resolve()),
+      );
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => {
           editorLanguagesDisposed = true;
@@ -2469,7 +2478,8 @@ const makeWsRpcHandlersLayer = () =>
             Effect.andThen((cwd) =>
               rpcEffect(
                 Effect.tryPromise({
-                  try: (signal) => editorDebug.start(String(clientId), { ...input, cwd }, signal),
+                  try: (signal) =>
+                    getEditorDebug().start(String(clientId), { ...input, cwd }, signal),
                   catch: (cause) =>
                     cause instanceof Error ? cause : new Error("Debug launch failed."),
                 }),
@@ -2483,7 +2493,7 @@ const makeWsRpcHandlersLayer = () =>
             Effect.andThen(() =>
               rpcEffect(
                 Effect.tryPromise({
-                  try: () => editorDebug.action(String(clientId), input),
+                  try: () => getEditorDebug().action(String(clientId), input),
                   catch: (cause) =>
                     cause instanceof Error ? cause : new Error("Debug command failed."),
                 }),
@@ -2497,7 +2507,7 @@ const makeWsRpcHandlersLayer = () =>
             Effect.andThen(() =>
               rpcEffect(
                 Effect.try({
-                  try: () => editorDebug.poll(String(clientId), input.sessionId, input.after),
+                  try: () => getEditorDebug().poll(String(clientId), input.sessionId, input.after),
                   catch: (cause) =>
                     cause instanceof Error ? cause : new Error("Debug session is unavailable."),
                 }),
@@ -2871,7 +2881,7 @@ const makeWsRpcHandlersLayer = () =>
                     git.removeWorktree(
                       input.archiveCleanup
                         ? { ...input, force: false, reclaimTemporaryBranch: false }
-                        : input,
+                        : { ...input, timeoutMs: MANUAL_WORKTREE_REMOVAL_TIMEOUT_MS },
                     ),
                   ),
                   Effect.tap(() =>

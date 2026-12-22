@@ -11,6 +11,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   rmSync,
@@ -55,6 +56,7 @@ import {
   resolveCodexModelForAccount,
 } from "./codexAppServerManager";
 import { formatMissingCodexWorkingDirectoryError } from "./codexWorkingDirectory";
+import { stageCodexImportRollout } from "./provider/codexImportRollout.ts";
 import {
   CodexAppServerTransportError,
   CodexJsonlFramer,
@@ -4311,6 +4313,104 @@ describe("thread checkpoint control", () => {
     expect(manager.listSessions()).toEqual([]);
     expect(sendRequest).not.toHaveBeenCalled();
   });
+  it("indexes a published paginated import oldest first through forks that are never written", async () => {
+    const { manager, sendRequest } = createThreadControlHarness();
+    const root = mkdtempSync(path.join(os.tmpdir(), "synara-codex-paginated-import-"));
+    try {
+      const sourceHome = path.join(root, "source");
+      const importHome = path.join(root, "imports");
+      const sessions = path.join(sourceHome, "sessions", "2026", "12", "01");
+      mkdirSync(sessions, { recursive: true });
+      mkdirSync(importHome);
+      const parentId = "01a00000-0000-7000-8000-000000000001";
+      const leafId = "01a00000-0000-7000-8000-000000000002";
+      const rollout = (threadId: string, payload: Record<string, unknown>) => {
+        const file = path.join(sessions, `rollout-2026-12-01T10-00-00-${threadId}.jsonl`);
+        writeFileSync(
+          file,
+          `${JSON.stringify({ type: "session_meta", payload: { id: threadId, history_mode: "paginated", ...payload } })}\n`,
+        );
+        return file;
+      };
+      rollout(parentId, {});
+      const snapshot = await stageCodexImportRollout(
+        { home: sourceHome, rolloutPath: rollout(leafId, { forked_from_id: parentId }) },
+        leafId,
+      );
+      const reader: { ignoresNotifications?: boolean } = {};
+      const internals = manager as unknown as {
+        createDiscoverySession: (...args: unknown[]) => Promise<unknown>;
+        stopDiscoverySession: (key: string) => Promise<void>;
+        readPublishedImportTurns: (
+          snapshot: unknown,
+          importHome: string,
+          cwd: string,
+          options: unknown,
+        ) => Promise<{ turns: ReadonlyArray<{ id: string }> }>;
+      };
+      const createDiscoverySession = vi
+        .spyOn(internals, "createDiscoverySession")
+        .mockResolvedValue(reader);
+      const stopDiscoverySession = vi
+        .spyOn(internals, "stopDiscoverySession")
+        .mockResolvedValue(undefined);
+      sendRequest.mockImplementation(async (_context, method) => {
+        if (method === "thread/fork") {
+          expect(
+            readdirSync(path.join(importHome, "sessions", "2026", "12", "01")).toSorted(),
+          ).toEqual(
+            [parentId, leafId].map((threadId) => `rollout-2026-12-01T10-00-00-${threadId}.jsonl`),
+          );
+          return { thread: { id: "ephemeral" } };
+        }
+        return { data: [{ id: "turn_last", itemsView: "notLoaded", status: "completed" }] };
+      });
+      try {
+        const page = await internals.readPublishedImportTurns(snapshot, importHome, root, {
+          homePath: sourceHome,
+        });
+
+        expect(page.turns.map((turn) => turn.id)).toEqual(["turn_last"]);
+        expect(reader.ignoresNotifications).toBe(true);
+        expect(
+          sendRequest.mock.calls.map(([context, method, params]) => [context, method, params]),
+        ).toEqual([
+          [
+            reader,
+            "thread/fork",
+            { threadId: parentId, ephemeral: true, excludeTurns: true, cwd: root },
+          ],
+          [
+            reader,
+            "thread/fork",
+            { threadId: leafId, ephemeral: true, excludeTurns: true, cwd: root },
+          ],
+          [
+            reader,
+            "thread/turns/list",
+            { threadId: leafId, itemsView: "notLoaded", sortDirection: "desc", limit: 1 },
+          ],
+        ]);
+        expect(stopDiscoverySession).toHaveBeenCalledWith(createDiscoverySession.mock.calls[0]![0]);
+      } finally {
+        rmSync(snapshot.home, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it("drops notifications from a reader that ignores them", () => {
+    const { manager, context, emitEvent, updateSession } = createCollabNotificationHarness();
+
+    handleServerNotificationForTest(
+      manager,
+      { ...context, ignoresNotifications: true },
+      { method: "thread/started", params: { thread: { id: "ephemeral-fork" } } },
+    );
+
+    expect(emitEvent).not.toHaveBeenCalled();
+    expect(updateSession).not.toHaveBeenCalled();
+  });
   it("reads full paginated history and preserves native turn timestamps", async () => {
     const { manager, context, sendRequest } = createThreadControlHarness();
     sendRequest
@@ -6281,6 +6381,78 @@ describe("collab child conversation routing", () => {
     );
   });
 
+  it("keeps the active parent through a conflicting start and its late abort", () => {
+    const { manager, context, emitEvent, updateSession } = createCollabNotificationHarness();
+    updateSession.mockRestore();
+    const start = {
+      method: "turn/started",
+      params: { threadId: "provider_parent", turn: { id: "turn_other" } },
+    };
+    handleServerNotificationForTest(manager, context, start);
+    expect(emitEvent).not.toHaveBeenCalled();
+    expect(context.session.activeTurnId).toBe("turn_parent");
+    handleServerNotificationForTest(manager, context, {
+      method: "turn/aborted",
+      params: { threadId: "provider_parent", turnId: "turn_other" },
+    });
+    expect(context.session).toMatchObject({ status: "running", activeTurnId: "turn_parent" });
+    handleServerNotificationForTest(manager, context, {
+      method: "turn/completed",
+      params: { threadId: "provider_parent", turn: { id: "turn_parent", status: "completed" } },
+    });
+    handleServerNotificationForTest(manager, context, start);
+    expect(context.session).toMatchObject({ status: "ready", activeTurnId: undefined });
+  });
+
+  const otherTurnNotifications = {
+    started: {
+      method: "turn/started",
+      params: { threadId: "provider_parent", turn: { id: "turn_other" } },
+    },
+    aborted: {
+      method: "turn/aborted",
+      params: { threadId: "provider_parent", turnId: "turn_other" },
+    },
+    completed: {
+      method: "turn/completed",
+      params: { threadId: "provider_parent", turn: { id: "turn_other", status: "completed" } },
+    },
+  } as const;
+  type OtherTurnNotification = keyof typeof otherTurnNotifications;
+  const otherTurnSequences = (length: number): OtherTurnNotification[][] =>
+    length === 0
+      ? [[]]
+      : otherTurnSequences(length - 1).flatMap((prefix) =>
+          (Object.keys(otherTurnNotifications) as OtherTurnNotification[]).map((kind) => [
+            ...prefix,
+            kind,
+          ]),
+        );
+  it.each(
+    [1, 2, 3]
+      .flatMap((length) => otherTurnSequences(length))
+      .map((sequence) => [sequence.join(", "), sequence]),
+  )("stops the running turn after another turn's %s", async (_label, sequence) => {
+    const { manager, context, updateSession } = createCollabNotificationHarness();
+    updateSession.mockRestore();
+    for (const kind of sequence) {
+      handleServerNotificationForTest(manager, context, otherTurnNotifications[kind]);
+      expect(context.session).toMatchObject({ status: "running", activeTurnId: "turn_parent" });
+    }
+    const sendRequest = vi
+      .spyOn(
+        manager as unknown as { sendRequest: (...args: unknown[]) => Promise<unknown> },
+        "sendRequest",
+      )
+      .mockResolvedValue({});
+
+    await manager.interruptTurn(asThreadId("thread_1"));
+
+    expect(sendRequest.mock.calls.filter(([, method]) => method === "turn/interrupt")).toEqual([
+      [context, "turn/interrupt", { threadId: "provider_parent", turnId: "turn_parent" }],
+    ]);
+  });
+
   it("drops a repeated start and a replayed completion for a parent turn", () => {
     const { manager, context, emitEvent, updateSession } = createCollabNotificationHarness();
     const started = {
@@ -6528,13 +6700,19 @@ describe("handleServerNotification error normalization", () => {
     (method) => {
       vi.useFakeTimers();
       try {
-        const { manager, context, updateSession } = createCollabNotificationHarness();
+        const { manager, context, updateSession, emitEvent } = createCollabNotificationHarness();
         updateSession.mockRestore();
         context.reviewTurnIds.add("turn_parent");
         handleServerNotificationForTest(manager, context, {
           method: "turn/started",
           params: { threadId: "provider_parent", turn: { id: "turn_review_continuation" } },
         });
+        expect(emitEvent).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            turnId: "turn_review_continuation",
+            reviewContinuationOf: "turn_parent",
+          }),
+        );
         handleServerNotificationForTest(manager, context, {
           method: "codex/event/task_complete",
           params: {

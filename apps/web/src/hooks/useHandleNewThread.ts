@@ -61,7 +61,7 @@ import { useFocusedChatContext } from "../focusedChatContext";
 import { useStore } from "../store";
 import { useTemporaryThreadStore } from "../temporaryThreadStore";
 import { useTerminalStateStore } from "../terminalStateStore";
-import { resolveEmbeddedNewThreadModelSelection } from "../components/ChatView.logic";
+import { resolveEmbeddedNewThreadModelSelection } from "../lib/embeddedModelDefaults";
 
 export interface NewThreadNavigationOptions {
   signal?: AbortSignal;

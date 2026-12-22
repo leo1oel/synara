@@ -20,8 +20,15 @@ Claude Code's `CLAUDE_CONFIG_DIR`, are respected. Cloud-only conversations are n
   found in. Another account can be chosen where one is possible (see below).
 - Synara stores new Codex copies in its own server data. Imports and later turns use that copy
   without adding conversations to the source Codex history.
+- A Codex conversation with paginated history (the Codex desktop app's format) continues from the
+  conversation it was forked from instead of copying it. Synara therefore also keeps a private
+  snapshot of the source, and of any conversation that source was forked from, next to the copy.
+  A later import that makes a new copy reading the same conversation, such as another fork of it,
+  replaces that snapshot with the longer one. A snapshot only grows; if Codex rewrote the history
+  instead, the new import is refused.
 - Imported copies start in approval-required mode.
-- Imports are idempotent. Importing the same conversation again returns the existing Synara chat.
+- Imports are idempotent. Importing the same conversation again returns the existing Synara chat
+  without copying anything, so its snapshot stays as it was.
 
 Codex and Claude conversations from the same canonical folder are grouped into one Synara project.
 Existing Synara projects keep their names, settings, and conversations. Equal names or Git remotes
@@ -106,9 +113,10 @@ stays listed and is marked as imported.
 The footer shows the selection count, the line "Folders stay where they are. Each chat continues
 with the account it was found in.", **Cancel**, and **Import N projects**.
 
-While running, the footer shows **Importing X of Y** and **Stop after current**. The dialog cannot
-be dismissed mid-import. Afterwards, failures are listed and **Retry failed (n)** retries only those.
-The list rescans after each batch.
+While running, the footer shows **Importing X of Y** and **Stop after current**. Up to four
+conversations are copied at a time; stopping starts no new ones and lets those already copying
+finish. The dialog cannot be dismissed mid-import. Afterwards, failures are listed and
+**Retry failed (n)** retries only those. The list rescans after each batch.
 
 ## Import one chat
 

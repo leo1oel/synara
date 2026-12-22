@@ -10,6 +10,8 @@ import {
 import { readInlineVisualEmbedIds } from "@synara/shared/inlineVisual";
 import { type TailUserMessageEditTarget } from "@synara/shared/conversationEdit";
 import { isLocalAbsolutePath } from "@synara/shared/path";
+import { registerIdleCacheReclaimer } from "~/lib/rendererIdleCacheRegistry";
+import { subscribeThreadDetailEvictions } from "~/threadDetailSubscriptionRetention";
 import { type TimelineEntry, type WorkLogEntry, formatElapsed } from "../../session-logic";
 import {
   isCodexRuntimeWarningType,
@@ -1169,6 +1171,13 @@ function sameElements<T>(left: ReadonlyArray<T>, right: ReadonlyArray<T>): boole
 
 const turnDiffSummaryIndexByThreadId = new Map<ThreadId, TurnDiffSummaryIndex>();
 const MAX_CACHED_TURN_DIFF_SUMMARY_INDEXES = 8;
+
+subscribeThreadDetailEvictions((threadId) => {
+  turnDiffSummaryIndexByThreadId.delete(threadId);
+});
+registerIdleCacheReclaimer(() => {
+  turnDiffSummaryIndexByThreadId.clear();
+});
 
 function rememberTurnDiffSummaryIndex(
   threadId: ThreadId,

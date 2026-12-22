@@ -247,7 +247,7 @@
   "copyFailed": "无法复制消息",
   "synMateAlone": "SynMate 目前独自工作。添加可以交接工作的伙伴，或从现成的团队开始。",
   "onlySynMateOn": "{{host}} 上只有 SynMate。",
-  "newMateHere": "在这台电脑上新建伙伴",
+  "newMateOn": "在 {{host}} 上新建伙伴",
   "computerFilter": "电脑",
   "thisComputer": "这台电脑"
 }

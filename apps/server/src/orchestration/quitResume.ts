@@ -449,7 +449,7 @@ const isExpiredQuitResumeClaim = (read: QuitResumeRecordRead, nowMs: number): bo
 };
 
 /** A fresh record is renamed atomically to a stable claim kept until dispatch completes; deterministic command ids make retries idempotent. */
-export const claimQuitResumeRecord = (
+const claimQuitResumeRecordFile = (
   path: string,
 ): Effect.Effect<QuitResumeRecordRead, never, FileSystem.FileSystem> =>
   Effect.gen(function* () {
@@ -493,6 +493,31 @@ export const claimQuitResumeRecord = (
     const read = yield* readQuitResumeRecord(claimedPath);
     return read.kind === "absent" ? read : { ...read, claimPath: claimedPath };
   });
+
+const claimsInFlight = new Set<string>();
+
+/**
+ * On disk, a claim another caller is still making looks like one a crash left behind, so an overlapping claim is refused here.
+ * This holds within one server process; two servers sharing a data folder are not covered.
+ */
+export const claimQuitResumeRecord = (
+  path: string,
+): Effect.Effect<QuitResumeRecordRead, never, FileSystem.FileSystem> =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => {
+      const available = !claimsInFlight.has(path);
+      if (available) claimsInFlight.add(path);
+      return available;
+    }),
+    (available) =>
+      available
+        ? claimQuitResumeRecordFile(path)
+        : Effect.succeed<QuitResumeRecordRead>({ kind: "unavailable" }),
+    (available) =>
+      Effect.sync(() => {
+        if (available) claimsInFlight.delete(path);
+      }),
+  );
 
 const clearQuitResumeRecordIfOwned = (path: string, recordId: string) =>
   Effect.gen(function* () {

@@ -29,8 +29,9 @@ import {
 } from "@synara/shared/mcpConnectors";
 
 import type { AgentGatewayConnectorRegistration } from "../agentGateway/Services/AgentGatewayCredentials.ts";
+import { ACTIVE_AGENT_HOST_PROFILE } from "../agentGateway/hostProfile.ts";
 import { normalizeConnectorInput } from "./config.ts";
-import { StdioConnectorSessions } from "./stdio.ts";
+import { StdioConnectorSessions, stdioConfigKey } from "./stdio.ts";
 import {
   type ConnectorAuthorizationState,
   connectorOAuthFetch,
@@ -349,8 +350,14 @@ export class McpConnectorRuntime {
 
   constructor(private readonly deps: McpConnectorRuntimeDeps) {
     this.now = deps.now ?? Date.now;
-    this.stdio = new StdioConnectorSessions(deps.ownerActive ?? (() => false), (id, available) =>
-      this.updateStdioStatus(id, available),
+    this.stdio = new StdioConnectorSessions(
+      deps.ownerActive ?? (() => false),
+      (id, available, key) => this.updateStdioStatus(id, available, key),
+      (id, key) =>
+        this.document.stdio.some(
+          (entry) => entry.connectorId === id && stdioConfigKey(entry) === key,
+        ),
+      ACTIVE_AGENT_HOST_PROFILE.id !== "lattice",
     );
   }
 
@@ -1021,7 +1028,7 @@ export class McpConnectorRuntime {
             { ...connector, env: connector.env ?? {} },
             connector.connectorId,
           );
-          await this.updateStdioStatus(connector.connectorId, available);
+          await this.updateStdioStatus(connector.connectorId, available, stdioConfigKey(connector));
         });
       }
       for (let offset = 0; offset < checks.length; offset += 4) {
@@ -1038,12 +1045,19 @@ export class McpConnectorRuntime {
     return this.healthCheck;
   }
 
-  private async updateStdioStatus(connectorId: string, available: boolean): Promise<void> {
+  private async updateStdioStatus(
+    connectorId: string,
+    available: boolean,
+    key: string,
+  ): Promise<void> {
     const status = available ? "connected" : "unreachable";
     await this.commit(() => {
       if (
         !this.document.stdio.some(
-          (entry) => entry.connectorId === connectorId && entry.status !== status,
+          (entry) =>
+            entry.connectorId === connectorId &&
+            entry.status !== status &&
+            stdioConfigKey(entry) === key,
         )
       )
         return;
@@ -1060,17 +1074,19 @@ export class McpConnectorRuntime {
   private async connectStdio(
     input: Extract<McpConnectorConnectInput, { command: string }>,
   ): Promise<McpConnectorConnectResult> {
-    const status = (await this.stdio.probe({ transport: "stdio", ...input }))
+    const matches = (entry: StoredStdioConnector) =>
+      entry.command === input.command &&
+      entry.cwd === input.cwd &&
+      JSON.stringify(entry.args) === JSON.stringify(input.args);
+    const current = this.document.stdio.find(matches);
+    const config = { transport: "stdio" as const, ...input };
+    const same = current && stdioConfigKey(current) === stdioConfigKey(config);
+    const status = (await this.stdio.probe(config, same ? current.connectorId : null))
       ? "connected"
       : "unreachable";
     let saved!: StoredStdioConnector;
     await this.commit(() => {
-      const existing = this.document.stdio.find(
-        (entry) =>
-          entry.command === input.command &&
-          entry.cwd === input.cwd &&
-          JSON.stringify(entry.args) === JSON.stringify(input.args),
-      );
+      const existing = this.document.stdio.find(matches);
       if (!existing && this.list().length >= MCP_CONNECTORS_MAX_COUNT)
         throw new McpConnectorFailure("Too many connectors.");
       const now = new Date(this.now()).toISOString();
@@ -1090,6 +1106,10 @@ export class McpConnectorRuntime {
         ...this.document,
         stdio: [...this.document.stdio.filter((entry) => entry !== existing), saved],
       };
+    });
+    await this.stdio.invalidateIfConfigChanged(saved.connectorId, {
+      ...saved,
+      env: saved.env ?? {},
     });
     return { authorizationUrl: null, connector: publicStdio(saved) };
   }

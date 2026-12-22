@@ -140,7 +140,6 @@ import {
   type CollapsedTurnItem,
   type CollapsedTurnLine,
   collapsedTurnLines,
-  collapsibleHiddenRowCount,
   collectAbsoluteFilePathsFromWorkEntries,
   collectInlineVisualEmbedOwners,
   collectInlineVisuals,
@@ -240,7 +239,7 @@ import { t, useTranslation } from "~/i18n";
 
 const EMPTY_EDITOR_KEYBINDINGS: ResolvedKeybindingsConfig = [];
 const EMPTY_AVAILABLE_EDITORS: ReadonlyArray<EditorId> = [];
-const MAX_VISIBLE_CHANGED_FILES = 5;
+const MAX_VISIBLE_CHANGED_FILES = 3;
 // The measured composer inset already clears its height minus the 20px tuck.
 // This leaves about 24px between the final row and the composer at rest.
 const BOTTOM_CONTENT_INSET_PX = 44;
@@ -749,9 +748,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       [groupKey]: open,
     }));
   }, []);
-  const [expandedFileChangesByTurnId, setExpandedFileChangesByTurnId] = useState<
-    Record<string, boolean>
-  >({});
   const [expandedFileListByTurnId, setExpandedFileListByTurnId] = useState<Record<string, boolean>>(
     {},
   );
@@ -1474,12 +1470,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       window.cancelAnimationFrame(frameId);
     };
   }, [emitTrailHighlightsForViewport, onTrailHighlightsChange, resolvedListRef, rows.length]);
-  const toggleFileChangesExpanded = useCallback((turnId: TurnId) => {
-    setExpandedFileChangesByTurnId((current) => ({
-      ...current,
-      [turnId]: !(current[turnId] ?? true),
-    }));
-  }, []);
   const toggleFileListExpanded = useCallback((turnId: TurnId) => {
     setExpandedFileListByTurnId((current) => ({
       ...current,
@@ -2416,7 +2406,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
           ];
           const hasCollapsedWork =
             foldedTurnItems(row.collapsedTurnItems, liveSubagentRunEntryIds).length > 0;
-          const isTailContentRow = row.id === tailContentRowId;
           const renderInlineWork = (
             entries: WorkLogEntry[],
             workGroupId: string | null,
@@ -2597,8 +2586,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                   if (conversationOnly || !turnSummary || row.assistantTurnInProgress) return null;
                   const checkpointFiles = turnSummary.files;
                   if (checkpointFiles.length === 0) return null;
-                  const fileChangesExpanded =
-                    expandedFileChangesByTurnId[turnSummary.turnId] ?? true;
                   const fileListExpanded = expandedFileListByTurnId[turnSummary.turnId] ?? false;
                   const fileListHasMounted = Object.hasOwn(
                     expandedFileListByTurnId,
@@ -2627,16 +2614,9 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                     checkpointFiles.length === 1
                       ? t("lattice:edited1File")
                       : t("lattice:editedFiles", { count: checkpointFiles.length });
-                  const visibleCheckpointFileCount =
-                    collapsibleHiddenRowCount(checkpointFiles.length, MAX_VISIBLE_CHANGED_FILES) > 0
-                      ? MAX_VISIBLE_CHANGED_FILES
-                      : checkpointFiles.length;
-                  const firstCheckpointFiles = checkpointFiles.slice(0, visibleCheckpointFileCount);
-                  const overflowCheckpointFiles = checkpointFiles.slice(visibleCheckpointFileCount);
-                  const renderCheckpointFileRow = (
-                    file: (typeof checkpointFiles)[number],
-                    withFirstReset: boolean,
-                  ) => {
+                  const firstCheckpointFiles = checkpointFiles.slice(0, MAX_VISIBLE_CHANGED_FILES);
+                  const overflowCheckpointFiles = checkpointFiles.slice(MAX_VISIBLE_CHANGED_FILES);
+                  const renderCheckpointFileRow = (file: (typeof checkpointFiles)[number]) => {
                     // Hoisted out of JSX: a `??` inside an `&&` test makes React Compiler bail out ("Unexpected terminal kind `logical`").
                     const additions = file.additions ?? 0;
                     const deletions = file.deletions ?? 0;
@@ -2651,27 +2631,21 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                         workspaceRoot={workspaceRoot}
                         keybindings={editorKeybindings}
                         availableEditors={installedEditors}
-                        resolvedTheme={resolvedTheme}
                         fontSize={chatTypographyStyle.fontSize}
-                        withFirstReset={withFirstReset}
                         onReview={() => onOpenTurnDiff(turnSummary.turnId, file.path)}
                       />
                     );
                   };
                   return (
-                    <div className="mt-2 mb-1 overflow-hidden rounded-[0.65rem] border border-[color:var(--color-border-light)] dark:border-[color:color-mix(in_srgb,var(--color-border-light)_55%,transparent)]">
-                      <div
-                        className={cn(
-                          "flex items-center justify-between gap-3 bg-[color:color-mix(in_srgb,var(--app-user-message-background)_40%,transparent)] px-3 py-1.5",
-                          fileChangesExpanded &&
-                            "border-b border-[color:var(--color-border-light)]",
-                        )}
-                      >
+                    <div className="my-3 overflow-hidden rounded-xl border border-[color:var(--color-border-light)] dark:border-[color:color-mix(in_srgb,var(--color-border-light)_55%,transparent)]">
+                      <div className="flex items-center justify-between gap-3 border-b border-[color:var(--color-border-light)] px-2.5 py-2">
                         <div className="flex min-w-0 items-center gap-2.5">
-                          <ChangesIcon className="size-3.5 shrink-0 text-[var(--color-text-foreground-tertiary)]" />
+                          <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-muted">
+                            <ChangesIcon className="size-4 text-muted-foreground" />
+                          </span>
                           <div className="min-w-0">
                             <div
-                              className="truncate font-normal text-foreground"
+                              className="truncate font-medium text-foreground"
                               style={{ fontSize: chatTypographyStyle.fontSize }}
                             >
                               {editedFilesLabel}
@@ -2689,78 +2663,56 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                             ) : null}
                           </div>
                         </div>
-                        <div className="flex shrink-0 items-center gap-2">
+                        <div className="flex shrink-0 items-center gap-3">
                           {canUndo && (
                             <button
                               type="button"
-                              className="flex items-center gap-1 text-muted-foreground transition-colors hover:text-foreground"
+                              className="flex items-center gap-1 text-foreground transition-colors hover:text-muted-foreground"
                               style={{ fontSize: chatTypographyStyle.fontSize }}
                               onClick={() => onUndoTurnFiles(checkpointTurnCounts)}
                             >
                               {t("workspace:toast_undo")}
-                              <Undo2Icon className="size-3" />
+                              <Undo2Icon className="size-3.5" />
                             </button>
                           )}
                           <ReviewChangesButton
+                            label={t("chat:viewChanges")}
+                            className="py-1"
                             style={{ fontSize: chatTypographyStyle.fontSize }}
                             onClick={() => onOpenTurnDiff(turnSummary.turnId)}
                           />
-                          <button
-                            type="button"
-                            className="inline-flex items-center justify-center rounded-md p-1 text-[var(--color-text-foreground-tertiary)] transition-colors hover:bg-[var(--color-background-button-secondary-hover)] hover:text-muted-foreground"
-                            aria-expanded={fileChangesExpanded}
-                            aria-label={
-                              fileChangesExpanded
-                                ? t("chat:timeline_collapseChangedFilesList")
-                                : t("chat:timeline_expandChangedFilesList")
-                            }
-                            onClick={(event) => {
-                              event.preventDefault();
-                              event.stopPropagation();
-                              if (!fileChangesExpanded && isTailContentRow) {
-                                scrollTailExpansionToEnd();
-                              }
-                              toggleFileChangesExpanded(turnSummary.turnId);
-                            }}
-                            data-scroll-anchor-ignore={isTailContentRow ? true : undefined}
-                          >
-                            <DisclosureChevron
-                              open={fileChangesExpanded}
-                              className="dark:text-[var(--color-text-foreground-tertiary)]"
-                            />
-                          </button>
                         </div>
                       </div>
-                      <DisclosureRegion open={fileChangesExpanded}>
-                        {firstCheckpointFiles.map((file) => renderCheckpointFileRow(file, true))}
-                        {overflowCheckpointFiles.length > 0 && fileListHasMounted ? (
-                          <DisclosureRegion open={fileListExpanded}>
-                            {overflowCheckpointFiles.map((file) =>
-                              renderCheckpointFileRow(file, false),
-                            )}
-                          </DisclosureRegion>
-                        ) : null}
-                        {overflowCheckpointFiles.length > 0 ? (
-                          <button
-                            type="button"
-                            className="flex w-full items-center justify-start gap-1.5 border-t border-[color:var(--color-border-light)] bg-transparent px-3 py-2 font-system-ui font-normal text-muted-foreground transition-colors hover:bg-[var(--color-background-button-secondary-hover)] hover:text-foreground"
-                            style={{ fontSize: chatTypographyStyle.fontSize }}
-                            aria-expanded={fileListExpanded}
-                            onClick={() => toggleFileListExpanded(turnSummary.turnId)}
-                          >
-                            <DisclosureChevron open={fileListExpanded} />
-                            <span>
-                              {fileListExpanded
-                                ? t("workspace:timeline_showLess")
-                                : overflowCheckpointFiles.length === 1
-                                  ? t("lattice:show1MoreFile")
-                                  : t("lattice:showMoreFiles", {
-                                      count: overflowCheckpointFiles.length,
-                                    })}
-                            </span>
-                          </button>
-                        ) : null}
-                      </DisclosureRegion>
+                      {firstCheckpointFiles.map(renderCheckpointFileRow)}
+                      {overflowCheckpointFiles.length > 0 && fileListHasMounted ? (
+                        <DisclosureRegion open={fileListExpanded}>
+                          {overflowCheckpointFiles.map(renderCheckpointFileRow)}
+                        </DisclosureRegion>
+                      ) : null}
+                      {overflowCheckpointFiles.length > 0 ? (
+                        <button
+                          type="button"
+                          className="flex w-full items-center justify-start gap-1.5 bg-transparent px-2.5 py-1.5 font-system-ui font-normal text-foreground transition-colors hover:bg-[var(--color-background-button-secondary-hover)]"
+                          style={{ fontSize: chatTypographyStyle.fontSize }}
+                          aria-expanded={fileListExpanded}
+                          onClick={() => toggleFileListExpanded(turnSummary.turnId)}
+                        >
+                          <span>
+                            {fileListExpanded
+                              ? t("workspace:timeline_showLess")
+                              : overflowCheckpointFiles.length === 1
+                                ? t("lattice:show1MoreFile")
+                                : t("lattice:showMoreFiles", {
+                                    count: overflowCheckpointFiles.length,
+                                  })}
+                          </span>
+                          <DisclosureChevron
+                            direction="down"
+                            open={fileListExpanded}
+                            className="text-foreground"
+                          />
+                        </button>
+                      ) : null}
                     </div>
                   );
                 })()}
@@ -2987,7 +2939,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       editingUserMessageId,
       enteringMessageRowIds,
       expandedCollapsedWork,
-      expandedFileChangesByTurnId,
       expandedFileListByTurnId,
       expandedUserMessagesById,
       expandedWorkGroupsState,
@@ -3012,7 +2963,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       editingUserMessageId,
       enteringMessageRowIds,
       expandedCollapsedWork,
-      expandedFileChangesByTurnId,
       expandedFileListByTurnId,
       expandedUserMessagesById,
       expandedWorkGroupsState,
