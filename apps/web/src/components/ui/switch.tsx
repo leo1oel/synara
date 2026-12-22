@@ -1,8 +1,8 @@
 "use client";
 
 import { Switch as SwitchPrimitive } from "@base-ui/react/switch";
-import { motion, useReducedMotion, type MotionStyle, type Variants } from "motion/react";
-import type { HTMLAttributes } from "react";
+import { motion, useReducedMotion, type MotionStyle } from "motion/react";
+import { useState, type HTMLAttributes } from "react";
 
 import { fluidSpring } from "~/lib/motionTokens";
 import { cn } from "~/lib/utils";
@@ -27,32 +27,12 @@ function motionDomProps<T extends HTMLAttributes<HTMLElement>>(props: T) {
   return { ...rest, style: (style ?? {}) as MotionStyle };
 }
 
-const switchThumbVariants: Variants = {
-  unchecked: { x: 0, scaleX: 1, scaleY: 1, transformOrigin: "left center" },
-  checked: {
-    x: "var(--switch-thumb-travel)",
-    scaleX: 1,
-    scaleY: 1,
-    transformOrigin: "right center",
-  },
-  uncheckedHover: { x: 0, scaleX: 1.2, scaleY: 1, transformOrigin: "left center" },
-  checkedHover: {
-    x: "var(--switch-thumb-travel)",
-    scaleX: 1.2,
-    scaleY: 1,
-    transformOrigin: "right center",
-  },
-  uncheckedPress: { x: 0, scaleX: 1.4, scaleY: 0.8, transformOrigin: "left center" },
-  checkedPress: {
-    x: "var(--switch-thumb-travel)",
-    scaleX: 1.4,
-    scaleY: 0.8,
-    transformOrigin: "right center",
-  },
-};
-
 function Switch({ className, ...props }: SwitchPrimitive.Root.Props) {
   const reduceMotion = useReducedMotion();
+  // Gesture variants inherited from the track can stay applied to the thumb when a toggle and a
+  // pointer leave land close together, so the thumb's pose is derived from state instead.
+  const [hovered, setHovered] = useState(false);
+  const [pressed, setPressed] = useState(false);
 
   return (
     <SwitchPrimitive.Root
@@ -63,17 +43,18 @@ function Switch({ className, ...props }: SwitchPrimitive.Root.Props) {
       {...props}
       nativeButton
       render={(rootProps, state) => {
-        const resting = state.checked ? "checked" : "unchecked";
-        const hover = state.checked ? "checkedHover" : "uncheckedHover";
-        const press = state.checked ? "checkedPress" : "uncheckedPress";
+        const gestures = !state.disabled && !reduceMotion;
+        const press = gestures && pressed;
+        const hover = gestures && hovered;
 
         return (
           <motion.button
             {...motionDomProps(rootProps)}
-            animate={resting}
-            initial={false}
-            whileHover={state.disabled || reduceMotion ? resting : hover}
-            whileTap={state.disabled || reduceMotion ? resting : press}
+            onHoverStart={() => setHovered(true)}
+            onHoverEnd={() => setHovered(false)}
+            onTapStart={() => setPressed(true)}
+            onTap={() => setPressed(false)}
+            onTapCancel={() => setPressed(false)}
           >
             <SwitchPrimitive.Thumb
               className={SWITCH_THUMB_CLASS_NAME}
@@ -81,7 +62,13 @@ function Switch({ className, ...props }: SwitchPrimitive.Root.Props) {
               render={(thumbProps) => (
                 <motion.span
                   {...motionDomProps(thumbProps)}
-                  variants={switchThumbVariants}
+                  initial={false}
+                  animate={{
+                    x: state.checked ? "var(--switch-thumb-travel)" : 0,
+                    scaleX: press ? 1.4 : hover ? 1.2 : 1,
+                    scaleY: press ? 0.8 : 1,
+                    transformOrigin: state.checked ? "right center" : "left center",
+                  }}
                   transition={reduceMotion ? { duration: 0 } : fluidSpring.moderate}
                 />
               )}
