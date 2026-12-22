@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { ProjectId, ThreadId, TodoId, type Todo } from "@synara/contracts";
 
@@ -49,12 +49,11 @@ describe("resolveInboxDay", () => {
   });
 
   describe("across daylight-saving changes (Europe/Rome)", () => {
-    const originalTimeZone = process.env.TZ;
     beforeAll(() => {
-      process.env.TZ = "Europe/Rome";
+      vi.stubEnv("TZ", "Europe/Rome");
     });
     afterAll(() => {
-      process.env.TZ = originalTimeZone;
+      vi.unstubAllEnvs();
     });
 
     it.each([
