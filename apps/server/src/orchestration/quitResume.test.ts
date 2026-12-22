@@ -1,7 +1,7 @@
 import { ProviderCommandReactor } from "./Services/ProviderCommandReactor.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ProjectId, ThreadId, TurnId, type OrchestrationCommand } from "@synara/contracts";
-import { Deferred, Duration, Effect, FileSystem, Layer, Option } from "effect";
+import { Deferred, Duration, Effect, Fiber, FileSystem, Layer, Option, Queue } from "effect";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ServerConfig } from "../config";
@@ -481,6 +481,14 @@ describe("planQuitResumeTurns", () => {
   });
 });
 
+type Claim = "first" | "second";
+type Step = { readonly name: Claim; readonly free: boolean };
+
+const nextOrder = (steps: ReadonlyArray<Step>): ReadonlyArray<Claim> | undefined => {
+  const turnTo = steps.findLastIndex(({ name, free }) => free && name === "first");
+  return turnTo === -1 ? undefined : [...steps.slice(0, turnTo).map(({ name }) => name), "second"];
+};
+
 describe("quit resume record file", () => {
   const serverConfigLayer = ServerConfig.layerTest(process.cwd(), {
     prefix: "synara-quit-resume-",
@@ -651,6 +659,94 @@ describe("quit resume record file", () => {
     expect(result.next).toEqual({ kind: "record", record: second, claimPath });
     expect(result.concurrent.filter((entry) => entry.kind === "record")).toHaveLength(1);
     expect(result.concurrent.some((entry) => entry.kind !== "record")).toBe(true);
+  });
+
+  // Intent: CI once saw both of two simultaneous claims return the record, because the second one
+  // looked for it just after the first had renamed it.
+  it("gives the record to one of two overlapping claims in every order of their file operations", async () => {
+    const record = makeRecord([{ threadId: "a", turnId: "a-turn" }]);
+
+    const claimTwice = (leftBy: "a quit" | "a crash", order: ReadonlyArray<Claim>) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = (yield* ServerConfig).quitResumeStatePath;
+        yield* persistQuitResumeRecord({ path, record });
+        if (leftBy === "a crash") yield* fs.rename(path, `${path}.claimed`);
+
+        const settled = yield* Queue.unbounded<void>();
+        const paused = new Map<Claim, Deferred.Deferred<void>>();
+        const finished = new Set<Claim>();
+        const claim = (name: Claim) => {
+          const inTurn = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
+            Effect.gen(function* () {
+              const turn = yield* Deferred.make<void>();
+              paused.set(name, turn);
+              yield* Queue.offer(settled, undefined);
+              yield* Deferred.await(turn);
+              return yield* operation;
+            });
+          return inTurn(
+            claimQuitResumeRecord(path).pipe(
+              Effect.provideService(FileSystem.FileSystem, {
+                ...fs,
+                exists: (file) => inTurn(fs.exists(file)),
+                readFileString: (file, encoding) => inTurn(fs.readFileString(file, encoding)),
+                rename: (from, to) => inTurn(fs.rename(from, to)),
+              }),
+            ),
+          ).pipe(
+            Effect.tap(() => {
+              finished.add(name);
+              return Queue.offer(settled, undefined);
+            }),
+          );
+        };
+        const claims = [
+          yield* Effect.forkChild(claim("first")),
+          yield* Effect.forkChild(claim("second")),
+        ];
+        yield* Queue.take(settled);
+        yield* Queue.take(settled);
+
+        const steps: Array<Step> = [];
+        let overlapped: boolean | undefined;
+        while (paused.size > 0) {
+          const free = steps.length > 0 && paused.size === 2;
+          const name = order[steps.length] ?? (paused.has("first") ? "first" : "second");
+          if (name === "second") overlapped ??= !finished.has("first");
+          const turn = paused.get(name)!;
+          paused.delete(name);
+          steps.push({ name, free });
+          yield* Deferred.succeed(turn, undefined);
+          yield* Queue.take(settled);
+        }
+        const results = [yield* Fiber.join(claims[0]!), yield* Fiber.join(claims[1]!)];
+        yield* clearQuitResumeRecord(`${path}.claimed`);
+        return { steps, overlapped, kinds: results.map((result) => result.kind) };
+      });
+
+    const wrong: Array<string> = [];
+    const tried = { overlapping: 0, "one after the other": 0 };
+    await run(
+      Effect.gen(function* () {
+        for (const leftBy of ["a quit", "a crash"] as const) {
+          let order: ReadonlyArray<Claim> | undefined = [];
+          while (order !== undefined) {
+            const { steps, overlapped, kinds } = yield* claimTwice(leftBy, order);
+            const winners = kinds.filter((kind) => kind === "record").length;
+            tried[overlapped ? "overlapping" : "one after the other"] += 1;
+            if (winners !== (overlapped ? 1 : 2)) {
+              wrong.push(`left by ${leftBy}, ${steps.map(({ name }) => name).join(" ")}: ${kinds}`);
+            }
+            order = nextOrder(steps);
+          }
+        }
+      }),
+    );
+
+    expect(wrong).toEqual([]);
+    expect(tried["one after the other"]).toBe(2);
+    expect(tried.overlapping).toBeGreaterThan(2);
   });
 
   it("supersedes a stale resume claim with a newer quit-without-resume record", async () => {
