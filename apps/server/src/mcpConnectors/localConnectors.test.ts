@@ -2,7 +2,7 @@ import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as Path from "node:path";
 import * as Http from "node:http";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { McpConnectorRuntime } from "./runtime.ts";
 import { normalizeConnectorInput } from "./config.ts";
 import { ACTIVE_AGENT_HOST_PROFILE } from "../agentGateway/hostProfile.ts";
@@ -18,11 +18,19 @@ const initialize = {
   },
 };
 
-function harness(activeOwners: Set<string> = new Set(["owner", "other"])) {
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.resetModules();
+});
+
+function harness(
+  activeOwners: Set<string> = new Set(["owner", "other"]),
+  Runtime: typeof McpConnectorRuntime = McpConnectorRuntime,
+) {
   let saved: string | null = null;
   let registrations: ReadonlyArray<{ name: string; connectorId: string }> = [];
   let now = Date.now();
-  const runtime = new McpConnectorRuntime({
+  const runtime = new Runtime({
     load: async () => saved,
     save: async (document) => {
       saved = document;
@@ -167,6 +175,76 @@ describe("local connector approval and execution", () => {
       expect(h.saved()).not.toContain("test-secret");
     } finally {
       await h.runtime.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("gives each Lattice session its own subprocess, so one crash leaves the other answering", async () => {
+    vi.stubEnv("AGENT_HOST_PROFILE", "lattice");
+    vi.resetModules();
+    const { McpConnectorRuntime: LatticeRuntime } = await import("./runtime.ts");
+    const dir = await mkdtemp(Path.join(tmpdir(), "synara-mcp-lattice-"));
+    const fixture = Path.join(dir, "server.mjs");
+    await writeFile(
+      fixture,
+      `
+      import { createInterface } from "node:readline";
+      const send = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+      createInterface({ input: process.stdin }).on("line", (line) => {
+        const m = JSON.parse(line);
+        if (m.method === "initialize") send(m.id, { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } });
+        else if (m.method === "tools/call" && m.params.name === "pid") send(m.id, { content: [{ type: "text", text: String(process.pid) }] });
+        else if (m.method === "tools/call" && m.params.name === "crash") process.exit(1);
+      });
+      process.stdin.on("end", () => process.exit(0));
+    `,
+    );
+    const h = harness(new Set(["owner", "other"]), LatticeRuntime);
+    try {
+      await h.runtime.init();
+      const proposal = await h.runtime.proposeAdd(
+        { name: "Fixture", command: process.execPath, args: [fixture], cwd: dir },
+        "thread",
+      );
+      await h.runtime.resolveProposal({ proposalId: proposal.proposalId, resolution: "accepted" });
+      const { connectorId } = h.runtime.list()[0]!;
+      const open = async (ownerToken: string) => {
+        const { sessionId } = await h.runtime.forward(connectorId, {
+          method: "POST",
+          ownerToken,
+          body: initialize,
+        });
+        return async (name: string) => {
+          const { body } = await h.runtime.forward(connectorId, {
+            method: "POST",
+            ownerToken,
+            sessionId: sessionId!,
+            body: { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: {} } },
+          });
+          return (body as { value: { result?: { content: unknown }; error?: unknown } }).value;
+        };
+      };
+      const [callA, callB] = await Promise.all([open("owner"), open("other")]);
+      const pidA = await callA("pid");
+      const pidB = await callB("pid");
+      expect(pidA.result?.content).toEqual([
+        { type: "text", text: expect.stringMatching(/^\d+$/) },
+      ]);
+      expect(pidB.result?.content).toEqual([
+        { type: "text", text: expect.stringMatching(/^\d+$/) },
+      ]);
+      expect(pidB.result?.content).not.toEqual(pidA.result?.content);
+
+      expect(await callA("crash")).toHaveProperty("error");
+      expect(await callA("pid")).toHaveProperty("error");
+      expect(await callB("pid")).toEqual(pidB);
+    } finally {
+      // Descendants of a child that exited by itself cannot be captured, so disposal reports them unproven.
+      await h.runtime
+        .dispose()
+        .catch((error: unknown) =>
+          expect(error).toHaveProperty("name", "ProviderProcessExitUnprovenError"),
+        );
       await rm(dir, { recursive: true, force: true });
     }
   }, 30_000);

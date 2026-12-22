@@ -1,8 +1,9 @@
 import type { ProviderRuntimeEvent } from "@synara/contracts";
 import { ThreadId } from "@synara/contracts";
-import { Effect } from "effect";
-import { describe, expect, it } from "vitest";
+import { Deferred, Effect } from "effect";
+import { describe, expect, it, vi } from "vitest";
 
+import { PersistenceSqlError } from "../../persistence/Errors.ts";
 import {
   asEventId,
   asMessageId,
@@ -11,80 +12,139 @@ import {
   waitFor,
 } from "../testing/providerCommandReactorHarness.ts";
 
-type Step = "terminal" | "repeated terminal" | "restart";
+type Disturbance = "repeated terminal" | "restart";
+type Moment = "before the terminal" | "while the start is in flight" | "after the start";
 
-function orderings<T>(items: readonly T[]): T[][] {
-  if (items.length <= 1) return [[...items]];
-  return items.flatMap((item, index) =>
-    orderings([...items.slice(0, index), ...items.slice(index + 1)]).map((rest) => [item, ...rest]),
-  );
-}
+const repeats = [undefined, "while the start is in flight", "after the start"] as const;
+const restarts = [undefined, "before the terminal", ...repeats.slice(1)] as const;
 
-// Approved plan for the v2.5.0 merge: a queued message starts at most once and in queue order,
-// whatever order the live turn's terminal, a repeated terminal and a server restart arrive in.
+const cases = repeats.flatMap((repeat) =>
+  restarts.flatMap((restart) =>
+    [false, true].flatMap((writeFails) => {
+      const orders: Disturbance[][] =
+        repeat && repeat === restart
+          ? [
+              ["repeated terminal", "restart"],
+              ["restart", "repeated terminal"],
+            ]
+          : [["repeated terminal", "restart"]];
+      return orders.map((order) => {
+        const at = { "repeated terminal": repeat, restart };
+        const steps = order.flatMap((disturbance) =>
+          at[disturbance] ? [{ disturbance, moment: at[disturbance] as Moment }] : [],
+        );
+        const label = [
+          ...steps.map(({ disturbance, moment }) => `${disturbance} ${moment}`),
+          ...(writeFails ? ["one failed promotion write"] : []),
+        ].join(", ");
+        return [label || "nothing else", { steps, writeFails }] as const;
+      });
+    }),
+  ),
+);
+
 describe("ProviderCommandReactor queued follow-ups", () => {
-  const { createHarness, seedQueuedTurnBehindLiveTurn, settleLiveTurn } =
+  const { createHarness, readHarnessThread, seedQueuedTurnBehindLiveTurn, settleLiveTurn } =
     useProviderCommandReactorHarness();
 
-  it.each(
-    orderings<Step>(["terminal", "repeated terminal", "restart"]).map((order) => [
-      order.join(", then "),
-      order,
-    ]),
-  )("starts each queued message once and in order after %s", async (_label, order) => {
-    const harness = await createHarness();
-    const threadId = ThreadId.makeUnsafe("thread-1");
-    const liveTurnId = asTurnId("bounded-live");
-    await seedQueuedTurnBehindLiveTurn(harness, {
-      liveTurnId,
-      messageId: asMessageId("bounded-first"),
-      text: "first",
-    });
-    await seedQueuedTurnBehindLiveTurn(harness, {
-      liveTurnId,
-      messageId: asMessageId("bounded-second"),
-      text: "second",
-    });
-    harness.sendTurn.mockImplementation(() => {
-      harness.setRuntimeSessionTurnState({
-        threadId: "thread-1",
-        status: "running",
-        activeTurnId: asTurnId("turn-1"),
+  it.each(cases)(
+    "starts each queued message at most once and in order with %s",
+    async (_label, { steps, writeFails }) => {
+      const harness = await createHarness();
+      const threadId = ThreadId.makeUnsafe("thread-1");
+      const liveTurnId = asTurnId("live");
+      await seedQueuedTurnBehindLiveTurn(harness, {
+        liveTurnId,
+        messageId: asMessageId("first"),
+        text: "first",
       });
-      return Effect.succeed({ threadId, turnId: asTurnId("turn-1") });
-    });
-    let drain = harness.drain;
-    let terminals = 0;
-    for (const step of order) {
-      if (step === "restart") {
-        const fresh = await harness.restartReactor();
-        await fresh.start();
-        drain = () => Effect.runPromise(fresh.reactor.drain);
-      } else if (terminals === 0) {
-        terminals += 1;
-        await settleLiveTurn(harness, { turnId: liveTurnId, eventId: "bounded-terminal-0" });
+      await seedQueuedTurnBehindLiveTurn(harness, {
+        liveTurnId,
+        messageId: asMessageId("second"),
+        text: "second",
+      });
+      const started = () => harness.sendTurn.mock.calls.map(([input]) => input.input);
+      const firstStart = Deferred.makeUnsafe<void>();
+      harness.sendTurn.mockImplementation(() => {
+        const turnId = asTurnId(`turn-${harness.sendTurn.mock.calls.length}`);
+        const accepted =
+          harness.sendTurn.mock.calls.length === 1 ? Deferred.await(firstStart) : Effect.void;
+        return accepted.pipe(
+          Effect.map(() => {
+            harness.setRuntimeSessionTurnState({
+              threadId: "thread-1",
+              status: "running",
+              activeTurnId: turnId,
+            });
+            return { threadId, turnId };
+          }),
+        );
+      });
+      if (writeFails) {
+        vi.spyOn(harness.queuedTurnPromotionRepository, "markPromoted").mockReturnValueOnce(
+          Effect.fail(
+            new PersistenceSqlError({
+              operation: "QueuedTurnPromotion.markPromoted",
+              detail: "transient",
+            }),
+          ),
+        );
+      }
+
+      let drain = harness.drain;
+      const disturb = async (moment: Moment) => {
+        for (const step of steps) {
+          if (step.moment !== moment) continue;
+          if (step.disturbance === "restart") {
+            const fresh = await harness.restartReactor();
+            // Recovery waits out the 30 s lease a dead server left on the start it was sending.
+            await Effect.runPromise(harness.sql`
+              UPDATE orchestration_event_deliveries
+              SET claim_expires_at = '2020-01-01T00:00:00.000Z' WHERE state = 'inflight'
+            `);
+            await fresh.start();
+            drain = () => Effect.runPromise(fresh.reactor.drain);
+          } else {
+            await harness.emitRuntimeEvent({
+              type: "turn.completed",
+              eventId: asEventId("live-terminal-repeated"),
+              provider: "codex",
+              threadId,
+              createdAt: new Date().toISOString(),
+              turnId: liveTurnId,
+              payload: { state: "completed" },
+              providerRefs: {},
+            } as ProviderRuntimeEvent);
+          }
+        }
+      };
+
+      await disturb("before the terminal");
+      await settleLiveTurn(harness, { turnId: liveTurnId, eventId: "live-terminal" });
+      await waitFor(() => started().length >= 1);
+      await disturb("while the start is in flight");
+      await Effect.runPromise(Deferred.succeed(firstStart, undefined));
+      await drain();
+      await disturb("after the start");
+      await drain();
+      expect(started()).toEqual(["first"]);
+
+      await settleLiveTurn(harness, { turnId: asTurnId("turn-1"), eventId: "first-terminal" });
+      const cutOff = steps.some(
+        ({ disturbance, moment }) =>
+          disturbance === "restart" && moment === "while the start is in flight",
+      );
+      if (cutOff) {
+        await waitFor(async () =>
+          (await readHarnessThread(harness))!.activities.some(
+            ({ kind }) => kind === "provider.turn.start.failed",
+          ),
+        );
       } else {
-        terminals += 1;
-        await harness.emitRuntimeEvent({
-          type: "turn.completed",
-          eventId: asEventId(`bounded-terminal-${terminals}`),
-          provider: "codex",
-          threadId,
-          createdAt: new Date().toISOString(),
-          turnId: liveTurnId,
-          payload: { state: "completed" },
-          providerRefs: {},
-        } as ProviderRuntimeEvent);
+        await waitFor(() => started().length >= 2);
       }
       await drain();
-    }
-    await waitFor(() => harness.sendTurn.mock.calls.length >= 1);
-    await drain();
-    expect(harness.sendTurn.mock.calls.map(([input]) => input.input)).toEqual(["first"]);
-
-    await settleLiveTurn(harness, { turnId: asTurnId("turn-1"), eventId: "bounded-first-done" });
-    await waitFor(() => harness.sendTurn.mock.calls.length >= 2);
-    await drain();
-    expect(harness.sendTurn.mock.calls.map(([input]) => input.input)).toEqual(["first", "second"]);
-  });
+      expect(started()).toEqual(cutOff ? ["first"] : ["first", "second"]);
+    },
+  );
 });

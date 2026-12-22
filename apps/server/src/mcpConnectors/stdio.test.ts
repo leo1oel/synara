@@ -350,7 +350,6 @@ describe("StdioConnectorSessions", () => {
     await sessions.dispose();
   });
 
-  // Lattice keeps per-session connector processes (approved scope for the v2.5.0 sync).
   it("gives each session its own process when sharing is off, so one crash leaves other chats running", async () => {
     const statusEvents: boolean[] = [];
     const sessions = new StdioConnectorSessions(

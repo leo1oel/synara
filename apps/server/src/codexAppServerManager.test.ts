@@ -6404,8 +6404,6 @@ describe("collab child conversation routing", () => {
     expect(context.session).toMatchObject({ status: "ready", activeTurnId: undefined });
   });
 
-  // Approved plan for the v2.5.0 merge: Stop interrupts only the running turn. Bounded check over
-  // every sequence of up to three start, abort or completion notifications for another turn.
   const otherTurnNotifications = {
     started: {
       method: "turn/started",

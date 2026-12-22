@@ -65,7 +65,7 @@ describe("Synara harness policy", () => {
     }
   });
 
-  it("tells every session that Mermaid fences render as diagrams", () => {
+  it("tells every standalone Synara session that Mermaid fences render as diagrams", () => {
     for (const gatewayControlAvailable of [true, false] as const) {
       const policy = renderSynaraHarnessPolicy({ gatewayControlAvailable });
       assert.include(policy, "Mermaid fences render as diagrams");
