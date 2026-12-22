@@ -6,6 +6,10 @@ are in git history.
 
 ## Pull request CI (`ci.yml`)
 
+A push to a `tmp/**` branch runs the same jobs without a pull request, to check a
+commit early; delete the branch afterwards. A first push runs every lane, a newer
+push to the same branch cancels the older run, and the run saves no shared cache.
+
 The required check, **Format, Lint, Typecheck, Test, Browser Test, Build**, only
 aggregates: it fails unless every lane succeeded and all lanes reported the same
 docs-only decision. No lane waits on another. Each heavy lane runs
