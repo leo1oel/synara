@@ -10,6 +10,7 @@ import {
   SYNARA_OPEN_REVIEW,
   SYNARA_SETTINGS_SECTION_READY,
 } from "../embedMode";
+import { useStore } from "../store";
 import {
   ALPHA_PROJECT_ID,
   ALPHA_THREAD_ID,
@@ -164,8 +165,8 @@ describe("settings in the embedding host", () => {
 describe("an approval waiting in the embedded panel", () => {
   const REQUEST_ID = ApprovalRequestId.makeUnsafe("approval-waiting");
 
-  function snapshotAwaitingApproval(snapshotSequence: number) {
-    const base = thread(ALPHA_THREAD_ID, ALPHA_PROJECT_ID, "Check the repository");
+  function snapshotAwaitingApproval(snapshotSequence: number, title: string) {
+    const base = thread(ALPHA_THREAD_ID, ALPHA_PROJECT_ID, title);
     return {
       ...buildSnapshot([
         {
@@ -226,15 +227,16 @@ describe("an approval waiting in the embedded panel", () => {
   ])(
     "stays answerable after the panel closes and reconnects to $server",
     async ({ instanceId, snapshotSequence }) => {
-      panelServer.snapshot = snapshotAwaitingApproval(5);
+      panelServer.snapshot = snapshotAwaitingApproval(5, "Check the repository");
       const panel = await mountEmbeddedPanel(`/${ALPHA_THREAD_ID}`);
       try {
         await expect.element(approve(), WAIT).toBeVisible();
+        sendFromHost({ type: LATTICE_AGENT_PANEL_VISIBILITY, visible: true });
 
         sendFromHost({ type: LATTICE_AGENT_PANEL_VISIBILITY, visible: false });
         Object.assign(panelServer, {
           instanceId,
-          snapshot: snapshotAwaitingApproval(snapshotSequence),
+          snapshot: snapshotAwaitingApproval(snapshotSequence, "Check the repository again"),
           holdShellSnapshot: true,
           threadSubscriptions: 0,
         });
@@ -242,10 +244,17 @@ describe("an approval waiting in the embedded panel", () => {
         // The conversation's detail lands before the sidebar snapshot that replaces the old server's.
         await vi.waitFor(() => expect(panelServer.threadSubscriptions).toBeGreaterThan(0), WAIT);
         panelServer.sendShellSnapshot();
+        await vi.waitFor(
+          () =>
+            expect(useStore.getState().sidebarThreadSummaryById[ALPHA_THREAD_ID]?.title).toBe(
+              "Check the repository again",
+            ),
+          WAIT,
+        );
         sendFromHost({ type: LATTICE_AGENT_PANEL_VISIBILITY, visible: true });
 
-        await expect.element(approve(), WAIT).toBeVisible();
-        await approve().click();
+        // The page rereads a running conversation about every 4.5 s, which would hide a lost approval.
+        await approve().click({ timeout: 3_000 });
         await vi.waitFor(() => expect(panelServer.commands).toHaveLength(1), WAIT);
         expect(panelServer.commands[0]).toMatchObject({
           type: "thread.approval.respond",

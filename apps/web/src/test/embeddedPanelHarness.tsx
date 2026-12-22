@@ -8,6 +8,7 @@ import {
   ProjectId,
   ThreadId,
   type TurnId,
+  WS_COMPATIBILITY_QUERY,
   WS_METHODS,
   type WsWelcomePayload,
 } from "@synara/contracts";
@@ -188,6 +189,12 @@ export const panelServer = {
   commands: [] as Array<{ readonly [key: string]: unknown }>,
 };
 
+function threadDetail(threadId: unknown) {
+  const { snapshotSequence, threads } = panelServer.snapshot;
+  const detail = threads.find((entry) => entry.id === threadId);
+  return detail ? { snapshotSequence, thread: detail } : null;
+}
+
 function resolveWsRpc(tag: string): unknown {
   if (tag === ORCHESTRATION_WS_METHODS.getShellSnapshot) {
     return createShellSnapshotFromReadModel(panelServer.snapshot);
@@ -236,6 +243,12 @@ const connections = new Set<PanelConnection>();
 const wsLink = ws.link(/ws(s)?:\/\/.*/);
 const worker = setupWorker(
   wsLink.addEventListener("connection", ({ client }) => {
+    // The real server refuses a page that still names the instance it replaced; only then does the page negotiate again.
+    const expected = client.url.searchParams.get(WS_COMPATIBILITY_QUERY.serverInstanceId);
+    if (expected !== null && expected !== panelServer.instanceId) {
+      client.close(1008, "server replaced");
+      return;
+    }
     connections.add(client);
     client.addEventListener("close", () => connections.delete(client));
     client.addEventListener("message", (event) => {
@@ -263,13 +276,12 @@ const worker = setupWorker(
       }
       if (method === ORCHESTRATION_WS_METHODS.subscribeThread && "threadId" in body) {
         panelServer.threadSubscriptions += 1;
-        const { snapshot } = panelServer;
-        const detail = snapshot.threads.find((entry) => entry.id === body.threadId);
-        if (!detail) return;
-        sendEffectRpcChunk(client, id, {
-          kind: "snapshot",
-          snapshot: { snapshotSequence: snapshot.snapshotSequence, thread: detail },
-        });
+        const snapshot = threadDetail(body.threadId);
+        if (snapshot) sendEffectRpcChunk(client, id, { kind: "snapshot", snapshot });
+        return;
+      }
+      if (method === ORCHESTRATION_WS_METHODS.getThreadDetailSnapshot && "threadId" in body) {
+        sendEffectRpcExit(client, id, threadDetail(body.threadId));
         return;
       }
       if (method === ORCHESTRATION_WS_METHODS.dispatchCommand) {
