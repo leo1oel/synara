@@ -11,6 +11,8 @@ on:
   push:
     branches:
       - main
+      # Lets a commit be checked before it has a pull request.
+      - "tmp/**"
 
 permissions:
   contents: read

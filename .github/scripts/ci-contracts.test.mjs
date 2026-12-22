@@ -458,6 +458,57 @@ test("only pushes to main write the large shared archives", () => {
     assert.ok(!read(`../workflows/${file}`).includes("save-modules"), file);
   }
 });
+// The ask: a tmp/ push starts CI, and never anything that could publish or deploy.
+test("a tmp/ branch push runs CI and reaches no workflow that holds a credential", () => {
+  const glob = (pattern) =>
+    new RegExp(
+      `^${pattern.replace(/\*\*|\*|[.+?^${}()|[\]\\]/g, (part) =>
+        part === "**" ? ".*" : part === "*" ? "[^/]*" : `\\${part}`,
+      )}$`,
+    );
+  const runsOnPush = (on, branch) => {
+    if (typeof on === "string" || Array.isArray(on)) return [on].flat().includes("push");
+    if (!("push" in on)) return false;
+    const push = on.push ?? {};
+    if (push.branches) {
+      return push.branches.reduce((runs, pattern) => {
+        const negated = pattern.startsWith("!");
+        return glob(negated ? pattern.slice(1) : pattern).test(branch) ? !negated : runs;
+      }, false);
+    }
+    if (push["branches-ignore"]) {
+      return !push["branches-ignore"].some((pattern) => glob(pattern).test(branch));
+    }
+    return !push.tags && !push["tags-ignore"];
+  };
+  const workflows = readdirSync(new URL("../workflows/", import.meta.url)).map((file) => [
+    file,
+    yaml.parse(read(`../workflows/${file}`)),
+  ]);
+  for (const branch of ["tmp/check", "tmp/merge/v2.5.0"]) {
+    const reached = workflows.filter(
+      ([, { on }]) =>
+        runsOnPush(on, branch) ||
+        Object.keys(on).some((e) => ["create", "workflow_run"].includes(e)),
+    );
+    assert.ok(
+      reached.some(([file]) => file === "ci.yml"),
+      branch,
+    );
+    for (const [file, definition] of reached) {
+      assert.doesNotMatch(JSON.stringify(definition), /\bsecrets\b/, file);
+      assert.deepEqual(definition.permissions, { contents: "read" }, file);
+      for (const [name, job] of Object.entries(definition.jobs)) {
+        const where = `${file} ${name}`;
+        assert.equal(job.environment, undefined, where);
+        assert.equal(job.uses, undefined, where);
+        for (const [scope, access] of Object.entries(job.permissions ?? {})) {
+          assert.equal(access, "read", `${where} ${scope}`);
+        }
+      }
+    }
+  }
+});
 test("a closed pull request's caches are deleted without running its code", () => {
   const cleanup = yaml.parse(read("../workflows/pr-cache-cleanup.yml"));
   assert.deepEqual(cleanup.on, { pull_request_target: { types: ["closed"] } });
