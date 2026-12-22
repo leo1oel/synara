@@ -130,6 +130,11 @@ typing, undo, and redo with the real editor browser tests before removing it:
 bun run --cwd apps/web test:browser src/components/codeEditor/CodeEditorPane.browser.tsx
 ```
 
+The pinned `@vitest/mocker` patch decodes the importer path that browser mode reads
+from a stack URL. Without it, relative `vi.mock` calls silently do nothing when the
+checkout path has a space. When upgrading Vitest, carry the patch over or confirm
+upstream decodes the path; `apps/web/src/test/mockImporterPath.test.ts` covers it.
+
 The pinned `@effect/platform-node-shared` patch preserves Windows spawn options
 and rejects invalid PIDs before converting child handles into process-group
 signals. Windows group cleanup must launch `taskkill` directly with

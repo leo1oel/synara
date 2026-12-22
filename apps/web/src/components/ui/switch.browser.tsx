@@ -4,11 +4,29 @@
 
 import "../../index.css";
 
-import { page, userEvent } from "vitest/browser";
+import { cdp, page, userEvent } from "vitest/browser";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
 import { Switch } from "./switch";
+
+async function renderEmbeddedSwitches() {
+  document.documentElement.dataset.synaraEmbed = "true";
+  const host = document.createElement("div");
+  host.className = "app-settings-surface flex gap-4 p-10";
+  host.style.setProperty("--lattice-settings-line-strong", "#71717a");
+  host.style.setProperty("--lattice-settings-accent", "#2563eb");
+  host.style.setProperty("--lattice-settings-panel", "#ffffff");
+  document.body.append(host);
+  const mounted = await render(
+    <>
+      <Switch aria-label="Embedded" defaultChecked />
+      <Switch aria-label="Embedded disabled" disabled />
+    </>,
+    { container: host },
+  );
+  return mounted;
+}
 
 describe("Switch", () => {
   afterEach(async () => {
@@ -45,20 +63,7 @@ describe("Switch", () => {
   });
 
   it("uses the compact 28 by 16 geometry in embedded settings", async () => {
-    document.documentElement.dataset.synaraEmbed = "true";
-    const host = document.createElement("div");
-    host.className = "app-settings-surface flex gap-4 p-10";
-    host.style.setProperty("--lattice-settings-line-strong", "#71717a");
-    host.style.setProperty("--lattice-settings-accent", "#2563eb");
-    host.style.setProperty("--lattice-settings-panel", "#ffffff");
-    document.body.append(host);
-    const mounted = await render(
-      <>
-        <Switch aria-label="Embedded" defaultChecked />
-        <Switch aria-label="Embedded disabled" disabled />
-      </>,
-      { container: host },
-    );
+    const mounted = await renderEmbeddedSwitches();
     const toggle = mounted.getByRole("switch", { name: "Embedded", exact: true }).element();
     const thumb = toggle.querySelector<HTMLElement>("[data-slot='switch-thumb']")!;
 
@@ -83,5 +88,34 @@ describe("Switch", () => {
     await page.screenshot();
 
     await mounted.unmount();
+  });
+
+  it("rests the thumb when the pointer leaves right after a toggle", async () => {
+    const session = cdp() as {
+      send(method: "Emulation.setCPUThrottlingRate", params: { rate: number }): Promise<void>;
+    };
+    // A slowed page lets the leave land while the toggle is still settling.
+    await session.send("Emulation.setCPUThrottlingRate", { rate: 8 });
+    try {
+      for (let round = 0; round < 16; round++) {
+        const mounted = await renderEmbeddedSwitches();
+        const toggle = mounted.getByRole("switch", { name: "Embedded", exact: true }).element();
+        const thumb = toggle.querySelector<HTMLElement>("[data-slot='switch-thumb']")!;
+        await userEvent.hover(toggle);
+        await expect.poll(() => thumb.getBoundingClientRect().width).toBeCloseTo(14.4, 1);
+        // A stretched thumb is anchored at its far edge, so only a resting one sits at these offsets.
+        for (const offset of [2, 14]) {
+          await userEvent.click(toggle);
+          await userEvent.unhover(toggle);
+          await expect
+            .poll(() => thumb.getBoundingClientRect().left - toggle.getBoundingClientRect().left)
+            .toBeCloseTo(offset, 1);
+        }
+        await mounted.unmount();
+        document.body.innerHTML = "";
+      }
+    } finally {
+      await session.send("Emulation.setCPUThrottlingRate", { rate: 1 });
+    }
   });
 });

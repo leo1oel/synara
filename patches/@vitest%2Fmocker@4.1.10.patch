@@ -1,0 +1,35 @@
+diff --git a/dist/node.js b/dist/node.js
+index e1fda0aa6c7868171952170a2cb6b1ac04666181..522410f8348c68f6e9518eae7658698ae605cda8 100644
+--- a/dist/node.js
++++ b/dist/node.js
+@@ -228,6 +228,14 @@ function interceptorPlugin(options = {}) {
+ }
+ 
+ const VALID_ID_PREFIX = "/@id/";
++// Browser mode reads the importer from a stack URL, so a checkout path with a space arrives percent-encoded.
++function decodeImporter(importer) {
++	try {
++		return importer && decodeURI(importer);
++	} catch {
++		return importer;
++	}
++}
+ class ServerMockResolver {
+ 	constructor(server, options = {}) {
+ 		this.server = server;
+@@ -271,6 +279,7 @@ class ServerMockResolver {
+ 		});
+ 	}
+ 	async resolveId(id, importer) {
++		importer = decodeImporter(importer);
+ 		const resolved = await this.server.pluginContainer.resolveId(id, importer, { ssr: false });
+ 		if (!resolved) {
+ 			return null;
+@@ -300,6 +309,7 @@ class ServerMockResolver {
+ 		};
+ 	}
+ 	async resolveMockId(rawId, importer) {
++		importer = decodeImporter(importer);
+ 		if (!this.server.moduleGraph.getModuleById(importer) && !importer.startsWith(this.server.config.root)) {
+ 			importer = join$1(this.server.config.root, importer);
+ 		}

@@ -4,8 +4,8 @@ import { describe, expect, it } from "vitest";
 import { compileReactModule } from "../test/reactCompiler";
 
 describe("ChatMarkdown React Compiler coverage", () => {
-  it("compiles every function in ChatMarkdown.tsx without bailouts", () => {
-    const events = compileReactModule(join(import.meta.dirname, "ChatMarkdown.tsx"));
+  it("compiles every function in ChatMarkdown.tsx without bailouts", async () => {
+    const events = await compileReactModule(join(import.meta.dirname, "ChatMarkdown.tsx"));
     const errors = events
       .filter((event) => event.kind === "CompileError")
       .map(
