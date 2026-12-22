@@ -5,7 +5,7 @@ import { useNavigate, useParams, useRouter } from "@tanstack/react-router";
 import { useMemo, useEffect, useRef, useState } from "react";
 import { toastManager } from "../components/ui/toast";
 import { resolveVisibleToastThreadIds } from "../components/ui/toastRouteVisibility";
-import { useAppSettings } from "../appSettings";
+import { useAppSettings, type AppSettings } from "../appSettings";
 import { readEmbedMode } from "../embedMode";
 import { MATES_ON } from "../betaFeatures";
 import { isElectron } from "../env";
@@ -255,8 +255,6 @@ export function TaskCompletionNotifications() {
       [activeThreadId, canvasWorkId],
     ),
   );
-  const [notificationThreadsSelector] = useState(() => createNotificationThreadsSelector());
-  const threads = useStore(notificationThreadsSelector);
   const [sidebarSummariesSelector] = useState(() => createSidebarThreadSummariesSelector());
   const sidebarSummaries = useStore(sidebarSummariesSelector);
   const snoozedThreadIds = useMemo(
@@ -270,7 +268,6 @@ export function TaskCompletionNotifications() {
     () => resolveEmbedNotificationProjectIds(embedMode, projects),
     [embedMode, projects],
   );
-  const terminalStateByThreadId = useTerminalStateStore((store) => store.terminalStateByThreadId);
   const panelReadableByHost = usePanelReadableByHost();
   // Mates (Beta): the Mates page shows a mate's chat and a task without a `$threadId` route.
   const matesPageThreadIds = useMatesPageThreadIds();
@@ -319,11 +316,6 @@ export function TaskCompletionNotifications() {
   }, [completedUnread, hostOrigin, running, waiting, workspaceRoot]);
   const matesMates = useMatesStore((store) => store.data.mates);
   const router = useRouter();
-  const previousThreadsRef = useRef<readonly Thread[]>([]);
-  const previousTerminalStateRef = useRef(terminalStateByThreadId);
-  const [runtimeStartedAtMs] = useState(() => Date.now());
-  const readyRef = useRef(false);
-  const notifiedCompletionKeysRef = useRef(new Set<string>());
   const notifiedSnoozeKeysRef = useRef(new Set<string>());
   const previousMateStatusRef = useRef<ReadonlyMap<string, Mate["status"]> | null>(null);
   const previousMateSpokeRef = useRef<ReadonlyMap<string, string | null> | null>(null);
@@ -490,6 +482,43 @@ export function TaskCompletionNotifications() {
     settings.enableTaskCompletionToasts,
     matesMates,
   ]);
+
+  useThreadAndTerminalNotifications({
+    navigate,
+    notificationProjectIds,
+    settings,
+    threadsHydrated,
+    snoozedThreadIds,
+    visibleThreadIds,
+  });
+
+  return null;
+}
+
+// V8 can otherwise keep evicted transcripts in the closure context shared with reminder callbacks.
+function useThreadAndTerminalNotifications({
+  navigate,
+  notificationProjectIds,
+  settings,
+  threadsHydrated,
+  snoozedThreadIds,
+  visibleThreadIds,
+}: {
+  navigate: ReturnType<typeof useNavigate>;
+  notificationProjectIds: ReturnType<typeof resolveEmbedNotificationProjectIds>;
+  settings: AppSettings;
+  threadsHydrated: boolean;
+  snoozedThreadIds: ReadonlySet<ThreadId>;
+  visibleThreadIds: ReadonlySet<ThreadId>;
+}) {
+  const [notificationThreadsSelector] = useState(createNotificationThreadsSelector);
+  const threads = useStore(notificationThreadsSelector);
+  const terminalStateByThreadId = useTerminalStateStore((store) => store.terminalStateByThreadId);
+  const previousThreadsRef = useRef<readonly Thread[]>([]);
+  const previousTerminalStateRef = useRef(terminalStateByThreadId);
+  const [runtimeStartedAtMs] = useState(() => Date.now());
+  const readyRef = useRef(false);
+  const notifiedCompletionKeysRef = useRef(new Set<string>());
 
   useEffect(() => {
     if (!threadsHydrated) {
@@ -664,8 +693,6 @@ export function TaskCompletionNotifications() {
     threadsHydrated,
     visibleThreadIds,
   ]);
-
-  return null;
 }
 
 export function buildNotificationSettingsSupportText(

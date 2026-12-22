@@ -575,7 +575,10 @@ import { createThreadFindHighlightStore, type ThreadFindMatch } from "./chat/thr
 import { useChatAutomationCreation } from "./chat/useChatAutomationCreation";
 import { useChatAutomationSetup } from "./chat/useChatAutomationSetup";
 import { useChatComposerCommands } from "./chat/useChatComposerCommands";
-import { useChatComposerDraft } from "./chat/useChatComposerDraft";
+import {
+  type ChatComposerDraftController,
+  useChatComposerDraft,
+} from "./chat/useChatComposerDraft";
 import { useChatComposerEditing } from "./chat/useChatComposerEditing";
 import { useChatKeyboardShortcuts } from "./chat/useChatKeyboardShortcuts";
 import { useComposerEffortCycle } from "./chat/useComposerEffortCycle";
@@ -828,6 +831,71 @@ function useChatThreadActions(
     await handleNewThread(projectId, { entryPoint: "chat" });
   }, [projectId, handleNewThread, t]);
   return { deletePlaceholderTerminalThread, handleClearConversation, handleNewThread };
+}
+
+// V8 shares a render scope across callbacks. Keeping focus callbacks here prevents them from chaining old ChatView transcripts.
+function useComposerFocus(
+  composerEditorRef: ChatComposerDraftController["composerEditorRef"],
+  isComposerEditorDisabled: boolean,
+) {
+  const pendingComposerFocusRef = useRef(false);
+  const resolveComposerFocusTarget = useCallback(() => {
+    const focused = document.activeElement;
+    if (
+      focused instanceof HTMLElement &&
+      focused.closest('[role="menu"], [role="listbox"], [role="dialog"], [aria-expanded="true"]')
+    ) {
+      return "owned-elsewhere" as const;
+    }
+    // Never ask the renderer to focus while another app owns the desktop; on macOS that can activate Synara and switch Spaces.
+    const editor = composerEditorRef.current;
+    if (
+      !editor ||
+      !canApplyComposerFocus({
+        windowHasFocus: document.hasFocus(),
+        editorAvailable: true,
+        editorDisabled: isComposerEditorDisabled,
+      })
+    ) {
+      return null;
+    }
+    return editor;
+  }, [composerEditorRef, isComposerEditorDisabled]);
+  const focusComposer = useCallback(() => {
+    const target = resolveComposerFocusTarget();
+    if (target === "owned-elsewhere") {
+      pendingComposerFocusRef.current = false;
+      return;
+    }
+    if (!target) {
+      pendingComposerFocusRef.current = true;
+      return;
+    }
+    pendingComposerFocusRef.current = false;
+    target.focusAtEnd();
+  }, [pendingComposerFocusRef, resolveComposerFocusTarget]);
+  const toggleComposerFocus = useCallback(() => {
+    const editor = composerEditorRef.current;
+    if (editor?.isFocused()) {
+      pendingComposerFocusRef.current = false;
+      editor.blur();
+      return;
+    }
+    focusComposer();
+  }, [composerEditorRef, pendingComposerFocusRef, focusComposer]);
+  const scheduleComposerFocus = useCallback(() => {
+    pendingComposerFocusRef.current = true;
+    window.requestAnimationFrame(() => {
+      focusComposer();
+    });
+  }, [pendingComposerFocusRef, focusComposer]);
+  return {
+    pendingComposerFocusRef,
+    resolveComposerFocusTarget,
+    focusComposer,
+    toggleComposerFocus,
+    scheduleComposerFocus,
+  };
 }
 
 export default function ChatView({
@@ -1146,7 +1214,6 @@ export default function ChatView({
     },
     [commitAndPushTriggerRef],
   );
-  const pendingComposerFocusRef = useRef(false);
 
   const composerFormHeightRef = useRef(0);
 
@@ -3253,56 +3320,13 @@ export default function ChatView({
     onError: setComposerImagePreparationError,
   });
 
-  const resolveComposerFocusTarget = useCallback(() => {
-    const focused = document.activeElement;
-    if (
-      focused instanceof HTMLElement &&
-      focused.closest('[role="menu"], [role="listbox"], [role="dialog"], [aria-expanded="true"]')
-    ) {
-      return "owned-elsewhere" as const;
-    }
-    // Never ask the renderer to focus while another app owns the desktop; on macOS that can activate Synara and switch Spaces.
-    const editor = composerEditorRef.current;
-    if (
-      !editor ||
-      !canApplyComposerFocus({
-        windowHasFocus: document.hasFocus(),
-        editorAvailable: true,
-        editorDisabled: isComposerEditorDisabled,
-      })
-    ) {
-      return null;
-    }
-    return editor;
-  }, [composerEditorRef, isComposerEditorDisabled]);
-  const focusComposer = useCallback(() => {
-    const target = resolveComposerFocusTarget();
-    if (target === "owned-elsewhere") {
-      pendingComposerFocusRef.current = false;
-      return;
-    }
-    if (!target) {
-      pendingComposerFocusRef.current = true;
-      return;
-    }
-    pendingComposerFocusRef.current = false;
-    target.focusAtEnd();
-  }, [pendingComposerFocusRef, resolveComposerFocusTarget]);
-  const toggleComposerFocus = useCallback(() => {
-    const editor = composerEditorRef.current;
-    if (editor?.isFocused()) {
-      pendingComposerFocusRef.current = false;
-      editor.blur();
-      return;
-    }
-    focusComposer();
-  }, [composerEditorRef, pendingComposerFocusRef, focusComposer]);
-  const scheduleComposerFocus = useCallback(() => {
-    pendingComposerFocusRef.current = true;
-    window.requestAnimationFrame(() => {
-      focusComposer();
-    });
-  }, [pendingComposerFocusRef, focusComposer]);
+  const {
+    pendingComposerFocusRef,
+    resolveComposerFocusTarget,
+    focusComposer,
+    toggleComposerFocus,
+    scheduleComposerFocus,
+  } = useComposerFocus(composerEditorRef, isComposerEditorDisabled);
   const { change: handleComputerControlModeChange, sequence: computerControlChangeSequence } =
     useComputerControlModeChange({
       threadId,
@@ -6264,6 +6288,10 @@ export default function ChatView({
     [activeProject?.defaultModelSelection, newChatDefault],
   );
 
+  const toggleComposerExtras = useStableCallback(() => {
+    setIsComposerExtrasPanelOpen((open) => !open);
+    scheduleComposerFocus();
+  });
   const handlePromptChange = useStableCallback(onPromptChange);
   const handleComposerCommandKey = useStableCallback(onComposerCommandKey);
   const handleComposerPaste = useStableCallback(onComposerPaste);
@@ -6412,10 +6440,7 @@ export default function ChatView({
     <ComposerExtrasTrigger
       open={isComposerExtrasPanelOpen}
       panelId={COMPOSER_EXTRAS_PANEL_ID}
-      onToggle={() => {
-        setIsComposerExtrasPanelOpen((open) => !open);
-        scheduleComposerFocus();
-      }}
+      onToggle={toggleComposerExtras}
     />
   );
   const composerContextMeter =

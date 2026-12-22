@@ -100,13 +100,10 @@ import {
   LazyDiffPanel,
   noopChatSurfaceAction,
 } from "./ChatThreadSurfacePrimitives";
-import { FloatingBrowserPanel } from "./FloatingBrowserPanel";
 import { shouldRenderFloatingBrowserPanel } from "./floatingBrowserPanel.logic";
 import { PanelStateMessage } from "./PanelStateMessage";
 import { RightDock } from "./RightDock";
 import { SidechatDockPane, useSidechatDockPanePruning } from "./SidechatDockPane";
-import { SubagentsDockPane } from "./SubagentsDockPane";
-import { BackgroundTasksDockPane } from "./BackgroundTasksDockPane";
 import {
   buildRightDockPaneLabelOverrides,
   getRightDockPaneMeta,
@@ -124,7 +121,6 @@ import {
   openCanvasPaneForAgent,
   useCanvasPaneOpenRequests,
 } from "../canvas/canvasPane";
-import { CanvasDockPaneLocked } from "../canvas/CanvasProLocked";
 import { useDesignCanvasAccess } from "../canvas/designCanvasAccess";
 import {
   selectFloatingBrowserRequested,
@@ -137,7 +133,7 @@ import { ExpandedImageOverlay } from "./ExpandedImageOverlay";
 import { useExpandedImagePreview } from "./useExpandedImagePreview";
 import { SidebarInset } from "../ui/sidebar";
 import { toastManager } from "../ui/toast";
-import { WorkspaceSearchPalette, type WorkspaceSearchPaletteMode } from "../WorkspaceSearchPalette";
+import type { WorkspaceSearchPaletteMode } from "../WorkspaceSearchPalette";
 import {
   collectParentDirectoryPaths,
   resolveFilePreviewWorkspaceRoot,
@@ -167,6 +163,31 @@ const DockExplorerPane = lazy(() =>
 const DockFilePane = lazy(() =>
   import("./DockFilePane").then((module) => ({
     default: module.DockFilePane,
+  })),
+);
+const FloatingBrowserPanel = lazy(() =>
+  import("./FloatingBrowserPanel").then((module) => ({
+    default: module.FloatingBrowserPanel,
+  })),
+);
+const SubagentsDockPane = lazy(() =>
+  import("./SubagentsDockPane").then((module) => ({
+    default: module.SubagentsDockPane,
+  })),
+);
+const BackgroundTasksDockPane = lazy(() =>
+  import("./BackgroundTasksDockPane").then((module) => ({
+    default: module.BackgroundTasksDockPane,
+  })),
+);
+const CanvasDockPaneLocked = lazy(() =>
+  import("../canvas/CanvasProLocked").then((module) => ({
+    default: module.CanvasDockPaneLocked,
+  })),
+);
+const WorkspaceSearchPalette = lazy(() =>
+  import("../WorkspaceSearchPalette").then((module) => ({
+    default: module.WorkspaceSearchPalette,
   })),
 );
 
@@ -352,7 +373,12 @@ export function SingleChatSurface(props: {
   const [editorDiffFilesLoading, setEditorDiffFilesLoading] = useState(false);
   const [editorDiffOptionsControl, setEditorDiffOptionsControl] = useState<ReactNode | null>(null);
   const [editorDiffVisibleFilePath, setEditorDiffVisibleFilePath] = useState<string | null>(null);
-  const [searchPaletteOpen, setSearchPaletteOpen] = useState(false);
+  const [searchPaletteOpen, setSearchPaletteOpenState] = useState(false);
+  const [searchPaletteMounted, setSearchPaletteMounted] = useState(false);
+  const setSearchPaletteOpen = useCallback((open: boolean) => {
+    if (open) setSearchPaletteMounted(true);
+    setSearchPaletteOpenState(open);
+  }, []);
   const [searchPaletteMode, setSearchPaletteMode] = useState<WorkspaceSearchPaletteMode>("files");
   const floatingBrowserRequested = useFloatingBrowserRequestStore(
     useMemo(() => selectFloatingBrowserRequested(props.threadId), [props.threadId]),
@@ -1190,7 +1216,11 @@ export function SingleChatSurface(props: {
           </Suspense>
         );
       case "subagents":
-        return <SubagentsDockPane hostThreadId={props.threadId} />;
+        return (
+          <Suspense fallback={null}>
+            <SubagentsDockPane hostThreadId={props.threadId} />
+          </Suspense>
+        );
       case "artifact":
         return pane.artifactId ? (
           <Suspense
@@ -1208,11 +1238,13 @@ export function SingleChatSurface(props: {
       case "canvas":
         if (canvasAccess !== "granted")
           return (
-            <CanvasDockPaneLocked
-              hostThreadId={props.threadId}
-              paneId={pane.id}
-              pending={canvasAccess === "pending"}
-            />
+            <Suspense fallback={null}>
+              <CanvasDockPaneLocked
+                hostThreadId={props.threadId}
+                paneId={pane.id}
+                pending={canvasAccess === "pending"}
+              />
+            </Suspense>
           );
         return pane.canvasWorkId ? (
           <Suspense
@@ -1228,7 +1260,11 @@ export function SingleChatSurface(props: {
           <RightDockPanePlaceholder kind={pane.kind} />
         );
       case "backgroundTasks":
-        return <BackgroundTasksDockPane hostThreadId={props.threadId} />;
+        return (
+          <Suspense fallback={null}>
+            <BackgroundTasksDockPane hostThreadId={props.threadId} />
+          </Suspense>
+        );
       case "sidechat":
         return (
           <SidechatDockPane
@@ -1419,16 +1455,18 @@ export function SingleChatSurface(props: {
               }}
             />
             {floatingBrowserVisible ? (
-              <FloatingBrowserPanel
-                key={props.threadId}
-                threadId={props.threadId}
-                onClose={dismissFloatingBrowser}
-                onPopToSidebar={() => {
-                  dismissFloatingBrowser();
-                  requestImmediateDockHydration("browser");
-                  openPane(props.threadId, { kind: "browser" });
-                }}
-              />
+              <Suspense fallback={null}>
+                <FloatingBrowserPanel
+                  key={props.threadId}
+                  threadId={props.threadId}
+                  onClose={dismissFloatingBrowser}
+                  onPopToSidebar={() => {
+                    dismissFloatingBrowser();
+                    requestImmediateDockHydration("browser");
+                    openPane(props.threadId, { kind: "browser" });
+                  }}
+                />
+              </Suspense>
             ) : null}
           </ChatPaneBody>
         </KeptChatPane>
@@ -1475,15 +1513,19 @@ export function SingleChatSurface(props: {
             renderPane={renderDockPane}
           />
         )}
-        <WorkspaceSearchPalette
-          open={searchPaletteOpen}
-          mode={searchPaletteMode}
-          onOpenChange={setSearchPaletteOpen}
-          cwd={workspaceRoot}
-          homeDir={homeDir}
-          onOpenFile={handleOpenWorkspaceSearchFile}
-          onOpenDirectory={handleOpenWorkspaceSearchDirectory}
-        />
+        {searchPaletteMounted ? (
+          <Suspense fallback={null}>
+            <WorkspaceSearchPalette
+              open={searchPaletteOpen}
+              mode={searchPaletteMode}
+              onOpenChange={setSearchPaletteOpen}
+              cwd={workspaceRoot}
+              homeDir={homeDir}
+              onOpenFile={handleOpenWorkspaceSearchFile}
+              onOpenDirectory={handleOpenWorkspaceSearchDirectory}
+            />
+          </Suspense>
+        ) : null}
         {props.embedMode ? (
           <ExpandedImageOverlay
             expandedImage={embeddedExpandedImage}
