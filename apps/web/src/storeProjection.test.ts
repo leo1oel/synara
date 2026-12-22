@@ -2225,6 +2225,90 @@ describe("deletion tombstone retirement", () => {
     expect(hasThreadDetailResumeCursor(deletedThreadId)).toBe(false);
   });
 
+  it.each([5, 6])(
+    "keeps the conversation until a new server at sequence %i sends its own copy",
+    (restartedSequence) => {
+      const [kept, lost] = ["kept", "still-streaming"].map((id) => ({
+        id: MessageId.makeUnsafe(id),
+        turnId: TurnId.makeUnsafe("turn-1"),
+        role: "assistant" as const,
+        text: id,
+        streaming: id === "still-streaming",
+        source: "native" as const,
+        createdAt: at(1),
+        updatedAt: at(1),
+      }));
+      const thread = makeReadModelThread({
+        id: deletedThreadId,
+        projectId,
+        messages: [kept!, lost!],
+      });
+      const messageIds = (state: AppState) =>
+        getThreadFromState(state, deletedThreadId)?.messages.map((message) => message.id);
+      const cached = syncServerThreadDetailHotPath(
+        makeState(makeThread({ id: deletedThreadId, projectId })),
+        thread,
+        5,
+        0,
+      );
+      setThreadDetailResumeCursor(deletedThreadId, 5);
+
+      const restarted = syncServerShellSnapshot(
+        { ...cached, shellSnapshotSequence: 5, awaitingNewServerSnapshot: true },
+        makeShellSnapshotListingDeletedThread(restartedSequence, "Restarted"),
+      );
+      expect(messageIds(restarted)).toEqual([kept!.id, lost!.id]);
+      expect(hasThreadDetailResumeCursor(deletedThreadId)).toBe(false);
+
+      const reread = syncServerThreadDetailHotPath(
+        restarted,
+        { ...thread, messages: [kept!] },
+        restartedSequence,
+        0,
+      );
+      expect(messageIds(reread)).toEqual([kept!.id]);
+    },
+  );
+
+  it("believes a new server over later changes the old one had sent", () => {
+    const thread = makeReadModelThread({ id: deletedThreadId, projectId });
+    const shell = makeShellSnapshot(thread).threads[0]!;
+    const changed = applyShellEvent(
+      syncServerShellSnapshot(makeState(makeThread()), makeShellSnapshot(thread)),
+      {
+        kind: "thread-upserted",
+        sequence: 300,
+        thread: {
+          ...shell,
+          snoozedUntil: at(9),
+          usageLimitRecovery: makeUsageLimitRecovery(),
+          claudeCacheReview: {
+            reviewId: "cache-review-1",
+            messageId: MessageId.makeUnsafe("held-message"),
+            sourceEventSequence: 299,
+            assessment: { observedAt: at(1), state: "likely-expired", source: "session-start" },
+            status: "pending",
+          },
+        },
+      },
+    );
+    expect(changed.sidebarThreadSummaryById[deletedThreadId]).toMatchObject({
+      snoozedUntil: at(9),
+      hasUsageLimitRecovery: true,
+      hasClaudeCacheReview: true,
+    });
+
+    const restored = syncServerShellSnapshot(
+      { ...changed, awaitingNewServerSnapshot: true },
+      { ...makeShellSnapshot(thread), snapshotSequence: 100 },
+    );
+    expect(restored.sidebarThreadSummaryById[deletedThreadId]).toMatchObject({
+      snoozedUntil: null,
+      hasUsageLimitRecovery: false,
+      hasClaudeCacheReview: false,
+    });
+  });
+
   it.each([4, 5, 6])(
     "discards old tombstones when a new server's first snapshot is at sequence %i",
     (restoredSequence) => {

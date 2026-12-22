@@ -1281,16 +1281,47 @@ function rebuildSidebarSummaries(state: AppState, threadIds: ReadonlySet<ThreadI
   return recordsShallowEqual(previous, summaries) ? previous : summaries;
 }
 
+/** A new server can number its journal differently, so no sequence from the old one may outrank it. The transcript stays on screen until it is read again. */
+function dropPreviousServerSequences(state: AppState): AppState {
+  const threadShellById = {} as Record<ThreadId, ThreadShell>;
+  const threadDetailRevisionSequenceById = {} as Record<ThreadId, number>;
+  for (const [id, shell] of Object.entries(state.threadShellById ?? EMPTY_THREAD_SHELL_BY_ID)) {
+    const threadId = id as ThreadId;
+    const stamp =
+      shell.snoozeSequence ?? shell.usageLimitRecoverySequence ?? shell.claudeCacheReviewSequence;
+    threadShellById[threadId] =
+      stamp === undefined
+        ? shell
+        : {
+            ...shell,
+            snoozeSequence: 0,
+            usageLimitRecoverySequence: 0,
+            claudeCacheReviewSequence: 0,
+          };
+    // Matches no server's revision, so the next read replaces the history instead of merging into it.
+    threadDetailRevisionSequenceById[threadId] = -1;
+  }
+  return {
+    ...state,
+    threadShellById,
+    threadDetailRevisionSequenceById,
+    deletedProjectIdsById: {},
+    deletedThreadIdsById: {},
+  };
+}
+
 export function syncServerShellSnapshot(
   state: AppState,
   snapshot: OrchestrationShellSnapshot,
 ): AppState {
-  if (state.awaitingNewServerSnapshot) {
-    // A new server's journal can be restored to any sequence, so the old projection's tombstones and detail no longer apply.
+  if (isStaleSnapshot(state, snapshot.snapshotSequence)) {
+    if (!state.awaitingNewServerSnapshot) return state;
+    // A restored journal can predate cached detail and tombstones even for IDs still present.
     resetThreadDetailResumeCursors();
     state = { ...state, ...initialState, projects: state.projects };
-  } else if (isStaleSnapshot(state, snapshot.snapshotSequence)) {
-    return state;
+  } else if (state.awaitingNewServerSnapshot) {
+    resetThreadDetailResumeCursors();
+    state = dropPreviousServerSequences(state);
   }
   rememberProjectState(state.projects);
   const deletedProjectIdsById = state.deletedProjectIdsById ?? {};

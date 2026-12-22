@@ -185,9 +185,21 @@ export const panelServer = {
   /** Holds the sidebar snapshot back until `sendShellSnapshot`, so a thread's detail lands first. */
   holdShellSnapshot: false,
   sendShellSnapshot: () => {},
+  /** Holds every reply with a thread's detail back until `sendThreadDetail`. */
+  holdThreadDetail: false,
+  sendThreadDetail: () => {
+    panelServer.holdThreadDetail = false;
+    for (const reply of heldThreadDetail.splice(0)) reply();
+  },
   threadSubscriptions: 0,
   commands: [] as Array<{ readonly [key: string]: unknown }>,
 };
+const heldThreadDetail: Array<() => void> = [];
+
+function replyWithThreadDetail(reply: () => void) {
+  if (panelServer.holdThreadDetail) heldThreadDetail.push(reply);
+  else reply();
+}
 
 function threadDetail(threadId: unknown) {
   const { snapshotSequence, threads } = panelServer.snapshot;
@@ -276,12 +288,14 @@ const worker = setupWorker(
       }
       if (method === ORCHESTRATION_WS_METHODS.subscribeThread && "threadId" in body) {
         panelServer.threadSubscriptions += 1;
-        const snapshot = threadDetail(body.threadId);
-        if (snapshot) sendEffectRpcChunk(client, id, { kind: "snapshot", snapshot });
+        replyWithThreadDetail(() => {
+          const snapshot = threadDetail(body.threadId);
+          if (snapshot) sendEffectRpcChunk(client, id, { kind: "snapshot", snapshot });
+        });
         return;
       }
       if (method === ORCHESTRATION_WS_METHODS.getThreadDetailSnapshot && "threadId" in body) {
-        sendEffectRpcExit(client, id, threadDetail(body.threadId));
+        replyWithThreadDetail(() => sendEffectRpcExit(client, id, threadDetail(body.threadId)));
         return;
       }
       if (method === ORCHESTRATION_WS_METHODS.dispatchCommand) {
@@ -377,11 +391,13 @@ export async function resetEmbeddedPanel(theme: EmbedModeConfig["theme"] = "ligh
     projectDraftThreadIdByProjectId: {},
   });
   useStore.setState(initialState);
+  heldThreadDetail.length = 0;
   Object.assign(panelServer, {
     snapshot: buildSnapshot([thread(ALPHA_THREAD_ID, ALPHA_PROJECT_ID, "Alpha conversation")]),
     instanceId: "browser-test-server",
     holdShellSnapshot: false,
     sendShellSnapshot: () => {},
+    holdThreadDetail: false,
     threadSubscriptions: 0,
     commands: [],
   });

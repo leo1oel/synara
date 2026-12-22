@@ -1,7 +1,7 @@
 import "../index.css";
 
-import { ApprovalRequestId, EventId, TurnId } from "@synara/contracts";
-import { page } from "vitest/browser";
+import { ApprovalRequestId, EventId, MessageId, TurnId } from "@synara/contracts";
+import { page, userEvent } from "vitest/browser";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -267,4 +267,86 @@ describe("an approval waiting in the embedded panel", () => {
       }
     },
   );
+});
+
+describe("reading back through a conversation in the embedded panel", () => {
+  function snapshotWithMessages(snapshotSequence: number, title: string, count: number) {
+    const base = thread(ALPHA_THREAD_ID, ALPHA_PROJECT_ID, title);
+    const prompt = base.messages[0]!;
+    return {
+      ...buildSnapshot([
+        {
+          ...base,
+          messages: Array.from({ length: count }, (_, index) => ({
+            ...prompt,
+            id: MessageId.makeUnsafe(`message-${index}`),
+            role: index % 2 === 0 ? ("user" as const) : ("assistant" as const),
+            text: `Message ${index}. ${"The ablation keeps every kernel but the last. ".repeat(4)}`,
+          })),
+        },
+      ]),
+      snapshotSequence,
+    };
+  }
+
+  // A new server is a new instance even after a plain restart, whose journal goes on where it stopped.
+  it.each([
+    { point: "at the same point", snapshotSequence: 5 },
+    { point: "further on", snapshotSequence: 9 },
+  ])("keeps the text and the place when the server restarts $point", async (restarted) => {
+    await page.viewport(420, 800);
+    panelServer.snapshot = snapshotWithMessages(5, "Explain the ablation", 20);
+    const panel = await mountEmbeddedPanel(`/${ALPHA_THREAD_ID}`);
+    try {
+      const message = (index: number) =>
+        panel.host.querySelector<HTMLElement>(`[data-message-id="message-${index}"]`);
+      const placeOf = (index: number) => message(index)?.getBoundingClientRect().top ?? Number.NaN;
+      await vi.waitFor(() => expect(message(19)).not.toBeNull(), WAIT);
+      const transcript = panel.host.querySelector<HTMLElement>(
+        '[data-chat-scroll-container="true"]',
+      )!;
+      await vi.waitFor(async () => {
+        await userEvent.wheel(transcript, { delta: { y: -300 } });
+        expect(placeOf(10)).toBeGreaterThan(transcript.getBoundingClientRect().top);
+      }, WAIT);
+      // Longer than the timeline's delayed scrolls to the end.
+      const settle = () => new Promise((resolve) => setTimeout(resolve, 400));
+      await settle();
+      const place = placeOf(10);
+      expect(place).toBeLessThan(transcript.getBoundingClientRect().bottom);
+
+      Object.assign(panelServer, {
+        instanceId: "restarted",
+        snapshot: snapshotWithMessages(
+          restarted.snapshotSequence,
+          "Explain the ablation again",
+          22,
+        ),
+        holdThreadDetail: true,
+      });
+      dropPanelConnections();
+      await vi.waitFor(
+        () =>
+          expect(useStore.getState().sidebarThreadSummaryById[ALPHA_THREAD_ID]?.title).toBe(
+            "Explain the ablation again",
+          ),
+        WAIT,
+      );
+      await settle();
+      expect(placeOf(10), "before the conversation is read again").toBeCloseTo(place, 0);
+
+      panelServer.sendThreadDetail();
+      await vi.waitFor(
+        () =>
+          expect(useStore.getState().messageIdsByThreadId?.[ALPHA_THREAD_ID]).toContain(
+            "message-21",
+          ),
+        WAIT,
+      );
+      await settle();
+      expect(placeOf(10), "after the conversation is read again").toBeCloseTo(place, 0);
+    } finally {
+      await panel.cleanup();
+    }
+  });
 });
