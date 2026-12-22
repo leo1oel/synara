@@ -46,45 +46,45 @@ function cache(directory: string | undefined, toolchain = "toolchain-a") {
 const entries = (directory: string) => fs.readdirSync(directory).filter((n) => n.endsWith(".json"));
 
 describe("cachedCompilerEvents", () => {
-  it("replays an unchanged module and compiles an edited one", () => {
+  it("replays an unchanged module and compiles an edited one", async () => {
     const directory = scratch();
     const first = cache(directory);
-    expect(first.run("export const a = 1")).toEqual(passing);
+    expect(await first.run("export const a = 1")).toEqual(passing);
     const second = cache(directory);
-    expect(second.run("export const a = 1")).toEqual(passing);
+    expect(await second.run("export const a = 1")).toEqual(passing);
     expect(second.compiled).toEqual([]);
 
-    expect(second.run("export const a = 2", failing)).toEqual(failing);
+    expect(await second.run("export const a = 2", failing)).toEqual(failing);
     expect(second.compiled).toEqual(["export const a = 2"]);
     expect(entries(directory)).toHaveLength(2);
   });
 
-  it("compiles again for another path or toolchain", () => {
+  it("compiles again for another path or toolchain", async () => {
     const directory = scratch();
-    cache(directory).run("export const a = 1");
+    await cache(directory).run("export const a = 1");
     const otherPath = cache(directory);
-    otherPath.run("export const a = 1", passing, "/repo/apps/web/src/components/Other.tsx");
+    await otherPath.run("export const a = 1", passing, "/repo/apps/web/src/components/Other.tsx");
     expect(otherPath.compiled).toHaveLength(1);
     const otherToolchain = cache(directory, "toolchain-b");
-    otherToolchain.run("export const a = 1");
+    await otherToolchain.run("export const a = 1");
     expect(otherToolchain.compiled).toHaveLength(1);
   });
 
-  it("replays a failing verdict as failing", () => {
+  it("replays a failing verdict as failing", async () => {
     const directory = scratch();
-    cache(directory).run("export const a = 1", failing);
+    await cache(directory).run("export const a = 1", failing);
     const replay = cache(directory);
-    expect(replay.run("export const a = 1", passing)).toEqual(failing);
+    expect(await replay.run("export const a = 1", passing)).toEqual(failing);
     expect(replay.compiled).toEqual([]);
   });
 
-  it("recompiles malformed, partial, foreign and relabelled entries", () => {
+  it("recompiles malformed, partial, foreign and relabelled entries", async () => {
     const directory = scratch();
-    cache(directory).run("export const a = 1", failing);
+    await cache(directory).run("export const a = 1", failing);
     const [name] = entries(directory);
     const entryPath = path.join(directory, name!);
     const valid = fs.readFileSync(entryPath, "utf8");
-    cache(directory).run("export const b = 1", passing);
+    await cache(directory).run("export const b = 1", passing);
     const otherEntry = entries(directory).find((entry) => entry !== name)!;
     const stored = JSON.parse(valid) as { events: unknown[] };
     const corruptions = [
@@ -101,16 +101,16 @@ describe("cachedCompilerEvents", () => {
     for (const corruption of corruptions) {
       fs.writeFileSync(entryPath, corruption);
       const replay = cache(directory);
-      expect(replay.run("export const a = 1", failing)).toEqual(failing);
+      expect(await replay.run("export const a = 1", failing)).toEqual(failing);
       expect(replay.compiled).toEqual(["export const a = 1"]);
       expect(fs.readFileSync(entryPath, "utf8")).toBe(valid);
     }
   });
 
-  it("compiles every time without a cache directory", () => {
+  it("compiles every time without a cache directory", async () => {
     const off = cache(undefined);
-    off.run("export const a = 1");
-    off.run("export const a = 1");
+    await off.run("export const a = 1");
+    await off.run("export const a = 1");
     expect(off.compiled).toHaveLength(2);
     expect(compilerEventCacheDirectory({})).toBeUndefined();
     expect(compilerEventCacheDirectory({ SYNARA_WEB_TRANSFORM_CACHE_DIR: " " })).toBeUndefined();
@@ -119,7 +119,7 @@ describe("cachedCompilerEvents", () => {
     );
   });
 
-  it("replays real compiler events exactly as a fresh compile reports them", () => {
+  it("replays real compiler events exactly as a fresh compile reports them", async () => {
     const directory = scratch();
     const source = [
       'import { useState } from "react";',
@@ -144,8 +144,8 @@ describe("cachedCompilerEvents", () => {
           return compileReactSource(file, source);
         },
       });
-    const fresh = run();
-    const replayed = run();
+    const fresh = await run();
+    const replayed = await run();
     expect(compiles).toBe(1);
     expect(replayed).toEqual(fresh);
     const bailout = replayed.find((event) => event.kind === "CompileError");
@@ -178,7 +178,7 @@ function installed(root: string, version: string, code: string) {
 }
 
 describe("compilerToolchainFingerprint", () => {
-  it("misses the cache when the compiler plugin's version or code changes", () => {
+  it("misses the cache when the compiler plugin's version or code changes", async () => {
     const root = scratch();
     const baseline = compilerToolchainFingerprint(installed(root, "1.0.0", "compile()"));
     expect(compilerToolchainFingerprint(installed(root, "1.0.0", "compile()"))).toBe(baseline);
@@ -189,7 +189,7 @@ describe("compilerToolchainFingerprint", () => {
     const directory = scratch();
     for (const toolchain of [baseline, upgraded, patched]) {
       const run = cache(directory, toolchain);
-      run.run("export const a = 1");
+      await run.run("export const a = 1");
       expect(run.compiled).toHaveLength(1);
     }
   });

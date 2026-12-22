@@ -23,10 +23,10 @@ export function describeHotPathCompilation(
     for (const module of modules) {
       it(
         `compiles ${module.relativePath} without unexpected bailouts`,
-        () => {
+        async () => {
           const filePath = join(directory, module.relativePath);
           const source = readFileSync(filePath, "utf8");
-          const events = cachedCompilerEvents({
+          const events = await cachedCompilerEvents({
             filePath,
             source,
             compile: () => compileReactSource(filePath, source),

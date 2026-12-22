@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { compilerCacheFingerprint } from "../../scripts/compiler-cache-key";
-import type { CompilerEvent } from "./reactCompiler";
+import { recordCompilerEvents, type CompilerEvent } from "./reactCompiler";
 
 const FORMAT = "synara-hot-path-compiler-events-v1";
 const webRoot = fileURLToPath(new URL("../../", import.meta.url));
@@ -72,21 +72,6 @@ export function compilerToolchainFingerprint(
 
 let defaultToolchain: string | undefined;
 
-/** The compiler's detail is a class with getters, which JSON would drop; project through the same accesses so a hit equals a fresh compile. */
-export function recordCompilerEvents(events: readonly CompilerEvent[]): CompilerEvent[] {
-  const recorded = events.map((event) => ({
-    kind: event.kind,
-    fnName: event.fnName,
-    detail:
-      event.detail === undefined
-        ? undefined
-        : { reason: event.detail?.reason, description: event.detail?.description },
-    data:
-      event.kind === "PipelineError" && event.data !== undefined ? String(event.data) : undefined,
-  }));
-  return JSON.parse(JSON.stringify(recorded)) as CompilerEvent[];
-}
-
 const optionalString = (value: unknown) =>
   value === undefined || value === null || typeof value === "string";
 
@@ -123,15 +108,15 @@ function writeEntry(entryPath: string, key: string, events: CompilerEvent[]): vo
   }
 }
 
-export function cachedCompilerEvents(input: {
+export async function cachedCompilerEvents(input: {
   readonly filePath: string;
   readonly source: string;
-  readonly compile: () => readonly CompilerEvent[];
+  readonly compile: () => readonly CompilerEvent[] | Promise<readonly CompilerEvent[]>;
   readonly directory?: string | undefined;
   readonly toolchain?: string;
-}): CompilerEvent[] {
+}): Promise<CompilerEvent[]> {
   const directory = "directory" in input ? input.directory : compilerEventCacheDirectory();
-  if (!directory) return recordCompilerEvents(input.compile());
+  if (!directory) return recordCompilerEvents(await input.compile());
   const toolchain = input.toolchain ?? (defaultToolchain ??= compilerToolchainFingerprint());
   const key = createHash("sha256")
     .update(toolchain)
@@ -143,7 +128,7 @@ export function cachedCompilerEvents(input: {
   const entryPath = path.join(directory, `${key}.json`);
   const cached = readEntry(entryPath, key);
   if (cached) return cached;
-  const events = recordCompilerEvents(input.compile());
+  const events = recordCompilerEvents(await input.compile());
   writeEntry(entryPath, key, events);
   return events;
 }
