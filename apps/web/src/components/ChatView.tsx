@@ -237,6 +237,7 @@ import { isGroupContainerProject } from "../lib/groupProjects";
 import { appendComposerPromptText } from "../lib/chatReferences";
 import { deleteActiveThreadFromClient } from "../lib/activeThreadDelete";
 import { isForeignEmbeddedThread } from "../lib/embedThreadScope";
+import { resolveEmbeddedProjectModelPreference } from "../lib/embeddedModelDefaults";
 import { getLiveLatticeHostContext, setLiveLatticeHostContext } from "../lib/latticeHostContext";
 import { createPastedTextDraft } from "../lib/composerPastedText";
 import {
@@ -364,7 +365,6 @@ import {
   resolveComposerHighlightedItemId,
   resolveEnvironmentPanelPreferenceUpdate,
   resolveEnvironmentPanelVisible,
-  resolveEmbeddedProjectModelPreference,
   resolveGitRepoUiState,
   resolveMateFollowUpMode,
   resolveSettledThreadBranchMismatch,
