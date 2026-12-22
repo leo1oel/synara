@@ -661,9 +661,7 @@ describe("quit resume record file", () => {
     expect(result.concurrent.some((entry) => entry.kind !== "record")).toBe(true);
   });
 
-  // Intent: CI once saw both of two simultaneous claims return the record, because the second one
-  // looked for it just after the first had renamed it.
-  it("gives the record to one of two overlapping claims in every order of their file operations", async () => {
+  it("gives a valid record to one of two overlapping claims however their file operations, run one at a time, interleave", async () => {
     const record = makeRecord([{ threadId: "a", turnId: "a-turn" }]);
 
     const claimTwice = (leftBy: "a quit" | "a crash", order: ReadonlyArray<Claim>) =>
