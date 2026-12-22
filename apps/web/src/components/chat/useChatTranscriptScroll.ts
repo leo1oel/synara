@@ -94,6 +94,8 @@ export function useChatTranscriptScroll({
     },
     [detachedStore],
   );
+  // The list's own end-scroll reports the end after the gesture that detached: only a moved viewport or the gesture's release may resume.
+  const detachOriginRef = useRef<{ container: HTMLElement; scrollTop: number } | null>(null);
   const pendingScrollGestureRef = useRef<{
     container: HTMLElement;
     scrollTop: number;
@@ -149,6 +151,7 @@ export function useChatTranscriptScroll({
     tailAnchorScrollInFlightRef.current = false;
     const container = getScrollContainer(legendListRef);
     const detached = container !== null && container.scrollHeight > container.clientHeight + 1;
+    detachOriginRef.current = detached ? { container, scrollTop: container.scrollTop } : null;
     if (detached !== isUserScrollDetachedRef.current) {
       setTranscriptScrollDetached(detached);
     }
@@ -194,6 +197,13 @@ export function useChatTranscriptScroll({
           return;
         pendingScrollGestureRef.current = null;
       }
+      if (
+        isAtEnd &&
+        container &&
+        isUserScrollDetachedRef.current &&
+        detachOriginRef.current?.container === container
+      )
+        return;
       if (!isAtEnd && !isUserScrollDetachedRef.current) {
         if (
           hasStreamingAssistantText &&
@@ -328,6 +338,7 @@ export function useChatTranscriptScroll({
     [legendListRef, ownerWindow, clearTranscriptAutoFollow],
   );
   const releaseTranscriptScrollGesture = useCallback(() => {
+    detachOriginRef.current = null;
     const state = legendListRef.current?.getState();
     if (state) onIsAtEndChange(state.isAtEnd);
   }, [legendListRef, onIsAtEndChange]);
@@ -357,8 +368,10 @@ export function useChatTranscriptScroll({
     releaseTranscriptScrollGesture();
   }, [releaseTranscriptScrollGesture]);
   const onMessagesScrollBase = useCallback(() => {
-    const origin = pendingPressRef.current;
-    if (origin && origin.container.scrollTop !== origin.scrollTop) pendingPressRef.current = null;
+    for (const originRef of [pendingPressRef, detachOriginRef]) {
+      const origin = originRef.current;
+      if (origin && origin.container.scrollTop !== origin.scrollTop) originRef.current = null;
+    }
   }, []);
   // A gesture starting over a viewport above the end is reading and must not snap back; layout can move a follower without a gesture.
   const isFollowingFromViewport = useCallback(
