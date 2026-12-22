@@ -315,7 +315,7 @@ describe("transcript detach on reader gestures", () => {
     }
   });
 
-  // The list here is a stand-in that scrolls by the hook's state; MessagesTimeline.inlineVisual.browser.tsx checks the real list's viewport.
+  // The list here is a stand-in that scrolls by the hook's state, and no event is a wheel; MessagesTimeline.inlineVisual.browser.tsx checks the real list's viewport.
   it("keeps the detached state through a press until the reader moves or lets go, in every order of five events", async () => {
     const threadId = ThreadId.makeUnsafe("press-orders");
     let scrollHeight = 0;
@@ -353,7 +353,9 @@ describe("transcript detach on reader gestures", () => {
       });
       return null;
     }
-    node.addEventListener("pointerdown", (event) => controls!.onMessagesPointerDownBase(event));
+    node.addEventListener("pointerdown", ({ type, pointerId }) =>
+      controls!.onMessagesPointerDownBase({ type, target: node, pointerId }),
+    );
     node.addEventListener("pointerup", () => controls!.onMessagesPointerUpBase());
     const pointer = (target: HTMLElement, type: string) =>
       target.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 1 }));
