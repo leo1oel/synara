@@ -1,17 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import {
-  Cause,
-  Deferred,
-  Effect,
-  Encoding,
-  Exit,
-  Layer,
-  FileSystem,
-  Option,
-  Path,
-  Semaphore,
-} from "effect";
+import { Cause, Deferred, Effect, Exit, Layer, FileSystem, Option, Path, Semaphore } from "effect";
 
 import { CheckpointInvariantError, type CheckpointStoreError } from "../Errors.ts";
 import {
@@ -24,7 +13,7 @@ import { GitCore } from "../../git/Services/GitCore.ts";
 import { CheckpointStore, type CheckpointStoreShape } from "../Services/CheckpointStore.ts";
 import { CheckpointRef } from "@synara/contracts";
 import { ACTIVE_AGENT_HOST_PROFILE } from "../../agentGateway/hostProfile.ts";
-import { CHECKPOINT_REFS_PREFIX } from "../Utils.ts";
+import { checkpointLiveRefPrefix } from "../Utils.ts";
 import {
   type CheckpointCommitMetadata,
   type IntegratedHistoryTip,
@@ -1228,7 +1217,7 @@ const makeCheckpointStore = Effect.gen(function* () {
 
       const checkpointRefs = new Set(input.checkpointRefs);
       if (input.liveThreadId !== undefined) {
-        const prefix = `${CHECKPOINT_REFS_PREFIX}/${Encoding.encodeBase64Url(input.liveThreadId)}/turn-live/`;
+        const prefix = checkpointLiveRefPrefix(input.liveThreadId);
         const liveRefs = yield* git.execute({
           operation,
           cwd: input.cwd,
