@@ -200,6 +200,31 @@ describe("MessagesTimeline changed files", () => {
     }
   });
 
+  // Bug: at Lattice's narrowest Agent panel the card title vanished and Undo covered the totals.
+  it("keeps the title whole and clear of Undo at the narrowest panel width", async () => {
+    const host = createTimelineHost(220);
+    const screen = await render(
+      <ChangedFilesTimeline checkpointTurnCount={2} onUndoTurnFiles={vi.fn()} />,
+      { container: host },
+    );
+
+    try {
+      const title = page.getByText("Edited 4 files").element();
+      const titleBlock = title.parentElement!.getBoundingClientRect();
+      const undo = page.getByRole("button", { name: "Undo" }).element().getBoundingClientRect();
+      expect(title.clientWidth).toBeGreaterThan(0);
+      expect(title.scrollWidth).toBeLessThanOrEqual(title.clientWidth);
+      expect(undo.top).toBeGreaterThanOrEqual(titleBlock.bottom);
+      const view = page.getByRole("button", { name: "View changes", exact: true }).element();
+      expect(view.getBoundingClientRect().right).toBeLessThanOrEqual(
+        host.getBoundingClientRect().right,
+      );
+    } finally {
+      await screen.unmount();
+      host.remove();
+    }
+  });
+
   it("expands and collapses the remaining files from the keyboard", async () => {
     const host = createTimelineHost();
     const screen = await render(
