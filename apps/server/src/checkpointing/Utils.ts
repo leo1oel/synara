@@ -17,6 +17,23 @@ export const CHECKPOINT_REFS_PREFIX = `refs/${ACTIVE_AGENT_HOST_PROFILE.id}/chec
 const MANAGED_CHECKPOINT_REF_PATTERN =
   /^refs\/([A-Za-z0-9._-]+)\/checkpoints\/([A-Za-z0-9_-]+)\/(turn|message-start|turn-start|turn-live|revert-rescue)\/([A-Za-z0-9_-]+)$/;
 
+// Git for Windows fails on ref files past 260 characters, and two full base64url ids nearly fill that
+// before the project path. UUID-sized ids keep their encoding so refs already saved still resolve.
+function checkpointToken(id: string): string {
+  return process.platform === "win32" && id.length > 36
+    ? createHash("sha256").update(id).digest("base64url").slice(0, 22)
+    : Encoding.encodeBase64Url(id);
+}
+
+// Refs saved by earlier builds carry the full encoding, whatever its length.
+function isThreadToken(token: string | undefined, threadId: ThreadId): boolean {
+  return token === checkpointToken(threadId) || token === Encoding.encodeBase64Url(threadId);
+}
+
+export function checkpointLiveRefPrefix(threadId: ThreadId): string {
+  return `${CHECKPOINT_REFS_PREFIX}/${checkpointToken(threadId)}/turn-live/`;
+}
+
 export interface ManagedCheckpointRefParts {
   readonly namespace: string;
   readonly threadToken: string;
@@ -42,12 +59,12 @@ export function parseManagedCheckpointRef(value: string): ManagedCheckpointRefPa
 
 export function isManagedCheckpointRefForThread(value: string, threadId: ThreadId): boolean {
   const parsed = parseManagedCheckpointRef(value);
-  return parsed?.threadToken === Encoding.encodeBase64Url(threadId);
+  return isThreadToken(parsed?.threadToken, threadId);
 }
 
 export function checkpointRefForThreadTurn(threadId: ThreadId, turnCount: number): CheckpointRef {
   return CheckpointRef.makeUnsafe(
-    `${CHECKPOINT_REFS_PREFIX}/${Encoding.encodeBase64Url(threadId)}/turn/${turnCount}`,
+    `${CHECKPOINT_REFS_PREFIX}/${checkpointToken(threadId)}/turn/${turnCount}`,
   );
 }
 
@@ -57,7 +74,7 @@ export function checkpointRefForThreadTurnInManagedFamily(
   turnCount: number,
 ): CheckpointRef | null {
   const parsed = parseManagedCheckpointRef(managedRef);
-  if (parsed?.threadToken !== Encoding.encodeBase64Url(threadId)) return null;
+  if (!parsed || !isThreadToken(parsed.threadToken, threadId)) return null;
   return CheckpointRef.makeUnsafe(`${parsed.familyPrefix}/turn/${turnCount}`);
 }
 
@@ -66,13 +83,13 @@ export function checkpointRefForThreadMessageStart(
   messageId: MessageId,
 ): CheckpointRef {
   return CheckpointRef.makeUnsafe(
-    `${CHECKPOINT_REFS_PREFIX}/${Encoding.encodeBase64Url(threadId)}/message-start/${Encoding.encodeBase64Url(messageId)}`,
+    `${CHECKPOINT_REFS_PREFIX}/${checkpointToken(threadId)}/message-start/${checkpointToken(messageId)}`,
   );
 }
 
 export function checkpointRefForThreadTurnStart(threadId: ThreadId, turnId: TurnId): CheckpointRef {
   return CheckpointRef.makeUnsafe(
-    `${CHECKPOINT_REFS_PREFIX}/${Encoding.encodeBase64Url(threadId)}/turn-start/${Encoding.encodeBase64Url(turnId)}`,
+    `${CHECKPOINT_REFS_PREFIX}/${checkpointToken(threadId)}/turn-start/${checkpointToken(turnId)}`,
   );
 }
 
@@ -82,10 +99,8 @@ export function checkpointRefForThreadTurnStartInManagedFamily(
   turnId: TurnId,
 ): CheckpointRef | null {
   const parsed = parseManagedCheckpointRef(managedRef);
-  if (parsed?.threadToken !== Encoding.encodeBase64Url(threadId)) return null;
-  return CheckpointRef.makeUnsafe(
-    `${parsed.familyPrefix}/turn-start/${Encoding.encodeBase64Url(turnId)}`,
-  );
+  if (!parsed || !isThreadToken(parsed.threadToken, threadId)) return null;
+  return CheckpointRef.makeUnsafe(`${parsed.familyPrefix}/turn-start/${checkpointToken(turnId)}`);
 }
 
 // Paths the host (Lattice) wrote while this turn ran: a co-author's synced or
@@ -98,7 +113,7 @@ export function checkpointRefForThreadTurnHostWrites(
   turnId: TurnId,
 ): CheckpointRef {
   return CheckpointRef.makeUnsafe(
-    `${CHECKPOINT_REFS_PREFIX}/${Encoding.encodeBase64Url(threadId)}/turn-host-writes/${Encoding.encodeBase64Url(turnId)}`,
+    `${CHECKPOINT_REFS_PREFIX}/${checkpointToken(threadId)}/turn-host-writes/${checkpointToken(turnId)}`,
   );
 }
 
@@ -110,9 +125,14 @@ export function checkpointRefForThreadTurnLive(
   revision?: string,
 ): CheckpointRef {
   const suffix =
-    revision === undefined ? "" : `_${createHash("sha256").update(revision).digest("hex")}`;
+    revision === undefined
+      ? ""
+      : `_${createHash("sha256")
+          .update(revision)
+          .digest("hex")
+          .slice(0, process.platform === "win32" ? 16 : 64)}`;
   return CheckpointRef.makeUnsafe(
-    `${CHECKPOINT_REFS_PREFIX}/${Encoding.encodeBase64Url(threadId)}/turn-live/${Encoding.encodeBase64Url(turnId)}${suffix}`,
+    `${CHECKPOINT_REFS_PREFIX}/${checkpointToken(threadId)}/turn-live/${checkpointToken(turnId)}${suffix}`,
   );
 }
 
@@ -121,7 +141,7 @@ export function checkpointRefForThreadRevertRescue(
   token: string,
 ): CheckpointRef {
   return CheckpointRef.makeUnsafe(
-    `${CHECKPOINT_REFS_PREFIX}/${Encoding.encodeBase64Url(threadId)}/revert-rescue/${token}`,
+    `${CHECKPOINT_REFS_PREFIX}/${checkpointToken(threadId)}/revert-rescue/${token}`,
   );
 }
 
