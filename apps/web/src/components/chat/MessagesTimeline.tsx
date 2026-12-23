@@ -2638,7 +2638,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                   };
                   return (
                     <div className="my-3 overflow-hidden rounded-xl border border-[color:var(--color-border-light)] dark:border-[color:color-mix(in_srgb,var(--color-border-light)_55%,transparent)]">
-                      <div className="flex items-center justify-between gap-3 border-b border-[color:var(--color-border-light)] px-2.5 py-2">
+                      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-[color:var(--color-border-light)] px-2.5 py-2">
                         <div className="flex min-w-0 items-center gap-2.5">
                           <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-muted">
                             <ChangesIcon className="size-4 text-muted-foreground" />
@@ -2663,7 +2663,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                             ) : null}
                           </div>
                         </div>
-                        <div className="flex shrink-0 items-center gap-3">
+                        <div className="ml-auto flex flex-wrap items-center justify-end gap-3">
                           {canUndo && (
                             <button
                               type="button"
