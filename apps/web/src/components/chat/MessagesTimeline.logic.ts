@@ -656,7 +656,8 @@ export function deriveTurnTimingByTurnId(input: {
   }
   // The sign-in row is the whole notice, so no turn header or end marker repeats its message.
   for (const activity of input.activities) {
-    if (!activity.turnId || activityPayloadRecord(activity)?.errorCode !== "login_expired") continue;
+    if (!activity.turnId || activityPayloadRecord(activity)?.errorCode !== "login_expired")
+      continue;
     const timing = timings.get(activity.turnId);
     if (timing) timings.set(activity.turnId, { ...timing, failureReason: null });
   }
