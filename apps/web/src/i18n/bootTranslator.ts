@@ -9,6 +9,10 @@ const BOOT_FALLBACK_MESSAGES: Readonly<Record<string, string>> = {
   "common:thisPairingLinkCouldNotBeUsed": "This pairing link could not be used.",
   "common:theLinkMayBeIncompleteExpiredOrAlreadyUsed":
     "The link may be incomplete, expired, or already used. Generate a new pairing link from the Synara server and try again.",
+  "lattice:connectionRecoveryStoppedReloadTheAppAnd":
+    "Connection recovery stopped. Reload the app and check the operation's status.",
+  "lattice:messageDeliveryCouldNotBeCheckedReconnect":
+    "Message delivery could not be checked. Reconnect and check the conversation before sending again.",
 };
 
 type BootTranslator = (message: string) => string;

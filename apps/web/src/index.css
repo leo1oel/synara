@@ -6601,6 +6601,33 @@ html[data-synara-embed="true"] :is(.chat-composer-shell, .chat-composer-surface)
   }
 }
 
+/* The embedded Agent keeps a wide table's horizontal scrollbar visible, inset below it. */
+html[data-synara-embed="true"] .chat-markdown-table__scroll {
+  padding-bottom: 4px;
+}
+
+/* Lattice's Agent panel is often under 300px wide. There the browser would squeeze every
+   wrappable column (CJK text breaks between any two characters) until a table fits,
+   leaving a character or two per line; a floor keeps them readable and lets the table
+   scroll sideways instead. Short and numeric columns keep their natural width. */
+html[data-synara-embed="true"]
+  .chat-markdown
+  :is(th, td):is([data-table-column="text"], [data-table-column="label"]) {
+  min-width: 8rem;
+}
+
+@media (pointer: fine) {
+  @supports not selector(::-webkit-scrollbar) {
+    html[data-synara-embed="true"] .chat-markdown-table__scroll {
+      scrollbar-color: color-mix(in srgb, var(--foreground) 10%, transparent) transparent;
+    }
+  }
+
+  html[data-synara-embed="true"] .chat-markdown-table__scroll::-webkit-scrollbar-thumb {
+    background-color: color-mix(in srgb, var(--foreground) 10%, transparent);
+  }
+}
+
 /* Light themes with soft grey text (Solarized, Notion) lose the landing heading and banner
    labels in the dithered backdrop (EmptyChatBackdrop.tsx); push them toward black while it
    shows. Unlayered so it beats the text color utilities. Dark mode is unchanged. */

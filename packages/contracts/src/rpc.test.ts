@@ -8,6 +8,7 @@ import {
   WsInboxRecapsRpcGroup,
   WsComputerRpcGroup,
   WsProjectAgentRpcGroup,
+  WsSwarmRpcGroup,
   WsOrchestrationSubscribeShellRpc,
   WsOrchestrationSubscribeThreadRpc,
 } from "./rpc";
@@ -18,13 +19,14 @@ import { WS_METHODS } from "./ws";
 describe("WS RPC contracts", () => {
   it("registers every declared WebSocket method before server handlers are installed", () => {
     // projectAgent.* lives in its own satellite group (it would push the feature group's
-    // inferred type past the declaration emit limit); server and web register every group. mates.* is a satellite group for the same reason.
+    // inferred type past the declaration emit limit); server and web register every group. mates.* and swarm.* are satellite groups for the same reason.
     const registeredGroups = [
       WsBootstrapRpcGroup,
       WsFeatureRpcGroup,
       WsMatesRpcGroup,
       WsInboxRecapsRpcGroup,
       WsProjectAgentRpcGroup,
+      WsSwarmRpcGroup,
     ];
     expect(
       Object.values(WS_METHODS).filter(

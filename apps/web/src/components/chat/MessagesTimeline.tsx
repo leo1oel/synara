@@ -3133,6 +3133,18 @@ export const MessagesTimeline = memo(function MessagesTimeline({
               : !followLiveOutput
                 ? { maintainVisibleContentPosition: true }
                 : {})}
+            onClickCapture={onMessagesClickCapture}
+            onMouseUp={onMessagesMouseUp}
+            onPointerCancel={handleMessagesPointerCancel}
+            onPointerDown={handleMessagesPointerDown}
+            onPointerUp={onMessagesPointerUp}
+            onScroll={handleListScroll}
+            {...(onTrailHighlightsChange
+              ? {
+                  onViewableItemsChanged: handleViewableItemsChanged,
+                  viewabilityConfig: TRAIL_VIEWABILITY_CONFIG,
+                }
+              : {})}
             onTouchEnd={onMessagesTouchEnd}
             onTouchMove={handleMessagesTouchMove}
             onTouchStart={handleMessagesTouchStart}
