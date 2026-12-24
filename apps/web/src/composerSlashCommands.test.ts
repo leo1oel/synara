@@ -521,6 +521,29 @@ describe("composerSlashCommands", () => {
       expect(commands).toContain("goal");
     });
 
+    it.each(["claudeAgent", "codex"] as const)("shows no /swarm in Lattice when %s lists its own", (provider) => {
+      vi.spyOn(embedMode, "isSynaraEmbedMode").mockReturnValue(true);
+      expect(
+        shouldHideProviderNativeCommandFromComposerMenu(provider, "swarm", {
+          availableAppCommands: new Set(["model"]),
+        }),
+      ).toBe(true);
+      // Typed by hand it stays the provider's own text, never a Synara swarm proposal.
+      const available = getAvailableComposerSlashCommands({
+        provider,
+        supportsFastSlashCommand: true,
+        canOfferCompactCommand: true,
+        canOfferReviewCommand: true,
+        canOfferForkCommand: true,
+        canOfferSideCommand: true,
+        canOfferExportCommand: true,
+        canOfferDesignCommand: true,
+        canOfferSwarmCommand: false,
+        providerNativeCommandNames: ["swarm"],
+      });
+      expect(parseComposerSlashInvocationForCommands("/swarm ship it", available)).toBeNull();
+    });
+
     // Lattice's agent panel must not send text to Synara's team (/feedback, alias /bug).
     it.each(["claudeAgent", "codex"] as const)("does not offer /feedback for %s", (provider) => {
       vi.spyOn(embedMode, "isSynaraEmbedMode").mockReturnValue(true);

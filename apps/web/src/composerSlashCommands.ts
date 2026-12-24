@@ -136,7 +136,7 @@ export function shouldHideProviderNativeCommandFromComposerMenu(
     normalizedCommand === "debug" ||
     normalizedCommand === "default" ||
     (normalizedCommand === "design" && appCommandIsAvailable) ||
-    (normalizedCommand === "swarm" && appCommandIsAvailable) ||
+    (normalizedCommand === "swarm" && (isSynaraEmbedMode() || appCommandIsAvailable)) ||
     (normalizedCommand === "export" && appCommandIsAvailable) ||
     (normalizedCommand === "feedback" && appCommandIsAvailable) ||
     (normalizedCommand === "fork" && appCommandIsAvailable) ||
