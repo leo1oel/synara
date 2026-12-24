@@ -63,18 +63,23 @@ describe("codeEditorEngine", () => {
   });
 });
 
-// The Lattice embed ships neither Mates nor Inbox chat recaps; the Synara app keeps both.
+// The user's ask: the Lattice embed ships no Mates, Inbox chat recaps, Swarm or Infinity; the
+// Synara app keeps all four.
 it.each([
   [true, false],
   [false, true],
-] as const)("embed %s: Mates and chat recaps on is %s", async (embedded, expected) => {
+] as const)("embed %s: each feature Lattice leaves out is on: %s", async (embedded, expected) => {
   vi.resetModules();
   vi.doMock("./embedMode", () => ({ isSynaraEmbedMode: () => embedded }));
   vi.doMock("@synara/shared/betaFeatures", async (importOriginal) => ({
     ...(await importOriginal<typeof import("@synara/shared/betaFeatures")>()),
     isBetaFeatureEnabled: () => true,
   }));
-  const { MATES_ON, CHAT_RECAPS_ON } = await import("./betaFeatures");
-  expect(MATES_ON).toBe(expected);
-  expect(CHAT_RECAPS_ON).toBe(expected);
+  const { MATES_ON, CHAT_RECAPS_ON, SWARMS_ON, INFINITY_ON } = await import("./betaFeatures");
+  expect([MATES_ON, CHAT_RECAPS_ON, SWARMS_ON, INFINITY_ON]).toEqual([
+    expected,
+    expected,
+    expected,
+    expected,
+  ]);
 });
