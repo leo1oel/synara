@@ -1,5 +1,6 @@
 import { importedUserMessageText } from "@synara/shared/threadTranscript";
 import { QUIT_RESUME_INTERRUPT_COMMAND_PREFIX } from "@synara/shared/turnResume";
+import { invokesSwarmCommand } from "@synara/shared/swarmCommand";
 import { isDeepStrictEqual } from "node:util";
 import type {
   OrchestrationCommand,
@@ -65,6 +66,7 @@ import {
   STEER_TARGET_TURN_NOT_RUNNING,
   threadModelSelectionChangedDetail,
 } from "./Errors.ts";
+import { isServerSwarmsEnabled, SWARMS_UNAVAILABLE_MESSAGE } from "../swarm/swarmGate.ts";
 import { projectEvent } from "./projector.ts";
 import { withProjectRelocationEvents } from "./projectRelocation.ts";
 import { buildForkThreadTitle } from "./forkThreadTitle.ts";
@@ -140,6 +142,18 @@ function validateSidechatExecutionAvailable(
         new OrchestrationCommandInvariantError({
           commandType: command.type,
           detail: SIDECHAT_EXPIRED_EXECUTION_MESSAGE,
+        }),
+      )
+    : Effect.void;
+}
+
+// A provider may have its own /swarm, so hosts without Swarm refuse the text itself.
+function validateSwarmCommandText(command: Pick<OrchestrationCommand, "type">, text: string) {
+  return !isServerSwarmsEnabled() && invokesSwarmCommand(text)
+    ? Effect.fail(
+        new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: SWARMS_UNAVAILABLE_MESSAGE,
         }),
       )
     : Effect.void;
@@ -2343,6 +2357,7 @@ const decideCommand = Effect.fn("decideOrchestrationCommand")(function* ({
         threadId: command.threadId,
       });
       yield* validateSidechatExecutionAvailable(command, targetThread);
+      yield* validateSwarmCommandText(command, command.message.text);
       const gatewayCompletion = command.gatewayCompletionPrecondition;
       if (
         gatewayCompletion !== undefined &&
@@ -3129,6 +3144,7 @@ const decideCommand = Effect.fn("decideOrchestrationCommand")(function* ({
         threadId: command.threadId,
       });
       yield* validateSidechatExecutionAvailable(command, thread);
+      yield* validateSwarmCommandText(command, command.text);
       if (threadHasCheckpointRevertInProgress(thread)) {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,

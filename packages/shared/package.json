@@ -68,6 +68,10 @@
       "types": "./src/cuaActionDiagnostics.ts",
       "import": "./src/cuaActionDiagnostics.ts"
     },
+    "./swarmCommand": {
+      "types": "./src/swarmCommand.ts",
+      "import": "./src/swarmCommand.ts"
+    },
     "./computerInvocation": {
       "types": "./src/computerInvocation.ts",
       "import": "./src/computerInvocation.ts"

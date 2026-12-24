@@ -22,6 +22,7 @@ import {
   getQueuedComposerSteerGate,
   isQueuedComposerAwaitingTurnStart,
   recordQueuedComposerAutoDispatchFailure,
+  nextSendableQueuedTurn,
   releaseQueuedComposerAutoDispatch,
   runLockedQueuedComposerAutoDispatch,
   tryBeginQueuedComposerAutoDispatch,
@@ -532,7 +533,7 @@ export function useChatQueuedTurns({
       const timer = window.setTimeout(() => setQueuedAutoDispatchTick((tick) => tick + 1), 250);
       return () => window.clearTimeout(timer);
     }
-    const nextQueuedTurn = queuedComposerTurns[0];
+    const nextQueuedTurn = nextSendableQueuedTurn(queuedComposerTurns);
     if (!nextQueuedTurn || queuedComposerTurnHasPendingImages(nextQueuedTurn)) {
       return;
     }

@@ -7,7 +7,8 @@ import {
 } from "@synara/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { QueuedComposerTurn } from "../composerDraftStore";
+import type { QueuedComposerChatTurn, QueuedComposerTurn } from "../composerDraftStore";
+import * as embedMode from "../embedMode";
 import {
   createLocalDispatchSnapshot,
   LOCAL_DISPATCH_TURN_TAKEOVER_TIMEOUT_MS,
@@ -461,6 +462,26 @@ describe("queued composer drain watcher", () => {
       ).toHaveLength(0);
     },
   );
+
+  it("sends what follows a saved /swarm under Lattice exactly once and keeps the /swarm", async () => {
+    vi.spyOn(embedMode, "isSynaraEmbedMode").mockReturnValue(true);
+    seedThread(makeThread({ id: THREAD_ID, session: makeSession("ready") }));
+    const { enqueueQueuedTurn } = useComposerDraftStore.getState();
+    enqueueQueuedTurn(THREAD_ID, {
+      ...(makeQueuedChatTurn("blocked") as QueuedComposerChatTurn),
+      prompt: "/swarm ship it",
+    });
+    enqueueQueuedTurn(THREAD_ID, makeQueuedChatTurn("ordinary"));
+    await flushDrain();
+    await flushDrain();
+
+    expect(dispatch.mock.calls.map(([input]) => input.queuedTurn.id)).toEqual(["ordinary"]);
+    expect(
+      useComposerDraftStore
+        .getState()
+        .draftsByThreadId[THREAD_ID]?.queuedTurns.map((turn) => turn.id),
+    ).toEqual(["blocked"]);
+  });
 
   it("holds every cache review status without consuming retries and resumes after clearance", async () => {
     vi.useFakeTimers();

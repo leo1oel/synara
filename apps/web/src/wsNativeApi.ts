@@ -74,9 +74,7 @@ import { showConfirmDialogFallback } from "./confirmDialogFallback";
 import { TASKS_OFFERED_BY_BUILD } from "./tasksSurface";
 import { CHAT_RECAPS_ON, MATES_ON } from "./betaFeatures";
 import { showContextMenuFallback } from "./contextMenuFallback";
-import { isSynaraEmbedMode, postShowInFolderToLattice, readEmbedMode } from "./embedMode";
-import { parseComposerSlashInvocationForCommands } from "./composerSlashCommands";
-import { t } from "./i18n";
+import { postShowInFolderToLattice, readEmbedMode } from "./embedMode";
 import { requireHttpExternalUrl } from "./lib/externalUrl";
 import { withNativeMenuIcons } from "./lib/nativeMenuIcons";
 import { isMacNavigatorPlatform } from "./lib/utils";
@@ -182,23 +180,6 @@ function omitNullUserInputAnswers(
     ),
   };
 }
-// A provider may have its own /swarm, which it runs from the message text even though Lattice offers none.
-function sendsEmbeddedSwarmCommand(
-  command: Parameters<NativeApi["orchestration"]["dispatchCommand"]>[0],
-): boolean {
-  const text =
-    command.type === "thread.turn.start"
-      ? command.message.text
-      : command.type === "thread.message.edit-and-resend"
-        ? command.text
-        : null;
-  return (
-    text !== null &&
-    isSynaraEmbedMode() &&
-    parseComposerSlashInvocationForCommands(text, ["swarm"]) !== null
-  );
-}
-
 const terminalEventListeners = createListenerRegistry<TerminalEvent>();
 const projectDevServerEventListeners = createListenerRegistry<ProjectDevServerEvent>();
 const automationEventListeners = createListenerRegistry<AutomationStreamEvent>();
@@ -980,9 +961,6 @@ export function createWsNativeApi(): NativeApi {
         executionRequest(ORCHESTRATION_WS_METHODS.getThreadDetailSnapshot, input),
       searchThreads: (input) => executionRequest(ORCHESTRATION_WS_METHODS.searchThreads, input),
       dispatchCommand: (command) => {
-        if (sendsEmbeddedSwarmCommand(command)) {
-          return Promise.reject(new Error(t("chat:notAvailable")));
-        }
         return executionRequest(ORCHESTRATION_WS_METHODS.dispatchCommand, {
           command: omitNullUserInputAnswers(command),
         });

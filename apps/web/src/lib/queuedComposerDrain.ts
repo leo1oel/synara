@@ -14,6 +14,7 @@ import {
   type QueuedComposerTurn,
 } from "../composerDraftStore";
 import { derivePendingApprovals, derivePendingUserInputs, derivePhase } from "../session-logic";
+import { isRefusedSwarmText } from "../composerSlashCommands";
 import { useStore, type AppState } from "../store";
 import { getThreadFromState } from "../threadDerivation";
 import type { SessionPhase, Thread } from "../types";
@@ -640,6 +641,15 @@ function scheduleQueuedComposerDrainWake(expiresInMs: number | null): void {
   );
 }
 
+// A refused entry saved by an earlier build stays for its author to edit or remove, without holding back the rest.
+export function nextSendableQueuedTurn(
+  queuedTurns: ReadonlyArray<QueuedComposerTurn>,
+): QueuedComposerTurn | undefined {
+  return queuedTurns.find(
+    (turn) => !isRefusedSwarmText(turn.kind === "chat" ? turn.prompt : turn.text),
+  );
+}
+
 export function recordQueuedComposerAutoDispatchFailure(
   threadId: ThreadId,
   queuedTurnId: string,
@@ -688,7 +698,7 @@ function runQueuedComposerDrainPass(): void {
       continue;
     }
     const draft = useComposerDraftStore.getState().draftsByThreadId[threadId];
-    const nextQueuedTurn = draft?.queuedTurns[0];
+    const nextQueuedTurn = draft && nextSendableQueuedTurn(draft.queuedTurns);
     if (!nextQueuedTurn || queuedComposerTurnHasPendingImages(nextQueuedTurn)) {
       continue;
     }

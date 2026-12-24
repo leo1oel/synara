@@ -11122,6 +11122,48 @@ describe("ChatView transcript geometry (full app)", () => {
     }
   });
 
+  it("refuses a typed /swarm before queueing it behind a running turn under Lattice", async () => {
+    sessionStorage.setItem(
+      "synara.poc.embed-mode",
+      JSON.stringify({
+        workspaceRoot: "/repo/project",
+        theme: "light",
+        surface: "chrome",
+        hostOrigin: window.location.origin,
+        locale: "en",
+      }),
+    );
+    onTestFinished(() => sessionStorage.removeItem("synara.poc.embed-mode"));
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-swarm-target" as MessageId,
+        targetText: "swarm target",
+        sessionStatus: "running",
+      }),
+    });
+
+    try {
+      const composerForm = await waitForElement(
+        () => document.querySelector<HTMLFormElement>('form[data-chat-composer-form="true"]'),
+        "Unable to find composer form.",
+      );
+      const composerEditor = await waitForComposerEditor();
+      useComposerDraftStore.getState().setPrompt(THREAD_ID, "/swarm ship it");
+      await vi.waitFor(() => expect(composerEditor.textContent ?? "").toContain("ship it"));
+
+      composerForm.requestSubmit();
+
+      await vi.waitFor(() => expect(document.body.textContent).toContain("Not available"));
+      const draft = useComposerDraftStore.getState().draftsByThreadId[THREAD_ID];
+      expect(draft?.queuedTurns ?? []).toHaveLength(0);
+      expect(draft?.prompt).toBe("/swarm ship it");
+      expect(hasDispatchedCommandType("thread.turn.start")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("queues a send-while-running as one row and hands it to the transcript without a duplicate", async () => {
     const prompt = "queued mid-turn prompt";
     const dispatchBarrier = deferred<void>();

@@ -5,6 +5,7 @@ import {
   type ProviderInteractionMode,
   type ProviderKind,
 } from "@synara/contracts";
+import { invokesSwarmCommand } from "@synara/shared/swarmCommand";
 import { isSynaraEmbedMode } from "./embedMode";
 import { t } from "./i18n";
 import { DEFAULT_PROVIDER_ORDER } from "./providerOrdering";
@@ -145,6 +146,10 @@ export function shouldHideProviderNativeCommandFromComposerMenu(
     (normalizedCommand === "rename" && appCommandIsAvailable) ||
     (providerUsesAppOwnedReviewSlashCommand(provider) && normalizedCommand === "review")
   );
+}
+
+export function isRefusedSwarmText(text: string): boolean {
+  return isSynaraEmbedMode() && invokesSwarmCommand(text);
 }
 
 export function providerSupportsTextNativeReviewCommand(
