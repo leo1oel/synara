@@ -6646,6 +6646,32 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     };
 
     for (const [source, fail] of Object.entries(failStartupLogin)) {
+      it.effect(`leaves an API key account alone when startup fails by ${source}`, () => {
+        vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant-api03-test");
+        const { refreshes, refreshClaudeCredential } = recordRefreshes();
+        const harness = makeHarness({ refreshClaudeCredential });
+        return Effect.gen(function* () {
+          const { observed } = yield* startInPlaceRetryTurn(harness);
+
+          fail(harness.query);
+          harness.query.fail(
+            new Error(`Claude Code returned an error result: ${STARTUP_LOGIN_ERROR}`),
+          );
+          const completed = yield* observed.next("turn.completed");
+          yield* observed.next("session.exited");
+
+          assert.equal(refreshes.length, 0);
+          assert.equal(completed.type, "turn.completed");
+          if (completed.type === "turn.completed") {
+            assert.equal(completed.payload.state, "failed");
+            assert.notEqual(completed.payload.errorCode, "login_expired");
+          }
+        }).pipe(
+          Effect.provideService(Random.Random, makeDeterministicRandomService()),
+          Effect.provide(harness.layer),
+        );
+      });
+
       it.effect(`renews once and asks to sign in when startup fails by ${source}`, () => {
         const { refreshes, refreshClaudeCredential } = recordRefreshes();
         const harness = makeHarness({ refreshClaudeCredential });

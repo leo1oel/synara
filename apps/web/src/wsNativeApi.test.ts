@@ -7,6 +7,7 @@ import {
   type ContextMenuItem,
   DEVICE_WS_CHANNELS,
   EventId,
+  MessageId,
   ORCHESTRATION_WS_CHANNELS,
   ORCHESTRATION_WS_METHODS,
   type OrchestrationEvent,
@@ -22,6 +23,8 @@ import {
   type ServerProviderStatus,
 } from "@synara/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import * as embedMode from "./embedMode";
 
 const transportInstances: Array<{
   url: string | undefined;
@@ -840,6 +843,54 @@ describe("wsNativeApi", () => {
     expect(requestMock).toHaveBeenCalledWith(ORCHESTRATION_WS_METHODS.dispatchCommand, {
       command,
     });
+  });
+
+  it("refuses a typed /swarm from the embedded panel before it reaches a provider", async () => {
+    const embedded = vi.spyOn(embedMode, "isSynaraEmbedMode").mockReturnValue(true);
+    requestMock.mockResolvedValue({ sequence: 1 });
+    const { createWsNativeApi } = await import("./wsNativeApi");
+    const api = createWsNativeApi();
+    const turn = (text: string) => ({
+      type: "thread.turn.start" as const,
+      commandId: CommandId.makeUnsafe("command-swarm"),
+      threadId: ThreadId.makeUnsafe("thread-1"),
+      message: {
+        messageId: MessageId.makeUnsafe("message-swarm"),
+        role: "user" as const,
+        text,
+        attachments: [],
+      },
+      runtimeMode: "full-access" as const,
+      interactionMode: "default" as const,
+      createdAt: "2026-02-24T00:00:00.000Z",
+    });
+    const forwarded = () =>
+      requestMock.mock.calls.filter(
+        ([method]) => method === ORCHESTRATION_WS_METHODS.dispatchCommand,
+      ).length;
+
+    await expect(api.orchestration.dispatchCommand(turn("/swarm ship it"))).rejects.toThrow(
+      "Not available",
+    );
+    await expect(
+      api.orchestration.dispatchCommand({
+        type: "thread.message.edit-and-resend",
+        commandId: CommandId.makeUnsafe("command-swarm-edit"),
+        threadId: ThreadId.makeUnsafe("thread-1"),
+        messageId: MessageId.makeUnsafe("message-swarm"),
+        text: "/swarm",
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdAt: "2026-02-24T00:00:00.000Z",
+      }),
+    ).rejects.toThrow("Not available");
+    expect(forwarded()).toBe(0);
+
+    await api.orchestration.dispatchCommand(turn("Explain /swarm to me"));
+    await api.orchestration.dispatchCommand(turn("/swarms are not a command"));
+    embedded.mockReturnValue(false);
+    await api.orchestration.dispatchCommand(turn("/swarm ship it"));
+    expect(forwarded()).toBe(3);
   });
 
   it("runs thread-title regeneration without a client timeout", async () => {

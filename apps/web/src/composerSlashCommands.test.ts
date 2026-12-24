@@ -530,7 +530,6 @@ describe("composerSlashCommands", () => {
             availableAppCommands: new Set(["model"]),
           }),
         ).toBe(true);
-        // Typed by hand it stays the provider's own text, never a Synara swarm proposal.
         const available = getAvailableComposerSlashCommands({
           provider,
           supportsFastSlashCommand: true,
