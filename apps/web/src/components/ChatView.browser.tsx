@@ -89,6 +89,7 @@ import {
   SYNARA_THREAD_TITLES,
   type SynaraThreadTitlesMessage,
 } from "../embedMode";
+import { toastManager } from "./ui/toast";
 import { startLatticePopupDismissal } from "../latticePopupDismissal";
 import { isMacNavigatorPlatform, randomUUID } from "../lib/utils";
 import { STARRED_MODELS_STORAGE_KEY } from "../lib/starredModels";
@@ -11134,6 +11135,8 @@ describe("ChatView transcript geometry (full app)", () => {
       }),
     );
     onTestFinished(() => sessionStorage.removeItem("synara.poc.embed-mode"));
+    const toast = vi.spyOn(toastManager, "add");
+    onTestFinished(() => toast.mockRestore());
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
       snapshot: createSnapshotForTargetUser({
@@ -11154,7 +11157,9 @@ describe("ChatView transcript geometry (full app)", () => {
 
       composerForm.requestSubmit();
 
-      await vi.waitFor(() => expect(document.body.textContent).toContain("Not available"));
+      await vi.waitFor(() =>
+        expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Not available" })),
+      );
       const draft = useComposerDraftStore.getState().draftsByThreadId[THREAD_ID];
       expect(draft?.queuedTurns ?? []).toHaveLength(0);
       expect(draft?.prompt).toBe("/swarm ship it");
