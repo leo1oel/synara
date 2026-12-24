@@ -20,4 +20,5 @@ export const BUILT_IN_COMPOSER_SLASH_COMMANDS = [
   // Lattice: lists the MCP servers the chat's agent can reach.
   "mcp",
   "design",
+  "swarm",
 ] as const;

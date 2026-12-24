@@ -4,6 +4,7 @@ import {
   desktopFlavorFromProtocol,
   GROUPS_BETA_FEATURE,
   INBOX_BETA_FEATURE,
+  INFINITY_BETA_FEATURE,
   INLINE_VISUALS_BETA_FEATURE,
   isBetaFeatureEnabled,
   MCP_CONNECTORS_BETA_FEATURE,
@@ -11,6 +12,7 @@ import {
   PULL_REQUEST_AUTO_FIX_BETA_FEATURE,
   MATES_BETA_FEATURE,
   QUICK_CHAT_BETA_FEATURE,
+  SWARMS_BETA_FEATURE,
 } from "@synara/shared/betaFeatures";
 import { PROVIDER_DESCRIPTORS } from "@synara/shared/providerMetadata";
 import { isSynaraEmbedMode } from "./embedMode";
@@ -21,10 +23,12 @@ const DESKTOP_FLAVOR = desktopFlavorFromProtocol(
   import.meta.env.DEV,
 );
 
-// The Lattice embed ships neither Mates nor Inbox chat recaps; the server gate refuses them too.
+// The Lattice embed ships no Mates, Inbox chat recaps, Swarm or Infinity; the server gate matches.
 const EMBED_OFF_FEATURES: ReadonlySet<string> = new Set([
   MATES_BETA_FEATURE,
   CHAT_RECAPS_BETA_FEATURE,
+  SWARMS_BETA_FEATURE,
+  INFINITY_BETA_FEATURE,
 ]);
 
 export const isBetaFeatureOn = (feature: string): boolean =>
@@ -33,12 +37,22 @@ export const isBetaFeatureOn = (feature: string): boolean =>
 
 export const GROUPS_ON = isBetaFeatureOn(GROUPS_BETA_FEATURE);
 
+export const SWARMS_ON = isBetaFeatureOn(SWARMS_BETA_FEATURE);
+
 export const MATES_ON = isBetaFeatureOn(MATES_BETA_FEATURE);
 
 export const INBOX_ON = isBetaFeatureOn(INBOX_BETA_FEATURE);
 
 export const CHAT_RECAPS_ON = isBetaFeatureOn(CHAT_RECAPS_BETA_FEATURE) && INBOX_ON;
 
+/**
+ * Synara Infinity is available in all builds, with a Beta label. Gated off, every entry point
+ * goes (rail item, route, thread menu row) and the persisted layout is never hydrated, so it
+ * stays untouched.
+ */
+export const INFINITY_ON = isBetaFeatureOn(INFINITY_BETA_FEATURE);
+
+/** Account-saved Inbox history is available in all builds. */
 export const ACCOUNT_INBOX_ON = isBetaFeatureOn(ACCOUNT_INBOX_BETA_FEATURE);
 
 export const PULL_REQUEST_AUTO_FIX_ON = isBetaFeatureOn(PULL_REQUEST_AUTO_FIX_BETA_FEATURE);

@@ -150,7 +150,7 @@ export function ChartLegend(props: {
             className="size-2 rounded-full opacity-40"
             style={{ background: PROVIDER_SERIES_COLOR[provider] }}
           />
-          {providerLabel(provider)} · no price
+          {t("settings:providerNoPrice", { provider: providerLabel(provider) })}
         </span>
       ))}
     </div>

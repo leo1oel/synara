@@ -817,6 +817,7 @@ export type MessagesTimelineRow =
       inlineWorkGroupId?: string;
       collapsedTurnItems?: CollapsedTurnItem[];
       connectorProposalIds?: string[];
+      swarmIds?: string[];
       turnHeader?: TurnHeader;
       turnHeaderRowId?: string;
       turnEndMarker?: TurnEndMarker;
@@ -1409,6 +1410,7 @@ export function isStandaloneWorkEntry(
   entry: Pick<
     WorkLogEntry,
     | "connectorProposalId"
+    | "swarmId"
     | "secretRequest"
     | "synaraWorkerNotice"
     | "matesNotice"
@@ -1422,6 +1424,7 @@ export function isStandaloneWorkEntry(
 ): boolean {
   return Boolean(
     entry.connectorProposalId ||
+    entry.swarmId ||
     entry.secretRequest ||
     entry.synaraWorkerNotice ||
     entry.matesNotice ||
@@ -2271,6 +2274,12 @@ function markInterruptedTurnsWithoutHeader(
     if (!timing || (!timing.interrupted && !timing.failed) || headedTurnIds.has(turnId)) continue;
     const row = rows[index]!;
     if (row.kind !== "work" && row.kind !== "message" && row.kind !== "inline-visual") continue;
+    if (
+      row.kind === "work" &&
+      row.groupedEntries.some((entry) => entry.turnId === turnId && entry.turnFailure?.loginExpired)
+    ) {
+      continue;
+    }
     row.turnEndMarker = {
       elapsed:
         timing.startedAt && timing.completedAt
@@ -2449,6 +2458,7 @@ function collapseSettledTurns(
     const foldIndices: number[] = [];
     const recapIndices: number[] = [];
     const connectorProposalIds: string[] = [];
+    const swarmIds: string[] = [];
     let firstKeptVisual: Extract<MessagesTimelineRow, { kind: "inline-visual" }> | null = null;
     let wokenAt: string | null = null;
     let resumedBy: TurnResumedBy[] | null = null;
@@ -2466,6 +2476,12 @@ function collapseSettledTurns(
         if (connectorProposalId) {
           recapIndices.push(scan);
           connectorProposalIds.push(connectorProposalId);
+          continue;
+        }
+        const swarmId = prev.groupedEntries[0]?.swarmId;
+        if (swarmId) {
+          recapIndices.push(scan);
+          swarmIds.push(swarmId);
           continue;
         }
         if (
@@ -2615,6 +2631,7 @@ function collapseSettledTurns(
     if (connectorProposalIds.length > 0) {
       row.connectorProposalIds = [...new Set(connectorProposalIds.toReversed())];
     }
+    if (swarmIds.length > 0) row.swarmIds = [...new Set(swarmIds.toReversed())];
 
     if (!options.collapseWork) {
       const firstAssistant = foldIndices
@@ -2926,6 +2943,7 @@ function workLogEntryContentEqual(a: WorkLogEntry, b: WorkLogEntry): boolean {
     workLogSubagentRunsEqual(a.subagentRun, b.subagentRun) &&
     workLogAutomationsEqual(a.automation, b.automation) &&
     a.connectorProposalId === b.connectorProposalId &&
+    a.swarmId === b.swarmId &&
     a.secretRequest?.requestId === b.secretRequest?.requestId &&
     a.secretRequest?.status === b.secretRequest?.status &&
     workLogSynaraThreadCreationsEqual(a.synaraThreadCreation, b.synaraThreadCreation) &&
@@ -3100,6 +3118,7 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.inlineWorkGroupId === bm.inlineWorkGroupId &&
         collapsedTurnItemsEqual(a.collapsedTurnItems, bm.collapsedTurnItems) &&
         stringArraysEqual(a.connectorProposalIds, bm.connectorProposalIds) &&
+        stringArraysEqual(a.swarmIds, bm.swarmIds) &&
         turnHeadersEqual(a.turnHeader, bm.turnHeader) &&
         a.turnHeaderRowId === bm.turnHeaderRowId &&
         turnEndMarkersEqual(a.turnEndMarker, bm.turnEndMarker) &&

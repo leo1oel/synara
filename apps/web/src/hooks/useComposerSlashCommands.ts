@@ -22,6 +22,7 @@ import type { ComposerTrigger } from "../composer-logic";
 import { extendReplacementRangeForTrailingSpace } from "../composerTriggerInsertion";
 import {
   buildDesignSlashCommandPrompt,
+  buildSwarmSlashCommandPrompt,
   buildGoalSlashCommandPrompt,
   buildSlashReviewComposerPrompt,
   buildSubagentsPrompt,
@@ -47,6 +48,7 @@ const SLASH_COMMANDS_COUNTED_ON_SEND = new Set<string>([
   "automation",
   "computer-use",
   "design",
+  "swarm",
 ]);
 import type { ComposerCommandItem } from "../components/chat/ComposerCommandMenu";
 import { buildNextProviderOptions } from "../providerModelOptions";
@@ -101,6 +103,7 @@ export function useComposerSlashCommands(input: {
   sidechatTargetProviders: ReadonlyArray<ProviderKind>;
   canOfferExportCommand: boolean;
   canOfferDesignCommand: boolean;
+  canOfferSwarmCommand: boolean;
   designCanvasLocked: boolean;
   openDesignLibrary: () => void;
   supportsTextNativeReviewCommand: boolean;
@@ -160,6 +163,7 @@ export function useComposerSlashCommands(input: {
     sidechatTargetProviders,
     canOfferExportCommand,
     canOfferDesignCommand,
+    canOfferSwarmCommand,
     designCanvasLocked,
     openDesignLibrary,
     supportsTextNativeReviewCommand,
@@ -192,6 +196,7 @@ export function useComposerSlashCommands(input: {
     canOfferSideCommand: true,
     canOfferExportCommand,
     canOfferDesignCommand,
+    canOfferSwarmCommand,
     providerNativeCommandNames,
   });
 
@@ -985,21 +990,34 @@ export function useComposerSlashCommands(input: {
       trimmed: string,
       options: { readonly promptOnly: boolean },
     ): Promise<StandaloneSlashCommandResult> => {
-      const designInvocation = parseComposerSlashInvocationForCommands(
+      const appInvocation = parseComposerSlashInvocationForCommands(
         trimmed,
         availableBuiltInSlashCommands,
       );
-      if (designInvocation?.command === "design") {
+      if (appInvocation?.command === "design") {
         trackSlashCommand("design");
         if (designCanvasLocked) {
           openDesignLibrary();
           return true;
         }
-        if (designInvocation.args) {
-          return { prompt: buildDesignSlashCommandPrompt(designInvocation.args) };
+        if (appInvocation.args) {
+          return { prompt: buildDesignSlashCommandPrompt(appInvocation.args) };
         }
         if (options.promptOnly) editorActions.clearComposerSlashDraft();
         openChatDesign();
+        return true;
+      }
+      if (appInvocation?.command === "swarm") {
+        trackSlashCommand("swarm");
+        if (appInvocation.args) {
+          return { prompt: buildSwarmSlashCommandPrompt(appInvocation.args) };
+        }
+        toastManager.add({
+          type: "info",
+          title: t("chat:swarm_addObjective"),
+          description: t("chat:swarm_addObjectiveExample"),
+        });
+        editorActions.scheduleComposerFocus();
         return true;
       }
       if (!options.promptOnly) {
@@ -1288,7 +1306,8 @@ export function useComposerSlashCommands(input: {
         item.command === "goal" ||
         item.command === "rename" ||
         item.command === "automation" ||
-        item.command === "design"
+        item.command === "design" ||
+        item.command === "swarm"
       ) {
         const replacement = `/${item.command} `;
         const replacementRangeEnd = extendReplacementRangeForTrailingSpace(

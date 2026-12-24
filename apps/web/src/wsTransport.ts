@@ -1,7 +1,6 @@
 import { type CanvasStreamEvent, WS_CANVAS_LIBRARY_CAPABILITY } from "@synara/contracts";
 import { readWorkspaceFrame } from "./lib/hosts/workspaceFrame";
 
-import { t } from "./i18n";
 import {
   ProductTurnObserver,
   productRpcActivity,
@@ -38,6 +37,7 @@ import {
   WS_PROJECT_IMPORT_LOOKUP_CAPABILITY,
   WS_GIT_ACTION_RECOVERY_CAPABILITY,
   WS_MATES_CAPABILITY,
+  WS_SWARMS_CAPABILITY,
   WS_INBOX_CHAT_RECAPS_CAPABILITY,
   WS_SHELL_RESUME_CAPABILITY,
   WS_COMPACT_WIRE_CAPABILITY,
@@ -57,6 +57,7 @@ import {
   WsCompatibilityError,
   WsFeatureRpcGroup,
   WsProjectAgentRpcGroup,
+  WsSwarmRpcGroup,
   WsMatesRpcGroup,
   WsInboxRecapsRpcGroup,
   type AutomationStreamEvent,
@@ -109,6 +110,7 @@ import { RpcClient, RpcClientError, RpcSerialization } from "effect/unstable/rpc
 import * as Socket from "effect/unstable/socket/Socket";
 
 import { APP_VERSION } from "./branding";
+import { t } from "./i18n/bootTranslator";
 import { isRequestOutcomeUnknown } from "./lib/requestOutcome";
 import { readEmbeddedHostWsUrl } from "./embedMode";
 import {
@@ -300,7 +302,8 @@ const makeRpcClient = RpcClient.make(
     .merge(WsComputerRpcGroup)
     .merge(WsProjectAgentRpcGroup)
     .merge(WsMatesRpcGroup)
-    .merge(WsInboxRecapsRpcGroup),
+    .merge(WsInboxRecapsRpcGroup)
+    .merge(WsSwarmRpcGroup),
 );
 const makeBootstrapRpcClient = RpcClient.make(WsBootstrapRpcGroup);
 const REQUEST_TIMEOUT_MS = 60_000;
@@ -685,6 +688,21 @@ export function matesRefusalForHost(
   if (capabilities?.includes(WS_MATES_CAPABILITY)) return null;
   return new WsRpcError({
     message: MATES_HOST_UNAVAILABLE_MESSAGE,
+    code: "FEATURE_UNAVAILABLE",
+    retryable: false,
+  });
+}
+
+const SWARM_METHOD_PREFIX = "swarm.";
+
+export function swarmsRefusalForHost(
+  method: string,
+  capabilities: ReadonlyArray<string> | undefined,
+): WsRpcError | null {
+  if (!method.startsWith(SWARM_METHOD_PREFIX)) return null;
+  if (capabilities?.includes(WS_SWARMS_CAPABILITY)) return null;
+  return new WsRpcError({
+    message: t("chat:swarm_hostUnavailable"),
     code: "FEATURE_UNAVAILABLE",
     retryable: false,
   });
@@ -1452,6 +1470,8 @@ export class WsTransport {
         const client = await awaitWithAbort(this.getClient(), abortScope.signal);
         const matesRefusal = matesRefusalForHost(method, this.compatibility?.capabilities);
         if (matesRefusal) throw matesRefusal;
+        const swarmsRefusal = swarmsRefusalForHost(method, this.compatibility?.capabilities);
+        if (swarmsRefusal) throw swarmsRefusal;
         const inboxRecapsRefusal = inboxRecapsRefusalForHost(
           method,
           this.compatibility?.capabilities,

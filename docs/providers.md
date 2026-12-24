@@ -221,6 +221,13 @@ When an interrupted send's claim expires and no active runtime or projected turn
 Synara can clear the block without replaying the message. The provider may have accepted
 the original send. Check the conversation before resending.
 
+If Claude Code settings disable **Full access**, Claude can refuse the permission
+change before a message enters its queue. Switch to **Ask for approval** and resend
+the message. This refusal leaves the thread available. On restart, Synara also
+clears older blocks on idle threads when the recorded failure shows that this
+refusal alone prevented a turn from starting. Synara never resends the original
+message or skipped follow-ups during recovery.
+
 A Claude steer can wait for permission-mode control or attachment preparation before entering
 the native prompt queue. If its original turn ends or the runtime is replaced during that wait,
 Synara rejects the unsent steer and preserves the newer session state. The final ownership check
@@ -488,7 +495,17 @@ resolves it to the model Claude Code reports for that alias in discovery (`resol
 model picker names and sends the model that runs, including a release newer than Synara's catalog.
 Before discovery answers, and on other surfaces such as hover cards, the alias reads through
 Synara's alias table, which follows the CLI's aliases at release time: `fable` is Fable 5.2,
-`opus` is Opus 5.5, `sonnet` is Sonnet 5.5 and `haiku` is Haiku 5.5.
+`opus` is Opus 5.6, `sonnet` is Sonnet 5.6 and `haiku` is Haiku 5.5.
+
+Synara also reads a small remote model catalog, [`catalog/models.json`](../catalog/models.json) on
+`main`, so a new Claude release becomes selectable before an app release or a CLI update lists it.
+The server downloads it at startup and every six hours, keeps the last valid copy in its state
+directory and falls back to it offline. The catalog can only add Claude model IDs and names; it
+cannot remove models, move aliases, change the default or set capabilities, which come from the
+newest known model of the same family. A model the runtime already reports keeps its discovered
+entry. Auto permission mode still requires the model in Claude Code's own discovery. **Refresh
+models** in Settings → Claude re-runs discovery for every enabled Claude account and re-downloads
+the catalog, so a newly rolled-out model shows up without signing out and back in.
 
 Claude model discovery caches catalogs by the detected CLI version as well as the executable
 path. A detected CLI update refreshes the picker even when the path stays the same, including
@@ -1313,6 +1330,13 @@ providers without native steering so the message runs next. Hub and mate follow-
 provider steers natively and keep the worker's slot, so adding context never takes another slot,
 even when every slot is busy. A message a thread sends itself always waits for its next turn.
 The result's `dispatched` reports the mode used.
+
+A message from another thread on the same computer ends with a line naming that thread (title
+and ID), saying that an agent and not the user sent it, that it grants no extra permissions, and
+whether the receiving thread can reply. A reply is refused when the sender runs with more access,
+or in the local checkout while the receiver is in a worktree. Provider commands such as
+`/compact`, Hub work, messages a thread sends itself and messages from another computer are
+delivered without that line. Nothing caps how many messages two threads exchange.
 
 Delivery survives restart and duplicate events. An archived or deleted creator
 is not reopened; the result remains in the child and delivery is recorded as

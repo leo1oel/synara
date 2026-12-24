@@ -13,6 +13,7 @@ import {
   DialogPopup,
   DialogTitle,
 } from "./ui/dialog";
+import { t } from "~/i18n";
 
 const ACTION_BUTTON_CLASS_NAME = "flex-1 rounded-[10px] text-ui-lg sm:text-ui-lg";
 const FEATURE_ACTION_BUTTON_CLASS_NAME = "min-w-28 px-5 text-ui-lg sm:text-ui-lg";
@@ -96,7 +97,7 @@ export function FeatureAnnouncementPopup(props: AnnouncementSheetContent) {
             {props.hero}
           </div>
           <DialogClose
-            aria-label="Close"
+            aria-label={t("workspace:close")}
             className="absolute end-3 top-3 rounded-lg bg-white/25 text-neutral-900 ring-1 ring-white/55 ring-inset backdrop-blur-sm [:hover,[data-pressed]]:bg-white/45 [:hover,[data-pressed]]:text-neutral-900"
             render={<Button size="icon-xs" variant="ghost" />}
           >
@@ -147,6 +148,8 @@ export function FeatureAnnouncementPopup(props: AnnouncementSheetContent) {
 export function AnnouncementSheet(
   props: AnnouncementSheetContent & {
     open: boolean;
+    /** False holds the announcement slot without showing the sheet yet. */
+    ready?: boolean;
     presentation?: "sheet" | "feature";
     handOffOnConfirm?: boolean;
     allowAfterHandOff?: boolean;
@@ -155,6 +158,7 @@ export function AnnouncementSheet(
 ) {
   const {
     open: wantsOpen,
+    ready = true,
     presentation,
     handOffOnConfirm,
     allowAfterHandOff,
@@ -169,7 +173,7 @@ export function AnnouncementSheet(
   const Popup = presentation === "feature" ? FeatureAnnouncementPopup : AnnouncementSheetPopup;
   return (
     <Dialog
-      open={open}
+      open={open && ready}
       onOpenChange={(nextOpen) => {
         if (!nextOpen) props.onDismiss();
       }}

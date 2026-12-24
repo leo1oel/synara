@@ -26,12 +26,12 @@ import React, {
   Children,
   createContext,
   useContext,
+  type ComponentProps,
   type CSSProperties,
   isValidElement,
   lazy,
   memo,
   Suspense,
-  useDeferredValue,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -49,6 +49,7 @@ import { copyTextToClipboard, useCopyToClipboard } from "../hooks/useCopyToClipb
 import { resolveDiffThemeName, type DiffThemeName } from "../lib/diffTheme";
 import { fnv1a32 } from "../lib/diffTheme";
 import { registerIdleCacheReclaimer } from "../lib/rendererIdleCacheRegistry";
+import { recallImageSize, rememberImageSize } from "../lib/imageSizeMemory";
 import { LRUCache } from "../lib/lruCache";
 import { dedentCode, parseCodeFenceInfo, type CodeFenceInfo } from "../lib/codeFence";
 import {
@@ -1755,12 +1756,15 @@ export function streamingCodeHighlightIntervalMs(codeLength: number): number {
 
 function AsyncShikiCodeBlock({
   language,
-  code: liveCode,
+  code: sourceCode,
   themeName,
   isStreaming,
   sourceOffset,
   fallback,
 }: AsyncShikiCodeBlockProps) {
+  // An open fence always ends in a newline that moves as code arrives, so it is not a stable prefix.
+  const liveCode = isStreaming ? sourceCode.replace(/\n$/, "") : sourceCode;
+  const chatFindActive = useChatFindActive();
   const code = useThrottledStreamingValue(
     liveCode,
     isStreaming,
@@ -1775,7 +1779,9 @@ function AsyncShikiCodeBlock({
       : null;
 
   const [asyncResult, setAsyncResult] = useState<{
-    readonly key: string;
+    readonly language: string;
+    readonly themeName: DiffThemeName;
+    readonly code: string;
     readonly html: string;
   } | null>(null);
 
@@ -1785,7 +1791,6 @@ function AsyncShikiCodeBlock({
     }
     let disposed = false;
     let cancelScheduled: (() => void) | null = null;
-    const targetKey = `${language}:${themeName}:${code.length}:${code}`;
 
     const scheduleWithModule = (mod: SyntaxHighlightingModule) => {
       if (disposed) return;
@@ -1793,7 +1798,7 @@ function AsyncShikiCodeBlock({
       if (!isStreaming) {
         const hit = mod.getCachedSyntaxHighlightedHtml(cacheKey);
         if (hit !== null) {
-          setAsyncResult({ key: targetKey, html: hit });
+          setAsyncResult({ language, themeName, code, html: hit });
           return;
         }
       }
@@ -1805,7 +1810,7 @@ function AsyncShikiCodeBlock({
         cacheResult: !isStreaming,
         onHighlighted: (html) => {
           if (!disposed) {
-            setAsyncResult({ key: targetKey, html });
+            setAsyncResult({ language, themeName, code, html });
           }
         },
       });
@@ -1825,12 +1830,24 @@ function AsyncShikiCodeBlock({
     };
   }, [cachedHighlightedHtml, code, isStreaming, language, themeName]);
 
-  const targetKey = `${language}:${themeName}:${code.length}:${code}`;
-  const highlightedHtml =
-    cachedHighlightedHtml ?? (asyncResult?.key === targetKey ? asyncResult.html : null);
-
-  if (highlightedHtml !== null) {
-    return <FindAwareShikiHtml html={highlightedHtml} sourceOffset={sourceOffset} />;
+  if (cachedHighlightedHtml !== null) {
+    return (
+      <FindAwareShikiHtml html={cachedHighlightedHtml} sourceOffset={sourceOffset} pendingCode="" />
+    );
+  }
+  // Falling back between highlights would flash unstyled code and change the block's height on every streamed update.
+  if (
+    asyncResult?.language === language &&
+    asyncResult.themeName === themeName &&
+    (chatFindActive ? liveCode === asyncResult.code : liveCode.startsWith(asyncResult.code))
+  ) {
+    return (
+      <FindAwareShikiHtml
+        html={asyncResult.html}
+        sourceOffset={sourceOffset}
+        pendingCode={liveCode.slice(asyncResult.code.length)}
+      />
+    );
   }
   return <>{fallback}</>;
 }
@@ -1877,6 +1894,27 @@ function TechnicalBidiIsolate(props: { active: boolean; children: ReactNode }) {
     <bdi className="chat-markdown-technical-isolate" dir="ltr">
       {props.children}
     </bdi>
+  );
+}
+
+function RemoteMarkdownImage(props: ComponentProps<"img"> & { src: string }) {
+  const { src, alt, ...imgProps } = props;
+  const [reservedSize, setReservedSize] = useState(() =>
+    imgProps.width === undefined && imgProps.height === undefined ? recallImageSize(src) : null,
+  );
+  return (
+    <img
+      {...reservedSize}
+      {...imgProps}
+      src={src}
+      alt={alt}
+      loading="lazy"
+      onLoad={(event) => {
+        rememberImageSize(src, event.currentTarget);
+        setReservedSize(null);
+      }}
+      onError={() => setReservedSize(null)}
+    />
   );
 }
 
@@ -2207,7 +2245,7 @@ const MARKDOWN_COMPONENTS: Components = {
       );
     }
     if (!onImageExpand || !restoredSrc) {
-      return <img {...props} src={restoredSrc} alt={alt} loading="lazy" />;
+      return <RemoteMarkdownImage key={restoredSrc} {...props} src={restoredSrc} alt={alt} />;
     }
     const expandImage = (event: SyntheticEvent<HTMLImageElement>) => {
       event.preventDefault();
@@ -2217,11 +2255,11 @@ const MARKDOWN_COMPONENTS: Components = {
       );
     };
     return (
-      <img
+      <RemoteMarkdownImage
+        key={restoredSrc}
         {...props}
         src={restoredSrc}
         alt={alt}
-        loading="lazy"
         role="button"
         tabIndex={0}
         data-expandable-image=""
@@ -2363,9 +2401,10 @@ function ChatMarkdown({
     }
     return aliases;
   }, [imageAttachments, isUserVariant]);
+  const smoothedText = useSmoothStreamedText(text, isStreaming);
   // A fresh array per streamed token would rebuild the render context and re-render every link and code node.
   const extractedAbsoluteFilePaths = useStableValue(
-    useMemo(() => extractAbsoluteFilesystemPaths(text), [text]),
+    useMemo(() => extractAbsoluteFilesystemPaths(smoothedText), [smoothedText]),
     stringArraysEqual,
   );
   const knownAbsoluteFilePaths = useMemo(() => {
@@ -2377,7 +2416,6 @@ function ChatMarkdown({
     }
     return [...new Set([...(knownAbsoluteFilePathsProp ?? []), ...extractedAbsoluteFilePaths])];
   }, [extractedAbsoluteFilePaths, knownAbsoluteFilePathsProp]);
-  const smoothedText = useSmoothStreamedText(text, isStreaming);
   // The user variant has no math, so its text stays byte-for-byte as typed; table repair runs first so find offsets match.
   const sourceText = useMemo(
     () => (isUserVariant || !text.includes("|") ? text : repairMarkdownTableDelimiters(text)),
@@ -2397,10 +2435,7 @@ function ChatMarkdown({
       ? protectLiteralMarkdownDollars(repairedText)
       : { text: repairedText, hasMath: false };
   }, [isUserVariant, smoothedText, text, sourceText]);
-  const deferredMarkdown = useDeferredValue(normalizedMarkdown);
-  const { text: renderedText, hasMath: needsMathPlugins } = isStreaming
-    ? deferredMarkdown
-    : normalizedMarkdown;
+  const { text: renderedText, hasMath: needsMathPlugins } = normalizedMarkdown;
   // Authored HTML previews go through rehype-raw, which re-parses positions, and are never streamed.
   const splitBlocks = isStreaming && !isUserVariant && !parseHtml;
   const [mathPlugins, setMathPlugins] = useState<MathPluginsBundle | null>(() => cachedMathPlugins);

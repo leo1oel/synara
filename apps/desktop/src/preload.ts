@@ -401,6 +401,7 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   whenBackendReady: () => ipcRenderer.invoke(IPC.backendReady),
   remoteResourceUrl: (hostId, reference) =>
     ipcRenderer.sendSync(IPC.remoteResourceUrl, hostId, reference),
+  getSystemLanguages: () => ipcRenderer.sendSync(IPC.getSystemLanguages),
   getPathForFile: (file: File) => {
     try {
       const path = webUtils.getPathForFile(file);
@@ -413,6 +414,7 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   saveFile: (input) => ipcRenderer.invoke(IPC.saveFile, input),
   confirm: (message) => ipcRenderer.invoke(IPC.confirm, message),
   setTheme: (theme) => ipcRenderer.invoke(IPC.setTheme, theme),
+  setLanguagePreference: (preference) => ipcRenderer.invoke(IPC.setLanguagePreference, preference),
   setWindowMaterial: (input) => ipcRenderer.invoke(IPC.setWindowMaterial, input),
   ...(windowTranslucency ? { windowTranslucency } : {}),
   getAppIcon: () => ipcRenderer.invoke(IPC.getAppIcon),
@@ -529,6 +531,17 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     ipcRenderer.on(IPC.menuAction, wrappedListener);
     return () => {
       ipcRenderer.removeListener(IPC.menuAction, wrappedListener);
+    };
+  },
+  onWindowSwipe: (listener) => {
+    const wrappedListener = (_event: Electron.IpcRendererEvent, direction: unknown) => {
+      if (direction !== "left" && direction !== "right") return;
+      listener(direction);
+    };
+
+    ipcRenderer.on(IPC.windowSwipe, wrappedListener);
+    return () => {
+      ipcRenderer.removeListener(IPC.windowSwipe, wrappedListener);
     };
   },
   setMenuShortcuts: (shortcuts) => ipcRenderer.invoke(IPC.setMenuShortcuts, shortcuts),

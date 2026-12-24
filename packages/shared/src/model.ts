@@ -133,6 +133,15 @@ export function storedModelDisplaySlug(model: string, provider: ProviderKind): s
     : model;
 }
 
+export function modelSelectionDisplayName(
+  selection: Pick<ModelSelection, "provider" | "model">,
+): string {
+  return (
+    formatModelDisplayName(storedModelDisplaySlug(selection.model, selection.provider)) ??
+    selection.model
+  );
+}
+
 export function parseCursorCliReasoningEffort(model: string): string | undefined {
   const tokens = model.trim().toLowerCase().split("-");
   for (let index = tokens.length - 1; index >= 0; index -= 1) {
@@ -619,6 +628,8 @@ export const CLAUDE_MODEL_MINIMUM_CLI_VERSIONS: Readonly<Record<string, string>>
   "claude-fable-5-2": "2.1.321",
   "claude-sonnet-5-5": "2.1.284",
   "claude-haiku-5-5": "2.1.293",
+  "claude-opus-5-6": "2.1.354",
+  "claude-sonnet-5-6": "2.1.354",
 };
 
 /**
@@ -690,11 +701,11 @@ export function normalizeClaudeModelSlugForCliVersion(
 }
 
 /**
- * The provider's default model, where Claude's default (Sonnet 5.5, which needs
- * Claude Code 2.1.284) steps down to the newest model of its family the installed
- * Claude Code can run (Sonnet 5 on an older one), so a chat that never picked a model
- * does not start on one the CLI refuses. An unknown version keeps the catalog default;
- * if that CLI turns out too old, the failed turn names the release it needs.
+ * The provider's default model. Claude's default (Opus 5.6) falls back to Sonnet 5.5, or
+ * Sonnet 5 below that model's minimum, when the installed Claude Code cannot run it, so a
+ * chat that never picked a model does not start on one the CLI refuses. An unknown version
+ * keeps the catalog default; if that CLI turns out too old, the failed turn names the
+ * release it needs.
  */
 export function getDefaultModelForClaudeCliVersion(
   provider: ProviderKind,
@@ -702,7 +713,10 @@ export function getDefaultModelForClaudeCliVersion(
 ): ModelSlug | null {
   const defaultModel = getDefaultModel(provider);
   if (provider !== "claudeAgent" || defaultModel === null) return defaultModel;
-  return resolveRunnableClaudeFamilyModel(defaultModel, claudeCliVersion);
+  const target = normalizeModelSlug(defaultModel, provider) ?? defaultModel;
+  return claudeCliVersionNeededForModel(target, claudeCliVersion) === null
+    ? target
+    : resolveRunnableClaudeFamilyModel("claude-sonnet-5-5" as ModelSlug, claudeCliVersion);
 }
 
 export function resolveGrokEffortFamily(model: string): "build" | "4.5" | "4.6" {

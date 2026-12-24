@@ -19,6 +19,7 @@ import {
   CANVAS_TURN_ACTIVITY_KIND,
   InlineVisualActivityPayload,
   SECRET_REQUESTED_ACTIVITY_KIND,
+  SWARM_PROPOSED_ACTIVITY_KIND,
   SECRET_RESOLVED_ACTIVITY_KIND,
   type SecretRequestStatus,
   isToolLifecycleItemType,
@@ -199,6 +200,7 @@ export interface WorkLogEntry {
   subagentRun?: WorkLogSubagentRun;
   automation?: WorkLogAutomation;
   connectorProposalId?: string;
+  swarmId?: string;
   secretRequest?: WorkLogSecretRequest;
   synaraThreadCreation?: WorkLogSynaraThreadCreation;
   canvasTurn?: WorkLogCanvasTurn;
@@ -228,6 +230,7 @@ export interface WorkLogEntry {
     nextStep?: string;
     provider?: string;
     usageLimit?: boolean;
+    loginExpired?: boolean;
   };
   userInputExchange?: ReadonlyArray<WorkLogUserInputExchangeItem>;
   inlineVisual?: InlineVisualActivityPayload;
@@ -1336,15 +1339,18 @@ function deriveTurnFailureEntries(
     // Shown under the banner's body, unclamped, and copied with it.
     const nextStep = claudeExitNextStep(errorCode, translate);
     // Rendered as the failure banner's body; the provider's cause stays verbatim.
+    const loginExpired = errorCode === "login_expired";
     const message = overloaded
       ? translate("chat:theTaskWasInterruptedBecauseTheModelIsAt")
-      : translate("chat:theTaskWasInterruptedByAProviderErrorWork", {
-          value0:
-            asTrimmedString(payload?.errorMessage) ??
-            asTrimmedString(payload?.message) ??
-            previous?.turnFailure?.cause ??
-            translate("chat:theProviderReportedAnError"),
-        });
+      : loginExpired
+        ? translate("chat:runClaudeAuthLoginThenRetry")
+        : translate("chat:theTaskWasInterruptedByAProviderErrorWork", {
+            value0:
+              asTrimmedString(payload?.errorMessage) ??
+              asTrimmedString(payload?.message) ??
+              previous?.turnFailure?.cause ??
+              translate("chat:theProviderReportedAnError"),
+          });
     failures.set(id, {
       id,
       createdAt: previous?.createdAt ?? activity.createdAt,
@@ -1353,7 +1359,7 @@ function deriveTurnFailureEntries(
         : withProviderSequence(activity)),
       ...(activity.turnId ? { turnId: activity.turnId } : {}),
       tone: "error",
-      label: translate("chat:taskInterrupted"),
+      label: translate(loginExpired ? "chat:claudeLoginExpired" : "chat:taskInterrupted"),
       activityKind: activity.kind,
       turnFailure: {
         cause,
@@ -1362,6 +1368,7 @@ function deriveTurnFailureEntries(
         ...(nextStep ? { nextStep } : {}),
         ...(provider ? { provider } : {}),
         ...(errorCode && USAGE_LIMIT_ERROR_CODES.has(errorCode) ? { usageLimit: true } : {}),
+        ...(loginExpired ? { loginExpired: true } : {}),
       },
     });
   }
@@ -1530,7 +1537,11 @@ function shouldKeepActivityForWorkLog(
   }
 
   // Automation milestones are thread-scoped with no turn id; keep them so the card survives turn-stamped messages.
-  if (activity.kind === "automation.created" || activity.kind === "mcp.connector.proposed") {
+  if (
+    activity.kind === "automation.created" ||
+    activity.kind === "mcp.connector.proposed" ||
+    activity.kind === SWARM_PROPOSED_ACTIVITY_KIND
+  ) {
     return true;
   }
 
@@ -2435,6 +2446,10 @@ function toDerivedWorkLogEntry(activity: OrchestrationThreadActivity): DerivedWo
   if (activity.kind === "mcp.connector.proposed") {
     const proposalId = asTrimmedString(payload?.proposalId);
     if (proposalId) entry.connectorProposalId = proposalId;
+  }
+  if (activity.kind === SWARM_PROPOSED_ACTIVITY_KIND) {
+    const swarmId = asTrimmedString(payload?.swarmId);
+    if (swarmId) entry.swarmId = swarmId;
   }
   if (activity.kind === SECRET_REQUESTED_ACTIVITY_KIND) {
     const requestId = asTrimmedString(payload?.requestId);

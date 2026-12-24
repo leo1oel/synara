@@ -16,6 +16,8 @@ function withoutUpstreamStorageNotes(entry: WhatsNewEntry): WhatsNewEntry {
 }
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
+  archivedRelease("2.7.0"),
+  archivedRelease("2.6.0"),
   archivedRelease("2.5.0"),
   withoutUpstreamStorageNotes(archivedRelease("2.4.2")),
   archivedRelease("2.4.1"),

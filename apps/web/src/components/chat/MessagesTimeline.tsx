@@ -16,6 +16,7 @@ import {
   lazy,
   memo,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -76,8 +77,9 @@ import { syncAnimationsToTimelineOrigin } from "~/lib/animationTimelineSync";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { useExecutionImageSource } from "~/hooks/useExecutionImageSource";
 import { mapsEqual, setsEqual, useStableValue } from "~/hooks/useStableValue";
-import { MCP_CONNECTORS_ON } from "~/betaFeatures";
+import { MCP_CONNECTORS_ON, SWARMS_ON } from "~/betaFeatures";
 import { McpConnectorProposalCard } from "../settings/McpConnectorProposalCard";
+import { SwarmCard } from "./SwarmCard";
 import { Button } from "../ui/button";
 import { LiveStatusSpinner } from "../ui/spinner";
 import { composerOverlayScrollFadeVars } from "./composerOverlay";
@@ -85,6 +87,7 @@ import { CrossTaskOriginLabel, type CrossTaskOrigin } from "./CrossTaskOriginLab
 import { ForkSourceDivider, type ForkSourceReference } from "./ForkSourceDivider";
 import { ProviderHandoffDivider } from "./ProviderHandoffDivider";
 import { UsageLimitPauseDivider } from "./UsageLimitPauseDivider";
+import { ClaudeLoginExpiredDivider } from "./ClaudeLoginExpiredDivider";
 import { ThreadErrorBanner } from "./ThreadErrorBanner";
 import { SynaraThreadCreationCard } from "./SynaraThreadCreationCard";
 import { CanvasTurnCard } from "../canvas/CanvasTurnCard";
@@ -168,6 +171,8 @@ import { useTimelineRows } from "./useTimelineRows";
 import { rewriteThreadIdsAsMarkdownLinks } from "./project/projectPanel.logic";
 import { LiveToolCallLine, ToolCallGroupSummaryRow } from "./ToolCallGroupSummaryRow";
 import { TurnHeaderLine } from "./TurnHeaderLine";
+import { readLegendListState } from "./transcriptScroll";
+import { TranscriptReadingContext } from "./transcriptReadingContext";
 import { getScrollContainer, useTailAnchorScroll } from "./useTailAnchorScroll";
 import { useTimelineRowOverlapGuard } from "./useTimelineRowOverlapGuard";
 import { useTimelineRowHeightHints } from "./useTimelineRowHeightHints";
@@ -263,14 +268,8 @@ function scrollLegendListToEnd(listRef: RefObject<LegendListRef | null>): void {
 function scrollLegendListToIndex(
   listRef: RefObject<LegendListRef | null>,
   params: Parameters<LegendListRef["scrollToIndex"]>[0],
-): void {
-  void listRef.current?.scrollToIndex(params);
-}
-
-function readLegendListState(
-  listRef: RefObject<LegendListRef | null>,
-): ReturnType<NonNullable<LegendListRef["getState"]>> | undefined {
-  return listRef.current?.getState?.();
+): Promise<void> | undefined {
+  return listRef.current?.scrollToIndex(params);
 }
 
 export interface MessagesTimelineController {
@@ -862,7 +861,16 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     ],
   );
   const rows = useTimelineRows(rowsInput, heightCacheScope);
+  const reading = useContext(TranscriptReadingContext);
   const structuralRows = useStableValue(rows, sameTimelineStructure);
+  const readingTarget = reading?.initial;
+  const readingIndex = useMemo(
+    () =>
+      readingTarget && !followLiveOutput
+        ? structuralRows.findIndex((row) => row.id === readingTarget.rowId)
+        : -1,
+    [structuralRows, readingTarget, followLiveOutput],
+  );
   const canRenderForkSourceDivider = forkSource !== null && onOpenThread !== undefined;
   const forkSourceDivider = useMemo(
     () =>
@@ -1058,7 +1066,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         }
         return changed ? next : previous;
       });
-      scrollLegendListToIndex(resolvedListRef, {
+      void scrollLegendListToIndex(resolvedListRef, {
         index: target.rowIndex,
         animated: true,
         viewPosition: 0.2,
@@ -1169,7 +1177,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
           mounted.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
           return;
         }
-        scrollLegendListToIndex(resolvedListRef, {
+        void scrollLegendListToIndex(resolvedListRef, {
           index: target.rowIndex,
           animated: true,
           viewPosition: 0.3,
@@ -1225,11 +1233,35 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   useEffect(() => clearTailExpansionScrollTimers, [clearTailExpansionScrollTimers]);
   const ignoreTimelineImageLoad = useCallback(() => {}, []);
   const latestEditableUserMessageId = editableUserMessageId ?? null;
-  const previousRowCountRef = useRef(rows.length);
+  const previousRowCountRef = useRef(readingTarget ? 0 : rows.length);
+  useLayoutEffect(() => {
+    if (!readingTarget || !reading?.restore.isPending() || readingIndex < 0) return;
+    if (!previousRowCountRef.current) {
+      reading.restore.finish();
+      return;
+    }
+    // A prepend can remeasure rows above the target while LegendList is scrolling to an estimated position.
+    const params = { index: readingIndex, viewOffset: readingTarget.viewOffset, animated: false };
+    let cancelled = false;
+    void scrollLegendListToIndex(resolvedListRef, params)?.then(() => {
+      if (cancelled || !reading.restore.isPending()) return;
+      reading.restore.finish();
+      const state = readLegendListState(resolvedListRef);
+      if (
+        state &&
+        Math.abs(state.positionAtIndex(readingIndex) - state.scroll - params.viewOffset) > 1
+      ) {
+        void scrollLegendListToIndex(resolvedListRef, params);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [reading, readingTarget, readingIndex, resolvedListRef]);
   useEffect(() => {
     const previousRowCount = previousRowCountRef.current;
     previousRowCountRef.current = rows.length;
-    if (previousRowCount > 0 || rows.length === 0) {
+    if (previousRowCount > 0 || rows.length === 0 || reading?.initial) {
       return;
     }
     onIsAtEndChange?.(true);
@@ -1239,7 +1271,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     return () => {
       window.cancelAnimationFrame(frameId);
     };
-  }, [onIsAtEndChange, resolvedListRef, rows.length]);
+  }, [onIsAtEndChange, resolvedListRef, rows.length, reading]);
   const userMessageAnchors = useMemo<MessageTrailAnchor[]>(() => {
     const anchors: MessageTrailAnchor[] = [];
     structuralRows.forEach((row, index) => {
@@ -1804,10 +1836,24 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                 continueDisabled={turnRecoveryDisabled ?? false}
               />
             </div>
+          ) : entry.turnFailure?.loginExpired ? (
+            <div key={entry.id} data-turn-failure={entry.turnId ?? entry.id}>
+              <ClaudeLoginExpiredDivider
+                threadId={threadId ? ThreadId.makeUnsafe(threadId) : null}
+                onContinue={
+                  entry.turnId && entry.turnId === recoverableTurnId && onContinueFailedTurn
+                    ? () => {
+                        void onContinueFailedTurn(entry.turnId!);
+                      }
+                    : undefined
+                }
+                continueDisabled={turnRecoveryDisabled ?? false}
+              />
+            </div>
           ) : entry.turnFailure ? (
             <div key={entry.id} data-turn-failure={entry.turnId ?? entry.id}>
               <ThreadErrorBanner
-                title={t("chat:taskInterrupted")}
+                title={entry.label}
                 error={entry.turnFailure.message}
                 {...(entry.turnFailure.nextStep ? { nextStep: entry.turnFailure.nextStep } : {})}
                 {...(entry.turnId && entry.turnId === recoverableTurnId && onContinueFailedTurn
@@ -2582,6 +2628,12 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                       <McpConnectorProposalCard proposalId={proposalId} />
                     </div>
                   ))}
+                {SWARMS_ON &&
+                  row.swarmIds?.map((swarmId) => (
+                    <div key={swarmId} className="mt-2">
+                      <SwarmCard swarmId={swarmId} />
+                    </div>
+                  ))}
                 {(() => {
                   if (conversationOnly || !turnSummary || row.assistantTurnInProgress) return null;
                   const checkpointFiles = turnSummary.files;
@@ -2990,6 +3042,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     scrollbarElementRef.current = scroller;
     let hoveringEdge = false;
     let cachedRightEdge: number | null = null;
+    const insideTransformedCanvas = scroller.closest("[data-infinity-world]") !== null;
     const measureRightEdge = () => {
       cachedRightEdge = scroller.getBoundingClientRect().right;
     };
@@ -3005,22 +3058,28 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         scroller.removeAttribute("data-chat-scrollbar-edge");
       }
     };
+    const handlePointerEnter = () => {
+      measureRightEdge();
+    };
     const handlePointerMove = (event: PointerEvent) => {
       if (event.pointerType === "touch") return;
-      if (cachedRightEdge === null) {
+      if (cachedRightEdge === null || insideTransformedCanvas) {
         measureRightEdge();
       }
       setEdgeHover(event.clientX >= (cachedRightEdge ?? 0) - 20);
     };
     const handlePointerLeave = () => {
+      cachedRightEdge = null;
       setEdgeHover(false);
     };
     window.addEventListener("resize", measureRightEdge, { passive: true });
+    scroller.addEventListener("pointerenter", handlePointerEnter, { passive: true });
     scroller.addEventListener("pointermove", handlePointerMove, { passive: true });
     scroller.addEventListener("pointerleave", handlePointerLeave, { passive: true });
     return () => {
       resizeObserver?.disconnect();
       window.removeEventListener("resize", measureRightEdge);
+      scroller.removeEventListener("pointerenter", handlePointerEnter);
       scroller.removeEventListener("pointermove", handlePointerMove);
       scroller.removeEventListener("pointerleave", handlePointerLeave);
       scroller.removeAttribute("data-chat-scrollbar-edge");
@@ -3053,15 +3112,17 @@ export const MessagesTimeline = memo(function MessagesTimeline({
             estimatedItemSize={90}
             getEstimatedItemSize={rowHeightHints.getEstimatedItemSize}
             onItemSizeChanged={rowHeightHints.onItemSizeChanged}
-            // LegendList caches rendered rows, so every local expansion map that changes row content
-            // has to be surfaced through extraData.
+            // LegendList caches rendered rows, so every local expansion map that changes row content must go through extraData.
             extraData={timelineExtraData}
-            // Deliberately keyed off the *inherited* anchor rather than
-            // `tailAnchorSlideInFlight`: LegendList re-targets the end on every data
-            // change while this is true, which would yank a live post-send anchor
-            // out of its hold. A remount that inherits an already-settled anchor has
-            // no slide to preserve, so bootstrapping at the end is what we want.
-            initialScrollAtEnd={tailAnchorMessageId === null || hasInheritedTailAnchor}
+            // Keyed off the inherited anchor, not `tailAnchorSlideInFlight`: LegendList re-targets the end on each data change while that is true.
+            {...(readingTarget && readingIndex >= 0
+              ? {
+                  initialScrollIndex: {
+                    index: readingIndex,
+                    viewOffset: readingTarget.viewOffset,
+                  },
+                }
+              : { initialScrollAtEnd: tailAnchorMessageId === null || hasInheritedTailAnchor })}
             {...(anchoredEndSpace ? { anchoredEndSpace } : {})}
             maintainScrollAtEnd={followLiveOutput && !tailAnchorSlideInFlight}
             maintainScrollAtEndThreshold={
@@ -3072,18 +3133,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
               : !followLiveOutput
                 ? { maintainVisibleContentPosition: true }
                 : {})}
-            onClickCapture={onMessagesClickCapture}
-            onMouseUp={onMessagesMouseUp}
-            onPointerCancel={handleMessagesPointerCancel}
-            onPointerDown={handleMessagesPointerDown}
-            onPointerUp={onMessagesPointerUp}
-            onScroll={handleListScroll}
-            {...(onTrailHighlightsChange
-              ? {
-                  onViewableItemsChanged: handleViewableItemsChanged,
-                  viewabilityConfig: TRAIL_VIEWABILITY_CONFIG,
-                }
-              : {})}
             onTouchEnd={onMessagesTouchEnd}
             onTouchMove={handleMessagesTouchMove}
             onTouchStart={handleMessagesTouchStart}
