@@ -2144,7 +2144,8 @@ describe("AgentGateway", () => {
             body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
           });
           const tools =
-            (response.body as { result?: { tools?: Array<{ name: string }> } })?.result?.tools ?? [];
+            (response.body as { result?: { tools?: Array<{ name: string }> } })?.result?.tools ??
+            [];
           assert.isAbove(tools.length, 0);
           assert.equal(
             tools.some((tool) => tool.name.includes("swarm")),

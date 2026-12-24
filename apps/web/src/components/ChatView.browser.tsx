@@ -3057,7 +3057,7 @@ describe("ChatView transcript geometry (full app)", () => {
     const turnId = thread.latestTurn!.turnId;
     const message = "Claude login expired. Run `claude auth login`, then retry.";
     // What ingestion records for the adapter's runtime.error and failed turn.completed.
-    const failure = (id: string, kind: string, payload: Record<string, unknown>) => ({
+    const failure = (id: string, kind: string, payload: Record<string, string>) => ({
       id: EventId.makeUnsafe(id),
       kind,
       summary: "Turn failed",
