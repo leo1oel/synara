@@ -8,7 +8,7 @@ import {
   type ServerProviderStatus,
   type ServerSettings,
 } from "@synara/contracts";
-import { getModelOptions } from "@synara/shared/model";
+import { getModelOptions, resolveModelSlugForProvider } from "@synara/shared/model";
 import {
   deriveProviderInstances,
   resolveModelSelectionInstanceId,
@@ -116,8 +116,9 @@ export function textTaskModel(
   const providerName =
     deriveProviderInstances(settings).find((instance) => instance.instanceId === instanceId)
       ?.displayName ?? PROVIDER_DISPLAY_NAMES[selection.provider];
+  const namedSlug = resolveModelSlugForProvider(selection.provider, selection.model);
   const modelName =
-    getModelOptions(selection.provider).find((option) => option.slug === selection.model)?.name ??
+    getModelOptions(selection.provider).find((option) => option.slug === namedSlug)?.name ??
     selection.model;
   return {
     selection,

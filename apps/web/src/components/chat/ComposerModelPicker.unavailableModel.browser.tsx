@@ -25,12 +25,12 @@ const THREAD_ID = ThreadId.makeUnsafe("thread-unavailable-model");
 const CLAUDE = "claudeAgent" as ProviderInstanceId;
 const FABLE = "claude-fable-5-1" as ModelSlug;
 // The provider's default model, where the composer goes.
-const SONNET = "claude-sonnet-5-5" as ModelSlug;
-// Where it goes instead when Claude Code is too old for Sonnet 5.5 (before 2.1.284).
+const OPUS = "claude-opus-5-6" as ModelSlug;
+// Where it goes when Claude Code is too old for both Opus 5.6 and Sonnet 5.5.
 const OLDER_SONNET = "claude-sonnet-5" as ModelSlug;
 const CLAUDE_MODELS: ReadonlyArray<ProviderModelOption> = [
   { slug: FABLE, name: "Claude Fable 5.1" },
-  { slug: SONNET, name: "Claude Sonnet 5.5" },
+  { slug: OPUS, name: "Claude Opus 5.6" },
   { slug: OLDER_SONNET, name: "Claude Sonnet 5" },
 ];
 const MODEL_OPTIONS_BY_PROVIDER = {
@@ -127,13 +127,13 @@ describe("a model the account refused", () => {
 
       // The failed turn's status update arrives.
       await screen.rerender(<Harness providers={[claudeStatus([FABLE])]} onPick={onPick} />);
-      await expect.element(page.getByTestId("composer-model")).toHaveTextContent(SONNET);
+      await expect.element(page.getByTestId("composer-model")).toHaveTextContent(OPUS);
 
       await openPicker();
       await expect.element(fableRow()).toHaveAttribute("aria-disabled", "true");
       await expect.element(fableRow()).toHaveTextContent("Not available to your account");
       await expect
-        .element(page.getByRole("menuitem", { name: /Sonnet 5\.5/u }))
+        .element(page.getByRole("menuitem", { name: /Opus 5\.6/u }))
         .toHaveAttribute("aria-current", "true");
       await fableRow().click({ force: true });
       expect(onPick).not.toHaveBeenCalled();
@@ -143,7 +143,7 @@ describe("a model the account refused", () => {
       await expect.element(fableRow()).not.toHaveAttribute("aria-disabled", "true");
       expect(fableRow().element().textContent).not.toContain("Not available");
       // Clearing does not move the composer back on its own.
-      await expect.element(page.getByTestId("composer-model")).toHaveTextContent(SONNET);
+      await expect.element(page.getByTestId("composer-model")).toHaveTextContent(OPUS);
       await fableRow().click();
       expect(onPick).toHaveBeenCalledExactlyOnceWith(FABLE);
     } finally {
@@ -151,7 +151,7 @@ describe("a model the account refused", () => {
     }
   });
 
-  it("moves to Sonnet 5 when Claude Code is too old for the Sonnet 5.5 default", async () => {
+  it("moves to Sonnet 5 when Claude Code is too old for the default", async () => {
     setLanguagePreference("en");
     const screen = await render(
       <Harness providers={[claudeStatus([FABLE], "2.1.283")]} onPick={vi.fn()} />,
