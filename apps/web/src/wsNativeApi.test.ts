@@ -24,8 +24,6 @@ import {
 } from "@synara/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import * as embedMode from "./embedMode";
-
 const transportInstances: Array<{
   url: string | undefined;
   options: { onGenerationChanged?: () => void };
@@ -846,6 +844,7 @@ describe("wsNativeApi", () => {
   });
 
   it("refuses a typed /swarm from the embedded panel before it reaches a provider", async () => {
+    const embedMode = await import("./embedMode");
     const embedded = vi.spyOn(embedMode, "isSynaraEmbedMode").mockReturnValue(true);
     requestMock.mockResolvedValue({ sequence: 1 });
     const { createWsNativeApi } = await import("./wsNativeApi");
