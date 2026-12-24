@@ -3051,6 +3051,58 @@ describe("ChatView transcript geometry (full app)", () => {
     },
   );
 
+  it("shows one notice, not a second error banner, when the Claude login has expired", async () => {
+    const base = createSnapshotWithInlineToolOverflow({ active: false });
+    const thread = base.threads[0]!;
+    const turnId = thread.latestTurn!.turnId;
+    const message = "Claude login expired. Run `claude auth login`, then retry.";
+    // What ingestion records for the adapter's runtime.error and failed turn.completed.
+    const failure = (id: string, kind: string, payload: Record<string, unknown>) => ({
+      id: EventId.makeUnsafe(id),
+      kind,
+      summary: "Turn failed",
+      createdAt: isoAt(1_109),
+      tone: "error" as const,
+      turnId,
+      payload,
+    });
+    const snapshot: OrchestrationReadModel = {
+      ...base,
+      threads: [
+        {
+          ...thread,
+          modelSelection: { provider: "claudeAgent", model: "claude-opus-4-7" },
+          latestTurn: { ...thread.latestTurn!, state: "error" },
+          session: {
+            ...thread.session!,
+            providerName: "claudeAgent",
+            status: "error",
+            activeTurnId: null,
+            lastError: message,
+          },
+          activities: [
+            ...thread.activities,
+            failure("login-runtime-error", "runtime.error", { message }),
+            failure("login-turn-failed", "turn.completed", {
+              state: "failed",
+              errorCode: "login_expired",
+              errorMessage: message,
+            }),
+          ],
+        },
+      ],
+    };
+    const mounted = await mountChatView({ viewport: DEFAULT_VIEWPORT, snapshot });
+    try {
+      await vi.waitFor(() =>
+        expect(document.querySelectorAll("[data-claude-login-expired]")).toHaveLength(1),
+      );
+      expect(document.body.textContent).not.toContain("then retry.");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   // Lattice's embedded panel has no Environment panel to move quota warnings into, so
   // an approaching limit keeps its warning capsule above the composer there.
   it("keeps the quota warning at the composer in Lattice's embedded chat", async () => {

@@ -15,6 +15,7 @@ describe("language startup", () => {
   });
   afterEach(() => {
     vi.doUnmock("./locale");
+    vi.doUnmock("../embedMode");
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     vi.resetModules();
@@ -56,6 +57,16 @@ describe("language startup", () => {
     await expect(initializeI18n()).resolves.toBeUndefined();
     expect(i18n.language).toBe("en");
     expect(warn).toHaveBeenCalled();
+  });
+
+  it("keeps Lattice's Chinese wording over the loaded catalog in the embedded panel", async () => {
+    vi.doMock("../embedMode", () => ({ readEmbedMode: () => ({ locale: "zh-CN" }) }));
+    stubApp(null);
+    const { i18n, initializeI18n, t } = await import("./index");
+    await initializeI18n();
+    expect(i18n.language).toBe("zh-CN");
+    // Upstream's lazy web catalog calls this "智能体任务".
+    expect(t("chat:agentTask")).toBe("AI 任务");
   });
 
   it("still starts in English when a catalog cannot be loaded", async () => {

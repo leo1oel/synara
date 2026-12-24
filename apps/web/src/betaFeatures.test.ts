@@ -63,8 +63,6 @@ describe("codeEditorEngine", () => {
   });
 });
 
-// The user's ask: the Lattice embed ships no Mates, Inbox chat recaps, Swarm or Infinity; the
-// Synara app keeps all four.
 it.each([
   [true, false],
   [false, true],

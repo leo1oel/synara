@@ -41,26 +41,26 @@ it.each(["lattice", "synara"])("applies the Stable boundary for the %s host", as
   expect(isServerBetaFeatureEnabled("codex")).toBe(true);
 });
 
-// The user's ask: Lattice ships no Mates, Inbox chat recaps, Swarm or Infinity, although its
-// "production" flavor leaves all four on for the Synara app. Every off feature, on each host.
-it.each(
-  (
-    [
-      ["lattice", false],
-      ["synara", true],
-    ] as const
-  ).flatMap(([host, enabled]) =>
-    [MATES_BETA_FEATURE, CHAT_RECAPS_BETA_FEATURE, SWARMS_BETA_FEATURE, INFINITY_BETA_FEATURE].map(
-      (feature) => [host, feature, enabled] as const,
-    ),
-  ),
-)("on the %s host, %s is on: %s", async (host, feature, enabled) => {
-  vi.stubEnv("AGENT_HOST_PROFILE", host);
-  vi.stubEnv(SYNARA_DESKTOP_BUNDLE_ID_ENV, SYNARA_PRODUCTION_BUNDLE_ID);
-  vi.resetModules();
-  const { isServerBetaFeatureEnabled } = await import("./betaFeatureGate.ts");
-  expect(isServerBetaFeatureEnabled(feature)).toBe(enabled);
-});
+it.each([
+  ["lattice", false],
+  ["synara", true],
+] as const)(
+  "serves Mates, chat recaps, Swarm and Infinity only to the Synara host (%s host: %s)",
+  async (host, enabled) => {
+    vi.stubEnv("AGENT_HOST_PROFILE", host);
+    vi.stubEnv(SYNARA_DESKTOP_BUNDLE_ID_ENV, SYNARA_PRODUCTION_BUNDLE_ID);
+    vi.resetModules();
+    const { isServerBetaFeatureEnabled } = await import("./betaFeatureGate.ts");
+    const { isServerMatesEnabled } = await import("./mates/matesGate.ts");
+    const { isServerSwarmsEnabled } = await import("./swarm/swarmGate.ts");
+    expect(isServerBetaFeatureEnabled(MATES_BETA_FEATURE)).toBe(enabled);
+    expect(isServerBetaFeatureEnabled(CHAT_RECAPS_BETA_FEATURE)).toBe(enabled);
+    expect(isServerBetaFeatureEnabled(SWARMS_BETA_FEATURE)).toBe(enabled);
+    expect(isServerBetaFeatureEnabled(INFINITY_BETA_FEATURE)).toBe(enabled);
+    expect(isServerMatesEnabled()).toBe(enabled);
+    expect(isServerSwarmsEnabled()).toBe(enabled);
+  },
+);
 
 it.each([
   [SYNARA_PRODUCTION_BUNDLE_ID, true],

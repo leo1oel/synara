@@ -6681,6 +6681,28 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       });
     }
 
+    it.effect("neither renews nor asks to sign in again for an API key account", () => {
+      vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant-api03-test");
+      const { refreshes, refreshClaudeCredential } = recordRefreshes();
+      const harness = makeHarness({ refreshClaudeCredential });
+      return Effect.gen(function* () {
+        const { observed } = yield* startInPlaceRetryTurn(harness);
+
+        emitExpiredLoginLeg(harness.query, 1);
+        const completed = yield* observed.next("turn.completed");
+
+        assert.equal(refreshes.length, 0);
+        assert.equal(completed.type, "turn.completed");
+        if (completed.type === "turn.completed") {
+          assert.equal(completed.payload.state, "failed");
+          assert.equal(completed.payload.errorCode, "authentication_failed");
+        }
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+
     it.effect("settles the turn stopped while the login refreshes", () => {
       let markRefreshStarted!: () => void;
       const refreshStarted = new Promise<void>((resolve) => {

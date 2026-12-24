@@ -49,7 +49,6 @@ it.effect("refuses to stop a swarm that does not exist", () =>
   }).pipe(Effect.provide(SwarmRepositoryLive.pipe(Layer.provideMerge(SqlitePersistenceMemory)))),
 );
 
-// The user's ask: Swarm is off under Lattice. Every swarm request is refused and changes nothing.
 it.effect("refuses every swarm request under the Lattice profile", () =>
   Effect.gen(function* () {
     const repository = yield* SwarmRepository;

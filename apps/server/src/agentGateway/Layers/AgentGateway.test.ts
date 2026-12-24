@@ -2126,6 +2126,37 @@ describe("AgentGateway", () => {
     }),
   );
 
+  for (const lattice of [true, false]) {
+    it.effect(`serves Swarm over old records only outside Lattice (lattice ${lattice})`, () => {
+      let scanLoops = 0;
+      const swarms = swarmsWithWorker("thread-child", "working");
+      const wake = swarms.wake;
+      Object.defineProperty(swarms, "wake", { get: () => (scanLoops++, wake) });
+      const check = (gatewayLive: typeof AgentGatewayLive) => {
+        const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads, [], {
+          gatewayLive,
+          swarms,
+        });
+        return Effect.gen(function* () {
+          const harness = yield* makeHarness;
+          const response = yield* harness.postRaw({
+            authorizationHeader: "Bearer token-parent",
+            body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+          });
+          const tools =
+            (response.body as { result?: { tools?: Array<{ name: string }> } })?.result?.tools ?? [];
+          assert.isAbove(tools.length, 0);
+          assert.equal(
+            tools.some((tool) => tool.name.includes("swarm")),
+            !lattice,
+          );
+          assert.equal(scanLoops, lattice ? 0 : 1);
+        }).pipe(Effect.provide(gatewayLayer));
+      };
+      return lattice ? withLatticeGateway(check) : check(AgentGatewayLive);
+    });
+  }
+
   it.effect("covers every served tool under the auto-approve matcher", () => {
     const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads);
     return Effect.gen(function* () {
