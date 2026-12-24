@@ -3061,7 +3061,7 @@ describe("ChatView transcript geometry (full app)", () => {
       id: EventId.makeUnsafe(id),
       kind,
       summary: "Turn failed",
-      createdAt: isoAt(1_109),
+      createdAt: isoAt(10_000),
       tone: "error" as const,
       turnId,
       payload,
