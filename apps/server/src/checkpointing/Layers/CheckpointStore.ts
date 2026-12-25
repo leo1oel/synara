@@ -1061,47 +1061,72 @@ const makeCheckpointStore = Effect.gen(function* () {
       ),
     );
 
+  // Paths with no file have no entry; null is a file with no single ending.
   const readLineEndings = (cwd: string, paths: ReadonlyArray<string>) =>
     Effect.gen(function* () {
-      const endings = new Map<string, LineEnding>();
+      const endings = new Map<string, LineEnding | null>();
       for (const relativePath of paths) {
-        const text = yield* readRegularFile(path.join(cwd, relativePath));
-        const ending = text === null ? null : uniformLineEnding(text);
-        if (ending !== null) endings.set(relativePath, ending);
+        const filePath = path.join(cwd, relativePath);
+        if (!(yield* fs.exists(filePath))) continue;
+        const text = yield* readRegularFile(filePath);
+        endings.set(relativePath, text === null ? null : uniformLineEnding(text));
       }
       return endings;
     });
 
+  const readCommittedLineEnding = (cwd: string, commitOid: string, relativePath: string) =>
+    git
+      .execute({
+        operation: "CheckpointStore.keepLineEndings",
+        cwd,
+        args: ["cat-file", "blob", `${commitOid}:./${relativePath}`],
+        maxOutputBytes: CHECKPOINT_DIFF_MAX_OUTPUT_BYTES,
+      })
+      .pipe(Effect.map((result) => uniformLineEnding(result.stdout)));
+
+  const hasCrlfAttribute = (cwd: string, relativePath: string) =>
+    git
+      .execute({
+        operation: "CheckpointStore.keepLineEndings",
+        cwd,
+        args: ["check-attr", "-z", "eol", "--", relativePath],
+      })
+      .pipe(Effect.map((result) => result.stdout.split("\0")[2] === "crlf"));
+
   // `git apply` writes through core.autocrlf, which Git for Windows turns on, so
   // an undo would otherwise turn an LF file into CRLF (and `input` the reverse).
-  // A file whose two checkpoints differ in endings keeps what git wrote.
+  // A file that was there keeps the endings it had; one whose two checkpoints
+  // differ in endings keeps what git wrote. A recreated file gets the endings of
+  // the checkpoint blob, the only record of it: a CRLF file that autocrlf stored
+  // as LF comes back LF. An eol=crlf attribute still says what belongs on disk.
   const keepLineEndings = (input: {
     readonly cwd: string;
     readonly fromCommitOid: string;
     readonly targetOid: string;
-    readonly endings: ReadonlyMap<string, LineEnding>;
+    readonly paths: ReadonlyArray<string>;
+    readonly endings: ReadonlyMap<string, LineEnding | null>;
   }) =>
     Effect.forEach(
-      input.endings,
-      ([relativePath, ending]) =>
+      input.paths,
+      (relativePath) =>
         Effect.gen(function* () {
           const filePath = path.join(input.cwd, relativePath);
           const text = yield* readRegularFile(filePath);
           const written = text === null ? null : uniformLineEnding(text);
-          if (text === null || written === null || written === ending) return;
-          const [from, target] = yield* Effect.forEach(
-            [input.fromCommitOid, input.targetOid],
-            (commitOid) =>
-              git
-                .execute({
-                  operation: "CheckpointStore.keepLineEndings",
-                  cwd: input.cwd,
-                  args: ["cat-file", "blob", `${commitOid}:./${relativePath}`],
-                  maxOutputBytes: CHECKPOINT_DIFF_MAX_OUTPUT_BYTES,
-                })
-                .pipe(Effect.map((result) => uniformLineEnding(result.stdout))),
-          );
-          if (from !== target) return;
+          if (text === null || written === null) return;
+          const previous = input.endings.get(relativePath);
+          if (previous === null || previous === written) return;
+          const from = yield* readCommittedLineEnding(input.cwd, input.fromCommitOid, relativePath);
+          let ending: LineEnding;
+          if (previous === undefined) {
+            if (from !== "\n" || written === from) return;
+            if (yield* hasCrlfAttribute(input.cwd, relativePath)) return;
+            ending = from;
+          } else {
+            const target = yield* readCommittedLineEnding(input.cwd, input.targetOid, relativePath);
+            if (from !== target) return;
+            ending = previous;
+          }
           yield* fs.writeFile(filePath, Buffer.from(withLineEnding(text, ending), "latin1"));
         }).pipe(
           // The undo itself is done by now; failing it here would report it as not done.
@@ -1213,7 +1238,13 @@ const makeCheckpointStore = Effect.gen(function* () {
               return merged;
             }).pipe(
               Effect.ensuring(
-                keepLineEndings({ cwd: input.cwd, fromCommitOid, targetOid, endings }),
+                keepLineEndings({
+                  cwd: input.cwd,
+                  fromCommitOid,
+                  targetOid,
+                  paths: affectedPaths,
+                  endings,
+                }),
               ),
             );
           }),

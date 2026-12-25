@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -32,7 +32,9 @@ describe("line endings across an undo", () => {
   async function undoTurn(input: {
     autocrlf: "true" | "false" | "input";
     before: string;
-    after: string;
+    after?: string;
+    turn?: "delete" | "rename";
+    attributes?: string;
     drift?: string;
   }) {
     cwd = mkdtempSync(join(tmpdir(), "synara-undo-eol-"));
@@ -43,6 +45,9 @@ describe("line endings across an undo", () => {
     git("config", "user.email", "test@example.com");
     git("config", "user.name", "Test");
     git("config", "core.autocrlf", input.autocrlf);
+    if (input.attributes !== undefined) {
+      writeFileSync(join(root, ".gitattributes"), input.attributes);
+    }
     writeFileSync(file, input.before);
     git("add", ".");
     git("commit", "--quiet", "-m", "Initial");
@@ -66,7 +71,9 @@ describe("line endings across an undo", () => {
       Effect.gen(function* () {
         const store = yield* CheckpointStore;
         yield* store.captureCheckpoint({ cwd: root, checkpointRef: range.fromCheckpointRef });
-        writeFileSync(file, input.after);
+        if (input.turn === "delete") unlinkSync(file);
+        else if (input.turn === "rename") renameSync(file, join(root, "renamed.tex"));
+        else writeFileSync(file, input.after ?? "");
         yield* store.captureCheckpoint({ cwd: root, checkpointRef: range.toCheckpointRef });
         if (input.drift !== undefined) writeFileSync(file, input.drift);
         return yield* store.reverseCheckpointDiff(range);
@@ -100,6 +107,34 @@ describe("line endings across an undo", () => {
     expect(result).toEqual({ conflictedPaths: ["main.tex"] });
     expect(text).toContain(eol("old opening"));
     expect(text.split(eol("")).join("")).not.toMatch(/[\r\n]/);
+  });
+
+  describe.each(["delete", "rename"] as const)("when the turn did a %s", (turn) => {
+    it.each([
+      ["LF", lf, "true"],
+      ["LF", lf, "input"],
+      ["LF", lf, "false"],
+      ["CRLF", crlf, "false"],
+    ] as const)("brings a %s file back byte for byte, autocrlf=%s", async (_, eol, autocrlf) => {
+      const { text } = await undoTurn({ autocrlf, turn, before: eol(...BEFORE) });
+      expect(text).toBe(eol(...BEFORE));
+    });
+
+    // autocrlf=true stores a CRLF file as LF, so the checkpoint has no CRLF to restore.
+    it("brings a CRLF file that the checkpoint stored as LF back as LF", async () => {
+      const { text } = await undoTurn({ autocrlf: "true", turn, before: crlf(...BEFORE) });
+      expect(text).toBe(lf(...BEFORE));
+    });
+
+    it("leaves an eol=crlf file as CRLF", async () => {
+      const { text } = await undoTurn({
+        autocrlf: "true",
+        turn,
+        attributes: "*.tex text eol=crlf\n",
+        before: crlf(...BEFORE),
+      });
+      expect(text).toBe(crlf(...BEFORE));
+    });
   });
 
   it("restores the old endings when the turn itself changed them", async () => {
