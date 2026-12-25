@@ -45,6 +45,7 @@ async function until(check: () => boolean, timeoutMs = 3_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!check()) {
     if (Date.now() > deadline) throw new Error("condition not met in time");
+    // setImmediate stays real while a test fakes the clock.
     await new Promise((resolve) => setImmediate(resolve));
   }
 }

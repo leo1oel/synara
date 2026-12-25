@@ -309,6 +309,7 @@ it("rejects files that are not WOFF2 and does not cache them", async () => {
   expect(retry.urls(FILE_ORIGIN)).toHaveLength(4);
 });
 
+// Cache writes outliving a rejected download broke test cleanup with ENOTEMPTY in CI.
 it("finishes every font request it started before a failed download rejects", async () => {
   const fonts = fakeHttp(googleFonts());
   // Inter has four Latin faces, which is also the download concurrency.
