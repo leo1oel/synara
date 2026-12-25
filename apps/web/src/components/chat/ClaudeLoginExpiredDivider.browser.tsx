@@ -125,6 +125,8 @@ it("does not take the expired login for a new one while the command runs", async
   await render(<ClaudeLoginExpiredDivider threadId={null} onContinue={vi.fn()} />);
   const { dialog } = await runLogin();
   await expect.element(dialog.getByText("0:00")).toBeVisible();
+  // An earlier test's closing sign-in window rechecks asynchronously and can land after beforeEach.
+  harness.refresh.mockClear();
 
   await vi.advanceTimersByTimeAsync(20_000);
   await expect.element(dialog.getByText("0:20")).toBeVisible();
