@@ -24,6 +24,7 @@ import {
   parseNameOnlyPaths,
   parseRawDiff,
 } from "../historyIntegration.ts";
+import { type LineEnding, uniformLineEnding, withLineEnding } from "../lineEndings.ts";
 
 const CHECKPOINT_DIFF_MAX_OUTPUT_BYTES = 10_000_000;
 const CHECKPOINT_REFLOG_MAX_ENTRIES = 1_000;
@@ -392,6 +393,128 @@ const makeCheckpointStore = Effect.gen(function* () {
       return true;
     });
 
+  // latin1 keeps every byte through a read and a rewrite. A symlink is skipped:
+  // rewriting it would write wherever it points.
+  const readRegularFile = (filePath: string) =>
+    fs.readLink(filePath).pipe(
+      Effect.as(null),
+      Effect.catch(() =>
+        fs.readFile(filePath).pipe(
+          Effect.map((bytes) => Buffer.from(bytes).toString("latin1")),
+          Effect.catch(() => Effect.succeed(null)),
+        ),
+      ),
+    );
+
+  // Paths with no file have no entry; null is a file with no single ending.
+  const readLineEndings = (cwd: string, paths: ReadonlyArray<string>) =>
+    Effect.gen(function* () {
+      const endings = new Map<string, LineEnding | null>();
+      for (const relativePath of paths) {
+        const filePath = path.join(cwd, relativePath);
+        if (!(yield* fs.exists(filePath))) continue;
+        const text = yield* readRegularFile(filePath);
+        endings.set(relativePath, text === null ? null : uniformLineEnding(text));
+      }
+      return endings;
+    });
+
+  const readCommittedLineEnding = (cwd: string, commitOid: string, relativePath: string) =>
+    git
+      .execute({
+        operation: "CheckpointStore.keepLineEndings",
+        cwd,
+        args: ["cat-file", "blob", `${commitOid}:./${relativePath}`],
+        maxOutputBytes: CHECKPOINT_DIFF_MAX_OUTPUT_BYTES,
+      })
+      .pipe(Effect.map((result) => uniformLineEnding(result.stdout)));
+
+  const hasCrlfAttribute = (cwd: string, relativePath: string) =>
+    git
+      .execute({
+        operation: "CheckpointStore.keepLineEndings",
+        cwd,
+        args: ["check-attr", "-z", "eol", "--", relativePath],
+      })
+      .pipe(Effect.map((result) => result.stdout.split("\0")[2] === "crlf"));
+
+  // `git apply` and `git restore` write through core.autocrlf, which Git for
+  // Windows turns on, so an undo would otherwise turn an LF file into CRLF (and
+  // `input` the reverse). A file that was there keeps the endings it had, unless
+  // git would store them differently from `from`: then what git wrote stays.
+  // A recreated file gets the endings of the checkpoint blob, the only record of
+  // it: a CRLF file that autocrlf stored as LF comes back LF. An eol=crlf
+  // attribute still says what belongs on disk.
+  const keepLineEndings = (input: {
+    readonly cwd: string;
+    readonly fromCommitOid: string;
+    /** How git would store the file as it was, asked only for a file that had one ending. */
+    readonly readTargetEnding: (
+      relativePath: string,
+    ) => Effect.Effect<LineEnding | null, GitCommandError>;
+    readonly paths: ReadonlyArray<string>;
+    readonly endings: ReadonlyMap<string, LineEnding | null>;
+  }) =>
+    Effect.forEach(
+      input.paths,
+      (relativePath) =>
+        Effect.gen(function* () {
+          const filePath = path.join(input.cwd, relativePath);
+          const text = yield* readRegularFile(filePath);
+          const written = text === null ? null : uniformLineEnding(text);
+          if (text === null || written === null) return;
+          const previous = input.endings.get(relativePath);
+          if (previous === null || previous === written) return;
+          const from = yield* readCommittedLineEnding(input.cwd, input.fromCommitOid, relativePath);
+          let ending: LineEnding;
+          if (previous === undefined) {
+            if (from !== "\n" || written === from) return;
+            if (yield* hasCrlfAttribute(input.cwd, relativePath)) return;
+            ending = from;
+          } else {
+            const target = yield* input.readTargetEnding(relativePath);
+            if (from !== target) return;
+            ending = previous;
+          }
+          yield* fs.writeFile(filePath, Buffer.from(withLineEnding(text, ending), "latin1"));
+        }).pipe(
+          // The undo itself is done by now; failing it here would report it as not done.
+          Effect.catch((error) =>
+            Effect.logWarning("could not keep a file's line endings across an undo", {
+              path: relativePath,
+              error: error.message,
+            }),
+          ),
+        ),
+      { discard: true },
+    );
+
+  // A rewind has no checkpoint of the files as they are, so ask git how it would
+  // store them: a CRLF file it would hash unchanged is stored as CRLF, else LF.
+  const readStoredLineEndings = (cwd: string, endings: ReadonlyMap<string, LineEnding | null>) =>
+    Effect.gen(function* () {
+      const stored = new Map(endings);
+      const crlfPaths = [...endings].flatMap(([file, ending]) => (ending === "\r\n" ? [file] : []));
+      const hash = (args: ReadonlyArray<string>) =>
+        git
+          .execute({
+            operation: "CheckpointStore.keepLineEndings",
+            cwd,
+            args: ["hash-object", ...args],
+          })
+          .pipe(Effect.map((result) => result.stdout.trim().split("\n")));
+      for (const chunk of chunkArgumentGroups(crlfPaths.map((file) => [file]))) {
+        const [filtered, raw] = yield* Effect.all([
+          hash(["--", ...chunk]),
+          hash(["--no-filters", "--", ...chunk]),
+        ]);
+        chunk.forEach((file, index) => {
+          if (filtered[index] !== raw[index]) stored.set(file, "\n");
+        });
+      }
+      return stored;
+    });
+
   const restoreCheckpoint: CheckpointStoreShape["restoreCheckpoint"] = (input) =>
     Effect.gen(function* () {
       const operation = "CheckpointStore.restoreCheckpoint";
@@ -406,25 +529,53 @@ const makeCheckpointStore = Effect.gen(function* () {
         return false;
       }
 
-      yield* git.execute({
-        operation,
-        cwd: input.cwd,
-        args: ["restore", "--source", commitOid, "--worktree", "--staged", "--", "."],
-      });
-      yield* git.execute({
-        operation,
-        cwd: input.cwd,
-        args: ["clean", "-fd", "--", "."],
-      });
+      // Listed first: after the restore the endings the files had are gone.
+      const paths = [...(yield* listChangedPaths(input.cwd, commitOid, undefined, true))];
+      const endings = yield* readLineEndings(input.cwd, paths).pipe(
+        Effect.catchTags({
+          PlatformError: (error) =>
+            Effect.fail(
+              new CheckpointInvariantError({
+                operation,
+                detail: "Failed to restore checkpoint.",
+                cause: error,
+              }),
+            ),
+        }),
+      );
+      const storedEndings = yield* readStoredLineEndings(input.cwd, endings);
 
-      const headExists = yield* hasHeadCommit(input.cwd);
-      if (headExists) {
+      yield* Effect.gen(function* () {
         yield* git.execute({
           operation,
           cwd: input.cwd,
-          args: ["reset", "--quiet", "--", "."],
+          args: ["restore", "--source", commitOid, "--worktree", "--staged", "--", "."],
         });
-      }
+        yield* git.execute({
+          operation,
+          cwd: input.cwd,
+          args: ["clean", "-fd", "--", "."],
+        });
+
+        const headExists = yield* hasHeadCommit(input.cwd);
+        if (headExists) {
+          yield* git.execute({
+            operation,
+            cwd: input.cwd,
+            args: ["reset", "--quiet", "--", "."],
+          });
+        }
+      }).pipe(
+        Effect.ensuring(
+          keepLineEndings({
+            cwd: input.cwd,
+            fromCommitOid: commitOid,
+            readTargetEnding: (file) => Effect.succeed(storedEndings.get(file) ?? null),
+            paths,
+            endings,
+          }),
+        ),
+      );
 
       return true;
     });
@@ -457,7 +608,13 @@ const makeCheckpointStore = Effect.gen(function* () {
       );
   };
 
-  const listChangedPaths = (cwd: string, from: string, to: string, projectRelative = false) =>
+  /** Without `to`, compares `from` with the files on disk. */
+  const listChangedPaths = (
+    cwd: string,
+    from: string,
+    to: string | undefined,
+    projectRelative = false,
+  ) =>
     git
       .execute({
         operation: "CheckpointStore.changedPaths",
@@ -469,7 +626,7 @@ const makeCheckpointStore = Effect.gen(function* () {
           "--no-renames",
           projectRelative ? "--relative" : "--no-relative",
           from,
-          to,
+          ...(to === undefined ? [] : [to]),
         ],
         maxOutputBytes: CHECKPOINT_DIFF_MAX_OUTPUT_BYTES,
       })
@@ -1107,40 +1264,53 @@ const makeCheckpointStore = Effect.gen(function* () {
           Effect.gen(function* () {
             const patchPath = path.join(tempDir, "turn.patch");
             yield* fs.writeFileString(patchPath, diff.stdout);
-            const strictApply = yield* git.execute({
-              operation,
-              cwd: input.cwd,
-              args: ["apply", "--reverse", "--whitespace=nowarn", "--", patchPath],
-              allowNonZeroExit: true,
-            });
-            const merged =
-              strictApply.code === 0
-                ? { conflictedPaths: [] }
-                : yield* applyReverseWithThreeWayMerge({
+            const endings = yield* readLineEndings(input.cwd, affectedPaths);
+            return yield* Effect.gen(function* () {
+              const strictApply = yield* git.execute({
+                operation,
+                cwd: input.cwd,
+                args: ["apply", "--reverse", "--whitespace=nowarn", "--", patchPath],
+                allowNonZeroExit: true,
+              });
+              const merged =
+                strictApply.code === 0
+                  ? { conflictedPaths: [] }
+                  : yield* applyReverseWithThreeWayMerge({
+                      cwd: input.cwd,
+                      tempDir,
+                      patchPath,
+                      affectedPaths,
+                      strictApplyStderr: strictApply.stderr,
+                    });
+              if (affectedPaths.length > 0) {
+                const resetExit = yield* Effect.exit(
+                  git.execute({
+                    operation,
                     cwd: input.cwd,
-                    tempDir,
-                    patchPath,
-                    affectedPaths,
-                    strictApplyStderr: strictApply.stderr,
+                    args: ["reset", "--quiet", fromCommitOid, "--", ...affectedPaths],
+                  }),
+                );
+                if (Exit.isFailure(resetExit)) {
+                  yield* git.execute({
+                    operation,
+                    cwd: input.cwd,
+                    args: ["apply", "--whitespace=nowarn", "--", patchPath],
                   });
-            if (affectedPaths.length > 0) {
-              const resetExit = yield* Effect.exit(
-                git.execute({
-                  operation,
-                  cwd: input.cwd,
-                  args: ["reset", "--quiet", fromCommitOid, "--", ...affectedPaths],
-                }),
-              );
-              if (Exit.isFailure(resetExit)) {
-                yield* git.execute({
-                  operation,
-                  cwd: input.cwd,
-                  args: ["apply", "--whitespace=nowarn", "--", patchPath],
-                });
-                return yield* Effect.failCause(resetExit.cause);
+                  return yield* Effect.failCause(resetExit.cause);
+                }
               }
-            }
-            return merged;
+              return merged;
+            }).pipe(
+              Effect.ensuring(
+                keepLineEndings({
+                  cwd: input.cwd,
+                  fromCommitOid,
+                  readTargetEnding: (file) => readCommittedLineEnding(input.cwd, targetOid, file),
+                  paths: affectedPaths,
+                  endings,
+                }),
+              ),
+            );
           }),
         (tempDir) => fs.remove(tempDir, { recursive: true }),
       ).pipe(
