@@ -36,6 +36,8 @@ describe("line endings across an undo", () => {
     turn?: "delete" | "rename";
     attributes?: string;
     drift?: string;
+    /** Rewind as editing a sent message does, instead of undoing the turn's diff. */
+    rewind?: "restore";
   }) {
     cwd = mkdtempSync(join(tmpdir(), "synara-undo-eol-"));
     const root = cwd;
@@ -76,7 +78,9 @@ describe("line endings across an undo", () => {
         else writeFileSync(file, input.after ?? "");
         yield* store.captureCheckpoint({ cwd: root, checkpointRef: range.toCheckpointRef });
         if (input.drift !== undefined) writeFileSync(file, input.drift);
-        return yield* store.reverseCheckpointDiff(range);
+        return input.rewind === "restore"
+          ? yield* store.restoreCheckpoint({ cwd: root, checkpointRef: range.fromCheckpointRef })
+          : yield* store.reverseCheckpointDiff(range);
       }),
     );
     return { result, text: readFileSync(file, "utf8") };
@@ -142,5 +146,41 @@ describe("line endings across an undo", () => {
       after: crlf(...AFTER),
     });
     expect(text).toBe(lf(...BEFORE));
+  });
+
+  describe("when editing a sent message rewinds the files", () => {
+    it.each([
+      ["LF", "true", lf],
+      ["CRLF", "true", crlf],
+      ["CRLF", "input", crlf],
+    ] as const)("keeps a %s file as it was, autocrlf=%s", async (_, autocrlf, eol) => {
+      const { text } = await undoTurn({
+        autocrlf,
+        rewind: "restore",
+        before: eol(...BEFORE),
+        after: eol(...AFTER),
+      });
+      expect(text).toBe(eol(...BEFORE));
+    });
+
+    it("brings a deleted LF file back as LF", async () => {
+      const { text } = await undoTurn({
+        autocrlf: "true",
+        rewind: "restore",
+        turn: "delete",
+        before: lf(...BEFORE),
+      });
+      expect(text).toBe(lf(...BEFORE));
+    });
+
+    it("restores the old endings when the turn itself changed them", async () => {
+      const { text } = await undoTurn({
+        autocrlf: "false",
+        rewind: "restore",
+        before: crlf(...BEFORE),
+        after: lf(...AFTER),
+      });
+      expect(text).toBe(crlf(...BEFORE));
+    });
   });
 });
