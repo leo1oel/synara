@@ -224,21 +224,24 @@ const prewarm = (adapter: ClaudeAdapterShape, input: StartInput) => {
   return adapter.prewarmSession(input);
 };
 
+// The developer's own Claude variables would turn the identity route off.
+const useDefaultClaudeIdentityRoute = () => {
+  for (const key of [
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_AGENT_SDK_CLIENT_APP",
+  ])
+    vi.stubEnv(key, undefined);
+  vi.stubEnv("SYNARA_CLAUDE_CHAT_IDENTITY", undefined);
+  vi.spyOn(claudeUsage, "hasNativeClaudeChatProfile").mockResolvedValue(true);
+};
+
 describe("Claude chat identity", () => {
-  beforeEach(() => {
-    for (const key of [
-      "ANTHROPIC_AUTH_TOKEN",
-      "ANTHROPIC_API_KEY",
-      "CLAUDE_CODE_OAUTH_TOKEN",
-      "CLAUDE_CONFIG_DIR",
-      "CLAUDE_SECURESTORAGE_CONFIG_DIR",
-      "CLAUDE_CODE_ENTRYPOINT",
-      "CLAUDE_AGENT_SDK_CLIENT_APP",
-    ])
-      vi.stubEnv(key, undefined);
-    vi.stubEnv("SYNARA_CLAUDE_CHAT_IDENTITY", undefined);
-    vi.spyOn(claudeUsage, "hasNativeClaudeChatProfile").mockResolvedValue(true);
-  });
+  beforeEach(useDefaultClaudeIdentityRoute);
 
   const chat = () => startInput(DRAFT, { cwd: baseDir, interactiveChat: {} });
 
@@ -437,10 +440,7 @@ describe("Claude chat identity", () => {
 });
 
 describe("Claude chat identity route failure", () => {
-  beforeEach(() => {
-    vi.stubEnv("SYNARA_CLAUDE_CHAT_IDENTITY", undefined);
-    vi.spyOn(claudeUsage, "hasNativeClaudeChatProfile").mockResolvedValue(true);
-  });
+  beforeEach(useDefaultClaudeIdentityRoute);
 
   it.effect("closes the draft's warm process when the first start cannot resolve its route", () => {
     let broken = false;
