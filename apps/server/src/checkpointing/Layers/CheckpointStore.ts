@@ -24,6 +24,7 @@ import {
   parseNameOnlyPaths,
   parseRawDiff,
 } from "../historyIntegration.ts";
+import { type LineEnding, uniformLineEnding, withLineEnding } from "../lineEndings.ts";
 
 const CHECKPOINT_DIFF_MAX_OUTPUT_BYTES = 10_000_000;
 const CHECKPOINT_REFLOG_MAX_ENTRIES = 1_000;
@@ -1047,6 +1048,73 @@ const makeCheckpointStore = Effect.gen(function* () {
       });
     });
 
+  // latin1 keeps every byte through a read and a rewrite. A symlink is skipped:
+  // rewriting it would write wherever it points.
+  const readRegularFile = (filePath: string) =>
+    fs.readLink(filePath).pipe(
+      Effect.as(null),
+      Effect.catch(() =>
+        fs.readFile(filePath).pipe(
+          Effect.map((bytes) => Buffer.from(bytes).toString("latin1")),
+          Effect.catch(() => Effect.succeed(null)),
+        ),
+      ),
+    );
+
+  const readLineEndings = (cwd: string, paths: ReadonlyArray<string>) =>
+    Effect.gen(function* () {
+      const endings = new Map<string, LineEnding>();
+      for (const relativePath of paths) {
+        const text = yield* readRegularFile(path.join(cwd, relativePath));
+        const ending = text === null ? null : uniformLineEnding(text);
+        if (ending !== null) endings.set(relativePath, ending);
+      }
+      return endings;
+    });
+
+  // `git apply` writes through core.autocrlf, which Git for Windows turns on, so
+  // an undo would otherwise turn an LF file into CRLF (and `input` the reverse).
+  // A file whose two checkpoints differ in endings keeps what git wrote.
+  const keepLineEndings = (input: {
+    readonly cwd: string;
+    readonly fromCommitOid: string;
+    readonly targetOid: string;
+    readonly endings: ReadonlyMap<string, LineEnding>;
+  }) =>
+    Effect.forEach(
+      input.endings,
+      ([relativePath, ending]) =>
+        Effect.gen(function* () {
+          const filePath = path.join(input.cwd, relativePath);
+          const text = yield* readRegularFile(filePath);
+          const written = text === null ? null : uniformLineEnding(text);
+          if (text === null || written === null || written === ending) return;
+          const [from, target] = yield* Effect.forEach(
+            [input.fromCommitOid, input.targetOid],
+            (commitOid) =>
+              git
+                .execute({
+                  operation: "CheckpointStore.keepLineEndings",
+                  cwd: input.cwd,
+                  args: ["cat-file", "blob", `${commitOid}:./${relativePath}`],
+                  maxOutputBytes: CHECKPOINT_DIFF_MAX_OUTPUT_BYTES,
+                })
+                .pipe(Effect.map((result) => uniformLineEnding(result.stdout))),
+          );
+          if (from !== target) return;
+          yield* fs.writeFile(filePath, Buffer.from(withLineEnding(text, ending), "latin1"));
+        }).pipe(
+          // The undo itself is done by now; failing it here would report it as not done.
+          Effect.catch((error) =>
+            Effect.logWarning("could not keep a file's line endings across an undo", {
+              path: relativePath,
+              error: error.message,
+            }),
+          ),
+        ),
+      { discard: true },
+    );
+
   const reverseCheckpointDiff: CheckpointStoreShape["reverseCheckpointDiff"] = (input) =>
     Effect.gen(function* () {
       const operation = "CheckpointStore.reverseCheckpointDiff";
@@ -1107,40 +1175,47 @@ const makeCheckpointStore = Effect.gen(function* () {
           Effect.gen(function* () {
             const patchPath = path.join(tempDir, "turn.patch");
             yield* fs.writeFileString(patchPath, diff.stdout);
-            const strictApply = yield* git.execute({
-              operation,
-              cwd: input.cwd,
-              args: ["apply", "--reverse", "--whitespace=nowarn", "--", patchPath],
-              allowNonZeroExit: true,
-            });
-            const merged =
-              strictApply.code === 0
-                ? { conflictedPaths: [] }
-                : yield* applyReverseWithThreeWayMerge({
+            const endings = yield* readLineEndings(input.cwd, affectedPaths);
+            return yield* Effect.gen(function* () {
+              const strictApply = yield* git.execute({
+                operation,
+                cwd: input.cwd,
+                args: ["apply", "--reverse", "--whitespace=nowarn", "--", patchPath],
+                allowNonZeroExit: true,
+              });
+              const merged =
+                strictApply.code === 0
+                  ? { conflictedPaths: [] }
+                  : yield* applyReverseWithThreeWayMerge({
+                      cwd: input.cwd,
+                      tempDir,
+                      patchPath,
+                      affectedPaths,
+                      strictApplyStderr: strictApply.stderr,
+                    });
+              if (affectedPaths.length > 0) {
+                const resetExit = yield* Effect.exit(
+                  git.execute({
+                    operation,
                     cwd: input.cwd,
-                    tempDir,
-                    patchPath,
-                    affectedPaths,
-                    strictApplyStderr: strictApply.stderr,
+                    args: ["reset", "--quiet", fromCommitOid, "--", ...affectedPaths],
+                  }),
+                );
+                if (Exit.isFailure(resetExit)) {
+                  yield* git.execute({
+                    operation,
+                    cwd: input.cwd,
+                    args: ["apply", "--whitespace=nowarn", "--", patchPath],
                   });
-            if (affectedPaths.length > 0) {
-              const resetExit = yield* Effect.exit(
-                git.execute({
-                  operation,
-                  cwd: input.cwd,
-                  args: ["reset", "--quiet", fromCommitOid, "--", ...affectedPaths],
-                }),
-              );
-              if (Exit.isFailure(resetExit)) {
-                yield* git.execute({
-                  operation,
-                  cwd: input.cwd,
-                  args: ["apply", "--whitespace=nowarn", "--", patchPath],
-                });
-                return yield* Effect.failCause(resetExit.cause);
+                  return yield* Effect.failCause(resetExit.cause);
+                }
               }
-            }
-            return merged;
+              return merged;
+            }).pipe(
+              Effect.ensuring(
+                keepLineEndings({ cwd: input.cwd, fromCommitOid, targetOid, endings }),
+              ),
+            );
           }),
         (tempDir) => fs.remove(tempDir, { recursive: true }),
       ).pipe(
