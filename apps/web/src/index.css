@@ -5625,6 +5625,12 @@ label:has(> select#reasoning-effort) select {
   color: var(--muted-foreground);
 }
 
+/* A Lattice reply is set larger than the transcript; its code and tables are not. */
+.chat-markdown--lattice-reply :is(pre, .chat-markdown-table) {
+  font-size: var(--chat-block-font-size);
+  line-height: var(--chat-block-line-height);
+}
+
 .chat-markdown
   .inline-visual-blocks
   :is(h1, h2, h3, h4, h5, h6, p, ul, ol, li, table, th, td, dl, dt, dd, blockquote):not(

@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { useTranslation } from "../../i18n";
 
 import { DisclosureChevron } from "../ui/DisclosureChevron";
@@ -115,10 +115,10 @@ export function ToolCallGroupSummaryRow(props: {
   summary: ToolCallGroupSummary;
   open: boolean;
   onToggle: (open: boolean) => void;
-  fontSizePx: number;
+  textStyle: CSSProperties;
   renderChildren: () => ReactNode;
 }) {
-  const { summary, open, onToggle, fontSizePx, renderChildren } = props;
+  const { summary, open, onToggle, textStyle, renderChildren } = props;
   const shouldRenderChildren = useDisclosurePresence(open);
 
   return (
@@ -130,7 +130,7 @@ export function ToolCallGroupSummaryRow(props: {
           "inline-flex max-w-full items-center gap-1.5 py-0.5 text-left leading-5 transition-colors duration-200 hover:text-foreground",
           MUTED_LABEL_TEXT_CLASS_NAME,
         )}
-        style={{ fontSize: `${fontSizePx}px` }}
+        style={textStyle}
         onClick={() => onToggle(!open)}
       >
         <ToolCallLineIcon
