@@ -1,5 +1,7 @@
 import { useTranslation } from "~/i18n";
 
+import type { ComponentProps, ReactNode } from "react";
+
 import {
   Command,
   CommandDialog,
@@ -16,6 +18,10 @@ export interface EditorActionRow {
   label: string;
   detail?: string | undefined;
   shortcut?: string | undefined;
+  /** Before the label (a status dot). */
+  leading?: ReactNode;
+  /** After the detail (a status). */
+  trailing?: ReactNode;
   run: () => void | Promise<void>;
 }
 
@@ -26,6 +32,7 @@ export function EditorActionPicker(props: {
   rows: readonly EditorActionRow[];
   busy: boolean;
   message?: string | null;
+  finalFocus?: ComponentProps<typeof CommandDialogPopup>["finalFocus"];
   onQueryChange: (query: string) => void;
   onClose: () => void;
   onChoose: (row: EditorActionRow) => void;
@@ -38,7 +45,7 @@ export function EditorActionPicker(props: {
         if (!open) props.onClose();
       }}
     >
-      <CommandDialogPopup aria-label={props.title}>
+      <CommandDialogPopup aria-label={props.title} finalFocus={props.finalFocus}>
         <Command items={props.rows.map((row) => row.id)} mode="none">
           <CommandInput
             aria-label={props.title}
@@ -59,12 +66,14 @@ export function EditorActionPicker(props: {
                 value={row.id}
                 onClick={() => props.onChoose(row)}
               >
+                {row.leading}
                 <span className="min-w-0 flex-1 truncate text-ui">{row.label}</span>
                 {row.detail ? (
                   <span className="max-w-[55%] truncate text-ui-sm text-muted-foreground">
                     {row.detail}
                   </span>
                 ) : null}
+                {row.trailing}
                 {row.shortcut ? <CommandShortcut>{row.shortcut}</CommandShortcut> : null}
               </CommandItem>
             ))}

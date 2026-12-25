@@ -10,7 +10,7 @@ import {
   type OrchestrationSession,
 } from "@synara/contracts";
 import { Effect } from "effect";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { decideOrchestrationCommand } from "./decider.ts";
 
@@ -148,6 +148,10 @@ function editAndResendCommand(enableComputerControl?: boolean) {
 }
 
 describe("decider computer-control pass-through", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it.each([false, true])(
     "freezes a deliberate Computer invocation for this turn (queued=%s)",
     async (queued) => {
@@ -207,6 +211,33 @@ describe("decider computer-control pass-through", () => {
       });
     },
   );
+
+  it.each(["/swarm ship it", "/computer-use /swarm ship it"])(
+    "refuses %j as a new or edited message under Lattice",
+    async (text) => {
+      vi.stubEnv("AGENT_HOST_PROFILE", "lattice");
+      const start = turnStartCommand();
+      for (const command of [
+        { ...start, message: { ...start.message, text } },
+        { ...editAndResendCommand(), text },
+      ]) {
+        await expect(
+          decide(command, makeReadModel({ messages: [tailUserMessage()] })),
+        ).rejects.toThrow("Swarms are unavailable on this host.");
+      }
+    },
+  );
+
+  it.each([
+    ["lattice", "Explain /swarm to me"],
+    ["lattice", "/computer-use explain /swarm"],
+    [undefined, "/computer-use /swarm ship it"],
+  ])("accepts an edit under host profile %s: %j", async (profile, text) => {
+    vi.stubEnv("AGENT_HOST_PROFILE", profile);
+    await expect(
+      decide({ ...editAndResendCommand(), text }, makeReadModel({ messages: [tailUserMessage()] })),
+    ).resolves.toBeDefined();
+  });
 
   it("resolves a fresh edit without inheriting a prior invocation", async () => {
     for (const [text, expectedMode] of [

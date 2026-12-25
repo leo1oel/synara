@@ -5,7 +5,9 @@ import {
   type ProviderInteractionMode,
   type ProviderKind,
 } from "@synara/contracts";
+import { invokesSwarmCommand } from "@synara/shared/swarmCommand";
 import { isSynaraEmbedMode } from "./embedMode";
+import { t } from "./i18n";
 import { DEFAULT_PROVIDER_ORDER } from "./providerOrdering";
 import {
   BUILT_IN_COMPOSER_SLASH_COMMANDS,
@@ -108,6 +110,7 @@ function shouldKeepBuiltInSlashCommandDespiteNativeCollision(
     command === "automation" ||
     command === "computer-use" ||
     command === "design" ||
+    command === "swarm" ||
     command === "export" ||
     command === "feedback" ||
     // /fork is app-owned: it creates a Synara thread with fork lineage, which a provider-native text command cannot do.
@@ -134,6 +137,7 @@ export function shouldHideProviderNativeCommandFromComposerMenu(
     normalizedCommand === "debug" ||
     normalizedCommand === "default" ||
     (normalizedCommand === "design" && appCommandIsAvailable) ||
+    (normalizedCommand === "swarm" && (isSynaraEmbedMode() || appCommandIsAvailable)) ||
     (normalizedCommand === "export" && appCommandIsAvailable) ||
     (normalizedCommand === "feedback" && appCommandIsAvailable) ||
     (normalizedCommand === "fork" && appCommandIsAvailable) ||
@@ -142,6 +146,10 @@ export function shouldHideProviderNativeCommandFromComposerMenu(
     (normalizedCommand === "rename" && appCommandIsAvailable) ||
     (providerUsesAppOwnedReviewSlashCommand(provider) && normalizedCommand === "review")
   );
+}
+
+export function isRefusedSwarmText(text: string): boolean {
+  return isSynaraEmbedMode() && invokesSwarmCommand(text);
 }
 
 export function providerSupportsTextNativeReviewCommand(
@@ -289,6 +297,12 @@ const COMPOSER_SLASH_COMMAND_DEFINITIONS: Record<
     description: "Make a new Synara Design from a brief",
     source: "app",
   },
+  swarm: {
+    command: "swarm",
+    label: "/swarm",
+    description: "chat:swarm_commandDescription",
+    source: "app",
+  },
 };
 
 /** Providers whose runtime reports and manages its own MCP servers. */
@@ -357,7 +371,7 @@ export function filterComposerSlashCommands(
     return [
       { value: command },
       { value: definition.label.slice(1) },
-      { value: definition.description, weight: 200 },
+      { value: t(definition.description), weight: 200 },
     ];
   });
 
@@ -454,6 +468,10 @@ export function buildDesignSlashCommandPrompt(brief: string): string {
   return `Make a new Synara Design from this brief:\n\n${brief.trim()}`;
 }
 
+export function buildSwarmSlashCommandPrompt(objective: string): string {
+  return `Propose a Synara swarm for this objective. Inspect the project first, then call synara_swarm_propose with the plan. Do not start the work yourself; I approve the plan on its card.\n\n${objective.trim()}`;
+}
+
 export function buildReviewPrompt(input: { target: "changes" | "base-branch" }): string {
   const baseInstruction =
     "Review the local code changes for bugs, risks, behavioural regressions, and missing tests. Findings first, ordered by severity.";
@@ -539,6 +557,7 @@ export function getAvailableComposerSlashCommands(input: {
   canOfferSideCommand: boolean;
   canOfferExportCommand: boolean;
   canOfferDesignCommand: boolean;
+  canOfferSwarmCommand: boolean;
   providerNativeCommandNames?: ReadonlyArray<string>;
 }): ComposerSlashCommand[] {
   const collidingNativeCommandNames = new Set<ComposerSlashCommand>(
@@ -566,6 +585,7 @@ export function getAvailableComposerSlashCommands(input: {
           ...(input.canOfferForkCommand ? (["fork"] as const) : []),
           ...(input.canOfferSideCommand ? (["side"] as const) : []),
           ...(input.canOfferDesignCommand ? (["design"] as const) : []),
+          ...(input.canOfferSwarmCommand ? (["swarm"] as const) : []),
           "status",
           "subagents",
           "computer-use",
@@ -582,6 +602,7 @@ export function getAvailableComposerSlashCommands(input: {
           ...(input.canOfferSideCommand ? (["side"] as const) : []),
           // /design is Synara Design, not Claude's artifact command of the same name.
           ...(input.canOfferDesignCommand ? (["design"] as const) : []),
+          ...(input.canOfferSwarmCommand ? (["swarm"] as const) : []),
           ...(input.canOfferExportCommand ? (["export"] as const) : []),
           "goal",
           "rename",

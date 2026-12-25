@@ -23,6 +23,7 @@ import {
   WS_SHELL_RESUME_CAPABILITY,
   WS_SERVER_RUNTIME_STATUS_CAPABILITY,
   WS_MATES_CAPABILITY,
+  WS_SWARMS_CAPABILITY,
   WsCompatibilityError,
   WsOrchestrationDispatchCommandRpc,
   WsRpcError,
@@ -62,6 +63,7 @@ import {
   RemoteConnectionUnavailableError,
   WsTransportRequestInterruptedError,
   matesRefusalForHost,
+  swarmsRefusalForHost,
   type WsThreadStreamFailure,
 } from "./wsTransport";
 import {
@@ -4724,5 +4726,16 @@ describe("matesRefusalForHost", () => {
     expect(matesRefusalForHost("mates.list", [WS_MATES_CAPABILITY])).toBeNull();
     expect(matesRefusalForHost(WS_METHODS.serverGetConfig, [])).toBeNull();
     expect(matesRefusalForHost("matesLike.list", undefined)).toBeNull();
+  });
+});
+
+describe("swarmsRefusalForHost", () => {
+  it("refuses swarm calls only on a host that does not advertise them", () => {
+    expect(swarmsRefusalForHost(WS_METHODS.swarmGet, [])?.code).toBe("FEATURE_UNAVAILABLE");
+    expect(swarmsRefusalForHost(WS_METHODS.swarmResolve, undefined)?.code).toBe(
+      "FEATURE_UNAVAILABLE",
+    );
+    expect(swarmsRefusalForHost(WS_METHODS.swarmGet, [WS_SWARMS_CAPABILITY])).toBeNull();
+    expect(swarmsRefusalForHost(WS_METHODS.serverGetConfig, [])).toBeNull();
   });
 });

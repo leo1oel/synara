@@ -9,6 +9,8 @@ import {
   readLocalComputerPermissionBridge,
 } from "~/lib/computerProvisioning";
 import { useCallback, useLayoutEffect, useRef } from "react";
+import { isRefusedSwarmText } from "../../composerSlashCommands";
+import { t } from "../../i18n";
 import { hasActiveComposerSend } from "~/lib/composerSendOwnership";
 import { hasActiveDraftThreadDispatch } from "~/lib/draftThreadDispatch";
 import { COMPOSER_TURN_UNCERTAIN, settlePendingComposerTurn } from "~/lib/composerTurnSettlement";
@@ -435,6 +437,11 @@ export function useChatTurnSubmission(input: ChatTurnSubmissionInput) {
         pastedTexts: composerPastedTextsForSend,
         pullRequestContexts: composerPullRequestContextsForSend,
       });
+      // Refused before queueing, so it can never wait ahead of later messages.
+      if (isRefusedSwarmText(trimmed)) {
+        toastManager.add({ type: "info", title: t("chat:notAvailable") });
+        return false;
+      }
       let trimmedPromptForSend = trimmed;
       const restoredQueuedPlanDraftSource =
         queuedChatTurn === null &&

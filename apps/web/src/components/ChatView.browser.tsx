@@ -46,6 +46,7 @@ import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { HttpResponse, http, ws } from "msw";
 import { setupWorker } from "msw/browser";
 import { cdp, page, userEvent } from "vitest/browser";
+import { setLanguagePreference, t } from "../i18n";
 import React, { Profiler, type ProfilerOnRenderCallback } from "react";
 import { flushSync } from "react-dom";
 import {
@@ -89,6 +90,7 @@ import {
   SYNARA_THREAD_TITLES,
   type SynaraThreadTitlesMessage,
 } from "../embedMode";
+import { toastManager } from "./ui/toast";
 import { startLatticePopupDismissal } from "../latticePopupDismissal";
 import { isMacNavigatorPlatform, randomUUID } from "../lib/utils";
 import { STARRED_MODELS_STORAGE_KEY } from "../lib/starredModels";
@@ -105,6 +107,7 @@ import { useKanbanUiStore } from "../kanbanUiStore";
 import { setThreadDetailResumeCursor } from "../threadDetailResumeCursors";
 import { resetHomeChatProjectPrewarmStateForTests } from "../lib/chatProjects";
 import { hasReconciledServerProviderStatuses } from "../lib/serverReactQuery";
+import { INFINITY_ANNOUNCEMENT_STORAGE_KEY } from "./infinity/InfinityAnnouncement";
 import { getRouter } from "../router";
 import { showContextMenuFallback } from "../contextMenuFallback";
 import { useRightDockStore } from "../rightDockStore";
@@ -2839,6 +2842,7 @@ describe("ChatView transcript geometry (full app)", () => {
     attachmentUploadBarrier = null;
     attachmentCancelBarrier = null;
     localStorage.clear();
+    localStorage.setItem(INFINITY_ANNOUNCEMENT_STORAGE_KEY, JSON.stringify({ acknowledged: true }));
     sessionStorage.clear();
     useOpenThreadTabsStore.setState({ threadIds: [] });
     useRightDockStore.setState({ dockStateByThreadId: {} });
@@ -3048,6 +3052,58 @@ describe("ChatView transcript geometry (full app)", () => {
       }
     },
   );
+
+  it("shows one notice, not a second error banner, when the Claude login has expired", async () => {
+    const base = createSnapshotWithInlineToolOverflow({ active: false });
+    const thread = base.threads[0]!;
+    const turnId = thread.latestTurn!.turnId;
+    const message = "Claude login expired. Run `claude auth login`, then retry.";
+    // What ingestion records for the adapter's runtime.error and failed turn.completed.
+    const failure = (id: string, kind: string, payload: Record<string, string>) => ({
+      id: EventId.makeUnsafe(id),
+      kind,
+      summary: "Turn failed",
+      createdAt: isoAt(10_000),
+      tone: "error" as const,
+      turnId,
+      payload,
+    });
+    const snapshot: OrchestrationReadModel = {
+      ...base,
+      threads: [
+        {
+          ...thread,
+          modelSelection: { provider: "claudeAgent", model: "claude-opus-4-7" },
+          latestTurn: { ...thread.latestTurn!, state: "error" },
+          session: {
+            ...thread.session!,
+            providerName: "claudeAgent",
+            status: "error",
+            activeTurnId: null,
+            lastError: message,
+          },
+          activities: [
+            ...thread.activities,
+            failure("login-runtime-error", "runtime.error", { message }),
+            failure("login-turn-failed", "turn.completed", {
+              state: "failed",
+              errorCode: "login_expired",
+              errorMessage: message,
+            }),
+          ],
+        },
+      ],
+    };
+    const mounted = await mountChatView({ viewport: DEFAULT_VIEWPORT, snapshot });
+    try {
+      await vi.waitFor(() =>
+        expect(document.querySelectorAll("[data-claude-login-expired]")).toHaveLength(1),
+      );
+      expect(document.body.textContent).not.toContain("then retry.");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
 
   // Lattice's embedded panel has no Environment panel to move quota warnings into, so
   // an approaching limit keeps its warning capsule above the composer there.
@@ -11063,6 +11119,107 @@ describe("ChatView transcript geometry (full app)", () => {
         },
         { timeout: 8_000, interval: 16 },
       );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("refuses a typed /swarm before queueing it behind a running turn under Lattice", async () => {
+    sessionStorage.setItem(
+      "synara.poc.embed-mode",
+      JSON.stringify({
+        workspaceRoot: "/repo/project",
+        theme: "light",
+        surface: "chrome",
+        hostOrigin: window.location.origin,
+        locale: "en",
+      }),
+    );
+    onTestFinished(() => sessionStorage.removeItem("synara.poc.embed-mode"));
+    const toast = vi.spyOn(toastManager, "add");
+    onTestFinished(() => toast.mockRestore());
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-swarm-target" as MessageId,
+        targetText: "swarm target",
+        sessionStatus: "running",
+      }),
+    });
+
+    try {
+      const composerForm = await waitForElement(
+        () => document.querySelector<HTMLFormElement>('form[data-chat-composer-form="true"]'),
+        "Unable to find composer form.",
+      );
+      const composerEditor = await waitForComposerEditor();
+      useComposerDraftStore.getState().setPrompt(THREAD_ID, "/swarm ship it");
+      await vi.waitFor(() => expect(composerEditor.textContent ?? "").toContain("ship it"));
+
+      composerForm.requestSubmit();
+
+      await vi.waitFor(() =>
+        expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Not available" })),
+      );
+      const draft = useComposerDraftStore.getState().draftsByThreadId[THREAD_ID];
+      expect(draft?.queuedTurns ?? []).toHaveLength(0);
+      expect(draft?.prompt).toBe("/swarm ship it");
+      expect(hasDispatchedCommandType("thread.turn.start")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("says in Chinese that an edit into /swarm is not available under Lattice", async () => {
+    sessionStorage.setItem(
+      "synara.poc.embed-mode",
+      JSON.stringify({
+        workspaceRoot: "/repo/project",
+        theme: "light",
+        surface: "chrome",
+        hostOrigin: window.location.origin,
+        locale: "en",
+      }),
+    );
+    onTestFinished(() => sessionStorage.removeItem("synara.poc.embed-mode"));
+    const snapshot = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-swarm-edit-target" as MessageId,
+      targetText: "swarm edit target",
+    });
+    // Only a tail message tied to a turn can be edited.
+    const [thread] = snapshot.threads;
+    const messages = thread!.messages.map((message, index) =>
+      index < thread!.messages.length - 2
+        ? message
+        : { ...message, turnId: "turn-swarm-edit" as TurnId },
+    );
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: { ...snapshot, threads: [{ ...thread!, messages }] },
+    });
+
+    try {
+      const editButton = await waitForElement(
+        () =>
+          Array.from(
+            document.querySelectorAll<HTMLButtonElement>('button[aria-label="Edit message"]'),
+          ).at(-1) ?? null,
+        "Unable to find the edit button.",
+      );
+      editButton.click();
+      const editor = await waitForElement(
+        () => document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Edit message"]'),
+        "Unable to find the edit form.",
+      );
+      await page.elementLocator(editor).fill("/swarm ship it");
+      setLanguagePreference("zh-CN");
+      onTestFinished(() => setLanguagePreference("en"));
+      await vi.waitFor(() => expect(t("chat:notAvailable")).toBe("不可用"));
+
+      editor.form!.requestSubmit();
+
+      await vi.waitFor(() => expect(document.body.textContent).toContain("不可用"));
+      expect(hasDispatchedCommandType("thread.message.edit-and-resend")).toBe(false);
     } finally {
       await mounted.cleanup();
     }

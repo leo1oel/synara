@@ -2580,6 +2580,24 @@ describe("deriveWorkLogEntries", () => {
     );
   });
 
+  it("keeps the swarm card visible when later turns have messages", () => {
+    const entries = deriveWorkLogEntries(
+      [
+        makeActivity({
+          id: "swarm",
+          kind: "synara.swarm.proposed",
+          tone: "info",
+          summary: "Swarm plan: Migrate routes",
+          payload: { swarmId: "swarm-1" },
+        }),
+        makeActivity({ id: "newer", turnId: "turn-2", kind: "tool.started", summary: "Working" }),
+      ],
+      TurnId.makeUnsafe("turn-2"),
+      { visibleTurnIds: new Set([TurnId.makeUnsafe("turn-2")]) },
+    );
+    expect(entries.find((entry) => entry.id === "swarm")?.swarmId).toBe("swarm-1");
+  });
+
   it("renders a secret request as a card and applies its resolution", () => {
     const requested = makeActivity({
       id: "secret-open",
@@ -8172,5 +8190,35 @@ describe("Codex Code Mode unavailable warning", () => {
   it("leaves other runtime warnings as clipped rows", () => {
     const [entry] = deriveWorkLogEntries([warning("w1", "Something else happened")], undefined);
     expect(entry?.fullNotice).toBeUndefined();
+  });
+});
+
+describe("a refused saved /swarm row", () => {
+  const failure = (detail: string) =>
+    makeActivity({
+      id: detail,
+      kind: "provider.turn.start.failed",
+      summary: "Provider turn start failed",
+      tone: "error",
+      payload: { detail, messageId: "message-1" },
+    });
+
+  it("is shown in Chinese while other start failures keep their wording", () => {
+    try {
+      setLanguagePreference("zh-CN");
+      const [refused] = deriveWorkLogEntries(
+        [failure("Swarms are unavailable on this host.")],
+        undefined,
+      );
+      const [other] = deriveWorkLogEntries([failure("Provider refused the turn.")], undefined);
+      expect(refused?.label).toBe("不可用");
+      expect(refused?.detail).toBeUndefined();
+      expect(other).toMatchObject({
+        label: "Provider turn start failed",
+        detail: "Provider refused the turn.",
+      });
+    } finally {
+      setLanguagePreference("en");
+    }
   });
 });

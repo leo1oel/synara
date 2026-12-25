@@ -76,10 +76,15 @@ function isAvailableProviderOption(option: (typeof PROVIDER_OPTIONS)[number]): o
   return option.available;
 }
 
-export function resolveLiveProviderAvailability(provider: ServerProviderStatus | undefined): {
+interface ProviderAvailability {
   disabled: boolean;
   label: string | null;
-} {
+  needsSignIn?: boolean;
+}
+
+export function resolveLiveProviderAvailability(
+  provider: ServerProviderStatus | undefined,
+): ProviderAvailability {
   if (!provider) {
     return {
       disabled: true,
@@ -87,20 +92,18 @@ export function resolveLiveProviderAvailability(provider: ServerProviderStatus |
     };
   }
 
-  if (!provider.available) {
-    return {
-      disabled: true,
-      label:
-        provider.authStatus === "unauthenticated"
-          ? t("chat:providerModelPicker_signIn")
-          : t("chat:providerModelPicker_unavailable"),
-    };
-  }
-
   if (provider.authStatus === "unauthenticated") {
     return {
       disabled: true,
       label: t("chat:providerModelPicker_signIn"),
+      needsSignIn: true,
+    };
+  }
+
+  if (!provider.available) {
+    return {
+      disabled: true,
+      label: t("chat:providerModelPicker_unavailable"),
     };
   }
 
@@ -443,9 +446,7 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
   );
 
   const resolveInstanceAvailability = useCallback(
-    (
-      instance: ProviderModelPickerInstance,
-    ): { disabled: boolean; label: string | null; identity: string | null } => {
+    (instance: ProviderModelPickerInstance): ProviderAvailability & { identity: string | null } => {
       const status = findProviderStatusForInstance({
         providers: props.providers,
         provider: instance.provider,
@@ -461,7 +462,7 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
   );
 
   const resolveProviderOptionAvailability = useCallback(
-    (provider: ProviderKind): { disabled: boolean; label: string | null } => {
+    (provider: ProviderKind): ProviderAvailability => {
       const instanceAvailabilities = getProviderInstances(provider).map(
         resolveInstanceAvailability,
       );
@@ -797,7 +798,7 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
               </span>
             );
             if (accountAvailability.disabled) {
-              const canOpenProviderSettings = accountAvailability.label === "Sign in";
+              const canOpenProviderSettings = accountAvailability.needsSignIn === true;
               return (
                 <MenuItem
                   key={account.instanceId}
@@ -835,7 +836,7 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
         }
         const availability = resolveProviderOptionAvailability(option.value);
         if (availability.disabled) {
-          const canOpenProviderSettings = availability.label === "Sign in";
+          const canOpenProviderSettings = availability.needsSignIn === true;
           return (
             <MenuItem
               key={option.value}

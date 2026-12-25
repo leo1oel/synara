@@ -46,14 +46,14 @@ import { Throttler } from "@tanstack/react-pacer";
 
 import { APP_DISPLAY_NAME, APP_VERSION } from "../branding";
 import { isSynaraEmbedMode } from "../embedMode";
-import { isBetaFeatureOn, MATES_ON } from "../betaFeatures";
+import { INFINITY_ON, isBetaFeatureOn, MATES_ON } from "../betaFeatures";
 import { DesktopWindowControls } from "../components/DesktopWindowControls";
 import { RunningChatsQuitCoordinator } from "../components/RunningChatsQuitCoordinator";
 import { AppSnapCoordinator } from "../components/AppSnapCoordinator";
 import { ComposerImageBlobCoordinator } from "../components/ComposerImageBlobCoordinator";
 import { useOnboarding } from "../onboarding/useOnboarding";
 import { RemoteAnnouncementDialog } from "../remoteAnnouncements/RemoteAnnouncementDialog";
-import { NotchIslandAnnouncement } from "../components/NotchIslandAnnouncement";
+import { InfinityAnnouncement } from "../components/infinity/InfinityAnnouncement";
 import { ProductAnalyticsAnnouncement } from "../components/ProductAnalyticsAnnouncement";
 import { useProjectImportDialogStore } from "../projectImport/projectImportDialogStore";
 import { useFeatureTourStore } from "../featureTour/store";
@@ -237,6 +237,9 @@ import { useProjectAgentSummariesStore } from "../components/chat/project/usePro
 import { collectGroupProjectIds } from "../lib/groupProjects";
 import { resolveChatIndexRestoreRoute } from "./-chatIndexRoute.logic";
 import { createArtifactPaneOpener } from "../components/artifacts/artifactPane";
+import { infinityLeasedThreadIds, infinityVisibleDockStates } from "../infinity.logic";
+import { useInfinityStore } from "../infinityStore";
+import { InfinityChildPlacement } from "../components/infinity/InfinityChildPlacement";
 import { useRightDockStore } from "../rightDockStore";
 import {
   canvasDockHostId,
@@ -275,6 +278,7 @@ import { createDesktopProjectRecoveryAttemptGate } from "./-desktopProjectRecove
 import { isSidechatThread } from "@synara/shared/sidechatThread";
 import { t, useTranslation } from "~/i18n";
 import { settleAfter, runThenSettle } from "~/lib/settle";
+import { createCanvasMotionHold } from "~/lib/canvasMotion";
 
 const SHELL_SNAPSHOT_BOOTSTRAP_FALLBACK_DELAY_MS = 1_500;
 const THREAD_DETAIL_CATCHUP_INTERVAL_MS = 1_500;
@@ -445,6 +449,8 @@ function RootRouteView() {
           <CanvasEventBridge />
           {!embedded && !readWorkspaceFrame() && <NotchIslandPublisher />}
           {!embedded && !readWorkspaceFrame() && isMiniChatAvailable() ? <MiniChatHost /> : null}
+          {/* Synara Infinity: new orchestration children join their parent's desktop. */}
+          {INFINITY_ON && !embedded ? <InfinityChildPlacement /> : null}
           <QueuedComposerDrainCoordinator />
           <NewThreadDefaultsSyncCoordinator />
           {!readWorkspaceFrame() && (
@@ -456,8 +462,8 @@ function RootRouteView() {
               {!embedded && <GlobalOnboardingDialog />}
               {/* Lattice embeds no Synara rail, account or desktop privacy settings, so neither
                   Synara's announcement feed nor the product analytics notice is shown there. */}
+              {INFINITY_ON && !embedded ? <InfinityAnnouncement /> : null}
               {!embedded && <ProductAnalyticsAnnouncement />}
-              {!embedded && <NotchIslandAnnouncement />}
               {!embedded && <RemoteAnnouncementDialog />}
             </>
           )}
@@ -1006,9 +1012,9 @@ const FeatureTourDialog = lazy(() =>
 );
 
 function GlobalFeatureTourDialog() {
-  const replay = useFeatureTourStore((state) => state.replay);
+  const requested = useFeatureTourStore((state) => state.tour !== null);
   const [hasOpened, setHasOpened] = useState(false);
-  if (replay && !hasOpened) setHasOpened(true);
+  if (requested && !hasOpened) setHasOpened(true);
   if (!hasOpened) return null;
   return (
     <Suspense fallback={null}>
@@ -1339,14 +1345,23 @@ function EventRouter() {
   const activeSplitView = useSplitViewStore(
     useMemo(() => selectSplitView(routeSearch.splitViewId ?? null), [routeSearch.splitViewId]),
   );
+  // Synara Infinity mounts a ChatView per live pane on a thread-less route, so each needs
+  // a detail lease like a split-view pane, and so does the thread its open inspector shows
+  // (even with its pane off screen). Both are empty outside `/infinity`.
+  const infinityLiveThreadIds = useInfinityStore((store) => store.liveThreadIds);
+  const infinityInspectedThreadId = useInfinityStore((store) => store.inspectedThreadId);
+  const infinityThreadIds = useMemo(
+    () => infinityLeasedThreadIds(infinityLiveThreadIds, infinityInspectedThreadId),
+    [infinityInspectedThreadId, infinityLiveThreadIds],
+  );
   const hostThreadIds = useMemo(
     () =>
       activeSplitView
         ? resolveSplitViewThreadIds(activeSplitView)
         : routeThreadId
           ? [routeThreadId]
-          : [],
-    [activeSplitView, routeThreadId],
+          : infinityThreadIds,
+    [activeSplitView, infinityThreadIds, routeThreadId],
   );
   const dockStateByThreadId = useRightDockStore((store) => store.dockStateByThreadId);
   const isGitHubInboxRoute = pathname === "/pull-requests" || pathname === "/pull-requests/";
@@ -1367,27 +1382,37 @@ function EventRouter() {
         : EMPTY_THREAD_IDS,
     [isMatesRoute, matesData, matesSearchMate, matesSearchTask],
   );
+  // Whose dock is on screen: the chat's (or the split panes'), or on `/infinity` only the
+  // inspected thread's, shown open as the inspector shows it, not every live pane's saved
+  // side-chat tab.
+  const visibleDocks = useMemo(
+    () =>
+      activeSplitView || routeThreadId
+        ? { hostThreadIds, dockStateByThreadId }
+        : infinityVisibleDockStates(dockStateByThreadId, infinityInspectedThreadId),
+    [activeSplitView, dockStateByThreadId, hostThreadIds, infinityInspectedThreadId, routeThreadId],
+  );
   const visibleThreadIds = useMemo(
     () => [
       ...hostThreadIds,
       ...matesPageThreads,
       ...resolveVisibleDockSidechatThreadIds({
         dockRendered: routeSearch.view !== "editor",
-        dockStateByThreadId,
+        dockStateByThreadId: visibleDocks.dockStateByThreadId,
         hostThreadIds: isGitHubInboxRoute
-          ? [...hostThreadIds, GITHUB_INBOX_DOCK_HOST_ID]
+          ? [...visibleDocks.hostThreadIds, GITHUB_INBOX_DOCK_HOST_ID]
           : canvasWorkId
-            ? [...hostThreadIds, canvasDockHostId(canvasWorkId)]
-            : hostThreadIds,
+            ? [...visibleDocks.hostThreadIds, canvasDockHostId(canvasWorkId)]
+            : visibleDocks.hostThreadIds,
       }),
     ],
     [
       canvasWorkId,
-      dockStateByThreadId,
       hostThreadIds,
       isGitHubInboxRoute,
       matesPageThreads,
       routeSearch.view,
+      visibleDocks,
     ],
   );
   const retainedThreadIds = useRetainedThreadDetailIds();
@@ -2572,7 +2597,9 @@ function EventRouter() {
       }
       flushPendingDomainEvents();
     };
-    const domainEventFlushThrottler = new Throttler(flushAfterInput, {
+    // Each flush re-renders every live chat: on the Infinity canvas that would stall a pan.
+    const canvasMotionHold = createCanvasMotionHold(flushAfterInput);
+    const domainEventFlushThrottler = new Throttler(canvasMotionHold.request, {
       wait: 100,
       leading: false,
       trailing: true,
@@ -3504,6 +3531,7 @@ function EventRouter() {
       pendingStudioOutputInvalidationThreadIds = new Set();
       threadStates.resetForDispose();
       domainEventFlushThrottler.cancel();
+      canvasMotionHold.cancel();
       queryInvalidationThrottler.cancel();
       if (inputYieldFlushTimer !== null) {
         window.clearTimeout(inputYieldFlushTimer);

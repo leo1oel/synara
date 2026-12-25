@@ -81,6 +81,10 @@ describe("ProviderCommandReactor", () => {
     seedQueuedTurnBehindLiveTurn,
   } = useProviderCommandReactorHarness();
 
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it("keeps thread mention context within the provider input limit", async () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
@@ -491,6 +495,26 @@ describe("ProviderCommandReactor", () => {
       "Synara was closed. Continue where you left off.",
     );
     expect(await userMessages(harness)).toHaveLength(1);
+  });
+
+  it("refuses a recorded quit prompt that invokes /swarm under Lattice", async () => {
+    const harness = await createHarness();
+    await sendUserTurn(harness, "resume-swarm", "Refactor the settings page");
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    await harness.drain();
+    await runThenSettleTurn(harness, "cmd-resume-swarm-session");
+    vi.stubEnv("AGENT_HOST_PROFILE", "lattice");
+
+    await resumeThread(harness, "cmd-resume-swarm", { continuationPrompt: "/swarm ship it" });
+    await waitFor(async () =>
+      (await readHarnessThread(harness))!.activities.some(
+        ({ kind }) => kind === "provider.turn.start.failed",
+      ),
+    );
+    await harness.drain();
+
+    expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+    expect((await readHarnessThread(harness))!.session?.status).toBe("interrupted");
   });
 
   it("does nothing when there is nothing to resume", async () => {

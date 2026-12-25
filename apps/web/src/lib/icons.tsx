@@ -332,6 +332,7 @@ export {
   GitCompareArrowsIcon as CodeReviewIcon,
   Home07Icon as HomeIcon,
   InboxIcon,
+  Infinity01Icon as InfinityIcon,
   Camera01Icon,
   CornerDownRightIcon as SteerIcon,
   CornerDownRightIcon as ChildThreadsIcon,

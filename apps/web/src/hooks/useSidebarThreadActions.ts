@@ -490,8 +490,6 @@ export function useSidebarThreadActions(input: {
     [navigate, routeThreadId, setThreadSettled, t],
   );
 
-  const setThreadSnoozedUntil = dispatchThreadSnoozedUntil;
-
   const snoozeThread = useCallback(
     (threadId: ThreadId, duration: SnoozeDuration) => {
       const deadline = resolveSnoozeDeadline(duration, Date.now());
@@ -502,7 +500,7 @@ export function useSidebarThreadActions(input: {
         navigationAtDispatch.routeSplitViewId === null
           ? navigationAtDispatch.routeVersion
           : null;
-      void setThreadSnoozedUntil(threadId, deadline.toISOString()).then(async (confirmed) => {
+      void dispatchThreadSnoozedUntil(threadId, deadline.toISOString()).then(async (confirmed) => {
         if (!confirmed) return;
         toastManager.add({
           id: `snooze-undo:${threadId}:${randomUUID()}`,
@@ -514,7 +512,7 @@ export function useSidebarThreadActions(input: {
               message: t("workspace:snoozedUntil", {
                 value0: formatSnoozeDeadline(deadline.toISOString(), formatLocale),
               }),
-              onUndo: () => setThreadSnoozedUntil(threadId, previousSnoozedUntil),
+              onUndo: () => dispatchThreadSnoozedUntil(threadId, previousSnoozedUntil),
             },
           },
         });
@@ -552,7 +550,6 @@ export function useSidebarThreadActions(input: {
       formatLocale,
       handleNewChat,
       navigate,
-      setThreadSnoozedUntil,
       sidebarThreadSummaryById,
       t,
     ],
@@ -1294,7 +1291,7 @@ export function useSidebarThreadActions(input: {
     toggleThreadPinned,
     setThreadSettled,
     setThreadSettledWithToast,
-    setThreadSnoozedUntil,
+    setThreadSnoozedUntil: dispatchThreadSnoozedUntil,
     snoozeThread,
     settledOverrideByThreadId: optimisticSettledStateByThreadId,
     deleteThread,

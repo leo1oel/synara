@@ -29,6 +29,7 @@ const OPTIONS = [
   { slug: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" },
   { slug: "claude-sonnet-5", name: "Claude Sonnet 5" },
   { slug: "claude-opus-5", name: "Claude Opus 5" },
+  { slug: "claude-opus-5-6", name: "Claude Opus 5.6" },
 ];
 
 describe("unavailable models", () => {
@@ -52,9 +53,9 @@ describe("unavailable models", () => {
       });
     expect(fallback("claude-fable-5-1", [])).toBeNull();
     expect(fallback("claude-opus-5", ["claude-fable-5-1"])).toBeNull();
-    expect(fallback("claude-fable-5-1", ["claude-fable-5-1"])).toBe("claude-sonnet-5-5");
-    expect(fallback("claude-sonnet-5-5", ["claude-sonnet-5-5", "claude-fable-5-1"])).toBe(
-      "claude-sonnet-5",
+    expect(fallback("claude-fable-5-1", ["claude-fable-5-1"])).toBe("claude-opus-5-6");
+    expect(fallback("claude-opus-5-6", ["claude-opus-5-6", "claude-fable-5-1"])).toBe(
+      "claude-sonnet-5-5",
     );
     expect(
       fallback(
@@ -74,7 +75,8 @@ describe("unavailable models", () => {
         claudeCliVersion,
       });
     expect(fallback("2.1.283")).toBe("claude-sonnet-5");
-    expect(fallback("2.1.284")).toBe("claude-sonnet-5-5");
-    expect(fallback(null)).toBe("claude-sonnet-5-5");
+    expect(fallback("2.1.353")).toBe("claude-sonnet-5-5");
+    expect(fallback("2.1.354")).toBe("claude-opus-5-6");
+    expect(fallback(null)).toBe("claude-opus-5-6");
   });
 });

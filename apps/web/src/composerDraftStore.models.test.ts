@@ -98,7 +98,7 @@ describe("resolvePreferredComposerModelSelection", () => {
     expect(resolved).toEqual({
       provider: "claudeAgent",
       instanceId: "claudeAgent",
-      model: "claude-sonnet-5-5",
+      model: "opus",
     });
   });
 });
@@ -120,7 +120,7 @@ describe("resolvePreferredComposerModelSelection default account", () => {
         },
         resolveProviderForInstanceId: resolveClaudeAccounts,
       }),
-    ).toEqual({ provider: "claudeAgent", instanceId: "claude_work", model: "claude-sonnet-5-5" });
+    ).toEqual({ provider: "claudeAgent", instanceId: "claude_work", model: "opus" });
   });
 
   it("keeps the sticky last-used selection ahead of the default account", () => {
@@ -414,6 +414,8 @@ describe("a saved bare sonnet or haiku, and Claude's default", () => {
   };
   const claudeCatalog = {
     claudeAgent: [
+      { slug: "claude-opus-5-6", name: "Claude Opus 5.6" },
+      { slug: "claude-sonnet-5-6", name: "Claude Sonnet 5.6" },
       { slug: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" },
       { slug: "claude-sonnet-5", name: "Claude Sonnet 5" },
       { slug: "claude-haiku-5-5", name: "Claude Haiku 5.5" },
@@ -434,7 +436,8 @@ describe("a saved bare sonnet or haiku, and Claude's default", () => {
   it.each([
     ["sonnet", "2.1.283", "claude-sonnet-5"],
     ["sonnet", "2.1.284", "claude-sonnet-5-5"],
-    ["sonnet", null, "claude-sonnet-5-5"],
+    ["sonnet", "2.1.354", "claude-sonnet-5-6"],
+    ["sonnet", null, "claude-sonnet-5-6"],
     ["haiku", "2.1.292", "claude-haiku-4-5"],
     ["haiku", "2.1.293", "claude-haiku-5-5"],
     ["haiku", undefined, "claude-haiku-5-5"],
@@ -449,9 +452,11 @@ describe("a saved bare sonnet or haiku, and Claude's default", () => {
   });
 
   it.each([
+    ["2.1.354", "claude-opus-5-6"],
+    ["2.1.353", "claude-sonnet-5-5"],
     ["2.1.284", "claude-sonnet-5-5"],
-    [null, "claude-sonnet-5-5"],
-    [undefined, "claude-sonnet-5-5"],
+    [null, "claude-opus-5-6"],
+    [undefined, "claude-opus-5-6"],
     ["2.1.283", "claude-sonnet-5"],
   ])("starts a chat with no saved model on Claude Code %s as %s", (claudeCliVersion, expected) => {
     expect(selectedModelFor(null, claudeCliVersion)).toBe(expected);

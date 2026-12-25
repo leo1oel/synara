@@ -4,6 +4,7 @@ import { isServerBetaFeatureEnabled } from "../../betaFeatureGate";
 import { MCP_CONNECTORS_BETA_FEATURE } from "@synara/shared/betaFeatures";
 import { computerActivationMetadata } from "../../computer/computerActivation.ts";
 import { parseComputerInvocation } from "@synara/shared/computerInvocation";
+import { invokesSwarmCommand } from "@synara/shared/swarmCommand";
 import { AgentGatewaySessionRegistry } from "../../agentGateway/Services/AgentGatewaySessionRegistry";
 import { ComputerService } from "../../computer/Services/ComputerService";
 import { providerWorkspaceChanged } from "../projectRelocationPaths.ts";
@@ -89,6 +90,10 @@ import { isTemporaryWorktreeBranch, WORKTREE_BRANCH_PREFIX } from "@synara/share
 import { repositoryHostingServiceName } from "@synara/shared/gitlabRepository";
 import { claudeSelectionRequiresRestart, resolveApiModelId } from "@synara/shared/model";
 import { assessClaudeCache } from "@synara/shared/claudeCache";
+import {
+  isClaudeBypassRejection,
+  isLegacyClaudeBypassRejection,
+} from "../../provider/claudePermissionMode.ts";
 import { claudeCacheForModel } from "../../provider/claudeCacheObservation.ts";
 import { providerSupportsNativeTurnSteering } from "@synara/shared/providerMetadata";
 import { gatewayWakeOperationId } from "../../agentGateway/gatewayWake.ts";
@@ -192,6 +197,7 @@ import { buildClaudeInstanceProcessEnv } from "../../provider/claudeEnvironment.
 import { ProviderDiscoveryService } from "../../provider/Services/ProviderDiscoveryService.ts";
 import { ProviderHealth } from "../../provider/Services/ProviderHealth.ts";
 import { isServerGroupsEnabled } from "../../projectAgent/groupsBetaGate.ts";
+import { isServerSwarmsEnabled, SWARMS_UNAVAILABLE_MESSAGE } from "../../swarm/swarmGate.ts";
 import { ProjectAgentService } from "../../projectAgent/Services/ProjectAgentService.ts";
 import { MateService } from "../../mates/Services/MateService.ts";
 import { ProjectAgentRepository } from "../../persistence/Services/ProjectAgentRepository.ts";
@@ -336,6 +342,11 @@ export function classifyProviderAttemptOutcome(
     case "ProviderUnsupportedError":
     case "ProviderSessionNotFoundError":
       return { _tag: "rejected", detail };
+    case "ProviderAdapterRequestError":
+      return failure.value instanceof ProviderAdapterRequestError &&
+        isClaudeBypassRejection(failure.value)
+        ? { _tag: "rejected", detail }
+        : { _tag: "uncertain", detail };
     case "ProviderAdapterProcessError":
       return (failure.value as ProviderAdapterProcessError).reason === "startup-failed"
         ? { _tag: "rejected", detail }
@@ -1968,6 +1979,19 @@ const make = Effect.gen(function* () {
           }),
         ),
       );
+
+  const appendSwarmRefusal = (input: {
+    readonly threadId: ThreadId;
+    readonly messageId: MessageId;
+    readonly turnId: TurnId | null;
+    readonly createdAt: string;
+  }) =>
+    appendProviderFailureActivity({
+      ...input,
+      kind: "provider.turn.start.failed",
+      summary: "Provider turn start failed",
+      detail: SWARMS_UNAVAILABLE_MESSAGE,
+    });
 
   const rejectUnrecordedStop = (
     cause: Cause.Cause<ProviderServiceError>,
@@ -5454,6 +5478,31 @@ const make = Effect.gen(function* () {
       .pipe(Effect.catchTag("OrchestrationCommandInvariantError", () => Effect.void));
   });
 
+  // The projection marks a chat starting as soon as a start is requested; a refused start has no provider event to end that.
+  const settleRefusedTurnStart = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    requestedAt: string,
+  ) {
+    const session = (yield* resolveThreadShell(threadId))?.session;
+    if (session?.status !== "starting" || session.updatedAt !== requestedAt) return;
+    const live = yield* resolveLiveProviderSession(threadId);
+    if (live?.status === "running") return;
+    const settledAt = new Date().toISOString();
+    yield* setThreadSession({
+      threadId,
+      expectedSession: session,
+      session: {
+        ...session,
+        // Even with no runtime: browser queues hold a stopped chat's messages back.
+        status: "ready",
+        activeTurnId: null,
+        lastError: null,
+        updatedAt: settledAt,
+      },
+      createdAt: settledAt,
+    });
+  });
+
   const processTurnStartRequestedWithoutLease = Effect.fnUntraced(function* (
     event: Extract<ProviderIntentEvent, { type: "thread.turn-start-requested" }>,
     acceptedCacheReview?: PendingClaudeCacheReview,
@@ -5562,6 +5611,29 @@ const make = Effect.gen(function* () {
           turnId: null,
           createdAt: event.payload.createdAt,
         });
+        return;
+      }
+
+      // Turns stored before this host turned Swarm off reach the provider without passing the decider again.
+      if (
+        event.payload.initialGoalStartedAt === undefined &&
+        !isServerSwarmsEnabled() &&
+        invokesSwarmCommand(message.text)
+      ) {
+        yield* appendSwarmRefusal({
+          threadId: event.payload.threadId,
+          messageId: message.id,
+          turnId: null,
+          createdAt: event.payload.createdAt,
+        });
+        yield* settleRefusedTurnStart(event.payload.threadId, event.payload.createdAt);
+        if (acceptedCacheReview) {
+          yield* setClaudeCacheReview(event.payload.threadId, null, acceptedCacheReview.reviewId);
+        }
+        // Follow-ups queued behind this start get no terminal event to release them.
+        if (!isPendingQueuedDispatch) {
+          yield* drainQueuedTurnsForSession(event.payload.threadId);
+        }
         return;
       }
 
@@ -7210,6 +7282,20 @@ const make = Effect.gen(function* () {
       return;
     }
     const createdAt = event.payload.createdAt;
+    // A continuation recorded at quit reaches the provider without passing the decider's text check.
+    if (
+      event.payload.resumePrompt !== undefined &&
+      !isServerSwarmsEnabled() &&
+      invokesSwarmCommand(event.payload.resumePrompt)
+    ) {
+      yield* appendSwarmRefusal({
+        threadId,
+        messageId,
+        turnId: event.payload.sourceTurnId ?? null,
+        createdAt,
+      });
+      return;
+    }
     const providerName = thread.session?.providerName ?? thread.modelSelection.provider;
     const turnStartSession = deriveTurnStartSession({
       threadId,
@@ -10946,10 +11032,15 @@ const make = Effect.gen(function* () {
             !expiredInterrupt &&
             isExpiredSendClaimBlocker(blocker) &&
             !(yield* hasUnsettledProviderWork(blocker.threadId));
+          const refusedBypass =
+            blocker.eventType === "thread.turn-start-requested" &&
+            blocker.state === "uncertain" &&
+            isLegacyClaudeBypassRejection(blocker.lastError) &&
+            !(yield* hasUnsettledProviderWork(blocker.threadId));
+          const recoveredControlOrSend = expiredInterrupt || expiredSend || refusedBypass;
           if (
             !settledQuit &&
-            !expiredInterrupt &&
-            !expiredSend &&
+            !recoveredControlOrSend &&
             !isSafeLegacyProviderBlocker(blocker.lastError)
           ) {
             // Surface a surviving blocker once per thread, or "Unblock thread" only appears after another message is skipped.
@@ -10983,13 +11074,15 @@ const make = Effect.gen(function* () {
                 ? EXPIRED_INTERRUPT_CLAIM_NOTE
                 : expiredSend
                   ? EXPIRED_SEND_CLAIM_NOTE
-                  : "Recorded failure proves the provider never executed this command; settled at startup.",
+                  : refusedBypass
+                    ? "Claude refused bypass permissions before prompt admission. Settled without replay."
+                    : "Recorded failure proves the provider never executed this command; settled at startup.",
             reconciledAt: new Date().toISOString(),
           });
           if (Option.isNone(reconciled)) continue;
 
           quarantinedThreads.delete(blocker.threadId);
-          if (settledQuit || expiredInterrupt || expiredSend) {
+          if (settledQuit || recoveredControlOrSend) {
             // Clear only the banner this blocker set; an expired interrupt's banner can sit on a session in any status.
             const remaining = yield* deliveryRepository.firstBlockingDeliveryForThread({
               consumerName: PROVIDER_COMMAND_REACTOR_CONSUMER,
@@ -10999,10 +11092,15 @@ const make = Effect.gen(function* () {
             if (
               Option.isNone(remaining) &&
               session != null &&
-              (session.status === "error" || expiredInterrupt || expiredSend) &&
+              (session.status === "error" || recoveredControlOrSend) &&
               session.activeTurnId === null &&
               blocker.lastError !== null &&
-              session.lastError === formatProviderDeliveryBlockDetail(blocker.lastError)
+              (session.lastError === formatProviderDeliveryBlockDetail(blocker.lastError) ||
+                (refusedBypass &&
+                  session.lastError ===
+                    formatProviderDeliveryBlockDetail(
+                      sanitizeUserFacingErrorMessage(blocker.lastError, ""),
+                    )))
             ) {
               const createdAt = new Date().toISOString();
               yield* setThreadSession({

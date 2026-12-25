@@ -68,6 +68,10 @@
       "types": "./src/cuaActionDiagnostics.ts",
       "import": "./src/cuaActionDiagnostics.ts"
     },
+    "./swarmCommand": {
+      "types": "./src/swarmCommand.ts",
+      "import": "./src/swarmCommand.ts"
+    },
     "./computerInvocation": {
       "types": "./src/computerInvocation.ts",
       "import": "./src/computerInvocation.ts"
@@ -591,6 +595,10 @@
     "./wsRequestClass": {
       "types": "./src/wsRequestClass.ts",
       "import": "./src/wsRequestClass.ts"
+    },
+    "./translationSource": {
+      "types": "./src/translationSource.ts",
+      "import": "./src/translationSource.ts"
     },
     "./uiLocale": {
       "types": "./src/uiLocale.ts",

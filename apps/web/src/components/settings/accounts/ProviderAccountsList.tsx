@@ -21,7 +21,7 @@ import { ChevronRightIcon, FolderOpenIcon, PlusIcon } from "~/lib/icons";
 import { providerAccountIdentityLabel } from "~/lib/providerInstancePresentation";
 import {
   type ProviderAccountStatusSummary,
-  providerAccountNeedsSignIn,
+  canStartAccountSignIn,
   providerAccountStatusSummary,
 } from "~/lib/providerSetupStatus";
 import { deriveProviderUsageDisplayRows } from "~/lib/providerUsageDisplay";
@@ -51,6 +51,7 @@ import {
   type AddProviderAccountConfigField,
   type AddProviderAccountInput,
 } from "./AddProviderAccountDialog";
+import { RefreshProviderModelsButton } from "./RefreshProviderModelsButton";
 import {
   ACCOUNT_STATUS_DOT_CLASS_NAME,
   DefaultAccountBadge,
@@ -196,10 +197,9 @@ export function ProviderAccountsList(props: {
     const identity = providerAccountIdentityLabel(liveStatus);
     const planName =
       usageSnapshot && (usageSnapshot.status ?? "ok") === "ok" ? usageSnapshot.planName : undefined;
-    const needsSignIn = providerAccountNeedsSignIn({
-      status: liveStatus,
-      enabled: account.enabled,
-    });
+    const needsSignIn =
+      liveStatus?.authStatus === "unauthenticated" &&
+      canStartAccountSignIn(liveStatus, account.enabled);
     return (
       <div
         key={instanceId}
@@ -270,6 +270,13 @@ export function ProviderAccountsList(props: {
       translateTitle={false}
       action={
         <div className="flex shrink-0 items-center gap-2">
+          {provider === "claudeAgent" ? (
+            <RefreshProviderModelsButton
+              provider={provider}
+              accounts={accounts}
+              settings={props.settings}
+            />
+          ) : null}
           <Button
             type="button"
             size="xs"

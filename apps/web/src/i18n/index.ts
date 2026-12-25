@@ -3,30 +3,33 @@ import { createInstance, type i18n as I18n } from "i18next";
 import { initReactI18next, useTranslation as useReactTranslation } from "react-i18next";
 
 import { uiLocalizationResources } from "@synara/shared/uiLocalizationResources";
-import { UI_LOCALES, isUiMessageKey } from "@synara/shared/uiLocale";
+import { UI_LOCALES, isUiMessageKey, type UiLanguagePreference } from "@synara/shared/uiLocale";
+import { APP_SETTINGS_STORAGE_KEY } from "../appSettingsStorage";
 import { readEmbedMode } from "../embedMode";
+import { LOCAL_STORAGE_CHANGE_EVENT, type LocalStorageChangeDetail } from "../localStorageChange";
 import { registerBootTranslator } from "./bootTranslator";
+import {
+  loadUiCatalog,
+  readLanguagePreference,
+  resolveFormatLocale,
+  resolvePreferredLocale,
+} from "./locale";
 import latticeZhOverrides from "./latticeZhOverrides.json";
 
-// Upstream's interface is English-only. Lattice's embedded panel keeps reading in the
-// language Lattice puts in the handshake (`?locale=`), whatever the OS language says;
-// the zh-CN catalogs exist only for it. A language change in Lattice loads a new frame.
+// Lattice's embedded panel reads in the language of Lattice's handshake (`?locale=`),
+// whatever the OS or the Language setting says. A change there loads a new frame.
 function hostLocale(): (typeof UI_LOCALES)[number] | null {
   try {
     return readEmbedMode()?.locale ?? null;
   } catch {
-    // Storage access can fail before the handshake exists; the app then reads English.
+    // Storage access can fail before the handshake exists.
     return null;
   }
 }
 
-// Boot code can import this module before main.tsx reads the handshake, so main applies
-// the host language again (applyHostLocale) before the first render.
-let activeHostLocale = hostLocale();
-
 export const i18n: I18n = createInstance();
 void i18n.use(initReactI18next).init({
-  lng: activeHostLocale ?? "en",
+  lng: hostLocale() ?? "en",
   fallbackLng: "en",
   supportedLngs: [...UI_LOCALES],
   resources: uiLocalizationResources,
@@ -45,15 +48,7 @@ for (const [namespace, entries] of Object.entries(latticeZhOverrides)) {
   i18n.addResourceBundle("zh-CN", namespace, entries, true, true);
 }
 
-/** Switches to the language in Lattice's handshake; standalone Synara stays English. */
-export function applyHostLocale(): void {
-  activeHostLocale = hostLocale();
-  if (!activeHostLocale) return;
-  if (i18n.language !== activeHostLocale) void i18n.changeLanguage(activeHostLocale);
-  if (typeof document !== "undefined") document.documentElement.lang = activeHostLocale;
-}
-
-/** Switches the runtime language directly (tests); "system" reads English, as upstream does. */
+/** Switches the runtime language directly (tests); "system" reads English. */
 export function setLanguagePreference(locale: "system" | (typeof UI_LOCALES)[number]): void {
   void i18n.changeLanguage(locale === "system" ? "en" : locale);
 }
@@ -84,10 +79,61 @@ export function useTranslation(): { t: typeof t; locale: string; formatLocale: s
 
 const SYSTEM_FORMAT_LOCALE = new Intl.DateTimeFormat().resolvedOptions().locale;
 
-/**
- * Dates and numbers follow the system locale, as an unspecified `Intl` locale does; in
- * Lattice's panel they follow the host language, so a Chinese panel reads Chinese dates.
- */
+/** Lattice's panel formats in the host language; elsewhere upstream's rule applies. */
 export function getFormatLocale(): string {
-  return activeHostLocale ?? SYSTEM_FORMAT_LOCALE;
+  return hostLocale() ?? resolveFormatLocale(i18n.language, SYSTEM_FORMAT_LOCALE);
+}
+
+let requestedLocale: string = i18n.language;
+const appliedCatalogs = new Set<string>(["en"]);
+
+function reportLanguageFailure(error: unknown): void {
+  console.warn("Could not apply the interface language", error);
+}
+
+function syncNativeLanguage(preference: UiLanguagePreference): void {
+  void window.desktopBridge?.setLanguagePreference?.(preference)?.catch(reportLanguageFailure);
+}
+
+// Startup waits for this, so it must settle on every failure and keep the language already on screen.
+async function applyLanguagePreference(): Promise<void> {
+  try {
+    let locale = hostLocale();
+    if (!locale) {
+      const preference = readLanguagePreference();
+      syncNativeLanguage(preference);
+      locale = resolvePreferredLocale(preference);
+    }
+    requestedLocale = locale;
+    if (i18n.language !== locale || !appliedCatalogs.has(locale)) {
+      const catalog = await loadUiCatalog(locale);
+      if (requestedLocale !== locale) return;
+      // Never overwrite: the bundled Chinese and Lattice's wording win over upstream's catalog.
+      for (const [namespace, messages] of Object.entries(catalog ?? {}))
+        i18n.addResourceBundle(locale, namespace, messages, true, false);
+      appliedCatalogs.add(locale);
+      await i18n.changeLanguage(locale);
+    }
+    if (typeof document !== "undefined") document.documentElement.lang = locale;
+  } catch (error) {
+    reportLanguageFailure(error);
+  }
+}
+
+let started: Promise<void> | undefined;
+
+/** Resolves once the preferred language can be rendered; English resolves without a request. */
+export function initializeI18n(): Promise<void> {
+  if (started) return started;
+  const apply = () => void applyLanguagePreference();
+  window.addEventListener("languagechange", apply);
+  window.addEventListener("storage", (event) => {
+    if (event.key === null || event.key === APP_SETTINGS_STORAGE_KEY) apply();
+  });
+  window.addEventListener(LOCAL_STORAGE_CHANGE_EVENT, (event) => {
+    if ((event as CustomEvent<LocalStorageChangeDetail>).detail.key === APP_SETTINGS_STORAGE_KEY)
+      apply();
+  });
+  started = applyLanguagePreference();
+  return started;
 }

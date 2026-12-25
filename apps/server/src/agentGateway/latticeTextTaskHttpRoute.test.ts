@@ -306,13 +306,13 @@ describe("Lattice text task HTTP lifecycle", () => {
         const fallbackModel = {
           provider: "claudeAgent",
           instanceId: "claudeAgent",
-          slug: "claude-sonnet-5-5",
-          label: "Claude / Claude Sonnet 5.5",
+          slug: "opus",
+          label: "Claude / Claude Opus 5.6",
           source: "fallback",
         };
         expect(model).toEqual(fallbackModel);
         expect(calls.map((call) => call.modelSelection)).toEqual([
-          { provider: "claudeAgent", instanceId: "claudeAgent", model: "claude-sonnet-5-5" },
+          { provider: "claudeAgent", instanceId: "claudeAgent", model: "opus" },
         ]);
         expect(await (await request(`/${id}`, "GET")).json()).toEqual({
           status: "running",

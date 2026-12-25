@@ -50,12 +50,14 @@ export const WS_USAGE_LIMIT_ACCOUNT_SWITCH_CAPABILITY = "orchestration.usage-lim
 export const WS_THREAD_GOAL_VISIBLE_START_CAPABILITY = "orchestration.thread-goal-visible-start";
 export const WS_SERVER_RUNTIME_STATUS_CAPABILITY = "server.runtime-status";
 export const WS_CANVAS_LIBRARY_CAPABILITY = "canvas.library";
+export const WS_CANVAS_LIBRARY_ITEMS_CAPABILITY = "canvas.library-items";
 export const WS_PROJECT_IMPORT_LOOKUP_CAPABILITY = "orchestration.project-import-lookup";
 export const WS_GIT_ACTION_RECOVERY_CAPABILITY = "git.action-recovery";
 export const WS_WORKTREE_SETUP_SCRIPT_CAPABILITY = "git.worktree-setup-script";
 export const WS_HUB_WORKSPACE_CAPABILITY = "projectAgent.hubs-v1";
 // A host built before SynMate answers an unknown method with a connection-wide RPC defect, so only send `mates.*` to hosts advertising this.
 export const WS_MATES_CAPABILITY = "mates.synmate";
+export const WS_SWARMS_CAPABILITY = "swarms.v1";
 export const WS_INBOX_CHAT_RECAPS_CAPABILITY = "inbox.chat-recaps";
 export const WS_MCP_CONNECTOR_PAIRED_APPROVAL_CAPABILITY = "mcp-connectors.paired-approval";
 export const WS_SHELL_RESUME_CAPABILITY = "orchestration.shell-resume";
@@ -90,8 +92,10 @@ export const WS_SERVER_CAPABILITIES = [
   WS_SERVER_RUNTIME_STATUS_CAPABILITY,
   WS_HUB_WORKSPACE_CAPABILITY,
   WS_MATES_CAPABILITY,
+  WS_SWARMS_CAPABILITY,
   WS_INBOX_CHAT_RECAPS_CAPABILITY,
   WS_CANVAS_LIBRARY_CAPABILITY,
+  WS_CANVAS_LIBRARY_ITEMS_CAPABILITY,
   WS_MCP_CONNECTOR_PAIRED_APPROVAL_CAPABILITY,
   WS_SHELL_RESUME_CAPABILITY,
   WS_THREAD_PROGRESSIVE_SNAPSHOT_CAPABILITY,

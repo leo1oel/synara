@@ -22,6 +22,7 @@ import { COMPOSER_TOOLBAR_CHIP_TRIGGER_CLASS_NAME } from "../chat/composerPicker
 import { Menu, MenuItem, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { toastManager } from "../ui/toast";
 import { settleAfter } from "~/lib/settle";
+import { t } from "~/i18n";
 
 export interface ComputerChoice {
   readonly id: string;
@@ -169,7 +170,7 @@ function ReconnectComputerMenuItem({
         <span
           className={buttonVariants({ size: "xs", shape: "capsule", variant: "secondary-outline" })}
         >
-          Reconnect
+          {t("workspace:reconnect")}
         </span>
       </RowHoverActions>
     </MenuItem>
@@ -186,6 +187,7 @@ export function ComputerPicker({
   purpose = "Computer",
   triggerClassName,
   triggerIcon = null,
+  triggerLabelClassName,
   hideChevron = false,
 }: {
   computers: readonly ComputerChoice[];
@@ -197,6 +199,8 @@ export function ComputerPicker({
   purpose?: string;
   triggerClassName?: string;
   triggerIcon?: ReactNode;
+  /** Classes for the trigger's label, e.g. folding it to the icon in a narrow strip. */
+  triggerLabelClassName?: string;
   hideChevron?: boolean;
 }) {
   const selected = computers.find((computer) => computer.id === value);
@@ -209,12 +213,13 @@ export function ComputerPicker({
           <PickerTriggerButton
             icon={triggerIcon}
             hideChevron={hideChevron}
-            label={selected?.label ?? "Computer unavailable"}
-            aria-label={`${purpose}: ${selected?.label ?? "unavailable"}`}
+            label={selected?.label ?? t("workspace:computerUnavailable")}
+            aria-label={`${purpose}: ${selected?.label ?? t("workspace:unavailable")}`}
             title={selected?.detail}
             variant="ghost"
             disabled={disabled}
             {...(triggerClassName ? { className: triggerClassName } : {})}
+            {...(triggerLabelClassName ? { labelClassName: triggerLabelClassName } : {})}
           />
         }
       />
@@ -242,7 +247,7 @@ export function ComputerPicker({
         {onManage ? (
           <>
             <MenuSeparator />
-            <MenuItem onClick={onManage}>Connect a computer…</MenuItem>
+            <MenuItem onClick={onManage}>{t("workspace:connectAComputer")}</MenuItem>
           </>
         ) : null}
       </ComposerPickerMenuPopup>
@@ -280,12 +285,12 @@ export function SettingsComputerPicker({ section }: { section: SettingsSectionId
   if (!isHostSettingsSection(section)) {
     return (
       <div className="mb-4 flex min-w-0 items-center gap-2 text-ui-sm text-muted-foreground">
-        <span>Settings for</span>
+        <span>{t("workspace:settingsFor")}</span>
         <span
           className="truncate text-foreground"
-          title="These settings always apply to this computer."
+          title={t("workspace:theseSettingsAlwaysApplyToThisComputer")}
         >
-          This computer
+          {t("workspace:thisComputer")}
         </span>
       </div>
     );
@@ -316,7 +321,7 @@ export function SettingsComputerPicker({ section }: { section: SettingsSectionId
   };
   return (
     <div className="mb-4 flex min-w-0 items-center gap-1 text-ui-sm text-muted-foreground">
-      <span>Settings for</span>
+      <span>{t("workspace:settingsFor")}</span>
       <ComputerPicker
         computers={computers}
         value={currentId}
@@ -354,7 +359,11 @@ async function openComputerNewChat(input: {
   return workspaceRoute(environmentId, path);
 }
 
-export function NewChatComputerPicker() {
+/**
+ * Selecting another computer opens its own draft; it never migrates the current one.
+ * `labelClassName` lets the new-chat strip fold the label to the icon where it is narrow.
+ */
+export function NewChatComputerPicker({ labelClassName }: { labelClassName?: string } = {}) {
   const { computers, sessions, localId, currentId, navigate, reconnect } = useWorkspaceComputers();
   const { handleNewChat } = useHandleNewChat();
   const [busy, setBusy] = useState(false);
@@ -396,6 +405,7 @@ export function NewChatComputerPicker() {
       onReconnect={reconnect}
       triggerClassName={COMPOSER_TOOLBAR_CHIP_TRIGGER_CLASS_NAME}
       triggerIcon={<DeviceComputerIcon className="size-3.5" />}
+      {...(labelClassName ? { triggerLabelClassName: labelClassName } : {})}
       hideChevron
     />
   );
@@ -416,7 +426,10 @@ export function ChatComputerLabel() {
     <span
       className="min-w-0 max-w-40 truncate text-ui-xs text-muted-foreground"
       title={`${context.execution.label} · ${status}`}
-      aria-label={`Computer: ${context.execution.label}. ${status}`}
+      aria-label={t("workspace:computerExecutionlabelStatus", {
+        executionLabel: context.execution.label,
+        status,
+      })}
     >
       {context.execution.label}
       {state === "open" ? null : ` · ${status}`}

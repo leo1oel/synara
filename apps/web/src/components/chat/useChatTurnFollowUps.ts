@@ -20,6 +20,8 @@ import { newCommandId, newMessageId, newThreadId, randomUUID } from "~/lib/utils
 import { readNativeApi } from "~/nativeApi";
 import { ProviderHandoffBackgroundTasksError } from "~/lib/threadHandoff";
 import { useComposerDraftStore } from "../../composerDraftStore";
+import { isRefusedSwarmText } from "../../composerSlashCommands";
+import { t } from "../../i18n";
 import { formatOutgoingComposerPrompt } from "../../lib/composerSend";
 import {
   appendLatticeHostContextToPrompt,
@@ -418,6 +420,10 @@ export function useChatTurnFollowUps({
       }
       if (isSendBusy || isConnecting || sendInFlightRef.current) {
         setThreadError(activeThread.id, "Wait for the current send to start before editing.");
+        return false;
+      }
+      if (isRefusedSwarmText(text)) {
+        setThreadError(activeThread.id, t("chat:notAvailable"));
         return false;
       }
 

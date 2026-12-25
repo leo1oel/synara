@@ -156,10 +156,12 @@ describe("resolveEmbeddedNewThreadModelSelection", () => {
         providerOrder: ["codex", "claudeAgent"],
         hiddenProviders: [],
       }),
-    ).toEqual({ provider: "claudeAgent", model: "claude-sonnet-5-5" });
+    ).toEqual({ provider: "claudeAgent", model: "claude-opus-5-6" });
   });
 
   it.each([
+    ["2.1.354", "claude-opus-5-6"],
+    ["2.1.353", "claude-sonnet-5-5"],
     ["2.1.284", "claude-sonnet-5-5"],
     ["2.1.283", "claude-sonnet-5"],
   ])("starts a first chat on Claude Code %s on %s", (version, model) => {

@@ -69,6 +69,7 @@ export function isSummarizableToolCallEntry(entry: WorkLogEntry): boolean {
     !entry.synaraThreadCreation &&
     !entry.automation &&
     !entry.connectorProposalId &&
+    !entry.swarmId &&
     !entry.subagentAction &&
     (entry.images?.length ?? 0) === 0 &&
     (entry.subagents?.length ?? 0) === 0

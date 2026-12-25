@@ -153,5 +153,7 @@
   "notchIsland_popOut": "弹出",
   "notchIsland_loadingChat": "正在加载聊天…",
   "notchIsland_send": "发送",
-  "notchIsland_stop": "停止"
+  "notchIsland_stop": "停止",
+  "speech": "语音",
+  "substitutions": "替换"
 }

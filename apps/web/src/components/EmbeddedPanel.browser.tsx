@@ -37,6 +37,20 @@ const WAIT = { timeout: 10_000, interval: 16 };
 
 vi.setConfig({ hookTimeout: 150_000 });
 
+const infinityMounts = vi.hoisted(() => vi.fn());
+vi.mock("./infinity/InfinityAnnouncement", () => ({
+  InfinityAnnouncement: () => {
+    infinityMounts("announcement");
+    return null;
+  },
+}));
+vi.mock("./infinity/InfinityChildPlacement", () => ({
+  InfinityChildPlacement: () => {
+    infinityMounts("child placement");
+    return null;
+  },
+}));
+
 beforeAll(() => startPanelServer("/_chat/$threadId", "/_chat/settings"));
 afterAll(stopPanelServer);
 beforeEach(() => resetEmbeddedPanel());
@@ -66,6 +80,24 @@ function sidebarTitle() {
 function settleScroll() {
   return new Promise((resolve) => setTimeout(resolve, 400));
 }
+
+it("mounts neither Infinity's announcement nor its child placement in the embedded panel", async () => {
+  panelServer.snapshot = buildSnapshot([
+    withSettledTurn(
+      thread(ALPHA_THREAD_ID, ALPHA_PROJECT_ID, "Tighten the experiments section"),
+      TURN_ID,
+      "Updated one file.",
+      ["main.tex"],
+    ),
+  ]);
+  const panel = await mountEmbeddedPanel(`/${ALPHA_THREAD_ID}`);
+  try {
+    await vi.waitFor(() => expect(fileRows(panel)).toHaveLength(1), WAIT);
+    expect(infinityMounts).not.toHaveBeenCalled();
+  } finally {
+    await panel.cleanup();
+  }
+});
 
 describe("changed files in the embedded panel", () => {
   const FILES = [

@@ -55,6 +55,7 @@ import {
   FolderOpenIcon,
   GiftIcon,
   InboxIcon,
+  InfinityIcon,
   KanbanIcon,
   TasksIcon,
   KeyboardIcon,
@@ -81,10 +82,6 @@ import {
 import { PinStatusIcon, pinActionLabel } from "~/lib/pin";
 import { useTasksNeedingAttentionCount, useTodoEventSubscription } from "./tasks/useTodos";
 import { THREAD_CONTEXT_MENU_ICONS } from "~/lib/contextMenuIcons";
-import {
-  getActiveComposerSendThreadIds,
-  subscribeComposerSends,
-} from "~/lib/composerSendOwnership";
 import { SidebarProjectList, type SortableProjectHandleProps } from "./SidebarProjectList";
 import {
   useCallback,
@@ -202,6 +199,7 @@ import {
   isSidebarThreadVisible,
 } from "../storeSelectors";
 import { derivePendingApprovals, derivePendingUserInputs } from "../session-logic";
+import { useThreadStatusResolver } from "../hooks/useThreadStatusResolver";
 import { useActivityThreads } from "../hooks/useActivityThreads";
 import { useCommittedPathname } from "../hooks/useCommittedPathname";
 import { countNeedsYouActions } from "./inbox/inbox.logic";
@@ -356,8 +354,9 @@ import { useMatesSidebarView } from "../mates/matesSidebarView";
 import { MatesSidebar } from "./mates/shell/MatesSidebar";
 import { matesNeedsYouCount } from "../mates/matesState.logic";
 import { useChatRecapsUnreadCount, useReadOpenChatRecap } from "../chatRecaps/useChatRecapsSidebar";
-import { GROUPS_ON, INBOX_ON, MATES_ON, isBetaFeatureOn } from "../betaFeatures";
+import { GROUPS_ON, INBOX_ON, INFINITY_ON, MATES_ON, isBetaFeatureOn } from "../betaFeatures";
 import { inboxChatOpens } from "../chatRecaps/chatRecapsStore";
+import { openThreadInInfinity, useInfinityStore } from "../infinityStore";
 import { sortEntriesByVersionDesc, type WhatsNewEntry } from "../whatsNew/logic";
 
 const LazyReleaseHistoryDialog = lazy(() => import("./ReleaseHistoryDialog"));
@@ -504,7 +503,6 @@ import {
   resolveThreadProjectLabel,
   resolveThreadRowAriaLabel,
   resolveThreadRowClassName,
-  resolveThreadStatusPill,
   resolveThreadStatusTrailingIndicator,
   type SidebarDerivedProjectData,
   type SidebarProjectEntry,
@@ -1489,11 +1487,6 @@ export default function Sidebar() {
   const openTerminalThreadPage = useTerminalStateStore((state) => state.openTerminalThreadPage);
   const clearProjectDraftThreads = useComposerDraftStore((store) => store.clearProjectDraftThreads);
   const draftThreadsByThreadId = useComposerDraftStore((store) => store.draftThreadsByThreadId);
-  const activeComposerSendThreadIds = useSyncExternalStore(
-    subscribeComposerSends,
-    getActiveComposerSendThreadIds,
-    getActiveComposerSendThreadIds,
-  );
   const temporaryThreadIds = useTemporaryThreadStore((store) => store.temporaryThreadIds);
   const persistedPinnedProjectIds = usePinnedProjectsStore((store) => store.pinnedProjectIds);
   const pinProjectLocally = usePinnedProjectsStore((store) => store.pinProject);
@@ -1526,6 +1519,7 @@ export default function Sidebar() {
   const isOnPullRequests = workspaceSurfacePath.startsWith("/pull-requests");
   const isOnCanvas =
     workspaceSurfacePath === "/canvas" || workspaceSurfacePath.startsWith("/canvas/");
+  const isOnInfinity = workspaceSurfacePath.startsWith("/infinity");
   const isOnInbox = workspaceSurfacePath.startsWith("/inbox");
   const isOnMates = workspaceSurfacePath.startsWith("/mates");
   const matesNeedsYou = useMatesStore((store) => matesNeedsYouCount(store.data));
@@ -1962,7 +1956,7 @@ export default function Sidebar() {
   const unreadChatRecaps = useChatRecapsUnreadCount();
   useReadOpenChatRecap(activeSidebarThreadId);
   const inboxBadge = useMemo(() => {
-    if (!inboxAvailable) return null;
+    if (!INBOX_ON) return null;
     const count = countNeedsYouActions(
       visibleNonGroupSidebarThreads,
       activeSidebarThreadId,
@@ -1987,7 +1981,6 @@ export default function Sidebar() {
   }, [
     activeSidebarThreadId,
     dismissedThreadStatusKeyByThreadId,
-    inboxAvailable,
     unreadChatRecaps,
     visibleNonGroupSidebarThreads,
     t,
@@ -2048,22 +2041,7 @@ export default function Sidebar() {
       }),
     [groupProjectIdSet, summariesByProjectId, coordinatorThreadIds, membersLoaded],
   );
-  const resolveThreadStatusForSidebar = useCallback(
-    (thread: SidebarThreadSummary) => {
-      const dismissedStatusKey = dismissedThreadStatusKeyByThreadId[thread.id];
-      return resolveThreadStatusPill({
-        thread: dismissedStatusKey === undefined ? thread : { ...thread, dismissedStatusKey },
-        hasPendingApprovals: thread.hasPendingApprovals,
-        hasPendingUserInput: thread.hasPendingUserInput,
-        isPreparingWorktree:
-          activeComposerSendThreadIds.has(thread.id) &&
-          thread.envMode === "worktree" &&
-          thread.latestTurn === null &&
-          thread.session === null,
-      });
-    },
-    [activeComposerSendThreadIds, dismissedThreadStatusKeyByThreadId],
-  );
+  const resolveThreadStatusForSidebar = useThreadStatusResolver(dismissedThreadStatusKeyByThreadId);
   const resolveActivityPriorityTierForSidebar = useCallback(
     (thread: SidebarThreadSummary) =>
       resolveActivityPriorityTier(resolveThreadStatusForSidebar(thread)),
@@ -3802,6 +3780,24 @@ export default function Sidebar() {
             ],
           )
         : [];
+      // One desktop is a plain row; several share a row whose submenu lists them.
+      // A side chat stays in its source chat's side panel: it never gets a pane of its own.
+      const infinityItems =
+        INFINITY_ON && !(threadSummary && isSidechatThread(threadSummary))
+          ? contextMenuGroup(
+              {
+                id: "infinity",
+                label: t("workspace:infinityOpenIn"),
+                icon: THREAD_CONTEXT_MENU_ICONS.infinity,
+              },
+              useInfinityStore.getState().desktops.map((desktop) => ({
+                id: `infinity:${desktop.id}`,
+                label: desktop.name,
+                standaloneLabel: t("workspace:infinityOpenIn"),
+                icon: THREAD_CONTEXT_MENU_ICONS.infinity,
+              })),
+            )
+          : [];
       const clicked = await api.contextMenu.show(
         [
           { id: "rename", label: "Rename thread" },
@@ -3889,6 +3885,7 @@ export default function Sidebar() {
                 },
               ]
             : []),
+          ...infinityItems,
           ...extraItems,
           ...hubItems,
           // Subagent threads archive and restore through their parent (thread.archive cascades); archiving one alone strands it with no restore row.
@@ -3942,6 +3939,11 @@ export default function Sidebar() {
       }
       if (clicked === "rename") {
         openRenameThreadDialog(threadId);
+        return;
+      }
+      if (INFINITY_ON && typeof clicked === "string" && clicked.startsWith("infinity:")) {
+        openThreadInInfinity(threadId, clicked.slice("infinity:".length));
+        await navigate({ to: "/infinity" });
         return;
       }
       if (clicked === "toggle-pin") {
@@ -4695,6 +4697,16 @@ export default function Sidebar() {
           void navigate({ to: "/canvas" });
         },
       },
+      // The rail leaves it out when gated off (see railAvailability below).
+      infinity: {
+        icon: InfinityIcon,
+        label: t("workspace:infinityTitle"),
+        active: isOnInfinity,
+        badge: null,
+        onClick: () => {
+          void navigate({ to: "/infinity" });
+        },
+      },
       inbox: {
         icon: InboxIcon,
         label: t("workspace:inbox"),
@@ -4748,6 +4760,7 @@ export default function Sidebar() {
       isOnAutomations,
       isOnCanvas,
       isOnInbox,
+      isOnInfinity,
       isOnKanban,
       isOnPullRequests,
       isOnTasks,
@@ -7926,6 +7939,7 @@ export default function Sidebar() {
     inboxAvailable,
     canvasAvailable: canvasAccess === "granted",
     matesAvailable: MATES_ON,
+    infinityAvailable: INFINITY_ON,
   };
   const railVisibleItemIds = buildRailItemOrder({
     order: railItemOrder,

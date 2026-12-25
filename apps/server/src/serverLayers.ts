@@ -4,6 +4,7 @@ import { ProjectionThreadMessageRepositoryLive } from "./persistence/Layers/Proj
 import { OrchestrationCommandReceiptRepositoryLive } from "./persistence/Layers/OrchestrationCommandReceipts";
 import { QueuedTurnPromotionRepositoryLive } from "./persistence/Layers/QueuedTurnPromotions";
 import { HubWorkRepositoryLive } from "./persistence/Layers/HubWorkRepository";
+import { SwarmRepositoryLive } from "./persistence/Layers/SwarmRepository";
 import { ManagedAttachmentRepositoryLive } from "./persistence/Layers/ManagedAttachments";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Layer } from "effect";
@@ -60,6 +61,7 @@ import { SessionCredentialServiceLive } from "./auth/Layers/SessionCredentialSer
 import { ProfileStatsQueryLive } from "./profileStats";
 import { RecapStatsQueryLive } from "./recapStats";
 import { UsageAnalyticsQueryLive } from "./usageAnalyticsStats";
+import { CanvasMediaQueryLive } from "./canvasMediaQuery";
 import { ThreadSearchQueryLive } from "./threadSearch";
 import { ProfileStatsArchiveLive } from "./profileStatsArchive";
 import { ServerEventLoopMonitorLive } from "./eventLoopMonitor";
@@ -153,6 +155,7 @@ export function makeServerRuntimeServicesLayer(
     RecapStatsQueryLive,
     UsageAnalyticsQueryLive,
     ThreadSearchQueryLive,
+    CanvasMediaQueryLive,
     OrchestrationLayerLive,
     RuntimeReceiptBusLive,
     UsageLimitRefusalFeedLive,
@@ -163,6 +166,7 @@ export function makeServerRuntimeServicesLayer(
     OrchestrationCommandReceiptRepositoryLive,
     QueuedTurnPromotionRepositoryLive,
     HubWorkRepositoryLive,
+    SwarmRepositoryLive,
     ProjectAgentRepositoryLive,
     MateRepositoryLive,
     ManagedAttachmentRepositoryLive,

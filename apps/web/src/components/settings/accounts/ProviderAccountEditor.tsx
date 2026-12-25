@@ -19,7 +19,7 @@ import { isSynaraEmbedMode } from "~/embedMode";
 import { useTranslation } from "~/i18n";
 import { Loader2Icon, PlayIcon, XIcon } from "~/lib/icons";
 import { providerAccountIdentityLabel } from "~/lib/providerInstancePresentation";
-import { providerAccountStatusSummary } from "~/lib/providerSetupStatus";
+import { canStartAccountSignIn, providerAccountStatusSummary } from "~/lib/providerSetupStatus";
 import { cn } from "~/lib/utils";
 import {
   SETTINGS_INSET_RADIUS_CLASS_NAME,
@@ -172,7 +172,7 @@ export function ProviderAccountEditor(props: {
             type="button"
             size="xs"
             variant="outline"
-            disabled={!account.enabled || liveStatus?.available === false || startingSignIn}
+            disabled={!canStartAccountSignIn(liveStatus, account.enabled) || startingSignIn}
             aria-label={t("settings:signInTo2", { value0: account.label })}
             onClick={() => void startSignIn(account)}
           >

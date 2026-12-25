@@ -2,6 +2,76 @@
 
 ## Unreleased
 
+## 2.7.0 — 2026-12-23
+
+**Run a swarm from one chat, switch between 17 interface languages and bring Priority chats onto your Infinity canvas. Synara 2.7.0 also brings images, PDFs and artifacts together in the Design library.** This Stable release covers [24 pull requests](https://github.com/Emanuele-web04/synara/compare/v2.6.0...v2.7.0).
+
+### Added
+
+- **Plan a swarm from one chat (Beta).** Type /swarm followed by an objective in a project chat. Try asking one team to update independent API routes and another to write tests. Choose providers you already use, review the proposed teams and select Approve to start. Each worker uses your connected account’s allowance. (#2805)
+- **Test a few tasks before starting the rest.** A plan can contain up to 100 tasks. For more than five tasks, three run first by default. A failed trial pauses the rest. Four workers run at once by default, with a ceiling of eight across swarms on the computer. The default usage cutoff stops new assignments to an account at 80%. (#2805)
+- **Review the workers that need you.** Open the swarm card to see who is waiting for input. Review takes you to the relevant chat. Stop interrupts active workers and cancels queued tasks while keeping finished work. Once the tasks settle, the original chat resumes with a summary. (#2805)
+- **Choose where workers make changes.** In Git projects, each worker gets a worktree based on the chat’s checkout. If the repository has a remote, Synara pushes each worker branch when it names it. Outside Git, workers share the project folder. Pick independent tasks to avoid overlapping edits. (#2805)
+- **Use Synara in 17 languages.** Open Settings → General → Interface language to switch immediately, including native menus. System follows your device. Choose English, Italian, Spanish, Latin American Spanish, French, German, Brazilian Portuguese, Polish, Russian, Ukrainian, Turkish, Swedish, Japanese, Korean, Simplified Chinese, Traditional Chinese or Thai. Missing translations fall back to English. (#2790)
+- **Find a PDF without remembering the chat.** Open Synara Design and filter by Artifacts, Images or PDFs. The library collects the latest artifact revisions and attachments from active chats. These files are available without Alto. Opening designs still requires Alto. (#2799)
+
+### Changed
+
+- **Bring Priority chats into Infinity.** While Infinity is open, a running chat, a request for input or an unread result can appear on the active desktop without taking focus. Chats already on another desktop stay there. Close a pane to set it aside until the chat runs again or returns to Priority. (#2807)
+- **Read status at a glance.** Blue borders show work in progress, indigo marks questions, amber marks approvals and green means a finished reply is unread. Desktop indicators help you find activity outside the current view. (#2788)
+- **Move a group or keep one column.** Choose Tidy up → Stacked to put new chats below the previous ones. Shift-click panes or Shift-drag to select several, then drag a header to move them together. Undo reverses the whole move. (#2795)
+- **Introduce two chats.** Choose Connect to… in a pane menu and pick a chat. Synara drafts a mention for you to edit and send. When connecting a local checkout with a worktree, start from the local chat. (#2795)
+- **Fold away long Environment lists.** Collapse Threads and Pull requests independently. Both headings keep their counts visible, and the Threads heading shows status dots even when the list is closed. (#2797)
+- **See which models account for your usage.** Public profiles list up to ten models with token share, turns and tokens. The ring counts all models used. Public pages also have canonical links and a dedicated sitemap so search engines can discover them. (#2793, #2794)
+
+### Fixed
+
+- **Keep reading while replies arrive.** Scrolling through long conversations is smoother while a reply streams. Images loading into the transcript cause fewer jumps, and the scrollbar and edge fades take less work to draw. (#2787)
+- **Navigate a busy canvas.** Infinity reduces redraws during pans, zooms and drags. You can drag a live pane by its header again, double-click its title to rename it and see the minimap update when panes change width. (#2795, #2796)
+- **Keep queued messages and images with the right chat.** Queued messages wait for an active send to start its turn instead of disappearing unsent. Switching threads now gives the composer a separate image queue. (#2798, #2796)
+- **Recover a Claude conversation.** If Claude refuses full access, switch to Ask for approval and resend in the same thread. An expired login now points you back to sign-in. On Windows, Synara also checks the native Claude installation in your profile’s .local/bin when the desktop search path is stale. (#2791, #2789, #2804)
+- **Retry Antigravity sign-in.** When the CLI is installed but signed out, retry from Accounts or the account editor. Antigravity and Oh My Pi logos stay visible in the picker, and the macOS notch shows the Antigravity icon and refreshes newly loaded icons. (#2803, #2809, #2796)
+- **Open more SSH configurations and Codex histories.** SSH now follows quoted Include paths containing spaces. Codex imports recognize conversation IDs even when the rollout filename uses different capitalization, including when tracing fork history. (#2801, #2780)
+- **Retry after a failed operation.** Computer control can be enabled again after a failed settings write. A late update check error no longer hides Install when an update has already downloaded. (#2798)
+- **Web builds and documentation.** Profiles and Marketing use Next.js 16.5.3. The Profiles Cloudflare adapter includes the preview settings needed by profile and sitemap requests. The integration list includes Oh My Pi, the development guide describes the current runner and the shortcut reference drops obsolete terminal splits (#2808, #2806, #2792, #2786, #2800).
+
+### Verification
+
+The [release workflow](https://github.com/Emanuele-web04/synara/actions/workflows/release.yml) records the checks and platform builds for the tag. Windows installers for this version are unsigned. macOS builds require signing and notarization.
+
+## 2.6.0 — 2026-12-21
+
+**Meet Synara Infinity (Beta). Put your chats on a zoomable canvas, see which agents need you and reply without losing sight of the rest. Synara 2.6.0 also adds Claude Opus 5.6, Sonnet 5.6 and a way to refresh models across accounts.** This Stable release covers [4 pull requests](https://github.com/Emanuele-web04/synara/compare/v2.5.0...v2.6.0).
+
+### Synara Infinity (Beta)
+
+- **Put your chats on one canvas.** Open Infinity from the navigation rail, or choose Open in Infinity from a chat menu. Put a plan, an implementation and a review side by side. Each pane opens the original conversation, so you can keep working from either view. ([#2781](https://github.com/Emanuele-web04/synara/pull/2781))
+- **Give each project its own desktop.** Add a desktop from the top bar and name it for a project or task. Dots show where agents are working or waiting for you. Layouts stay on this device. Closing a pane or deleting a desktop leaves the chats intact. ([#2781](https://github.com/Emanuele-web04/synara/pull/2781))
+- **Find the next chat that needs you.** Click a marker at the edge of the canvas to jump to a waiting chat. Press Command+Option+A on Mac or Ctrl+Alt+A elsewhere to visit the next one, starting on this desktop. Press / on the canvas to search across desktops. ([#2781](https://github.com/Emanuele-web04/synara/pull/2781))
+- **Reply without leaving the overview.** The floating dock names the chat that will receive your message. Send a reply there to bring that pane into view, or press Enter on the canvas to use its full composer. On an empty desktop, your first message starts a chat. ([#2781](https://github.com/Emanuele-web04/synara/pull/2781))
+- **Follow work an agent delegates.** When an agent opens a child thread, it appears beneath its parent with a line connecting the two. The parent shows how many children are still working. ([#2781](https://github.com/Emanuele-web04/synara/pull/2781))
+- **Keep the inspector open as you switch chats.** Open a diff, file, terminal or browser beside the canvas. The inspector follows your selection and stays at normal size while you zoom. Each desktop remembers whether you left it open. ([#2781](https://github.com/Emanuele-web04/synara/pull/2781))
+- **Move between the big picture and one reply.** Pinch or hold Command or Ctrl while scrolling to zoom from 10% to 200%. Shift+1 fits the whole desktop, Shift+2 fits the selected pane and Shift+0 restores actual size. Drag the minimap to travel across a large layout. ([#2781](https://github.com/Emanuele-web04/synara/pull/2781))
+- **Read a conversation in place.** Scroll over a live pane to read it. Below 60% zoom, only the selected chat scrolls. Infinity restores your place when you return to a desktop, even if earlier messages arrive later. Scroll yourself to take control. ([#2781](https://github.com/Emanuele-web04/synara/pull/2781))
+- **Focus on one pane at a time.** Press L for Centered mode and swipe sideways with two fingers to move between panes. Press F for full screen and Escape to return to the same view. On macOS, three-finger desktop switching depends on your trackpad settings. ([#2781](https://github.com/Emanuele-web04/synara/pull/2781))
+- **Arrange panes and undo layout changes.** Drag a header to move a pane. Drag its right edge to resize all panes, or double-click the handle to reset their width. Tidy up groups panes by status or recent activity. Undo and redo apply to layout changes in the current session. ([#2781](https://github.com/Emanuele-web04/synara/pull/2781))
+- **Keep larger desktops responsive.** Infinity displays up to four live chats at once. The selected pane loads first, followed by nearby chats. Other panes show previews. Zoom out further to see titles and simplified outlines. ([#2781](https://github.com/Emanuele-web04/synara/pull/2781))
+- **Take the three-step Infinity tour.** When Meet Synara Infinity appears after an update, choose Show me how. The tour highlights the rail button and ends with Open Infinity. New installations and phone-width windows skip the announcement. You can still open Infinity directly from the rail. ([#2784](https://github.com/Emanuele-web04/synara/pull/2784))
+
+### Claude models
+
+- **Choose Claude Opus and Sonnet 5.6.** New Claude chats default to the floating Opus alias, which follows the version your account reports. Opus 5.6 and Sonnet 5.6 are available in the picker with medium effort by default. You can still select 5.5 explicitly. ([#2782](https://github.com/Emanuele-web04/synara/pull/2782))
+- **Refresh every enabled Claude account.** Open Settings → Claude → Refresh models to check all enabled accounts without signing out. Synara can list new models between app updates. Auto permission mode still requires Claude Code to report the model for your account. ([#2783](https://github.com/Emanuele-web04/synara/pull/2783))
+- **Keep the last valid model list offline.** Synara checks its Claude catalog at startup and every six hours. If the download fails, it keeps the last valid copy. Catalog updates can add names and IDs, while existing models, aliases and defaults stay under app control. ([#2783](https://github.com/Emanuele-web04/synara/pull/2783))
+
+### Other improvements
+
+- **Recognize Mates across devices.** The Mates button now uses the same outline as the iOS app. The navigation rail still highlights it when selected. ([#2781](https://github.com/Emanuele-web04/synara/pull/2781))
+
+### Verification
+
+- [Release workflow](https://github.com/Emanuele-web04/synara/actions/workflows/release.yml) and [versioned downloads](https://github.com/Emanuele-web04/synara/releases/tag/v2.6.0). The Windows x64 installer for 2.6.0 is unsigned.
+
 ## 2.5.0 — 2026-12-21
 
 **Switch between long chats with less memory pressure, review edited files at a glance and pick up queued work after a reconnect. Agents using the same local MCP connector now share one server process.** This Stable release covers [14 pull requests](https://github.com/Emanuele-web04/synara/compare/v2.4.2...v2.5.0).
