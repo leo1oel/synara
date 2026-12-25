@@ -121,17 +121,21 @@ On another major version, the server's account and remote-connection tests fail,
 `Remote connections require the Node 24 server runtime.` and others on mocks that were never called.
 
 If your default Node is another version, you can run the suite on a temporary official copy,
-without changing that default (macOS and Linux):
+without changing that default (macOS and Linux). The command exits with the tests' status and
+removes the copy. Keep `version` in step with `.mise.toml`, and the temporary path free of spaces,
+because test fixtures use Node in `#!` lines.
 
 ```bash
-node_dir="$(mktemp -d)" # the path must have no spaces: test fixtures use Node in `#!` lines
-version=24.13.1         # keep in step with .mise.toml
-archive="node-v$version-$(uname -s | tr A-Z a-z)-$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/').tar.gz"
-curl -fsSLo "$node_dir/$archive" "https://nodejs.org/dist/v$version/$archive" &&
-  curl -fsSL "https://nodejs.org/dist/v$version/SHASUMS256.txt" | grep " $archive\$" | (cd "$node_dir" && shasum -a 256 -c) &&
-  tar -xzf "$node_dir/$archive" -C "$node_dir" --strip-components=1 &&
-  PATH="$node_dir/bin:$PATH" bun run test
-rm -rf "$node_dir"
+(
+  node_dir="$(mktemp -d)" || exit
+  trap 'rm -rf "$node_dir"' EXIT
+  version=24.13.1
+  archive="node-v$version-$(uname -s | tr A-Z a-z)-$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/').tar.gz"
+  curl -fsSLo "$node_dir/$archive" "https://nodejs.org/dist/v$version/$archive" &&
+    curl -fsSL "https://nodejs.org/dist/v$version/SHASUMS256.txt" | grep " $archive\$" | (cd "$node_dir" && shasum -a 256 -c) &&
+    tar -xzf "$node_dir/$archive" -C "$node_dir" --strip-components=1 &&
+    PATH="$node_dir/bin:$PATH" bun run test
+)
 ```
 
 For focused web tests, pass paths relative to `apps/web` through the dedicated root command:
