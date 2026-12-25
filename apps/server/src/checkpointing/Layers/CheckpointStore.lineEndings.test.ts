@@ -111,11 +111,11 @@ describe("line endings across an undo", () => {
 
   describe.each(["delete", "rename"] as const)("when the turn did a %s", (turn) => {
     it.each([
-      ["LF", lf, "true"],
-      ["LF", lf, "input"],
-      ["LF", lf, "false"],
-      ["CRLF", crlf, "false"],
-    ] as const)("brings a %s file back byte for byte, autocrlf=%s", async (_, eol, autocrlf) => {
+      ["LF", "true", lf],
+      ["LF", "input", lf],
+      ["LF", "false", lf],
+      ["CRLF", "false", crlf],
+    ] as const)("brings a %s file back byte for byte, autocrlf=%s", async (_, autocrlf, eol) => {
       const { text } = await undoTurn({ autocrlf, turn, before: eol(...BEFORE) });
       expect(text).toBe(eol(...BEFORE));
     });
