@@ -5,10 +5,7 @@ import type {
   GitHubProjectProvisionPhase,
   GitHubProjectProvisionProgressEvent,
 } from "@synara/contracts";
-import {
-  parseGitHubRepositoryInput,
-  parseGitHubRepositoryNameWithOwnerFromRemoteUrl,
-} from "@synara/shared/githubRepository";
+import { parseGitHubRepositoryInput } from "@synara/shared/githubRepository";
 import { normalizeProjectDirectoryName } from "@synara/shared/projectDirectoryName";
 import { Effect, FileSystem, Path, PlatformError, Schema, Semaphore } from "effect";
 
@@ -18,6 +15,7 @@ import {
   GitHubCliError,
   isNotAGitRepositoryResult,
 } from "../git/Errors";
+import { resolveGitHubRepositoryOfRemote } from "../git/githubRemote";
 import type { GitCoreShape } from "../git/Services/GitCore";
 import type { GitHubCliShape } from "../git/Services/GitHubCli";
 
@@ -305,15 +303,17 @@ export const makeGitHubProjectProvisioner = Effect.fn(function* (
     workspaceRoot: string,
     expectedRepository: string,
   ) {
-    const result = yield* git.execute({
-      operation: "verify GitHub project clone",
-      cwd: workspaceRoot,
-      args: ["remote", "get-url", "origin"],
-      allowNonZeroExit: true,
-      timeoutMs: 15_000,
-      maxOutputBytes: 64 * 1_024,
-      env: GIT_ENGLISH_MESSAGES_ENV,
-    });
+    const readOrigin = (args: ReadonlyArray<string>) =>
+      git.execute({
+        operation: "verify GitHub project clone",
+        cwd: workspaceRoot,
+        args,
+        allowNonZeroExit: true,
+        timeoutMs: 15_000,
+        maxOutputBytes: 64 * 1_024,
+        env: GIT_ENGLISH_MESSAGES_ENV,
+      });
+    const result = yield* readOrigin(["remote", "get-url", "origin"]);
     if (result.code !== 0) {
       const detail = `${result.stdout}\n${result.stderr}`.trim();
       const lower = detail.toLowerCase();
@@ -327,7 +327,12 @@ export const makeGitHubProjectProvisioner = Effect.fn(function* (
         detail: detail || `git exited with code ${result.code}.`,
       });
     }
-    const actualRepository = parseGitHubRepositoryNameWithOwnerFromRemoteUrl(result.stdout.trim());
+    const actualRepository = yield* resolveGitHubRepositoryOfRemote(
+      result.stdout,
+      readOrigin(["config", "--get-all", "remote.origin.url"]).pipe(
+        Effect.map((configured) => configured.stdout),
+      ),
+    );
     return actualRepository?.toLowerCase() === expectedRepository.toLowerCase();
   });
 

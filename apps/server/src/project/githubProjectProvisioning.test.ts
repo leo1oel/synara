@@ -1,10 +1,14 @@
+import { spawnSync } from "node:child_process";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { CommandId, ProjectId, type GitHubProjectProvisionInput } from "@synara/contracts";
-import { Deferred, Effect, Fiber, FileSystem, Path, PlatformError } from "effect";
-import { describe, expect, it } from "vitest";
+import { Deferred, Effect, Fiber, FileSystem, Layer, Path, PlatformError } from "effect";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { ServerConfig } from "../config";
 import { GitCommandError, GitHubCliError } from "../git/Errors";
-import type { GitCoreShape } from "../git/Services/GitCore";
+import { GitCoreLive } from "../git/Layers/GitCore";
+import { GitCore, type GitCoreShape } from "../git/Services/GitCore";
 import type { GitHubCliShape } from "../git/Services/GitHubCli";
 import {
   GitHubProjectProvisioningError,
@@ -38,7 +42,99 @@ function unavailableGitHubCli(): GitHubCliShape {
   } as unknown as GitHubCliShape;
 }
 
+const GitCoreTestLayer = Layer.mergeAll(
+  NodeServices.layer,
+  GitCoreLive.pipe(
+    Layer.provide(
+      ServerConfig.layerTest(process.cwd(), { prefix: "synara-provision-git-config-" }),
+    ),
+    Layer.provide(NodeServices.layer),
+  ),
+);
+
+function runGit(args: ReadonlyArray<string>) {
+  const result = spawnSync("git", args, { encoding: "utf8" });
+  if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
+}
+
+// Real git with `url.insteadOf` in a global config of its own, so no clone leaves the machine.
+function provisionWithRewrittenOrigin(input: {
+  readonly existingOrigin: string | null;
+  readonly rewrittenTo: "mirror" | "https://github.com/openai/other.git";
+}) {
+  return Effect.runPromise(
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fileSystem.makeTempDirectoryScoped({ prefix: "synara-provision-" });
+      const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "synara-provision-git-" });
+      const mirror = path.join(home, "openai", "codex.git");
+      runGit(["init", "--quiet", "--bare", mirror]);
+      const target = input.rewrittenTo === "mirror" ? mirror : input.rewrittenTo;
+      const globalConfig = path.join(home, "gitconfig");
+      // The whole URL, to outrank any `https://github.com/` rewrite the machine already has.
+      runGit([
+        "config",
+        "--file",
+        globalConfig,
+        `url.${target}.insteadOf`,
+        "https://github.com/openai/codex.git",
+      ]);
+      vi.stubEnv("GIT_CONFIG_GLOBAL", globalConfig);
+      if (input.existingOrigin) {
+        const checkout = path.join(parent, "codex");
+        runGit(["init", "--quiet", checkout]);
+        runGit(["-C", checkout, "remote", "add", "origin", input.existingOrigin]);
+      }
+      const provisioner = yield* makeGitHubProjectProvisioner({
+        homeDir: parent,
+        fileSystem,
+        path,
+        git: yield* GitCore,
+        github: unavailableGitHubCli(),
+      });
+      return yield* provisioner
+        .provisionCheckout(makeInput(parent), { publish: () => Effect.void })
+        .pipe(
+          Effect.map((result) => result.checkout),
+          Effect.catch((error) => Effect.succeed(error.code)),
+        );
+    }).pipe(Effect.scoped, Effect.provide(GitCoreTestLayer)),
+  );
+}
+
 describe("GitHub project provisioning", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([
+    {
+      name: "reuses a clone whose origin is rewritten to a mirror",
+      existingOrigin: "https://github.com/openai/codex.git",
+      rewrittenTo: "mirror" as const,
+      expected: "reused",
+    },
+    {
+      name: "accepts a new clone fetched through a mirror",
+      existingOrigin: null,
+      rewrittenTo: "mirror" as const,
+      expected: "created",
+    },
+    {
+      name: "refuses a clone of another repository behind the same git setting",
+      existingOrigin: "https://github.com/openai/other.git",
+      rewrittenTo: "mirror" as const,
+      expected: "DESTINATION_CONFLICT",
+    },
+    {
+      name: "refuses an origin that insteadOf redirects to another GitHub repository",
+      existingOrigin: "https://github.com/openai/codex.git",
+      rewrittenTo: "https://github.com/openai/other.git" as const,
+      expected: "DESTINATION_CONFLICT",
+    },
+  ])("$name", async ({ expected, ...input }) => {
+    await expect(provisionWithRewrittenOrigin(input)).resolves.toBe(expected);
+  });
+
   it("uses authenticated GitHub CLI cloning without forcing SSH or HTTPS", async () => {
     const result = await Effect.runPromise(
       Effect.gen(function* () {
@@ -154,14 +250,11 @@ describe("GitHub project provisioning", () => {
         yield* fileSystem.makeDirectory(path.join(parent, "codex"));
         const calls: string[] = [];
         const git = {
-          execute: (input: Parameters<GitCoreShape["execute"]>[0]) => {
-            calls.push(input.operation);
-            return Effect.succeed({
-              code: 0,
-              stdout: "git@github.com:openai/codex.git\n",
-              stderr: "",
-            });
-          },
+          execute: (input: Parameters<GitCoreShape["execute"]>[0]) =>
+            Effect.sync(() => {
+              calls.push(input.operation);
+              return { code: 0, stdout: "git@github.com:openai/codex.git\n", stderr: "" };
+            }),
         } as unknown as GitCoreShape;
         const provisioner = yield* makeGitHubProjectProvisioner({
           homeDir: parent,

@@ -31,7 +31,6 @@ import {
   type GitRecentCommit,
 } from "@synara/contracts";
 import { isTemporaryWorktreeBranch } from "@synara/shared/git";
-import { parseGitHubRepositoryNameWithOwnerFromRemoteUrl } from "@synara/shared/githubRepository";
 import { isWorkspaceRelativePathSafe } from "@synara/shared/path";
 import { decodeJsonResult } from "@synara/shared/schemaJson";
 
@@ -42,6 +41,7 @@ import {
   isMissingGitCwdError,
   isNotAGitRepositoryResult,
 } from "../Errors.ts";
+import { resolveGitHubRepositoryOfRemote } from "../githubRemote.ts";
 import { parseGitBlamePorcelain } from "../gitBlameParsing.ts";
 import {
   excludeLiteralPathspec,
@@ -4680,17 +4680,15 @@ export const makeGitCore = (options?: {
             input.cwd,
             ["remote", "get-url", remoteName],
           );
-          // `get-url` applies url.insteadOf, which may expand an alias into GitHub or hide GitHub behind a mirror, where only the configured URL names the repository.
-          const actualRepositoryNameWithOwner =
-            parseGitHubRepositoryNameWithOwnerFromRemoteUrl(remoteUrl) ??
-            parseGitHubRepositoryNameWithOwnerFromRemoteUrl(
-              (yield* runGitStdout(
-                "GitCore.fetchPullRequestCommit.configuredUrl",
-                input.cwd,
-                ["config", "--get-all", `remote.${remoteName}.url`],
-                true,
-              )).split("\n")[0],
-            );
+          const actualRepositoryNameWithOwner = yield* resolveGitHubRepositoryOfRemote(
+            remoteUrl,
+            runGitStdout(
+              "GitCore.fetchPullRequestCommit.configuredUrl",
+              input.cwd,
+              ["config", "--get-all", `remote.${remoteName}.url`],
+              true,
+            ),
+          );
           if (
             actualRepositoryNameWithOwner?.toLowerCase() !==
             input.expectedRepositoryNameWithOwner.toLowerCase()
