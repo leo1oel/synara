@@ -5493,7 +5493,8 @@ const make = Effect.gen(function* () {
       expectedSession: session,
       session: {
         ...session,
-        status: live ? "ready" : "stopped",
+        // Even with no runtime: browser queues hold a stopped chat's messages back.
+        status: "ready",
         activeTurnId: null,
         lastError: null,
         updatedAt: settledAt,

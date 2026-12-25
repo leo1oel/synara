@@ -119,6 +119,57 @@ describe("ProviderCommandReactor queued follow-ups", () => {
     },
   );
 
+  it("sends a follow-up after refusing a saved /swarm with no running provider", async () => {
+    const harness = await createHarness();
+    const threadId = ThreadId.makeUnsafe("thread-1");
+    await seedQueuedTurnBehindLiveTurn(harness, {
+      liveTurnId: asTurnId("live"),
+      messageId: asMessageId("saved-swarm"),
+      text: "/swarm ship it",
+    });
+    vi.stubEnv("AGENT_HOST_PROFILE", "lattice");
+    // A restart leaves the chat stopped with no provider behind it.
+    await setHarnessSession(harness, {
+      commandId: "cmd-stopped-by-restart",
+      status: "stopped",
+      at: new Date().toISOString(),
+    });
+    await Effect.runPromise(harness.stopSession({ threadId }));
+    const restarted = await harness.restartReactor();
+    await restarted.start();
+    await waitFor(async () =>
+      (await readHarnessThread(harness))!.activities.some(
+        ({ kind }) => kind === "provider.turn.start.failed",
+      ),
+    );
+    await Effect.runPromise(restarted.reactor.drain);
+    // Any status that reads as closed in the browser keeps its queued follow-ups waiting.
+    expect((await readHarnessThread(harness))!.session?.status).toBe("ready");
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.makeUnsafe("cmd-ordinary"),
+        threadId,
+        message: {
+          messageId: asMessageId("ordinary"),
+          role: "user",
+          text: "ordinary follow-up",
+          attachments: [],
+        },
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        createdAt: new Date().toISOString(),
+      }),
+    );
+    await waitFor(() => harness.sendTurn.mock.calls.length > 0);
+    await Effect.runPromise(restarted.reactor.drain);
+
+    expect(harness.sendTurn.mock.calls.map(([input]) => input.input)).toEqual([
+      "ordinary follow-up",
+    ]);
+  });
+
   it.each(cases)(
     "starts each queued message at most once and in order with %s",
     async (_label, { steps, writeFails }) => {
