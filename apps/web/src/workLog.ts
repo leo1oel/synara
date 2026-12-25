@@ -50,6 +50,7 @@ import {
 } from "@synara/shared/toolOutputSummary";
 import { pluralize, stripTerminalControlSequences } from "@synara/shared/text";
 import { suppressCoordinatorCheckinMessages } from "@synara/shared/coordinatorCheckin";
+import { SWARMS_UNAVAILABLE_MESSAGE } from "@synara/shared/swarmCommand";
 import {
   MATE_REPORT_ACTIVITY_KIND,
   MATE_REPORT_MESSAGE_PREFIX,
@@ -2280,7 +2281,12 @@ function toDerivedWorkLogEntry(activity: OrchestrationThreadActivity): DerivedWo
   };
   const itemType = extractWorkLogItemType(payload);
   const requestKind = extractWorkLogRequestKind(payload);
-  if (payload && typeof payload.detail === "string" && payload.detail.length > 0) {
+  if (
+    activity.kind === "provider.turn.start.failed" &&
+    payload?.detail === SWARMS_UNAVAILABLE_MESSAGE
+  ) {
+    entry.labelTranslation = { message: "chat:notAvailable" };
+  } else if (payload && typeof payload.detail === "string" && payload.detail.length > 0) {
     const detail = stripTrailingExitCode(stripTerminalControlSequences(payload.detail)).output;
     if (detail) {
       entry.detail = detail;

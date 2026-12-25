@@ -1,5 +1,5 @@
 import type { ProviderRuntimeEvent } from "@synara/contracts";
-import { ThreadId } from "@synara/contracts";
+import { CommandId, ThreadId } from "@synara/contracts";
 import { Deferred, Effect } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -51,36 +51,62 @@ describe("ProviderCommandReactor queued follow-ups", () => {
     vi.unstubAllEnvs();
   });
 
-  it("refuses a saved /swarm once this host turns Swarm off and starts what follows", async () => {
-    const harness = await createHarness();
-    const liveTurnId = asTurnId("live");
-    for (const [messageId, text] of [
-      ["saved-swarm", "/swarm ship it"],
-      ["ordinary", "ordinary follow-up"],
-    ] as const) {
-      await seedQueuedTurnBehindLiveTurn(harness, {
-        liveTurnId,
-        messageId: asMessageId(messageId),
-        text,
-      });
-    }
-    vi.stubEnv("AGENT_HOST_PROFILE", "lattice");
+  it.each(["already queued behind it", "sent after the refusal"] as const)(
+    "refuses a saved /swarm once this host turns Swarm off and starts a follow-up %s",
+    async (followUp) => {
+      const harness = await createHarness();
+      const threadId = ThreadId.makeUnsafe("thread-1");
+      const liveTurnId = asTurnId("live");
+      const seed = (messageId: string, text: string) =>
+        seedQueuedTurnBehindLiveTurn(harness, {
+          liveTurnId,
+          messageId: asMessageId(messageId),
+          text,
+        });
+      await seed("saved-swarm", "/swarm ship it");
+      if (followUp === "already queued behind it") await seed("ordinary", "ordinary follow-up");
+      vi.stubEnv("AGENT_HOST_PROFILE", "lattice");
 
-    await settleLiveTurn(harness, { turnId: liveTurnId, eventId: "live-terminal" });
-    await waitFor(() => harness.sendTurn.mock.calls.length > 0);
-    await harness.drain();
+      await settleLiveTurn(harness, { turnId: liveTurnId, eventId: "live-terminal" });
+      const refusals = async () =>
+        (await readHarnessThread(harness))!.activities.filter(
+          ({ kind }) => kind === "provider.turn.start.failed",
+        );
+      await waitFor(async () => (await refusals()).length === 1);
+      await harness.drain();
+      if (followUp === "sent after the refusal") {
+        expect((await readHarnessThread(harness))!.session?.status).toBe("ready");
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.makeUnsafe("cmd-ordinary"),
+            threadId,
+            message: {
+              messageId: asMessageId("ordinary"),
+              role: "user",
+              text: "ordinary follow-up",
+              attachments: [],
+            },
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            createdAt: new Date().toISOString(),
+          }),
+        );
+      }
+      await waitFor(() => harness.sendTurn.mock.calls.length > 0);
+      await harness.drain();
 
-    expect(harness.sendTurn.mock.calls.map(([input]) => input.input)).toEqual([
-      "ordinary follow-up",
-    ]);
-    const thread = (await readHarnessThread(harness))!;
-    expect(thread.messages.map((message) => message.text)).toContain("/swarm ship it");
-    expect(
-      thread.activities.filter(({ kind }) => kind === "provider.turn.start.failed"),
-    ).toMatchObject([
-      { payload: { messageId: "saved-swarm", detail: "Swarms are unavailable on this host." } },
-    ]);
-  });
+      expect(harness.sendTurn.mock.calls.map(([input]) => input.input)).toEqual([
+        "ordinary follow-up",
+      ]);
+      expect((await readHarnessThread(harness))!.messages.map((message) => message.text)).toContain(
+        "/swarm ship it",
+      );
+      expect(await refusals()).toMatchObject([
+        { payload: { messageId: "saved-swarm", detail: "Swarms are unavailable on this host." } },
+      ]);
+    },
+  );
 
   it.each(cases)(
     "starts each queued message at most once and in order with %s",

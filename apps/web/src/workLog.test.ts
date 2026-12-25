@@ -8192,3 +8192,33 @@ describe("Codex Code Mode unavailable warning", () => {
     expect(entry?.fullNotice).toBeUndefined();
   });
 });
+
+describe("a refused saved /swarm row", () => {
+  const failure = (detail: string) =>
+    makeActivity({
+      id: detail,
+      kind: "provider.turn.start.failed",
+      summary: "Provider turn start failed",
+      tone: "error",
+      payload: { detail, messageId: "message-1" },
+    });
+
+  it("is shown in Chinese while other start failures keep their wording", () => {
+    try {
+      setLanguagePreference("zh-CN");
+      const [refused] = deriveWorkLogEntries(
+        [failure("Swarms are unavailable on this host.")],
+        undefined,
+      );
+      const [other] = deriveWorkLogEntries([failure("Provider refused the turn.")], undefined);
+      expect(refused?.label).toBe("不可用");
+      expect(refused?.detail).toBeUndefined();
+      expect(other).toMatchObject({
+        label: "Provider turn start failed",
+        detail: "Provider refused the turn.",
+      });
+    } finally {
+      setLanguagePreference("en");
+    }
+  });
+});

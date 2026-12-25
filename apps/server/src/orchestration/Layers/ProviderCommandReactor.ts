@@ -1980,6 +1980,19 @@ const make = Effect.gen(function* () {
         ),
       );
 
+  const appendSwarmRefusal = (input: {
+    readonly threadId: ThreadId;
+    readonly messageId: MessageId;
+    readonly turnId: TurnId | null;
+    readonly createdAt: string;
+  }) =>
+    appendProviderFailureActivity({
+      ...input,
+      kind: "provider.turn.start.failed",
+      summary: "Provider turn start failed",
+      detail: SWARMS_UNAVAILABLE_MESSAGE,
+    });
+
   const rejectUnrecordedStop = (
     cause: Cause.Cause<ProviderServiceError>,
     activity: Parameters<typeof appendProviderFailureActivity>[0],
@@ -5465,6 +5478,30 @@ const make = Effect.gen(function* () {
       .pipe(Effect.catchTag("OrchestrationCommandInvariantError", () => Effect.void));
   });
 
+  // The projection marks a chat starting as soon as a start is requested; a refused start has no provider event to end that.
+  const settleRefusedTurnStart = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    requestedAt: string,
+  ) {
+    const session = (yield* resolveThreadShell(threadId))?.session;
+    if (session?.status !== "starting" || session.updatedAt !== requestedAt) return;
+    const live = yield* resolveLiveProviderSession(threadId);
+    if (live?.status === "running") return;
+    const settledAt = new Date().toISOString();
+    yield* setThreadSession({
+      threadId,
+      expectedSession: session,
+      session: {
+        ...session,
+        status: live ? "ready" : "stopped",
+        activeTurnId: null,
+        lastError: null,
+        updatedAt: settledAt,
+      },
+      createdAt: settledAt,
+    });
+  });
+
   const processTurnStartRequestedWithoutLease = Effect.fnUntraced(function* (
     event: Extract<ProviderIntentEvent, { type: "thread.turn-start-requested" }>,
     acceptedCacheReview?: PendingClaudeCacheReview,
@@ -5582,15 +5619,20 @@ const make = Effect.gen(function* () {
         !isServerSwarmsEnabled() &&
         invokesSwarmCommand(message.text)
       ) {
-        yield* appendProviderFailureActivity({
+        yield* appendSwarmRefusal({
           threadId: event.payload.threadId,
-          kind: "provider.turn.start.failed",
-          summary: "Provider turn start failed",
-          detail: SWARMS_UNAVAILABLE_MESSAGE,
-          turnId: null,
           messageId: message.id,
+          turnId: null,
           createdAt: event.payload.createdAt,
         });
+        yield* settleRefusedTurnStart(event.payload.threadId, event.payload.createdAt);
+        if (acceptedCacheReview) {
+          yield* setClaudeCacheReview(event.payload.threadId, null, acceptedCacheReview.reviewId);
+        }
+        // Follow-ups queued behind this start get no terminal event to release them.
+        if (!isPendingQueuedDispatch) {
+          yield* drainQueuedTurnsForSession(event.payload.threadId);
+        }
         return;
       }
 
@@ -7239,6 +7281,20 @@ const make = Effect.gen(function* () {
       return;
     }
     const createdAt = event.payload.createdAt;
+    // A continuation recorded at quit reaches the provider without passing the decider's text check.
+    if (
+      event.payload.resumePrompt !== undefined &&
+      !isServerSwarmsEnabled() &&
+      invokesSwarmCommand(event.payload.resumePrompt)
+    ) {
+      yield* appendSwarmRefusal({
+        threadId,
+        messageId,
+        turnId: event.payload.sourceTurnId ?? null,
+        createdAt,
+      });
+      return;
+    }
     const providerName = thread.session?.providerName ?? thread.modelSelection.provider;
     const turnStartSession = deriveTurnStartSession({
       threadId,
