@@ -75,12 +75,12 @@ function harness(overrides: Partial<LatticeComposerPromptOptions> = {}) {
   };
 }
 
-describe("respondToLatticeComposerPrompt in the active chat", () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-    resetComposerDraftStore();
-  });
+afterEach(() => {
+  vi.restoreAllMocks();
+  resetComposerDraftStore();
+});
 
+describe("respondToLatticeComposerPrompt in the active chat", () => {
   it("drafts into an empty composer and focuses it without sending", async () => {
     const h = harness();
     await expect(
