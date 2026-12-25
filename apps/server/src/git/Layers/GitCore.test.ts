@@ -2966,6 +2966,9 @@ it.layer(TestLayer)("git integration", (it) => {
 
     it.effect("rejects a pull-request URL for a repository other than the fetch remote", () =>
       Effect.gen(function* () {
+        // An inherited url.insteadOf would rewrite the GitHub remote this compares.
+        vi.stubEnv("GIT_CONFIG_PARAMETERS", undefined);
+        yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
         const tmp = yield* makeTmpDir();
         yield* initRepoWithCommit(tmp);
         yield* git(tmp, ["remote", "add", "origin", "https://github.com/acme/current.git"]);

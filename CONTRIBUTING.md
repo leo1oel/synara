@@ -116,6 +116,10 @@ Run the full workspace test suite from the repository root with:
 bun run test
 ```
 
+Run it with the Node version pinned in [.mise.toml](.mise.toml).
+On another major version, the server's account and remote-connection tests fail, some with
+`Remote connections require the Node 24 server runtime.` and others on mocks that were never called.
+
 For focused web tests, pass paths relative to `apps/web` through the dedicated root command:
 
 ```bash
