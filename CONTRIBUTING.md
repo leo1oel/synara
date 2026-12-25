@@ -120,6 +120,20 @@ Run it with the Node version pinned in [.mise.toml](.mise.toml).
 On another major version, the server's account and remote-connection tests fail, some with
 `Remote connections require the Node 24 server runtime.` and others on mocks that were never called.
 
+If your default Node is another version, you can run the suite on a temporary official copy,
+without changing that default (macOS and Linux):
+
+```bash
+node_dir="$(mktemp -d)" # the path must have no spaces: test fixtures use Node in `#!` lines
+version=24.13.1         # keep in step with .mise.toml
+archive="node-v$version-$(uname -s | tr A-Z a-z)-$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/').tar.gz"
+curl -fsSLo "$node_dir/$archive" "https://nodejs.org/dist/v$version/$archive" &&
+  curl -fsSL "https://nodejs.org/dist/v$version/SHASUMS256.txt" | grep " $archive\$" | (cd "$node_dir" && shasum -a 256 -c) &&
+  tar -xzf "$node_dir/$archive" -C "$node_dir" --strip-components=1 &&
+  PATH="$node_dir/bin:$PATH" bun run test
+rm -rf "$node_dir"
+```
+
 For focused web tests, pass paths relative to `apps/web` through the dedicated root command:
 
 ```bash
