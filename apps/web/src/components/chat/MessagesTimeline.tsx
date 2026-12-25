@@ -200,6 +200,9 @@ import {
   getChatTranscriptTextStyle,
   getChatTranscriptUserMessageLineHeightPx,
   getChatTranscriptUserMessageTextStyle,
+  getLatticeReplyTextStyle,
+  getLatticeToolSummaryTextStyle,
+  LATTICE_REPLY_CLASS_NAME,
   USER_MESSAGE_BUBBLE_BACKGROUND_CLASS_NAME,
   USER_MESSAGE_BUBBLE_MULTILINE_RADIUS_CLASS_NAME,
   USER_MESSAGE_BUBBLE_RADIUS_CLASS_NAME,
@@ -217,6 +220,7 @@ import {
   DISCLOSURE_TRANSITION_MS,
   disclosureContentClassName,
 } from "~/lib/disclosureMotion";
+import { isSynaraEmbedMode } from "../../embedMode";
 import { getAppTypographyScale } from "../../lib/appTypography";
 import { splitCodexFollowUps } from "../../lib/codexFollowUps";
 import { CodexFollowUpChips } from "./CodexFollowUpChips";
@@ -705,6 +709,24 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const chatTypographyStyle = useMemo(
     () => getChatTranscriptTextStyle(normalizedChatFontSizePx),
     [normalizedChatFontSizePx],
+  );
+  const latticeEmbed = isSynaraEmbedMode();
+  const assistantReplyTextProps = useMemo(
+    () =>
+      latticeEmbed
+        ? {
+            className: LATTICE_REPLY_CLASS_NAME,
+            style: getLatticeReplyTextStyle(normalizedChatFontSizePx),
+          }
+        : { style: chatTypographyStyle },
+    [latticeEmbed, normalizedChatFontSizePx, chatTypographyStyle],
+  );
+  const toolSummaryTextStyle = useMemo(
+    () =>
+      latticeEmbed
+        ? getLatticeToolSummaryTextStyle(normalizedChatFontSizePx)
+        : { fontSize: `${normalizedChatFontSizePx}px` },
+    [latticeEmbed, normalizedChatFontSizePx],
   );
   const userMessageTypographyStyle = useMemo(
     () => getChatTranscriptUserMessageTextStyle(normalizedChatFontSizePx),
@@ -1603,7 +1625,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
           summary={line.summary}
           open={toolGroupSummaryOverrides[summaryOverrideKey] ?? false}
           onToggle={(open) => setToolGroupSummaryOpen(summaryOverrideKey, open)}
-          fontSizePx={normalizedChatFontSizePx}
+          textStyle={toolSummaryTextStyle}
           renderChildren={() => (
             <div className={WORK_ROW_DISCLOSED_CLASS_NAME}>
               {line.entries.map((entry) =>
@@ -1719,7 +1741,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
             summary={line.summary}
             open={toolGroupSummaryOverrides[summaryKey] ?? false}
             onToggle={(open) => setToolGroupSummaryOpen(summaryKey, open)}
-            fontSizePx={normalizedChatFontSizePx}
+            textStyle={toolSummaryTextStyle}
             renderChildren={() => (
               <div className={WORK_ROW_DISCLOSED_CLASS_NAME}>
                 {line.entries.map((entry) => options.renderEntry(entry, true))}
@@ -1995,7 +2017,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                   previewVideoLinks
                   directionMode="auto-blocks"
                   isStreaming={false}
-                  style={chatTypographyStyle}
+                  {...assistantReplyTextProps}
                   shareParse
                   onImageExpand={onImageExpand}
                   {...threadFindMarkdownProps(findHighlight, row.message.id, row.segmentIndex)}
@@ -2550,7 +2572,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                         directionMode="auto-blocks"
                         isStreaming={Boolean(row.message.streaming)}
                         shareParse
-                        style={chatTypographyStyle}
+                        {...assistantReplyTextProps}
                         onImageExpand={onImageExpand}
                         knownAbsoluteFilePaths={knownAbsoluteFilePaths}
                         {...(conversationOnly && onOpenThread ? { onOpenThread } : {})}

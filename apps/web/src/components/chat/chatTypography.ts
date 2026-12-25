@@ -1,5 +1,9 @@
 import type { CSSProperties } from "react";
-import { DEFAULT_CHAT_FONT_SIZE_PX, normalizeChatFontSizePx } from "../../appSettings";
+import {
+  DEFAULT_CHAT_FONT_SIZE_PX,
+  MIN_CHAT_FONT_SIZE_PX,
+  normalizeChatFontSizePx,
+} from "../../appSettings";
 
 export const WORK_ROW_STACK_CLASS_NAME = "flex flex-col gap-3.5";
 export const WORK_ROW_DISCLOSED_CLASS_NAME = "work-row-branches flex flex-col gap-3.5 pt-3.5";
@@ -91,6 +95,28 @@ export function getChatTranscriptUserMessageTextStyle(
     normalizedChatFontSizePx,
     getChatTranscriptUserMessageLineHeightPx(normalizedChatFontSizePx),
   );
+}
+
+export const LATTICE_REPLY_CLASS_NAME = "chat-markdown--lattice-reply";
+
+// Lattice's panel sets replies one step above its tool log: 14/24 and 12/18 at the 13px setting.
+export function getLatticeReplyTextStyle(
+  chatFontSizePx = DEFAULT_CHAT_FONT_SIZE_PX,
+): CSSProperties {
+  const base = normalizeChatFontSizePx(chatFontSizePx);
+  return {
+    ...buildChatTextStyle(base + 1, (base * 24) / 13),
+    // Read by index.css so code blocks and tables keep the transcript's own size.
+    "--chat-block-font-size": `${base}px`,
+    "--chat-block-line-height": `${getChatTranscriptLineHeightPx(base)}px`,
+  } as CSSProperties;
+}
+
+export function getLatticeToolSummaryTextStyle(
+  chatFontSizePx = DEFAULT_CHAT_FONT_SIZE_PX,
+): CSSProperties {
+  const base = normalizeChatFontSizePx(chatFontSizePx);
+  return buildChatTextStyle(Math.max(MIN_CHAT_FONT_SIZE_PX, base - 1), (base * 18) / 13);
 }
 
 export function getChatMessageFooterTextStyle(
