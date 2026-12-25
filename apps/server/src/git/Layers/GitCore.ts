@@ -4680,8 +4680,17 @@ export const makeGitCore = (options?: {
             input.cwd,
             ["remote", "get-url", remoteName],
           );
+          // `get-url` applies url.insteadOf, which may expand an alias into GitHub or hide GitHub behind a mirror, where only the configured URL names the repository.
           const actualRepositoryNameWithOwner =
-            parseGitHubRepositoryNameWithOwnerFromRemoteUrl(remoteUrl);
+            parseGitHubRepositoryNameWithOwnerFromRemoteUrl(remoteUrl) ??
+            parseGitHubRepositoryNameWithOwnerFromRemoteUrl(
+              (yield* runGitStdout(
+                "GitCore.fetchPullRequestCommit.configuredUrl",
+                input.cwd,
+                ["config", "--get-all", `remote.${remoteName}.url`],
+                true,
+              )).split("\n")[0],
+            );
           if (
             actualRepositoryNameWithOwner?.toLowerCase() !==
             input.expectedRepositoryNameWithOwner.toLowerCase()

@@ -2964,29 +2964,66 @@ it.layer(TestLayer)("git integration", (it) => {
         }),
     );
 
-    it.effect("rejects a pull-request URL for a repository other than the fetch remote", () =>
+    // Whole-URL rewrites outrank any `https://github.com/` rewrite in the developer's own git config.
+    const originalUrl = "https://github.com/acme/current.git";
+    const remoteSetups = [
+      { name: "configured as-is", url: originalUrl, rewrite: null },
+      { name: "rewritten to a mirror", url: originalUrl, rewrite: originalUrl },
+      { name: "written as an insteadOf alias", url: "gh:acme/current.git", rewrite: null },
+    ];
+
+    for (const { name, url, rewrite } of remoteSetups) {
+      it.effect(`matches the pull-request URL against a remote ${name}`, () =>
+        Effect.gen(function* () {
+          const tmp = yield* makeTmpDir();
+          const mirror = yield* makeTmpDir("git-mirror-");
+          const bare = path.join(mirror, "acme", "current.git");
+          yield* git(mirror, ["init", "--bare", bare]);
+          yield* initRepoWithCommit(tmp);
+          const head = yield* git(tmp, ["rev-parse", "HEAD"]);
+          yield* git(tmp, ["push", bare, "HEAD:refs/pull/42/head"]);
+          yield* git(tmp, ["remote", "add", "origin", url]);
+          if (rewrite) yield* git(tmp, ["config", `url.${bare}.insteadOf`, rewrite]);
+          if (url.startsWith("gh:")) {
+            yield* git(tmp, ["config", "url.https://github.com/.insteadOf", "gh:"]);
+          }
+          const core = yield* GitCore;
+          const fetchFrom = (expectedRepositoryNameWithOwner: string) =>
+            core.fetchPullRequestCommit({
+              cwd: tmp,
+              prNumber: 42,
+              expectedRepositoryNameWithOwner,
+            });
+
+          // The alias case only checks identity; fetching it would leave the machine.
+          if (rewrite) expect(yield* fetchFrom("acme/current")).toBe(head);
+          const refused = yield* fetchFrom("acme/other").pipe(Effect.flip);
+
+          expect(refused.message).toContain(
+            "Pull request URL targets acme/other, but remote origin targets acme/current.",
+          );
+        }),
+      );
+    }
+
+    it.effect("refuses a remote that insteadOf redirects to another GitHub repository", () =>
       Effect.gen(function* () {
-        // An inherited url.insteadOf would rewrite the GitHub remote this compares.
-        vi.stubEnv("GIT_CONFIG_PARAMETERS", undefined);
-        yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
         const tmp = yield* makeTmpDir();
         yield* initRepoWithCommit(tmp);
-        yield* git(tmp, ["remote", "add", "origin", "https://github.com/acme/current.git"]);
+        yield* git(tmp, ["remote", "add", "origin", originalUrl]);
+        yield* git(tmp, ["config", "url.https://github.com/acme/other.git.insteadOf", originalUrl]);
 
-        const exit = yield* (yield* GitCore)
+        const refused = yield* (yield* GitCore)
           .fetchPullRequestCommit({
             cwd: tmp,
             prNumber: 42,
-            expectedRepositoryNameWithOwner: "acme/other",
+            expectedRepositoryNameWithOwner: "acme/current",
           })
-          .pipe(Effect.exit);
+          .pipe(Effect.flip);
 
-        expect(Exit.isFailure(exit)).toBe(true);
-        if (Exit.isFailure(exit)) {
-          expect(String(exit.cause)).toContain(
-            "Pull request URL targets acme/other, but remote origin targets acme/current.",
-          );
-        }
+        expect(refused.message).toContain(
+          "Pull request URL targets acme/current, but remote origin targets acme/other.",
+        );
       }),
     );
   });
