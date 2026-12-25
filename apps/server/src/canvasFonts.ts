@@ -412,13 +412,16 @@ export function makeCanvasFontService(input: { stateDir: string; http?: CanvasFo
         throw new Error(`Google Fonts has no Latin files for ${entry.family}.`);
 
       let totalBytes = 0;
+      const loading: Promise<Buffer>[] = [];
       const files = await Effect.runPromise(
         Effect.forEach(
           faces,
           (face) =>
             Effect.tryPromise({
               try: async (signal) => {
-                const bytes = await fontFile(face.url, entry.family, signal);
+                const load = fontFile(face.url, entry.family, signal);
+                loading.push(load);
+                const bytes = await load;
                 totalBytes += bytes.length;
                 if (totalBytes > MAX_FAMILY_BYTES) {
                   throw new Error(
@@ -431,7 +434,8 @@ export function makeCanvasFontService(input: { stateDir: string; http?: CanvasFo
             }),
           { concurrency: DOWNLOAD_CONCURRENCY },
         ),
-      );
+        // A failed face interrupts the others without waiting for their cache writes.
+      ).finally(() => Promise.allSettled(loading));
       return faces.map((face, index) => {
         const bytes = files[index]!;
         return {

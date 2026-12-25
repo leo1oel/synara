@@ -309,6 +309,32 @@ it("rejects files that are not WOFF2 and does not cache them", async () => {
   expect(retry.urls(FILE_ORIGIN)).toHaveLength(4);
 });
 
+// Cache writes outliving a rejected download broke test cleanup with ENOTEMPTY in CI.
+it("finishes every font request it started before a failed download rejects", async () => {
+  const fonts = fakeHttp(googleFonts());
+  // Inter has four Latin faces, which is also the download concurrency.
+  const allStarted = Promise.withResolvers<void>();
+  let started = 0;
+  let finished = 0;
+  const http: CanvasFontHttp = {
+    async request(input) {
+      if (!String(input.url).startsWith(FILE_ORIGIN)) return fonts.http.request(input);
+      const first = ++started === 1;
+      if (started === 4) allStarted.resolve();
+      await allStarted.promise;
+      if (first) throw offline();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      finished += 1;
+      return fonts.http.request(input);
+    },
+  };
+  const service = makeCanvasFontService({ stateDir: await tempDir(), http });
+
+  await expect(service.download("Inter")).rejects.toThrow("Couldn't download Inter");
+
+  expect(finished).toBe(3);
+});
+
 it("explains unknown families, oversized families, and network failures", async () => {
   const service = makeCanvasFontService({
     stateDir: await tempDir(),

@@ -85,6 +85,8 @@ const makeMovedFileRepo = (extraUntracked: Record<string, Buffer | string> = {})
     // Git cannot stream a file into a pack while an end-of-line conversion
     // applies, so keep a global core.autocrlf from hiding the tmp_pack path.
     yield* git(repo, ["config", "core.autocrlf", "false"]);
+    // A commit's detached maintenance holds objects/maintenance.lock into the snapshots.
+    yield* git(repo, ["config", "maintenance.auto", "false"]);
     const contents = Array.from({ length: 40 }, (_, index) => `line ${index + 1}`).join("\n");
     yield* Effect.promise(() => fs.writeFile(path.join(repo, "chapter.tex"), `${contents}\n`));
     yield* git(repo, ["add", "."]);
