@@ -48,6 +48,8 @@ vi.mock("~/nativeApi", () => ({
 }));
 
 import { ClaudeLoginExpiredDivider } from "./ClaudeLoginExpiredDivider";
+// The sign-in window loads lazily; a cold first load can outlast the poll for its terminal.
+import "../settings/accounts/ProviderSignInDialog";
 
 // The stored token is dead, yet the account still reads as signed in.
 const claudeStatus: ServerProviderStatus = {
