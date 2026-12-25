@@ -44,8 +44,13 @@ const cases = repeats.flatMap((repeat) =>
 );
 
 describe("ProviderCommandReactor queued follow-ups", () => {
-  const { createHarness, readHarnessThread, seedQueuedTurnBehindLiveTurn, settleLiveTurn } =
-    useProviderCommandReactorHarness();
+  const {
+    createHarness,
+    readHarnessThread,
+    seedQueuedTurnBehindLiveTurn,
+    setHarnessSession,
+    settleLiveTurn,
+  } = useProviderCommandReactorHarness();
 
   afterEach(() => {
     vi.unstubAllEnvs();
@@ -66,6 +71,12 @@ describe("ProviderCommandReactor queued follow-ups", () => {
       await seed("saved-swarm", "/swarm ship it");
       if (followUp === "already queued behind it") await seed("ordinary", "ordinary follow-up");
       vi.stubEnv("AGENT_HOST_PROFILE", "lattice");
+      // Ingestion, absent from this harness, projects the chat ready when its turn completes.
+      await setHarnessSession(harness, {
+        commandId: "cmd-live-completed",
+        status: "ready",
+        at: new Date().toISOString(),
+      });
 
       await settleLiveTurn(harness, { turnId: liveTurnId, eventId: "live-terminal" });
       const refusals = async () =>
