@@ -4,6 +4,7 @@ import { isServerBetaFeatureEnabled } from "../../betaFeatureGate";
 import { MCP_CONNECTORS_BETA_FEATURE } from "@synara/shared/betaFeatures";
 import { computerActivationMetadata } from "../../computer/computerActivation.ts";
 import { parseComputerInvocation } from "@synara/shared/computerInvocation";
+import { invokesSwarmCommand } from "@synara/shared/swarmCommand";
 import { AgentGatewaySessionRegistry } from "../../agentGateway/Services/AgentGatewaySessionRegistry";
 import { ComputerService } from "../../computer/Services/ComputerService";
 import { providerWorkspaceChanged } from "../projectRelocationPaths.ts";
@@ -196,6 +197,7 @@ import { buildClaudeInstanceProcessEnv } from "../../provider/claudeEnvironment.
 import { ProviderDiscoveryService } from "../../provider/Services/ProviderDiscoveryService.ts";
 import { ProviderHealth } from "../../provider/Services/ProviderHealth.ts";
 import { isServerGroupsEnabled } from "../../projectAgent/groupsBetaGate.ts";
+import { isServerSwarmsEnabled, SWARMS_UNAVAILABLE_MESSAGE } from "../../swarm/swarmGate.ts";
 import { ProjectAgentService } from "../../projectAgent/Services/ProjectAgentService.ts";
 import { MateService } from "../../mates/Services/MateService.ts";
 import { ProjectAgentRepository } from "../../persistence/Services/ProjectAgentRepository.ts";
@@ -5569,6 +5571,24 @@ const make = Effect.gen(function* () {
           summary: "Provider turn start failed",
           detail: `User message '${event.payload.messageId}' was not found for turn start request.`,
           turnId: null,
+          createdAt: event.payload.createdAt,
+        });
+        return;
+      }
+
+      // Turns stored before this host turned Swarm off reach the provider without passing the decider again.
+      if (
+        event.payload.initialGoalStartedAt === undefined &&
+        !isServerSwarmsEnabled() &&
+        invokesSwarmCommand(message.text)
+      ) {
+        yield* appendProviderFailureActivity({
+          threadId: event.payload.threadId,
+          kind: "provider.turn.start.failed",
+          summary: "Provider turn start failed",
+          detail: SWARMS_UNAVAILABLE_MESSAGE,
+          turnId: null,
+          messageId: message.id,
           createdAt: event.payload.createdAt,
         });
         return;

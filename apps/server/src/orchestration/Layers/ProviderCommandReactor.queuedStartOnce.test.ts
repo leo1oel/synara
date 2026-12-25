@@ -1,7 +1,7 @@
 import type { ProviderRuntimeEvent } from "@synara/contracts";
 import { ThreadId } from "@synara/contracts";
 import { Deferred, Effect } from "effect";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { PersistenceSqlError } from "../../persistence/Errors.ts";
 import {
@@ -46,6 +46,41 @@ const cases = repeats.flatMap((repeat) =>
 describe("ProviderCommandReactor queued follow-ups", () => {
   const { createHarness, readHarnessThread, seedQueuedTurnBehindLiveTurn, settleLiveTurn } =
     useProviderCommandReactorHarness();
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("refuses a saved /swarm once this host turns Swarm off and starts what follows", async () => {
+    const harness = await createHarness();
+    const liveTurnId = asTurnId("live");
+    for (const [messageId, text] of [
+      ["saved-swarm", "/swarm ship it"],
+      ["ordinary", "ordinary follow-up"],
+    ] as const) {
+      await seedQueuedTurnBehindLiveTurn(harness, {
+        liveTurnId,
+        messageId: asMessageId(messageId),
+        text,
+      });
+    }
+    vi.stubEnv("AGENT_HOST_PROFILE", "lattice");
+
+    await settleLiveTurn(harness, { turnId: liveTurnId, eventId: "live-terminal" });
+    await waitFor(() => harness.sendTurn.mock.calls.length > 0);
+    await harness.drain();
+
+    expect(harness.sendTurn.mock.calls.map(([input]) => input.input)).toEqual([
+      "ordinary follow-up",
+    ]);
+    const thread = (await readHarnessThread(harness))!;
+    expect(thread.messages.map((message) => message.text)).toContain("/swarm ship it");
+    expect(
+      thread.activities.filter(({ kind }) => kind === "provider.turn.start.failed"),
+    ).toMatchObject([
+      { payload: { messageId: "saved-swarm", detail: "Swarms are unavailable on this host." } },
+    ]);
+  });
 
   it.each(cases)(
     "starts each queued message at most once and in order with %s",

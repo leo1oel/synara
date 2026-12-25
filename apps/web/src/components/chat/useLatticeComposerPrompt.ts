@@ -7,6 +7,7 @@
 import type { ProjectId, ThreadId } from "@synara/contracts";
 import { useEffect } from "react";
 
+import { isRefusedSwarmText } from "../../composerSlashCommands";
 import { useComposerDraftStore, type QueuedComposerChatTurn } from "../../composerDraftStore";
 import { requestComposerFocus } from "../../composerFocusRequestStore";
 import {
@@ -26,6 +27,16 @@ import type { NewThreadOptions } from "../../lib/threadBootstrap";
 import type { TurnDispatchSettings } from "../ChatView.logic";
 
 type PromptResult = Omit<SynaraComposerPromptResult, "type" | "version" | "requestId">;
+
+const refusedCommandResult = (threadId: ThreadId): PromptResult => ({
+  ok: false,
+  outcome: "drafted",
+  threadId,
+  error: {
+    code: "send-failed",
+    message: "This command is not available; the prompt was drafted.",
+  },
+});
 
 export interface LatticeComposerPromptOptions {
   /** Only the panel's primary, focused chat answers; side and inactive panes stay quiet. */
@@ -75,6 +86,10 @@ async function handleActiveThread(
   if (request.mode === "draft") {
     draft();
     return { ok: true, outcome: "drafted", threadId };
+  }
+  if (isRefusedSwarmText(request.text)) {
+    draft();
+    return refusedCommandResult(threadId);
   }
   const route = resolveComposerPromptSendRoute({
     hasPendingApproval: opts.hasPendingApproval,
@@ -153,9 +168,11 @@ async function handleNewThread(
   const drafts = useComposerDraftStore.getState();
   drafts.setModelSelection(threadId, opts.turnDispatchSettings.modelSelection);
   drafts.setRuntimeMode(threadId, opts.turnDispatchSettings.runtimeMode);
-  if (request.mode === "draft" || !providerUsable) {
+  const refused = request.mode === "send" && isRefusedSwarmText(request.text);
+  if (request.mode === "draft" || !providerUsable || refused) {
     if (request.text) drafts.setPrompt(threadId, request.text);
     requestComposerFocus(threadId);
+    if (refused) return refusedCommandResult(threadId);
     return providerUsable
       ? { ok: true, outcome: "drafted", threadId }
       : {

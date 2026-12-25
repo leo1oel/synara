@@ -46,6 +46,7 @@ import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { HttpResponse, http, ws } from "msw";
 import { setupWorker } from "msw/browser";
 import { cdp, page, userEvent } from "vitest/browser";
+import { setLanguagePreference, t } from "../i18n";
 import React, { Profiler, type ProfilerOnRenderCallback } from "react";
 import { flushSync } from "react-dom";
 import {
@@ -11164,6 +11165,51 @@ describe("ChatView transcript geometry (full app)", () => {
       expect(draft?.queuedTurns ?? []).toHaveLength(0);
       expect(draft?.prompt).toBe("/swarm ship it");
       expect(hasDispatchedCommandType("thread.turn.start")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("says in Chinese that an edit into /swarm is not available under Lattice", async () => {
+    sessionStorage.setItem(
+      "synara.poc.embed-mode",
+      JSON.stringify({
+        workspaceRoot: "/repo/project",
+        theme: "light",
+        surface: "chrome",
+        hostOrigin: window.location.origin,
+        locale: "en",
+      }),
+    );
+    onTestFinished(() => sessionStorage.removeItem("synara.poc.embed-mode"));
+    const snapshot = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-swarm-edit-target" as MessageId,
+      targetText: "swarm edit target",
+    });
+    const mounted = await mountChatView({ viewport: DEFAULT_VIEWPORT, snapshot });
+
+    try {
+      const editButton = await waitForElement(
+        () =>
+          Array.from(
+            document.querySelectorAll<HTMLButtonElement>('button[aria-label="Edit message"]'),
+          ).at(-1) ?? null,
+        "Unable to find the edit button.",
+      );
+      editButton.click();
+      const editor = await waitForElement(
+        () => document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Edit message"]'),
+        "Unable to find the edit form.",
+      );
+      await page.elementLocator(editor).fill("/swarm ship it");
+      setLanguagePreference("zh-CN");
+      onTestFinished(() => setLanguagePreference("en"));
+      await vi.waitFor(() => expect(t("chat:notAvailable")).toBe("不可用"));
+
+      editor.form!.requestSubmit();
+
+      await vi.waitFor(() => expect(document.body.textContent).toContain("不可用"));
+      expect(hasDispatchedCommandType("thread.message.edit-and-resend")).toBe(false);
     } finally {
       await mounted.cleanup();
     }

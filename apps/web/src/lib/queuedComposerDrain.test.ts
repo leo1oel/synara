@@ -483,6 +483,27 @@ describe("queued composer drain watcher", () => {
     ).toEqual(["blocked"]);
   });
 
+  it("keeps the retry budget of the entry behind a saved /swarm when the queue changes", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(embedMode, "isSynaraEmbedMode").mockReturnValue(true);
+    dispatch.mockResolvedValue(false);
+    seedThread(makeThread({ id: THREAD_ID, session: makeSession("ready") }));
+    const { enqueueQueuedTurn } = useComposerDraftStore.getState();
+    enqueueQueuedTurn(THREAD_ID, {
+      ...(makeQueuedChatTurn("blocked") as QueuedComposerChatTurn),
+      prompt: "/swarm ship it",
+    });
+    enqueueQueuedTurn(THREAD_ID, makeQueuedChatTurn("ordinary"));
+    await flushDrain();
+    expect(dispatch).toHaveBeenCalledTimes(1);
+
+    enqueueQueuedTurn(THREAD_ID, makeQueuedChatTurn("later"));
+    await flushDrain();
+
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(getQueuedComposerAutoDispatchRetryDelay(THREAD_ID, "ordinary")).toBe(1_000);
+  });
+
   it("holds every cache review status without consuming retries and resumes after clearance", async () => {
     vi.useFakeTimers();
     const idleThread = makeThread({ id: THREAD_ID, session: makeSession("ready") });

@@ -1,7 +1,9 @@
 import { ProjectId, ThreadId } from "@synara/contracts";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { useComposerDraftStore } from "../../composerDraftStore";
+import { resetComposerDraftStore } from "../../composerDraftStoreTestFixtures";
+import * as embedMode from "../../embedMode";
 import type { LatticeComposerPromptRequest } from "../../embedMode";
 import type { TurnDispatchSettings } from "../ChatView.logic";
 import {
@@ -74,6 +76,11 @@ function harness(overrides: Partial<LatticeComposerPromptOptions> = {}) {
 }
 
 describe("respondToLatticeComposerPrompt in the active chat", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    resetComposerDraftStore();
+  });
+
   it("drafts into an empty composer and focuses it without sending", async () => {
     const h = harness();
     await expect(
@@ -133,6 +140,22 @@ describe("respondToLatticeComposerPrompt in the active chat", () => {
     );
     expect(h.options.sendQueuedTurn).not.toHaveBeenCalled();
   });
+
+  it.each(["active", "new"] as const)(
+    "drafts a /swarm the %s chat would never send instead of queueing it",
+    async (thread) => {
+      vi.spyOn(embedMode, "isSynaraEmbedMode").mockReturnValue(true);
+      const h = harness({ hasLiveTurn: true });
+      await expect(
+        respondToLatticeComposerPrompt(request({ thread, text: "/swarm ship it" }), h.options),
+      ).resolves.toMatchObject({ ok: false, outcome: "drafted", error: { code: "send-failed" } });
+      expect(h.options.enqueueQueuedTurn).not.toHaveBeenCalled();
+      expect(h.options.sendQueuedTurn).not.toHaveBeenCalled();
+      const newDraft = useComposerDraftStore.getState().draftsByThreadId[NEW_THREAD_ID];
+      expect(newDraft?.queuedTurns ?? []).toHaveLength(0);
+      expect(thread === "new" ? newDraft?.prompt : h.composer).toBe("/swarm ship it");
+    },
+  );
 
   it("drafts instead of answering a pending question or approval", async () => {
     for (const pending of [{ hasPendingUserInput: true }, { hasPendingApproval: true }]) {

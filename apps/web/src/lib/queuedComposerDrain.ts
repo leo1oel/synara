@@ -371,7 +371,7 @@ function resetRetriesForChangedQueueHeads(
   draftsByThreadId: ReturnType<typeof useComposerDraftStore.getState>["draftsByThreadId"],
 ): void {
   for (const [threadId, retryState] of retryStateByThreadId) {
-    const queuedTurnId = draftsByThreadId[threadId]?.queuedTurns[0]?.id;
+    const queuedTurnId = nextSendableQueuedTurn(draftsByThreadId[threadId]?.queuedTurns ?? [])?.id;
     if (queuedTurnId !== retryState.queuedTurnId) {
       retryStateByThreadId.delete(threadId);
     }
