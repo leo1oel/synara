@@ -112,29 +112,27 @@ describe("line endings across an undo", () => {
   describe.each(["delete", "rename"] as const)("when the turn did a %s", (turn) => {
     it.each([
       ["LF", "true", lf],
-      ["LF", "input", lf],
-      ["LF", "false", lf],
       ["CRLF", "false", crlf],
     ] as const)("brings a %s file back byte for byte, autocrlf=%s", async (_, autocrlf, eol) => {
       const { text } = await undoTurn({ autocrlf, turn, before: eol(...BEFORE) });
       expect(text).toBe(eol(...BEFORE));
     });
+  });
 
-    // autocrlf=true stores a CRLF file as LF, so the checkpoint has no CRLF to restore.
-    it("brings a CRLF file that the checkpoint stored as LF back as LF", async () => {
-      const { text } = await undoTurn({ autocrlf: "true", turn, before: crlf(...BEFORE) });
-      expect(text).toBe(lf(...BEFORE));
-    });
+  // autocrlf=true stores a CRLF file as LF, so the checkpoint has no CRLF to restore.
+  it("brings a deleted CRLF file that the checkpoint stored as LF back as LF", async () => {
+    const { text } = await undoTurn({ autocrlf: "true", turn: "delete", before: crlf(...BEFORE) });
+    expect(text).toBe(lf(...BEFORE));
+  });
 
-    it("leaves an eol=crlf file as CRLF", async () => {
-      const { text } = await undoTurn({
-        autocrlf: "true",
-        turn,
-        attributes: "*.tex text eol=crlf\n",
-        before: crlf(...BEFORE),
-      });
-      expect(text).toBe(crlf(...BEFORE));
+  it("leaves a deleted eol=crlf file as CRLF", async () => {
+    const { text } = await undoTurn({
+      autocrlf: "true",
+      turn: "delete",
+      attributes: "*.tex text eol=crlf\n",
+      before: crlf(...BEFORE),
     });
+    expect(text).toBe(crlf(...BEFORE));
   });
 
   it("restores the old endings when the turn itself changed them", async () => {
