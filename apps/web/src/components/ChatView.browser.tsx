@@ -11186,7 +11186,17 @@ describe("ChatView transcript geometry (full app)", () => {
       targetMessageId: "msg-user-swarm-edit-target" as MessageId,
       targetText: "swarm edit target",
     });
-    const mounted = await mountChatView({ viewport: DEFAULT_VIEWPORT, snapshot });
+    // Only a tail message tied to a turn can be edited.
+    const [thread] = snapshot.threads;
+    const messages = thread!.messages.map((message, index) =>
+      index < thread!.messages.length - 2
+        ? message
+        : { ...message, turnId: "turn-swarm-edit" as TurnId },
+    );
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: { ...snapshot, threads: [{ ...thread!, messages }] },
+    });
 
     try {
       const editButton = await waitForElement(
