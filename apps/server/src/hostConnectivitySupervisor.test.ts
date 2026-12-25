@@ -45,7 +45,7 @@ async function until(check: () => boolean, timeoutMs = 3_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!check()) {
     if (Date.now() > deadline) throw new Error("condition not met in time");
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await new Promise((resolve) => setImmediate(resolve));
   }
 }
 
@@ -334,22 +334,27 @@ describe("superviseHostConnectivity", () => {
 
   it("spaces refused starts out, ignores token renewals, and retries a changed link at once", async () => {
     const { dir, start, step } = await refusedSupervisor("not_host_owner");
+    // A retry reads the credentials from disk, so its start can trail the clock step.
+    const started = (count: number) => until(() => start.mock.calls.length === count);
     await writeAccountCredentials(dir, { ...LINKED, accessToken: "renewed" });
     await step(50);
     expect(start).toHaveBeenCalledTimes(1);
     await step(950);
-    expect(start).toHaveBeenCalledTimes(2);
+    await started(2);
     await step(1_000);
     expect(start).toHaveBeenCalledTimes(2);
     await step(1_000);
-    expect(start).toHaveBeenCalledTimes(3);
+    await started(3);
     await step(3_000);
     expect(start).toHaveBeenCalledTimes(3);
     await step(1_000);
-    expect(start).toHaveBeenCalledTimes(4);
+    await started(4);
+    const timers = vi.getTimerCount();
     await writeAccountCredentials(dir, { ...LINKED, hostKeyGeneration: 2 });
-    await step(50);
-    expect(start).toHaveBeenCalledTimes(5);
+    // The watcher reports in real time; its debounce must be armed before the fake clock moves.
+    await until(() => vi.getTimerCount() > timers);
+    await vi.advanceTimersByTimeAsync(50);
+    await started(5);
   });
 
   it("retries a refused start once per interval when billing shows access, then keeps backing off", async () => {
