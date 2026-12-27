@@ -327,6 +327,16 @@ describe("Lattice embed mode", () => {
     expect(readEmbedMode()).toBeNull();
   });
 
+  // Intent: a link's line reaches Lattice as new fields, leaving filePath as older hosts read it.
+  it("sends a link's line and column beside the file path", () => {
+    const { postMessage } = installBrowserStubs();
+    postOpenFileToLattice(null, "src/main.tex", { line: 24, column: 3 });
+    expect(postMessage).toHaveBeenCalledWith(
+      { type: "synara:open-file", filePath: "src/main.tex", line: 24, column: 3 },
+      "*",
+    );
+  });
+
   it("asks Lattice to open a file even when hostOrigin was not stored", () => {
     const { postMessage } = installBrowserStubs();
     expect(

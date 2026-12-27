@@ -46,7 +46,11 @@ function parseCodexFileCitation(body: string): CodexFileCitation {
   };
 }
 
-function citationLinkNode(citation: CodexFileCitation, cwd?: string): MdastNode | null {
+function citationLinkNode(
+  citation: CodexFileCitation,
+  cwd: string | undefined,
+  linkLines: boolean,
+): MdastNode | null {
   const path = citation.path?.trim();
   if (!path) return null;
   const href = (cwd ? workspaceRelativePathOf(path, cwd) : null) ?? path.replace(/\\/g, "/");
@@ -62,12 +66,19 @@ function citationLinkNode(citation: CodexFileCitation, cwd?: string): MdastNode 
       : baseName;
   return {
     type: "link",
-    url: href,
+    url:
+      linkLines && citation.line
+        ? `${href.replace(/[%#?]/g, encodeURIComponent)}#L${citation.line}`
+        : href,
     children: [{ type: "text", value: label }],
   };
 }
 
-function splitCitationText(value: string, cwd?: string): MdastNode[] | null {
+function splitCitationText(
+  value: string,
+  cwd: string | undefined,
+  linkLines: boolean,
+): MdastNode[] | null {
   CODEX_FILE_CITATION_PATTERN.lastIndex = 0;
   const replacements: MdastNode[] = [];
   let cursor = 0;
@@ -78,7 +89,7 @@ function splitCitationText(value: string, cwd?: string): MdastNode[] | null {
     if (match.index > cursor) {
       replacements.push({ type: "text", value: value.slice(cursor, match.index) });
     }
-    const link = citationLinkNode(parseCodexFileCitation(match[1] ?? ""), cwd);
+    const link = citationLinkNode(parseCodexFileCitation(match[1] ?? ""), cwd, linkLines);
     if (link) replacements.push(link);
     cursor = match.index + raw.length;
   }
@@ -92,14 +103,17 @@ function splitCitationText(value: string, cwd?: string): MdastNode[] | null {
 /** Internal citation metadata is useful to the agent transport but should not
  * leak into the transcript. Rewrite it after markdown parsing so paths with
  * spaces remain one citation and code samples stay literal. */
-export function createCodexFileCitationsRemarkPlugin(cwd?: string) {
+export function createCodexFileCitationsRemarkPlugin(
+  cwd?: string,
+  { linkLines = false }: { readonly linkLines?: boolean } = {},
+) {
   const visitNode = (node: MdastNode): void => {
     if (!Array.isArray(node.children) || node.children.length === 0) return;
     const nextChildren: MdastNode[] = [];
     let changed = false;
     for (const child of node.children) {
       if (child.type === "text") {
-        const replacements = splitCitationText(child.value ?? "", cwd);
+        const replacements = splitCitationText(child.value ?? "", cwd, linkLines);
         if (replacements) {
           nextChildren.push(...replacements);
           changed = true;

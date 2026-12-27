@@ -1,3 +1,4 @@
+import { extractAbsoluteFilesystemPaths, resolveChatFileChipTarget } from "../markdown-links";
 import { describe, expect, it } from "vitest";
 import {
   markdownFilePathHref,
@@ -166,11 +167,12 @@ describe("resolveEmbeddedFileOpenTarget", () => {
   it("hands workspace files to the host by their relative path", () => {
     expect(resolveEmbeddedFileOpenTarget("/repo/paper/main.tex:12", "/repo/paper")).toEqual({
       kind: "host",
-      relativePath: "main.tex",
+      path: "main.tex",
+      line: 12,
     });
     expect(resolveEmbeddedFileOpenTarget("figures/loss.png", "/repo/paper")).toEqual({
       kind: "host",
-      relativePath: "figures/loss.png",
+      path: "figures/loss.png",
     });
   });
 
@@ -184,14 +186,84 @@ describe("resolveEmbeddedFileOpenTarget", () => {
     });
   });
 
-  it("offers no destination for other files outside the workspace", () => {
-    expect(resolveEmbeddedFileOpenTarget("/var/folders/x/T/tmp.abc/main.log", "/repo/paper")).toBe(
-      null,
-    );
-    expect(resolveEmbeddedFileOpenTarget("/var/folders/x/T/tmp.abc/main.pdf", "/repo/paper")).toBe(
-      null,
-    );
+  // Intent: every file link in an embedded reply opens, outside the project included.
+  it("hands other files outside the workspace to the host by their absolute path", () => {
+    expect(
+      resolveEmbeddedFileOpenTarget("/var/folders/x/T/tmp.abc/main.pdf", "/repo/paper"),
+    ).toEqual({ kind: "host", path: "/var/folders/x/T/tmp.abc/main.pdf" });
+  });
+
+  it("offers no destination for the workspace itself or a relative path without one", () => {
+    expect(resolveEmbeddedFileOpenTarget("/repo/paper/", "/repo/paper")).toBeNull();
     expect(resolveEmbeddedFileOpenTarget("main.tex", null)).toBeNull();
+  });
+});
+
+// Intent: the links of an embedded reply that did nothing or opened the wrong file
+// (Chinese or spaced names, "./", line numbers, outside files, poisoned neighbours).
+describe("a reply's link in Lattice", () => {
+  const root = "/Users/ada/thesis";
+  const open = (href: string, message = "") => {
+    const target = resolveChatFileChipTarget(
+      href,
+      root,
+      extractAbsoluteFilesystemPaths(message, { embedded: true }),
+      { embedded: true },
+    );
+    return target === null ? null : resolveEmbeddedFileOpenTarget(target, root);
+  };
+  const host = (path: string, line?: number, column?: number) => ({
+    kind: "host",
+    path,
+    ...(line ? { line } : {}),
+    ...(column ? { column } : {}),
+  });
+
+  it.each([
+    ["report.docx", host("report.docx")],
+    ["./report.docx", host("report.docx")],
+    ["中期考核登记表-v4.docx", host("中期考核登记表-v4.docx")],
+    ["./%E4%B8%AD%E6%9C%9F.docx", host("中期.docx")],
+    ["my%20report.docx", host("my report.docx")],
+    ["my report.docx", host("my report.docx")],
+    ["sub%20dir/notes%20%E4%B8%AD%E6%96%87.tex", host("sub dir/notes 中文.tex")],
+    ["/Users/ada/thesis/%E4%B8%AD%E6%9C%9F.docx", host("中期.docx")],
+    ["file:///Users/ada/thesis/%E4%B8%AD%E6%9C%9F.docx", host("中期.docx")],
+    ["/Users/ada/outside/outside.docx", host("/Users/ada/outside/outside.docx")],
+    ["../outside/outside.docx", host("/Users/ada/outside/outside.docx")],
+    ["/Users/ada/outside/a%20b.pdf", host("/Users/ada/outside/a b.pdf")],
+    ["file:///Users/ada/outside/outside.pdf", host("/Users/ada/outside/outside.pdf")],
+    ["/Users/ada/outside/fig.png", { kind: "image", path: "/Users/ada/outside/fig.png" }],
+    ["main.tex:24", host("main.tex", 24)],
+    ["main.tex:24:3", host("main.tex", 24, 3)],
+    ["main.tex:24-30", host("main.tex", 24)],
+    ["main.tex#L24", host("main.tex", 24)],
+    ["main.tex#L24C3-L30", host("main.tex", 24, 3)],
+    ["/Users/ada/thesis/main.tex:24", host("main.tex", 24)],
+    ["/Users/ada/outside/outside.tex:7", host("/Users/ada/outside/outside.tex", 7)],
+    ["chapters/", host("chapters")],
+  ])("opens %s", (href, expected) => {
+    expect(open(href)).toEqual(expected);
+  });
+
+  it.each([
+    "#section",
+    "mailto:ada@example.com",
+    "tel:12345",
+    "vscode://file/a",
+    "//example.com/a",
+  ])("does not take %s for a file", (href) => {
+    expect(open(href)).toBeNull();
+  });
+
+  it.each([
+    "[表](/Users/ada/thesis/%E4%B8%AD%E6%9C%9F%E8%80%83%E6%A0%B8.docx)",
+    "[表](/Users/ada/thesis/my%20report.docx)",
+    "已保存到 /Users/ada/thesis/中期考核.docx。其余内容不变",
+    "已保存到 /Users/ada/thesis/中期考核.docx，其余内容不变",
+  ])("keeps a neighbouring link in place beside %s", (message) => {
+    expect(open("chapters/intro.tex", message)).toEqual(host("chapters/intro.tex"));
+    expect(open("paper.pdf", message)).toEqual(host("paper.pdf"));
   });
 });
 

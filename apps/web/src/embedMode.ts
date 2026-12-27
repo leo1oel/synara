@@ -1421,10 +1421,15 @@ function postMessageToLatticeParent(message: object, hostOrigin: string | null):
 // Same reason as the review hand-off: a file reference in an answer opens a
 // dock pane, and the embed has no dock, so clicking one did nothing at all.
 // The host owns an editor already — give it the file.
-export function postOpenFileToLattice(config: EmbedModeConfig | null, filePath: string): boolean {
+export function postOpenFileToLattice(
+  config: EmbedModeConfig | null,
+  filePath: string,
+  position: { readonly line?: number; readonly column?: number } = {},
+): boolean {
   if (!filePath.trim()) return false;
+  const { line, column } = position;
   return postMessageToLatticeParent(
-    { type: SYNARA_OPEN_FILE, filePath },
+    { type: SYNARA_OPEN_FILE, filePath, ...(line ? { line, ...(column ? { column } : {}) } : {}) },
     config?.hostOrigin ?? null,
   );
 }

@@ -56,7 +56,7 @@ import {
   MAX_MERMAID_DIAGRAM_LENGTH,
   MAX_SYNTAX_HIGHLIGHT_INPUT_CHARS,
 } from "../lib/syntaxHighlightingLimits";
-import { getFileIconName, pathLooksLikeKnownFile } from "../file-icons";
+import { basenameOfPath, getFileIconName, pathLooksLikeKnownFile } from "../file-icons";
 import { CentralIcon } from "~/lib/central-icons";
 import {
   isLocalImageMarkdownSrc,
@@ -87,6 +87,7 @@ import { projectResolveWorkspaceFileReferenceQueryOptions } from "../lib/project
 import {
   extractAbsoluteFilesystemPaths,
   resolveChatFileChipTarget,
+  isEmbeddedFileHrefWithColon,
   resolveMarkdownFileLinkTarget,
   rewriteMarkdownFileUriHref,
 } from "../markdown-links";
@@ -559,7 +560,10 @@ function markdownUrlTransform(href: string): string {
   if (restoredHref.startsWith("thread://") || restoredHref.startsWith("synara://thread/")) {
     return restoredHref;
   }
-  return rewriteMarkdownFileUriHref(restoredHref) ?? defaultUrlTransform(restoredHref);
+  const fileUriHref = rewriteMarkdownFileUriHref(restoredHref);
+  if (fileUriHref !== null) return fileUriHref;
+  if (readEmbedMode() && isEmbeddedFileHrefWithColon(restoredHref)) return restoredHref;
+  return defaultUrlTransform(restoredHref);
 }
 
 function restoreLiteralDollarsInNode(node: unknown): void {
@@ -1428,7 +1432,12 @@ function VerifiedWorkspaceFileChip(props: {
   }
   return (
     <OpenableFileChip
-      targetPath={query.data}
+      // Only the host can jump to a line, so the standalone target stays the bare path.
+      targetPath={
+        readEmbedMode()
+          ? `${query.data}${MARKDOWN_LINK_POSITION_SUFFIX_PATTERN.exec(props.rawReference)?.[0] ?? ""}`
+          : query.data
+      }
       theme={props.theme}
       {...(props.label !== undefined ? { label: props.label } : {})}
       {...(props.href ? { href: props.href } : {})}
@@ -1449,6 +1458,7 @@ function OpenableFileChip(props: {
   // A surface that can show only some references (Lattice's embed) renders the
   // rest as a plain chip rather than handing the click to an external app.
   if (!canOpenWorkspaceFileReference(opener, props.targetPath)) {
+    if (readEmbedMode()) return <>{props.label ?? basenameOfPath(chipPath)}</>;
     return (
       <InlineMentionChip
         path={chipPath}
@@ -1992,10 +2002,13 @@ const MARKDOWN_COMPONENTS: Components = {
         );
       }
     }
+    const embedded = readEmbedMode() !== null;
     const targetPath = isExternalHttp
       ? null
-      : resolveChatFileChipTarget(restoredHref, cwd, knownAbsoluteFilePaths);
+      : resolveChatFileChipTarget(restoredHref, cwd, knownAbsoluteFilePaths, { embedded });
     if (!targetPath) {
+      // The sanitizer empties a scheme it refuses, which leaves nothing to open.
+      if (embedded && !restoredHref) return <>{linkedChildren}</>;
       return (
         <a
           {...props}
@@ -2182,7 +2195,10 @@ const MARKDOWN_COMPONENTS: Components = {
         const findLabelProps = {
           label: <FindAwareMarkdownText text={filePath} sourceOffset={sourceOffset} />,
         };
-        const knownTarget = resolveChatFileChipTarget(filePath, undefined, knownAbsoluteFilePaths);
+        const embedded = readEmbedMode() !== null;
+        const knownTarget = resolveChatFileChipTarget(filePath, undefined, knownAbsoluteFilePaths, {
+          embedded,
+        });
         if (knownTarget) {
           return (
             <TechnicalBidiIsolate active={usesAutomaticBlockDirection}>
@@ -2404,7 +2420,10 @@ function ChatMarkdown({
   const smoothedText = useSmoothStreamedText(text, isStreaming);
   // A fresh array per streamed token would rebuild the render context and re-render every link and code node.
   const extractedAbsoluteFilePaths = useStableValue(
-    useMemo(() => extractAbsoluteFilesystemPaths(smoothedText), [smoothedText]),
+    useMemo(
+      () => extractAbsoluteFilesystemPaths(smoothedText, { embedded: readEmbedMode() !== null }),
+      [smoothedText],
+    ),
     stringArraysEqual,
   );
   const knownAbsoluteFilePaths = useMemo(() => {
@@ -2480,7 +2499,7 @@ function ChatMarkdown({
     [isUserVariant, mentionReferences, terminalContexts],
   );
   const codexFileCitationsRemarkPlugin = useMemo(
-    () => createCodexFileCitationsRemarkPlugin(cwd),
+    () => createCodexFileCitationsRemarkPlugin(cwd, { linkLines: readEmbedMode() !== null }),
     [cwd],
   );
   const activeMathPlugin = needsMathPlugins ? mathPlugins : null;

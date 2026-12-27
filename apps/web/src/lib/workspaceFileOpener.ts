@@ -25,6 +25,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import { createContext, useContext } from "react";
 
 import { openInPreferredEditor } from "../editorPreferences";
+import { splitPathAndPosition } from "../terminal-links";
 import { readNativeApi } from "../nativeApi";
 import { projectReadFileQueryOptions } from "./projectReactQuery";
 
@@ -36,6 +37,8 @@ export interface WorkspaceFileOpener {
    * falling back to an external app. Absent means every reference is openable.
    */
   canOpenFile?: (path: string) => boolean;
+  /** Narrower gate for tool rows, whose click otherwise shows the call's details. */
+  canOpenReadFile?: (path: string) => boolean;
   /**
    * Async activation used by chat references. Surfaces that can stat the
    * reference first implement this so a directory never opens a file tab just
@@ -166,30 +169,55 @@ export function resolveDockFileOpenTarget(
 }
 
 export type EmbeddedFileOpenTarget =
-  | { readonly kind: "host"; readonly relativePath: string }
+  | {
+      readonly kind: "host";
+      /** Workspace-relative, or absolute for a file outside the workspace. */
+      readonly path: string;
+      readonly line?: number;
+      readonly column?: number;
+    }
   | { readonly kind: "image"; readonly path: string };
+
+// Folds `.`, `..` and repeated separators, which the host refuses in a path.
+function collapseDotSegments(path: string): string {
+  const normalized = path.replaceAll("\\", "/");
+  const root = /^(?:\/\/|\/|[A-Za-z]:\/)/.exec(normalized)?.[0] ?? "";
+  const segments: string[] = [];
+  for (const segment of normalized.slice(root.length).split("/")) {
+    if (segment === "..") segments.pop();
+    else if (segment && segment !== ".") segments.push(segment);
+  }
+  return `${root}${segments.join("/")}`;
+}
 
 /**
  * Where a file reference opens in Lattice's embedded chat, whose dock holds only
- * the simulator: workspace files go to the host's editor, and an image outside
- * the workspace (such as a figure render in a temp build directory) opens in the
- * chat's image viewer. Anything else has no in-app destination there.
+ * the simulator: an image outside the workspace (such as a figure render in a
+ * temp build directory) opens in the chat's image viewer, and every other file
+ * is the host's to open. The workspace itself has nowhere to open.
  */
 export function resolveEmbeddedFileOpenTarget(
   rawPath: string,
   workspaceRoot: string | null,
 ): EmbeddedFileOpenTarget | null {
+  const { path, line, column } = splitPathAndPosition(rawPath.trim());
+  if (!path || path.startsWith("~")) return null;
+  const rooted = isLocalAbsolutePath(path);
+  if (!rooted && !workspaceRoot) return null;
+  const absolutePath = collapseDotSegments(rooted ? path : `${workspaceRoot}/${path}`);
+  if (workspaceRoot && localPathsEqual(absolutePath, workspaceRoot)) return null;
   const relativePath = workspaceRoot
-    ? resolveWorkspaceFileOpenTarget(rawPath, workspaceRoot)
+    ? resolveWorkspaceFileOpenTarget(absolutePath, workspaceRoot)
     : null;
-  if (relativePath) {
-    return { kind: "host", relativePath };
+  if (!relativePath && isSupportedLocalImagePath(absolutePath)) {
+    return { kind: "image", path: absolutePath };
   }
-  const withoutPosition = rawPath.trim().replace(FILE_POSITION_SUFFIX_PATTERN, "");
-  if (isLocalAbsolutePath(withoutPosition) && isSupportedLocalImagePath(withoutPosition)) {
-    return { kind: "image", path: withoutPosition };
-  }
-  return null;
+  return {
+    kind: "host",
+    path: relativePath ?? absolutePath,
+    ...(line ? { line: Number(line) } : {}),
+    ...(column ? { column: Number(column) } : {}),
+  };
 }
 
 /**
