@@ -3,13 +3,16 @@ import "../index.css";
 import { render } from "vitest-browser-react";
 import { afterEach, expect, it, vi } from "vitest";
 
-const host = vi.hoisted(() => ({ openExternalLink: vi.fn() }));
+const host = vi.hoisted(() => ({
+  openExternalLink: vi.fn(),
+  resolvedTheme: "light" as "light" | "dark",
+}));
 vi.mock("../lib/linkChips", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/linkChips")>()),
   openExternalLink: host.openExternalLink,
 }));
 vi.mock("../hooks/useTheme", () => ({
-  useTheme: () => ({ resolvedTheme: "light" }),
+  useTheme: () => ({ resolvedTheme: host.resolvedTheme }),
 }));
 // Links go to the host only in an embed session (readEmbedMode, since bcf96ff69), not on
 // the attribute alone; the session follows the attribute this test sets.
@@ -19,7 +22,7 @@ vi.mock("../embedMode", async (importOriginal) => ({
     document.documentElement.dataset.synaraEmbed === "true"
       ? {
           workspaceRoot: "/workspace",
-          theme: "light",
+          theme: host.resolvedTheme,
           surface: "chrome",
           hostOrigin: null,
           locale: "en",
@@ -27,9 +30,19 @@ vi.mock("../embedMode", async (importOriginal) => ({
       : null,
 }));
 
+import { applyEmbedTheme, type EmbedModeConfig } from "../embedMode";
+import type { LatticeHostTheme } from "../latticeHostTheme";
+import {
+  buildThemeCssVariables,
+  DEFAULT_THEME_STATE,
+  resolveThemePack,
+} from "../theme/theme.logic";
 import ChatMarkdown from "./ChatMarkdown";
 
 afterEach(() => {
+  host.resolvedTheme = "light";
+  document.documentElement.removeAttribute("style");
+  document.documentElement.classList.remove("dark");
   delete document.documentElement.dataset.synaraEmbed;
   host.openExternalLink.mockClear();
 });
@@ -71,3 +84,119 @@ it("preserves Lattice math, table scrolling and host links while prose streams",
   expect(host.openExternalLink).toHaveBeenCalledExactlyOnceWith("https://example.com/research");
   await screen.unmount();
 });
+
+it.each([
+  {
+    theme: "light" as const,
+    expectedAccent: "rgb(78, 92, 29)",
+    expectedBody: "rgb(36, 36, 38)",
+    hostTheme: {
+      type: "lattice:host-theme",
+      version: 1,
+      theme: "light",
+      tint: "graphite",
+      accent: "#4e5c1d",
+      translucency: "off",
+      translucent: false,
+      colors: {
+        chrome: "rgb(239, 239, 240)",
+        drawer: "rgb(249, 249, 250)",
+        panel: "rgb(250, 250, 250)",
+        editor: "rgb(250, 250, 250)",
+        elevated: "rgb(250, 250, 250)",
+        foreground: "rgb(36, 36, 38)",
+        muted: "rgb(95, 95, 100)",
+        faint: "rgb(108, 108, 114)",
+        border: "rgba(28, 28, 31, 0.09)",
+        strongBorder: "rgba(28, 28, 31, 0.14)",
+        accent: "rgb(78, 92, 29)",
+        accentSoft: "rgba(78, 92, 29, 0.08)",
+        accentContrast: "rgb(250, 250, 250)",
+        focusRing: "rgb(59, 91, 214)",
+        controlHover: "rgba(36, 36, 38, 0.07)",
+      },
+    } satisfies LatticeHostTheme,
+  },
+  {
+    theme: "dark" as const,
+    expectedAccent: "rgb(138, 156, 62)",
+    expectedBody: "rgb(233, 233, 231)",
+    hostTheme: {
+      type: "lattice:host-theme",
+      version: 1,
+      theme: "dark",
+      tint: "graphite",
+      accent: "#8a9c3e",
+      translucency: "off",
+      translucent: false,
+      colors: {
+        chrome: "rgb(20, 20, 22)",
+        drawer: "rgb(27, 27, 29)",
+        panel: "rgb(26, 26, 28)",
+        editor: "rgb(32, 32, 35)",
+        elevated: "rgb(32, 32, 35)",
+        foreground: "rgb(233, 233, 231)",
+        muted: "rgb(160, 160, 167)",
+        faint: "rgb(136, 136, 143)",
+        border: "rgba(255, 255, 255, 0.075)",
+        strongBorder: "rgba(255, 255, 255, 0.12)",
+        accent: "rgb(138, 156, 62)",
+        accentSoft: "rgba(138, 156, 62, 0.14)",
+        accentContrast: "rgb(23, 23, 24)",
+        focusRing: "rgb(127, 151, 255)",
+        controlHover: "rgba(255, 255, 255, 0.07)",
+      },
+    } satisfies LatticeHostTheme,
+  },
+])(
+  "paints file links, external links, and markdown links in Lattice's $theme accent instead of Synara orange",
+  async ({ theme, expectedAccent, expectedBody, hostTheme }) => {
+    host.resolvedTheme = theme;
+    const pack = resolveThemePack(DEFAULT_THEME_STATE, theme);
+    const { variables } = buildThemeCssVariables(pack, theme);
+    const root = document.documentElement;
+    for (const [name, value] of Object.entries(variables)) {
+      if (value.trim().length > 0) root.style.setProperty(name, value);
+    }
+
+    const config: EmbedModeConfig = {
+      workspaceRoot: "/workspace",
+      theme,
+      surface: "chrome",
+      hostOrigin: "http://127.0.0.1:1420",
+      locale: "zh-CN",
+    };
+    applyEmbedTheme(config, hostTheme);
+
+    const screen = await render(
+      <div style={{ width: 420, padding: 16 }}>
+        <ChatMarkdown
+          text={[
+            "正文段落。",
+            "",
+            "[中期考核登记表-v4.docx](/workspace/中期考核登记表-v4.docx)",
+            "",
+            "[Lattice 文档](https://example.com/docs)",
+            "",
+            "[联系支持](mailto:support@example.com)",
+          ].join("\n")}
+          cwd="/workspace"
+          knownAbsoluteFilePaths={["/workspace/中期考核登记表-v4.docx"]}
+        />
+      </div>,
+    );
+
+    const bodyParagraph = screen.getByText("正文段落。").element();
+    const fileLink = screen.getByText("中期考核登记表-v4.docx").element();
+    const externalLink = screen.getByRole("link", { name: "Lattice 文档" }).element();
+    const plainLink = screen.getByText("联系支持").element();
+
+    expect(getComputedStyle(bodyParagraph).color).toBe(expectedBody);
+    expect(getComputedStyle(fileLink).color).toBe(expectedAccent);
+    expect(getComputedStyle(externalLink).color).toBe(expectedAccent);
+    expect(getComputedStyle(plainLink).color).toBe(expectedAccent);
+    expect(getComputedStyle(fileLink).color).not.toBe(expectedBody);
+
+    await screen.unmount();
+  },
+);
