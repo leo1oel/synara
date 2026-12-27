@@ -37,6 +37,7 @@ import {
   DEFAULT_THEME_STATE,
   resolveThemePack,
 } from "../theme/theme.logic";
+import { WorkspaceFileOpenerContext } from "../lib/workspaceFileOpener";
 import ChatMarkdown from "./ChatMarkdown";
 
 afterEach(() => {
@@ -82,6 +83,38 @@ it("preserves Lattice math, table scrolling and host links while prose streams",
   expect(table.scrollLeft).toBe(scrollLeft);
   await screen.getByRole("link", { name: "研究资料" }).click();
   expect(host.openExternalLink).toHaveBeenCalledExactlyOnceWith("https://example.com/research");
+  await screen.unmount();
+});
+
+// Intent: a reply's `path:line` link must survive Markdown's URL sanitizer, and a target
+// with nowhere to open must not look like a link.
+it("opens line links in an embed and leaves unopenable targets as text", async () => {
+  document.documentElement.dataset.synaraEmbed = "true";
+  const openFile = vi.fn(() => true);
+  const screen = await render(
+    <WorkspaceFileOpenerContext.Provider
+      value={{ openFile, canOpenFile: (path) => path !== "/workspace/" }}
+    >
+      <ChatMarkdown
+        text={[
+          "[第 24 行](main.tex:24)",
+          ':codex-file-citation{path="/workspace/章节/引言.tex" line="7"}',
+          "[项目根目录](/workspace/)",
+          "[未知协议](zotero://select/item)",
+        ].join("\n\n")}
+        cwd="/workspace"
+      />
+    </WorkspaceFileOpenerContext.Provider>,
+  );
+  await screen.getByRole("link", { name: "第 24 行" }).click();
+  await screen.getByRole("link", { name: "引言.tex:L7" }).click();
+  expect(openFile.mock.calls.map((call: unknown[]) => call[0])).toEqual([
+    "/workspace/main.tex:24",
+    "/workspace/章节/引言.tex:7",
+  ]);
+  expect(screen.getByRole("link").elements()).toHaveLength(2);
+  await expect.element(screen.getByText("项目根目录")).toBeVisible();
+  await expect.element(screen.getByText("未知协议")).toBeVisible();
   await screen.unmount();
 });
 

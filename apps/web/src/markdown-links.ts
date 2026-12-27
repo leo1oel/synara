@@ -6,6 +6,7 @@ import {
   workspaceRelativePathOf,
 } from "@synara/shared/path";
 
+import { pathLooksLikeKnownFile } from "./file-icons";
 import { resolvePathLinkTarget } from "./terminal-links";
 
 const WINDOWS_DRIVE_PATH_PATTERN = /^[A-Za-z]:[\\/]/;
@@ -17,6 +18,11 @@ const RELATIVE_FILE_NAME_PATTERN = /^[A-Za-z0-9._-]+\.[A-Za-z0-9_-]+(?::\d+){0,2
 const POSITION_SUFFIX_PATTERN = /:\d+(?::\d+)?$/;
 const POSITION_ONLY_PATTERN = /^\d+(?::\d+)?$/;
 const EMBEDDED_FILE_URI_PATTERN = /[\s,;]+file:/i;
+const LINE_SUFFIX_PATTERN = /:(\d+)(?:-\d+|:(\d+))?$/;
+const LINE_HASH_PATTERN = /^#L(\d+)(?:C(\d+))?(?:-L?\d+(?:C\d+)?)?$/i;
+const NON_FILE_NUMBER_SCHEME_PATTERN = /^(?:tel|sms|fax):/i;
+// Chinese prose continues straight after a path, with no space to end it.
+const FULLWIDTH_PUNCTUATION_PATTERN = /[，。；：、！？（）【】「」《》].*$/u;
 const POSIX_FILE_ROOT_PREFIXES = [
   "/Users/",
   "/home/",
@@ -180,8 +186,9 @@ function uniqueAbsolutePathEndingWith(
   return match;
 }
 
-function looksLikeAbsoluteFilePath(path: string): boolean {
+function looksLikeAbsoluteFilePath(path: string, embedded: boolean): boolean {
   const basename = pathBasename(path);
+  if (embedded) return /\.[A-Za-z0-9_-]+$/.test(basename);
   return basename.includes(".") && RELATIVE_FILE_NAME_PATTERN.test(basename);
 }
 
@@ -195,7 +202,10 @@ const BACKTICK_SPAN_PATTERN = /`([^`]+)`/g;
 const BARE_POSIX_ABSOLUTE_PATH_PATTERN =
   /(?:^|[\s(])(\/(?:Users|home|tmp|var|etc|opt|mnt|Volumes|private|root)\/[^\s`'")]*)/g;
 
-export function extractAbsoluteFilesystemPaths(text: string): string[] {
+export function extractAbsoluteFilesystemPaths(
+  text: string,
+  { embedded = false }: { readonly embedded?: boolean } = {},
+): string[] {
   const found = new Set<string>();
   const consider = (raw: string) => {
     const trimmed = raw.trim().replace(/[,.;]+$/, "");
@@ -210,7 +220,8 @@ export function extractAbsoluteFilesystemPaths(text: string): string[] {
     consider(match[1] ?? "");
   }
   for (const match of text.matchAll(BARE_POSIX_ABSOLUTE_PATH_PATTERN)) {
-    consider(match[1] ?? "");
+    const path = match[1] ?? "";
+    consider(embedded ? path.replace(FULLWIDTH_PUNCTUATION_PATTERN, "") : path);
   }
   return [...found];
 }
@@ -218,11 +229,14 @@ export function extractAbsoluteFilesystemPaths(text: string): string[] {
 function uniqueJoinAgainstKnownDirectories(
   suffix: string,
   knownAbsolutePaths: ReadonlyArray<string>,
+  embedded: boolean,
 ): string | null {
   const matches = new Set<string>();
   for (const rawPath of knownAbsolutePaths) {
     const candidate = pathWithoutPositionSuffix(rawPath).replaceAll("\\", "/");
-    if (!isUsableKnownAbsolutePath(candidate) || looksLikeAbsoluteFilePath(candidate)) continue;
+    if (!isUsableKnownAbsolutePath(candidate) || looksLikeAbsoluteFilePath(candidate, embedded)) {
+      continue;
+    }
     matches.add(joinAbsoluteDirectory(candidate, suffix));
   }
   return matches.size === 1 ? ([...matches][0] ?? null) : null;
@@ -231,6 +245,7 @@ function uniqueJoinAgainstKnownDirectories(
 export function resolveUniqueAbsoluteSuffixTarget(
   reference: string,
   knownAbsolutePaths: ReadonlyArray<string>,
+  { embedded = false }: { readonly embedded?: boolean } = {},
 ): string | null {
   const trimmed = reference.trim();
   if (trimmed.length === 0) return null;
@@ -249,7 +264,7 @@ export function resolveUniqueAbsoluteSuffixTarget(
 
   const match =
     uniqueAbsolutePathEndingWith(suffix, knownAbsolutePaths) ??
-    uniqueJoinAgainstKnownDirectories(suffix, knownAbsolutePaths) ??
+    uniqueJoinAgainstKnownDirectories(suffix, knownAbsolutePaths, embedded) ??
     (pathBasename(suffix) === suffix
       ? null
       : uniqueAbsolutePathEndingWith(pathBasename(suffix), knownAbsolutePaths));
@@ -263,8 +278,10 @@ export function resolveChatFileChipTarget(
   reference: string | undefined,
   cwd: string | undefined,
   knownAbsolutePaths?: ReadonlyArray<string>,
+  { embedded = false }: { readonly embedded?: boolean } = {},
 ): string | null {
   if (!reference) return null;
+  if (embedded) return resolveEmbeddedFileLinkTarget(reference, cwd, knownAbsolutePaths);
   const knownTarget =
     knownAbsolutePaths && knownAbsolutePaths.length > 0
       ? resolveUniqueAbsoluteSuffixTarget(reference, knownAbsolutePaths)
@@ -322,4 +339,53 @@ export function resolveMarkdownFileLinkTarget(
 
   if (!cwd) return null;
   return resolvePathLinkTarget(pathWithPosition, cwd);
+}
+
+// Embedded in Lattice, a link that is not a URL can only mean a file: WebKit drops
+// the frame's own navigation, so anything not treated as a file does nothing.
+function resolveEmbeddedFileLinkTarget(
+  href: string,
+  cwd: string | undefined,
+  knownAbsolutePaths: ReadonlyArray<string> = [],
+): string | null {
+  const rawHref = href.trim();
+  if (!rawHref || rawHref.startsWith("#") || rawHref.startsWith("//")) return null;
+  if (NON_FILE_NUMBER_SCHEME_PATTERN.test(rawHref)) return null;
+
+  const fileUrlTarget = rawHref.toLowerCase().startsWith("file:")
+    ? parseFileUrlHref(rawHref)
+    : null;
+  const source = fileUrlTarget ?? stripSearchAndHash(rawHref);
+  const decodedPath = fileUrlTarget
+    ? firstFileUriPath(source.path.trim())
+    : safeDecode(source.path.trim());
+  const suffixMatch = LINE_SUFFIX_PATTERN.exec(decodedPath);
+  const path = suffixMatch ? decodedPath.slice(0, suffixMatch.index) : decodedPath;
+  if (!path) return null;
+  if (
+    !WINDOWS_DRIVE_PATH_PATTERN.test(path) &&
+    !WINDOWS_UNC_PATH_PATTERN.test(path) &&
+    hasExternalScheme(path)
+  ) {
+    return null;
+  }
+
+  const [, line, column] = suffixMatch ?? LINE_HASH_PATTERN.exec(safeDecode(source.hash)) ?? [];
+  const reference = line ? `${path}:${line}${column ? `:${column}` : ""}` : path;
+  if (!isRelativePath(path)) return reference;
+  const knownTarget = resolveUniqueAbsoluteSuffixTarget(
+    reference,
+    knownAbsolutePaths.map(safeDecode),
+    { embedded: true },
+  );
+  if (knownTarget) return knownTarget;
+  return cwd ? resolvePathLinkTarget(reference, cwd) : null;
+}
+
+/** Whether the sanitizer must keep `path:line`, which it otherwise reads as a URL scheme. */
+export function isEmbeddedFileHrefWithColon(href: string): boolean {
+  if (WINDOWS_DRIVE_PATH_PATTERN.test(safeDecode(href))) return true;
+  const match = /^([^:?#]+):\d+(?:-\d+|:\d+)?(?:#.*)?$/.exec(href);
+  const path = match?.[1];
+  return path !== undefined && (/[./\\]/.test(path) || pathLooksLikeKnownFile(path));
 }

@@ -3651,6 +3651,11 @@ describe("ChatView transcript geometry (full app)", () => {
       );
       expect(rightDockState()).toBe("collapsed");
 
+      // Intent: the scroll-to-bottom button stays off a file link that starts a line.
+      const button = document.querySelector("button[aria-label='Scroll to bottom']")!;
+      const lane = button.parentElement!.getBoundingClientRect();
+      expect(button.getBoundingClientRect().left).toBeGreaterThan(lane.left + lane.width * 0.75);
+
       // Project files still go to Lattice's editor.
       readRow("main.tex")!.click();
       expect(postedToHost).toContainEqual({ type: "synara:open-file", filePath: "main.tex" });

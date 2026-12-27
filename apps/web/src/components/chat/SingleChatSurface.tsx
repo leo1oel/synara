@@ -1,7 +1,7 @@
 import { i18n, useTranslation } from "~/i18n";
 import { flushWorkspaceEditors } from "~/lib/workspaceEditorSession";
 import type { FileDiffMetadata } from "@pierre/diffs/react";
-import { isWorkspaceRelativePathSafe } from "@synara/shared/path";
+import { isLocalAbsolutePath, isWorkspaceRelativePathSafe } from "@synara/shared/path";
 import type { ProjectId, ResolvedKeybindingsConfig, ThreadId, TurnId } from "@synara/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
@@ -501,14 +501,13 @@ export function SingleChatSurface(props: {
       });
   };
   // Lattice's embedded dock holds only the simulator, so a reference never opens
-  // a dock pane there: workspace files (directories included) go to the host's
-  // editor, an image outside the workspace opens in the image viewer, and any
-  // other reference renders without a click.
+  // a dock pane there: an image outside the workspace opens in the image viewer
+  // and every other file or directory goes to the host.
   const embeddedFileOpener: WorkspaceFileOpener = {
     openFile: (path, beforeOpen) => {
       const target = resolveEmbeddedFileOpenTarget(path, workspaceRoot);
       if (target?.kind === "host") {
-        if (!postOpenFileToLattice(readEmbedMode(), target.relativePath)) {
+        if (!postOpenFileToLattice(readEmbedMode(), target.path, target)) {
           return false;
         }
         beforeOpen?.();
@@ -522,6 +521,10 @@ export function SingleChatSurface(props: {
       return false;
     },
     canOpenFile: (path) => resolveEmbeddedFileOpenTarget(path, workspaceRoot) !== null,
+    canOpenReadFile: (path) => {
+      const target = resolveEmbeddedFileOpenTarget(path, workspaceRoot);
+      return target?.kind === "image" || (!!target && !isLocalAbsolutePath(target.path));
+    },
     prefetchFile: prefetchOpenerFile,
   };
   // Chat surface: file references open in the right-dock file pane, while the

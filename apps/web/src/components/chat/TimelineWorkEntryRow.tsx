@@ -952,7 +952,9 @@ export const TimelineWorkEntryRow = memo(function TimelineWorkEntryRow(props: {
   const readDetailPath =
     opener !== null && !canOpenAgentActivity ? workEntryReadFilePath(workEntry) : null;
   const readFilePath =
-    readDetailPath !== null && canOpenWorkspaceFileReference(opener, readDetailPath)
+    readDetailPath !== null &&
+    (opener?.canOpenReadFile?.(readDetailPath) ??
+      canOpenWorkspaceFileReference(opener, readDetailPath))
       ? readDetailPath
       : null;
   const canOpenReadFile = readFilePath !== null;

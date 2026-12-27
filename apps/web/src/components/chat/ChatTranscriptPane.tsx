@@ -32,6 +32,7 @@ import { type ExpandedImagePreview } from "./ExpandedImagePreview";
 import { ChatEmptyStateHero } from "./ChatEmptyStateHero";
 import { ExternalScrollbar } from "../ui/external-scrollbar";
 import { ScrollToBottomButton } from "./ScrollToBottomButton";
+import { readEmbedMode } from "../../embedMode";
 import { MessagesTimeline, type MessagesTimelineController } from "./MessagesTimeline";
 import { MessageTrail } from "./MessageTrail";
 import { createActiveTrailStore, deriveMessageTrailItems } from "./messageTrail.logic";
@@ -525,6 +526,7 @@ export const ChatTranscriptPane = memo(function ChatTranscriptPane({
           <ScrollToBottomButton
             visible={scrollButtonVisible}
             onClick={onScrollToBottom}
+            align={readEmbedMode() ? "end" : "center"}
             frameStyle={scrollButtonFrameStyle}
           />
         ) : null}

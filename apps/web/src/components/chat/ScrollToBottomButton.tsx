@@ -9,16 +9,20 @@ export function ScrollToBottomButton({
   visible,
   onClick,
   frameStyle,
+  align = "center",
 }: {
   readonly visible: boolean;
   readonly onClick: () => void;
   readonly frameStyle?: CSSProperties | undefined;
+  /** "end" keeps the button off lines that start at the left, as a lone file link does. */
+  readonly align?: "center" | "end";
 }) {
   const { t } = useTranslation();
   return (
     <div
       className={cn(
-        "pointer-events-none absolute inset-x-0 bottom-6 z-30 flex justify-center py-1",
+        "pointer-events-none absolute inset-x-0 bottom-6 z-30 flex py-1",
+        align === "end" ? "justify-end pe-2" : "justify-center",
         DISCLOSURE_CONTENT_MOTION_CLASS,
         visible ? "translate-y-0 opacity-100" : "-translate-y-1 opacity-0",
       )}
