@@ -807,6 +807,17 @@ describe("Lattice embed mode", () => {
       "--lattice-settings-accent",
       "rgb(73, 139, 220)",
     );
+    for (const token of [
+      "--color-text-accent",
+      "--color-icon-accent",
+      "--color-token-link",
+      "--color-token-text-link-foreground",
+      "--color-token-text-link-active-foreground",
+      "--info",
+      "--info-foreground",
+    ]) {
+      expect(stubs.setProperty).toHaveBeenCalledWith(token, "rgb(73, 139, 220)");
+    }
     expect(stubs.setProperty).toHaveBeenCalledWith("--primary", "rgb(73, 139, 220)");
     expect(stubs.setProperty).toHaveBeenCalledWith("--primary-foreground", "rgb(23, 23, 24)");
 
@@ -817,6 +828,36 @@ describe("Lattice embed mode", () => {
     initializeEmbedMode();
     expect(reloaded.setProperty).toHaveBeenCalledWith("--app-shell-background", "rgb(23, 20, 16)");
     expect(reloaded.setProperty).not.toHaveBeenCalledWith("--app-shell-background", "#141416");
+  });
+
+  it("sets Lattice's ink-green accent into link and accent tokens before host-theme arrives", () => {
+    const light = installBrowserStubs("light");
+    initializeEmbedMode();
+    for (const token of [
+      "--color-text-accent",
+      "--color-icon-accent",
+      "--color-token-link",
+      "--color-token-text-link-foreground",
+      "--color-token-text-link-active-foreground",
+      "--info",
+      "--info-foreground",
+    ]) {
+      expect(light.setProperty).toHaveBeenCalledWith(token, "#4e5c1d");
+    }
+
+    const dark = installBrowserStubs("dark");
+    initializeEmbedMode();
+    for (const token of [
+      "--color-text-accent",
+      "--color-icon-accent",
+      "--color-token-link",
+      "--color-token-text-link-foreground",
+      "--color-token-text-link-active-foreground",
+      "--info",
+      "--info-foreground",
+    ]) {
+      expect(dark.setProperty).toHaveBeenCalledWith(token, "#8a9c3e");
+    }
   });
 
   it("keeps Synara's neutral primary for a Graphite host palette", () => {
