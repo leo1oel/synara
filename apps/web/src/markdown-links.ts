@@ -202,6 +202,17 @@ const BACKTICK_SPAN_PATTERN = /`([^`]+)`/g;
 const BARE_POSIX_ABSOLUTE_PATH_PATTERN =
   /(?:^|[\s(])(\/(?:Users|home|tmp|var|etc|opt|mnt|Volumes|private|root)\/[^\s`'")]*)/g;
 
+// A bare prose path stops at the first space, so "/x/My Papers/a.tex" reads as the
+// folder "/x/My" and would draw the reply's relative links into it. Chinese prose
+// puts a space between Latin and Han text, never inside a run of Han.
+function mayContinuePastSpace(path: string, rest: string): boolean {
+  if (/[,.;:]$/.test(path) || !/^[ \t]/.test(rest)) return false;
+  const [clause = ""] = rest.split(/[\n，。；：！？（）\[\]`|<>"]/);
+  if (/\/|\.[A-Za-z][A-Za-z0-9]{0,7}(?![A-Za-z0-9])/.test(clause)) return true;
+  if (/^\s*\p{Script=Han}/u.test(clause)) return /\p{Script=Han}$/u.test(path);
+  return /^\s*[\p{L}\p{N}(&]/u.test(clause);
+}
+
 export function extractAbsoluteFilesystemPaths(
   text: string,
   { embedded = false }: { readonly embedded?: boolean } = {},
@@ -221,7 +232,21 @@ export function extractAbsoluteFilesystemPaths(
   }
   for (const match of text.matchAll(BARE_POSIX_ABSOLUTE_PATH_PATTERN)) {
     const path = match[1] ?? "";
-    consider(embedded ? path.replace(FULLWIDTH_PUNCTUATION_PATTERN, "") : path);
+    if (!embedded) {
+      consider(path);
+      continue;
+    }
+    const trimmed = path.replace(FULLWIDTH_PUNCTUATION_PATTERN, "");
+    // A cut path with a file name can only match a link naming that file; a cut
+    // folder would take every relative link.
+    if (
+      trimmed === path &&
+      !looksLikeAbsoluteFilePath(pathWithoutPositionSuffix(path), true) &&
+      mayContinuePastSpace(path, text.slice(match.index + match[0].length))
+    ) {
+      continue;
+    }
+    consider(trimmed);
   }
   return [...found];
 }

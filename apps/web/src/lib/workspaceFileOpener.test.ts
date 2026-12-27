@@ -268,6 +268,42 @@ describe("a reply's link in Lattice", () => {
   });
 });
 
+// Intent: a folder written in prose takes the reply's relative links only when its
+// whole name was read; a name with a space is cut there and must take none.
+describe("a relative link beside a bare absolute path in Lattice", () => {
+  const root = "/Users/ada/thesis";
+  const open = (message: string) =>
+    resolveChatFileChipTarget(
+      "intro.tex",
+      root,
+      extractAbsoluteFilesystemPaths(message, { embedded: true }),
+      { embedded: true },
+    );
+
+  it.each([
+    "稿子在 /Users/ada/My Papers/thesis/main.tex，见下",
+    "缓存在 /Users/ada/Library/Application Support/Lattice 目录下",
+    "旧稿归在 /Users/ada/My Drafts。",
+    "Saved under /Users/ada/My Drafts",
+    "附件是 /Users/ada/中期 报告.docx",
+    "放在 /Users/ada/项目 资料 里",
+    "(/Users/ada/My Papers/main.tex)",
+  ])("stays in the project beside %s", (message) => {
+    expect(open(message)).toBe(`${root}/intro.tex`);
+  });
+
+  it.each([
+    "/Users/ada/other",
+    "目录是 /Users/ada/other。",
+    "目录是 /Users/ada/other，入口如下",
+    "目录是 /Users/ada/other 里的这个",
+    "In /Users/ada/other, open this",
+    "| /Users/ada/other | 入口 |",
+  ])("follows the folder named by %s", (message) => {
+    expect(open(message)).toBe("/Users/ada/other/intro.tex");
+  });
+});
+
 // Intent: Lattice refuses ".", ".." and empty path segments, and jumps to the link's line.
 describe("every path an embedded link can name", () => {
   const root = "/Users/ada/thesis";

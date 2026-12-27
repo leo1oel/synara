@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 const seams = vi.hoisted(() => ({ copy: vi.fn(async (_text: string) => undefined) }));
 vi.mock("../hooks/useCopyToClipboard", () => ({
   copyTextToClipboard: seams.copy,
+  useCopyEmailAddressToClipboard: () => () => {},
   useCopyToClipboard: () => ({ copyToClipboard: seams.copy, isCopied: false }),
 }));
 

@@ -222,6 +222,26 @@ export function useCopyThreadIdToClipboard(): (threadId: string) => void {
     });
 }
 
+export function useCopyEmailAddressToClipboard(): (mailtoHref: string) => void {
+  const { t } = useTranslation();
+
+  const copy = useCopyWithToasts();
+  return (mailtoHref: string) => {
+    const encoded = mailtoHref.slice("mailto:".length).split("?")[0] || mailtoHref;
+    let address = encoded;
+    try {
+      address = decodeURIComponent(encoded);
+    } catch {
+      // A stray "%" is part of the address as written.
+    }
+    copy(address, {
+      successTitle: t("common:emailAddressCopied"),
+      successDescription: address,
+      errorTitle: t("common:failedToCopyEmailAddress"),
+    });
+  };
+}
+
 /** Copy a shell command to paste into a terminal, with the shared copy toasts. */
 export function useCopyTerminalCommandToClipboard(): (command: string) => void {
   const { t } = useTranslation();
