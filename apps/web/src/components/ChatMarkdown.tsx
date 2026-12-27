@@ -45,7 +45,11 @@ import ReactMarkdown from "react-markdown";
 import { defaultUrlTransform } from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
-import { copyTextToClipboard, useCopyToClipboard } from "../hooks/useCopyToClipboard";
+import {
+  copyTextToClipboard,
+  useCopyEmailAddressToClipboard,
+  useCopyToClipboard,
+} from "../hooks/useCopyToClipboard";
 import { resolveDiffThemeName, type DiffThemeName } from "../lib/diffTheme";
 import { fnv1a32 } from "../lib/diffTheme";
 import { registerIdleCacheReclaimer } from "../lib/rendererIdleCacheRegistry";
@@ -1966,6 +1970,7 @@ const MARKDOWN_COMPONENTS: Components = {
       </MarkdownRenderContext.Provider>
     );
     const linkActions = useContext(ChatLinkActionsContext);
+    const copyEmailAddress = useCopyEmailAddressToClipboard();
     const restoredHref = href ? restoreLiteralDollarPlaceholders(href) : href;
     const threadHref = restoredHref?.startsWith("thread://")
       ? restoredHref.slice("thread://".length)
@@ -2007,6 +2012,7 @@ const MARKDOWN_COMPONENTS: Components = {
       ? null
       : resolveChatFileChipTarget(restoredHref, cwd, knownAbsoluteFilePaths, { embedded });
     if (!targetPath) {
+      const mailHref = embedded && /^mailto:/i.test(restoredHref ?? "") ? restoredHref : undefined;
       // The sanitizer empties a scheme it refuses, which leaves nothing to open.
       if (embedded && !restoredHref) return <>{linkedChildren}</>;
       return (
@@ -2016,6 +2022,15 @@ const MARKDOWN_COMPONENTS: Components = {
           target="_blank"
           rel="noopener noreferrer"
           className={isExternalHttp ? MARKDOWN_EXTERNAL_LINK_CLASS_NAME : props.className}
+          {...(mailHref
+            ? {
+                // Lattice opens neither this frame's new window nor a mailto: it is sent.
+                onClick: (event: React.MouseEvent) => {
+                  event.preventDefault();
+                  copyEmailAddress(mailHref);
+                },
+              }
+            : {})}
           {...(isExternalHttp
             ? {
                 onClick: (event: React.MouseEvent) => {

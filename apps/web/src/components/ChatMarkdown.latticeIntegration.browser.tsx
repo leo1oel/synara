@@ -38,6 +38,7 @@ import {
   resolveThemePack,
 } from "../theme/theme.logic";
 import { WorkspaceFileOpenerContext } from "../lib/workspaceFileOpener";
+import { toastManager } from "./ui/toast";
 import ChatMarkdown from "./ChatMarkdown";
 
 afterEach(() => {
@@ -115,6 +116,27 @@ it("opens line links in an embed and leaves unopenable targets as text", async (
   expect(screen.getByRole("link").elements()).toHaveLength(2);
   await expect.element(screen.getByText("项目根目录")).toBeVisible();
   await expect.element(screen.getByText("未知协议")).toBeVisible();
+  await screen.unmount();
+});
+
+// Intent: Lattice drops a mailto: the frame navigates to, so a click must still do something.
+it("copies the address of a mailto: link in an embed and says so", async () => {
+  document.documentElement.dataset.synaraEmbed = "true";
+  const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+  const toast = vi.spyOn(toastManager, "add");
+  const screen = await render(
+    <ChatMarkdown
+      text={"[联系作者](mailto:first%20last@example.com?subject=Hi)，或 editor@example.org"}
+      cwd="/workspace"
+    />,
+  );
+  await screen.getByRole("link", { name: "联系作者" }).click();
+  await screen.getByRole("link", { name: "editor@example.org" }).click();
+  expect(writeText.mock.calls).toEqual([["first last@example.com"], ["editor@example.org"]]);
+  await expect
+    .poll(() => toast.mock.calls.map(([added]) => added.description))
+    .toEqual(["first last@example.com", "editor@example.org"]);
+  vi.restoreAllMocks();
   await screen.unmount();
 });
 
