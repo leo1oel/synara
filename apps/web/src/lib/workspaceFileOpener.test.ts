@@ -1,4 +1,5 @@
 import { extractAbsoluteFilesystemPaths, resolveChatFileChipTarget } from "../markdown-links";
+import { posix } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   markdownFilePathHref,
@@ -264,6 +265,49 @@ describe("a reply's link in Lattice", () => {
   ])("keeps a neighbouring link in place beside %s", (message) => {
     expect(open("chapters/intro.tex", message)).toEqual(host("chapters/intro.tex"));
     expect(open("paper.pdf", message)).toEqual(host("paper.pdf"));
+  });
+});
+
+// Intent: Lattice refuses ".", ".." and empty path segments, and jumps to the link's line.
+describe("every path an embedded link can name", () => {
+  const root = "/Users/ada/thesis";
+  const names = ["a", "中 文", ".", "..", ""];
+  const tails = [[""]];
+  for (let length = 1; length <= 4; length++) {
+    tails.push(
+      ...tails
+        .filter((tail) => tail.length === length)
+        .flatMap((tail) => names.map((name) => [...tail, name])),
+    );
+  }
+
+  it("reaches the host clean, relative only inside the workspace, with its position", () => {
+    const wrong: string[] = [];
+    for (const [, ...segments] of tails) {
+      for (const prefix of ["", `${root}/`, "/Users/ada/other/"]) {
+        const path = `${prefix}${segments.join("/")}`;
+        // A leading "//" names a network share, which posix.resolve cannot model.
+        if (!path || path.startsWith("//")) continue;
+        for (const [suffix, position] of [
+          ["", {}],
+          [":24", { line: 24 }],
+          [":24:3", { line: 24, column: 3 }],
+        ] as const) {
+          const file = posix.resolve(root, path);
+          const expected =
+            file === root
+              ? null
+              : {
+                  kind: "host",
+                  path: file.startsWith(`${root}/`) ? posix.relative(root, file) : file,
+                  ...position,
+                };
+          const actual = resolveEmbeddedFileOpenTarget(`${path}${suffix}`, root);
+          if (JSON.stringify(actual) !== JSON.stringify(expected)) wrong.push(`${path}${suffix}`);
+        }
+      }
+    }
+    expect(wrong).toEqual([]);
   });
 });
 
