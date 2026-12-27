@@ -1683,8 +1683,8 @@ export function applyEmbedTheme(
           faint: "#88888f",
           border: "rgba(255, 255, 255, 0.075)",
           strongBorder: "rgba(255, 255, 255, 0.12)",
-          accent: "#e7e7e4",
-          accentSoft: "rgba(255, 255, 255, 0.1)",
+          accent: "#8a9c3e",
+          accentSoft: "rgba(138, 156, 62, 0.14)",
         }
       : {
           background: usesDrawerSurface ? "#f9f9fa" : "#efeff0",
@@ -1700,8 +1700,8 @@ export function applyEmbedTheme(
           faint: "#6c6c72",
           border: "rgba(28, 28, 31, 0.09)",
           strongBorder: "rgba(28, 28, 31, 0.14)",
-          accent: "#303033",
-          accentSoft: "rgba(48, 48, 51, 0.08)",
+          accent: "#4e5c1d",
+          accentSoft: "rgba(78, 92, 29, 0.08)",
         };
   // Lattice's host palette replaces the Graphite table once it arrives; until
   // then (and from a Lattice that never sends one) the table above stands.
@@ -1771,6 +1771,15 @@ export function applyEmbedTheme(
     "--color-text-foreground": colors.foreground,
     "--color-text-foreground-secondary": colors.muted,
     "--color-text-foreground-tertiary": colors.faint,
+    // `buildThemeCssVariables` writes resolved literal colors into every accent/link alias,
+    // so override each alias here to replace Synara's standalone accent with Lattice's.
+    "--color-text-accent": colors.accent,
+    "--color-icon-accent": colors.accent,
+    "--color-token-link": colors.accent,
+    "--color-token-text-link-foreground": colors.accent,
+    "--color-token-text-link-active-foreground": colors.accent,
+    "--info": colors.accent,
+    "--info-foreground": colors.accent,
     "--color-icon-primary": colors.foreground,
     "--color-icon-secondary": colors.muted,
     "--color-border": colors.border,
