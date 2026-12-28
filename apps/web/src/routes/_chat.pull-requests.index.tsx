@@ -1,10 +1,7 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 
-import {
-  CHAT_BACKGROUND_CLASS_NAME,
-  CHAT_MAIN_CONTENT_SURFACE_CLASS_NAME,
-  CHAT_MAIN_VIEWPORT_SHELL_CLASS_NAME,
-} from "~/components/chat/composerPickerStyles";
+import { ContentCard } from "~/components/ContentCard";
+import { CHAT_BACKGROUND_CLASS_NAME } from "~/components/chat/composerPickerStyles";
 import { GitHubInbox } from "~/components/githubInbox/GitHubInbox";
 import { GitHubInboxSidechatDock } from "~/components/githubInbox/GitHubInboxSidechatDock";
 import {
@@ -48,10 +45,9 @@ function GitHubInboxRouteView() {
   const sidechat = useGitHubInboxSidechat(selection);
 
   return (
-    <div
+    <ContentCard
       className={cn(
-        CHAT_MAIN_VIEWPORT_SHELL_CLASS_NAME,
-        CHAT_MAIN_CONTENT_SURFACE_CLASS_NAME,
+        CHAT_BACKGROUND_CLASS_NAME,
         "font-system-ui text-[var(--color-text-foreground)]",
       )}
     >
@@ -96,6 +92,6 @@ function GitHubInboxRouteView() {
           onNewSidechat={sidechat.newSidechat}
         />
       ) : null}
-    </div>
+    </ContentCard>
   );
 }

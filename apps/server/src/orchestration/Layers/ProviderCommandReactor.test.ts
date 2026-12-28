@@ -17,6 +17,7 @@ import {
   CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   EventId,
+  MessageId,
   RuntimeItemId,
   ServerSettingsError,
   ThreadId,
@@ -45,6 +46,7 @@ import { ProviderCommandReactor } from "../Services/ProviderCommandReactor.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { importThreadsFromHome } from "../../threadHomeImport.ts";
 import { makeSynaraHomeRuntime } from "../testing/synaraHomeFixture.ts";
+import { probeMapEntries } from "../../testing/mapEntryProbe.ts";
 import {
   asProjectId,
   asEventId,
@@ -1382,6 +1384,45 @@ describe("ProviderCommandReactor", () => {
         }
       },
     );
+  });
+
+  it("forgets a deleted thread's session flags", async () => {
+    const threadId = ThreadId.makeUnsafe("thread-1");
+    const flags = probeMapEntries((key, value) => key === threadId && typeof value === "boolean");
+    try {
+      const harness = await createHarness();
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.makeUnsafe("session-flags-turn"),
+          threadId,
+          message: {
+            messageId: MessageId.makeUnsafe("session-flags-message"),
+            role: "user",
+            text: "hello",
+            attachments: [],
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      await harness.drain();
+      expect(flags.retained()).toBeGreaterThan(0);
+
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.delete",
+          commandId: CommandId.makeUnsafe("session-flags-delete"),
+          threadId,
+        }),
+      );
+      await harness.drain();
+      expect(flags.retained()).toBe(0);
+    } finally {
+      flags.restore();
+    }
   });
 
   it("includes passive completion context only on a human send and preserves the visible user message", async () => {

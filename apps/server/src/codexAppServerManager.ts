@@ -273,6 +273,7 @@ interface CodexSessionContext {
   collabReceiverParents: Map<string, string>;
   reviewTurnIds: Set<TurnId>;
   recentParentTurns?: Map<TurnId, string | null>;
+  acknowledgedInterruptTurnId?: TurnId;
   pendingNativeStart?: { turnId: TurnId; observed: ReturnType<typeof Promise.withResolvers<void>> };
   taskCompleteFallback?:
     | {
@@ -2119,6 +2120,16 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
       return;
     }
 
+    const interruptNativeTurn = async (nativeTurnId: TurnId) => {
+      await this.sendRequest(context, "turn/interrupt", {
+        threadId: providerThreadId,
+        turnId: nativeTurnId,
+      });
+      if (providerThreadIdOverride === undefined) {
+        context.acknowledgedInterruptTurnId = nativeTurnId;
+      }
+    };
+
     log.info("[codex-review] turn/interrupt requested", {
       threadId,
       providerThreadId,
@@ -2141,13 +2152,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
       gatewayRevocationError = error;
     }
     try {
-      await Promise.all([
-        this.sendRequest(context, "turn/interrupt", {
-          threadId: providerThreadId,
-          turnId: effectiveTurnId,
-        }),
-        gatewayCancellation,
-      ]);
+      await Promise.all([interruptNativeTurn(effectiveTurnId), gatewayCancellation]);
       if (gatewayRevocationError !== undefined) throw gatewayRevocationError;
       log.info("[codex-review] turn/interrupt acknowledged", {
         threadId,
@@ -2190,10 +2195,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
             throw error;
           }
           try {
-            await this.sendRequest(context, "turn/interrupt", {
-              threadId: providerThreadId,
-              turnId: effectiveTurnId,
-            });
+            await interruptNativeTurn(effectiveTurnId);
           } catch (retryError) {
             if (!this.isTurnAlreadyIdleError(retryError)) throw retryError;
             const retryNativeState = context.recentParentTurns?.get(effectiveTurnId);
@@ -2259,10 +2261,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
           nextTurnId: latestReviewTurnId,
         });
         await Promise.all([
-          this.sendRequest(context, "turn/interrupt", {
-            threadId: providerThreadId,
-            turnId: latestReviewTurnId,
-          }),
+          interruptNativeTurn(latestReviewTurnId),
           this.cancelGatewayTurn(context, latestReviewTurnId),
         ]);
         context.reviewTurnIds.add(latestReviewTurnId);
@@ -3439,6 +3438,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
         historicalOpenTerminalError(context) ??
         new Error("Session stopped before request completed.");
       this.rejectPendingRequests(context, stopError);
+      this.settleAcknowledgedInterrupt(context);
       if (this.hasPendingHumanRequests(context)) {
         // Answer parked server requests while stdin is writable, then close; time-boxed so a child not reading stdin cannot stall teardown.
         settleBeforeTeardown = withCodexPendingSettleDeadline(
@@ -3489,6 +3489,19 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     );
     context.stopPromise = stopPromise;
     return stopPromise;
+  }
+
+  /** Codex acknowledges turn/interrupt before it sends the turn's ending, which stopping the session would discard. */
+  private settleAcknowledgedInterrupt(context: CodexSessionContext): void {
+    const turnId = context.acknowledgedInterruptTurnId;
+    if (turnId === undefined || context.session.activeTurnId !== turnId) return;
+    this.handleServerNotification(context, {
+      method: "turn/completed",
+      params: {
+        threadId: readResumeThreadId({ resumeCursor: context.session.resumeCursor }),
+        turn: { id: turnId, status: "interrupted" },
+      },
+    });
   }
 
   listSessions(): ProviderSession[] {

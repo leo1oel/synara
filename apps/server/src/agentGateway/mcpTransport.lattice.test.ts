@@ -155,6 +155,8 @@ const NEVER_EXPOSED = [
   "browser_navigate",
   "synara_list_mates",
   "design_create_artifact",
+  // Exa trains on queries, so Lattice does not offer it (approved 2.7.1 merge plan).
+  "synara_web_search",
 ];
 
 const tool = (name: string): ToolEntry => ({

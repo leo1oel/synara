@@ -510,6 +510,7 @@
   "reportQueuedLocally": "Report queued locally",
   "reviewIsUnavailable": "Review is unavailable",
   "somethingWentWrong": "Something went wrong.",
+  "synaraIsBusyTryAgain": "Synara is busy right now. Try again in a moment.",
   "synaraServerIsBusy": "Synara server is busy",
   "threadUpdatesPaused": "Thread updates paused",
   "unavailableUseAuto": "Unavailable, use Auto",
@@ -1312,5 +1313,16 @@
   "resend": "Resend",
   "sentCodeToEmail": "We sent a 6-digit code to <email>{{email}}</email>",
   "didntGetIt": "Didn't get it?",
-  "resendCode": "Resend code"
+  "resendCode": "Resend code",
+  "profileModelUsage": "Model usage",
+  "profileTokens": "Tokens",
+  "profileApis": "APIs",
+  "profileShare": "Share",
+  "profileTokenPercent": "Token %",
+  "profileApiValue": "API value",
+  "profilePricedOnly": "Priced tokens only",
+  "profileLifetimeValue": "Lifetime API value",
+  "profileNoRates": "No input rates available for these models.",
+  "profileInputRates": "USD at standard API input rates (LiteLLM, {{date}}). Actual charges may differ.",
+  "profilePartialRates": "Unpriced tokens are excluded. A dash means pricing is unavailable or incomplete."
 }

@@ -1728,7 +1728,7 @@ export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependenc
                   state: "failed",
                   stopReason: null,
                   errorMessage,
-                  item: { prompt: promptParts, error },
+                  item: { prompt: turnId, error },
                 });
                 // A failed prompt leaves the agy child unusable; drop it from
                 // routing so the next send recovers instead of reusing it.
@@ -1760,7 +1760,7 @@ export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependenc
                     ? { errorMessage: completion.errorMessage }
                     : {}),
                   ...(result.usage ? { usage: result.usage } : {}),
-                  item: { prompt: promptParts, result },
+                  item: { prompt: turnId, result },
                 };
                 if (
                   completion.state === "completed" &&
@@ -1780,7 +1780,7 @@ export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependenc
             settleTurn(ctx, turnId, {
               state: "cancelled",
               stopReason: "cancelled",
-              item: { prompt: promptParts, interrupted: true },
+              item: { prompt: turnId, interrupted: true },
             }).pipe(Effect.asVoid),
           ),
           Effect.ignoreCause({ log: true }),
