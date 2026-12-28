@@ -3538,17 +3538,42 @@ input {
   background-color: color-mix(in srgb, var(--foreground) 10%, transparent);
 }
 
-/* Selection follows the Lattice host's interaction accent, not the web app's own accent. */
+html[data-synara-embed="true"] {
+  --embed-selection-color: rgb(61 122 242 / 35%);
+  --embed-selection: var(--embed-selection-color);
+}
+
 html[data-synara-embed="true"] ::selection {
-  background-color: color-mix(
-    in srgb,
-    var(--lattice-settings-accent, var(--color-text-accent, var(--color-blue-500))) 24%,
-    transparent
-  );
+  background-color: var(--embed-selection);
 }
 
 html[data-synara-embed="true"] ::selection:window-inactive {
-  background-color: color-mix(in srgb, var(--foreground) 10%, transparent);
+  background-color: var(--embed-selection);
+}
+
+html[data-synara-embed="true"] [data-drawn-selection] {
+  --embed-selection: transparent;
+}
+
+html[data-synara-embed="true"] [data-chat-scroll-container] [data-selection-host] {
+  position: relative;
+}
+
+.embed-selection {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+  user-select: none;
+  fill: var(--embed-selection-color);
+  fill-rule: evenodd;
+  mix-blend-mode: multiply;
+}
+
+.dark .embed-selection {
+  mix-blend-mode: screen;
 }
 
 /* Chat transcript scrollbar: keep idle chats visually quiet and fade the
