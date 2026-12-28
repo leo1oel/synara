@@ -10,6 +10,10 @@ import { Loader2Icon, XIcon } from "~/lib/icons";
 import { cn } from "~/lib/utils";
 import { MAX_WAVEFORM_SAMPLES } from "~/lib/voiceRecorder";
 import { Button } from "../ui/button";
+import {
+  COMPOSER_ACTION_CIRCLE_CLASS_NAME,
+  COMPOSER_PRIMARY_ACTION_CLASS_NAME,
+} from "./composerPickerStyles";
 
 interface ComposerVoiceRecorderBarProps {
   disabled?: boolean;
@@ -136,7 +140,7 @@ export function ComposerVoiceRecorderBar(props: ComposerVoiceRecorderBarProps) {
         type="button"
         variant="prominent"
         size="icon-xs"
-        className="size-7 rounded-full sm:size-7"
+        className={cn(COMPOSER_ACTION_CIRCLE_CLASS_NAME, COMPOSER_PRIMARY_ACTION_CLASS_NAME)}
         aria-label={
           props.isTranscribing ? t("chat:composer_transcribingVoice") : t("chat:stopVoiceRecording")
         }

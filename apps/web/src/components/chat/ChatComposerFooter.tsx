@@ -21,6 +21,7 @@ import { ComposerVoiceButton } from "./ComposerVoiceButton";
 import { ComposerVoiceRecorderBar } from "./ComposerVoiceRecorderBar";
 import {
   COMPOSER_ACTION_CIRCLE_CLASS_NAME,
+  COMPOSER_PRIMARY_ACTION_CLASS_NAME,
   COMPOSER_FOOTER_ROW_CLASS_NAME,
 } from "./composerPickerStyles";
 interface ChatComposerFooterProps {
@@ -246,7 +247,7 @@ export function ChatComposerFooter({
               type="submit"
               variant="prominent"
               size="icon-xs"
-              className={COMPOSER_ACTION_CIRCLE_CLASS_NAME}
+              className={cn(COMPOSER_ACTION_CIRCLE_CLASS_NAME, COMPOSER_PRIMARY_ACTION_CLASS_NAME)}
               disabled={
                 pendingInput.responding ||
                 (pendingInput.progress.isLastQuestion
@@ -413,7 +414,10 @@ export function ChatComposerFooter({
                 type={showResume ? "button" : "submit"}
                 variant="prominent"
                 size="icon-xs"
-                className={COMPOSER_ACTION_CIRCLE_CLASS_NAME}
+                className={cn(
+                  COMPOSER_ACTION_CIRCLE_CLASS_NAME,
+                  COMPOSER_PRIMARY_ACTION_CLASS_NAME,
+                )}
                 disabled={
                   submission.busy ||
                   submission.connecting ||

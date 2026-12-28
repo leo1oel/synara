@@ -169,6 +169,8 @@ export const COMPOSER_EDITOR_PADDING_CLASS_NAME = [
   "pb-[var(--app-density-composer-editor-padding-bottom,0.5rem)]",
 ].join(" ");
 export const COMPOSER_ACTION_CIRCLE_CLASS_NAME = "size-7 shrink-0 rounded-full sm:size-7";
+/** Send, stop and resume: index.css paints these with Lattice's primary fill in its light embed. */
+export const COMPOSER_PRIMARY_ACTION_CLASS_NAME = "composer-primary-action";
 
 export const COMPOSER_SINGLE_ROW_SURFACE_CLASS_NAME =
   "grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-1 p-1.5";
