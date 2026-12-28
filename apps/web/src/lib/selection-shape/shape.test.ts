@@ -220,5 +220,6 @@ describe("selectionPath, over generated pages and selections", () => {
       }),
       { seed: 923, numRuns: 4000 },
     );
-  });
+    // 4,000 pure-CPU cases take about 12 s on a CI runner.
+  }, 30_000);
 });
