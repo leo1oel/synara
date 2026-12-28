@@ -99,6 +99,7 @@ import {
   COMPOSER_NODE_CLASSES,
   type ComposerInlineTokenNode,
 } from "./composer-nodes";
+import { ComposerDrawnSelectionPlugin } from "./ComposerDrawnSelectionPlugin";
 import { ComposerDrawnCaretPlugin, shouldDrawComposerCaret } from "./ComposerDrawnCaretPlugin";
 
 const DRAW_COMPOSER_CARET =
@@ -1473,6 +1474,7 @@ function ComposerPromptEditorInner({
           ErrorBoundary={LexicalErrorBoundary}
         />
         {DRAW_COMPOSER_CARET ? <ComposerDrawnCaretPlugin /> : null}
+        <ComposerDrawnSelectionPlugin />
         <OnChangePlugin onChange={handleEditorChange} />
         <ComposerCommandKeyPlugin {...(onCommandKeyDown ? { onCommandKeyDown } : {})} />
         <ComposerInlineTokenArrowPlugin />

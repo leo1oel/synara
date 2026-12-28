@@ -221,6 +221,7 @@ import {
   disclosureContentClassName,
 } from "~/lib/disclosureMotion";
 import { isSynaraEmbedMode } from "../../embedMode";
+import { watchEmbedSelection } from "../../lib/embedSelection";
 import { getAppTypographyScale } from "../../lib/appTypography";
 import { splitCodexFollowUps } from "../../lib/codexFollowUps";
 import { CodexFollowUpChips } from "./CodexFollowUpChips";
@@ -3062,6 +3063,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     const scroller = root?.querySelector<HTMLElement>("[data-chat-scroll-container='true']");
     if (!scroller) return;
     scrollbarElementRef.current = scroller;
+    const stopSelection = watchEmbedSelection(scroller);
     let hoveringEdge = false;
     let cachedRightEdge: number | null = null;
     const insideTransformedCanvas = scroller.closest("[data-infinity-world]") !== null;
@@ -3101,6 +3103,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     return () => {
       resizeObserver?.disconnect();
       window.removeEventListener("resize", measureRightEdge);
+      stopSelection?.();
       scroller.removeEventListener("pointerenter", handlePointerEnter);
       scroller.removeEventListener("pointermove", handlePointerMove);
       scroller.removeEventListener("pointerleave", handlePointerLeave);

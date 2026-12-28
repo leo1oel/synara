@@ -9,6 +9,7 @@
     "*.tsbuildinfo",
     "**/routeTree.gen.ts",
     "apps/web/public/mockServiceWorker.js",
+    "apps/web/src/lib/selection-shape/{measure,shape,shape.test}.ts",
     "packages/shared/src/locales/*/web.json",
     "packages/shared/src/locales/*/desktop.json",
     "!packages/shared/src/locales/en/desktop.json",
