@@ -2845,6 +2845,8 @@ describe("ChatView transcript geometry (full app)", () => {
     localStorage.clear();
     localStorage.setItem(INFINITY_ANNOUNCEMENT_STORAGE_KEY, JSON.stringify({ acknowledged: true }));
     sessionStorage.clear();
+    // Embed mode marks the root and nothing unmarks it, so its page styles would reach later tests.
+    document.documentElement.removeAttribute("data-synara-embed");
     useOpenThreadTabsStore.setState({ threadIds: [] });
     useRightDockStore.setState({ dockStateByThreadId: {} });
     useProjectEnvironmentStore.setState(useProjectEnvironmentStore.getInitialState(), true);
