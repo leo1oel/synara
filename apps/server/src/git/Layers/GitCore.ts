@@ -3681,7 +3681,12 @@ export const makeGitCore = (options?: {
         const diffRange = `${mergeBase || base}..HEAD`;
         const [commitSummary, diffSummary, diffPatchResult] = yield* Effect.all(
           [
-            runGitStdout("GitCore.readRangeContext.log", cwd, ["log", "--oneline", range]),
+            runGitStdout("GitCore.readRangeContext.log", cwd, [
+              "log",
+              "--no-show-signature",
+              "--oneline",
+              range,
+            ]),
             runGitStdout("GitCore.readRangeContext.diffStat", cwd, ["diff", "--stat", diffRange]),
             execute({
               operation: "GitCore.readRangeContext.diffPatch",

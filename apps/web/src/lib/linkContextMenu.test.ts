@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   parseGitHubItemUrl,
@@ -18,6 +18,10 @@ vi.mock("~/lib/linkChips", () => ({ openExternalLink: host.openExternalLink }));
 
 const PULL_REQUEST_URL = "https://github.com/acme/widgets/pull/41";
 const ISSUE_URL = "https://github.com/acme/widgets/issues/42#issuecomment-1";
+
+beforeEach(() => {
+  vi.resetAllMocks();
+});
 
 describe("parseGitHubItemUrl", () => {
   it("reads pull requests and issues", () => {
@@ -89,4 +93,23 @@ describe("Lattice's link destination menu", () => {
     expect(host.openExternalLink).toHaveBeenNthCalledWith(1, url, "panel");
     expect(host.openExternalLink).toHaveBeenNthCalledWith(2, url, "external");
   });
+});
+
+// Approved 2.7.1 merge plan: web links in the embedded panel go to Lattice to open.
+describe("GitHub links in the Lattice panel", () => {
+  it.each([true, false])(
+    "offers no in-app opener with the host browser panel %s",
+    async (browserPanel) => {
+      host.readEmbedMode.mockReturnValue({ browserPanel });
+      for (const url of [PULL_REQUEST_URL, ISSUE_URL]) {
+        for (const target of ["app", "browser"] as const) {
+          expect(resolveGitHubItemClickOpener(url, actions(target))).toBeUndefined();
+        }
+        await showLinkContextMenu({ url, position: { x: 1, y: 1 }, actions: actions() });
+        expect(host.showMenu.mock.lastCall?.[0]).not.toContainEqual(
+          expect.objectContaining({ id: "open-github-item" }),
+        );
+      }
+    },
+  );
 });

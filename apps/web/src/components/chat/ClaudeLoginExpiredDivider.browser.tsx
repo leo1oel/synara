@@ -2,7 +2,7 @@ import "../../index.css";
 
 import type { ServerProviderStatus, TerminalEvent, TerminalOpenInput } from "@synara/contracts";
 import { page } from "vitest/browser";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
 const harness = vi.hoisted(() => ({
@@ -62,9 +62,12 @@ const claudeStatus: ServerProviderStatus = {
   checkedAt: "2026-12-22T12:00:00.000Z",
 };
 
+// The dialog is lazy, so a cold load would otherwise count against the first test's polling.
+beforeAll(() => import("../settings/accounts/ProviderSignInDialog"));
+
 beforeEach(() => {
-  // A closing sign-in window rechecks asynchronously; a new spy keeps that call out of the next test.
-  harness.refresh = vi.fn().mockResolvedValue([claudeStatus]);
+  // A closed dialog refreshes once more after its test ends; a new mock keeps that call out of this one.
+  harness.refresh = vi.fn(async () => [claudeStatus]);
   harness.api.terminal.open.mockReset().mockImplementation(async (input: TerminalOpenInput) => ({
     ...input,
     status: "running",
@@ -86,7 +89,6 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
-  harness.listeners.clear();
 });
 
 async function runLogin() {
@@ -132,6 +134,21 @@ it("does not take the expired login for a new one while the command runs", async
   await vi.advanceTimersByTimeAsync(20_000);
   await expect.element(dialog.getByText("0:20")).toBeVisible();
   expect(harness.refresh).not.toHaveBeenCalled();
+});
+
+it("keeps the login command alive while its window waits for browser approval", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  await render(<ClaudeLoginExpiredDivider threadId={null} onContinue={vi.fn()} />);
+  const { dialog, input } = await runLogin();
+  await expect.element(dialog.getByText("0:00")).toBeVisible();
+  harness.api.terminal.ackOutput.mockClear();
+
+  await vi.advanceTimersByTimeAsync(5 * 60_000);
+  expect(harness.api.terminal.ackOutput).toHaveBeenCalledWith({
+    threadId: input.threadId,
+    terminalId: input.terminalId,
+    bytes: 1,
+  });
 });
 
 it("leaves the task stopped when the login command fails", async () => {

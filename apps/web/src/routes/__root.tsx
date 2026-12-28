@@ -143,6 +143,10 @@ import {
   collectActiveTerminalThreadIds,
   removeOrphanedTerminalRuntimes,
 } from "../lib/terminalStateCleanup";
+import {
+  forgetMissingThreadPanels,
+  forgetRemovedThreadPanels,
+} from "../lib/deletedThreadPanelState";
 import { useProjectRunStore } from "../projectRunStore";
 import { dockTerminalThreadId } from "../lib/dockTerminalScope";
 import { TaskCompletionNotifications } from "../notifications/taskCompletion";
@@ -1742,6 +1746,7 @@ function EventRouter() {
       if (!last) return;
       shellSnapshotSequence = Math.max(shellSnapshotSequence, last.sequence);
       applyShellEvents(nextPending);
+      forgetRemovedThreadPanels(nextPending);
     };
 
     const reconcileThreadSubscriptions = async (threadIds: readonly ThreadId[]) => {
@@ -1920,12 +1925,14 @@ function EventRouter() {
         : collectSubscribedDraftsInShell(snapshot.threads);
       awaitingShellFence = false;
       shellSnapshotSequence = snapshot.snapshotSequence;
+      const previousThreadIds = state.threadIds ?? EMPTY_THREAD_IDS;
       syncServerShellSnapshot(snapshot);
       if (replacesServerBaseline) {
         for (const threadId of reconcileIds) beginThreadSubscription(threadId);
       }
       reconcilePromotedDraftsFromShellThreads(snapshot.threads);
       flushShellBuffer(snapshot.snapshotSequence);
+      forgetMissingThreadPanels(previousThreadIds);
       removeOrphanedTerminalsForCurrentState();
       reconcileMissingSubscribedThreadProjections(reconcileIds);
       return true;
@@ -2742,6 +2749,7 @@ function EventRouter() {
           replay.push(event);
         }
         applyShellEvents(replay);
+        forgetRemovedThreadPanels(replay);
         if (item.highWaterSequence > shellSnapshotSequence) {
           shellSnapshotSequence = item.highWaterSequence;
         }
@@ -2776,6 +2784,7 @@ function EventRouter() {
           ? (useStore.getState().threadSessionById?.[item.thread.id]?.status ?? null)
           : null;
       applyShellEvent(item);
+      forgetRemovedThreadPanels([item]);
       if (item.kind === "thread-upserted") {
         reconcilePromotedDraftsFromShellThreads([item.thread]);
       }

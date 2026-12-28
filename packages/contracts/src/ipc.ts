@@ -1480,6 +1480,7 @@ export interface DesktopBridge {
     ) => Promise<ServerVoiceTranscriptionResult>;
   };
   browser: BrowserControlMethods & {
+    forgetThread?: (input: BrowserThreadInput) => Promise<void>;
     annotations: BrowserAnnotationMethods;
     onBrowserUseOpenPanelRequest: (
       listener: (request: BrowserUseOpenPanelRequest) => void,
