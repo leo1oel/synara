@@ -11,6 +11,7 @@ import {
   SYNARA_SETTINGS_SECTION_READY,
 } from "../embedMode";
 import { useStore } from "../store";
+import { initialState } from "../storeState";
 import {
   ALPHA_PROJECT_ID,
   ALPHA_THREAD_ID,
@@ -80,6 +81,55 @@ function sidebarTitle() {
 function settleScroll() {
   return new Promise((resolve) => setTimeout(resolve, 400));
 }
+
+it.each([
+  { theme: "light", fill: "rgb(78, 92, 29)", ink: "rgb(255, 255, 255)" },
+  { theme: "dark", fill: "rgb(233, 233, 231)", ink: "rgb(20, 20, 22)" },
+] as const)(
+  "paints Send, Stop and Resume with the $theme embed's primary action color",
+  async ({ theme, fill, ink }) => {
+    await resetEmbeddedPanel(theme);
+    const settled = withSettledTurn(
+      thread(ALPHA_THREAD_ID, ALPHA_PROJECT_ID, "Tighten the experiments section"),
+      TURN_ID,
+      "Rewrote the opening paragraph.",
+    );
+    const states = [
+      { name: "Send message", thread: settled },
+      {
+        name: "Stop generation",
+        thread: {
+          ...settled,
+          latestTurn: { ...settled.latestTurn!, state: "running" as const, completedAt: null },
+          session: { ...settled.session!, status: "running" as const, activeTurnId: TURN_ID },
+        },
+      },
+      {
+        name: "Resume task",
+        thread: {
+          ...settled,
+          latestTurn: { ...settled.latestTurn!, state: "interrupted" as const },
+          session: { ...settled.session!, status: "interrupted" as const },
+        },
+      },
+    ];
+    for (const state of states) {
+      panelServer.snapshot = buildSnapshot([state.thread]);
+      useStore.setState(initialState);
+      const panel = await mountEmbeddedPanel(`/${ALPHA_THREAD_ID}`);
+      try {
+        await vi.waitFor(() => {
+          const button = panel.host.querySelector(`button[aria-label="${state.name}"]`);
+          expect(button).not.toBeNull();
+          const style = getComputedStyle(button!);
+          expect([style.backgroundColor, style.color]).toEqual([fill, ink]);
+        }, WAIT);
+      } finally {
+        await panel.cleanup();
+      }
+    }
+  },
+);
 
 it("mounts neither Infinity's announcement nor its child placement in the embedded panel", async () => {
   panelServer.snapshot = buildSnapshot([

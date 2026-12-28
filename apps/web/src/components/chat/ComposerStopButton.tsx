@@ -3,7 +3,10 @@ import type { ComponentProps } from "react";
 import { cn } from "~/lib/utils";
 
 import { Button } from "../ui/button";
-import { COMPOSER_ACTION_CIRCLE_CLASS_NAME } from "./composerPickerStyles";
+import {
+  COMPOSER_ACTION_CIRCLE_CLASS_NAME,
+  COMPOSER_PRIMARY_ACTION_CLASS_NAME,
+} from "./composerPickerStyles";
 
 export function ComposerStopButton({
   className,
@@ -14,7 +17,11 @@ export function ComposerStopButton({
       type="button"
       variant="prominent"
       size="icon-xs"
-      className={cn(COMPOSER_ACTION_CIRCLE_CLASS_NAME, className)}
+      className={cn(
+        COMPOSER_ACTION_CIRCLE_CLASS_NAME,
+        COMPOSER_PRIMARY_ACTION_CLASS_NAME,
+        className,
+      )}
       {...props}
     >
       <span aria-hidden="true" className="block size-2 rounded-[1px] bg-current" />

@@ -12,6 +12,8 @@ import {
   COMPOSER_FOOTER_ROW_CLASS_NAME,
   COMPOSER_INPUT_SHELL_CLASS_NAME,
   COMPOSER_INPUT_SURFACE_CLASS_NAME,
+  COMPOSER_ACTION_CIRCLE_CLASS_NAME,
+  COMPOSER_PRIMARY_ACTION_CLASS_NAME,
 } from "./composerPickerStyles";
 import { cn } from "~/lib/utils";
 import { DisclosureRegion } from "../ui/DisclosureRegion";
@@ -219,7 +221,10 @@ export function SelectionNewChatComposer({
                   type="submit"
                   variant="prominent"
                   size="icon-xs"
-                  className="size-7 rounded-full sm:size-7"
+                  className={cn(
+                    COMPOSER_ACTION_CIRCLE_CLASS_NAME,
+                    COMPOSER_PRIMARY_ACTION_CLASS_NAME,
+                  )}
                   aria-label={t("chat:sendToNewChat")}
                   disabled={busy || !prompt.trim()}
                 >

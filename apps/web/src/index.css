@@ -1363,6 +1363,11 @@ html[data-synara-embed="true"] .lattice-source-control textarea {
   font-family: var(--font-ui-family);
 }
 
+html[data-synara-embed="true"]:not(.dark) .composer-primary-action {
+  background-color: var(--lattice-primary-fill);
+  color: var(--lattice-primary-contrast);
+}
+
 /* Source Control's Base UI popups are portalled, so an explicit component
    contract scopes their Lattice treatment without changing standalone Synara. */
 html[data-synara-embed="true"] [data-lattice-source-control="true"] {
