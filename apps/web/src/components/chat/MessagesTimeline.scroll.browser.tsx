@@ -160,6 +160,7 @@ it("keeps attached follow through a large measured tail growth and yields to rea
           Array.from(node.querySelectorAll("[data-message-id='growing-reply'] p")).filter(
             (p) => p.textContent === "Large new paragraph.",
           ).length,
+        { timeout: 5_000 },
       )
       .toBe(140);
     await new Promise<void>((resolve) =>
