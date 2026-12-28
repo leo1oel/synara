@@ -43,6 +43,8 @@ export function resolveGitHubItemLinkOpener(
   url: string,
   actions: ChatLinkActions | null,
 ): ((url: string) => void) | undefined {
+  // Lattice opens the panel's web links itself.
+  if (readEmbedMode()) return undefined;
   return actions?.openGitHubItem && parseGitHubItemUrl(url) ? actions.openGitHubItem : undefined;
 }
 
@@ -50,7 +52,7 @@ export function resolveGitHubItemClickOpener(
   url: string,
   actions: ChatLinkActions | null,
 ): ((url: string) => void) | undefined {
-  if (!actions || !parseGitHubItemUrl(url)) return undefined;
+  if (readEmbedMode() || !actions || !parseGitHubItemUrl(url)) return undefined;
   const target = actions.githubLinkOpenTarget ?? "app";
   if (target === "external") return undefined;
   if (target === "browser") return actions.openInBrowserPanel;

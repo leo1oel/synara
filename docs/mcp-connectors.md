@@ -67,6 +67,8 @@ explanation instead.
 Exa (`mcp.exa.ai/mcp`) is a preset with its own switch at the top of Settings → Connectors. It is off
 until the user turns it on, and needs no account at Exa's free rate limit.
 
+Under the Lattice host `synara_web_search` is not offered, because Exa trains models on queries.
+
 - `synara_web_search` is in every chat for agents without their own web search. While Exa is off it
   sends nothing to Exa: it shows a **Turn on** card in the chat and waits up to 45 seconds, then the
   search continues in the same turn. Once any request is answered, or the switch is turned off, Synara does not ask again; the
