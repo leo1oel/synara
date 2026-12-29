@@ -83,7 +83,7 @@ function settleScroll() {
 }
 
 it.each([
-  { theme: "light", fill: "rgb(78, 92, 29)", ink: "rgb(255, 255, 255)" },
+  { theme: "light", fill: "rgb(78, 92, 29)", ink: "rgb(250, 250, 250)" },
   { theme: "dark", fill: "rgb(233, 233, 231)", ink: "rgb(20, 20, 22)" },
 ] as const)(
   "paints Send, Stop and Resume with the $theme embed's primary action color",
