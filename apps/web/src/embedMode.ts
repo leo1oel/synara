@@ -1786,7 +1786,7 @@ export function applyEmbedTheme(
     // Lattice's primary button is its accent fill. `--primary` cannot carry it:
     // a "graphite" accent leaves that on Synara's neutral black.
     "--lattice-primary-fill": colors.accent,
-    "--lattice-primary-contrast": hostColors?.accentContrast ?? "#ffffff",
+    "--lattice-primary-contrast": hostColors?.accentContrast ?? "#fafafa",
     "--info": colors.accent,
     "--info-foreground": colors.accent,
     "--color-icon-primary": colors.foreground,
