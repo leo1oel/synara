@@ -51,3 +51,41 @@ it("follows a rewrapped reply without changing its height or extending the range
     await view.unmount();
   }
 });
+
+// Bug: selecting a reply with an inline formula froze the embedded panel.
+it("outlines a selected inline formula, alone and among its reply's text", async () => {
+  document.documentElement.dataset.synaraEmbed = "true";
+  const view = await render(
+    <div data-chat-scroll-container="true" style={{ width: 478 }}>
+      <div data-chat-find-document-id="reply">
+        <ChatMarkdown text="质能关系 $E=mc^2$ 总是成立。" cwd={undefined} isStreaming={false} />
+      </div>
+    </div>,
+  );
+  const root = document.querySelector<HTMLElement>("[data-chat-scroll-container]")!;
+  const detach = watchEmbedSelection(root);
+  const selection = document.getSelection()!;
+  try {
+    await expect.poll(() => root.querySelector("p .katex")).not.toBeNull();
+    const paragraph = root.querySelector("p")!;
+    const formula = paragraph.querySelector(".katex")!;
+    const covered = () => {
+      const path = root.querySelector<SVGPathElement>(".embed-selection path");
+      if (!path) return false;
+      const rect = formula.getBoundingClientRect();
+      const centre = new DOMPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+      return path.isPointInFill(centre.matrixTransform(path.getScreenCTM()!.inverse()));
+    };
+    // The formula alone goes first: without its box this fails, whereas beside text
+    // the broken geometry loops forever and takes the whole test page with it.
+    selection.selectAllChildren(formula);
+    await expect.poll(covered).toBe(true);
+    selection.selectAllChildren(paragraph);
+    await expect.poll(covered).toBe(true);
+  } finally {
+    detach?.();
+    selection.removeAllRanges();
+    delete document.documentElement.dataset.synaraEmbed;
+    await view.unmount();
+  }
+});
