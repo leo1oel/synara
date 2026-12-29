@@ -11,7 +11,7 @@ const OPENING = /[「『（《【]/;
 const CJK = /[\u2e80-\u9fff\uff00-\uffef]/;
 const RIGHT_TO_LEFT = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff]/;
 
-const boxOf = (rect: DOMRect): Rect => ({ left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom });
+export const boxOf = (rect: DOMRect): Rect => ({ left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom });
 
 function charRect(node: Text, index: number, range: Range): DOMRect | undefined {
   range.setStart(node, index);

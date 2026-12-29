@@ -1,4 +1,4 @@
-import { neighbourBox, textLineBoxes } from "./selection-shape/measure";
+import { boxOf, neighbourBox, textLineBoxes } from "./selection-shape/measure";
 import { selectionPath, within, type Rect, type SelectedBox } from "./selection-shape/shape";
 
 const SVG = "http://www.w3.org/2000/svg";
@@ -37,7 +37,7 @@ function outline(root: HTMLElement, range: Range) {
       parent.closest("pre, .chat-markdown-table__scroll, .katex-display")?.getBoundingClientRect();
     const locked = getComputedStyle(formula ?? parent).userSelect === "none";
     const rects = formula
-      ? [formula.getBoundingClientRect()]
+      ? [boxOf(formula.getBoundingClientRect())]
       : textLineBoxes(node, from, to, font, block.tagName === "PRE");
     for (const rect of rects) {
       const visible = within(rect, clip);
