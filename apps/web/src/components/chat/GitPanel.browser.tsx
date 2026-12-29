@@ -17,6 +17,7 @@ import { render } from "vitest-browser-react";
 
 import { t, setLanguagePreference } from "../../i18n";
 import { GitPanel } from "./GitPanel";
+import { Button } from "../ui/button";
 import { useAppTypography } from "../../hooks/useAppTypography";
 
 const TEST_CWD = "/tmp/research-writer";
@@ -77,6 +78,7 @@ function installGitApi(
     branch?: string;
     hasWorkingTreeChanges?: boolean;
     aheadCount?: number;
+    hasOriginRemote?: boolean;
     refreshGate?: Promise<void>;
     statusGate?: Promise<void>;
     branchesGate?: Promise<void>;
@@ -135,7 +137,7 @@ function installGitApi(
             },
           ],
           isRepo: true,
-          hasOriginRemote: true,
+          hasOriginRemote: options.hasOriginRemote ?? true,
         };
       },
       status: async () => {
@@ -290,6 +292,52 @@ describe("GitPanel", () => {
     await userEvent.wheel(scrollArea!, { delta: { x: 180 } });
     await expect.poll(() => scrollViewport!.scrollLeft).toBeGreaterThan(0);
   });
+
+  // Intent: in the Lattice embed, light and dark, the panel's main buttons take Lattice's primary
+  // color instead of near-black; standalone Synara keeps its own.
+  it.each(["light", "dark"])(
+    "paints the primary buttons with Lattice's primary color only when embedded (%s)",
+    async (theme) => {
+      const root = document.documentElement;
+      root.classList.toggle("dark", theme === "dark");
+      root.style.setProperty("--lattice-primary-fill", "rgb(78, 92, 29)");
+      root.style.setProperty("--lattice-primary-contrast", "rgb(250, 250, 240)");
+      root.setAttribute("data-synara-embed", "true");
+      try {
+        installGitApi({ hasOriginRemote: false });
+        await renderWithQueryClient(
+          <>
+            <GitPanel projectId={null} cwdOverride={TEST_CWD} showActions title="Changes" />
+            <Button variant="prominent">Prominent</Button>
+          </>,
+        );
+        const buttons = [
+          page.getByRole("button", { name: /^Commit 1 file/ }),
+          page.getByRole("button", { name: t("lattice:moreWaysToCommit") }),
+          page.getByRole("button", { name: "Publish" }),
+          page.getByRole("button", { name: "Prominent" }),
+        ];
+        const paint = (button: (typeof buttons)[number]) => {
+          const style = getComputedStyle(button.element());
+          return [style.backgroundColor, style.color];
+        };
+        for (const button of buttons) {
+          await expect.element(button).toBeEnabled();
+          await expect.poll(() => paint(button)).toEqual(["rgb(78, 92, 29)", "rgb(250, 250, 240)"]);
+        }
+
+        root.removeAttribute("data-synara-embed");
+        for (const button of buttons.slice(2)) {
+          await expect.poll(() => paint(button)[0]).not.toBe("rgb(78, 92, 29)");
+        }
+      } finally {
+        root.classList.remove("dark");
+        root.removeAttribute("data-synara-embed");
+        root.style.removeProperty("--lattice-primary-fill");
+        root.style.removeProperty("--lattice-primary-contrast");
+      }
+    },
+  );
 
   it("composes the commit message in the panel and commits with Commit & push", async () => {
     const { actionCalls } = installGitApi();

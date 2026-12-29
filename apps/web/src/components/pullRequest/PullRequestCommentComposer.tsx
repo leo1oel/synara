@@ -100,7 +100,7 @@ export function PullRequestCommentComposer({
         aria-label={t("git:postComment")}
         title={t("git:postComment")}
         onClick={() => void submit()}
-        className="flex size-7 shrink-0 items-center justify-center self-end rounded-full bg-primary text-primary-foreground transition-opacity disabled:opacity-35"
+        className="ui-primary-button flex size-7 shrink-0 items-center justify-center self-end rounded-full bg-primary text-primary-foreground transition-opacity disabled:opacity-35"
       >
         <ArrowUpIcon className="size-4" />
       </button>
