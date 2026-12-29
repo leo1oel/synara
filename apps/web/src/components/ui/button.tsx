@@ -59,7 +59,7 @@ const buttonVariants = cva(
           `border-[color:var(--color-border)] bg-transparent text-[var(--color-text-foreground)] focus-visible:ring-[color:var(--color-border-focus)] [:hover,[data-pressed]]:bg-secondary ${headerButtonDarkBorderClassName} dark:[:hover,[data-pressed]]:bg-secondary [&_svg]:mx-0`,
         ),
         default:
-          "border-transparent bg-primary text-primary-foreground [:hover,[data-pressed]]:bg-primary/90",
+          "ui-primary-button border-transparent bg-primary text-primary-foreground [:hover,[data-pressed]]:bg-primary/90",
         destructive:
           "border-destructive bg-destructive text-white [:hover,[data-pressed]]:bg-destructive/90",
         "destructive-outline":
@@ -72,7 +72,7 @@ const buttonVariants = cva(
         "primary-outline":
           "border-[color:var(--color-border)] bg-[var(--color-background-elevated-primary-opaque)] text-primary [:hover,[data-pressed]]:border-primary/32 [:hover,[data-pressed]]:bg-primary/4",
         prominent:
-          "rounded-full border-transparent bg-[var(--color-text-foreground)] text-[var(--color-background-surface)] transition-[transform,opacity] duration-150 hover:scale-105 disabled:opacity-20 disabled:hover:scale-100",
+          "ui-prominent-button rounded-full border-transparent bg-[var(--color-text-foreground)] text-[var(--color-background-surface)] transition-[transform,opacity] duration-150 hover:scale-105 disabled:opacity-20 disabled:hover:scale-100",
         circle:
           "rounded-full border-transparent bg-[var(--color-background-button-secondary)] text-[var(--color-text-foreground)] transition-colors focus-visible:ring-[color:var(--color-border-focus)] focus-visible:ring-offset-0 [:hover,[data-pressed]]:bg-[var(--color-background-button-secondary-hover)]",
         secondary:
