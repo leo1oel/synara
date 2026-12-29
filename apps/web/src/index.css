@@ -1383,9 +1383,20 @@ html[data-synara-embed="true"]:not(.dark) .composer-primary-action {
 
 /* Retargets the variables rather than the paint, so hover tints and a caller's own classes
    keep working. */
-html[data-synara-embed="true"] .ui-primary-button {
+html[data-synara-embed="true"] .ui-primary-button,
+html[data-synara-embed="true"] .ui-primary-fill,
+html[data-synara-embed="true"] .chat-markdown-task-checkbox {
   --primary: var(--lattice-primary-fill);
   --primary-foreground: var(--lattice-primary-contrast);
+}
+
+html[data-synara-embed="true"] [data-slot="provider-runtime-install"] [role="progressbar"] > div {
+  background-color: var(--lattice-primary-fill);
+}
+
+/* Lattice never paints pure white. */
+html[data-synara-embed="true"] [data-slot="slider-thumb"] > span {
+  background-color: #fafafa;
 }
 
 /* The dark embed's composer actions keep their near-white fill. */
