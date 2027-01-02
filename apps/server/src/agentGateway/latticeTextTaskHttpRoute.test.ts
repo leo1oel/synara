@@ -1,5 +1,5 @@
 import http from "node:http";
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
@@ -11,12 +11,13 @@ import {
   type ServerProviderStatus,
   type ServerSettings,
 } from "@synara/contracts";
-import { Deferred, Effect, Exit, Layer, Scope } from "effect";
+import { Deferred, Effect, Exit, Layer, Scope, ServiceMap } from "effect";
 import { HttpRouter } from "effect/unstable/http";
 import { describe, expect, it, vi } from "vitest";
 import { AuthError, ServerAuth, type ServerAuthShape } from "../auth/Services/ServerAuth.ts";
 import { ServerConfig, type ServerConfigShape } from "../config.ts";
 import { TextGenerationError } from "../git/Errors.ts";
+import { CodexTextGenerationLive } from "../git/Layers/CodexTextGeneration.ts";
 import {
   TextGeneration,
   type TextGenerationShape,
@@ -68,6 +69,7 @@ async function withTextTaskServer(
   },
   // A probe that finds nothing new; `Effect.never` is one still running.
   refresh: Effect.Effect<ReadonlyArray<ServerProviderStatus>> = Effect.succeed(statuses),
+  generation?: TextGenerationShape,
 ) {
   const scope = await Effect.runPromise(Scope.make("sequential"));
   const root = await realpath(await mkdtemp(join(tmpdir(), "text-task-")));
@@ -114,7 +116,7 @@ async function withTextTaskServer(
                 authenticateHttpRequest: () =>
                   Effect.fail(new AuthError({ message: "Unauthorized", status: 401 })),
               } as unknown as ServerAuthShape),
-              Layer.succeed(TextGeneration, textGeneration),
+              Layer.succeed(TextGeneration, generation ?? textGeneration),
               Layer.succeed(ProviderHealth, {
                 getStatuses: Effect.succeed(statuses),
                 refresh,
@@ -169,8 +171,11 @@ const gitWritingModel = {
   source: "git-writing",
 };
 
-async function start(request: (path?: string) => Promise<Response>): Promise<string> {
-  const response = await request();
+async function start(
+  request: (path?: string, method?: string, body?: Record<string, unknown>) => Promise<Response>,
+  body?: Record<string, unknown>,
+): Promise<string> {
+  const response = await request("", "POST", body);
   expect(response.status).toBe(202);
   const { taskId } = (await response.json()) as { taskId: string };
   expect(typeof taskId).toBe("string");
@@ -430,6 +435,69 @@ describe("Lattice text task HTTP lifecycle", () => {
     });
   });
 
+  // The fake binary is a POSIX script.
+  it.skipIf(process.platform === "win32")(
+    "says so when a cancelled Codex turn cannot be confirmed stopped",
+    async () => {
+      const bin = await realpath(await mkdtemp(join(tmpdir(), "text-task-codex-")));
+      const sent = join(bin, "sent");
+      // Quits instead of ending the turn, leaving nothing to prove its processes are gone.
+      await writeFile(
+        join(bin, "codex"),
+        `#!/usr/bin/env node
+if (process.argv[2] === "--version") console.log("codex-cli 0.180.0");
+else require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method } = JSON.parse(line);
+  if (method === "turn/interrupt") process.exit(0);
+  if (id === undefined) return;
+  const result = method === "thread/start" ? { thread: { id: "t" } } : { turn: { id: "u" } };
+  process.stdout.write(JSON.stringify({ id, result }) + "\\n");
+  if (method === "turn/start") require("node:fs").writeFileSync(${JSON.stringify(sent)}, "");
+});
+`,
+        { mode: 0o755 },
+      );
+      await writeFile(join(bin, "auth.json"), '{"OPENAI_API_KEY":"fixture"}');
+      vi.stubEnv("PATH", `${bin}:${process.env.PATH ?? ""}`);
+      vi.stubEnv("CODEX_HOME", bin);
+      vi.stubEnv("SYNARA_HOME", bin);
+      const scope = await Effect.runPromise(Scope.make());
+      try {
+        const live = CodexTextGenerationLive.pipe(
+          Layer.provide(ServerSettingsService.layerTest()),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "text-task-state-" })),
+          Layer.provide(NodeServices.layer),
+        );
+        const context = await Effect.runPromise(Scope.provide(Layer.build(live), scope));
+        await withTextTaskServer(
+          async ({ request }) => {
+            const id = await start(request, {
+              purpose: "synonyms",
+              modelSelection: { provider: "codex", instanceId: "codex", model: "gpt-6-luna" },
+            });
+            await vi.waitFor(() => readFile(sent), { timeout: 10_000 });
+            const answer = {
+              status: "failed",
+              message: "Cancelled, but Synara could not confirm that Codex stopped.",
+            };
+            expect(await (await request(`/${id}/cancel`)).json()).toMatchObject(answer);
+            expect(await (await request(`/${id}`, "GET")).json()).toMatchObject(answer);
+          },
+          {},
+          allReady,
+          undefined,
+          undefined,
+          ServiceMap.get(context, TextGeneration),
+        );
+      } finally {
+        await Effect.runPromise(Scope.close(scope, Exit.void));
+        vi.unstubAllEnvs();
+        await rm(bin, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+
   it("answers unknown tasks with JSON so the host never mistakes them for a missing route", async () => {
     await withTextTaskServer(async ({ request }) => {
       for (const [path, method] of [
@@ -488,5 +556,81 @@ describe("parseTextTaskInput", () => {
     expect(parseTextTaskInput(null)).toBeNull();
     expect(parseTextTaskInput([])).toBeNull();
     expect(parseTextTaskInput({ workspaceRoot: "", prompt: "x" })).toBeNull();
+  });
+
+  it.each([
+    {
+      proofreading: { provider: "claudeAgent", model: "claude-opus-4-5" },
+      expected: {
+        provider: "claudeAgent",
+        instanceId: "claudeAgent",
+        model: "claude-haiku-5-5",
+        options: { effort: "low", thinking: false },
+      },
+      source: "proofreading",
+    },
+    {
+      proofreading: { provider: "codex", model: "gpt-5.4" },
+      expected: {
+        provider: "codex",
+        instanceId: "codex",
+        model: "gpt-6-luna",
+        options: { reasoningEffort: "low" },
+      },
+      source: "proofreading",
+    },
+    {
+      proofreading: { provider: "cursor", model: "composer-2" },
+      expected: { provider: "cursor", model: "composer-2" },
+      source: "proofreading",
+    },
+  ] as const)(
+    "runs automatic synonyms on $expected.model",
+    async ({ proofreading, expected, source }) => {
+      await withTextTaskServer(
+        async ({ request, calls }) => {
+          const started = await request("", "POST", { purpose: "synonyms" });
+          expect(await started.json()).toMatchObject({ model: { slug: expected.model, source } });
+          await vi.waitFor(() => expect(calls).toHaveLength(1));
+          expect(calls[0]).toMatchObject({ purpose: "synonyms", modelSelection: expected });
+        },
+        { proofreadModelSelection: proofreading } as Partial<ServerSettings>,
+        [...allReady, providerStatus("cursor", "ready")],
+      );
+    },
+  );
+
+  it("runs synonyms on the chosen Synonyms model, and on Automatic when it cannot run", async () => {
+    const chosen = { provider: "claudeAgent", model: "claude-sonnet-5-6" };
+    for (const [statuses, slug, source] of [
+      [allReady, "claude-sonnet-5-6", "synonyms"],
+      [
+        [providerStatus("codex", "ready"), providerStatus("claudeAgent", "signed-out")],
+        "gpt-6-luna",
+        "fallback",
+      ],
+    ] as const) {
+      await withTextTaskServer(
+        async ({ request }) => {
+          const started = await request("", "POST", { purpose: "synonyms" });
+          expect(await started.json()).toMatchObject({ model: { slug, source } });
+        },
+        { synonymsModelSelection: chosen } as Partial<ServerSettings>,
+        statuses,
+      );
+    }
+  });
+
+  it("names the provider to connect for synonyms when none is ready", async () => {
+    await withTextTaskServer(
+      async ({ request, calls }) => {
+        const started = await request("", "POST", { purpose: "synonyms" });
+        expect(started.status).toBe(503);
+        expect(await started.json()).toMatchObject({ error: expect.stringContaining("Claude") });
+        expect(calls).toEqual([]);
+      },
+      {},
+      [providerStatus("codex", "signed-out"), providerStatus("claudeAgent", "signed-out")],
+    );
   });
 });

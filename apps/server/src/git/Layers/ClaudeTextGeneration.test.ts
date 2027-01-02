@@ -2,10 +2,20 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, it, assert } from "@effect/vitest";
 import { Effect, Fiber, FileSystem, Layer, Sink, Stream } from "effect";
 import { ChildProcessSpawner } from "effect/unstable/process";
+import { TestClock } from "effect/testing";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, vi } from "vitest";
 
@@ -790,4 +800,235 @@ describe("Claude text generation identity", () => {
       }
     });
   });
+
+  it.effect("returns each result before exit and gives a spare process exactly one prompt", () => {
+    const launches: Array<{ args: ReadonlyArray<string>; inputs: string[] }> = [];
+    const result = `${JSON.stringify({ type: "result", subtype: "success", result: "show\nprove" })}\n`;
+    const spawner = ChildProcessSpawner.make((command) => {
+      const launch = {
+        args: (command as unknown as { args: ReadonlyArray<string> }).args,
+        inputs: [] as string[],
+      };
+      launches.push(launch);
+      return Effect.succeed(
+        ChildProcessSpawner.makeHandle({
+          // Beyond any real process id, so a teardown cannot reach one.
+          pid: ChildProcessSpawner.ProcessId(2_000_000_000),
+          exitCode: Effect.never,
+          isRunning: Effect.succeed(true),
+          kill: () => Effect.void,
+          stdin: Sink.forEach((chunk: Uint8Array) =>
+            Effect.sync(() => void launch.inputs.push(new TextDecoder().decode(chunk))),
+          ),
+          stdout: Stream.concat(Stream.make(encoder.encode(result)), Stream.never),
+          stderr: Stream.never,
+          all: Stream.empty,
+          getInputFd: () => Sink.drain,
+          getOutputFd: () => Stream.empty,
+        }),
+      );
+    });
+    const configDir = mkdtempSync(path.join(tmpdir(), "claude-spare-profile-"));
+    const signIn = (account: string) =>
+      writeFileSync(
+        path.join(configDir, ".claude.json"),
+        JSON.stringify({ oauthAccount: { accountUuid: account } }),
+      );
+    signIn("a");
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    return Effect.gen(function* () {
+      const textGeneration = yield* ClaudeTextGeneration;
+      const ask = (prompt: string) =>
+        textGeneration.generateTextTask({
+          cwd: "/paper",
+          prompt,
+          purpose: "synonyms",
+          modelSelection: { provider: "claudeAgent", model: "claude-haiku-5-5" },
+        });
+      const spawned = (count: number) =>
+        Effect.promise(() => vi.waitFor(() => assert.lengthOf(launches, count)));
+      assert.deepEqual(yield* ask("first"), { text: "show\nprove" });
+      yield* spawned(2);
+      assert.deepEqual(launches[1]!.inputs, []);
+      yield* ask("second");
+      yield* spawned(3);
+      assert.include(launches[1]!.inputs.join(""), "second");
+      assert.notInclude(launches[1]!.inputs.join(""), "first");
+      assert.lengthOf(launches[0]!.inputs, 1);
+      assert.notInclude(launches[0]!.args, "--json-schema");
+
+      // A process waiting under the old login must read nothing.
+      signIn("b");
+      yield* ask("third");
+      yield* spawned(5);
+      assert.deepEqual(launches[2]!.inputs, []);
+      assert.include(launches[3]!.inputs.join(""), "third");
+    })
+      .pipe(Effect.ensuring(Effect.sync(() => rmSync(configDir, { recursive: true, force: true }))))
+      .pipe(
+        Effect.provide(ClaudeTextGenerationServiceLive),
+        Effect.provide(
+          Layer.mergeAll(
+            ServerSettingsService.layerTest({ lowerProviderProcessPriority: false }),
+            Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          ),
+        ),
+        Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "claude-spare-test-" })),
+        Effect.provide(NodeServices.layer),
+      );
+  });
+
+  for (const change of ["switched", "signed out"] as const) {
+    it.effect(`gives a spare nothing when the account is ${change} while a request waits`, () => {
+      const launches: Array<string[]> = [];
+      let startSpare: (() => void) | undefined;
+      const result = `${JSON.stringify({ type: "result", subtype: "success", result: "show" })}\n`;
+      const spawner = ChildProcessSpawner.make(() => {
+        const inputs: string[] = [];
+        launches.push(inputs);
+        const handle = ChildProcessSpawner.makeHandle({
+          // Beyond any real process id, so a teardown cannot reach one.
+          pid: ChildProcessSpawner.ProcessId(2_000_000_000),
+          exitCode: Effect.never,
+          isRunning: Effect.succeed(true),
+          kill: () => Effect.void,
+          stdin: Sink.forEach((chunk: Uint8Array) =>
+            Effect.sync(() => void inputs.push(new TextDecoder().decode(chunk))),
+          ),
+          stdout: Stream.concat(Stream.make(encoder.encode(result)), Stream.never),
+          stderr: Stream.never,
+          all: Stream.empty,
+          getInputFd: () => Sink.drain,
+          getOutputFd: () => Stream.empty,
+        });
+        // The first spare stays starting, so the next request has to wait for it.
+        return launches.length === 2
+          ? Effect.callback<typeof handle>((resume) => {
+              startSpare = () => resume(Effect.succeed(handle));
+            })
+          : Effect.succeed(handle);
+      });
+      const configDir = mkdtempSync(path.join(tmpdir(), "claude-wait-profile-"));
+      const profile = path.join(configDir, ".claude.json");
+      const signIn = (account: string) =>
+        writeFileSync(profile, JSON.stringify({ oauthAccount: { accountUuid: account } }));
+      signIn("a");
+      vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+      return Effect.gen(function* () {
+        const textGeneration = yield* ClaudeTextGeneration;
+        const ask = (prompt: string) =>
+          textGeneration.generateTextTask({
+            cwd: "/paper",
+            prompt,
+            purpose: "synonyms",
+            modelSelection: { provider: "claudeAgent", model: "claude-haiku-5-5" },
+          });
+        yield* ask("first");
+        yield* Effect.promise(() => vi.waitFor(() => assert.isDefined(startSpare)));
+        const waiting = yield* ask("second").pipe(Effect.forkChild);
+        yield* Effect.forEach(Array.from({ length: 200 }), () => Effect.yieldNow, {
+          discard: true,
+        });
+        if (change === "switched") signIn("b");
+        else rmSync(profile);
+        startSpare!();
+        yield* Fiber.join(waiting);
+        assert.deepEqual(launches[1], []);
+        // The fake answers before it reads, so the prompt can land after the answer.
+        yield* Effect.promise(() =>
+          vi.waitFor(() => assert.include(launches[2]!.join(""), "second")),
+        );
+      })
+        .pipe(
+          Effect.ensuring(Effect.sync(() => rmSync(configDir, { recursive: true, force: true }))),
+        )
+        .pipe(
+          Effect.provide(ClaudeTextGenerationServiceLive),
+          Effect.provide(
+            Layer.mergeAll(
+              ServerSettingsService.layerTest({ lowerProviderProcessPriority: false }),
+              Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            ),
+          ),
+          Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "claude-wait-test-" })),
+          Effect.provide(NodeServices.layer),
+        );
+    });
+  }
+
+  it.effect("cancels a process start that hangs, and gives up on a hung spare", () => {
+    const configDir = mkdtempSync(path.join(tmpdir(), "claude-hung-profile-"));
+    writeFileSync(
+      path.join(configDir, ".claude.json"),
+      JSON.stringify({ oauthAccount: { accountUuid: "a" } }),
+    );
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    const result = `${JSON.stringify({ type: "result", subtype: "success", result: "show" })}\n`;
+    let launches = 0;
+    const spawner = ChildProcessSpawner.make(() => {
+      launches += 1;
+      // The first request's own process and the spare after the second request never start.
+      return launches === 1 || launches === 3
+        ? Effect.never
+        : Effect.succeed(mockHandle({ stdout: result, stderr: "", code: 0 }));
+    });
+    return Effect.gen(function* () {
+      const textGeneration = yield* ClaudeTextGeneration;
+      const ask = textGeneration.generateTextTask({
+        cwd: "/paper",
+        prompt: "word",
+        purpose: "synonyms",
+        modelSelection: { provider: "claudeAgent", model: "claude-haiku-5-5" },
+      });
+      const spawned = (count: number) =>
+        Effect.promise(() => vi.waitFor(() => assert.strictEqual(launches, count)));
+      const hung = yield* ask.pipe(Effect.forkChild);
+      yield* spawned(1);
+      yield* Fiber.interrupt(hung);
+
+      yield* ask;
+      yield* spawned(3);
+      const next = yield* ask.pipe(Effect.forkChild);
+      yield* Effect.forEach(Array.from({ length: 200 }), () => Effect.yieldNow, { discard: true });
+      yield* TestClock.adjust("30 seconds");
+      assert.deepEqual(yield* Fiber.join(next), { text: "show" });
+    })
+      .pipe(Effect.ensuring(Effect.sync(() => rmSync(configDir, { recursive: true, force: true }))))
+      .pipe(
+        Effect.provide(ClaudeTextGenerationServiceLive),
+        Effect.provide(
+          Layer.mergeAll(
+            ServerSettingsService.layerTest({ lowerProviderProcessPriority: false }),
+            Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          ),
+        ),
+        Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "claude-hung-test-" })),
+        Effect.provide(NodeServices.layer),
+      );
+  });
+
+  it.effect("still fails Git writing when Claude exits badly after a good result", () =>
+    Effect.gen(function* () {
+      const textGeneration = yield* ClaudeTextGeneration;
+      const exit = yield* textGeneration
+        .generateThreadTitle({
+          cwd: "/paper",
+          message: "word",
+          modelSelection: { provider: "claudeAgent", model: "claude-haiku-5-5" },
+        })
+        .pipe(Effect.exit);
+      assert.strictEqual(exit._tag, "Failure");
+    }).pipe(
+      Effect.provide(ClaudeTextGenerationServiceLive),
+      Effect.provide(
+        mockSpawnerLayer(() => ({
+          stdout: '{"type":"result","subtype":"success","structured_output":{"title":"Title"}}\n',
+          stderr: "",
+          code: 1,
+        })),
+      ),
+      Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "claude-exit-test-" })),
+      Effect.provide(NodeServices.layer),
+    ),
+  );
 });

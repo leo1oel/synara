@@ -13,13 +13,13 @@ import { COMPOSER_PREDICTION_CONTEXT_BUDGET } from "../git/textGenerationShared.
 import {
   buildComposerPredictionConversation,
   isComposerPredictionTurnCurrent,
-  lowestSupportedEffort,
   COMPOSER_PREDICTION_DEFAULT_HEDGE_DELAY_MS,
   COMPOSER_PREDICTION_MIN_HEDGE_DELAY_MS,
   resolveComposerPredictionHedgeDelayMs,
   resolveComposerPredictionRouting,
   resolveComposerPredictionTurnBlocker,
 } from "./composerPrediction.ts";
+import { lowestSupportedEffort } from "../git/textGenerationSelection.ts";
 
 const TURN = TurnId.makeUnsafe("turn-2");
 const FINAL_REPLY = MessageId.makeUnsafe("assistant-final");

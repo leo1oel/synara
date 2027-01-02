@@ -1,11 +1,18 @@
+import { createHash } from "node:crypto";
+import { lstat, mkdir, readdir, rm } from "node:fs/promises";
+import nodePath from "node:path";
+
 import {
+  Cause,
   Deferred,
   Effect,
+  Exit,
   Fiber,
   FileSystem,
   Layer,
   Option,
   Path,
+  Queue,
   Ref,
   Schema,
   Scope,
@@ -33,6 +40,11 @@ import {
   makeEffectProcessCommand,
   spawnProviderProcess,
 } from "../../platform/effectProcessRuntime.ts";
+import { teardownEffectProcessTree } from "../../platform/supervisedProcessTeardown.ts";
+import { ProviderHealth } from "../../provider/Services/ProviderHealth.ts";
+import { ServerConfig } from "../../config.ts";
+import { ServerSettingsService } from "../../serverSettings.ts";
+import { watchProviderChanges } from "../providerChange.ts";
 import { compareCodexCliVersions, parseCodexCliVersion } from "../../provider/codexCliVersion.ts";
 import { withoutProviderCredentialEnvironment } from "../../providerChildEnvironment.ts";
 import { TextGenerationError } from "../Errors.ts";
@@ -59,6 +71,7 @@ import {
   buildComposerPredictionPrompt,
   buildDiffSummaryPrompt,
   buildTextTaskPrompt,
+  buildPlainTextTaskPrompt,
   buildPrContentPrompt,
   buildThreadRecapPrompt,
   buildProjectDigestPrompt,
@@ -84,12 +97,44 @@ import {
   type CodexTextGenerationRunOptions,
   CodexTextGenerationConfigError,
   CodexWorkspaceTextGenerationError,
+  codexAuthSourceFingerprint,
   parseDroppableRejectedCodexConfigKey,
   prepareCodexTextGenerationAuthSnapshot,
+  withCodexHttpsProvider,
   writePrivateFileString,
 } from "./codexTextGenerationIsolation.ts";
+import {
+  CodexResidentUnavailableError,
+  makeCodexAppServerTextClient,
+  type CodexAppServerTextClient,
+} from "../codexAppServerTextClient.ts";
+import { CODEX_RESIDENT_IDLE_TIMEOUT, makeResidentProcessSlot } from "../codexResidentProcess.ts";
 
 const CODEX_VERSION_PROBE_TIMEOUT_MS = 5_000;
+/** Where this data home's isolated Codex homes live, apart from other app flavors'. */
+export const codexTextHomesDirectory = (tempDirectory: string, stateDir: string) =>
+  nodePath.join(
+    tempDirectory,
+    `synara-codex-text-homes-${createHash("sha256").update(stateDir).digest("hex").slice(0, 12)}`,
+  );
+/** A real directory only this user can reach; anything else in its place is refused. */
+const ensurePrivateDirectory = async (directory: string) => {
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const stats = await lstat(directory);
+  const ownedByUs = process.getuid === undefined || stats.uid === process.getuid();
+  if (!stats.isDirectory() || !ownedByUs || (process.getuid && (stats.mode & 0o077) !== 0)) {
+    throw new Error("The private Codex text directory is not private.");
+  }
+};
+const isProcessAlive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (cause) {
+    return (cause as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+};
+const CODEX_LOGIN_CHANGED = "The Codex login changed while the request was starting. Try again.";
 const CODEX_CHATGPT_REFRESH_WINDOW_MS = 300_000;
 const CODEX_AUTH_EXPIRY_CLOCK_SAFETY_MS = 30_000;
 const MINIMUM_CODEX_TEXT_GENERATION_CLI_VERSION = "0.105.0";
@@ -118,6 +163,32 @@ function minimumCodexAuthValidityMs(timing: CodexTextGenerationTiming): number {
     CODEX_AUTH_EXPIRY_CLOCK_SAFETY_MS
   );
 }
+
+type CodexLaunchInput = {
+  readonly operation: TextGenerationOperation;
+  readonly cwd: string;
+  readonly codexHomePath?: string | undefined;
+  readonly model?: string | undefined;
+  readonly modelSelection?: BranchNameGenerationInput["modelSelection"] | undefined;
+  readonly providerOptions?: BranchNameGenerationInput["providerOptions"] | undefined;
+  readonly reasoningEffort?: string | undefined;
+};
+
+type CodexLaunch = {
+  readonly codexBinaryPath: string;
+  readonly trustedProcessEnv: NodeJS.ProcessEnv;
+  readonly hydratedLaunchEnv: NodeJS.ProcessEnv;
+  readonly authSource: CodexPreparedAuthSource;
+  readonly isolatedConfig: CodexTextGenerationConfig;
+  readonly selectedModel: string;
+  readonly serviceTier: ReturnType<typeof resolveCodexServiceTier>;
+  readonly effectiveReasoningEffort: string;
+};
+
+type ResidentCodex = {
+  readonly client: CodexAppServerTextClient;
+  readonly authExpiresAtMs: number | undefined;
+};
 
 class CodexTextGenerationTimingConfig extends ServiceMap.Service<
   CodexTextGenerationTimingConfig,
@@ -233,6 +304,7 @@ const makeCodexTextGeneration = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const serverConfig = yield* ServerConfig;
 
   const readStreamAsString = <E>(
     operation: string,
@@ -442,24 +514,33 @@ const makeCodexTextGeneration = Effect.gen(function* () {
       readonly workDirectoryPath: string;
       readonly tempDirectoryPath: string;
       readonly modelCatalogPath: string;
+      readonly authExpiresAtMs: number | undefined;
+      readonly authFingerprint: string;
     },
     TextGenerationError,
     FileSystem.FileSystem | Scope.Scope
   > => {
     return Effect.gen(function* () {
-      const homePath = yield* acquireSecureTempDirectory({
-        directory: tempDir(),
-        prefix: "synara-codex-text-home-",
-      }).pipe(
-        Effect.mapError(
-          (cause) =>
-            new TextGenerationError({
-              operation,
-              detail: "Failed to create a private isolated Codex home.",
-              cause,
-            }),
-        ),
-      );
+      const homesDirectory = codexTextHomesDirectory(tempDir(), serverConfig.stateDir);
+      const homePath = yield* Effect.tryPromise({
+        try: () => ensurePrivateDirectory(homesDirectory),
+        catch: (cause) => cause,
+      })
+        .pipe(
+          Effect.andThen(
+            acquireSecureTempDirectory({ directory: homesDirectory, prefix: `${process.pid}-` }),
+          ),
+        )
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new TextGenerationError({
+                operation,
+                detail: "Failed to create a private isolated Codex home.",
+                cause,
+              }),
+          ),
+        );
 
       const modelCatalogPath = path.join(homePath, "models.json");
       yield* writePrivateFileString(
@@ -476,7 +557,7 @@ const makeCodexTextGeneration = Effect.gen(function* () {
         ),
       );
 
-      yield* Effect.try({
+      const authSnapshot = yield* Effect.try({
         try: () =>
           prepareCodexTextGenerationAuthSnapshot(authSource, homePath, {
             minimumValidityMs: minimumCodexAuthValidityMs(timing),
@@ -525,9 +606,391 @@ const makeCodexTextGeneration = Effect.gen(function* () {
         workDirectoryPath,
         tempDirectoryPath,
         modelCatalogPath,
+        authExpiresAtMs: authSnapshot?.expiresAtMs,
+        authFingerprint: authSnapshot?.fingerprint ?? "missing",
       };
     });
   };
+
+  /** Everything a run needs from the account and its config, before anything is written or started. */
+  const prepareCodexLaunch = ({
+    operation,
+    cwd,
+    codexHomePath,
+    model,
+    modelSelection,
+    providerOptions,
+    reasoningEffort,
+  }: CodexLaunchInput) =>
+    Effect.gen(function* () {
+      const workingDirectoryExists = yield* fileSystem.stat(cwd).pipe(
+        Effect.map((cwdInfo) => cwdInfo.type === "Directory"),
+        Effect.catch(() => Effect.succeed(false)),
+      );
+      if (!workingDirectoryExists) {
+        return yield* new TextGenerationError({
+          operation,
+          detail: formatMissingCodexWorkingDirectoryError(cwd),
+        });
+      }
+      const platformError = codexTextGenerationPlatformError(process.platform, operation);
+      if (platformError) return yield* platformError;
+      yield* Effect.try({
+        try: assertNoExternalCodexConfigLayers,
+        catch: (cause) =>
+          new TextGenerationError({
+            operation,
+            detail:
+              cause instanceof CodexTextGenerationConfigError
+                ? cause.message
+                : "External Codex configuration layers could not be checked safely.",
+            cause,
+          }),
+      });
+      const codexBinaryPath = resolveCodexBinaryPath(providerOptions);
+      const resolvedCodexHomePath = resolveCodexHomePath(codexHomePath, providerOptions);
+      const resolvedCodexAuthHomePath = resolveCodexAuthHomePath(providerOptions);
+      const resolvedCodexAccountId = resolveCodexAccountId(providerOptions);
+      const accountScoped =
+        Boolean(resolvedCodexAccountId) ||
+        (modelSelection?.provider === "codex" && modelSelection.instanceId !== "codex");
+      const explicitProviderEnvironment = providerOptions?.codex?.environment;
+      const trustedProcessEnv = accountScoped
+        ? withoutProviderCredentialEnvironment(process.env)
+        : { ...process.env };
+      const instanceLaunchEnv = {
+        ...trustedProcessEnv,
+        ...explicitProviderEnvironment,
+      };
+      const authTracking = yield* Effect.try({
+        try: () =>
+          prepareCodexAuthTracking({
+            env: instanceLaunchEnv,
+            ...(explicitProviderEnvironment ? { explicitProviderEnvironment } : {}),
+            ...(resolvedCodexHomePath ? { homePath: resolvedCodexHomePath } : {}),
+            ...(resolvedCodexAuthHomePath ? { shadowHomePath: resolvedCodexAuthHomePath } : {}),
+            ...(resolvedCodexAccountId ? { accountId: resolvedCodexAccountId } : {}),
+          }),
+        catch: (cause) =>
+          new TextGenerationError({
+            operation,
+            detail:
+              cause instanceof Error
+                ? cause.message
+                : "Codex authentication storage cannot be resolved safely.",
+            cause,
+          }),
+      });
+      const isolatedConfig = yield* parsePreparedCodexConfig(
+        operation,
+        authTracking.sourceConfigSnapshot,
+      );
+      if (accountScoped) {
+        for (const credentialName of isolatedConfig.providerEnvKeys) {
+          if (!Object.hasOwn(explicitProviderEnvironment ?? {}, credentialName)) {
+            delete instanceLaunchEnv[credentialName];
+          }
+        }
+      }
+      const hydratedLaunchEnv = hydrateCodexProviderCredentialEnvironment({
+        env: instanceLaunchEnv,
+        credentialEnvNames: isolatedConfig.providerEnvKeys,
+        trustedEnv: trustedProcessEnv,
+        ...(accountScoped ? { readEnvironment: () => ({}) } : {}),
+      });
+      const selectedModel =
+        resolveCodexModel(model, modelSelection) ?? DEFAULT_GIT_TEXT_GENERATION_MODEL;
+      const serviceTier = resolveCodexServiceTier(modelSelection);
+      const effectiveReasoningEffort = resolveCodexReasoningEffort(reasoningEffort);
+      return {
+        codexBinaryPath,
+        trustedProcessEnv,
+        hydratedLaunchEnv,
+        authSource: authTracking.authSource,
+        isolatedConfig,
+        selectedModel,
+        serviceTier,
+        effectiveReasoningEffort,
+      };
+    });
+
+  const buildChildEnv = (
+    operation: TextGenerationOperation,
+    launch: CodexLaunch,
+    homePath: string,
+    tempDirectoryPath: string,
+  ) =>
+    Effect.try({
+      try: () =>
+        buildCodexTextGenerationChildEnv({
+          sourceEnv: launch.hydratedLaunchEnv,
+          trustedPlatformEnv: launch.trustedProcessEnv,
+          isolatedHomePath: homePath,
+          isolatedTempPath: tempDirectoryPath,
+          providerEnvKeys: launch.isolatedConfig.providerEnvKeys,
+          usesAwsCredentials: launch.isolatedConfig.usesAwsCredentials,
+          ...(launch.isolatedConfig.awsRegion
+            ? { awsRegion: launch.isolatedConfig.awsRegion }
+            : {}),
+        }),
+      catch: (cause) =>
+        new TextGenerationError({
+          operation,
+          detail:
+            cause instanceof CodexTextGenerationConfigError
+              ? cause.message
+              : "Failed to build the isolated Codex child environment.",
+          cause,
+        }),
+    });
+
+  const writeIsolatedCodexConfig = (
+    operation: TextGenerationOperation,
+    homePath: string,
+    content: string,
+    modelCatalogPath: string,
+    codexVersion: string,
+  ) =>
+    writePrivateFileString(
+      path.join(homePath, "config.toml"),
+      buildCodexTextGenerationRuntimeConfig(content, modelCatalogPath, codexVersion),
+    ).pipe(
+      Effect.mapError(
+        (cause) =>
+          new TextGenerationError({
+            operation,
+            detail: "Failed to write private isolated Codex provider routing.",
+            cause,
+          }),
+      ),
+    );
+
+  const residentScope = yield* Effect.scope;
+  const resident = yield* makeResidentProcessSlot<ResidentCodex>({
+    idleTimeout: CODEX_RESIDENT_IDLE_TIMEOUT,
+    isUsable: (process) =>
+      process.client.isAlive.pipe(
+        Effect.map(
+          (alive) =>
+            alive &&
+            (process.authExpiresAtMs === undefined ||
+              process.authExpiresAtMs > Date.now() + minimumCodexAuthValidityMs(timing)),
+        ),
+      ),
+  });
+
+  // A killed server runs no cleanup, so the next one removes the login copies its predecessors left.
+  yield* Effect.tryPromise(async () => {
+    const homes = codexTextHomesDirectory(tempDir(), serverConfig.stateDir);
+    await ensurePrivateDirectory(homes);
+    for (const entry of await readdir(homes, { withFileTypes: true })) {
+      const owner = /^(\d+)-/.exec(entry.name)?.[1];
+      if (!owner || !entry.isDirectory() || isProcessAlive(Number(owner))) continue;
+      await rm(nodePath.join(homes, entry.name), { recursive: true, force: true });
+    }
+  }).pipe(Effect.ignoreCause);
+
+  yield* watchProviderChanges({
+    provider: "codex",
+    settings: Option.getOrUndefined(yield* Effect.serviceOption(ServerSettingsService)),
+    health: Option.getOrUndefined(yield* Effect.serviceOption(ProviderHealth)),
+    onChange: resident.close,
+  });
+
+  const requireSameLogin = (
+    operation: TextGenerationOperation,
+    authSource: CodexPreparedAuthSource,
+    expected: string,
+  ) =>
+    Effect.try({
+      try: () => codexAuthSourceFingerprint(authSource),
+      catch: (cause) =>
+        new TextGenerationError({
+          operation,
+          detail: "Codex auth.json could not be checked safely.",
+          cause,
+        }),
+    }).pipe(
+      Effect.flatMap((current) =>
+        current === expected
+          ? Effect.void
+          : Effect.fail(new TextGenerationError({ operation, detail: CODEX_LOGIN_CHANGED })),
+      ),
+    );
+
+  /** An app-server with its own home, which lives until the surrounding scope closes. */
+  const startResidentCodex = (
+    operation: TextGenerationOperation,
+    launch: CodexLaunch,
+    runOptions: CodexTextGenerationRunOptions,
+    authFingerprint: string,
+  ) =>
+    Effect.gen(function* () {
+      const home = yield* prepareIsolatedCodexHome(
+        operation,
+        launch.authSource,
+        launch.selectedModel,
+        runOptions,
+      );
+      if (home.authFingerprint !== authFingerprint) {
+        return yield* new TextGenerationError({ operation, detail: CODEX_LOGIN_CHANGED });
+      }
+      const env = yield* buildChildEnv(operation, launch, home.homePath, home.tempDirectoryPath);
+      const codexVersion = yield* verifyCodexTextGenerationVersion(
+        operation,
+        launch.codexBinaryPath,
+        home.workDirectoryPath,
+        env,
+      ).pipe(Effect.scoped);
+      yield* writeIsolatedCodexConfig(
+        operation,
+        home.homePath,
+        withCodexHttpsProvider(launch.isolatedConfig.content, env, codexVersion),
+        home.modelCatalogPath,
+        codexVersion,
+      );
+      const stdin = yield* Queue.unbounded<Uint8Array>();
+      const child = yield* spawnProviderProcess(
+        commandSpawner,
+        launch.codexBinaryPath,
+        [
+          "app-server",
+          ...buildCodexTextGenerationCliConfigArgs(
+            home.modelCatalogPath,
+            codexVersion,
+            env,
+            rejectedCliConfigKeysByCli.get(`${launch.codexBinaryPath}\u0000${codexVersion}`),
+          ),
+          "--config",
+          "thread_unload_delay_secs=0",
+        ],
+        {
+          cwd: home.workDirectoryPath,
+          detached: true,
+          env,
+          killSignal: "SIGKILL",
+          stdin: { stream: Stream.fromQueue(stdin) },
+        },
+      );
+      const unconfirmed = Effect.logWarning(
+        "resident codex process exit could not be confirmed",
+      ).pipe(Effect.as(false));
+      // A root that exited first took with it the only proof of which processes were its own.
+      const terminate = yield* Effect.cached(
+        Effect.tryPromise(() => teardownEffectProcessTree(child)).pipe(
+          Effect.flatMap((result) =>
+            result.capturedBeforeRootExit === false ? unconfirmed : Effect.succeed(true),
+          ),
+          Effect.catchCause(() => unconfirmed),
+        ),
+      );
+      yield* Effect.addFinalizer(() => terminate);
+      const client = yield* makeCodexAppServerTextClient({
+        child,
+        stdin,
+        cwd: home.workDirectoryPath,
+        onUnusable: resident.prune.pipe(Effect.forkIn(residentScope), Effect.asVoid),
+        terminate,
+      });
+      // Codex holds the login in memory from here on, so no copy stays on disk for a crash to leave.
+      yield* fileSystem.remove(path.join(home.homePath, "auth.json"), { force: true });
+      return { client, authExpiresAtMs: home.authExpiresAtMs };
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.mapError((error) =>
+        Schema.is(CodexResidentUnavailableError)(error) ||
+        (Schema.is(TextGenerationError)(error) && error.detail === CODEX_LOGIN_CHANGED)
+          ? error
+          : new CodexResidentUnavailableError({ detail: "The Codex app-server did not start." }),
+      ),
+    );
+
+  /** A plain-text answer from the resident app-server; fails as unavailable when it cannot serve. */
+  const runCodexResident = <E, R>(
+    input: CodexLaunchInput & { readonly prompt: string },
+    /** Runs the request another way, on the login whose fingerprint it is given. */
+    oneShot: (authFingerprint: string) => Effect.Effect<string, E, R>,
+  ) =>
+    Effect.gen(function* () {
+      const launch = yield* prepareCodexLaunch(input);
+      const { serviceTier, effectiveReasoningEffort: effort, selectedModel: model } = launch;
+      const fastTier =
+        serviceTier === "fast" || serviceTier === "ultrafast" ? serviceTier : undefined;
+      const env = yield* buildChildEnv(input.operation, launch, "", "");
+      const auth = yield* Effect.try({
+        try: () => codexAuthSourceFingerprint(launch.authSource),
+        catch: (cause) =>
+          new TextGenerationError({
+            operation: input.operation,
+            detail: "Codex auth.json could not be checked safely.",
+            cause,
+          }),
+      });
+      const key = JSON.stringify([
+        launch.codexBinaryPath,
+        model,
+        effort,
+        fastTier,
+        launch.isolatedConfig.content,
+        Object.entries(env).toSorted(([a], [b]) => a.localeCompare(b)),
+        auth,
+      ]);
+      // The time limit runs the request in a child, and a cancel drops how that child ended.
+      let stopFailure: Cause.Cause<never> | undefined;
+      return yield* resident
+        .use(
+          key,
+          startResidentCodex(
+            input.operation,
+            launch,
+            { reasoningEffort: effort, ...(fastTier ? { serviceTier: fastTier } : {}) },
+            auth,
+          ),
+          (process) =>
+            process.client.ask({
+              prompt: input.prompt,
+              model,
+              effort,
+              serviceTier: fastTier,
+              beforeSend: requireSameLogin(input.operation, launch.authSource, auth),
+            }),
+        )
+        .pipe(
+          Effect.catchTag("CodexResidentTurnError", (error) =>
+            Effect.fail(
+              new TextGenerationError({
+                operation: input.operation,
+                detail:
+                  codexAuthenticationFailureDetail(`ERROR: ${error.detail}`) ??
+                  `Codex request failed: ${error.detail}`,
+              }),
+            ),
+          ),
+          Effect.onExit((exit) =>
+            Effect.sync(() => {
+              if (Exit.isFailure(exit) && Cause.hasDies(exit.cause)) {
+                stopFailure = exit.cause as Cause.Cause<never>;
+              }
+            }),
+          ),
+          Effect.timeoutOrElse({
+            duration: timing.requestTimeoutMs,
+            onTimeout: () =>
+              Effect.fail(
+                new TextGenerationError({
+                  operation: input.operation,
+                  detail: "Codex CLI request timed out.",
+                }),
+              ),
+          }),
+          Effect.catchTag("CodexResidentUnavailableError", (error) =>
+            Effect.logWarning("resident codex unavailable; running once", {
+              detail: error.detail,
+            }).pipe(Effect.andThen(oneShot(auth))),
+          ),
+          Effect.onInterrupt(() => (stopFailure ? Effect.failCause(stopFailure) : Effect.void)),
+        );
+    });
 
   const runCodexJson = <S extends Schema.Top>({
     operation,
@@ -539,7 +1002,9 @@ const makeCodexTextGeneration = Effect.gen(function* () {
     modelSelection,
     providerOptions,
     reasoningEffort,
+    authFingerprint,
   }: {
+    authFingerprint?: string;
     operation: TextGenerationOperation;
     cwd: string;
     prompt: string;
@@ -552,81 +1017,22 @@ const makeCodexTextGeneration = Effect.gen(function* () {
   }): Effect.Effect<S["Type"], TextGenerationError, S["DecodingServices"]> =>
     Effect.scoped(
       Effect.gen(function* () {
-        const workingDirectoryExists = yield* fileSystem.stat(cwd).pipe(
-          Effect.map((cwdInfo) => cwdInfo.type === "Directory"),
-          Effect.catch(() => Effect.succeed(false)),
-        );
-        if (!workingDirectoryExists) {
-          return yield* new TextGenerationError({
-            operation,
-            detail: formatMissingCodexWorkingDirectoryError(cwd),
-          });
-        }
-        const platformError = codexTextGenerationPlatformError(process.platform, operation);
-        if (platformError) return yield* platformError;
-        yield* Effect.try({
-          try: assertNoExternalCodexConfigLayers,
-          catch: (cause) =>
-            new TextGenerationError({
-              operation,
-              detail:
-                cause instanceof CodexTextGenerationConfigError
-                  ? cause.message
-                  : "External Codex configuration layers could not be checked safely.",
-              cause,
-            }),
-        });
-        const codexBinaryPath = resolveCodexBinaryPath(providerOptions);
-        const resolvedCodexHomePath = resolveCodexHomePath(codexHomePath, providerOptions);
-        const resolvedCodexAuthHomePath = resolveCodexAuthHomePath(providerOptions);
-        const resolvedCodexAccountId = resolveCodexAccountId(providerOptions);
-        const accountScoped =
-          Boolean(resolvedCodexAccountId) ||
-          (modelSelection?.provider === "codex" && modelSelection.instanceId !== "codex");
-        const explicitProviderEnvironment = providerOptions?.codex?.environment;
-        const trustedProcessEnv = accountScoped
-          ? withoutProviderCredentialEnvironment(process.env)
-          : { ...process.env };
-        const instanceLaunchEnv = {
-          ...trustedProcessEnv,
-          ...explicitProviderEnvironment,
-        };
-        const authTracking = yield* Effect.try({
-          try: () =>
-            prepareCodexAuthTracking({
-              env: instanceLaunchEnv,
-              ...(explicitProviderEnvironment ? { explicitProviderEnvironment } : {}),
-              ...(resolvedCodexHomePath ? { homePath: resolvedCodexHomePath } : {}),
-              ...(resolvedCodexAuthHomePath ? { shadowHomePath: resolvedCodexAuthHomePath } : {}),
-              ...(resolvedCodexAccountId ? { accountId: resolvedCodexAccountId } : {}),
-            }),
-          catch: (cause) =>
-            new TextGenerationError({
-              operation,
-              detail:
-                cause instanceof Error
-                  ? cause.message
-                  : "Codex authentication storage cannot be resolved safely.",
-              cause,
-            }),
-        });
-        const isolatedConfig = yield* parsePreparedCodexConfig(
+        const launch = yield* prepareCodexLaunch({
           operation,
-          authTracking.sourceConfigSnapshot,
-        );
-        if (accountScoped) {
-          for (const credentialName of isolatedConfig.providerEnvKeys) {
-            if (!Object.hasOwn(explicitProviderEnvironment ?? {}, credentialName)) {
-              delete instanceLaunchEnv[credentialName];
-            }
-          }
-        }
-        const hydratedLaunchEnv = hydrateCodexProviderCredentialEnvironment({
-          env: instanceLaunchEnv,
-          credentialEnvNames: isolatedConfig.providerEnvKeys,
-          trustedEnv: trustedProcessEnv,
-          ...(accountScoped ? { readEnvironment: () => ({}) } : {}),
+          cwd,
+          codexHomePath,
+          model,
+          modelSelection,
+          providerOptions,
+          reasoningEffort,
         });
+        const {
+          codexBinaryPath,
+          isolatedConfig,
+          selectedModel,
+          serviceTier,
+          effectiveReasoningEffort,
+        } = launch;
         const schemaPath = yield* acquireSecureTempFile({
           directory: tempDir(),
           prefix: "synara-codex-schema-",
@@ -655,13 +1061,9 @@ const makeCodexTextGeneration = Effect.gen(function* () {
               }),
           ),
         );
-        const selectedModel =
-          resolveCodexModel(model, modelSelection) ?? DEFAULT_GIT_TEXT_GENERATION_MODEL;
-        const serviceTier = resolveCodexServiceTier(modelSelection);
-        const effectiveReasoningEffort = resolveCodexReasoningEffort(reasoningEffort);
         const isolatedCodexHome = yield* prepareIsolatedCodexHome(
           operation,
-          authTracking.authSource,
+          launch.authSource,
           selectedModel,
           {
             reasoningEffort: effectiveReasoningEffort,
@@ -669,28 +1071,20 @@ const makeCodexTextGeneration = Effect.gen(function* () {
           },
         );
 
+        if (
+          authFingerprint !== undefined &&
+          isolatedCodexHome.authFingerprint !== authFingerprint
+        ) {
+          return yield* new TextGenerationError({ operation, detail: CODEX_LOGIN_CHANGED });
+        }
+
         const runCodexCommand = Effect.gen(function* () {
-          const env = yield* Effect.try({
-            try: () =>
-              buildCodexTextGenerationChildEnv({
-                sourceEnv: hydratedLaunchEnv,
-                trustedPlatformEnv: trustedProcessEnv,
-                isolatedHomePath: isolatedCodexHome.homePath,
-                isolatedTempPath: isolatedCodexHome.tempDirectoryPath,
-                providerEnvKeys: isolatedConfig.providerEnvKeys,
-                usesAwsCredentials: isolatedConfig.usesAwsCredentials,
-                ...(isolatedConfig.awsRegion ? { awsRegion: isolatedConfig.awsRegion } : {}),
-              }),
-            catch: (cause) =>
-              new TextGenerationError({
-                operation,
-                detail:
-                  cause instanceof CodexTextGenerationConfigError
-                    ? cause.message
-                    : "Failed to build the isolated Codex child environment.",
-                cause,
-              }),
-          });
+          const env = yield* buildChildEnv(
+            operation,
+            launch,
+            isolatedCodexHome.homePath,
+            isolatedCodexHome.tempDirectoryPath,
+          );
           const codexVersion = yield* verifyCodexTextGenerationVersion(
             operation,
             codexBinaryPath,
@@ -698,22 +1092,12 @@ const makeCodexTextGeneration = Effect.gen(function* () {
             env,
           );
           // Written after the version probe (which does not read it) because some settings are only valid from a given CLI version.
-          yield* writePrivateFileString(
-            path.join(isolatedCodexHome.homePath, "config.toml"),
-            buildCodexTextGenerationRuntimeConfig(
-              isolatedConfig.content,
-              isolatedCodexHome.modelCatalogPath,
-              codexVersion,
-            ),
-          ).pipe(
-            Effect.mapError(
-              (cause) =>
-                new TextGenerationError({
-                  operation,
-                  detail: "Failed to write private isolated Codex provider routing.",
-                  cause,
-                }),
-            ),
+          yield* writeIsolatedCodexConfig(
+            operation,
+            isolatedCodexHome.homePath,
+            isolatedConfig.content,
+            isolatedCodexHome.modelCatalogPath,
+            codexVersion,
           );
           const cliKey = `${codexBinaryPath}\u0000${codexVersion}`;
           const runAttempt = (rejectedKeys: ReadonlySet<string>) =>
@@ -745,6 +1129,10 @@ const makeCodexTextGeneration = Effect.gen(function* () {
                 outputPath,
                 "-",
               ];
+              // The snapshot was taken before the version probe and any refused attempt.
+              if (authFingerprint !== undefined) {
+                yield* requireSameLogin(operation, launch.authSource, authFingerprint);
+              }
               const child = yield* spawnProviderProcess(commandSpawner, codexBinaryPath, args, {
                 cwd: isolatedCodexHome.workDirectoryPath,
                 detached: true,
@@ -1076,19 +1464,31 @@ const makeCodexTextGeneration = Effect.gen(function* () {
   };
 
   const generateTextTask: TextGenerationShape["generateTextTask"] = (input) => {
-    const { prompt, outputSchemaJson } = buildTextTaskPrompt({ prompt: input.prompt });
-
-    return runCodexJson({
-      operation: "generateTextTask",
+    const routing = {
+      operation: "generateTextTask" as const,
       cwd: input.cwd,
-      prompt,
-      outputSchemaJson,
       ...(input.codexHomePath ? { codexHomePath: input.codexHomePath } : {}),
       ...(input.model ? { model: input.model } : {}),
       ...(input.modelSelection ? { modelSelection: input.modelSelection } : {}),
       ...(input.providerOptions ? { providerOptions: input.providerOptions } : {}),
       reasoningEffort: settingsTaskReasoningEffort(input.modelSelection),
-    }).pipe(Effect.map((generated) => ({ text: generated.text.trim() })));
+    };
+    const { prompt, outputSchemaJson } = buildTextTaskPrompt({ prompt: input.prompt });
+    const oneShot = (authFingerprint?: string) =>
+      runCodexJson({
+        ...routing,
+        prompt,
+        outputSchemaJson,
+        ...(authFingerprint ? { authFingerprint } : {}),
+      }).pipe(Effect.map((generated) => generated.text));
+    return (
+      input.purpose === "synonyms"
+        ? runCodexResident(
+            { ...routing, prompt: buildPlainTextTaskPrompt({ prompt: input.prompt }) },
+            oneShot,
+          )
+        : oneShot()
+    ).pipe(Effect.map((text) => ({ text: text.trim() })));
   };
 
   const extractMemoryNotes: TextGenerationShape["extractMemoryNotes"] = (input) => {

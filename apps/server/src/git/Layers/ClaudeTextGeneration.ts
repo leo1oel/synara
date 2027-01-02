@@ -1,6 +1,18 @@
-import { Effect, Fiber, FileSystem, Layer, Option, Schema, Stream } from "effect";
+import {
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  FileSystem,
+  Layer,
+  Option,
+  Schema,
+  Scope,
+  Stream,
+} from "effect";
 import { ChildProcessSpawner } from "effect/unstable/process";
 
+import type { ServerProviderStatus, ServerSettings } from "@synara/contracts";
 import { sanitizeGeneratedThreadTitle } from "@synara/shared/chatThreads";
 import { supportsPosixPermissions } from "@synara/shared/filesystemPlatform";
 import { sanitizeBranchFragment, sanitizeFeatureBranchName } from "@synara/shared/git";
@@ -26,6 +38,7 @@ import {
   buildDiffSummaryPrompt,
   buildPrContentPrompt,
   buildProjectDigestPrompt,
+  buildPlainTextTaskPrompt,
   buildTextTaskPrompt,
   buildThreadRecapPrompt,
   buildThreadTitlePrompt,
@@ -37,6 +50,10 @@ import {
   toJsonSchemaObject,
 } from "../textGenerationShared.ts";
 import { ServerConfig } from "../../config.ts";
+import { ServerSettingsService } from "../../serverSettings.ts";
+import { claudeAccountFingerprint } from "../claudeAccountFingerprint.ts";
+import { watchProviderChanges } from "../providerChange.ts";
+import { CLAUDE_SPARE_IDLE_TIMEOUT, makeSpareProcessSlot } from "../claudeSpareProcess.ts";
 import { spawnProviderProcess } from "../../platform/effectProcessRuntime.ts";
 import { forceTeardownEffectProcessTree } from "../../platform/supervisedProcessTeardown.ts";
 import {
@@ -52,11 +69,54 @@ const CLAUDE_SAFE_MODE_ENV_KEY = "CLAUDE_CODE_SAFE_MODE";
 const CLAUDE_AUXILIARY_SYSTEM_PROMPT =
   "You are a concise structured-output generator. Follow the user prompt and return only valid JSON matching the requested schema.";
 
+const CLAUDE_PLAIN_TEXT_SYSTEM_PROMPT =
+  "You are a concise text assistant. Follow the user prompt and return only the answer.";
+
+const CLAUDE_SPARE_START_TIMEOUT = "30 seconds";
+// How long a process that already answered may take to exit on its own.
+const CLAUDE_EXIT_GRACE = "10 seconds";
+
 const CLAUDE_AUXILIARY_SESSION_NAME = "Synara text generation";
 
 const ClaudeOutputEnvelope = Schema.Struct({
   structured_output: Schema.Unknown,
 });
+
+interface ClaudeResult {
+  readonly type: "result";
+  readonly subtype?: string;
+  readonly is_error?: boolean;
+  readonly result?: string;
+}
+
+function findClaudeResult(output: string): ClaudeResult | undefined {
+  for (const line of output.split("\n")) {
+    if (!line.includes('"result"')) continue;
+    try {
+      const value = JSON.parse(line) as ClaudeResult | null;
+      if (value?.type === "result") return value;
+    } catch {
+      // A line still being written.
+    }
+  }
+  return undefined;
+}
+
+const isClaudeSuccess = (result: ClaudeResult) =>
+  result.subtype === "success" && result.is_error !== true;
+
+interface ClaudeLaunch {
+  readonly binaryPath: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly model: string;
+  readonly effort: string | undefined;
+  readonly instanceId: string | undefined;
+  readonly providerOptions: Parameters<
+    TextGenerationShape["generateThreadTitle"]
+  >[0]["providerOptions"];
+  /** Undefined asks for a plain-text reply, sent to stdin once the process is wanted. */
+  readonly jsonSchema: string | undefined;
+}
 
 function normalizeClaudeError(
   binaryPath: string,
@@ -164,32 +224,27 @@ const makeClaudeTextGeneration = Effect.gen(function* () {
       ),
     );
 
-  const runClaudeJson = <S extends Schema.Top>({
-    operation,
-    prompt,
-    outputSchemaJson,
-    modelSelection,
-    providerOptions,
-  }: {
-    operation: TextGenerationOperation;
-    cwd: string;
-    prompt: string;
-    outputSchemaJson: S;
-    modelSelection: NonNullable<
-      Parameters<TextGenerationShape["generateThreadTitle"]>[0]["modelSelection"]
-    >;
-    providerOptions?: Parameters<TextGenerationShape["generateThreadTitle"]>[0]["providerOptions"];
-  }): Effect.Effect<S["Type"], TextGenerationError, S["DecodingServices"]> =>
+  const serviceScope = yield* Effect.scope;
+  const spare = yield* makeSpareProcessSlot<ChildProcessSpawner.ChildProcessHandle>({
+    idleTimeout: CLAUDE_SPARE_IDLE_TIMEOUT,
+    isAlive: (child) => child.isRunning.pipe(Effect.orElseSucceed(() => false)),
+  });
+
+  yield* watchProviderChanges({
+    provider: "claudeAgent",
+    settings: Option.getOrUndefined(yield* Effect.serviceOption(ServerSettingsService)),
+    health: providerHealth,
+    onChange: spare.close,
+  });
+
+  /** Starts a Claude process that lives until the surrounding scope closes. */
+  const startClaudeProcess = (
+    operation: TextGenerationOperation,
+    launch: ClaudeLaunch,
+    prompt: string | undefined,
+  ) =>
     Effect.gen(function* () {
-      const binaryPath = resolveClaudeBinaryPath({ providerOptions });
-      const env = resolveClaudeEnvironment({
-        providerOptions,
-        homeDir: serverConfig.homeDir,
-        isolationRootDir: serverConfig.stateDir,
-        ...(modelSelection.instanceId ? { providerInstanceId: modelSelection.instanceId } : {}),
-      });
-      // The env switch is defense in depth alongside --safe-mode; binaries predating it must reject rather than run with customizations.
-      env[CLAUDE_SAFE_MODE_ENV_KEY] = "1";
+      const env = { ...launch.env };
       const isolatedCwd = yield* fileSystem
         .makeTempDirectoryScoped({ prefix: "synara-claude-text-" })
         .pipe(
@@ -207,14 +262,18 @@ const makeClaudeTextGeneration = Effect.gen(function* () {
         );
       env.PWD = isolatedCwd;
       const synaraIdentity = isDefaultClaudeIdentityRoute({
-        instanceId: modelSelection.instanceId,
-        options: providerOptions?.claudeAgent,
+        instanceId: launch.instanceId,
+        options: launch.providerOptions?.claudeAgent,
       })
         ? yield* checkClaudeChatIdentity(env, isolatedCwd, {}, providerHealth)
         : false;
       if (synaraIdentity) Object.assign(env, SYNARA_CLAUDE_CHAT_ENV);
-      const jsonSchema = JSON.stringify(toJsonSchemaObject(outputSchemaJson));
-      const effort = resolveClaudeEffort(modelSelection);
+      const plainText = launch.jsonSchema === undefined;
+      const settings = {
+        // A plain-text reply is wanted at typing speed.
+        ...(plainText ? { alwaysThinkingEnabled: false } : {}),
+        ...(synaraIdentity ? { autoDreamEnabled: false } : {}),
+      };
       const args = [
         "-p",
         "--safe-mode",
@@ -222,77 +281,268 @@ const makeClaudeTextGeneration = Effect.gen(function* () {
         "",
         "--strict-mcp-config",
         "--no-session-persistence",
-        "--output-format",
-        "json",
-        "--json-schema",
-        jsonSchema,
+        // Stream-json input is what lets the CLI start and wait for its prompt.
+        ...(launch.jsonSchema === undefined
+          ? ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
+          : ["--output-format", "json", "--json-schema", launch.jsonSchema]),
         "--model",
-        resolveApiModelId(modelSelection),
-        ...(effort ? ["--effort", effort] : []),
+        launch.model,
+        ...(launch.effort ? ["--effort", launch.effort] : []),
         // Replace the default coding-agent system prompt so side calls (titles, branches, predictions) skip thousands of unused tokens.
         "--system-prompt",
-        CLAUDE_AUXILIARY_SYSTEM_PROMPT,
+        plainText ? CLAUDE_PLAIN_TEXT_SYSTEM_PROMPT : CLAUDE_AUXILIARY_SYSTEM_PROMPT,
         // No tools: untrusted diff or thread content must not prompt-inject workspace reads or edits.
         "--tools",
         "",
         // Outside SDK entrypoints Claude Code makes an extra naming request and may consolidate memory; a fixed name and setting prevent it.
-        ...(synaraIdentity
-          ? [
-              "--name",
-              CLAUDE_AUXILIARY_SESSION_NAME,
-              "--settings",
-              JSON.stringify({ autoDreamEnabled: false }),
-            ]
-          : []),
+        ...(synaraIdentity ? ["--name", CLAUDE_AUXILIARY_SESSION_NAME] : []),
+        ...(Object.keys(settings).length > 0 ? ["--settings", JSON.stringify(settings)] : []),
       ];
-      const child = yield* spawnProviderProcess(commandSpawner, binaryPath, args, {
+      return yield* spawnProviderProcess(commandSpawner, launch.binaryPath, args, {
         cwd: isolatedCwd,
         env,
         // SIGKILL avoids waiting forever when a CLI or descendant ignores SIGTERM; generation has no state to preserve.
         killSignal: "SIGKILL",
-        stdin: { stream: Stream.make(new TextEncoder().encode(prompt)) },
+        ...(prompt === undefined
+          ? {}
+          : { stdin: { stream: Stream.make(new TextEncoder().encode(prompt)) } }),
       }).pipe(
         Effect.mapError((cause) =>
-          normalizeClaudeError(binaryPath, operation, cause, "Failed to spawn Claude CLI process"),
+          normalizeClaudeError(
+            launch.binaryPath,
+            operation,
+            cause,
+            "Failed to spawn Claude CLI process",
+          ),
         ),
       );
-      const [stdout, stderr, exitCode] = yield* collectClaudeChildWithInterruptKill(
-        Effect.all(
-          [
-            readStreamAsString(operation, child.stdout),
-            readStreamAsString(operation, child.stderr),
-            child.exitCode.pipe(
-              Effect.map((value) => Number(value)),
-              Effect.mapError((cause) =>
-                normalizeClaudeError(
-                  binaryPath,
-                  operation,
-                  cause,
-                  "Failed to read Claude CLI exit code",
-                ),
+    });
+
+  /**
+   * Returns the CLI's output as soon as it holds a successful result; the
+   * process takes about another second to exit and is reaped behind the caller.
+   */
+  const readClaudeOutput = (
+    operation: TextGenerationOperation,
+    binaryPath: string,
+    child: ChildProcessSpawner.ChildProcessHandle,
+    processScope: Scope.Scope,
+    input: string | undefined,
+    answerEarly: boolean,
+  ) =>
+    Effect.gen(function* () {
+      const answered = yield* Deferred.make<string>();
+      let seen = "";
+      const stdout = child.stdout.pipe(
+        Stream.decodeText(),
+        Stream.runForEach((chunk) => {
+          seen += chunk;
+          const result = findClaudeResult(seen);
+          return answerEarly && result && isClaudeSuccess(result)
+            ? Deferred.succeed(answered, seen)
+            : Effect.void;
+        }),
+        Effect.mapError(
+          (cause) =>
+            new TextGenerationError({
+              operation,
+              detail: "Failed to collect Claude CLI process output.",
+              cause,
+            }),
+        ),
+        Effect.map(() => seen),
+      );
+      const finished = yield* Effect.all(
+        [
+          stdout,
+          readStreamAsString(operation, child.stderr),
+          child.exitCode.pipe(
+            Effect.map((value) => Number(value)),
+            Effect.mapError((cause) =>
+              normalizeClaudeError(
+                binaryPath,
+                operation,
+                cause,
+                "Failed to read Claude CLI exit code",
               ),
             ),
-          ],
-          { concurrency: "unbounded" },
+          ),
+          // A write to a process that already died is reported by its exit.
+          input === undefined
+            ? Effect.void
+            : Stream.make(new TextEncoder().encode(input)).pipe(
+                Stream.run(child.stdin),
+                Effect.ignore,
+              ),
+        ],
+        { concurrency: "unbounded" },
+      ).pipe(Effect.forkIn(processScope));
+      return yield* Effect.raceFirst(
+        Deferred.await(answered).pipe(
+          Effect.map((output) => ({ stdout: output, stderr: "", exitCode: 0 })),
         ),
-        child,
+        Fiber.join(finished).pipe(
+          Effect.map(([stdout, stderr, exitCode]) => ({ stdout, stderr, exitCode })),
+        ),
       );
+    });
 
-      if (exitCode !== 0) {
-        const stderrDetail = stderr.trim();
-        const stdoutDetail = stdout.trim();
-        const detail = stderrDetail.length > 0 ? stderrDetail : stdoutDetail;
-        return yield* new TextGenerationError({
-          operation,
-          detail:
-            detail.length > 0
-              ? `Claude CLI command failed: ${detail}`
-              : `Claude CLI command failed with code ${exitCode}.`,
-        });
-      }
+  const reapClaudeProcess = (
+    child: ChildProcessSpawner.ChildProcessHandle,
+    scope: Scope.Closeable,
+  ) =>
+    child.isRunning.pipe(
+      Effect.orElseSucceed(() => true),
+      Effect.flatMap((running) =>
+        running
+          ? child.exitCode.pipe(
+              Effect.timeoutOption(CLAUDE_EXIT_GRACE),
+              Effect.flatMap((exited) =>
+                Option.isSome(exited)
+                  ? Effect.void
+                  : Effect.tryPromise(() => forceTeardownEffectProcessTree(child)),
+              ),
+              Effect.ignore,
+              Effect.ensuring(Scope.close(scope, Exit.void)),
+              Effect.forkIn(serviceScope),
+            )
+          : Scope.close(scope, Exit.void),
+      ),
+    );
 
+  /** One prompt, one process: a fresh one, or the spare that has read nothing yet. */
+  const runClaude = (
+    operation: TextGenerationOperation,
+    launch: ClaudeLaunch,
+    prompt: string,
+    spareKey?: Effect.Effect<string | undefined>,
+  ) => {
+    const plainText = launch.jsonSchema === undefined;
+    // Other callers judge the run by its exit code, as they always have.
+    const answerEarly = operation === "generateTextTask";
+    const attempt = Effect.acquireUseRelease(
+      Effect.gen(function* () {
+        const waiting = spareKey === undefined ? null : yield* spare.take(spareKey);
+        if (waiting) return waiting;
+        const scope = yield* Scope.fork(serviceScope);
+        const process = yield* Effect.interruptible(
+          startClaudeProcess(operation, launch, plainText ? undefined : prompt),
+        ).pipe(
+          Scope.provide(scope),
+          Effect.onError(() => Scope.close(scope, Exit.void)),
+        );
+        return { process, scope };
+      }),
+      ({ process: child, scope }) =>
+        collectClaudeChildWithInterruptKill(
+          readClaudeOutput(
+            operation,
+            launch.binaryPath,
+            child,
+            scope,
+            plainText
+              ? `${JSON.stringify({ type: "user", message: { role: "user", content: prompt } })}\n`
+              : undefined,
+            answerEarly,
+          ),
+          child,
+        ),
+      ({ process: child, scope }, exit) =>
+        Exit.isSuccess(exit) && exit.value.exitCode === 0
+          ? reapClaudeProcess(child, scope)
+          : Scope.close(scope, Exit.void),
+    );
+    return attempt.pipe(
+      Effect.flatMap(({ stdout, stderr, exitCode }) => {
+        const result = findClaudeResult(stdout);
+        if (exitCode === 0 && (!plainText || (result && isClaudeSuccess(result)))) {
+          return Effect.succeed(stdout);
+        }
+        const detail = stderr.trim() || (plainText ? result?.result?.trim() : stdout.trim()) || "";
+        return Effect.fail(
+          new TextGenerationError({
+            operation,
+            detail:
+              detail.length > 0
+                ? `Claude CLI command failed: ${detail}`
+                : `Claude CLI command failed with code ${exitCode}.`,
+          }),
+        );
+      }),
+    );
+  };
+
+  const prepareClaudeLaunch = (input: {
+    readonly modelSelection: NonNullable<
+      Parameters<TextGenerationShape["generateThreadTitle"]>[0]["modelSelection"]
+    >;
+    readonly providerOptions?: ClaudeLaunch["providerOptions"];
+    readonly jsonSchema: string | undefined;
+  }): ClaudeLaunch => {
+    const { modelSelection, providerOptions } = input;
+    const env = resolveClaudeEnvironment({
+      providerOptions,
+      homeDir: serverConfig.homeDir,
+      isolationRootDir: serverConfig.stateDir,
+      ...(modelSelection.instanceId ? { providerInstanceId: modelSelection.instanceId } : {}),
+    });
+    // The env switch is defense in depth alongside --safe-mode; binaries predating it must reject rather than run with customizations.
+    env[CLAUDE_SAFE_MODE_ENV_KEY] = "1";
+    return {
+      binaryPath: resolveClaudeBinaryPath({ providerOptions }),
+      env,
+      model: resolveApiModelId(modelSelection),
+      effort: resolveClaudeEffort(modelSelection),
+      instanceId: modelSelection.instanceId,
+      providerOptions,
+      jsonSchema: input.jsonSchema,
+    };
+  };
+
+  const withClaudeTimeout = <A, E, R>(
+    operation: TextGenerationOperation,
+    effect: Effect.Effect<A, E, R>,
+  ) =>
+    effect.pipe(
+      Effect.timeoutOption(CLAUDE_TIMEOUT_MS),
+      Effect.flatMap(
+        Option.match({
+          onNone: () =>
+            Effect.fail(
+              new TextGenerationError({ operation, detail: "Claude CLI request timed out." }),
+            ),
+          onSome: (value) => Effect.succeed(value),
+        }),
+      ),
+    );
+
+  const runClaudeJson = <S extends Schema.Top>({
+    operation,
+    prompt,
+    outputSchemaJson,
+    modelSelection,
+    providerOptions,
+  }: {
+    operation: TextGenerationOperation;
+    cwd: string;
+    prompt: string;
+    outputSchemaJson: S;
+    modelSelection: NonNullable<
+      Parameters<TextGenerationShape["generateThreadTitle"]>[0]["modelSelection"]
+    >;
+    providerOptions?: ClaudeLaunch["providerOptions"];
+  }): Effect.Effect<S["Type"], TextGenerationError, S["DecodingServices"]> =>
+    Effect.gen(function* () {
+      const launch = prepareClaudeLaunch({
+        modelSelection,
+        providerOptions,
+        jsonSchema: JSON.stringify(toJsonSchemaObject(outputSchemaJson)),
+      });
+      const stdout = yield* runClaude(operation, launch, prompt);
+      // Either the single JSON object of a finished run, or the line holding it.
+      const result = findClaudeResult(stdout);
       const envelope = yield* Schema.decodeEffect(Schema.fromJsonString(ClaudeOutputEnvelope))(
-        stdout,
+        result ? JSON.stringify(result) : stdout,
       ).pipe(
         Effect.catchTag("SchemaError", (cause) =>
           Effect.fail(
@@ -315,19 +565,51 @@ const makeClaudeTextGeneration = Effect.gen(function* () {
           ),
         ),
       );
-    }).pipe(
-      Effect.scoped,
-      Effect.timeoutOption(CLAUDE_TIMEOUT_MS),
-      Effect.flatMap(
-        Option.match({
-          onNone: () =>
-            Effect.fail(
-              new TextGenerationError({ operation, detail: "Claude CLI request timed out." }),
+    }).pipe((effect) => withClaudeTimeout(operation, effect));
+
+  /** A plain-text answer, from the spare process when one matches this account and model. */
+  const runClaudePlainText = (input: {
+    readonly prompt: string;
+    readonly modelSelection: Parameters<typeof prepareClaudeLaunch>[0]["modelSelection"];
+    readonly providerOptions?: ClaudeLaunch["providerOptions"];
+  }) =>
+    Effect.gen(function* () {
+      const operation = "generateTextTask";
+      const launch = prepareClaudeLaunch({
+        modelSelection: input.modelSelection,
+        providerOptions: input.providerOptions,
+        jsonSchema: undefined,
+      });
+      const login = Effect.promise(() => claudeAccountFingerprint(launch.env));
+      const keyFor = (account: string | undefined) =>
+        // With no way to tell whose login a waiting process holds, none is kept.
+        account === undefined
+          ? undefined
+          : JSON.stringify([
+              launch.binaryPath,
+              launch.model,
+              launch.effort,
+              launch.instanceId,
+              Object.entries(launch.env).toSorted(([a], [b]) => a.localeCompare(b)),
+              account,
+            ]);
+      const account = yield* login;
+      const key = keyFor(account);
+      const since = yield* spare.generation;
+      const stdout = yield* runClaude(operation, launch, input.prompt, Effect.map(login, keyFor));
+      if (key !== undefined) {
+        const start = startClaudeProcess(operation, launch, undefined).pipe(
+          Effect.tap(() =>
+            login.pipe(
+              Effect.flatMap((now) => (now === account ? Effect.void : Effect.fail("changed"))),
             ),
-          onSome: (value) => Effect.succeed(value),
-        }),
-      ),
-    );
+          ),
+          Effect.timeout(CLAUDE_SPARE_START_TIMEOUT),
+        );
+        yield* spare.refill(key, since, start).pipe(Effect.ignore, Effect.forkIn(serviceScope));
+      }
+      return findClaudeResult(stdout)?.result ?? "";
+    }).pipe((effect) => withClaudeTimeout("generateTextTask", effect));
 
   const requireClaudeModelSelection = (
     operation: TextGenerationOperation,
@@ -583,6 +865,14 @@ const makeClaudeTextGeneration = Effect.gen(function* () {
       "generateTextTask",
       input.modelSelection,
     );
+    if (input.purpose === "synonyms") {
+      const text = yield* runClaudePlainText({
+        prompt: buildPlainTextTaskPrompt({ prompt: input.prompt }),
+        modelSelection,
+        ...(input.providerOptions ? { providerOptions: input.providerOptions } : {}),
+      });
+      return { text: text.trim() };
+    }
     const { prompt, outputSchemaJson } = buildTextTaskPrompt({ prompt: input.prompt });
     const generated = yield* runClaudeJson({
       operation: "generateTextTask",

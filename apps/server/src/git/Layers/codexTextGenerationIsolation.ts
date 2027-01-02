@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -848,7 +849,53 @@ function assertNoWorkspaceManagedCloudConfig(idToken: string): void {
   }
 }
 
+/** Changes when the account signs in again or refreshes, so a process holding an old copy is replaced. */
+export function codexAuthSourceFingerprint(authSource: CodexPreparedAuthSource): string {
+  if (authSource.kind === "missing") return "missing";
+  const content = readStableBoundAuthFile(authSource);
+  return content ? createHash("sha256").update(content).digest("hex") : "missing";
+}
+
+/**
+ * Sends the built-in OpenAI provider over HTTPS only. The built-in entry cannot be changed, so this
+ * selects a copy of it without WebSockets; any other provider is left as it is.
+ */
+export function withCodexHttpsProvider(
+  sourceConfig: string,
+  childEnv: NodeJS.ProcessEnv,
+  codexVersion: string,
+): string {
+  const parsed = parseToml(sourceConfig);
+  if (!isRecord(parsed) || parsed.model_provider !== "openai") return sourceConfig;
+  // A table of the user's own for this provider may carry its address and sign-in.
+  if (isRecord(parsed.model_providers) && hasOwn(parsed.model_providers, "openai")) {
+    return sourceConfig;
+  }
+  const baseUrl = nonEmptyString(parsed.openai_base_url);
+  if (!baseUrl && childEnv.OPENAI_BASE_URL?.trim()) return sourceConfig;
+  parsed.model_provider = "synara_https";
+  parsed.model_providers = {
+    synara_https: {
+      name: "OpenAI",
+      wire_api: "responses",
+      requires_openai_auth: true,
+      supports_websockets: false,
+      http_headers: { version: codexVersion },
+      env_http_headers: {
+        "OpenAI-Organization": "OPENAI_ORGANIZATION",
+        "OpenAI-Project": "OPENAI_PROJECT",
+      },
+      ...(baseUrl ? { base_url: baseUrl } : {}),
+    },
+  };
+  return stringifyToml(parsed);
+}
+
 export type CodexTextGenerationAuthSnapshot = {
+  /** Of the file this copy was made from. */
+  readonly fingerprint: string;
+  /** When the copied access token stops working; an API key does not expire. */
+  readonly expiresAtMs?: number;
   readonly effectiveAuthFilePath: string;
   readonly mode: "api-key" | "chatgpt";
 };
@@ -894,6 +941,7 @@ export function prepareCodexTextGenerationAuthSnapshot(
   }
 
   let candidateAuth: UnknownRecord;
+  let expiresAtMs: number | undefined;
   if (mode === "chatgpt") {
     const accessToken = nonEmptyString(
       tokens?.access_token ?? tokens?.accessToken ?? auth.access_token ?? auth.accessToken,
@@ -904,6 +952,7 @@ export function prepareCodexTextGenerationAuthSnapshot(
       );
     }
     const expiryMs = accessTokenExpiryMs(accessToken);
+    expiresAtMs = expiryMs;
     const nowMs = options.nowMs ?? Date.now();
     const minimumValidityMs = options.minimumValidityMs ?? 300_000;
     if (expiryMs <= nowMs + minimumValidityMs) {
@@ -952,7 +1001,12 @@ export function prepareCodexTextGenerationAuthSnapshot(
       { cause },
     );
   }
-  return { effectiveAuthFilePath, mode };
+  return {
+    fingerprint: createHash("sha256").update(content).digest("hex"),
+    effectiveAuthFilePath,
+    mode,
+    ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
+  };
 }
 
 export function acquireSecureTempFile(input: {

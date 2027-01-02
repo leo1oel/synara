@@ -893,6 +893,14 @@ export function buildThreadTitlePrompt(input: {
   };
 }
 
+const TEXT_TASK_PREAMBLE =
+  "Answer the request below in a single reply. You have no tools and no files: answer from the request text alone.";
+
+/** For a reply read as it is, with no JSON around it. */
+export function buildPlainTextTaskPrompt(input: { readonly prompt: string }) {
+  return [TEXT_TASK_PREAMBLE, "", "Request:", input.prompt].join("\n");
+}
+
 /**
  * A host-owned request (Lattice proofreading) answered as plain text. The
  * request carries its own instructions and reply contract; this wrapper only
@@ -901,7 +909,7 @@ export function buildThreadTitlePrompt(input: {
 export function buildTextTaskPrompt(input: { readonly prompt: string }) {
   return {
     prompt: [
-      "Answer the request below in a single reply. You have no tools and no files: answer from the request text alone.",
+      TEXT_TASK_PREAMBLE,
       "Return a JSON object with key: text, whose value is your complete answer exactly as you would otherwise write it.",
       "Respond with only the JSON object, no prose and no code fences.",
       "",

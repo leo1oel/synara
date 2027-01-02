@@ -88,6 +88,15 @@ retries. After a Codex CLI update, run the live check to confirm the model still
 no tools: `SYNARA_LIVE_CODEX_TEXT_GENERATION=1 bunx vitest run src/git/Layers/CodexTextGeneration.live.test.ts`
 from `apps/server`.
 
+Lattice synonym requests are the exception: on Codex they share one `codex app-server`, with the
+same tool switches and a private home. Each request gets a temporary thread that is not saved and
+is unloaded afterwards; these threads never appear in your task list. Cancelling a request ends its
+turn. If Codex does not confirm the end, Synara force-stops the shared process, which fails the other
+requests on it, and says so when it cannot confirm that either. The copy of your Codex login is deleted from disk once the app-server has
+read it and stays only in its memory. The process closes after ten idle minutes, when your Codex
+settings or login change, and when Synara quits. If Synara is killed, a login copy still on disk is
+removed the next time the same app starts.
+
 A build that encounters a newer server settings format preserves the file and
 provider credentials. Open the same app channel on a build that supports the
 saved format.

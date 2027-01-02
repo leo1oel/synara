@@ -89,6 +89,7 @@ const SOURCE_CONTROL_WRITING_OPTIONS: readonly {
 // Picker values are "instance:provider:model"; this one has no colon, so it
 // never collides with a model choice.
 const PROOFREAD_INHERIT_VALUE = "inherit";
+const SYNONYMS_AUTOMATIC_VALUE = "automatic";
 
 // A signed-out agy lists no models and Antigravity has no built-in list, so
 // offer its default model; a task run on it then says how to sign in.
@@ -124,6 +125,69 @@ export function validateCustomModelInput(input: {
     return { error: "settings:customModelAlreadySaved" };
   }
   return { model: normalized };
+}
+
+/** A model picker row for one Lattice text task, with its own "unset" choice. */
+function TaskModelRow(props: {
+  title: string;
+  description: string;
+  resetLabel: string;
+  value: string | null;
+  model: string | undefined;
+  defaultValue: string;
+  defaultLabel: string;
+  options: ReadonlyArray<{
+    instance: { label: string };
+    key: string;
+    option: { name: string };
+    value: string;
+  }>;
+  onPick: (picked: { provider: ProviderKind; instanceId: string; model: string } | null) => void;
+}) {
+  const selected = props.options.find((entry) => entry.value === props.value);
+  return (
+    <SettingsRow
+      title={props.title}
+      description={props.description}
+      resetAction={
+        props.value ? (
+          <SettingResetButton label={props.resetLabel} onClick={() => props.onPick(null)} />
+        ) : null
+      }
+      control={
+        <SettingsSelectControl
+          value={props.value ?? props.defaultValue}
+          onValueChange={(value) => {
+            if (!value) return;
+            if (value === props.defaultValue) {
+              props.onPick(null);
+              return;
+            }
+            const [instanceId, provider, ...modelParts] = value.split(":");
+            const model = modelParts.join(":");
+            if (!instanceId || !provider || !model) return;
+            props.onPick({ provider: provider as ProviderKind, instanceId, model });
+          }}
+          ariaLabel={props.title}
+          triggerClassName="w-full sm:w-52"
+          valueContent={
+            !props.value
+              ? props.defaultLabel
+              : selected
+                ? `${selected.instance.label} / ${selected.option.name}`
+                : (props.model ?? "")
+          }
+        >
+          <SelectItem value={props.defaultValue}>{props.defaultLabel}</SelectItem>
+          {props.options.map(({ instance, key, option, value }) => (
+            <SelectItem key={key} value={value}>
+              {instance.label} / {option.name}
+            </SelectItem>
+          ))}
+        </SettingsSelectControl>
+      }
+    />
+  );
 }
 
 function isCustomModelEditorProvider(value: string | null): value is ProviderKind {
@@ -447,17 +511,12 @@ export function ModelsSettingsPanel({
         settings.proofreadModel ?? currentGitTextGenerationModel,
       )
     : gitWritingCapabilities;
-  const selectedProofreadPickerOption = proofreadOverrideValue
-    ? gitTextGenerationPickerOptions.find((entry) => entry.value === proofreadOverrideValue)
-    : undefined;
   const inheritedProofreadLabel = t("lattice:sameAsGitWriting", {
     model: selectedGitTextGenerationModelLabel,
   });
-  const selectedProofreadModelLabel = !proofreadOverrideValue
-    ? inheritedProofreadLabel
-    : selectedProofreadPickerOption
-      ? `${selectedProofreadPickerOption.instance.label} / ${selectedProofreadPickerOption.option.name}`
-      : (settings.proofreadModel ?? "");
+  const synonymsOverrideValue = settings.synonymsModel
+    ? `${settings.synonymsProviderInstanceId ?? settings.synonymsProvider ?? "codex"}:${settings.synonymsProvider ?? "codex"}:${settings.synonymsModel}`
+    : null;
   const selectedCustomModelProviderSettings =
     enabledCustomModelProviderSettings.find(
       (config) => config.provider === selectedCustomModelProvider,
@@ -757,71 +816,41 @@ export function ModelsSettingsPanel({
             />
           }
         />
-        <SettingsRow
+        <TaskModelRow
           title={t("lattice:proofreadingModel")}
           description={t("lattice:usedByLatticeToProofreadASelection")}
-          resetAction={
-            proofreadOverrideValue ? (
-              <SettingResetButton
-                label={t("lattice:proofreadingModelResetLabel")}
-                onClick={() =>
-                  updateSettings({
-                    proofreadProvider: undefined,
-                    proofreadProviderInstanceId: undefined,
-                    proofreadModel: undefined,
-                  })
-                }
-              />
-            ) : null
-          }
-          control={
-            <SettingsSelectControl
-              value={proofreadOverrideValue ?? PROOFREAD_INHERIT_VALUE}
-              onValueChange={(value) => {
-                if (!value) return;
-                if (value === PROOFREAD_INHERIT_VALUE) {
-                  updateSettings({
-                    proofreadProvider: undefined,
-                    proofreadProviderInstanceId: undefined,
-                    proofreadModel: undefined,
-                  });
-                  return;
-                }
-                const [instanceId, provider, ...modelParts] = value.split(":");
-                const model = modelParts.join(":");
-                if (!instanceId || !provider || !model) return;
-                const narrowed = narrowTaskModelChoice({
-                  provider: provider as ProviderKind,
-                  model,
-                  path: "text-generation",
-                  effort: settings.proofreadEffort,
-                  speed: settings.proofreadSpeed,
-                  capabilities: gitWritingCapabilitiesFor(
-                    provider as ProviderKind,
-                    instanceId,
-                    model,
-                  ),
-                });
-                updateSettings({
-                  proofreadProvider: provider as ProviderKind,
-                  proofreadProviderInstanceId: instanceId,
-                  proofreadModel: model,
-                  proofreadEffort: narrowed.effort,
-                  proofreadSpeed: narrowed.speed,
-                });
-              }}
-              ariaLabel={t("lattice:proofreadingModel")}
-              triggerClassName="w-full sm:w-52"
-              valueContent={selectedProofreadModelLabel}
-            >
-              <SelectItem value={PROOFREAD_INHERIT_VALUE}>{inheritedProofreadLabel}</SelectItem>
-              {gitTextGenerationPickerOptions.map(({ instance, key, option, value }) => (
-                <SelectItem key={key} value={value}>
-                  {instance.label} / {option.name}
-                </SelectItem>
-              ))}
-            </SettingsSelectControl>
-          }
+          resetLabel={t("lattice:proofreadingModelResetLabel")}
+          value={proofreadOverrideValue}
+          model={settings.proofreadModel}
+          defaultValue={PROOFREAD_INHERIT_VALUE}
+          defaultLabel={inheritedProofreadLabel}
+          options={gitTextGenerationPickerOptions}
+          onPick={(picked) => {
+            if (!picked) {
+              updateSettings({
+                proofreadProvider: undefined,
+                proofreadProviderInstanceId: undefined,
+                proofreadModel: undefined,
+              });
+              return;
+            }
+            const { provider, instanceId, model } = picked;
+            const narrowed = narrowTaskModelChoice({
+              provider,
+              model,
+              path: "text-generation",
+              effort: settings.proofreadEffort,
+              speed: settings.proofreadSpeed,
+              capabilities: gitWritingCapabilitiesFor(provider, instanceId, model),
+            });
+            updateSettings({
+              proofreadProvider: provider,
+              proofreadProviderInstanceId: instanceId,
+              proofreadModel: model,
+              proofreadEffort: narrowed.effort,
+              proofreadSpeed: narrowed.speed,
+            });
+          }}
         />
         <SettingsRow
           id="setting-proofreading-effort"
@@ -868,6 +897,23 @@ export function ModelsSettingsPanel({
                 updateSettings({ proofreadEffort: effort, proofreadSpeed: speed })
               }
             />
+          }
+        />
+        <TaskModelRow
+          title={t("lattice:synonymsModel")}
+          description={t("lattice:usedByLatticeToSuggestSynonyms")}
+          resetLabel={t("lattice:synonymsModelResetLabel")}
+          value={synonymsOverrideValue}
+          model={settings.synonymsModel}
+          defaultValue={SYNONYMS_AUTOMATIC_VALUE}
+          defaultLabel={t("settings:automatic")}
+          options={gitTextGenerationPickerOptions}
+          onPick={(picked) =>
+            updateSettings({
+              synonymsProvider: picked?.provider,
+              synonymsProviderInstanceId: picked?.instanceId,
+              synonymsModel: picked?.model,
+            })
           }
         />
         <SettingsRow

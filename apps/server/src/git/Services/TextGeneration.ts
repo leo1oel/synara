@@ -144,6 +144,8 @@ export interface TextTaskGenerationInput {
   cwd: string;
   /** The complete request; the host owns its instructions and reply contract. */
   prompt: string;
+  /** A synonym list is read as plain text and wanted as fast as the provider can give it. */
+  purpose?: "synonyms";
   codexHomePath?: string;
   /** Model to use for generation. Uses the Git writing default if not specified. */
   model?: string;
