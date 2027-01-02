@@ -104,6 +104,15 @@ import {
 import { CODEX_RESIDENT_IDLE_TIMEOUT, makeResidentProcessSlot } from "../codexResidentProcess.ts";
 
 const CODEX_VERSION_PROBE_TIMEOUT_MS = 5_000;
+const CODEX_TEXT_HOME_PREFIX = "synara-codex-text-home-";
+const isProcessAlive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (cause) {
+    return (cause as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+};
 const CODEX_LOGIN_CHANGED = "The Codex login changed while the request was starting. Try again.";
 const CODEX_CHATGPT_REFRESH_WINDOW_MS = 300_000;
 const CODEX_AUTH_EXPIRY_CLOCK_SAFETY_MS = 30_000;
@@ -492,7 +501,7 @@ const makeCodexTextGeneration = Effect.gen(function* () {
     return Effect.gen(function* () {
       const homePath = yield* acquireSecureTempDirectory({
         directory: tempDir(),
-        prefix: "synara-codex-text-home-",
+        prefix: `${CODEX_TEXT_HOME_PREFIX}${process.pid}-`,
       }).pipe(
         Effect.mapError(
           (cause) =>
@@ -741,6 +750,24 @@ const makeCodexTextGeneration = Effect.gen(function* () {
       ),
   });
 
+  // A killed server runs no cleanup, so the next one removes the login copies its predecessors left.
+  yield* fileSystem.readDirectory(tempDir()).pipe(
+    Effect.flatMap((names) =>
+      Effect.forEach(
+        names.filter((name) => {
+          const owner = name.startsWith(CODEX_TEXT_HOME_PREFIX)
+            ? /^(\d+)-/.exec(name.slice(CODEX_TEXT_HOME_PREFIX.length))?.[1]
+            : undefined;
+          return owner !== undefined && !isProcessAlive(Number(owner));
+        }),
+        (name) =>
+          fileSystem.remove(path.join(tempDir(), name), { recursive: true }).pipe(Effect.ignore),
+        { discard: true },
+      ),
+    ),
+    Effect.ignore,
+  );
+
   yield* watchProviderChanges({
     provider: "codex",
     settings: Option.getOrUndefined(yield* Effect.serviceOption(ServerSettingsService)),
@@ -823,18 +850,23 @@ const makeCodexTextGeneration = Effect.gen(function* () {
           stdin: { stream: Stream.fromQueue(stdin) },
         },
       );
-      yield* Effect.addFinalizer(() =>
+      const unconfirmed = Effect.logWarning("resident codex process exit could not be confirmed");
+      // A root that exited first took with it the only proof of which processes were its own.
+      const terminate = yield* Effect.cached(
         Effect.tryPromise(() => teardownEffectProcessTree(child)).pipe(
-          Effect.catchCause(() =>
-            Effect.logWarning("resident codex process exit could not be confirmed"),
+          Effect.flatMap((result) =>
+            result.capturedBeforeRootExit === false ? unconfirmed : Effect.void,
           ),
+          Effect.catchCause(() => unconfirmed),
         ),
       );
+      yield* Effect.addFinalizer(() => terminate);
       const client = yield* makeCodexAppServerTextClient({
         child,
         stdin,
         cwd: home.workDirectoryPath,
-        onExit: resident.prune.pipe(Effect.forkIn(residentScope), Effect.asVoid),
+        onUnusable: resident.prune.pipe(Effect.forkIn(residentScope), Effect.asVoid),
+        terminate,
       });
       // Codex holds the login in memory from here on, so no copy stays on disk for a crash to leave.
       yield* fileSystem.remove(path.join(home.homePath, "auth.json"), { force: true });
@@ -850,7 +882,11 @@ const makeCodexTextGeneration = Effect.gen(function* () {
     );
 
   /** A plain-text answer from the resident app-server; fails as unavailable when it cannot serve. */
-  const runCodexResident = (input: CodexLaunchInput & { readonly prompt: string }) =>
+  const runCodexResident = <E, R>(
+    input: CodexLaunchInput & { readonly prompt: string },
+    /** Runs the request another way, on the login whose fingerprint it is given. */
+    oneShot: (authFingerprint: string) => Effect.Effect<string, E, R>,
+  ) =>
     Effect.gen(function* () {
       const launch = yield* prepareCodexLaunch(input);
       const { serviceTier, effectiveReasoningEffort: effort, selectedModel: model } = launch;
@@ -885,24 +921,15 @@ const makeCodexTextGeneration = Effect.gen(function* () {
             auth,
           ),
           (process) =>
-            requireSameLogin(input.operation, launch.authSource, auth).pipe(
-              Effect.andThen(
-                process.client.ask({
-                  prompt: input.prompt,
-                  model,
-                  effort,
-                  serviceTier: fastTier,
-                }),
-              ),
-            ),
+            process.client.ask({
+              prompt: input.prompt,
+              model,
+              effort,
+              serviceTier: fastTier,
+              beforeSend: requireSameLogin(input.operation, launch.authSource, auth),
+            }),
         )
         .pipe(
-          // A one-shot run must not carry the sentence to a different login.
-          Effect.tapError((error) =>
-            error._tag === "CodexResidentUnavailableError"
-              ? requireSameLogin(input.operation, launch.authSource, auth)
-              : Effect.void,
-          ),
           Effect.catchTag("CodexResidentTurnError", (error) =>
             Effect.fail(
               new TextGenerationError({
@@ -923,6 +950,11 @@ const makeCodexTextGeneration = Effect.gen(function* () {
                 }),
               ),
           }),
+          Effect.catchTag("CodexResidentUnavailableError", (error) =>
+            Effect.logWarning("resident codex unavailable; running once", {
+              detail: error.detail,
+            }).pipe(Effect.andThen(oneShot(auth))),
+          ),
         );
     });
 
@@ -936,7 +968,9 @@ const makeCodexTextGeneration = Effect.gen(function* () {
     modelSelection,
     providerOptions,
     reasoningEffort,
+    authFingerprint,
   }: {
+    authFingerprint?: string;
     operation: TextGenerationOperation;
     cwd: string;
     prompt: string;
@@ -1002,6 +1036,13 @@ const makeCodexTextGeneration = Effect.gen(function* () {
             ...(serviceTier === "fast" || serviceTier === "ultrafast" ? { serviceTier } : {}),
           },
         );
+
+        if (
+          authFingerprint !== undefined &&
+          isolatedCodexHome.authFingerprint !== authFingerprint
+        ) {
+          return yield* new TextGenerationError({ operation, detail: CODEX_LOGIN_CHANGED });
+        }
 
         const runCodexCommand = Effect.gen(function* () {
           const env = yield* buildChildEnv(
@@ -1395,22 +1436,21 @@ const makeCodexTextGeneration = Effect.gen(function* () {
       reasoningEffort: settingsTaskReasoningEffort(input.modelSelection),
     };
     const { prompt, outputSchemaJson } = buildTextTaskPrompt({ prompt: input.prompt });
-    const oneShot = runCodexJson({ ...routing, prompt, outputSchemaJson }).pipe(
-      Effect.map((generated) => ({ text: generated.text.trim() })),
-    );
-    if (input.purpose !== "synonyms") return oneShot;
-
-    return runCodexResident({
-      ...routing,
-      prompt: buildPlainTextTaskPrompt({ prompt: input.prompt }),
-    }).pipe(
-      Effect.map((text) => ({ text: text.trim() })),
-      Effect.catchTag("CodexResidentUnavailableError", (error) =>
-        Effect.logWarning("resident codex unavailable; running once", {
-          detail: error.detail,
-        }).pipe(Effect.andThen(oneShot)),
-      ),
-    );
+    const oneShot = (authFingerprint?: string) =>
+      runCodexJson({
+        ...routing,
+        prompt,
+        outputSchemaJson,
+        ...(authFingerprint ? { authFingerprint } : {}),
+      }).pipe(Effect.map((generated) => generated.text));
+    return (
+      input.purpose === "synonyms"
+        ? runCodexResident(
+            { ...routing, prompt: buildPlainTextTaskPrompt({ prompt: input.prompt }) },
+            oneShot,
+          )
+        : oneShot()
+    ).pipe(Effect.map((text) => ({ text: text.trim() })));
   };
 
   const extractMemoryNotes: TextGenerationShape["extractMemoryNotes"] = (input) => {

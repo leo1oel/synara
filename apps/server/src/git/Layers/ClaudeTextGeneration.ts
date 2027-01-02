@@ -415,7 +415,7 @@ const makeClaudeTextGeneration = Effect.gen(function* () {
     operation: TextGenerationOperation,
     launch: ClaudeLaunch,
     prompt: string,
-    spareKey?: string,
+    spareKey?: Effect.Effect<string | undefined>,
   ) => {
     const plainText = launch.jsonSchema === undefined;
     // Other callers judge the run by its exit code, as they always have.
@@ -452,7 +452,7 @@ const makeClaudeTextGeneration = Effect.gen(function* () {
           ? reapClaudeProcess(child, scope)
           : Scope.close(scope, Exit.void),
     );
-    return (spareKey === undefined ? attempt : Effect.andThen(spare.ready, attempt)).pipe(
+    return attempt.pipe(
       Effect.flatMap(({ stdout, stderr, exitCode }) => {
         const result = findClaudeResult(stdout);
         if (exitCode === 0 && (!plainText || (result && isClaudeSuccess(result)))) {
@@ -581,9 +581,8 @@ const makeClaudeTextGeneration = Effect.gen(function* () {
         jsonSchema: undefined,
       });
       const login = Effect.promise(() => claudeAccountFingerprint(launch.env));
-      const account = yield* login;
-      // With no way to tell whose login a waiting process holds, none is kept.
-      const key =
+      const keyFor = (account: string | undefined) =>
+        // With no way to tell whose login a waiting process holds, none is kept.
         account === undefined
           ? undefined
           : JSON.stringify([
@@ -594,8 +593,10 @@ const makeClaudeTextGeneration = Effect.gen(function* () {
               Object.entries(launch.env).toSorted(([a], [b]) => a.localeCompare(b)),
               account,
             ]);
+      const account = yield* login;
+      const key = keyFor(account);
       const since = yield* spare.generation;
-      const stdout = yield* runClaude(operation, launch, input.prompt, key);
+      const stdout = yield* runClaude(operation, launch, input.prompt, Effect.map(login, keyFor));
       if (key !== undefined) {
         const start = startClaudeProcess(operation, launch, undefined).pipe(
           Effect.tap(() =>

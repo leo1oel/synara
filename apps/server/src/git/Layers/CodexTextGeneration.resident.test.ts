@@ -36,19 +36,24 @@ if (args[0] === "--version") {
     const { id, method, params } = JSON.parse(line);
     if (id === undefined) return;
     if (method === "thread/start") {
-      if (MODE === "refusing") return say({ id, error: { code: -32600, message: "no" } });
+      if (MODE.endsWith("switching")) {
+        fs.writeFileSync(require("node:path").join(HOME, "auth.json"), '{"OPENAI_API_KEY":"fixture-b"}');
+        log("switched");
+      }
+      if (MODE.startsWith("refusing")) return say({ id, error: { code: -32600, message: "no" } });
       const threadId = "t" + ++threads;
       if (fs.existsSync(require("node:path").join(process.env.CODEX_HOME, "auth.json"))) log("auth-on-disk");
       say({ id, result: { thread: { id: threadId } } });
     } else if (method === "turn/start") {
+      log("sent");
       const text = params.input[0].text;
       say({ id, result: { turn: { id: "u" } } });
       if (text.includes("DIE")) process.exit(1);
       const threadId = params.threadId;
       const word = text.match(/WORD-[a-z]+/)[0];
       const answer = () => {
-        say({ method: "item/completed", params: { threadId, item: { type: "agentMessage", text: threadId + " " + word } } });
-        say({ method: "turn/completed", params: { threadId, turn: { status: "completed" } } });
+        say({ method: "item/completed", params: { threadId, turnId: "u", item: { type: "agentMessage", text: threadId + " " + word } } });
+        say({ method: "turn/completed", params: { threadId, turn: { id: "u", status: "completed" } } });
       };
       turns += 1;
       // Held until another turn arrives, so one request after another could never finish.
@@ -68,7 +73,7 @@ if (args[0] === "--version") {
 `;
 
 const withFakeCodex = <A, E, R>(
-  mode: "serving" | "broken" | "refusing",
+  mode: "serving" | "broken" | "refusing" | "switching" | "refusing-switching" | "hanging",
   body: (readLog: Effect.Effect<ReadonlyArray<string>>) => Effect.Effect<A, E, R>,
 ) =>
   Effect.gen(function* () {
@@ -81,7 +86,7 @@ const withFakeCodex = <A, E, R>(
       binary,
       FAKE_CODEX.replace(
         'const fs = require("node:fs");',
-        `const fs = require("node:fs");\nconst MODE = ${JSON.stringify(mode)};\nconst LOG = ${JSON.stringify(logPath)};`,
+        `const fs = require("node:fs");\nconst MODE = ${JSON.stringify(mode)};\nconst LOG = ${JSON.stringify(logPath)};\nconst HOME = ${JSON.stringify(path.join(root, "home"))};`,
       ),
     );
     yield* fs.chmod(binary, 0o755);
@@ -136,7 +141,7 @@ it.layer(TestLayer, { excludeTestServices: true })("resident Codex synonyms", (i
           });
           expect(answers.map((answer) => answer.split(" ")[1])).toEqual(["WORD-slow", "WORD-fast"]);
           expect(new Set(answers.map((answer) => answer.split(" ")[0])).size).toBe(2);
-          expect(yield* readLog).toHaveLength(1);
+          expect(startedPids(yield* readLog)).toHaveLength(1);
 
           // The process dies holding the sentence: the writer is told, nothing is sent twice.
           const lost = yield* synonyms("WORD-x DIE").pipe(Effect.flip);
@@ -175,6 +180,43 @@ it.layer(TestLayer, { excludeTestServices: true })("resident Codex synonyms", (i
         }),
       ),
   );
+
+  it.effect("removes the login copies a dead server left, and no one else's", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const temp = yield* fs.makeTempDirectoryScoped({ prefix: "synara-sweep-" });
+      // Beyond any real process id.
+      const dead = path.join(temp, "synara-codex-text-home-2000000000-a");
+      const live = path.join(temp, `synara-codex-text-home-${process.pid}-a`);
+      const other = path.join(temp, "synara-codex-text-home");
+      for (const home of [dead, live, other]) yield* fs.makeDirectory(home);
+      vi.stubEnv("TMPDIR", temp);
+      yield* Layer.build(Layer.fresh(TestLayer)).pipe(Effect.scoped);
+      expect([yield* fs.exists(dead), yield* fs.exists(live), yield* fs.exists(other)]).toEqual([
+        false,
+        true,
+        true,
+      ]);
+    }),
+  );
+
+  for (const mode of ["switching", "refusing-switching"] as const) {
+    it.effect.skipIf(process.platform === "win32")(
+      `sends nothing when the login changes while a thread opens (${mode})`,
+      () =>
+        withFakeCodex(mode, (readLog) =>
+          Effect.gen(function* () {
+            const failed = yield* synonyms("WORD-a").pipe(Effect.flip);
+            expect(failed.message).toContain("login changed");
+            const log = yield* readLog;
+            expect(log).toContain("switched");
+            expect(log).not.toContain("sent");
+            expect(log).not.toContain("exec");
+          }),
+        ),
+    );
+  }
 
   for (const [mode, why] of [
     ["broken", "the app-server cannot start"],

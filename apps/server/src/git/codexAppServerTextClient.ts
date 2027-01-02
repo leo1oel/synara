@@ -1,4 +1,4 @@
-import { Deferred, Effect, Fiber, Queue, Schema, Stream } from "effect";
+import { Deferred, Effect, Exit, Fiber, Queue, Schema, Stream } from "effect";
 import type { ChildProcessSpawner } from "effect/unstable/process";
 
 import { CodexJsonlFramer } from "../codexAppServerTransport.ts";
@@ -18,10 +18,12 @@ export class CodexResidentTurnError extends Schema.TaggedErrorClass<CodexResiden
 
 const CONTROL_TIMEOUT = "10 seconds";
 const STOP_TURN_TIMEOUT = "5 seconds";
+const UNLOAD_TIMEOUT = "5 seconds";
 const UNLOAD_ATTEMPTS = 20;
 
 interface Turn {
   readonly done: Deferred.Deferred<string, CodexResidentTurnError | CodexResidentUnavailableError>;
+  readonly ended: Deferred.Deferred<void>;
   text: string | undefined;
 }
 
@@ -36,20 +38,36 @@ export const makeCodexAppServerTextClient = Effect.fnUntraced(function* (input: 
   readonly child: ChildProcessSpawner.ChildProcessHandle;
   readonly stdin: Queue.Queue<Uint8Array>;
   readonly cwd: string;
-  /** Runs once the process stops talking. */
-  readonly onExit: Effect.Effect<void>;
+  /** Runs whenever the process stops being fit for new requests. */
+  readonly onUnusable: Effect.Effect<void>;
+  /** Kills the process, for a turn that cannot be stopped any other way. */
+  readonly terminate: Effect.Effect<void>;
 }) {
   const scope = yield* Effect.scope;
   const pending = new Map<
     number,
     Deferred.Deferred<Record<string, unknown>, CodexResidentUnavailableError>
   >();
-  const turns = new Map<string, Turn>();
+  // Notifications can beat the reply that names their turn, so turns are kept by the id they carry.
+  const threads = new Map<string, Map<string, Turn>>();
   let nextId = 0;
   let exited = false;
   let retired = false;
 
   const unavailable = (detail: string) => new CodexResidentUnavailableError({ detail });
+  const retire = Effect.suspend(() => {
+    retired = true;
+    return input.onUnusable;
+  });
+  const turnOf = (turns: Map<string, Turn>, turnId: string) => {
+    const turn: Turn = turns.get(turnId) ?? {
+      done: Deferred.makeUnsafe(),
+      ended: Deferred.makeUnsafe(),
+      text: undefined,
+    };
+    turns.set(turnId, turn);
+    return turn;
+  };
   const encoder = new TextEncoder();
   const send = (message: object) =>
     Queue.offer(input.stdin, encoder.encode(`${JSON.stringify(message)}\n`));
@@ -75,8 +93,11 @@ export const makeCodexAppServerTextClient = Effect.fnUntraced(function* (input: 
           : Effect.void;
       }
       if (!isRecord(params) || typeof params.threadId !== "string") return Effect.void;
-      const turn = turns.get(params.threadId);
-      if (!turn) return Effect.void;
+      const turns = threads.get(params.threadId);
+      const completed = isRecord(params.turn) ? params.turn : undefined;
+      const turnId = method === "turn/completed" ? completed?.id : params.turnId;
+      if (!turns || typeof turnId !== "string" || !turnId) return Effect.void;
+      const turn = turnOf(turns, turnId);
       const fail = (detail: unknown, fallback: string) =>
         Deferred.fail(
           turn.done,
@@ -96,31 +117,35 @@ export const makeCodexAppServerTextClient = Effect.fnUntraced(function* (input: 
           return Effect.void;
         case "error":
           return params.willRetry ? Effect.void : fail(error?.message, "Codex reported an error.");
-        case "turn/completed": {
-          const completed = isRecord(params.turn) ? params.turn : undefined;
-          return completed?.status === "completed" && turn.text !== undefined
-            ? Deferred.succeed(turn.done, turn.text)
-            : fail(
-                isRecord(completed?.error) ? completed.error.message : undefined,
-                "Codex returned no answer.",
-              );
-        }
+        case "turn/completed":
+          return (
+            completed?.status === "completed" && turn.text !== undefined
+              ? Deferred.succeed(turn.done, turn.text)
+              : fail(
+                  isRecord(completed?.error) ? completed.error.message : undefined,
+                  "Codex returned no answer.",
+                )
+          ).pipe(Effect.andThen(Deferred.succeed(turn.ended, undefined)));
         default:
           return Effect.void;
       }
     });
 
+  const lose = (turn: Turn) =>
+    Deferred.fail(turn.done, unavailable("The Codex app-server exited.")).pipe(
+      Effect.andThen(Deferred.succeed(turn.ended, undefined)),
+    );
   const stop = Effect.suspend(() => {
     exited = true;
     const gone = unavailable("The Codex app-server exited.");
     return Effect.forEach(
       [
         ...[...pending.values()].map((reply) => Deferred.fail(reply, gone)),
-        ...[...turns.values()].map((turn) => Deferred.fail(turn.done, gone)),
+        ...[...threads.values()].flatMap((turns) => [...turns.values()].map(lose)),
       ],
       (failure) => failure,
       { discard: true },
-    ).pipe(Effect.andThen(input.onExit));
+    ).pipe(Effect.andThen(input.onUnusable));
   });
 
   const framer = new CodexJsonlFramer();
@@ -146,10 +171,10 @@ export const makeCodexAppServerTextClient = Effect.fnUntraced(function* (input: 
         Effect.andThen(Deferred.await(reply)),
         Effect.timeoutOrElse({
           duration: CONTROL_TIMEOUT,
-          onTimeout: () => {
-            retired = true;
-            return Effect.fail(unavailable(`Codex did not answer ${method}.`));
-          },
+          onTimeout: () =>
+            retire.pipe(
+              Effect.andThen(Effect.fail(unavailable(`Codex did not answer ${method}.`))),
+            ),
         }),
         Effect.ensuring(Effect.sync(() => pending.delete(id))),
       );
@@ -170,26 +195,60 @@ export const makeCodexAppServerTextClient = Effect.fnUntraced(function* (input: 
   const detached = <A, E>(effect: Effect.Effect<A, E>) =>
     Effect.interruptible(effect).pipe(Effect.forkIn(scope));
 
+  const loadedThreads = Effect.gen(function* () {
+    const ids: unknown[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = yield* call("thread/loaded/list", { limit: 100, ...(cursor ? { cursor } : {}) });
+      if (!Array.isArray(page.data)) return yield* unavailable("Codex listed no threads.");
+      ids.push(...page.data);
+      cursor = typeof page.nextCursor === "string" ? page.nextCursor : undefined;
+    } while (cursor);
+    return ids;
+  });
+
   // A thread holds its sentence until Codex unloads it; a process that will not is not reused.
   const unload = (threadId: string) =>
     Effect.gen(function* () {
       yield* call("thread/unsubscribe", { threadId });
-      for (let attempt = 0; attempt < UNLOAD_ATTEMPTS; attempt += 1) {
-        const loaded = yield* call("thread/loaded/list", { limit: 100 });
-        if (Array.isArray(loaded.data) && !loaded.data.includes(threadId)) return;
-        yield* Effect.sleep("25 millis");
-      }
-      retired = true;
+      while ((yield* loadedThreads).includes(threadId)) yield* Effect.sleep("25 millis");
+      threads.delete(threadId);
     }).pipe(
-      Effect.catchCause(() => Effect.sync(() => void (retired = true))),
-      detached,
+      Effect.interruptible,
+      Effect.timeout(UNLOAD_TIMEOUT),
+      Effect.catchCause(() => retire),
     );
 
-  const ask = (request: {
+  /** Returns once the turn has ended, killing the process when it will not say so. */
+  const stopTurn = (
+    turns: Map<string, Turn>,
+    threadId: string,
+    starting: Fiber.Fiber<Record<string, unknown>, CodexResidentUnavailableError>,
+  ) =>
+    Effect.gen(function* () {
+      const reply = yield* Fiber.await(starting);
+      // A refused turn never started; an unanswered one may be running.
+      if (Exit.isFailure(reply)) return retired && !exited ? yield* input.terminate : undefined;
+      const turnId = idOf(reply.value.turn);
+      if (!turnId) return yield* retire.pipe(Effect.andThen(input.terminate));
+      const turn = turnOf(turns, turnId);
+      if (yield* Deferred.isDone(turn.ended)) return;
+      yield* call("turn/interrupt", { threadId, turnId }).pipe(
+        Effect.ignore,
+        Effect.andThen(Deferred.await(turn.ended)),
+        Effect.interruptible,
+        Effect.timeout(STOP_TURN_TIMEOUT),
+        Effect.catchCause(() => retire.pipe(Effect.andThen(input.terminate))),
+      );
+    });
+
+  const ask = <E = never>(request: {
     readonly prompt: string;
     readonly model: string;
     readonly effort: string;
     readonly serviceTier?: string | undefined;
+    /** Runs after the thread opened, right before the sentence is sent. */
+    readonly beforeSend?: Effect.Effect<void, E>;
   }) =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
@@ -215,54 +274,49 @@ export const makeCodexAppServerTextClient = Effect.fnUntraced(function* (input: 
           ),
         );
         const threadId = idOf(opened.thread);
-        if (!threadId || turns.has(threadId)) {
-          retired = true;
+        if (!threadId || threads.has(threadId)) {
+          yield* retire;
           return yield* unavailable("Codex opened no thread of its own.");
         }
-        const done: Turn["done"] = yield* Deferred.make<
-          string,
-          CodexResidentTurnError | CodexResidentUnavailableError
-        >();
-        if (exited) {
-          return yield* unavailable("The Codex app-server exited.");
-        }
-        turns.set(threadId, { done, text: undefined });
-        const starting = yield* detached(
-          call("turn/start", {
-            threadId,
-            effort: request.effort,
-            input: [{ type: "text", text: request.prompt }],
-          }),
-        );
-        // A cancel returns only once Codex has ended the turn.
-        const stopTurn = Effect.gen(function* () {
-          const turnId = idOf((yield* Fiber.join(starting)).turn);
-          if (yield* Deferred.isDone(done)) return;
-          if (!turnId) return yield* unavailable("Codex named no turn.");
-          yield* call("turn/interrupt", { threadId, turnId });
-          yield* Deferred.await(done).pipe(Effect.ignore);
-        }).pipe(
-          Effect.interruptible,
-          Effect.timeout(STOP_TURN_TIMEOUT),
-          Effect.catchCause(() => Effect.sync(() => void (retired = true))),
-        );
-        return yield* restore(
-          Fiber.join(starting).pipe(
-            Effect.andThen(Deferred.await(done)),
+        const turns = new Map<string, Turn>();
+        threads.set(threadId, turns);
+        let starting:
+          | Fiber.Fiber<Record<string, unknown>, CodexResidentUnavailableError>
+          | undefined;
+        return yield* Effect.gen(function* () {
+          yield* restore(request.beforeSend ?? Effect.void);
+          if (exited) return yield* unavailable("The Codex app-server exited.");
+          const sent = yield* detached(
+            call("turn/start", {
+              threadId,
+              effort: request.effort,
+              input: [{ type: "text", text: request.prompt }],
+            }),
+          );
+          starting = sent;
+          return yield* restore(
+            Effect.gen(function* () {
+              const turnId = idOf((yield* Fiber.join(sent)).turn);
+              if (!turnId) return yield* unavailable("Codex named no turn.");
+              const turn = turnOf(turns, turnId);
+              if (exited) yield* lose(turn);
+              return yield* Deferred.await(turn.done);
+            }),
+          ).pipe(
             // Codex may already be working on, and counting, a sentence it was sent.
             Effect.catchTag("CodexResidentUnavailableError", () =>
               Effect.fail(
                 new CodexResidentTurnError({ detail: "Codex sent no result. Try again." }),
               ),
             ),
-          ),
-        ).pipe(
-          Effect.onInterrupt(() => stopTurn),
+          );
+        }).pipe(
           Effect.ensuring(
-            Effect.suspend(() => {
-              turns.delete(threadId);
-              return unload(threadId);
-            }),
+            Effect.suspend(() =>
+              (starting ? stopTurn(turns, threadId, starting) : Effect.void).pipe(
+                Effect.andThen(unload(threadId)),
+              ),
+            ),
           ),
         );
       }),

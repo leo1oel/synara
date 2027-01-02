@@ -878,6 +878,84 @@ describe("Claude text generation identity", () => {
       );
   });
 
+  for (const change of ["switched", "signed out"] as const) {
+    it.effect(`gives a spare nothing when the account is ${change} while a request waits`, () => {
+      const launches: Array<string[]> = [];
+      let startSpare: (() => void) | undefined;
+      const result = `${JSON.stringify({ type: "result", subtype: "success", result: "show" })}\n`;
+      const spawner = ChildProcessSpawner.make(() => {
+        const inputs: string[] = [];
+        launches.push(inputs);
+        const handle = ChildProcessSpawner.makeHandle({
+          // Beyond any real process id, so a teardown cannot reach one.
+          pid: ChildProcessSpawner.ProcessId(2_000_000_000),
+          exitCode: Effect.never,
+          isRunning: Effect.succeed(true),
+          kill: () => Effect.void,
+          stdin: Sink.forEach((chunk: Uint8Array) =>
+            Effect.sync(() => void inputs.push(new TextDecoder().decode(chunk))),
+          ),
+          stdout: Stream.concat(Stream.make(encoder.encode(result)), Stream.never),
+          stderr: Stream.never,
+          all: Stream.empty,
+          getInputFd: () => Sink.drain,
+          getOutputFd: () => Stream.empty,
+        });
+        // The first spare stays starting, so the next request has to wait for it.
+        return launches.length === 2
+          ? Effect.callback<typeof handle>((resume) => {
+              startSpare = () => resume(Effect.succeed(handle));
+            })
+          : Effect.succeed(handle);
+      });
+      const configDir = mkdtempSync(path.join(tmpdir(), "claude-wait-profile-"));
+      const profile = path.join(configDir, ".claude.json");
+      const signIn = (account: string) =>
+        writeFileSync(profile, JSON.stringify({ oauthAccount: { accountUuid: account } }));
+      signIn("a");
+      vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+      return Effect.gen(function* () {
+        const textGeneration = yield* ClaudeTextGeneration;
+        const ask = (prompt: string) =>
+          textGeneration.generateTextTask({
+            cwd: "/paper",
+            prompt,
+            purpose: "synonyms",
+            modelSelection: { provider: "claudeAgent", model: "claude-haiku-5-5" },
+          });
+        yield* ask("first");
+        yield* Effect.promise(() => vi.waitFor(() => assert.isDefined(startSpare)));
+        const waiting = yield* ask("second").pipe(Effect.forkChild);
+        yield* Effect.forEach(Array.from({ length: 200 }), () => Effect.yieldNow, {
+          discard: true,
+        });
+        if (change === "switched") signIn("b");
+        else rmSync(profile);
+        startSpare!();
+        yield* Fiber.join(waiting);
+        assert.deepEqual(launches[1], []);
+        // The fake answers before it reads, so the prompt can land after the answer.
+        yield* Effect.promise(() =>
+          vi.waitFor(() => assert.include(launches[2]!.join(""), "second")),
+        );
+      })
+        .pipe(
+          Effect.ensuring(Effect.sync(() => rmSync(configDir, { recursive: true, force: true }))),
+        )
+        .pipe(
+          Effect.provide(ClaudeTextGenerationServiceLive),
+          Effect.provide(
+            Layer.mergeAll(
+              ServerSettingsService.layerTest({ lowerProviderProcessPriority: false }),
+              Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            ),
+          ),
+          Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "claude-wait-test-" })),
+          Effect.provide(NodeServices.layer),
+        );
+    });
+  }
+
   it.effect("cancels a process start that hangs, and gives up on a hung spare", () => {
     const configDir = mkdtempSync(path.join(tmpdir(), "claude-hung-profile-"));
     writeFileSync(

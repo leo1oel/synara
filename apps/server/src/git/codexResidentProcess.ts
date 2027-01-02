@@ -21,6 +21,13 @@ export const makeResidentProcessSlot = Effect.fnUntraced(function* <P>(options: 
 }) {
   const ownerScope = yield* Effect.scope;
   const lock = yield* Semaphore.make(1);
+  // For handing a process over: waiting can be cancelled, the handover itself cannot be cut short.
+  const handOver = <A, E, R>(body: Effect.Effect<A, E, R>) =>
+    Effect.uninterruptible(
+      Effect.interruptible(lock.take(1)).pipe(
+        Effect.andThen(body.pipe(Effect.ensuring(lock.release(1)))),
+      ),
+    );
   let current: Entry<P> | null = null;
   let shutDown = false;
 
@@ -40,7 +47,7 @@ export const makeResidentProcessSlot = Effect.fnUntraced(function* <P>(options: 
     });
 
   const acquire = <E, R>(key: string, start: Effect.Effect<P, E, R>) =>
-    lock.withPermit(
+    handOver(
       Effect.gen(function* () {
         if (shutDown) return yield* Effect.interrupt;
         if (current && (current.key !== key || !(yield* options.isUsable(current.process)))) {
@@ -97,15 +104,10 @@ export const makeResidentProcessSlot = Effect.fnUntraced(function* <P>(options: 
     start: Effect.Effect<P, E, R>,
     run: (process: P) => Effect.Effect<A, E2, R2>,
   ) =>
-    // Waiting for a start in progress stays cancellable; taking the process does not.
-    lock.withPermit(Effect.void).pipe(
-      Effect.andThen(
-        Effect.acquireUseRelease(
-          acquire(key, start),
-          (entry) => run(entry.process),
-          (entry) => release(entry),
-        ),
-      ),
+    Effect.acquireUseRelease(
+      acquire(key, start),
+      (entry) => run(entry.process),
+      (entry) => release(entry),
     );
 
   const close = lock.withPermit(Effect.suspend(() => (current ? retire(current) : Effect.void)));

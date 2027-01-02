@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import { Effect, Exit, Scope } from "effect";
+import { Deferred, Effect, Exit, Fiber, Scope } from "effect";
 import { TestClock } from "effect/testing";
 
 import { CLAUDE_SPARE_IDLE_TIMEOUT, makeSpareProcessSlot } from "./claudeSpareProcess.ts";
@@ -52,7 +52,7 @@ const runSequence = (events: ReadonlyArray<Event>) =>
     const request = (key: string, changesMidway: boolean) =>
       Effect.gen(function* () {
         const since = yield* slot.generation;
-        const leased = yield* slot.take(key);
+        const leased = yield* slot.take(Effect.succeed(key));
         const usable = expected !== null && expected.key === key && !expected.exited;
         assert.strictEqual(
           leased !== null,
@@ -105,6 +105,47 @@ const runSequence = (events: ReadonlyArray<Event>) =>
   });
 
 describe("makeSpareProcessSlot", () => {
+  it.effect("judges a spare by the login read at the handover, not at the request", () =>
+    Effect.gen(function* () {
+      const slot = yield* makeSpareProcessSlot<string>({
+        idleTimeout: CLAUDE_SPARE_IDLE_TIMEOUT,
+        isAlive: () => Effect.succeed(true),
+      });
+      const started = yield* Deferred.make<void>();
+      const refill = yield* slot
+        .refill("a", yield* slot.generation, Deferred.await(started).pipe(Effect.as("spare")))
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      let login = "a";
+      const waiting = yield* slot
+        .take(Effect.sync(() => login))
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      login = "b";
+      yield* Deferred.succeed(started, undefined);
+      yield* Fiber.join(refill);
+      assert.isNull(yield* Fiber.join(waiting));
+    }),
+  );
+
+  it.effect("lets a request be cancelled while it waits behind a refill", () =>
+    Effect.gen(function* () {
+      const slot = yield* makeSpareProcessSlot<string>({
+        idleTimeout: CLAUDE_SPARE_IDLE_TIMEOUT,
+        isAlive: () => Effect.succeed(true),
+      });
+      const started = yield* Deferred.make<void>();
+      const refill = yield* slot
+        .refill("a", yield* slot.generation, Deferred.await(started).pipe(Effect.as("spare")))
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      const waiting = yield* slot
+        .take(Effect.succeed("a"))
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Fiber.interrupt(waiting);
+      yield* Deferred.succeed(started, undefined);
+      yield* Fiber.join(refill);
+      assert.strictEqual((yield* slot.take(Effect.succeed("a")))?.process, "spare");
+    }),
+  );
+
   it.effect(`holds for every order of up to ${BOUND} events`, () =>
     Effect.forEach(sequences(BOUND), runSequence, { discard: true }),
   );

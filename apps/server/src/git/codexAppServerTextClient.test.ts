@@ -16,7 +16,7 @@ const makeFakeServer = Effect.gen(function* () {
   const stdout = yield* Queue.unbounded<Uint8Array, Cause.Done>();
   const seen: Call[] = [];
   const loaded = new Set<string>();
-  const state = { exits: 0, unloads: true, threads: 0 };
+  const state = { unusable: 0, terminated: 0, unloads: true, threads: 0, pages: 1 };
   const write = (line: string) => Queue.offer(stdout, new TextEncoder().encode(`${line}\n`));
   const say = (message: object) => write(JSON.stringify(message));
 
@@ -31,7 +31,13 @@ const makeFakeServer = Effect.gen(function* () {
         if (state.unloads) loaded.delete(message.params.threadId);
         return reply({});
       }
-      if (message.method === "thread/loaded/list") return reply({ data: [...loaded] });
+      if (message.method === "thread/loaded/list") {
+        return reply(
+          state.pages > 1 && !message.params.cursor
+            ? { data: [], nextCursor: "next" }
+            : { data: [...loaded] },
+        );
+      }
       if (message.method === "turn/interrupt") return reply({});
       return Effect.void;
     }),
@@ -43,7 +49,8 @@ const makeFakeServer = Effect.gen(function* () {
     child: { stdout: Stream.fromQueue(stdout), stderr: Stream.empty } as never,
     stdin,
     cwd: "/isolated",
-    onExit: Effect.sync(() => void (state.exits += 1)),
+    onUnusable: Effect.sync(() => void (state.unusable += 1)),
+    terminate: Effect.sync(() => void (state.terminated += 1)),
   });
 
   /** The `count`th call of a method, once the client has made it. */
@@ -62,15 +69,13 @@ const makeFakeServer = Effect.gen(function* () {
     return say({ id: call.id, result: { thread: { id } } }).pipe(Effect.as(id));
   };
   const startTurn = (call: Call) => say({ id: call.id, result: { turn: { id: "u" } } });
-  const finish = (threadId: string, text: string) =>
+  const end = (threadId: string, status: string, turnId = "u") =>
+    say({ method: "turn/completed", params: { threadId, turn: { id: turnId, status } } });
+  const finish = (threadId: string, text: string, turnId = "u") =>
     say({
       method: "item/completed",
-      params: { threadId, item: { type: "agentMessage", text } },
-    }).pipe(
-      Effect.andThen(
-        say({ method: "turn/completed", params: { threadId, turn: { status: "completed" } } }),
-      ),
-    );
+      params: { threadId, turnId, item: { type: "agentMessage", text } },
+    }).pipe(Effect.andThen(end(threadId, "completed", turnId)));
   const ask = (prompt: string) =>
     client.ask({ prompt, model: "m", effort: "low" }).pipe(Effect.forkChild);
 
@@ -84,6 +89,7 @@ const makeFakeServer = Effect.gen(function* () {
     openThread,
     startTurn,
     finish,
+    endTurn: end,
     ask,
     end: Queue.end(stdout),
   };
@@ -115,10 +121,16 @@ describe("codex app-server text client", () => {
         yield* settle;
         assert.isUndefined(stopping.pollUnsafe(), "the turn has not ended yet");
 
+        // A tool event or another turn's end does not say this one stopped.
         yield* server.say({
-          method: "turn/completed",
-          params: { threadId: first, turn: { status: "interrupted" } },
+          method: "item/started",
+          params: { threadId: first, turnId: "u", item: { type: "commandExecution" } },
         });
+        yield* server.endTurn(first, "interrupted", "another");
+        yield* settle;
+        assert.isUndefined(stopping.pollUnsafe(), "only the turn's own end counts");
+
+        yield* server.endTurn(first, "interrupted");
         yield* Fiber.join(stopping);
         yield* server.finish(second, "the other answer");
         assert.strictEqual(yield* Fiber.join(other), "the other answer");
@@ -142,6 +154,8 @@ describe("codex app-server text client", () => {
       yield* TestClock.adjust("5 seconds");
       yield* Fiber.join(stopping);
       assert.isFalse(yield* server.client.isAlive);
+      assert.strictEqual(server.state.terminated, 1);
+      assert.isAbove(server.state.unusable, 0);
     }),
   );
 
@@ -163,16 +177,30 @@ describe("codex app-server text client", () => {
     Effect.gen(function* () {
       const server = yield* makeFakeServer;
       server.state.unloads = false;
+      // Listed on a later page than the first.
+      server.state.pages = 2;
       const asked = yield* server.ask("one");
       const threadId = yield* server.openThread(yield* server.received("thread/start"));
       yield* server.startTurn(yield* server.received("turn/start"));
       yield* server.finish(threadId, "done");
+      yield* settle;
+      assert.isUndefined(asked.pollUnsafe(), "the answer waits for the thread to be unloaded");
+      yield* TestClock.adjust("5 seconds");
       assert.strictEqual(yield* Fiber.join(asked), "done");
-      for (let attempt = 0; attempt < 30; attempt += 1) {
-        yield* settle;
-        yield* TestClock.adjust("25 millis");
-      }
       assert.isFalse(yield* server.client.isAlive);
+    }),
+  );
+
+  it.effect("matches each answer to the turn Codex named, even one that beat the reply", () =>
+    Effect.gen(function* () {
+      const server = yield* makeFakeServer;
+      const asked = yield* server.ask("one");
+      const threadId = yield* server.openThread(yield* server.received("thread/start"));
+      const turn = yield* server.received("turn/start");
+      yield* server.finish(threadId, "someone else's", "stale");
+      yield* server.finish(threadId, "mine");
+      yield* server.startTurn(turn);
+      assert.strictEqual(yield* Fiber.join(asked), "mine");
     }),
   );
 
@@ -196,7 +224,7 @@ describe("codex app-server text client", () => {
       const error = yield* Fiber.join(unfinished).pipe(Effect.flip);
       assert.strictEqual(error._tag, "CodexResidentUnavailableError");
       assert.isFalse(yield* server.client.isAlive);
-      assert.strictEqual(server.state.exits, 1);
+      assert.isAbove(server.state.unusable, 0);
     }),
   );
 

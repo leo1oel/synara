@@ -120,6 +120,27 @@ const runSequence = (events: ReadonlyArray<Event>) =>
   });
 
 describe("makeResidentProcessSlot", () => {
+  it.effect("lets a request be cancelled while it waits behind a start", () =>
+    Effect.gen(function* () {
+      const slot = yield* makeResidentProcessSlot<string>({
+        idleTimeout: CODEX_RESIDENT_IDLE_TIMEOUT,
+        isUsable: () => Effect.succeed(true),
+      });
+      const started = yield* Deferred.make<void>();
+      const first = yield* slot
+        .use("a", Deferred.await(started).pipe(Effect.as("process")), Effect.succeed)
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      let ran = false;
+      const waiting = yield* slot
+        .use("a", Effect.succeed("other"), () => Effect.sync(() => void (ran = true)))
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Fiber.interrupt(waiting);
+      yield* Deferred.succeed(started, undefined);
+      assert.strictEqual(yield* Fiber.join(first), "process");
+      assert.isFalse(ran);
+    }),
+  );
+
   it.effect(`holds for every order of up to ${BOUND} events`, () =>
     Effect.forEach(sequences(BOUND), runSequence, { discard: true }),
   );

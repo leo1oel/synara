@@ -17,6 +17,13 @@ export const makeSpareProcessSlot = Effect.fnUntraced(function* <P>(options: {
 }) {
   const ownerScope = yield* Effect.scope;
   const lock = yield* Semaphore.make(1);
+  // For handing a process over: waiting can be cancelled, the handover itself cannot be cut short.
+  const handOver = <A, E, R>(body: Effect.Effect<A, E, R>) =>
+    Effect.uninterruptible(
+      Effect.interruptible(lock.take(1)).pipe(
+        Effect.andThen(body.pipe(Effect.ensuring(lock.release(1)))),
+      ),
+    );
   let held: (SpareProcessLease<P> & { readonly key: string }) | null = null;
   let expiry: Fiber.Fiber<void> | null = null;
   let generation = 0;
@@ -34,12 +41,13 @@ export const makeSpareProcessSlot = Effect.fnUntraced(function* <P>(options: {
   const discard = (spare: SpareProcessLease<P> | null) =>
     spare ? Scope.close(spare.scope, Exit.void) : Effect.void;
 
-  const take = (key: string) =>
-    lock.withPermit(
+  // `wanted` is read at the handover, so a login that changed during the wait is seen.
+  const take = <E, R>(wanted: Effect.Effect<string | undefined, E, R>) =>
+    handOver(
       Effect.gen(function* () {
         const spare = yield* remove;
         if (!spare) return null;
-        if (spare.key === key && (yield* options.isAlive(spare.process))) return spare;
+        if ((yield* options.isAlive(spare.process)) && spare.key === (yield* wanted)) return spare;
         yield* discard(spare);
         return null;
       }),
@@ -85,8 +93,5 @@ export const makeSpareProcessSlot = Effect.fnUntraced(function* <P>(options: {
     }),
   );
 
-  /** Waits, cancellably, for a start in progress. */
-  const ready = lock.withPermit(Effect.void);
-
-  return { take, refill, close, ready, generation: Effect.sync(() => generation) };
+  return { take, refill, close, generation: Effect.sync(() => generation) };
 });
