@@ -214,6 +214,10 @@ export const ServerSettings = Schema.Struct({
   proofreadModelSelection: Schema.NullOr(ModelSelection).pipe(
     Schema.withDecodingDefault(() => null),
   ),
+  // Lattice synonyms. Null is Automatic: a small model from the proofreading model's provider.
+  synonymsModelSelection: Schema.NullOr(ModelSelection).pipe(
+    Schema.withDecodingDefault(() => null),
+  ),
   providers: Schema.Struct({
     codex: CodexServerProviderSettings.pipe(Schema.withDecodingDefault(() => ({}))),
     claudeAgent: ClaudeServerProviderSettings.pipe(Schema.withDecodingDefault(() => ({}))),
@@ -280,6 +284,7 @@ export const ServerSettingsPatch = Schema.Struct({
   compileRepairModelSelection: Schema.optionalKey(ModelSelectionPatch),
   // A whole selection replaces the override; null returns to inheriting.
   proofreadModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  synonymsModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   providers: Schema.optionalKey(
     Schema.Struct({
       codex: Schema.optionalKey(

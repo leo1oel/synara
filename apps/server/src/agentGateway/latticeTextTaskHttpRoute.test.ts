@@ -489,4 +489,80 @@ describe("parseTextTaskInput", () => {
     expect(parseTextTaskInput([])).toBeNull();
     expect(parseTextTaskInput({ workspaceRoot: "", prompt: "x" })).toBeNull();
   });
+
+  it.each([
+    {
+      proofreading: { provider: "claudeAgent", model: "claude-opus-4-5" },
+      expected: {
+        provider: "claudeAgent",
+        instanceId: "claudeAgent",
+        model: "claude-haiku-5-5",
+        options: { effort: "low", thinking: false },
+      },
+      source: "proofreading",
+    },
+    {
+      proofreading: { provider: "codex", model: "gpt-5.4" },
+      expected: {
+        provider: "codex",
+        instanceId: "codex",
+        model: "gpt-6-luna",
+        options: { reasoningEffort: "low" },
+      },
+      source: "proofreading",
+    },
+    {
+      proofreading: { provider: "cursor", model: "composer-2" },
+      expected: { provider: "cursor", model: "composer-2" },
+      source: "proofreading",
+    },
+  ] as const)(
+    "runs automatic synonyms on $expected.model",
+    async ({ proofreading, expected, source }) => {
+      await withTextTaskServer(
+        async ({ request, calls }) => {
+          const started = await request("", "POST", { purpose: "synonyms" });
+          expect(await started.json()).toMatchObject({ model: { slug: expected.model, source } });
+          await vi.waitFor(() => expect(calls).toHaveLength(1));
+          expect(calls[0]).toMatchObject({ purpose: "synonyms", modelSelection: expected });
+        },
+        { proofreadModelSelection: proofreading } as Partial<ServerSettings>,
+        [...allReady, providerStatus("cursor", "ready")],
+      );
+    },
+  );
+
+  it("runs synonyms on the chosen Synonyms model, and on Automatic when it cannot run", async () => {
+    const chosen = { provider: "claudeAgent", model: "claude-sonnet-5-6" };
+    for (const [statuses, slug, source] of [
+      [allReady, "claude-sonnet-5-6", "synonyms"],
+      [
+        [providerStatus("codex", "ready"), providerStatus("claudeAgent", "signed-out")],
+        "gpt-6-luna",
+        "fallback",
+      ],
+    ] as const) {
+      await withTextTaskServer(
+        async ({ request }) => {
+          const started = await request("", "POST", { purpose: "synonyms" });
+          expect(await started.json()).toMatchObject({ model: { slug, source } });
+        },
+        { synonymsModelSelection: chosen } as Partial<ServerSettings>,
+        statuses,
+      );
+    }
+  });
+
+  it("names the provider to connect for synonyms when none is ready", async () => {
+    await withTextTaskServer(
+      async ({ request, calls }) => {
+        const started = await request("", "POST", { purpose: "synonyms" });
+        expect(started.status).toBe(503);
+        expect(await started.json()).toMatchObject({ error: expect.stringContaining("Claude") });
+        expect(calls).toEqual([]);
+      },
+      {},
+      [providerStatus("codex", "signed-out"), providerStatus("claudeAgent", "signed-out")],
+    );
+  });
 });

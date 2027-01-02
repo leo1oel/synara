@@ -309,6 +309,13 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     target: null,
   },
   {
+    id: "models:synonyms-model",
+    section: "providers",
+    title: "lattice:synonymsModel",
+    keywords: ["lattice:synonymsModelKeywords"],
+    target: null,
+  },
+  {
     id: "providers:claude-user-mcp-servers",
     section: "providers",
     title: "lattice:loadMyMCPServersInClaude",

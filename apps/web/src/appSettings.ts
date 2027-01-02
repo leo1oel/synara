@@ -634,6 +634,10 @@ export const AppSettingsSchema = Schema.Struct({
   proofreadModel: Schema.optional(TrimmedNonEmptyString),
   proofreadEffort: Schema.optional(TrimmedNonEmptyString),
   proofreadSpeed: Schema.optional(TaskModelSpeedSchema),
+  // Lattice synonyms override; no model is Automatic.
+  synonymsProvider: Schema.optional(PersistedProviderKind),
+  synonymsProviderInstanceId: Schema.optional(ProviderInstanceId),
+  synonymsModel: Schema.optional(TrimmedNonEmptyString),
   // Server-backed: end the description of a pull request Synara creates with a
   // "Created with Synara" link.
   gitAttributionEnabled: Schema.Boolean.pipe(withDefaults(() => true)),
@@ -1752,6 +1756,9 @@ export function serverSettingsToAppSettings(settings: ServerSettingsView): Parti
     proofreadModel: settings.proofreadModelSelection?.model,
     proofreadEffort: proofreadOptions.effort,
     proofreadSpeed: proofreadOptions.speed,
+    synonymsProvider: settings.synonymsModelSelection?.provider,
+    synonymsProviderInstanceId: settings.synonymsModelSelection?.instanceId,
+    synonymsModel: settings.synonymsModelSelection?.model,
     gitAttributionEnabled: settings.gitAttributionEnabled,
     onboardingCompletedAt: settings.onboardingCompletedAt ?? null,
   };
@@ -1976,6 +1983,7 @@ export function appSettingsPatchToServerSettingsPatch(
     | "providers"
     | "textGenerationModelSelection"
     | "compileRepairModelSelection"
+    | "synonymsModelSelection"
     | "proofreadModelSelection"
   >,
 ): ServerSettingsPatch {
@@ -2097,6 +2105,27 @@ export function appSettingsPatchToServerSettingsPatch(
     } else {
       serverPatch.proofreadModelSelection = null;
     }
+  }
+  if (
+    hasOwn(patch, "synonymsModel") ||
+    hasOwn(patch, "synonymsProvider") ||
+    hasOwn(patch, "synonymsProviderInstanceId")
+  ) {
+    serverPatch.synonymsModelSelection = patch.synonymsModel
+      ? (patchedTaskModelSelection(
+          {
+            current: currentSettings?.synonymsModelSelection,
+            provider: patch.synonymsProvider,
+            instanceId: patch.synonymsProviderInstanceId,
+            model: patch.synonymsModel,
+            effort: undefined,
+            speed: undefined,
+            carriedEffort: false,
+            carriedSpeed: false,
+          },
+          "text-generation",
+        ) as ModelSelection)
+      : null;
   }
   if (
     hasOwn(patch, "codexBinaryPath") ||

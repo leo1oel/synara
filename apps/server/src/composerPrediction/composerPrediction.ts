@@ -9,7 +9,6 @@ import {
   type ServerSettings,
   type TurnId,
 } from "@synara/contracts";
-import { getModelCapabilities } from "@synara/shared/model";
 import {
   providerStartOptionsFromInstance,
   resolveModelSelectionInstanceId,
@@ -23,6 +22,7 @@ import {
 import {
   resolveTextGenerationInputForSelection,
   servesChatTextGeneration,
+  withLowestEffort,
   type TextGenerationProviderInput,
 } from "../git/textGenerationSelection.ts";
 
@@ -225,54 +225,6 @@ export function buildComposerPredictionConversation(input: {
   return [...earlierBlocks.flat(), ...requestBlock, ...interimBlocks.flat(), ...finalStatus].join(
     MESSAGE_SEPARATOR,
   );
-}
-
-const EFFORT_OPTION_KEY: Readonly<Record<GitTextGenerationProvider, string>> = {
-  claudeAgent: "effort",
-  codex: "reasoningEffort",
-  cursor: "reasoningEffort",
-  droid: "reasoningEffort",
-  opencode: "variant",
-  pi: "thinkingLevel",
-  antigravity: "reasoningEffort",
-};
-
-const EFFORT_ORDER = ["none", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
-
-export function lowestSupportedEffort(provider: ProviderKind, model: string): string | null {
-  const capabilities = getModelCapabilities(provider, model);
-  const levels = (
-    provider === "opencode"
-      ? (capabilities.variantOptions ?? [])
-      : capabilities.reasoningEffortLevels.filter(
-          (level) => level.controlSource === undefined || level.controlSource === "api-effort",
-        )
-  ).map((level, index) => {
-    const rank = EFFORT_ORDER.indexOf(level.value);
-    return { value: level.value, rank: rank >= 0 ? rank : EFFORT_ORDER.length + index };
-  });
-  if (levels.length === 0) return null;
-  return levels.reduce((lowest, level) => (level.rank < lowest.rank ? level : lowest)).value;
-}
-
-function withLowestEffort(selection: ModelSelection, provider: GitTextGenerationProvider) {
-  const lowest = lowestSupportedEffort(provider, selection.model);
-  if (lowest === null) return selection;
-  const key = EFFORT_OPTION_KEY[provider];
-  const options: unknown = selection.options;
-  if (Array.isArray(options)) {
-    return {
-      ...selection,
-      options: [
-        ...options.filter((option: { readonly id?: unknown }) => option?.id !== key),
-        { id: key, value: lowest },
-      ],
-    } as ModelSelection;
-  }
-  return {
-    ...selection,
-    options: { ...(options as Record<string, unknown> | undefined), [key]: lowest },
-  } as ModelSelection;
 }
 
 export const COMPOSER_PREDICTION_MIN_HEDGE_DELAY_MS = 6_000;

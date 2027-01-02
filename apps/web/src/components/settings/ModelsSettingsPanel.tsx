@@ -89,6 +89,7 @@ const SOURCE_CONTROL_WRITING_OPTIONS: readonly {
 // Picker values are "instance:provider:model"; this one has no colon, so it
 // never collides with a model choice.
 const PROOFREAD_INHERIT_VALUE = "inherit";
+const SYNONYMS_AUTOMATIC_VALUE = "automatic";
 
 // A signed-out agy lists no models and Antigravity has no built-in list, so
 // offer its default model; a task run on it then says how to sign in.
@@ -458,6 +459,17 @@ export function ModelsSettingsPanel({
     : selectedProofreadPickerOption
       ? `${selectedProofreadPickerOption.instance.label} / ${selectedProofreadPickerOption.option.name}`
       : (settings.proofreadModel ?? "");
+  const synonymsOverrideValue = settings.synonymsModel
+    ? `${settings.synonymsProviderInstanceId ?? settings.synonymsProvider ?? "codex"}:${settings.synonymsProvider ?? "codex"}:${settings.synonymsModel}`
+    : null;
+  const selectedSynonymsPickerOption = synonymsOverrideValue
+    ? gitTextGenerationPickerOptions.find((entry) => entry.value === synonymsOverrideValue)
+    : undefined;
+  const selectedSynonymsModelLabel = !synonymsOverrideValue
+    ? t("settings:automatic")
+    : selectedSynonymsPickerOption
+      ? `${selectedSynonymsPickerOption.instance.label} / ${selectedSynonymsPickerOption.option.name}`
+      : (settings.synonymsModel ?? "");
   const selectedCustomModelProviderSettings =
     enabledCustomModelProviderSettings.find(
       (config) => config.provider === selectedCustomModelProvider,
@@ -868,6 +880,57 @@ export function ModelsSettingsPanel({
                 updateSettings({ proofreadEffort: effort, proofreadSpeed: speed })
               }
             />
+          }
+        />
+        <SettingsRow
+          title={t("lattice:synonymsModel")}
+          description={t("lattice:usedByLatticeToSuggestSynonyms")}
+          resetAction={
+            synonymsOverrideValue ? (
+              <SettingResetButton
+                label={t("lattice:synonymsModelResetLabel")}
+                onClick={() =>
+                  updateSettings({
+                    synonymsProvider: undefined,
+                    synonymsProviderInstanceId: undefined,
+                    synonymsModel: undefined,
+                  })
+                }
+              />
+            ) : null
+          }
+          control={
+            <SettingsSelectControl
+              value={synonymsOverrideValue ?? SYNONYMS_AUTOMATIC_VALUE}
+              onValueChange={(value) => {
+                if (!value) return;
+                const [instanceId, provider, ...modelParts] = value.split(":");
+                const model = modelParts.join(":");
+                updateSettings(
+                  instanceId && provider && model
+                    ? {
+                        synonymsProvider: provider as ProviderKind,
+                        synonymsProviderInstanceId: instanceId,
+                        synonymsModel: model,
+                      }
+                    : {
+                        synonymsProvider: undefined,
+                        synonymsProviderInstanceId: undefined,
+                        synonymsModel: undefined,
+                      },
+                );
+              }}
+              ariaLabel={t("lattice:synonymsModel")}
+              triggerClassName="w-full sm:w-52"
+              valueContent={selectedSynonymsModelLabel}
+            >
+              <SelectItem value={SYNONYMS_AUTOMATIC_VALUE}>{t("settings:automatic")}</SelectItem>
+              {gitTextGenerationPickerOptions.map(({ instance, key, option, value }) => (
+                <SelectItem key={key} value={value}>
+                  {instance.label} / {option.name}
+                </SelectItem>
+              ))}
+            </SettingsSelectControl>
           }
         />
         <SettingsRow

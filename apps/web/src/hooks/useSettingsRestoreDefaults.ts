@@ -223,6 +223,7 @@ export function useSettingsRestoreDefaults({
       ? ["settings:sourceControlWritingStyle"]
       : []),
     ...(settings.proofreadModel !== undefined ? ["lattice:proofreadingModel"] : []),
+    ...(settings.synonymsModel !== undefined ? ["lattice:synonymsModel"] : []),
     ...(settings.compileRepairProvider !== defaults.compileRepairProvider ||
     settings.compileRepairModel !== defaults.compileRepairModel
       ? ["lattice:compileRepairModel"]

@@ -790,4 +790,64 @@ describe("Claude text generation identity", () => {
       }
     });
   });
+
+  it.effect("returns each result before exit and gives a spare process exactly one prompt", () => {
+    const launches: Array<{ args: ReadonlyArray<string>; inputs: string[] }> = [];
+    const result = `${JSON.stringify({ type: "result", subtype: "success", result: "show\nprove" })}\n`;
+    const spawner = ChildProcessSpawner.make((command) => {
+      const launch = {
+        args: (command as unknown as { args: ReadonlyArray<string> }).args,
+        inputs: [] as string[],
+      };
+      launches.push(launch);
+      return Effect.succeed(
+        ChildProcessSpawner.makeHandle({
+          // Beyond any real process id, so a teardown cannot reach one.
+          pid: ChildProcessSpawner.ProcessId(2_000_000_000),
+          exitCode: Effect.never,
+          isRunning: Effect.succeed(true),
+          kill: () => Effect.void,
+          stdin: Sink.forEach((chunk: Uint8Array) =>
+            Effect.sync(() => void launch.inputs.push(new TextDecoder().decode(chunk))),
+          ),
+          stdout: Stream.concat(Stream.make(encoder.encode(result)), Stream.never),
+          stderr: Stream.never,
+          all: Stream.empty,
+          getInputFd: () => Sink.drain,
+          getOutputFd: () => Stream.empty,
+        }),
+      );
+    });
+    return Effect.gen(function* () {
+      const textGeneration = yield* ClaudeTextGeneration;
+      const ask = (prompt: string) =>
+        textGeneration.generateTextTask({
+          cwd: "/paper",
+          prompt,
+          purpose: "synonyms",
+          modelSelection: { provider: "claudeAgent", model: "claude-haiku-5-5" },
+        });
+      const spawned = (count: number) =>
+        Effect.promise(() => vi.waitFor(() => assert.lengthOf(launches, count)));
+      assert.deepEqual(yield* ask("first"), { text: "show\nprove" });
+      yield* spawned(2);
+      assert.deepEqual(launches[1]!.inputs, []);
+      yield* ask("second");
+      yield* spawned(3);
+      assert.include(launches[1]!.inputs.join(""), "second");
+      assert.notInclude(launches[1]!.inputs.join(""), "first");
+      assert.lengthOf(launches[0]!.inputs, 1);
+      assert.notInclude(launches[0]!.args, "--json-schema");
+    }).pipe(
+      Effect.provide(ClaudeTextGenerationServiceLive),
+      Effect.provide(
+        Layer.mergeAll(
+          ServerSettingsService.layerTest({ lowerProviderProcessPriority: false }),
+          Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        ),
+      ),
+      Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "claude-spare-test-" })),
+      Effect.provide(NodeServices.layer),
+    );
+  });
 });

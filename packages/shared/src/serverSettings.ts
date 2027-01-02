@@ -89,6 +89,9 @@ export function applyServerSettingsPatch(
     // model's options.
     next = { ...next, proofreadModelSelection: patch.proofreadModelSelection };
   }
+  if (patch.synonymsModelSelection !== undefined) {
+    next = { ...next, synonymsModelSelection: patch.synonymsModelSelection };
+  }
   if (!selectionPatch) return next;
 
   const patchedInstanceId =

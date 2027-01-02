@@ -298,6 +298,7 @@ describe("ServerSettingsService", () => {
             model: "gpt-6.2-sol",
             options: { reasoningEffort: "max", serviceTier: "ultrafast" },
           },
+          synonymsModelSelection: { provider: "claudeAgent", model: "claude-sonnet-5-6" },
         });
         const restarted = yield* Effect.gen(function* () {
           const next = yield* ServerSettingsService;
@@ -323,6 +324,7 @@ describe("ServerSettingsService", () => {
       reasoningEffort: "xhigh",
       fastMode: true,
     });
+    expect(result.restarted.synonymsModelSelection).toMatchObject({ model: "claude-sonnet-5-6" });
     expect(result.restarted.proofreadModelSelection?.options).toEqual({
       reasoningEffort: "max",
       serviceTier: "ultrafast",

@@ -317,23 +317,33 @@ export function resolveProofreadModelSelection(settings: ServerSettings): {
   readonly selection: ModelSelection;
   readonly source: "proofreading" | "git-writing";
 } {
-  const override = settings.proofreadModelSelection;
+  const override = usableTextTaskOverride(settings, settings.proofreadModelSelection);
+  return override
+    ? { selection: override, source: "proofreading" }
+    : { selection: settings.textGenerationModelSelection, source: "git-writing" };
+}
+
+/** The Synonyms model chosen in Settings while it can run; null means Automatic. */
+export function resolveSynonymsModelOverride(settings: ServerSettings): ModelSelection | null {
+  return usableTextTaskOverride(settings, settings.synonymsModelSelection);
+}
+
+function usableTextTaskOverride(
+  settings: ServerSettings,
+  override: ModelSelection | null,
+): ModelSelection | null {
   const instance = override ? findTextGenerationSelectionInstance(settings, override) : undefined;
-  if (override && instance?.enabled && hasDedicatedTextGenerationProvider(instance.driver)) {
-    return {
-      selection:
-        instance.driver === override.provider &&
-        instance.instanceId === resolveModelSelectionInstanceId(override)
-          ? override
-          : ({
-              provider: instance.driver,
-              instanceId: instance.instanceId,
-              model: override.model,
-            } as ModelSelection),
-      source: "proofreading",
-    };
+  if (!override || !instance?.enabled || !hasDedicatedTextGenerationProvider(instance.driver)) {
+    return null;
   }
-  return { selection: settings.textGenerationModelSelection, source: "git-writing" };
+  return instance.driver === override.provider &&
+    instance.instanceId === resolveModelSelectionInstanceId(override)
+    ? override
+    : ({
+        provider: instance.driver,
+        instanceId: instance.instanceId,
+        model: override.model,
+      } as ModelSelection);
 }
 
 function findTextGenerationSelectionInstance(
@@ -627,6 +637,7 @@ export function withSanitizedTaskModelSelections(settings: ServerSettings): Serv
     return (options === undefined ? rest : { ...rest, options }) as ModelSelection;
   };
   const proofread = settings.proofreadModelSelection;
+  const synonyms = settings.synonymsModelSelection;
   return {
     ...settings,
     compileRepairModelSelection: sanitize(settings.compileRepairModelSelection, "agent-turn"),
@@ -635,6 +646,7 @@ export function withSanitizedTaskModelSelections(settings: ServerSettings): Serv
       "text-generation",
     ),
     ...(proofread ? { proofreadModelSelection: sanitize(proofread, "text-generation") } : {}),
+    ...(synonyms ? { synonymsModelSelection: sanitize(synonyms, "text-generation") } : {}),
   };
 }
 

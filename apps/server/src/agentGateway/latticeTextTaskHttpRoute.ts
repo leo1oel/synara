@@ -8,7 +8,11 @@ import {
   type ServerProviderStatus,
   type ServerSettings,
 } from "@synara/contracts";
-import { getModelOptions, resolveModelSlugForProvider } from "@synara/shared/model";
+import {
+  claudeCliVersionNeededForModel,
+  getModelOptions,
+  resolveModelSlugForProvider,
+} from "@synara/shared/model";
 import {
   deriveProviderInstances,
   resolveModelSelectionInstanceId,
@@ -19,13 +23,21 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstab
 import { authErrorResponse } from "../auth/effectHttp.ts";
 import { TextGenerationError } from "../git/Errors.ts";
 import { TextGeneration } from "../git/Services/TextGeneration.ts";
+import {
+  type GitTextGenerationProvider,
+  withLowestEffort,
+} from "../git/textGenerationSelection.ts";
 import { ProviderHealth } from "../provider/Services/ProviderHealth.ts";
 import {
   readProviderHealthForAuxiliaryModel,
   resolveRunnableModelSelection,
   type ProviderCliFound,
 } from "../provider/runnableModelSelection.ts";
-import { resolveProofreadModelSelection, ServerSettingsService } from "../serverSettings.ts";
+import {
+  resolveProofreadModelSelection,
+  resolveSynonymsModelOverride,
+  ServerSettingsService,
+} from "../serverSettings.ts";
 import { readMcpJsonBody } from "./httpRoute.ts";
 import { authenticateLatticeRelayRequest } from "./latticeRelayAuthentication.ts";
 
@@ -47,6 +59,9 @@ import { authenticateLatticeRelayRequest } from "./latticeRelayAuthentication.ts
  * cannot run (Codex is the settings default, but a writer may have connected
  * only Claude), the first ready provider proofreads instead and the answer says
  * so; with nothing ready the start fails with what to connect and where.
+ *
+ * `purpose: "synonyms"` runs on the Synonyms model instead, which left on
+ * Automatic is a small model of the provider proofreading would have used.
  */
 export const LATTICE_TEXT_TASK_PATH = "/api/lattice/text-task";
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -74,45 +89,92 @@ export type TextTaskModel = {
   readonly instanceId: string;
   readonly slug: string;
   readonly label: string;
-  readonly source: "proofreading" | "git-writing" | "fallback";
+  readonly source: "proofreading" | "git-writing" | "fallback" | "synonyms";
 };
+
+type TextTaskPurpose = "synonyms" | undefined;
 
 /**
  * The Settings choices a text task tries in order: an override that cannot run
  * still falls back to the Git writing model it would inherit before any
  * provider nobody chose.
  */
-export function textTaskPreferences(settings: ServerSettings): ReadonlyArray<ModelSelection> {
+export function textTaskPreferences(
+  settings: ServerSettings,
+  purpose?: TextTaskPurpose,
+): ReadonlyArray<ModelSelection> {
   const preferred = resolveProofreadModelSelection(settings);
-  return preferred.source === "proofreading"
-    ? [preferred.selection, settings.textGenerationModelSelection]
-    : [preferred.selection];
+  const proofreading =
+    preferred.source === "proofreading"
+      ? [preferred.selection, settings.textGenerationModelSelection]
+      : [preferred.selection];
+  const synonyms = purpose === "synonyms" ? resolveSynonymsModelOverride(settings) : null;
+  return synonyms ? [synonyms, ...proofreading] : proofreading;
+}
+
+const SMALL_SYNONYM_MODELS: Partial<Record<ModelSelection["provider"], string>> = {
+  claudeAgent: "claude-haiku-5-5",
+  codex: "gpt-6-luna",
+};
+
+/** The Automatic synonyms model for the provider that would have proofread. */
+function smallSynonymSelection(
+  selection: ModelSelection,
+  instanceId: string,
+  statuses: ReadonlyArray<ServerProviderStatus>,
+): ModelSelection {
+  const model = SMALL_SYNONYM_MODELS[selection.provider];
+  if (!model) return selection;
+  const version = statuses.find((status) => status.instanceId === instanceId)?.version;
+  if (claudeCliVersionNeededForModel(model, version) !== null) return selection;
+  return {
+    provider: selection.provider,
+    instanceId,
+    model,
+    options:
+      selection.provider === "claudeAgent"
+        ? { effort: "low", thinking: false }
+        : { reasoningEffort: "low" },
+  } as ModelSelection;
 }
 
 export function textTaskModel(
   settings: ServerSettings,
   statuses: ReadonlyArray<ServerProviderStatus>,
   cliFound?: ProviderCliFound,
+  purpose?: TextTaskPurpose,
 ):
   | { readonly selection: ModelSelection; readonly model: TextTaskModel }
   | { readonly unavailable: string } {
   const preferred = resolveProofreadModelSelection(settings);
+  const preferences = textTaskPreferences(settings, purpose);
+  const proofreadingStart = preferences.length - textTaskPreferences(settings).length;
   const runnable = resolveRunnableModelSelection({
     settings,
-    preferences: textTaskPreferences(settings),
+    preferences,
     statuses,
     purpose: "text-generation",
     cliFound,
   });
   if (runnable.kind === "unavailable") return { unavailable: runnable.message };
-  const selection = runnable.selection;
-  const source =
-    runnable.kind === "fallback"
+  const instanceId = resolveModelSelectionInstanceId(runnable.selection);
+  const chosenForSynonyms = runnable.kind === "selected" && runnable.preference < proofreadingStart;
+  const source = chosenForSynonyms
+    ? "synonyms"
+    : runnable.kind === "fallback"
       ? "fallback"
-      : runnable.preference === 0
+      : runnable.preference === proofreadingStart
         ? preferred.source
         : "git-writing";
-  const instanceId = resolveModelSelectionInstanceId(selection);
+  const selection =
+    purpose !== "synonyms"
+      ? runnable.selection
+      : chosenForSynonyms
+        ? withLowestEffort(
+            runnable.selection,
+            runnable.selection.provider as GitTextGenerationProvider,
+          )
+        : smallSynonymSelection(runnable.selection, instanceId, statuses);
   const providerName =
     deriveProviderInstances(settings).find((instance) => instance.instanceId === instanceId)
       ?.displayName ?? PROVIDER_DISPLAY_NAMES[selection.provider];
@@ -139,7 +201,11 @@ type TextTask = {
   settledAt: number | null;
 };
 
-type TextTaskInput = { readonly workspaceRoot: string; readonly prompt: string };
+type TextTaskInput = {
+  readonly workspaceRoot: string;
+  readonly prompt: string;
+  readonly purpose?: "synonyms";
+};
 
 export function parseTextTaskInput(value: unknown): TextTaskInput | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -150,11 +216,16 @@ export function parseTextTaskInput(value: unknown): TextTaskInput | null {
     input.workspaceRoot.length > 4096 ||
     typeof input.prompt !== "string" ||
     input.prompt.trim().length === 0 ||
-    input.prompt.length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS
+    input.prompt.length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS ||
+    (input.purpose !== undefined && input.purpose !== "synonyms")
   ) {
     return null;
   }
-  return { workspaceRoot: input.workspaceRoot.trim(), prompt: input.prompt };
+  return {
+    workspaceRoot: input.workspaceRoot.trim(),
+    prompt: input.prompt,
+    ...(input.purpose === "synonyms" ? { purpose: input.purpose } : {}),
+  };
 }
 
 /** Drop settled tasks nobody collected, oldest first, past their TTL or the cap. */
@@ -249,10 +320,15 @@ export const latticeTextTaskRouteLayer = Effect.gen(function* () {
         const health = yield* readProviderHealthForAuxiliaryModel({
           providerHealth,
           settings: currentSettings,
-          preferences: textTaskPreferences(currentSettings),
+          preferences: textTaskPreferences(currentSettings, input.purpose),
           purpose: "text-generation",
         });
-        const resolved = textTaskModel(currentSettings, health.statuses, health.cliFound);
+        const resolved = textTaskModel(
+          currentSettings,
+          health.statuses,
+          health.cliFound,
+          input.purpose,
+        );
         // Answered at start, not as a failed task, so no provider process is
         // spawned; Lattice shows the error text in the proofread card.
         if ("unavailable" in resolved)
@@ -264,7 +340,12 @@ export const latticeTextTaskRouteLayer = Effect.gen(function* () {
         const id = randomUUID();
         tasks.set(id, { status: { status: "running" }, model, fiber: null, settledAt: null });
         const fiber = yield* textGeneration
-          .generateTextTask({ cwd: canonicalRoot, prompt: input.prompt, modelSelection })
+          .generateTextTask({
+            cwd: canonicalRoot,
+            prompt: input.prompt,
+            modelSelection,
+            ...(input.purpose ? { purpose: input.purpose } : {}),
+          })
           .pipe(
             Effect.matchCause({
               onSuccess: ({ text }) => settle(id, { status: "completed", text }),
