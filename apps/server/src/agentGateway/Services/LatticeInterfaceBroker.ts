@@ -2,16 +2,14 @@ import { ServiceMap } from "effect";
 import type { Effect } from "effect";
 
 /**
- * The interface and panel tools Lattice's native app answers for the embedded
+ * The app and panel tools Lattice's native app answers for the embedded
  * panel (`src/agent/agent-interface-tools.ts` in Lattice), under the same names
- * its MCP host lists to an outside agent. Lattice takes all seven from one
+ * its MCP host lists to an outside agent. Lattice takes all five from one
  * message, so they share one relay.
  */
 export const LATTICE_INTERFACE_TOOL_NAMES = [
-  "interface_map",
-  "interface_change",
-  "interface_undo",
-  "interface_reset",
+  "app_map",
+  "app_change",
   "panel_create",
   "panel_update",
   "panel_remove",

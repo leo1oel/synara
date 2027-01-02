@@ -72,8 +72,8 @@ describe("Lattice interface tools", () => {
   it("relay a change to the workspace's panel and answer with what Lattice returned", async () => {
     const { hostTools, broker, tool } = setup("/papers/thesis");
     const fiber = Effect.runFork(
-      tool("interface_change").handler(
-        { hide: ["titlebar.git", "titlebar.history", "titlebar.workspaces"] },
+      tool("app_change").handler(
+        { set: { "appearance.editorFontSize": 16 }, words: "bigger text" },
         context,
       ),
     );
@@ -81,14 +81,13 @@ describe("Lattice interface tools", () => {
     expect(delivery).toMatchObject({
       tool: "interface",
       request: {
-        tool: "interface_change",
-        args: { hide: ["titlebar.git", "titlebar.history", "titlebar.workspaces"] },
+        tool: "app_change",
+        args: { set: { "appearance.editorFontSize": 16 }, words: "bigger text" },
       },
     });
     const answer = {
-      changed: true,
       change: 3,
-      did: ["Hid Git", "Hid History", "Hid Workspaces"],
+      did: ["appearance.editorFontSize: 14 → 16"],
     };
     await expect(
       Effect.runPromise(
@@ -103,20 +102,39 @@ describe("Lattice interface tools", () => {
   it("answer a refusal with Lattice's code and reason, so the model can correct its call", async () => {
     const { hostTools, broker, tool } = setup("/papers/thesis");
     const fiber = Effect.runFork(
-      tool("interface_change").handler({ hide: ["way.settings"] }, context),
+      tool("app_change").handler({ set: { "project.shellEscape": true }, words: "x" }, context),
     );
     const delivery = await Effect.runPromise(hostTools.poll("/papers/thesis"));
     await Effect.runPromise(
       broker.complete("/papers/thesis", delivery!.request.id, {
         ok: false,
-        error: { code: "interface_tool_refused", message: "way.settings is protected" },
+        error: {
+          code: "interface_tool_refused",
+          message: "project.shellEscape: only the user changes it",
+        },
       }),
     );
     const result = await Effect.runPromise(Fiber.join(fiber));
     expect(result.isError).toBe(true);
     expect(text(result)).toEqual({
-      error: { code: "interface_tool_refused", message: "way.settings is protected" },
+      error: {
+        code: "interface_tool_refused",
+        message: "project.shellEscape: only the user changes it",
+      },
     });
+  });
+
+  it("hand the model app_map's answer as its lines, not as one quoted string", async () => {
+    const { hostTools, broker, tool } = setup("/papers/thesis");
+    const fiber = Effect.runFork(tool("app_map").handler({ area: "builds" }, context));
+    const delivery = await Effect.runPromise(hostTools.poll("/papers/thesis"));
+    const lines =
+      'autoBuildMode — Automatic build: "off" (agent)\nproject.engine — Engine: "auto" (agent)';
+    await Effect.runPromise(
+      broker.complete("/papers/thesis", delivery!.request.id, { ok: true, result: lines }),
+    );
+    const result = await Effect.runPromise(Fiber.join(fiber));
+    expect(result.content).toEqual([{ type: "text", text: lines }]);
   });
 
   // LATT-138's agent-builds-panels in Lattice: the writer asks for an agent usage panel on the
@@ -172,7 +190,7 @@ describe("Lattice interface tools", () => {
 
   it("refuse a task with no workspace without offering the panel anything", async () => {
     const { hostTools, tool } = setup(null);
-    const result = await Effect.runPromise(tool("interface_map").handler({}, context));
+    const result = await Effect.runPromise(tool("app_map").handler({}, context));
     expect(result.isError).toBe(true);
     expect(text(result)).toMatchObject({ error: { code: "interface_workspace_unavailable" } });
     await expect(Effect.runPromise(hostTools.poll("/papers/thesis"))).resolves.toBeNull();

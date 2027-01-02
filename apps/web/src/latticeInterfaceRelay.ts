@@ -7,10 +7,8 @@ const RESULT_PATH = "/api/lattice/interface-tools/result";
 const RESULT_MAX_BODY_BYTES = 16 * 1024 * 1024;
 
 const INTERFACE_TOOLS: ReadonlySet<string> = new Set([
-  "interface_map",
-  "interface_change",
-  "interface_undo",
-  "interface_reset",
+  "app_map",
+  "app_change",
   "panel_create",
   "panel_update",
   "panel_remove",

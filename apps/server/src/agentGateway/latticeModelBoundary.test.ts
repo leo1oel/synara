@@ -18,6 +18,19 @@ describe("Lattice model boundary", () => {
     },
   );
 
+  // Only the native app has app_change; elsewhere the user still presses Build.
+  it("has the native app's model compile by itself and the classic app's ask the user", async () => {
+    vi.stubEnv("AGENT_HOST_PROFILE", "lattice");
+    const { renderSynaraHarnessPolicy } = await import("./harnessPolicy.ts");
+    const classic = renderSynaraHarnessPolicy({ gatewayControlAvailable: true });
+    expect(classic).toContain("press Build");
+    expect(classic).not.toContain("app_change");
+    vi.stubEnv("LATTICE_INTERFACE_TOOLS_ENABLED", "true");
+    const native = renderSynaraHarnessPolicy({ gatewayControlAvailable: true });
+    expect(native).toContain('app_change {"build": "start"}');
+    expect(native).not.toContain("press Build");
+  });
+
   it.each([true, false])(
     "lets the model read what the user names outside the project, and nothing else (gateway: %s)",
     async (gatewayControlAvailable) => {

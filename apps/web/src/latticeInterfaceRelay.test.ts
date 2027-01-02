@@ -36,12 +36,10 @@ const HOST = "https://lattice.test";
 describe("Lattice interface relay", () => {
   // Lattice's parser (parseToolEnvelope) refuses any key beyond these, so the
   // workspace must not ride along.
-  it("hands each interface and panel tool to the Lattice window in the envelope Lattice accepts", async () => {
+  it("hands each app and panel tool to the Lattice window in the envelope Lattice accepts", async () => {
     const calls = [
-      { tool: "interface_map", args: {} },
-      { tool: "interface_change", args: { hide: ["titlebar.git", "titlebar.history"] } },
-      { tool: "interface_undo", args: {} },
-      { tool: "interface_reset", args: {} },
+      { tool: "app_map", args: {} },
+      { tool: "app_change", args: { build: "start" } },
       {
         tool: "panel_create",
         args: {
@@ -97,8 +95,8 @@ describe("Lattice interface relay", () => {
     const done = answerLatticeInterfaceRequest(
       {
         id: "r1",
-        tool: "interface_change",
-        args: { hide: ["way.settings"] },
+        tool: "app_change",
+        args: { set: { "project.shellEscape": true } },
         expiresAt: Date.now() + 1_000,
       },
       {
@@ -113,7 +111,10 @@ describe("Lattice interface relay", () => {
       version: 1,
       id: "r1",
       ok: false,
-      error: { code: "interface_tool_refused", message: "way.settings is protected" },
+      error: {
+        code: "interface_tool_refused",
+        message: "project.shellEscape: only the user changes it",
+      },
     });
     await done;
     expect(fetch).toHaveBeenCalledExactlyOnceWith(
@@ -128,7 +129,10 @@ describe("Lattice interface relay", () => {
       id: "r1",
       result: {
         ok: false,
-        error: { code: "interface_tool_refused", message: "way.settings is protected" },
+        error: {
+          code: "interface_tool_refused",
+          message: "project.shellEscape: only the user changes it",
+        },
       },
     });
   });
@@ -156,7 +160,7 @@ describe("Lattice interface relay", () => {
   it("turns an answer that is neither a result nor a refusal into an invalid result", async () => {
     const { parent, answer } = installWindow();
     const promise = awaitInterfaceHostResult(
-      { id: "r1", tool: "interface_map", args: {}, expiresAt: Date.now() + 1_000 },
+      { id: "r1", tool: "app_map", args: {}, expiresAt: Date.now() + 1_000 },
       HOST,
       new AbortController().signal,
     );
@@ -172,7 +176,7 @@ describe("Lattice interface relay", () => {
     const fetch = vi.fn(async () => new Response(null, { status: 200 }));
     vi.stubGlobal("fetch", fetch);
     await answerLatticeInterfaceRequest(
-      { id: "r1", tool: "interface_undo", args: {}, expiresAt: Date.now() - 1 },
+      { id: "r1", tool: "app_change", args: {}, expiresAt: Date.now() - 1 },
       {
         hostOrigin: HOST,
         workspaceRoot: "/papers/thesis",

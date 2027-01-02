@@ -12,7 +12,7 @@ describe("LatticeInterfaceBroker", () => {
       randomId: () => "interface-1",
       toolTimeoutMs: 10,
     });
-    const fiber = Effect.runFork(broker.invoke("/a", "interface_map", {}));
+    const fiber = Effect.runFork(broker.invoke("/a", "app_map", {}));
     await expect(Effect.runPromise(hostTools.poll("/b"))).resolves.toBeNull();
     await expect(
       Effect.runPromise(broker.complete("/b", "interface-1", { ok: true, result: {} })),
@@ -34,7 +34,7 @@ describe("LatticeInterfaceBroker", () => {
       panelToolTimeoutMs: 5_000,
     });
     for (const [tool, deadlineMs] of [
-      ["interface_change", 1_000],
+      ["app_change", 1_000],
       ["panel_create", 5_000],
     ] as const) {
       const before = Date.now();

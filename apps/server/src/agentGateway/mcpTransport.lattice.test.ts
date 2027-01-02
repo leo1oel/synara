@@ -171,12 +171,10 @@ const upstreamCatalog = adaptToolsForActiveHost([
 ]);
 
 // The tools Lattice's native app answers, under the names its MCP host gives them
-// (gpui/crates/lattice-gpui/src/mcp/tools/interface.rs and panel.rs in Lattice).
+// (gpui/crates/lattice-gpui/src/mcp/tools/app.rs and panel.rs in Lattice).
 const LATTICE_INTERFACE_TOOLS = [
-  "interface_map",
-  "interface_change",
-  "interface_undo",
-  "interface_reset",
+  "app_map",
+  "app_change",
   "panel_create",
   "panel_update",
   "panel_remove",
