@@ -524,6 +524,8 @@ function withFakeCodexEnv<A, E, R>(input: FakeCodexOptions, effect: Effect.Effec
           vi.stubEnv("PATH", `${binDir}:${process.env.PATH ?? ""}`);
           vi.stubEnv("SYNARA_HOME", tempDir);
           vi.stubEnv("CODEX_HOME", `${tempDir}/codex`);
+          // Without a proxy variable, macOS adds a --config key that depends on the host, not the test.
+          vi.stubEnv("HTTPS_PROXY", "http://127.0.0.1:9");
           if (!input.permissiveUmask) return yield* effect;
           const previousUmask = process.umask(0);
           return yield* effect.pipe(
