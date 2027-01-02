@@ -48,14 +48,18 @@ const runSequence = (events: ReadonlyArray<Event>) =>
         (process) => Effect.sync(() => void (process.closed = true)),
       );
     /** The spare the rules say must be waiting: its account and model, and idle minutes. */
-    let expected: { key: string; minutes: number; exited: boolean } | null = null;
+    let expected = null as { key: string; minutes: number; exited: boolean } | null;
 
     const request = (key: string, changesMidway: boolean) =>
       Effect.gen(function* () {
         const since = yield* slot.generation;
         const leased = yield* slot.take(key);
         const usable = expected !== null && expected.key === key && !expected.exited;
-        assert.strictEqual(leased !== null, usable, "a matching live spare, and only that, is used");
+        assert.strictEqual(
+          leased !== null,
+          usable,
+          "a matching live spare, and only that, is used",
+        );
         expected = null;
         const scope = leased?.scope ?? (yield* Scope.make());
         const process = leased?.process ?? (yield* start(key).pipe(Scope.provide(scope)));
