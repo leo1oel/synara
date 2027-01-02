@@ -1,3 +1,6 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+
 import type {
   CodexResetCreditOutcome,
   ServerCodexResetCredit,
@@ -8,6 +11,8 @@ import type {
 import { spawnProcess } from "@synara/shared/processRuntime";
 
 import { CodexJsonlFramer, CodexJsonlWriter } from "../codexAppServerTransport";
+import { resolveBaseCodexHomePath } from "../codexHomePaths";
+import { codexSystemProxyOverrides } from "../codexProcessEnv";
 import { signalOwnedChildProcess } from "../platform/processTreeController";
 import { providerUsageReadSignal } from "./http";
 import { asRecord, asString, isoFromUnixMillis, isoFromUnixSeconds } from "./parse";
@@ -20,6 +25,7 @@ export interface CodexResetCreditProbeInput {
   readonly binaryPath?: string | undefined;
   readonly env: NodeJS.ProcessEnv;
   readonly cwd: string;
+  readonly platform?: NodeJS.Platform;
 }
 
 function epochToIso(value: unknown): string | undefined {
@@ -97,8 +103,15 @@ async function withAppServer<T>(
   run: (request: Request) => Promise<T>,
   startupSignal?: AbortSignal,
 ): Promise<T> {
+  let proxy = codexSystemProxyOverrides(input.env, "", input.platform);
+  if (proxy.length > 0) {
+    const configPath = join(resolveBaseCodexHomePath(input.env), "config.toml");
+    const userConfig = await readFile(configPath, "utf8").catch(() => "");
+    proxy = codexSystemProxyOverrides(input.env, userConfig, input.platform);
+  }
   startupSignal?.throwIfAborted();
-  const child = spawnProcess(input.binaryPath?.trim() || "codex", ["app-server"], {
+  const proxyArgs = proxy.flatMap((override) => ["--config", override]);
+  const child = spawnProcess(input.binaryPath?.trim() || "codex", ["app-server", ...proxyArgs], {
     cwd: input.cwd,
     env: input.env,
     stdio: "pipe",

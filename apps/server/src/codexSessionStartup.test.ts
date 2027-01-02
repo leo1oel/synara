@@ -86,7 +86,8 @@ function createStartupHarness(
   vi.spyOn(internals, "assertSupportedCodexCliVersion").mockResolvedValue(undefined);
   vi.spyOn(internals, "buildSessionProcessEnv").mockResolvedValue({
     env: { CODEX_SQLITE_HOME: process.cwd() },
-  });
+    authTracking: { sourceConfigSnapshot: "" },
+  } as { env: NodeJS.ProcessEnv });
   const input = {
     threadId: ThreadId.makeUnsafe("thread-startup-failed"),
     cwd: process.cwd(),
