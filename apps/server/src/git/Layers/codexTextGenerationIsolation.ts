@@ -867,6 +867,10 @@ export function withCodexHttpsProvider(
 ): string {
   const parsed = parseToml(sourceConfig);
   if (!isRecord(parsed) || parsed.model_provider !== "openai") return sourceConfig;
+  // A table of the user's own for this provider may carry its address and sign-in.
+  if (isRecord(parsed.model_providers) && hasOwn(parsed.model_providers, "openai")) {
+    return sourceConfig;
+  }
   const baseUrl = nonEmptyString(parsed.openai_base_url);
   if (!baseUrl && childEnv.OPENAI_BASE_URL?.trim()) return sourceConfig;
   parsed.model_provider = "synara_https";
@@ -888,6 +892,8 @@ export function withCodexHttpsProvider(
 }
 
 export type CodexTextGenerationAuthSnapshot = {
+  /** Of the file this copy was made from. */
+  readonly fingerprint: string;
   /** When the copied access token stops working; an API key does not expire. */
   readonly expiresAtMs?: number;
   readonly effectiveAuthFilePath: string;
@@ -996,6 +1002,7 @@ export function prepareCodexTextGenerationAuthSnapshot(
     );
   }
   return {
+    fingerprint: createHash("sha256").update(content).digest("hex"),
     effectiveAuthFilePath,
     mode,
     ...(expiresAtMs === undefined ? {} : { expiresAtMs }),

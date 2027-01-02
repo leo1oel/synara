@@ -760,6 +760,12 @@ Right after launch, before the first provider check has finished, such a request
 seconds for it; if the check is still running then, a provider whose CLI (`codex`, `claude`) is not
 found counts as not ready, so a Claude-only setup proofreads on Claude rather than failing on Codex.
 
+Lattice synonym suggestions run on **Settings → Models → Synonyms model**. Automatic uses a small
+model of the proofreading model's provider when that provider has one available, and the
+proofreading choice otherwise. After a synonym request, Synara may keep a process ready for the
+next one for up to ten idle minutes: a Claude process that has not read any text, or one Codex
+app-server. A Codex request that was sent but got no result is not sent again; retry it yourself.
+
 By default, the description of a pull request Synara creates ends with a "Created with Synara"
 link. Turn this off with **Add Synara attribution** in Settings. Synara never adds it twice and
 never edits an existing pull request; commits and branch names are not changed.

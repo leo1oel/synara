@@ -5,7 +5,6 @@ export const CODEX_RESIDENT_IDLE_TIMEOUT: Duration.Input = "10 minutes";
 interface Entry<P> {
   readonly key: string;
   readonly process: P;
-  /** Owns the process; closing it kills the process. */
   readonly scope: Scope.Closeable;
   users: number;
   retired: boolean;
@@ -13,8 +12,8 @@ interface Entry<P> {
 }
 
 /**
- * Keeps at most one current process that serves many requests at once. A process that is replaced
- * or closed takes no new request and dies when its last one ends.
+ * Keeps at most one current process that serves many requests at once. A process that is replaced,
+ * closed or no longer usable takes no new request and dies when its last one ends.
  */
 export const makeResidentProcessSlot = Effect.fnUntraced(function* <P>(options: {
   readonly idleTimeout: Duration.Input;
@@ -65,8 +64,12 @@ export const makeResidentProcessSlot = Effect.fnUntraced(function* <P>(options: 
     lock.withPermit(
       Effect.gen(function* () {
         entry.users -= 1;
+        if (!entry.retired && !(yield* options.isUsable(entry.process))) yield* retire(entry);
         if (entry.users > 0) return;
-        if (entry.retired) return yield* Scope.close(entry.scope, Exit.void);
+        if (entry.retired) {
+          // `retire` already closed an idle one; closing a scope twice does nothing.
+          return yield* Scope.close(entry.scope, Exit.void);
+        }
         entry.expiry = yield* Effect.sleep(options.idleTimeout).pipe(
           Effect.andThen(
             lock.withPermit(
@@ -82,16 +85,27 @@ export const makeResidentProcessSlot = Effect.fnUntraced(function* <P>(options: 
       }),
     );
 
+  const prune = lock.withPermit(
+    Effect.gen(function* () {
+      if (current && !(yield* options.isUsable(current.process))) yield* retire(current);
+    }),
+  );
+
   /** Runs `run` on the process started for `key`, starting one when none fits. */
   const use = <A, E, R, E2, R2>(
     key: string,
     start: Effect.Effect<P, E, R>,
     run: (process: P) => Effect.Effect<A, E2, R2>,
   ) =>
-    Effect.acquireUseRelease(
-      acquire(key, start),
-      (entry) => run(entry.process),
-      (entry) => release(entry),
+    // Waiting for a start in progress stays cancellable; taking the process does not.
+    lock.withPermit(Effect.void).pipe(
+      Effect.andThen(
+        Effect.acquireUseRelease(
+          acquire(key, start),
+          (entry) => run(entry.process),
+          (entry) => release(entry),
+        ),
+      ),
     );
 
   const close = lock.withPermit(Effect.suspend(() => (current ? retire(current) : Effect.void)));
@@ -103,5 +117,5 @@ export const makeResidentProcessSlot = Effect.fnUntraced(function* <P>(options: 
     }),
   );
 
-  return { use, close };
+  return { use, close, prune };
 });

@@ -35,6 +35,7 @@ import {
   CodexTextGenerationConfigError,
   parseDroppableRejectedCodexConfigKey,
   prepareCodexTextGenerationAuthSnapshot,
+  withCodexHttpsProvider,
 } from "./codexTextGenerationIsolation.ts";
 
 const AGENTS_SETTINGS_CODEX_VERSION = "0.145.0";
@@ -1118,4 +1119,16 @@ it.layer(NodeServices.layer)("Codex text-generation isolation", (it) => {
       expect(existsSync(interruptedDirectory)).toBe(false);
     }),
   );
+});
+
+it("moves only the built-in OpenAI route to HTTPS", () => {
+  const builtIn = 'model_provider = "openai"\nopenai_base_url = "http://127.0.0.1:1/v1"\n';
+  const moved = parseToml(withCodexHttpsProvider(builtIn, {}, "0.180.0")) as any;
+  expect(moved.model_provider).toBe("synara_https");
+  expect(moved.model_providers.synara_https.base_url).toBe("http://127.0.0.1:1/v1");
+
+  const own = `${builtIn}[model_providers.openai]\nbase_url = "http://127.0.0.1:2/v1"\n`;
+  expect(withCodexHttpsProvider(own, {}, "0.180.0")).toBe(own);
+  const other = 'model_provider = "relay"\n';
+  expect(withCodexHttpsProvider(other, {}, "0.180.0")).toBe(other);
 });

@@ -4,7 +4,6 @@ export const CLAUDE_SPARE_IDLE_TIMEOUT: Duration.Input = "10 minutes";
 
 export interface SpareProcessLease<P> {
   readonly process: P;
-  /** Owns the process; closing it kills the process. */
   readonly scope: Scope.Closeable;
 }
 
@@ -35,7 +34,6 @@ export const makeSpareProcessSlot = Effect.fnUntraced(function* <P>(options: {
   const discard = (spare: SpareProcessLease<P> | null) =>
     spare ? Scope.close(spare.scope, Exit.void) : Effect.void;
 
-  /** Hands over the spare when it was started for `key` and is still running. */
   const take = (key: string) =>
     lock.withPermit(
       Effect.gen(function* () {
@@ -47,10 +45,7 @@ export const makeSpareProcessSlot = Effect.fnUntraced(function* <P>(options: {
       }),
     );
 
-  /**
-   * Starts a spare unless one is already held. `since` is the generation read
-   * before the request, so a close that happened meanwhile wins.
-   */
+  // `since` is the generation read before the request, so a close that happened meanwhile wins.
   const refill = <E, R>(key: string, since: number, start: Effect.Effect<P, E, R>) =>
     lock.withPermit(
       Effect.gen(function* () {
@@ -90,5 +85,8 @@ export const makeSpareProcessSlot = Effect.fnUntraced(function* <P>(options: {
     }),
   );
 
-  return { take, refill, close, generation: Effect.sync(() => generation) };
+  /** Waits, cancellably, for a start in progress. */
+  const ready = lock.withPermit(Effect.void);
+
+  return { take, refill, close, ready, generation: Effect.sync(() => generation) };
 });

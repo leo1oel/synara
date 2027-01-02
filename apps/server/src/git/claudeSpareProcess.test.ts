@@ -4,7 +4,6 @@ import { TestClock } from "effect/testing";
 
 import { CLAUDE_SPARE_IDLE_TIMEOUT, makeSpareProcessSlot } from "./claudeSpareProcess.ts";
 
-// What can happen to the slot, in any order.
 const EVENTS = [
   "request-a",
   "request-b",

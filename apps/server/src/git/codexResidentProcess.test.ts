@@ -4,7 +4,6 @@ import { TestClock } from "effect/testing";
 
 import { CODEX_RESIDENT_IDLE_TIMEOUT, makeResidentProcessSlot } from "./codexResidentProcess.ts";
 
-// What can happen to the slot, in any order.
 const EVENTS = [
   "request-a",
   "request-b",
@@ -12,6 +11,7 @@ const EVENTS = [
   "change",
   "wait-5-minutes",
   "process-dies",
+  "exit-noticed",
 ] as const;
 type Event = (typeof EVENTS)[number];
 
@@ -61,6 +61,7 @@ const runSequence = (events: ReadonlyArray<Event>) =>
           current !== null && current.process.key === key && !current.process.exited
             ? current.process
             : null;
+        const started = processes.length;
         const taken = yield* Deferred.make<FakeProcess>();
         const answer = yield* Deferred.make<void>();
         const fiber = yield* slot
@@ -69,8 +70,13 @@ const runSequence = (events: ReadonlyArray<Event>) =>
           )
           .pipe(Effect.forkChild);
         const process = yield* Deferred.await(taken);
-        if (reused) assert.strictEqual(process, reused, "a matching live process is reused");
-        else assert.strictEqual(processes.at(-1), process, "otherwise a new one is started");
+        if (reused) {
+          assert.strictEqual(process, reused, "a matching live process is reused");
+        } else {
+          assert.strictEqual(processes.length, started + 1, "otherwise a new one is started");
+          assert.strictEqual(processes.at(-1), process);
+        }
+        assert.isFalse(process.exited || process.closed, "a dead process takes no request");
         assert.strictEqual(process.key, key);
         running.push({ process, answer, fiber });
         current = { process, minutes: 0 };
@@ -79,12 +85,16 @@ const runSequence = (events: ReadonlyArray<Event>) =>
         if (oldest) {
           yield* Deferred.succeed(oldest.answer, undefined);
           yield* Fiber.join(oldest.fiber);
+          if (current?.process === oldest.process && oldest.process.exited) current = null;
         }
       } else if (event === "change") {
         yield* slot.close;
         current = null;
       } else if (event === "process-dies") {
         if (current) current.process.exited = true;
+      } else if (event === "exit-noticed") {
+        yield* slot.prune;
+        if (current?.process.exited) current = null;
       } else {
         yield* TestClock.adjust("5 minutes");
         if (current && !running.some((request) => request.process === current?.process)) {

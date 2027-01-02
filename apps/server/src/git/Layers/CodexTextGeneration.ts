@@ -34,6 +34,10 @@ import {
   makeEffectProcessCommand,
   spawnProviderProcess,
 } from "../../platform/effectProcessRuntime.ts";
+import { teardownEffectProcessTree } from "../../platform/supervisedProcessTeardown.ts";
+import { ProviderHealth } from "../../provider/Services/ProviderHealth.ts";
+import { ServerSettingsService } from "../../serverSettings.ts";
+import { watchProviderChanges } from "../providerChange.ts";
 import { compareCodexCliVersions, parseCodexCliVersion } from "../../provider/codexCliVersion.ts";
 import { withoutProviderCredentialEnvironment } from "../../providerChildEnvironment.ts";
 import { TextGenerationError } from "../Errors.ts";
@@ -100,6 +104,7 @@ import {
 import { CODEX_RESIDENT_IDLE_TIMEOUT, makeResidentProcessSlot } from "../codexResidentProcess.ts";
 
 const CODEX_VERSION_PROBE_TIMEOUT_MS = 5_000;
+const CODEX_LOGIN_CHANGED = "The Codex login changed while the request was starting. Try again.";
 const CODEX_CHATGPT_REFRESH_WINDOW_MS = 300_000;
 const CODEX_AUTH_EXPIRY_CLOCK_SAFETY_MS = 30_000;
 const MINIMUM_CODEX_TEXT_GENERATION_CLI_VERSION = "0.105.0";
@@ -479,6 +484,7 @@ const makeCodexTextGeneration = Effect.gen(function* () {
       readonly tempDirectoryPath: string;
       readonly modelCatalogPath: string;
       readonly authExpiresAtMs: number | undefined;
+      readonly authFingerprint: string;
     },
     TextGenerationError,
     FileSystem.FileSystem | Scope.Scope
@@ -563,6 +569,7 @@ const makeCodexTextGeneration = Effect.gen(function* () {
         tempDirectoryPath,
         modelCatalogPath,
         authExpiresAtMs: authSnapshot?.expiresAtMs,
+        authFingerprint: authSnapshot?.fingerprint ?? "missing",
       };
     });
   };
@@ -734,11 +741,40 @@ const makeCodexTextGeneration = Effect.gen(function* () {
       ),
   });
 
+  yield* watchProviderChanges({
+    provider: "codex",
+    settings: Option.getOrUndefined(yield* Effect.serviceOption(ServerSettingsService)),
+    health: Option.getOrUndefined(yield* Effect.serviceOption(ProviderHealth)),
+    onChange: resident.close,
+  });
+
+  const requireSameLogin = (
+    operation: TextGenerationOperation,
+    authSource: CodexPreparedAuthSource,
+    expected: string,
+  ) =>
+    Effect.try({
+      try: () => codexAuthSourceFingerprint(authSource),
+      catch: (cause) =>
+        new TextGenerationError({
+          operation,
+          detail: "Codex auth.json could not be checked safely.",
+          cause,
+        }),
+    }).pipe(
+      Effect.flatMap((current) =>
+        current === expected
+          ? Effect.void
+          : Effect.fail(new TextGenerationError({ operation, detail: CODEX_LOGIN_CHANGED })),
+      ),
+    );
+
   /** An app-server with its own home, which lives until the surrounding scope closes. */
   const startResidentCodex = (
     operation: TextGenerationOperation,
     launch: CodexLaunch,
     runOptions: CodexTextGenerationRunOptions,
+    authFingerprint: string,
   ) =>
     Effect.gen(function* () {
       const home = yield* prepareIsolatedCodexHome(
@@ -747,6 +783,9 @@ const makeCodexTextGeneration = Effect.gen(function* () {
         launch.selectedModel,
         runOptions,
       );
+      if (home.authFingerprint !== authFingerprint) {
+        return yield* new TextGenerationError({ operation, detail: CODEX_LOGIN_CHANGED });
+      }
       const env = yield* buildChildEnv(operation, launch, home.homePath, home.tempDirectoryPath);
       const codexVersion = yield* verifyCodexTextGenerationVersion(
         operation,
@@ -773,6 +812,8 @@ const makeCodexTextGeneration = Effect.gen(function* () {
             env,
             rejectedCliConfigKeysByCli.get(`${launch.codexBinaryPath}\u0000${codexVersion}`),
           ),
+          "--config",
+          "thread_unload_delay_secs=0",
         ],
         {
           cwd: home.workDirectoryPath,
@@ -783,21 +824,28 @@ const makeCodexTextGeneration = Effect.gen(function* () {
         },
       );
       yield* Effect.addFinalizer(() =>
-        terminateCodexChild(child, timing.killGraceMs, operation).pipe(Effect.ignore),
+        Effect.tryPromise(() => teardownEffectProcessTree(child)).pipe(
+          Effect.catchCause(() =>
+            Effect.logWarning("resident codex process exit could not be confirmed"),
+          ),
+        ),
       );
       const client = yield* makeCodexAppServerTextClient({
         child,
         stdin,
         cwd: home.workDirectoryPath,
+        onExit: resident.prune.pipe(Effect.forkIn(residentScope), Effect.asVoid),
       });
+      // Codex holds the login in memory from here on, so no copy stays on disk for a crash to leave.
+      yield* fileSystem.remove(path.join(home.homePath, "auth.json"), { force: true });
       return { client, authExpiresAtMs: home.authExpiresAtMs };
     }).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
-      Effect.mapError(
-        (error) =>
-          new CodexResidentUnavailableError({
-            detail: error instanceof Error ? error.message : String(error),
-          }),
+      Effect.mapError((error) =>
+        Schema.is(CodexResidentUnavailableError)(error) ||
+        (Schema.is(TextGenerationError)(error) && error.detail === CODEX_LOGIN_CHANGED)
+          ? error
+          : new CodexResidentUnavailableError({ detail: "The Codex app-server did not start." }),
       ),
     );
 
@@ -830,14 +878,31 @@ const makeCodexTextGeneration = Effect.gen(function* () {
       return yield* resident
         .use(
           key,
-          startResidentCodex(input.operation, launch, {
-            reasoningEffort: effort,
-            ...(fastTier ? { serviceTier: fastTier } : {}),
-          }),
+          startResidentCodex(
+            input.operation,
+            launch,
+            { reasoningEffort: effort, ...(fastTier ? { serviceTier: fastTier } : {}) },
+            auth,
+          ),
           (process) =>
-            process.client.ask({ prompt: input.prompt, model, effort, serviceTier: fastTier }),
+            requireSameLogin(input.operation, launch.authSource, auth).pipe(
+              Effect.andThen(
+                process.client.ask({
+                  prompt: input.prompt,
+                  model,
+                  effort,
+                  serviceTier: fastTier,
+                }),
+              ),
+            ),
         )
         .pipe(
+          // A one-shot run must not carry the sentence to a different login.
+          Effect.tapError((error) =>
+            error._tag === "CodexResidentUnavailableError"
+              ? requireSameLogin(input.operation, launch.authSource, auth)
+              : Effect.void,
+          ),
           Effect.catchTag("CodexResidentTurnError", (error) =>
             Effect.fail(
               new TextGenerationError({
@@ -851,15 +916,11 @@ const makeCodexTextGeneration = Effect.gen(function* () {
           Effect.timeoutOrElse({
             duration: timing.requestTimeoutMs,
             onTimeout: () =>
-              resident.close.pipe(
-                Effect.andThen(
-                  Effect.fail(
-                    new TextGenerationError({
-                      operation: input.operation,
-                      detail: "Codex CLI request timed out.",
-                    }),
-                  ),
-                ),
+              Effect.fail(
+                new TextGenerationError({
+                  operation: input.operation,
+                  detail: "Codex CLI request timed out.",
+                }),
               ),
           }),
         );

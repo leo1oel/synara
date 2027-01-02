@@ -214,7 +214,7 @@ export const ServerSettings = Schema.Struct({
   proofreadModelSelection: Schema.NullOr(ModelSelection).pipe(
     Schema.withDecodingDefault(() => null),
   ),
-  // Lattice synonyms. Null is Automatic: a small model from the proofreading model's provider.
+  // Lattice synonyms. Null is Automatic: the proofreading provider's small model, else its choice.
   synonymsModelSelection: Schema.NullOr(ModelSelection).pipe(
     Schema.withDecodingDefault(() => null),
   ),

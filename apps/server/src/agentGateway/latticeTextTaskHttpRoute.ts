@@ -50,8 +50,8 @@ import { authenticateLatticeRelayRequest } from "./latticeRelayAuthentication.ts
  * auxiliary text-generation path, which starts every provider with no tools,
  * no MCP servers, no settings sources and an isolated or ask-only workspace,
  * so it cannot edit files or raise an approval whatever the prompt asks. That
- * is also why a text task never creates a thread: there is nothing to approve
- * or review, and proofreading must not fill the task list.
+ * is also why a text task never adds a thread to Synara's task list: there is
+ * nothing to approve or review.
  *
  * The task runs on Settings -> Models -> Proofreading model, which inherits the
  * Git writing model until the writer picks one, and every answer names that
@@ -60,8 +60,13 @@ import { authenticateLatticeRelayRequest } from "./latticeRelayAuthentication.ts
  * only Claude), the first ready provider proofreads instead and the answer says
  * so; with nothing ready the start fails with what to connect and where.
  *
- * `purpose: "synonyms"` runs on the Synonyms model instead, which left on
- * Automatic is a small model of the provider proofreading would have used.
+ * `purpose: "synonyms"` runs on the Synonyms model instead. Left on Automatic it
+ * is a small model of the provider proofreading would have used, or that
+ * provider's proofreading choice when it has no small model to offer. Its
+ * process may be kept for the next request: Claude's spare has read nothing,
+ * and Codex's app-server gives each request a temporary, unsaved thread and
+ * holds the login in memory until it closes, so cancelling ends the request's
+ * turn rather than the process.
  */
 export const LATTICE_TEXT_TASK_PATH = "/api/lattice/text-task";
 const MAX_BODY_BYTES = 1024 * 1024;

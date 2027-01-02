@@ -51,6 +51,8 @@ import {
 } from "../textGenerationShared.ts";
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
+import { claudeAccountFingerprint } from "../claudeAccountFingerprint.ts";
+import { watchProviderChanges } from "../providerChange.ts";
 import { CLAUDE_SPARE_IDLE_TIMEOUT, makeSpareProcessSlot } from "../claudeSpareProcess.ts";
 import { spawnProviderProcess } from "../../platform/effectProcessRuntime.ts";
 import { forceTeardownEffectProcessTree } from "../../platform/supervisedProcessTeardown.ts";
@@ -71,6 +73,7 @@ const CLAUDE_PLAIN_TEXT_SYSTEM_PROMPT =
   "You are a concise text assistant. Follow the user prompt and return only the answer.";
 
 // How long a process that already answered may take to exit on its own.
+const CLAUDE_SPARE_START_TIMEOUT = "30 seconds";
 const CLAUDE_EXIT_GRACE = "10 seconds";
 
 const CLAUDE_AUXILIARY_SESSION_NAME = "Synara text generation";
@@ -227,48 +230,12 @@ const makeClaudeTextGeneration = Effect.gen(function* () {
     isAlive: (child) => child.isRunning.pipe(Effect.orElseSucceed(() => false)),
   });
 
-  const claudeAccounts = (statuses: ReadonlyArray<ServerProviderStatus>) =>
-    JSON.stringify(
-      statuses
-        .filter((status) => status.provider === "claudeAgent")
-        .map((status) => [
-          status.instanceId,
-          status.accountEmail,
-          status.authType,
-          status.authStatus,
-        ]),
-    );
-  const spareSettings = (settings: ServerSettings) =>
-    JSON.stringify([
-      settings.providers,
-      settings.providerInstances,
-      settings.synonymsModelSelection,
-      settings.proofreadModelSelection,
-      settings.textGenerationModelSelection,
-    ]);
-  const settingsService = Option.getOrUndefined(yield* Effect.serviceOption(ServerSettingsService));
-  let spareStartedFor: { settings: string | undefined; accounts: string | undefined } | undefined;
-  if (settingsService) {
-    const changes = yield* settingsService.subscribeChanges;
-    yield* changes.pipe(
-      Stream.runForEach((settings) =>
-        spareStartedFor && spareStartedFor.settings !== spareSettings(settings)
-          ? spare.close
-          : Effect.void,
-      ),
-      Effect.forkIn(serviceScope),
-    );
-  }
-  if (providerHealth?.streamChanges) {
-    yield* providerHealth.streamChanges.pipe(
-      Stream.runForEach((statuses) =>
-        spareStartedFor && spareStartedFor.accounts !== claudeAccounts(statuses)
-          ? spare.close
-          : Effect.void,
-      ),
-      Effect.forkIn(serviceScope),
-    );
-  }
+  yield* watchProviderChanges({
+    provider: "claudeAgent",
+    settings: Option.getOrUndefined(yield* Effect.serviceOption(ServerSettingsService)),
+    health: providerHealth,
+    onChange: spare.close,
+  });
 
   /** Starts a Claude process that lives until the surrounding scope closes. */
   const startClaudeProcess = (
@@ -361,6 +328,7 @@ const makeClaudeTextGeneration = Effect.gen(function* () {
     child: ChildProcessSpawner.ChildProcessHandle,
     processScope: Scope.Scope,
     input: string | undefined,
+    answerEarly: boolean,
   ) =>
     Effect.gen(function* () {
       const answered = yield* Deferred.make<string>();
@@ -370,7 +338,9 @@ const makeClaudeTextGeneration = Effect.gen(function* () {
         Stream.runForEach((chunk) => {
           seen += chunk;
           const result = findClaudeResult(seen);
-          return result && isClaudeSuccess(result) ? Deferred.succeed(answered, seen) : Effect.void;
+          return answerEarly && result && isClaudeSuccess(result)
+            ? Deferred.succeed(answered, seen)
+            : Effect.void;
         }),
         Effect.mapError(
           (cause) =>
@@ -448,15 +418,15 @@ const makeClaudeTextGeneration = Effect.gen(function* () {
     spareKey?: string,
   ) => {
     const plainText = launch.jsonSchema === undefined;
-    return Effect.acquireUseRelease(
+    // Other callers judge the run by its exit code, as they always have.
+    const answerEarly = operation === "generateTextTask";
+    const attempt = Effect.acquireUseRelease(
       Effect.gen(function* () {
         const waiting = spareKey === undefined ? null : yield* spare.take(spareKey);
         if (waiting) return waiting;
         const scope = yield* Scope.fork(serviceScope);
-        const process = yield* startClaudeProcess(
-          operation,
-          launch,
-          plainText ? undefined : prompt,
+        const process = yield* Effect.interruptible(
+          startClaudeProcess(operation, launch, plainText ? undefined : prompt),
         ).pipe(
           Scope.provide(scope),
           Effect.onError(() => Scope.close(scope, Exit.void)),
@@ -473,6 +443,7 @@ const makeClaudeTextGeneration = Effect.gen(function* () {
             plainText
               ? `${JSON.stringify({ type: "user", message: { role: "user", content: prompt } })}\n`
               : undefined,
+            answerEarly,
           ),
           child,
         ),
@@ -480,7 +451,8 @@ const makeClaudeTextGeneration = Effect.gen(function* () {
         Exit.isSuccess(exit) && exit.value.exitCode === 0
           ? reapClaudeProcess(child, scope)
           : Scope.close(scope, Exit.void),
-    ).pipe(
+    );
+    return (spareKey === undefined ? attempt : Effect.andThen(spare.ready, attempt)).pipe(
       Effect.flatMap(({ stdout, stderr, exitCode }) => {
         const result = findClaudeResult(stdout);
         if (exitCode === 0 && (!plainText || (result && isClaudeSuccess(result)))) {
@@ -608,29 +580,33 @@ const makeClaudeTextGeneration = Effect.gen(function* () {
         providerOptions: input.providerOptions,
         jsonSchema: undefined,
       });
-      const accounts = providerHealth
-        ? claudeAccounts(yield* providerHealth.getStatuses)
-        : undefined;
-      const settings = settingsService
-        ? yield* settingsService.getSettings.pipe(
-            Effect.map(spareSettings),
-            Effect.orElseSucceed(() => undefined),
-          )
-        : undefined;
-      const key = JSON.stringify([
-        launch.binaryPath,
-        launch.model,
-        launch.effort,
-        launch.instanceId,
-        Object.entries(launch.env).toSorted(([a], [b]) => a.localeCompare(b)),
-        accounts,
-      ]);
+      const login = Effect.promise(() => claudeAccountFingerprint(launch.env));
+      const account = yield* login;
+      // With no way to tell whose login a waiting process holds, none is kept.
+      const key =
+        account === undefined
+          ? undefined
+          : JSON.stringify([
+              launch.binaryPath,
+              launch.model,
+              launch.effort,
+              launch.instanceId,
+              Object.entries(launch.env).toSorted(([a], [b]) => a.localeCompare(b)),
+              account,
+            ]);
       const since = yield* spare.generation;
       const stdout = yield* runClaude(operation, launch, input.prompt, key);
-      spareStartedFor = { settings, accounts };
-      yield* spare
-        .refill(key, since, startClaudeProcess(operation, launch, undefined))
-        .pipe(Effect.ignore, Effect.forkIn(serviceScope));
+      if (key !== undefined) {
+        const start = startClaudeProcess(operation, launch, undefined).pipe(
+          Effect.tap(() =>
+            login.pipe(
+              Effect.flatMap((now) => (now === account ? Effect.void : Effect.fail("changed"))),
+            ),
+          ),
+          Effect.timeout(CLAUDE_SPARE_START_TIMEOUT),
+        );
+        yield* spare.refill(key, since, start).pipe(Effect.ignore, Effect.forkIn(serviceScope));
+      }
       return findClaudeResult(stdout)?.result ?? "";
     }).pipe((effect) => withClaudeTimeout("generateTextTask", effect));
 

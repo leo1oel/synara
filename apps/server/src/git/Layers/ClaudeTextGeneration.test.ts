@@ -2,10 +2,20 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, it, assert } from "@effect/vitest";
 import { Effect, Fiber, FileSystem, Layer, Sink, Stream } from "effect";
 import { ChildProcessSpawner } from "effect/unstable/process";
+import { TestClock } from "effect/testing";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, vi } from "vitest";
 
@@ -818,6 +828,14 @@ describe("Claude text generation identity", () => {
         }),
       );
     });
+    const configDir = mkdtempSync(path.join(tmpdir(), "claude-spare-profile-"));
+    const signIn = (account: string) =>
+      writeFileSync(
+        path.join(configDir, ".claude.json"),
+        JSON.stringify({ oauthAccount: { accountUuid: account } }),
+      );
+    signIn("a");
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
     return Effect.gen(function* () {
       const textGeneration = yield* ClaudeTextGeneration;
       const ask = (prompt: string) =>
@@ -838,16 +856,101 @@ describe("Claude text generation identity", () => {
       assert.notInclude(launches[1]!.inputs.join(""), "first");
       assert.lengthOf(launches[0]!.inputs, 1);
       assert.notInclude(launches[0]!.args, "--json-schema");
+
+      // A process waiting under the old login must read nothing.
+      signIn("b");
+      yield* ask("third");
+      yield* spawned(5);
+      assert.deepEqual(launches[2]!.inputs, []);
+      assert.include(launches[3]!.inputs.join(""), "third");
+    })
+      .pipe(Effect.ensuring(Effect.sync(() => rmSync(configDir, { recursive: true, force: true }))))
+      .pipe(
+        Effect.provide(ClaudeTextGenerationServiceLive),
+        Effect.provide(
+          Layer.mergeAll(
+            ServerSettingsService.layerTest({ lowerProviderProcessPriority: false }),
+            Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          ),
+        ),
+        Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "claude-spare-test-" })),
+        Effect.provide(NodeServices.layer),
+      );
+  });
+
+  it.effect("cancels a process start that hangs, and gives up on a hung spare", () => {
+    const configDir = mkdtempSync(path.join(tmpdir(), "claude-hung-profile-"));
+    writeFileSync(
+      path.join(configDir, ".claude.json"),
+      JSON.stringify({ oauthAccount: { accountUuid: "a" } }),
+    );
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    const result = `${JSON.stringify({ type: "result", subtype: "success", result: "show" })}\n`;
+    let launches = 0;
+    const spawner = ChildProcessSpawner.make(() => {
+      launches += 1;
+      // The first request's own process and the spare after the second request never start.
+      return launches === 1 || launches === 3
+        ? Effect.never
+        : Effect.succeed(mockHandle({ stdout: result, stderr: "", code: 0 }));
+    });
+    return Effect.gen(function* () {
+      const textGeneration = yield* ClaudeTextGeneration;
+      const ask = textGeneration.generateTextTask({
+        cwd: "/paper",
+        prompt: "word",
+        purpose: "synonyms",
+        modelSelection: { provider: "claudeAgent", model: "claude-haiku-5-5" },
+      });
+      const spawned = (count: number) =>
+        Effect.promise(() => vi.waitFor(() => assert.strictEqual(launches, count)));
+      const hung = yield* ask.pipe(Effect.forkChild);
+      yield* spawned(1);
+      yield* Fiber.interrupt(hung);
+
+      yield* ask;
+      yield* spawned(3);
+      const next = yield* ask.pipe(Effect.forkChild);
+      yield* Effect.forEach(Array.from({ length: 200 }), () => Effect.yieldNow, { discard: true });
+      yield* TestClock.adjust("30 seconds");
+      assert.deepEqual(yield* Fiber.join(next), { text: "show" });
+    })
+      .pipe(Effect.ensuring(Effect.sync(() => rmSync(configDir, { recursive: true, force: true }))))
+      .pipe(
+        Effect.provide(ClaudeTextGenerationServiceLive),
+        Effect.provide(
+          Layer.mergeAll(
+            ServerSettingsService.layerTest({ lowerProviderProcessPriority: false }),
+            Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          ),
+        ),
+        Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "claude-hung-test-" })),
+        Effect.provide(NodeServices.layer),
+      );
+  });
+
+  it.effect("still fails Git writing when Claude exits badly after a good result", () =>
+    Effect.gen(function* () {
+      const textGeneration = yield* ClaudeTextGeneration;
+      const exit = yield* textGeneration
+        .generateThreadTitle({
+          cwd: "/paper",
+          message: "word",
+          modelSelection: { provider: "claudeAgent", model: "claude-haiku-5-5" },
+        })
+        .pipe(Effect.exit);
+      assert.strictEqual(exit._tag, "Failure");
     }).pipe(
       Effect.provide(ClaudeTextGenerationServiceLive),
       Effect.provide(
-        Layer.mergeAll(
-          ServerSettingsService.layerTest({ lowerProviderProcessPriority: false }),
-          Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        ),
+        mockSpawnerLayer(() => ({
+          stdout: '{"type":"result","subtype":"success","structured_output":{"title":"Title"}}\n',
+          stderr: "",
+          code: 1,
+        })),
       ),
-      Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "claude-spare-test-" })),
+      Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "claude-exit-test-" })),
       Effect.provide(NodeServices.layer),
-    );
-  });
+    ),
+  );
 });

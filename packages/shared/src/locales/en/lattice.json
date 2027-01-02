@@ -818,7 +818,7 @@
   "updatesAvailable_other": "{{outdatedProviderCount}} updates available",
   "usageRequestFailed": "{{provider}} usage request failed ({{status}}).",
   "use1ResetNow": "Use 1 reset now?",
-  "usedByLatticeToSuggestSynonyms": "Used by Lattice to suggest synonyms, without tools or file access. Automatic picks a small model from the proofreading model's provider.",
+  "usedByLatticeToSuggestSynonyms": "Used by Lattice to suggest synonyms, without tools or file access. Automatic uses a small model from the proofreading model's provider when one is available, and the proofreading choice otherwise.",
   "useLettersNumbersPeriodsHyphensOrUnderscores": "Use letters, numbers, periods, hyphens, or underscores.",
   "used1Tool": "used 1 tool",
   "usedByLatticeToProofreadASelection": "Used by Lattice to proofread a selection, without tools or file access. Follows the Git writing model until you choose one.",

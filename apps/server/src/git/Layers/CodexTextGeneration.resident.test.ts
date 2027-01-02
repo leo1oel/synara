@@ -4,10 +4,12 @@ import { Effect, FileSystem, Layer, Path } from "effect";
 import { afterEach, expect, vi } from "vitest";
 
 import { ServerConfig } from "../../config.ts";
+import { ServerSettingsService } from "../../serverSettings.ts";
 import { TextGeneration } from "../Services/TextGeneration.ts";
 import { CodexTextGenerationLive } from "./CodexTextGeneration.ts";
 
 const TestLayer = CodexTextGenerationLive.pipe(
+  Layer.provideMerge(ServerSettingsService.layerTest()),
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "synara-codex-resident-" })),
   Layer.provideMerge(NodeServices.layer),
 );
@@ -28,11 +30,15 @@ if (args[0] === "--version") {
   log("app-server " + process.pid);
   const say = (message) => process.stdout.write(JSON.stringify(message) + "\\n");
   let threads = 0;
+  let turns = 0;
+  let held;
   require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
     const { id, method, params } = JSON.parse(line);
     if (id === undefined) return;
     if (method === "thread/start") {
+      if (MODE === "refusing") return say({ id, error: { code: -32600, message: "no" } });
       const threadId = "t" + ++threads;
+      if (fs.existsSync(require("node:path").join(process.env.CODEX_HOME, "auth.json"))) log("auth-on-disk");
       say({ id, result: { thread: { id: threadId } } });
     } else if (method === "turn/start") {
       const text = params.input[0].text;
@@ -40,10 +46,20 @@ if (args[0] === "--version") {
       if (text.includes("DIE")) process.exit(1);
       const threadId = params.threadId;
       const word = text.match(/WORD-[a-z]+/)[0];
-      setTimeout(() => {
+      const answer = () => {
         say({ method: "item/completed", params: { threadId, item: { type: "agentMessage", text: threadId + " " + word } } });
         say({ method: "turn/completed", params: { threadId, turn: { status: "completed" } } });
-      }, text.includes("WORD-slow") ? 200 : 0);
+      };
+      turns += 1;
+      // Held until another turn arrives, so one request after another could never finish.
+      if (text.includes("WORD-slow") && turns === 1) held = answer;
+      else {
+        answer();
+        held?.();
+        held = undefined;
+      }
+    } else if (method === "thread/loaded/list") {
+      say({ id, result: { data: [] } });
     } else {
       say({ id, result: {} });
     }
@@ -52,7 +68,7 @@ if (args[0] === "--version") {
 `;
 
 const withFakeCodex = <A, E, R>(
-  mode: "serving" | "broken",
+  mode: "serving" | "broken" | "refusing",
   body: (readLog: Effect.Effect<ReadonlyArray<string>>) => Effect.Effect<A, E, R>,
 ) =>
   Effect.gen(function* () {
@@ -73,6 +89,8 @@ const withFakeCodex = <A, E, R>(
     vi.stubEnv("PATH", `${root}:${process.env.PATH ?? ""}`);
     vi.stubEnv("SYNARA_HOME", root);
     vi.stubEnv("CODEX_HOME", path.join(root, "home"));
+    yield* fs.makeDirectory(path.join(root, "home"));
+    yield* fs.writeFileString(path.join(root, "home", "auth.json"), auth("a"));
     return yield* body(
       fs.readFileString(logPath).pipe(
         Effect.map((log) => log.split("\n").filter(Boolean)),
@@ -93,6 +111,14 @@ const synonyms = (word: string) =>
     return text;
   });
 
+const auth = (account: string) => JSON.stringify({ OPENAI_API_KEY: `fixture-${account}` });
+
+const startedPids = (log: ReadonlyArray<string>) =>
+  log.filter((line) => line.startsWith("app-server ")).map((line) => Number(line.split(" ")[1]));
+
+const ended = (pid: number) =>
+  Effect.promise(() => vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow()));
+
 afterEach(() => {
   vi.unstubAllEnvs();
 });
@@ -112,24 +138,55 @@ it.layer(TestLayer, { excludeTestServices: true })("resident Codex synonyms", (i
           expect(new Set(answers.map((answer) => answer.split(" ")[0])).size).toBe(2);
           expect(yield* readLog).toHaveLength(1);
 
-          // The process dies mid-request: the answer comes from a one-shot run.
-          expect(yield* synonyms("WORD-x DIE")).toBe("once");
+          // The process dies holding the sentence: the writer is told, nothing is sent twice.
+          const lost = yield* synonyms("WORD-x DIE").pipe(Effect.flip);
+          expect(lost.message).toContain("Try again.");
           expect(yield* synonyms("WORD-after")).toContain("WORD-after");
           const log = yield* readLog;
           expect(log.filter((line) => line.startsWith("app-server"))).toHaveLength(2);
-          expect(log.filter((line) => line === "exec")).toHaveLength(1);
+          expect(log).not.toContain("exec");
         }),
       ),
   );
 
   it.effect.skipIf(process.platform === "win32")(
-    "runs once per request when the app-server cannot start",
+    "replaces the process when the login or the settings change, keeping no login file",
     () =>
-      withFakeCodex("broken", (readLog) =>
+      withFakeCodex("serving", (readLog) =>
         Effect.gen(function* () {
-          expect(yield* synonyms("WORD-a")).toBe("once");
-          expect(yield* readLog).toEqual(["exec"]);
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const settings = yield* ServerSettingsService;
+          yield* synonyms("WORD-a");
+          yield* fs.writeFileString(path.join(process.env.CODEX_HOME!, "auth.json"), auth("b"));
+          yield* synonyms("WORD-b");
+          const [first, second] = startedPids(yield* readLog);
+          expect(second).toBeDefined();
+          yield* ended(first!);
+
+          yield* settings.updateSettings({
+            synonymsModelSelection: { provider: "codex", model: "gpt-6-luna" },
+          });
+          yield* ended(second!);
+          yield* synonyms("WORD-c");
+          const log = yield* readLog;
+          expect(startedPids(log)).toHaveLength(3);
+          expect(log).not.toContain("auth-on-disk");
         }),
       ),
   );
+
+  for (const [mode, why] of [
+    ["broken", "the app-server cannot start"],
+    ["refusing", "the app-server opens no thread"],
+  ] as const) {
+    it.effect.skipIf(process.platform === "win32")(`runs once per request when ${why}`, () =>
+      withFakeCodex(mode, (readLog) =>
+        Effect.gen(function* () {
+          expect(yield* synonyms("WORD-a")).toBe("once");
+          expect((yield* readLog).filter((line) => line === "exec")).toHaveLength(1);
+        }),
+      ),
+    );
+  }
 });
