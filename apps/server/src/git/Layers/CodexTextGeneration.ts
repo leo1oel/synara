@@ -729,6 +729,7 @@ const makeCodexTextGeneration = Effect.gen(function* () {
                 ...buildCodexTextGenerationCliConfigArgs(
                   isolatedCodexHome.modelCatalogPath,
                   codexVersion,
+                  env,
                   rejectedKeys,
                 ),
                 "--config",
