@@ -1,3 +1,7 @@
+import { createHash } from "node:crypto";
+import { lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import nodePath from "node:path";
+
 import {
   Deferred,
   Effect,
@@ -36,6 +40,7 @@ import {
 } from "../../platform/effectProcessRuntime.ts";
 import { teardownEffectProcessTree } from "../../platform/supervisedProcessTeardown.ts";
 import { ProviderHealth } from "../../provider/Services/ProviderHealth.ts";
+import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { watchProviderChanges } from "../providerChange.ts";
 import { compareCodexCliVersions, parseCodexCliVersion } from "../../provider/codexCliVersion.ts";
@@ -104,7 +109,21 @@ import {
 import { CODEX_RESIDENT_IDLE_TIMEOUT, makeResidentProcessSlot } from "../codexResidentProcess.ts";
 
 const CODEX_VERSION_PROBE_TIMEOUT_MS = 5_000;
-const CODEX_TEXT_HOME_PREFIX = "synara-codex-text-home-";
+/** Where this data home's isolated Codex homes live, apart from other app flavors'. */
+export const codexTextHomesDirectory = (tempDirectory: string, stateDir: string) =>
+  nodePath.join(
+    tempDirectory,
+    `synara-codex-text-homes-${createHash("sha256").update(stateDir).digest("hex").slice(0, 12)}`,
+  );
+/** A real directory only this user can reach; anything else in its place is refused. */
+const ensurePrivateDirectory = (directory: string) => {
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const stats = lstatSync(directory);
+  const ownedByUs = process.getuid === undefined || stats.uid === process.getuid();
+  if (!stats.isDirectory() || !ownedByUs || (process.getuid && (stats.mode & 0o077) !== 0)) {
+    throw new Error("The private Codex text directory is not private.");
+  }
+};
 const isProcessAlive = (pid: number) => {
   try {
     process.kill(pid, 0);
@@ -283,6 +302,7 @@ const makeCodexTextGeneration = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const serverConfig = yield* ServerConfig;
 
   const readStreamAsString = <E>(
     operation: string,
@@ -499,19 +519,26 @@ const makeCodexTextGeneration = Effect.gen(function* () {
     FileSystem.FileSystem | Scope.Scope
   > => {
     return Effect.gen(function* () {
-      const homePath = yield* acquireSecureTempDirectory({
-        directory: tempDir(),
-        prefix: `${CODEX_TEXT_HOME_PREFIX}${process.pid}-`,
-      }).pipe(
-        Effect.mapError(
-          (cause) =>
-            new TextGenerationError({
-              operation,
-              detail: "Failed to create a private isolated Codex home.",
-              cause,
-            }),
-        ),
-      );
+      const homesDirectory = codexTextHomesDirectory(tempDir(), serverConfig.stateDir);
+      const homePath = yield* Effect.try({
+        try: () => ensurePrivateDirectory(homesDirectory),
+        catch: (cause) => cause,
+      })
+        .pipe(
+          Effect.andThen(
+            acquireSecureTempDirectory({ directory: homesDirectory, prefix: `${process.pid}-` }),
+          ),
+        )
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new TextGenerationError({
+                operation,
+                detail: "Failed to create a private isolated Codex home.",
+                cause,
+              }),
+          ),
+        );
 
       const modelCatalogPath = path.join(homePath, "models.json");
       yield* writePrivateFileString(
@@ -751,22 +778,15 @@ const makeCodexTextGeneration = Effect.gen(function* () {
   });
 
   // A killed server runs no cleanup, so the next one removes the login copies its predecessors left.
-  yield* fileSystem.readDirectory(tempDir()).pipe(
-    Effect.flatMap((names) =>
-      Effect.forEach(
-        names.filter((name) => {
-          const owner = name.startsWith(CODEX_TEXT_HOME_PREFIX)
-            ? /^(\d+)-/.exec(name.slice(CODEX_TEXT_HOME_PREFIX.length))?.[1]
-            : undefined;
-          return owner !== undefined && !isProcessAlive(Number(owner));
-        }),
-        (name) =>
-          fileSystem.remove(path.join(tempDir(), name), { recursive: true }).pipe(Effect.ignore),
-        { discard: true },
-      ),
-    ),
-    Effect.ignore,
-  );
+  yield* Effect.sync(() => {
+    const homes = codexTextHomesDirectory(tempDir(), serverConfig.stateDir);
+    ensurePrivateDirectory(homes);
+    for (const entry of readdirSync(homes, { withFileTypes: true })) {
+      const owner = /^(\d+)-/.exec(entry.name)?.[1];
+      if (!owner || !entry.isDirectory() || isProcessAlive(Number(owner))) continue;
+      rmSync(nodePath.join(homes, entry.name), { recursive: true, force: true });
+    }
+  }).pipe(Effect.ignoreCause);
 
   yield* watchProviderChanges({
     provider: "codex",
@@ -850,12 +870,14 @@ const makeCodexTextGeneration = Effect.gen(function* () {
           stdin: { stream: Stream.fromQueue(stdin) },
         },
       );
-      const unconfirmed = Effect.logWarning("resident codex process exit could not be confirmed");
+      const unconfirmed = Effect.logWarning(
+        "resident codex process exit could not be confirmed",
+      ).pipe(Effect.as(false));
       // A root that exited first took with it the only proof of which processes were its own.
       const terminate = yield* Effect.cached(
         Effect.tryPromise(() => teardownEffectProcessTree(child)).pipe(
           Effect.flatMap((result) =>
-            result.capturedBeforeRootExit === false ? unconfirmed : Effect.void,
+            result.capturedBeforeRootExit === false ? unconfirmed : Effect.succeed(true),
           ),
           Effect.catchCause(() => unconfirmed),
         ),
@@ -1095,6 +1117,10 @@ const makeCodexTextGeneration = Effect.gen(function* () {
                 outputPath,
                 "-",
               ];
+              // The snapshot was taken before the version probe and any refused attempt.
+              if (authFingerprint !== undefined) {
+                yield* requireSameLogin(operation, launch.authSource, authFingerprint);
+              }
               const child = yield* spawnProviderProcess(commandSpawner, codexBinaryPath, args, {
                 cwd: isolatedCodexHome.workDirectoryPath,
                 detached: true,

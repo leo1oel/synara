@@ -6,7 +6,7 @@ import { afterEach, expect, vi } from "vitest";
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { TextGeneration } from "../Services/TextGeneration.ts";
-import { CodexTextGenerationLive } from "./CodexTextGeneration.ts";
+import { CodexTextGenerationLive, codexTextHomesDirectory } from "./CodexTextGeneration.ts";
 
 const TestLayer = CodexTextGenerationLive.pipe(
   Layer.provideMerge(ServerSettingsService.layerTest()),
@@ -20,6 +20,10 @@ const fs = require("node:fs");
 const args = process.argv.slice(2);
 const log = (line) => fs.appendFileSync(process.env.LOG_PATH || LOG, line + "\\n");
 if (args[0] === "--version") {
+  if (MODE === "refusing-late" && fs.existsSync(LOG + ".refused")) {
+    fs.writeFileSync(require("node:path").join(HOME, "auth.json"), '{"OPENAI_API_KEY":"fixture-b"}');
+    log("switched");
+  }
   console.log("codex-cli 0.180.0");
 } else if (args[0] === "exec") {
   log("exec");
@@ -40,6 +44,7 @@ if (args[0] === "--version") {
         fs.writeFileSync(require("node:path").join(HOME, "auth.json"), '{"OPENAI_API_KEY":"fixture-b"}');
         log("switched");
       }
+      if (MODE === "refusing-late") fs.writeFileSync(LOG + ".refused", "");
       if (MODE.startsWith("refusing")) return say({ id, error: { code: -32600, message: "no" } });
       const threadId = "t" + ++threads;
       if (fs.existsSync(require("node:path").join(process.env.CODEX_HOME, "auth.json"))) log("auth-on-disk");
@@ -73,7 +78,14 @@ if (args[0] === "--version") {
 `;
 
 const withFakeCodex = <A, E, R>(
-  mode: "serving" | "broken" | "refusing" | "switching" | "refusing-switching" | "hanging",
+  mode:
+    | "serving"
+    | "broken"
+    | "refusing"
+    | "switching"
+    | "refusing-switching"
+    | "refusing-late"
+    | "hanging",
   body: (readLog: Effect.Effect<ReadonlyArray<string>>) => Effect.Effect<A, E, R>,
 ) =>
   Effect.gen(function* () {
@@ -186,22 +198,29 @@ it.layer(TestLayer, { excludeTestServices: true })("resident Codex synonyms", (i
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const temp = yield* fs.makeTempDirectoryScoped({ prefix: "synara-sweep-" });
-      // Beyond any real process id.
-      const dead = path.join(temp, "synara-codex-text-home-2000000000-a");
-      const live = path.join(temp, `synara-codex-text-home-${process.pid}-a`);
-      const other = path.join(temp, "synara-codex-text-home");
-      for (const home of [dead, live, other]) yield* fs.makeDirectory(home);
+      const { stateDir } = yield* ServerConfig;
       vi.stubEnv("TMPDIR", temp);
-      yield* Layer.build(Layer.fresh(TestLayer)).pipe(Effect.scoped);
-      expect([yield* fs.exists(dead), yield* fs.exists(live), yield* fs.exists(other)]).toEqual([
-        false,
-        true,
-        true,
-      ]);
+      const homes = codexTextHomesDirectory(temp, stateDir);
+      // Beyond any real process id.
+      const dead = path.join(homes, "2000000000-a");
+      const kept = [
+        path.join(homes, `${process.pid}-a`),
+        path.join(homes, "notes"),
+        path.join(temp, "synara-codex-text-home-2000000000-a"),
+        path.join(codexTextHomesDirectory(temp, "another data home"), "2000000000-a"),
+      ];
+      for (const home of [dead, ...kept]) yield* fs.makeDirectory(home, { recursive: true });
+      yield* fs.chmod(homes, 0o700);
+      yield* fs.writeFileString(path.join(dead, "auth.json"), auth("left"));
+      const file = path.join(homes, "2000000000-file");
+      yield* fs.writeFileString(file, "not a home");
+      yield* Layer.build(Layer.fresh(CodexTextGenerationLive)).pipe(Effect.scoped);
+      expect(yield* fs.exists(dead)).toBe(false);
+      for (const left of [...kept, file]) expect(yield* fs.exists(left)).toBe(true);
     }),
   );
 
-  for (const mode of ["switching", "refusing-switching"] as const) {
+  for (const mode of ["switching", "refusing-switching", "refusing-late"] as const) {
     it.effect.skipIf(process.platform === "win32")(
       `sends nothing when the login changes while a thread opens (${mode})`,
       () =>

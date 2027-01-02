@@ -68,6 +68,8 @@ async function withTextTaskServer(
   },
   // A probe that finds nothing new; `Effect.never` is one still running.
   refresh: Effect.Effect<ReadonlyArray<ServerProviderStatus>> = Effect.succeed(statuses),
+  // What a cancelled run does while it stops.
+  stopping: Effect.Effect<void> = Effect.void,
 ) {
   const scope = await Effect.runPromise(Scope.make("sequential"));
   const root = await realpath(await mkdtemp(join(tmpdir(), "text-task-")));
@@ -82,7 +84,7 @@ async function withTextTaskServer(
         const outcome = yield* Deferred.make<Outcome>();
         pending.push(outcome);
         const result = yield* Deferred.await(outcome).pipe(
-          Effect.onInterrupt(() => Effect.sync(() => interrupted++)),
+          Effect.onInterrupt(() => Effect.sync(() => interrupted++).pipe(Effect.andThen(stopping))),
         );
         if ("error" in result)
           return yield* new TextGenerationError({
@@ -428,6 +430,23 @@ describe("Lattice text task HTTP lifecycle", () => {
       expect(await (await request(`/${id}/cancel`)).json()).toMatchObject({ status: "failed" });
       expect(interrupted()).toBe(1);
     });
+  });
+
+  it("says so when a cancelled provider run cannot confirm that it stopped", async () => {
+    const detail = "Cancelled, but Synara could not confirm that Codex stopped.";
+    await withTextTaskServer(
+      async ({ request }) => {
+        const id = await start(request);
+        const answer = { status: "failed", message: detail };
+        expect(await (await request(`/${id}/cancel`)).json()).toMatchObject(answer);
+        expect(await (await request(`/${id}`, "GET")).json()).toMatchObject(answer);
+      },
+      {},
+      allReady,
+      undefined,
+      undefined,
+      Effect.die(new TextGenerationError({ operation: "generateTextTask", detail })),
+    );
   });
 
   it("answers unknown tasks with JSON so the host never mistakes them for a missing route", async () => {

@@ -16,7 +16,14 @@ const makeFakeServer = Effect.gen(function* () {
   const stdout = yield* Queue.unbounded<Uint8Array, Cause.Done>();
   const seen: Call[] = [];
   const loaded = new Set<string>();
-  const state = { unusable: 0, terminated: 0, unloads: true, threads: 0, pages: 1 };
+  const state = {
+    unusable: 0,
+    terminated: 0,
+    exits: true,
+    unloads: true,
+    threads: 0,
+    pages: 1,
+  };
   const write = (line: string) => Queue.offer(stdout, new TextEncoder().encode(`${line}\n`));
   const say = (message: object) => write(JSON.stringify(message));
 
@@ -50,7 +57,10 @@ const makeFakeServer = Effect.gen(function* () {
     stdin,
     cwd: "/isolated",
     onUnusable: Effect.sync(() => void (state.unusable += 1)),
-    terminate: Effect.sync(() => void (state.terminated += 1)),
+    terminate: Effect.sync(() => {
+      state.terminated += 1;
+      return state.exits;
+    }),
   });
 
   /** The `count`th call of a method, once the client has made it. */
@@ -156,6 +166,55 @@ describe("codex app-server text client", () => {
       assert.isFalse(yield* server.client.isAlive);
       assert.strictEqual(server.state.terminated, 1);
       assert.isAbove(server.state.unusable, 0);
+    }),
+  );
+
+  for (const exits of [true, false]) {
+    it.effect(
+      `stops a process whose output broke, and ${exits ? "cancels" : "says it could not confirm the stop"}`,
+      () =>
+        Effect.gen(function* () {
+          const server = yield* makeFakeServer;
+          server.state.exits = exits;
+          const cancelled = yield* server.ask("one");
+          yield* server.openThread(yield* server.received("thread/start"));
+          yield* server.startTurn(yield* server.received("turn/start"));
+          const other = yield* server.ask("two");
+          yield* server.openThread(yield* server.received("thread/start", 2));
+          yield* server.startTurn(yield* server.received("turn/start", 2));
+          yield* settle;
+          const stopping = yield* Fiber.interrupt(cancelled).pipe(Effect.forkChild);
+          yield* server.received("turn/interrupt");
+          // Output closes while the child lives.
+          yield* server.end;
+          yield* Fiber.join(stopping);
+          assert.isAbove(server.state.terminated, 0);
+          const exit = yield* Fiber.await(cancelled);
+          assert.isTrue(Exit.isFailure(exit));
+          if (Exit.isSuccess(exit)) return;
+          const died = exit.cause.reasons.filter(Cause.isDieReason);
+          assert.strictEqual(died.length, exits ? 0 : 1);
+          if (!exits)
+            assert.include(String((died[0]!.defect as Error).message), "could not confirm");
+          assert.isTrue(Exit.isFailure(yield* Fiber.await(other)));
+        }),
+    );
+  }
+
+  it.effect("does not take a turn that has not finished as stopped", () =>
+    Effect.gen(function* () {
+      const server = yield* makeFakeServer;
+      const cancelled = yield* server.ask("one");
+      const threadId = yield* server.openThread(yield* server.received("thread/start"));
+      yield* server.startTurn(yield* server.received("turn/start"));
+      yield* settle;
+      const stopping = yield* Fiber.interrupt(cancelled).pipe(Effect.forkChild);
+      yield* server.received("turn/interrupt");
+      yield* server.endTurn(threadId, "inProgress");
+      yield* settle;
+      assert.isUndefined(stopping.pollUnsafe());
+      yield* server.endTurn(threadId, "failed");
+      yield* Fiber.join(stopping);
     }),
   );
 

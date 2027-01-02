@@ -17,7 +17,7 @@ import {
   deriveProviderInstances,
   resolveModelSelectionInstanceId,
 } from "@synara/shared/providerInstances";
-import { Cause, Effect, Fiber, Layer } from "effect";
+import { Cause, Effect, Exit, Fiber, Layer } from "effect";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http";
 
 import { authErrorResponse } from "../auth/effectHttp.ts";
@@ -66,7 +66,7 @@ import { authenticateLatticeRelayRequest } from "./latticeRelayAuthentication.ts
  * process may be kept for the next request: Claude's spare has read nothing,
  * and Codex's app-server gives each request a temporary, unsaved thread and
  * holds the login in memory until it closes, so cancelling ends the request's
- * turn rather than the process.
+ * turn, and kills the process, with its other requests, only if that fails.
  */
 export const LATTICE_TEXT_TASK_PATH = "/api/lattice/text-task";
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -406,11 +406,17 @@ export const latticeTextTaskRouteLayer = Effect.gen(function* () {
       const id = taskIdFromRequest(request, "/cancel");
       const task = id ? tasks.get(id) : undefined;
       if (!id || !task) return unknownTask();
-      if (task.fiber) {
-        // Interrupting waits for the provider process to be killed, so a
-        // cancelled task has stopped by the time this answers.
-        yield* Fiber.interrupt(task.fiber);
-        settle(id, { status: "failed", message: "The text task was cancelled." });
+      const { fiber } = task;
+      if (fiber) {
+        // Interrupting waits for the provider to stop; a provider that cannot confirm it dies saying so.
+        yield* Fiber.interrupt(fiber);
+        const exit = yield* Fiber.await(fiber);
+        const defect = Exit.isFailure(exit) && exit.cause.reasons.find(Cause.isDieReason)?.defect;
+        settle(id, {
+          status: "failed",
+          message:
+            defect instanceof TextGenerationError ? defect.detail : "The text task was cancelled.",
+        });
       }
       return HttpServerResponse.jsonUnsafe(taskAnswer(task), { headers: noStore });
     }).pipe(Effect.catchTag("AuthError", (error) => Effect.succeed(authErrorResponse(error)))),

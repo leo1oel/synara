@@ -1,7 +1,8 @@
-import { Deferred, Effect, Exit, Fiber, Queue, Schema, Stream } from "effect";
+import { Cause, Deferred, Effect, Exit, Fiber, Queue, Schema, Stream } from "effect";
 import type { ChildProcessSpawner } from "effect/unstable/process";
 
 import { CodexJsonlFramer } from "../codexAppServerTransport.ts";
+import { TextGenerationError } from "./Errors.ts";
 
 /** The request was never sent, so it can be run another way. */
 export class CodexResidentUnavailableError extends Schema.TaggedErrorClass<CodexResidentUnavailableError>()(
@@ -19,7 +20,7 @@ export class CodexResidentTurnError extends Schema.TaggedErrorClass<CodexResiden
 const CONTROL_TIMEOUT = "10 seconds";
 const STOP_TURN_TIMEOUT = "5 seconds";
 const UNLOAD_TIMEOUT = "5 seconds";
-const UNLOAD_ATTEMPTS = 20;
+const TERMINAL_TURN_STATUSES = ["completed", "interrupted", "failed"];
 
 interface Turn {
   readonly done: Deferred.Deferred<string, CodexResidentTurnError | CodexResidentUnavailableError>;
@@ -40,8 +41,8 @@ export const makeCodexAppServerTextClient = Effect.fnUntraced(function* (input: 
   readonly cwd: string;
   /** Runs whenever the process stops being fit for new requests. */
   readonly onUnusable: Effect.Effect<void>;
-  /** Kills the process, for a turn that cannot be stopped any other way. */
-  readonly terminate: Effect.Effect<void>;
+  /** Kills the process; true once its exit, and that of everything it started, is confirmed. */
+  readonly terminate: Effect.Effect<boolean>;
 }) {
   const scope = yield* Effect.scope;
   const pending = new Map<
@@ -53,6 +54,9 @@ export const makeCodexAppServerTextClient = Effect.fnUntraced(function* (input: 
   let nextId = 0;
   let exited = false;
   let retired = false;
+
+  // Losing stdout says nothing about the process, so it never counts as a turn having ended.
+  const lost = yield* Deferred.make<void>();
 
   const unavailable = (detail: string) => new CodexResidentUnavailableError({ detail });
   const retire = Effect.suspend(() => {
@@ -125,16 +129,20 @@ export const makeCodexAppServerTextClient = Effect.fnUntraced(function* (input: 
                   isRecord(completed?.error) ? completed.error.message : undefined,
                   "Codex returned no answer.",
                 )
-          ).pipe(Effect.andThen(Deferred.succeed(turn.ended, undefined)));
+          ).pipe(
+            Effect.andThen(
+              TERMINAL_TURN_STATUSES.includes(String(completed?.status))
+                ? Deferred.succeed(turn.ended, undefined)
+                : Effect.void,
+            ),
+          );
         default:
           return Effect.void;
       }
     });
 
   const lose = (turn: Turn) =>
-    Deferred.fail(turn.done, unavailable("The Codex app-server exited.")).pipe(
-      Effect.andThen(Deferred.succeed(turn.ended, undefined)),
-    );
+    Deferred.fail(turn.done, unavailable("The Codex app-server exited."));
   const stop = Effect.suspend(() => {
     exited = true;
     const gone = unavailable("The Codex app-server exited.");
@@ -145,7 +153,7 @@ export const makeCodexAppServerTextClient = Effect.fnUntraced(function* (input: 
       ],
       (failure) => failure,
       { discard: true },
-    ).pipe(Effect.andThen(input.onUnusable));
+    ).pipe(Effect.andThen(Deferred.succeed(lost, undefined)), Effect.andThen(input.onUnusable));
   });
 
   const framer = new CodexJsonlFramer();
@@ -219,27 +227,29 @@ export const makeCodexAppServerTextClient = Effect.fnUntraced(function* (input: 
       Effect.catchCause(() => retire),
     );
 
-  /** Returns once the turn has ended, killing the process when it will not say so. */
+  /** True once the turn is known to have ended; kills the process when it will not say so. */
   const stopTurn = (
     turns: Map<string, Turn>,
     threadId: string,
     starting: Fiber.Fiber<Record<string, unknown>, CodexResidentUnavailableError>,
   ) =>
     Effect.gen(function* () {
+      const kill = retire.pipe(Effect.andThen(input.terminate));
       const reply = yield* Fiber.await(starting);
       // A refused turn never started; an unanswered one may be running.
-      if (Exit.isFailure(reply)) return retired && !exited ? yield* input.terminate : undefined;
+      if (Exit.isFailure(reply)) return retired || exited ? yield* kill : true;
       const turnId = idOf(reply.value.turn);
-      if (!turnId) return yield* retire.pipe(Effect.andThen(input.terminate));
+      if (!turnId) return yield* kill;
       const turn = turnOf(turns, turnId);
-      if (yield* Deferred.isDone(turn.ended)) return;
+      if (yield* Deferred.isDone(turn.ended)) return true;
       yield* call("turn/interrupt", { threadId, turnId }).pipe(
         Effect.ignore,
-        Effect.andThen(Deferred.await(turn.ended)),
+        Effect.andThen(Effect.raceFirst(Deferred.await(turn.ended), Deferred.await(lost))),
         Effect.interruptible,
         Effect.timeout(STOP_TURN_TIMEOUT),
-        Effect.catchCause(() => retire.pipe(Effect.andThen(input.terminate))),
+        Effect.ignore,
       );
+      return (yield* Deferred.isDone(turn.ended)) || (yield* kill);
     });
 
   const ask = <E = never>(request: {
@@ -311,12 +321,20 @@ export const makeCodexAppServerTextClient = Effect.fnUntraced(function* (input: 
             ),
           );
         }).pipe(
-          Effect.ensuring(
-            Effect.suspend(() =>
-              (starting ? stopTurn(turns, threadId, starting) : Effect.void).pipe(
-                Effect.andThen(unload(threadId)),
-              ),
-            ),
+          Effect.onExit((exit) =>
+            Effect.gen(function* () {
+              const stopped = starting ? yield* stopTurn(turns, threadId, starting) : true;
+              yield* unload(threadId);
+              // A cancel is answered as done only when the turn is known to be over.
+              if (!stopped && Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)) {
+                return yield* Effect.die(
+                  new TextGenerationError({
+                    operation: "generateTextTask",
+                    detail: "Cancelled, but Synara could not confirm that Codex stopped.",
+                  }),
+                );
+              }
+            }),
           ),
         );
       }),
