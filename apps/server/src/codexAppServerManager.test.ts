@@ -1732,7 +1732,9 @@ describe("codex CLI version gate", () => {
       try {
         await expect(check()).rejects.toThrow(`Upgrade to v${MINIMUM_CODEX_CLI_VERSION} or newer`);
         writeFileSync(binaryPath, "#!/bin/sh\nkill -9 $$\n", { mode: 0o755 });
-        await expect(check()).rejects.toThrow(`Update Codex to v${MINIMUM_CODEX_CLI_VERSION} or newer`);
+        await expect(check()).rejects.toThrow(
+          `Update Codex to v${MINIMUM_CODEX_CLI_VERSION} or newer`,
+        );
       } finally {
         f.cleanup();
       }

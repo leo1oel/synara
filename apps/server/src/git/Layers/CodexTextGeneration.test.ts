@@ -255,7 +255,8 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexOptions) {
     }
 
     const embeddedEnvironment = {
-      SYNARA_FAKE_CODEX_VERSION_OUTPUT: input.codexVersionOutput ?? `codex-cli ${MINIMUM_CODEX_CLI_VERSION}`,
+      SYNARA_FAKE_CODEX_VERSION_OUTPUT:
+        input.codexVersionOutput ?? `codex-cli ${MINIMUM_CODEX_CLI_VERSION}`,
       SYNARA_FAKE_CODEX_VERSION_EXIT_CODE: String(input.codexVersionExitCode ?? 0),
       SYNARA_FAKE_CODEX_OUTPUT_B64: Buffer.from(input.output, "utf8").toString("base64"),
       SYNARA_FAKE_CODEX_EXIT_CODE: String(input.exitCode ?? 0),
@@ -576,7 +577,9 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGenerationLive", (it) => {
         expect(result._tag).toBe("Failure");
         if (result._tag === "Failure") {
           expect(result.failure).toBeInstanceOf(TextGenerationError);
-          expect(result.failure.message).toContain(`requires Codex CLI v${MINIMUM_CODEX_CLI_VERSION} or newer`);
+          expect(result.failure.message).toContain(
+            `requires Codex CLI v${MINIMUM_CODEX_CLI_VERSION} or newer`,
+          );
         }
       }
     }),
