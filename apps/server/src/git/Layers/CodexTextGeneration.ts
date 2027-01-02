@@ -46,7 +46,11 @@ import { ProviderHealth } from "../../provider/Services/ProviderHealth.ts";
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { watchProviderChanges } from "../providerChange.ts";
-import { compareCodexCliVersions, parseCodexCliVersion } from "../../provider/codexCliVersion.ts";
+import {
+  compareCodexCliVersions,
+  MINIMUM_CODEX_CLI_VERSION,
+  parseCodexCliVersion,
+} from "../../provider/codexCliVersion.ts";
 import { withoutProviderCredentialEnvironment } from "../../providerChildEnvironment.ts";
 import { TextGenerationError } from "../Errors.ts";
 import {
@@ -138,7 +142,6 @@ const isProcessAlive = (pid: number) => {
 const CODEX_LOGIN_CHANGED = "The Codex login changed while the request was starting. Try again.";
 const CODEX_CHATGPT_REFRESH_WINDOW_MS = 300_000;
 const CODEX_AUTH_EXPIRY_CLOCK_SAFETY_MS = 30_000;
-const MINIMUM_CODEX_TEXT_GENERATION_CLI_VERSION = "0.105.0";
 
 export type CodexTextGenerationTiming = {
   readonly requestTimeoutMs: number;
@@ -475,12 +478,12 @@ const makeCodexTextGeneration = Effect.gen(function* () {
       if (
         result.exitCode !== 0 ||
         version === null ||
-        compareCodexCliVersions(version, MINIMUM_CODEX_TEXT_GENERATION_CLI_VERSION) < 0
+        compareCodexCliVersions(version, MINIMUM_CODEX_CLI_VERSION) < 0
       ) {
         const versionLabel = version ? `v${version}` : "an unrecognized version";
         return yield* new TextGenerationError({
           operation,
-          detail: `Auxiliary Codex text generation requires Codex CLI v${MINIMUM_CODEX_TEXT_GENERATION_CLI_VERSION} or newer; found ${versionLabel}.`,
+          detail: `Auxiliary Codex text generation requires Codex CLI v${MINIMUM_CODEX_CLI_VERSION} or newer; found ${versionLabel}.`,
         });
       }
       return version;

@@ -1,3 +1,4 @@
+import { inspect } from "node:util";
 import * as OS from "node:os";
 import nodePath from "node:path";
 import type {
@@ -49,6 +50,7 @@ import {
 } from "../../agentGateway/hostProfile.ts";
 
 import {
+  codexCliBlockedAtLaunchMessage,
   CODEX_CLI_UNPARSEABLE_VERSION_MESSAGE,
   compareCodexCliVersions,
   formatCodexCliUpgradeMessage,
@@ -1161,7 +1163,8 @@ export const makeCheckCodexProviderStatus = (
         message:
           versionProbe.outcome === "missing"
             ? "Codex CLI (`codex`) is not installed or not on PATH."
-            : `Failed to execute Codex CLI health check: ${error instanceof Error ? error.message : String(error)}.`,
+            : (codexCliBlockedAtLaunchMessage(inspect(error)) ??
+              `Failed to execute Codex CLI health check: ${error instanceof Error ? error.message : String(error)}.`),
       };
     }
 
@@ -1189,9 +1192,11 @@ export const makeCheckCodexProviderStatus = (
         available: false,
         authStatus: "unknown" as const,
         checkedAt,
-        message: detail
-          ? `Codex CLI is installed but failed to run. ${detail}`
-          : "Codex CLI is installed but failed to run.",
+        message:
+          codexCliBlockedAtLaunchMessage(version.stderr) ??
+          (detail
+            ? `Codex CLI is installed but failed to run. ${detail}`
+            : "Codex CLI is installed but failed to run."),
       };
     }
     const version = versionProbe.result;

@@ -8,7 +8,11 @@ import {
 
 // 0.105.0 is the first stable Codex release that honors CODEX_SQLITE_HOME.
 // Account overlays rely on it to keep continuation databases at one source.
-export const MINIMUM_CODEX_CLI_VERSION = "0.105.0";
+// macOS refuses earlier builds: up to 0.130.0 the signing certificate is revoked, and 0.131.x is not notarized.
+export function minimumCodexCliVersion(platform: NodeJS.Platform): string {
+  return platform === "darwin" ? "0.132.0" : "0.105.0";
+}
+export const MINIMUM_CODEX_CLI_VERSION = minimumCodexCliVersion(process.platform);
 export const CODEX_CLI_UNPARSEABLE_VERSION_MESSAGE = `Codex CLI version check succeeded but returned an unrecognized version. Synara requires a verifiable v${MINIMUM_CODEX_CLI_VERSION} or newer installation; upgrade or reinstall Codex and restart Synara.`;
 export const MINIMUM_CODEX_AUTO_REVIEW_CLI_VERSION = "0.124.0";
 export const MINIMUM_CODEX_EXCLUDE_TURNS_CLI_VERSION = "0.125.0";
@@ -81,4 +85,15 @@ export function formatCodexCliUpgradeMessage(
 ): string {
   const versionLabel = version ? `v${version}` : "the installed version";
   return `Codex CLI ${versionLabel} is too old for Synara. Upgrade to v${minimumVersion} or newer and restart Synara.`;
+}
+
+export function codexCliBlockedAtLaunchMessage(
+  failure: string,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  // A revoked build is killed on first launch, then moved to Trash, which leaves the npm wrapper nothing to spawn.
+  if (platform !== "darwin" || !/SIGKILL|spawn .*apple-darwin.*codex ENOENT/.test(failure)) {
+    return null;
+  }
+  return `macOS blocked Codex CLI from starting, which happens to outdated builds. Update Codex to v${minimumCodexCliVersion(platform)} or newer and restart Synara.`;
 }

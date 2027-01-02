@@ -1,3 +1,4 @@
+import { MINIMUM_CODEX_CLI_VERSION } from "../../provider/codexCliVersion.ts";
 import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { homedir } from "node:os";
 
@@ -254,7 +255,8 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexOptions) {
     }
 
     const embeddedEnvironment = {
-      SYNARA_FAKE_CODEX_VERSION_OUTPUT: input.codexVersionOutput ?? "codex-cli 0.105.0",
+      SYNARA_FAKE_CODEX_VERSION_OUTPUT:
+        input.codexVersionOutput ?? `codex-cli ${MINIMUM_CODEX_CLI_VERSION}`,
       SYNARA_FAKE_CODEX_VERSION_EXIT_CODE: String(input.codexVersionExitCode ?? 0),
       SYNARA_FAKE_CODEX_OUTPUT_B64: Buffer.from(input.output, "utf8").toString("base64"),
       SYNARA_FAKE_CODEX_EXIT_CODE: String(input.exitCode ?? 0),
@@ -551,7 +553,7 @@ it.effect("fails closed with a typed fallback error before auxiliary Windows spa
 );
 
 it.layer(CodexTextGenerationTestLayer)("CodexTextGenerationLive", (it) => {
-  it.effect("fails closed below or outside the parseable Codex 0.105 compatibility floor", () =>
+  it.effect("fails closed below or outside the parseable Codex compatibility floor", () =>
     Effect.gen(function* () {
       for (const versionOutput of ["codex-cli 0.104.0", "custom development build"] as const) {
         const result = yield* withFakeCodexEnv(
@@ -575,7 +577,9 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGenerationLive", (it) => {
         expect(result._tag).toBe("Failure");
         if (result._tag === "Failure") {
           expect(result.failure).toBeInstanceOf(TextGenerationError);
-          expect(result.failure.message).toMatch(/requires Codex CLI v0\.105\.0 or newer/);
+          expect(result.failure.message).toContain(
+            `requires Codex CLI v${MINIMUM_CODEX_CLI_VERSION} or newer`,
+          );
         }
       }
     }),

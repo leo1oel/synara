@@ -72,7 +72,9 @@ import {
   acquireAgentGatewaySessionLease,
 } from "./agentGateway/sessionLease.ts";
 import {
+  MINIMUM_CODEX_ASYNC_COMPACTION_CLI_VERSION,
   MINIMUM_CODEX_AUTO_REVIEW_CLI_VERSION,
+  MINIMUM_CODEX_CLI_VERSION,
   MINIMUM_CODEX_EXCLUDE_TURNS_CLI_VERSION,
   CODEX_CLI_UNPARSEABLE_VERSION_MESSAGE,
 } from "./provider/codexCliVersion.ts";
@@ -655,7 +657,7 @@ import readline from "node:readline";
 
 const args = process.argv.slice(2);
 if (args[0] === "--version") {
-  process.stdout.write("codex 0.105.0\\n");
+  process.stdout.write("codex ${MINIMUM_CODEX_CLI_VERSION}\\n");
   process.exit(0);
 }
 if (args[0] !== "app-server") process.exit(2);
@@ -1646,7 +1648,7 @@ describe("codex CLI version gate", () => {
   });
 
   it("does not reuse a general-version verdict for the stricter Auto floor", async () => {
-    const f = makeVersionGateFixture("synara-codex-version-auto-floor-", "0.105.0");
+    const f = makeVersionGateFixture("synara-codex-version-auto-floor-", MINIMUM_CODEX_CLI_VERSION);
     const { dir, homePath, binaryPath, probeCount, assertSupportedCodexCliVersion } = f;
     try {
       await assertSupportedCodexCliVersion({ binaryPath, cwd: dir, homePath });
@@ -1655,9 +1657,9 @@ describe("codex CLI version gate", () => {
           binaryPath,
           cwd: dir,
           homePath,
-          minimumVersion: MINIMUM_CODEX_AUTO_REVIEW_CLI_VERSION,
+          minimumVersion: MINIMUM_CODEX_ASYNC_COMPACTION_CLI_VERSION,
         }),
-      ).rejects.toThrow(MINIMUM_CODEX_AUTO_REVIEW_CLI_VERSION);
+      ).rejects.toThrow(MINIMUM_CODEX_ASYNC_COMPACTION_CLI_VERSION);
       expect(probeCount()).toBe(2);
     } finally {
       f.cleanup();
@@ -1714,6 +1716,30 @@ describe("codex CLI version gate", () => {
       f.cleanup();
     }
   });
+
+  it.runIf(process.platform === "darwin")(
+    "asks for an update on macOS for builds it blocks, whatever capability is requested",
+    async () => {
+      const f = makeVersionGateFixture("synara-codex-version-blocked-", "0.130.0");
+      const { dir, homePath, binaryPath, assertSupportedCodexCliVersion } = f;
+      const check = () =>
+        assertSupportedCodexCliVersion({
+          binaryPath,
+          cwd: dir,
+          homePath,
+          minimumVersion: MINIMUM_CODEX_EXCLUDE_TURNS_CLI_VERSION,
+        });
+      try {
+        await expect(check()).rejects.toThrow(`Upgrade to v${MINIMUM_CODEX_CLI_VERSION} or newer`);
+        writeFileSync(binaryPath, "#!/bin/sh\nkill -9 $$\n", { mode: 0o755 });
+        await expect(check()).rejects.toThrow(
+          `Update Codex to v${MINIMUM_CODEX_CLI_VERSION} or newer`,
+        );
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
 
   it("rejects an unsupported codex version without caching the failure", async () => {
     const f = makeVersionGateFixture("synara-codex-version-old-", "0.1.0");
