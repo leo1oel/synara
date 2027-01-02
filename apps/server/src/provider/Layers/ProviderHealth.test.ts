@@ -24,7 +24,10 @@ import { ChildProcessSpawner } from "effect/unstable/process";
 import { beforeAll, vi } from "vitest";
 
 import { SYNARA_CODEX_HOME_OVERLAY_DIR } from "../../codexHomePaths";
-import { CODEX_CLI_UNPARSEABLE_VERSION_MESSAGE } from "../codexCliVersion.ts";
+import {
+  CODEX_CLI_UNPARSEABLE_VERSION_MESSAGE,
+  MINIMUM_CODEX_CLI_VERSION,
+} from "../codexCliVersion.ts";
 import type { ClaudeSessionAccount } from "../claudeAuthStatus";
 import { claudeIsolatedHomePath } from "../claudeEnvironment";
 import { claudeConfigDirForEnvironment } from "../claudeSessionStore";
@@ -2035,7 +2038,7 @@ it.layer(NodeServices.layer)("ProviderHealth", (it) => {
         assert.strictEqual(status.authStatus, "unknown");
         assert.strictEqual(
           status.message,
-          "Codex CLI v0.104.0 is too old for Synara. Upgrade to v0.105.0 or newer and restart Synara.",
+          `Codex CLI v0.104.0 is too old for Synara. Upgrade to v${MINIMUM_CODEX_CLI_VERSION} or newer and restart Synara.`,
         );
       }).pipe(
         Effect.provide(

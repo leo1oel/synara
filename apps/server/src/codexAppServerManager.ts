@@ -56,11 +56,12 @@ import { spawnProcess } from "@synara/shared/processRuntime";
 import { Effect, Semaphore, ServiceMap } from "effect";
 
 import {
+  codexCliBlockedAtLaunchMessage,
   CODEX_CLI_UNPARSEABLE_VERSION_MESSAGE,
   compareCodexCliVersions,
   formatCodexCliUpgradeMessage,
-  isCodexCliVersionSupported,
   MINIMUM_CODEX_AUTO_REVIEW_CLI_VERSION,
+  MINIMUM_CODEX_CLI_VERSION,
   MINIMUM_CODEX_EXCLUDE_TURNS_CLI_VERSION,
   parseCodexCliVersion,
 } from "./provider/codexCliVersion";
@@ -6123,6 +6124,7 @@ function isMissingExecutableSpawnError(error: Error): boolean {
 interface CodexVersionCommandResult {
   readonly error?: Error;
   readonly status: number | null;
+  readonly signal?: NodeJS.Signals | null;
   readonly stdout: string;
   readonly stderr: string;
 }
@@ -6195,7 +6197,7 @@ function runCodexVersionCommand(input: {
       finish({ error, status: null, stdout, stderr });
     });
     child.on("close", (code, signal) => {
-      finish({ status: code ?? (signal ? -1 : 0), stdout, stderr });
+      finish({ status: code ?? (signal ? -1 : 0), signal, stdout, stderr });
     });
   });
 }
@@ -6252,6 +6254,10 @@ async function runCodexCliVersionGate(input: {
 
   const { stdout, stderr } = result;
   if (result.status !== 0) {
+    const blocked = codexCliBlockedAtLaunchMessage(`${result.signal ?? ""}\n${stderr}`);
+    if (blocked) {
+      throw new Error(blocked);
+    }
     const detail = stderr.trim() || stdout.trim() || `Command exited with code ${result.status}.`;
     throw new Error(`Codex CLI version check failed. ${detail}`);
   }
@@ -6265,12 +6271,12 @@ async function runCodexCliVersionGate(input: {
         : CODEX_CLI_UNPARSEABLE_VERSION_MESSAGE,
     );
   }
-  if (
-    minimumVersion
-      ? compareCodexCliVersions(parsedVersion, minimumVersion) < 0
-      : !isCodexCliVersionSupported(parsedVersion)
-  ) {
-    throw new Error(formatCodexCliUpgradeMessage(parsedVersion, minimumVersion));
+  const requiredVersion =
+    minimumVersion && compareCodexCliVersions(minimumVersion, MINIMUM_CODEX_CLI_VERSION) > 0
+      ? minimumVersion
+      : MINIMUM_CODEX_CLI_VERSION;
+  if (compareCodexCliVersions(parsedVersion, requiredVersion) < 0) {
+    throw new Error(formatCodexCliUpgradeMessage(parsedVersion, requiredVersion));
   }
 
   return {
