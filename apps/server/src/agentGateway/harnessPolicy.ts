@@ -8,6 +8,7 @@ import { computerToolInstructions } from "./computerGuidance.ts";
 import { AUTOMATION_AUTHORING_GUIDANCE } from "./automationAuthoringGuidance.ts";
 import { isDeviceControlEntitled } from "../device/deviceEntitlement.ts";
 import { ACTIVE_AGENT_HOST_PROFILE } from "./hostProfile.ts";
+import { isLatticeInterfaceOffered } from "./latticeInterfaceTools.ts";
 import { LATTICE_SLIDE_AUTHORING_HINT, LATTICE_SLIDE_PREVIEW_HINT } from "./latticeSlideHint.ts";
 
 export const SYNARA_HARNESS_POLICY_VERSION = "2026-12-17.1";
@@ -32,7 +33,11 @@ export function renderSynaraHarnessPolicy(capabilities: SynaraHarnessCapabilitie
     return [
       `Outside the project, read only the files and folders (with their contents) the user names in this conversation, the files attached to their messages, the folders listed in readableFolders of <lattice_active_context> (the user granted them for reading), files the project's sources reference by path (\\input, \\include, \\bibliography, \\addbibresource, \\includegraphics), and your own scratch directory described below. Do not browse, search, or read anything else outside the project${capabilities.gatewayControlAvailable ? " unless request_folder_access grants it" : ""}. Reading these is allowed: never refuse it as outside the project. If a read needs approval, make the tool call so the user can approve it instead of refusing.`,
       "Never create, edit, move, or delete anything outside the project unless the user explicitly asks for that specific change; the only exception is a fresh directory under the system temporary directory (for example from mktemp -d) for your own scratch work, such as an isolated build; remove it when done.",
-      "Lattice owns the manuscript's preview build and rebuilds after agent checkpoints when automatic building is enabled. Do not run latexmk, TeX engines, bibliography processors, or cleanup commands against the project's live build outputs: a shell build bypasses Lattice's build queue and can corrupt shared .aux, .bbl, PDF, and SyncTeX files. Do not delete these files to repair a suspected race. If compilation is needed during your turn, use an isolated temporary output directory (or a disposable project copy for build setups that cannot isolate all outputs), enable SyncTeX, and never copy generated artifacts back over Lattice's outputs. In manual build mode, tell the user to press Build for the preview; do not claim a successful host build without a corresponding result.",
+      "Lattice owns the manuscript's preview build and rebuilds after agent checkpoints when automatic building is enabled. Do not run latexmk, TeX engines, bibliography processors, or cleanup commands against the project's live build outputs: a shell build bypasses Lattice's build queue and can corrupt shared .aux, .bbl, PDF, and SyncTeX files. Do not delete these files to repair a suspected race. If compilation is needed during your turn, use an isolated temporary output directory (or a disposable project copy for build setups that cannot isolate all outputs), enable SyncTeX, and never copy generated artifacts back over Lattice's outputs.",
+      // Only the native app gives the model app_change; the classic app's user presses Build.
+      capabilities.gatewayControlAvailable && isLatticeInterfaceOffered()
+        ? 'When you need the preview or its compile errors, including in manual build mode, start the compile yourself with app_change {"build": "start"}, which uses Lattice\'s build queue; if it answers that it is still compiling, read the result with app_map. Do not claim a successful host build without a corresponding result.'
+        : "In manual build mode, tell the user to press Build for the preview; do not claim a successful host build without a corresponding result.",
       ...(capabilities.gatewayControlAvailable
         ? [
             "To read anything else outside the project, first call request_folder_access with its path and follow the user's answer; never browse or search outside the project to find something to ask for. A grant is for reading only.",
