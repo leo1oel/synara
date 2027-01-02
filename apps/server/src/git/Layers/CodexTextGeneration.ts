@@ -3,8 +3,10 @@ import { lstat, mkdir, readdir, rm } from "node:fs/promises";
 import nodePath from "node:path";
 
 import {
+  Cause,
   Deferred,
   Effect,
+  Exit,
   Fiber,
   FileSystem,
   Layer,
@@ -933,6 +935,8 @@ const makeCodexTextGeneration = Effect.gen(function* () {
         Object.entries(env).toSorted(([a], [b]) => a.localeCompare(b)),
         auth,
       ]);
+      // The time limit runs the request in a child, and a cancel drops how that child ended.
+      let stopFailure: Cause.Cause<never> | undefined;
       return yield* resident
         .use(
           key,
@@ -962,6 +966,13 @@ const makeCodexTextGeneration = Effect.gen(function* () {
               }),
             ),
           ),
+          Effect.onExit((exit) =>
+            Effect.sync(() => {
+              if (Exit.isFailure(exit) && Cause.hasDies(exit.cause)) {
+                stopFailure = exit.cause as Cause.Cause<never>;
+              }
+            }),
+          ),
           Effect.timeoutOrElse({
             duration: timing.requestTimeoutMs,
             onTimeout: () =>
@@ -977,6 +988,7 @@ const makeCodexTextGeneration = Effect.gen(function* () {
               detail: error.detail,
             }).pipe(Effect.andThen(oneShot(auth))),
           ),
+          Effect.onInterrupt(() => (stopFailure ? Effect.failCause(stopFailure) : Effect.void)),
         );
     });
 

@@ -893,11 +893,6 @@ export function buildThreadTitlePrompt(input: {
   };
 }
 
-/**
- * A host-owned request (Lattice proofreading) answered as plain text. The
- * request carries its own instructions and reply contract; this wrapper only
- * asks for the answer inside the structured envelope every provider shares.
- */
 const TEXT_TASK_PREAMBLE =
   "Answer the request below in a single reply. You have no tools and no files: answer from the request text alone.";
 
@@ -906,6 +901,11 @@ export function buildPlainTextTaskPrompt(input: { readonly prompt: string }) {
   return [TEXT_TASK_PREAMBLE, "", "Request:", input.prompt].join("\n");
 }
 
+/**
+ * A host-owned request (Lattice proofreading) answered as plain text. The
+ * request carries its own instructions and reply contract; this wrapper only
+ * asks for the answer inside the structured envelope every provider shares.
+ */
 export function buildTextTaskPrompt(input: { readonly prompt: string }) {
   return {
     prompt: [

@@ -72,8 +72,8 @@ const CLAUDE_AUXILIARY_SYSTEM_PROMPT =
 const CLAUDE_PLAIN_TEXT_SYSTEM_PROMPT =
   "You are a concise text assistant. Follow the user prompt and return only the answer.";
 
-// How long a process that already answered may take to exit on its own.
 const CLAUDE_SPARE_START_TIMEOUT = "30 seconds";
+// How long a process that already answered may take to exit on its own.
 const CLAUDE_EXIT_GRACE = "10 seconds";
 
 const CLAUDE_AUXILIARY_SESSION_NAME = "Synara text generation";
