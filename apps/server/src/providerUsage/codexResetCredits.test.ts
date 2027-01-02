@@ -1,4 +1,7 @@
 import { EventEmitter } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -17,6 +20,7 @@ const input = {
   binaryPath: "codex.cmd",
   cwd: "/isolated",
   env: {},
+  platform: "linux" as const,
 };
 const attempt = {
   ...input,
@@ -151,6 +155,30 @@ describe("isolated app-server reset flow", () => {
     ]);
     expect(calls.find((call) => call.method === "account/read")?.params).toEqual({});
     expect(signal).toHaveBeenCalledWith(expect.anything(), "SIGTERM");
+  });
+  it("launches through the macOS system proxy unless the Codex config turns it off", async () => {
+    const codexHome = await mkdtemp(join(tmpdir(), "synara-reset-proxy-"));
+    try {
+      const launch = async () => {
+        spawn.mockReset();
+        fakeServer();
+        await readCodexAccountUsage({
+          ...input,
+          env: { CODEX_HOME: codexHome },
+          platform: "darwin",
+        });
+        return spawn.mock.calls[0]?.[1];
+      };
+      expect(await launch()).toEqual([
+        "app-server",
+        "--config",
+        "features.respect_system_proxy=true",
+      ]);
+      await writeFile(join(codexHome, "config.toml"), "[features]\nrespect_system_proxy = false\n");
+      expect(await launch()).toEqual(["app-server"]);
+    } finally {
+      await rm(codexHome, { recursive: true, force: true });
+    }
   });
   it("skips the usage read when the CLI is signed out or uses an API key", async () => {
     for (const account of [null, { type: "apiKey" }]) {

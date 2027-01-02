@@ -205,6 +205,45 @@ export function buildCodexAppServerArgs(sourceHomePath: string): readonly string
   ];
 }
 
+export const PROXY_ROUTE_ENV_KEYS = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+];
+
+function codexConfigDisablesSystemProxy(userConfig: string): boolean {
+  let root: Record<string, unknown>;
+  try {
+    root = parseToml(userConfig);
+  } catch {
+    return false;
+  }
+  const table = (value: unknown) => (value ?? {}) as Record<string, unknown>;
+  const profile = typeof root.profile === "string" ? table(table(root.profiles)[root.profile]) : {};
+  return (
+    (table(profile.features).respect_system_proxy ?? table(root.features).respect_system_proxy) ===
+    false
+  );
+}
+
+// Codex 0.180 opens its Responses WebSocket past the macOS system proxy, so a network that only
+// works through it retries for seconds to a minute. The flag ranks system settings above proxy
+// variables, hence only without them; `--config` also beats config.toml, hence the opt-out check.
+export function codexSystemProxyOverrides(
+  env: NodeJS.ProcessEnv,
+  userConfig: string,
+  platform: NodeJS.Platform = process.platform,
+): ReadonlyArray<string> {
+  return platform === "darwin" &&
+    !PROXY_ROUTE_ENV_KEYS.some((key) => env[key]?.trim()) &&
+    !codexConfigDisablesSystemProxy(userConfig)
+    ? ["features.respect_system_proxy=true"]
+    : [];
+}
+
 export interface CodexOverlayEntryLinker {
   readonly symlink: typeof fs.symlink;
   readonly copyFile: typeof fs.copyFile;

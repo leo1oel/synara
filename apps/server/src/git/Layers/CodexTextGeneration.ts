@@ -34,6 +34,7 @@ import {
   hydrateCodexProviderCredentialEnvironment,
   prepareCodexAuthTracking,
   type CodexPreparedAuthSource,
+  codexSystemProxyOverrides,
 } from "../../codexProcessEnv.ts";
 import { formatMissingCodexWorkingDirectoryError } from "../../codexWorkingDirectory.ts";
 import {
@@ -180,6 +181,7 @@ type CodexLaunch = {
   readonly hydratedLaunchEnv: NodeJS.ProcessEnv;
   readonly authSource: CodexPreparedAuthSource;
   readonly isolatedConfig: CodexTextGenerationConfig;
+  readonly userConfig: string;
   readonly selectedModel: string;
   readonly serviceTier: ReturnType<typeof resolveCodexServiceTier>;
   readonly effectiveReasoningEffort: string;
@@ -708,6 +710,7 @@ const makeCodexTextGeneration = Effect.gen(function* () {
         hydratedLaunchEnv,
         authSource: authTracking.authSource,
         isolatedConfig,
+        userConfig: authTracking.sourceConfigSnapshot,
         selectedModel,
         serviceTier,
         effectiveReasoningEffort,
@@ -860,6 +863,8 @@ const makeCodexTextGeneration = Effect.gen(function* () {
             codexVersion,
             env,
             rejectedCliConfigKeysByCli.get(`${launch.codexBinaryPath}\u0000${codexVersion}`),
+            process.platform,
+            launch.userConfig,
           ),
           "--config",
           "thread_unload_delay_secs=0",
@@ -932,6 +937,7 @@ const makeCodexTextGeneration = Effect.gen(function* () {
         effort,
         fastTier,
         launch.isolatedConfig.content,
+        codexSystemProxyOverrides(env, launch.userConfig),
         Object.entries(env).toSorted(([a], [b]) => a.localeCompare(b)),
         auth,
       ]);
@@ -1115,6 +1121,8 @@ const makeCodexTextGeneration = Effect.gen(function* () {
                   codexVersion,
                   env,
                   rejectedKeys,
+                  process.platform,
+                  launch.userConfig,
                 ),
                 "--config",
                 `model_reasoning_effort="${effectiveReasoningEffort}"`,

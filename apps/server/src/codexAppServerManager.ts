@@ -97,6 +97,7 @@ import { CodexSessionStartError, isNonFatalCodexErrorMessage } from "./codexErro
 import { withoutInheritedCodexImportHome } from "./codexHomePaths.ts";
 import {
   buildCodexAppServerArgs,
+  codexSystemProxyOverrides,
   buildCodexProcessLaunchContext,
   buildCodexProcessEnv,
   codexBackgroundCompactionArgs,
@@ -927,8 +928,31 @@ export function resolveCodexModelForAccount(
   return CODEX_DEFAULT_MODEL;
 }
 
+export function buildCodexAppServerSpawnArgs(
+  input: {
+    readonly compactionArgs?: readonly string[];
+    readonly env: NodeJS.ProcessEnv;
+    readonly authTracking: Pick<PreparedCodexAuthTracking, "sourceConfigSnapshot">;
+  },
+  sourceHomePath: string,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  return [
+    ...buildCodexAppServerArgs(sourceHomePath),
+    ...(input.compactionArgs ?? []),
+    "--config",
+    "thread_unload_delay_secs=0",
+    ...codexSystemProxyOverrides(
+      input.env,
+      input.authTracking.sourceConfigSnapshot,
+      platform,
+    ).flatMap((override) => ["--config", override]),
+  ];
+}
+
 function spawnCodexAppServer(input: {
   readonly compactionArgs?: readonly string[];
+  readonly authTracking: PreparedCodexAuthTracking;
   readonly lowerPriority: boolean;
   readonly binaryPath: string;
   readonly cwd: string;
@@ -938,12 +962,7 @@ function spawnCodexAppServer(input: {
   if (!sourceHomePath) {
     throw new Error("Codex app-server requires a verified shared continuation home.");
   }
-  const appServerArgs = [
-    ...buildCodexAppServerArgs(sourceHomePath),
-    ...(input.compactionArgs ?? []),
-    "--config",
-    "thread_unload_delay_secs=0",
-  ];
+  const appServerArgs = buildCodexAppServerSpawnArgs(input, sourceHomePath);
   // Lattice's own bibliography sandbox (LATTICE_BIBLIOGRAPHY_SANDBOX=1) already covers
   // Codex, and a nested sandbox-exec can fail before Codex starts on older macOS.
   const latticeBibGuard =
@@ -1539,6 +1558,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
         binaryPath: codexBinaryPath,
         cwd: resolvedCwd,
         env: processLaunch.env,
+        authTracking: processLaunch.authTracking,
       });
 
       context = {
@@ -2625,6 +2645,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
         binaryPath: codexBinaryPath,
         cwd: resolvedCwd,
         env: processLaunch.env,
+        authTracking: processLaunch.authTracking,
       });
 
       context = {
@@ -4410,6 +4431,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
       binaryPath: codexBinaryPath,
       cwd: normalizedCwd,
       env: processLaunch.env,
+      authTracking: processLaunch.authTracking,
     });
     const context: CodexSessionContext = {
       session: {

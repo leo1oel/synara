@@ -443,6 +443,7 @@ it.layer(NodeServices.layer)("Codex text-generation isolation", (it) => {
         platform: NodeJS.Platform,
         env: NodeJS.ProcessEnv,
         rejected: ReadonlySet<string> = new Set(),
+        userConfig = "",
       ) =>
         buildCodexTextGenerationCliConfigArgs(
           "/private/isolated/models.json",
@@ -450,6 +451,7 @@ it.layer(NodeServices.layer)("Codex text-generation isolation", (it) => {
           env,
           rejected,
           platform,
+          userConfig,
         ).includes("features.respect_system_proxy=true");
 
       expect(routes("darwin", {})).toBe(true);
@@ -459,6 +461,9 @@ it.layer(NodeServices.layer)("Codex text-generation isolation", (it) => {
       }
       expect(routes("linux", {})).toBe(false);
       expect(routes("darwin", {}, new Set(["features.respect_system_proxy"]))).toBe(false);
+      expect(routes("darwin", {}, new Set(), "[features]\nrespect_system_proxy = false")).toBe(
+        false,
+      );
       expect(parseDroppableRejectedCodexConfigKey(refusal("features.respect_system_proxy"))).toBe(
         "features.respect_system_proxy",
       );

@@ -10,6 +10,8 @@ import {
   CodexPreparedHomeFileSnapshotError,
   readCodexPreparedHomeFileSnapshot,
   type CodexPreparedAuthSource,
+  codexSystemProxyOverrides,
+  PROXY_ROUTE_ENV_KEYS,
 } from "../../codexProcessEnv.ts";
 import { decodeJwtClaims } from "../../jwtClaims.ts";
 import { compareCodexCliVersions } from "../../provider/codexCliVersion.ts";
@@ -521,39 +523,19 @@ export const CODEX_TEXT_GENERATION_DROPPABLE_CLI_CONFIG_KEYS: ReadonlySet<string
   "features.respect_system_proxy",
 ]);
 
-const PROXY_ROUTE_ENV_KEYS = [
-  "HTTP_PROXY",
-  "HTTPS_PROXY",
-  "ALL_PROXY",
-  "http_proxy",
-  "https_proxy",
-  "all_proxy",
-];
-
-// Codex 0.180 opens its Responses WebSocket past the macOS system proxy, so a network that only
-// works through it costs about 49 s of retries. The flag ranks system settings above proxy
-// variables, hence only without them.
-function systemProxyOverrides(
-  platform: NodeJS.Platform,
-  env: NodeJS.ProcessEnv,
-): ReadonlyArray<string> {
-  return platform === "darwin" && !PROXY_ROUTE_ENV_KEYS.some((key) => env[key]?.trim())
-    ? ["features.respect_system_proxy=true"]
-    : [];
-}
-
 export function buildCodexTextGenerationCliConfigArgs(
   modelCatalogPath: string,
   codexVersion: string,
   childEnv: NodeJS.ProcessEnv,
   rejectedKeys: ReadonlySet<string> = new Set(),
   platform: NodeJS.Platform = process.platform,
+  userConfig = "",
 ): ReadonlyArray<string> {
   const overrides = [
     ...toolConfigSettingsFor(codexVersion).map(toolConfigOverride),
     ...TOOL_FEATURES_DISABLED.map((feature) => `features.${feature}=false`),
     `model_catalog_json=${JSON.stringify(modelCatalogPath)}`,
-    ...systemProxyOverrides(platform, childEnv),
+    ...codexSystemProxyOverrides(childEnv, userConfig, platform),
   ].filter((override) => {
     const key = configOverrideKey(override);
     return !CONFIG_FILE_ONLY_KEYS.has(key) && !rejectedKeys.has(key);
