@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { lstat, mkdir, readdir, rm } from "node:fs/promises";
 import nodePath from "node:path";
 
 import {
@@ -116,9 +116,9 @@ export const codexTextHomesDirectory = (tempDirectory: string, stateDir: string)
     `synara-codex-text-homes-${createHash("sha256").update(stateDir).digest("hex").slice(0, 12)}`,
   );
 /** A real directory only this user can reach; anything else in its place is refused. */
-const ensurePrivateDirectory = (directory: string) => {
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const stats = lstatSync(directory);
+const ensurePrivateDirectory = async (directory: string) => {
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const stats = await lstat(directory);
   const ownedByUs = process.getuid === undefined || stats.uid === process.getuid();
   if (!stats.isDirectory() || !ownedByUs || (process.getuid && (stats.mode & 0o077) !== 0)) {
     throw new Error("The private Codex text directory is not private.");
@@ -520,7 +520,7 @@ const makeCodexTextGeneration = Effect.gen(function* () {
   > => {
     return Effect.gen(function* () {
       const homesDirectory = codexTextHomesDirectory(tempDir(), serverConfig.stateDir);
-      const homePath = yield* Effect.try({
+      const homePath = yield* Effect.tryPromise({
         try: () => ensurePrivateDirectory(homesDirectory),
         catch: (cause) => cause,
       })
@@ -778,13 +778,13 @@ const makeCodexTextGeneration = Effect.gen(function* () {
   });
 
   // A killed server runs no cleanup, so the next one removes the login copies its predecessors left.
-  yield* Effect.sync(() => {
+  yield* Effect.tryPromise(async () => {
     const homes = codexTextHomesDirectory(tempDir(), serverConfig.stateDir);
-    ensurePrivateDirectory(homes);
-    for (const entry of readdirSync(homes, { withFileTypes: true })) {
+    await ensurePrivateDirectory(homes);
+    for (const entry of await readdir(homes, { withFileTypes: true })) {
       const owner = /^(\d+)-/.exec(entry.name)?.[1];
       if (!owner || !entry.isDirectory() || isProcessAlive(Number(owner))) continue;
-      rmSync(nodePath.join(homes, entry.name), { recursive: true, force: true });
+      await rm(nodePath.join(homes, entry.name), { recursive: true, force: true });
     }
   }).pipe(Effect.ignoreCause);
 
