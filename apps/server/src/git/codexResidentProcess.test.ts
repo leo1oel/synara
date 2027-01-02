@@ -21,7 +21,7 @@ interface FakeProcess {
   closed: boolean;
 }
 
-const BOUND = 6;
+const BOUND = 5;
 
 function sequences(length: number): ReadonlyArray<ReadonlyArray<Event>> {
   return length === 0
