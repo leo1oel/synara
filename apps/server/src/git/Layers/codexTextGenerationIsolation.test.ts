@@ -246,7 +246,11 @@ it.layer(NodeServices.layer)("Codex text-generation isolation", (it) => {
   it.effect("pins a text-only tool-free catalog and highest-precedence disable overrides", () =>
     Effect.sync(() => {
       const catalogPath = "/private/isolated/models.json";
-      const args = buildCodexTextGenerationCliConfigArgs(catalogPath, STRICT_CONFIG_CODEX_VERSION);
+      const args = buildCodexTextGenerationCliConfigArgs(
+        catalogPath,
+        STRICT_CONFIG_CODEX_VERSION,
+        {},
+      );
       const overrides = args.filter((_, index) => index % 2 === 1);
       for (const expected of [
         "features.shell_tool=false",
@@ -348,7 +352,13 @@ it.layer(NodeServices.layer)("Codex text-generation isolation", (it) => {
             codexVersion,
           ),
         ) as Record<string, unknown>;
-        const cliOverrides = buildCodexTextGenerationCliConfigArgs(catalogPath, codexVersion)
+        const cliOverrides = buildCodexTextGenerationCliConfigArgs(
+          catalogPath,
+          codexVersion,
+          {},
+          new Set(),
+          "linux",
+        )
           .filter((_, index) => index % 2 === 1)
           .map((override) => {
             const separator = override.indexOf("=");
@@ -362,7 +372,9 @@ it.layer(NodeServices.layer)("Codex text-generation isolation", (it) => {
           ).toBe(cliValue);
         }
         if (codexVersion === STRICT_CONFIG_CODEX_VERSION) {
+          // The proxy flag follows the machine, not config.toml; without it a CLI routes as before.
           for (const key of CODEX_TEXT_GENERATION_DROPPABLE_CLI_CONFIG_KEYS) {
+            if (key === "features.respect_system_proxy") continue;
             expect(readDottedConfigValue(runtime, key), key).toBeDefined();
           }
         }
@@ -374,7 +386,7 @@ it.layer(NodeServices.layer)("Codex text-generation isolation", (it) => {
     Effect.sync(() => {
       const catalogPath = "/private/isolated/models.json";
       const channels = (codexVersion: string) => ({
-        overrides: buildCodexTextGenerationCliConfigArgs(catalogPath, codexVersion).filter(
+        overrides: buildCodexTextGenerationCliConfigArgs(catalogPath, codexVersion, {}).filter(
           (_, index) => index % 2 === 1,
         ),
         runtime: parseToml(
@@ -415,11 +427,40 @@ it.layer(NodeServices.layer)("Codex text-generation isolation", (it) => {
       const overrides = buildCodexTextGenerationCliConfigArgs(
         "/private/isolated/models.json",
         STRICT_CONFIG_CODEX_VERSION,
+        {},
         new Set(["features.goals", "agents.enabled"]),
       ).filter((_, index) => index % 2 === 1);
       expect(overrides).not.toContain("features.goals=false");
       expect(overrides).not.toContain("agents.enabled=false");
       expect(overrides).toContain("features.view_image=false");
+    }),
+  );
+
+  it.effect("routes through the macOS system proxy only when no proxy variable is set", () =>
+    Effect.sync(() => {
+      const routes = (
+        platform: NodeJS.Platform,
+        env: NodeJS.ProcessEnv,
+        rejected: ReadonlySet<string> = new Set(),
+      ) =>
+        buildCodexTextGenerationCliConfigArgs(
+          "/private/isolated/models.json",
+          STRICT_CONFIG_CODEX_VERSION,
+          env,
+          rejected,
+          platform,
+        ).includes("features.respect_system_proxy=true");
+
+      expect(routes("darwin", {})).toBe(true);
+      expect(routes("darwin", { NO_PROXY: "localhost", HTTPS_PROXY: "" })).toBe(true);
+      for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "https_proxy"]) {
+        expect(routes("darwin", { [name]: "http://proxy.test" }), name).toBe(false);
+      }
+      expect(routes("linux", {})).toBe(false);
+      expect(routes("darwin", {}, new Set(["features.respect_system_proxy"]))).toBe(false);
+      expect(parseDroppableRejectedCodexConfigKey(refusal("features.respect_system_proxy"))).toBe(
+        "features.respect_system_proxy",
+      );
     }),
   );
 
